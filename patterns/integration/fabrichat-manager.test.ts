@@ -162,7 +162,7 @@ describe("fabrichat-manager", () => {
       tx,
       // deno-lint-ignore no-explicit-any
       pattern as any,
-      { myProfile: profile, sessionProfile: profile },
+      { sessionProfile: profile },
       resultCell,
     );
     runtime.prepareTxForCommit(tx);

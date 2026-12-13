@@ -90,7 +90,6 @@ export default pattern((input) => {
     titles: Writable.of<TitleRecord[]>([]),
   };
   const core = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: Writable.of<SharedSpaceCatalogStorage>({
       entries: {},

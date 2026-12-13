@@ -184,7 +184,6 @@ export const alice = pattern<{ setup: Setup }>(({ setup }) => {
     )
   );
   const manager = FabriChatManagerCore({
-    myProfile: own.profile,
     sessionProfile: own.profile,
     sharedSpaceCatalog: emptyCatalog(),
     direct,
@@ -274,7 +273,6 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
   const requests = Writable.of<Record<string, ChatRequestOutcome>>({});
   const direct = Writable.of<Record<string, ChatIndexEntry>>({});
   const manager = FabriChatManagerCore({
-    myProfile: own.profile,
     sessionProfile: own.profile,
     sharedSpaceCatalog: emptyCatalog(),
     direct,
@@ -358,7 +356,6 @@ export const dave = pattern<{ setup: Setup }>(({ setup }) => {
   const profile = Writable.of<UnattestedProfile>({ name: "Dave" });
   const requests = Writable.of<Record<string, ChatRequestOutcome>>({});
   const manager = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: emptyCatalog(),
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),

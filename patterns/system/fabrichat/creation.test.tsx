@@ -153,7 +153,6 @@ export default pattern(() => {
   const directRequests = Writable.of<Record<string, ChatRequestOutcome>>({});
   const directCatalog = emptyCatalog();
   const direct = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: directCatalog,
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),
@@ -210,7 +209,6 @@ export default pattern(() => {
   const groupRequests = Writable.of<Record<string, ChatRequestOutcome>>({});
   const groupCatalog = emptyCatalog();
   const group = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: groupCatalog,
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),
@@ -237,7 +235,6 @@ export default pattern(() => {
   const acceptRequests = Writable.of<Record<string, ChatRequestOutcome>>({});
   const acceptCatalog = emptyCatalog();
   const accepting = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: acceptCatalog,
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),
@@ -303,7 +300,6 @@ export default pattern(() => {
   // A notice reported delivered.
   const deliveredNotices = Writable.of<ChatManagerNotice[]>([]);
   const delivering = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: emptyCatalog(),
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),

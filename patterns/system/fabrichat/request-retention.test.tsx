@@ -112,7 +112,6 @@ export default pattern(() => {
   // one undated, as an outcome recorded without a date is.
   const aged = Writable.of<Record<string, ChatRequestOutcome>>({});
   const agedManager = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: Writable.of<SharedSpaceCatalogStorage>({
       entries: {},
@@ -139,7 +138,6 @@ export default pattern(() => {
   // and of a space it doesn't list.
   const capped = Writable.of<Record<string, ChatRequestOutcome>>({});
   const cappedManager = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: Writable.of<SharedSpaceCatalogStorage>({
       entries: {
@@ -175,7 +173,6 @@ export default pattern(() => {
   // `startOutcomes` holds.
   const started = Writable.of<Record<string, ChatRequestOutcome>>({});
   const startManager = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: Writable.of<SharedSpaceCatalogStorage>({
       entries: {},
