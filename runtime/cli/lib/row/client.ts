@@ -120,6 +120,8 @@ async function roots(origin: string, space: string, token: Bytes) {
   }
   if (!response.ok) {
     await response.body?.cancel();
+    // Directory deployments expose instances through the signed socket.
+    if (response.status === 404) return;
     throw new Error("Space unavailable");
   }
   const body: unknown = await response.json();
@@ -301,17 +303,22 @@ export async function openCliRowSession(
       return result;
     },
 
-    /** Establishes live demand with an empty window and no columns. */
+    /** Establishes empty-window demand for deployments with bootstrap data. */
     async demand(
       space: string,
       select: { instance: string } | { planHash: string },
     ) {
-      const root = (await roots(origin, space, welcome.token)).find((item) =>
+      const instances = await roots(origin, space, welcome.token);
+      if (!instances) return;
+      const root = instances.find((item) =>
         "instance" in select
           ? item.instance === select.instance
           : item.planHash === select.planHash
       );
-      if (!root) return;
+      if (!root) {
+        if ("instance" in select) throw new Error("Instance unavailable");
+        return;
+      }
       const first = await subscribe(space, root.instance, root.view, {
         window: { cursor: new Uint8Array(), count: 0 },
         parameters: new Uint8Array(),

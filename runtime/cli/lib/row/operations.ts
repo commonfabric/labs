@@ -104,24 +104,23 @@ export async function describeInstance(
   }
   const { space, entity: instance, canonical } = resolved;
   const demand = await session.demand(space, { instance });
-  if (!demand) throw new Error("Instance unavailable");
   try {
     const description = await session.describe(space, instance);
     if (
       description.planHash !== resolved.target.plan ||
-      description.planHash !== demand.planHash
+      (demand && description.planHash !== demand.planHash)
     ) {
       throw new Error("Plan changed during description");
     }
-    return {
-      address: canonical,
-      space,
-      instance,
-      description,
-      view: demand.view,
-    };
+    // A directory advertises the entry view through its public interface.
+    // Instances without one (including `~space`) require an explicit export.
+    const view = demand?.view ??
+      description.exports.find((e) =>
+        (e.kind === "view" || e.kind === "output") && e.name === "[UI]"
+      )?.id;
+    return { address: canonical, space, instance, description, view };
   } finally {
-    demand.release();
+    demand?.release();
   }
 }
 
@@ -129,13 +128,13 @@ export async function describeInstance(
 function selectExport(
   exports: readonly InterfaceExport[],
   address: RowAddress,
-  view?: number,
+  selector: number | undefined | "verb",
 ) {
   const [name] = address.tokens;
-  const calling = view === undefined;
+  const calling = selector === "verb";
   const matches = exports.filter((e) =>
     (calling ? e.kind === "verb" : e.kind !== "verb") &&
-    (name === undefined ? e.id === view : e.name === name)
+    (name === undefined ? e.id === selector : e.name === name)
   );
   if (matches.length !== 1 || address.tokens.length > 1) {
     throw new TypeError("Expected one exported name");
@@ -219,7 +218,7 @@ export async function prepareCall(
     session,
     address,
   );
-  const verb = selectExport(description.exports, address);
+  const verb = selectExport(description.exports, address, "verb");
   if (verb.kind !== "verb" || verb.callable === "doesNotMeet") {
     throw new Error("Verb unavailable to this principal");
   }
@@ -375,7 +374,7 @@ export async function save(
   return { status, body: { address: target, ...result } };
 }
 
-/** Fetches source only under the authenticated principal's live demand. */
+/** Fetches source with live demand when the deployment lists the plan. */
 export async function source(
   session: CliRowSession,
   address: RowAddress,
