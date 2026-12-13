@@ -185,29 +185,30 @@ pull requests, is likewise handed only that part's `name`.
 TypeScript entry point awaits before its own run, and
 `finishRunRecording(recording)`, which it calls after with the `RunRecording`
 the first returned. `recordingChildEnv(recording)` is what it starts the run's
-commands with: the spool in `CF_TEST_RECORDS_DIR`, and in `CF_TEST_ROOT` the
-directory the process was started in, with every symbolic link resolved, which
-its tests name their files relative to wherever the commands themselves start,
-and whose topology places their results. A repository starts it in its root.
-`startRunRecording()` takes a `LocalRepository`: a `RecordsRepository`, the
-`topology()` of the repository's `Repository`, and the `keyNames` saying where
-the personal key is (below). A run records under that repository's name into its
-store. Shipping a spool turns the results files its tests wrote into records as
-a lane running each test file would: under the kind and scope, and with the
-names qualified by file or not, as the command of the suite holding the file as
-a unit declares for its results, in the suite whose variant the tests ran in,
-which the test module marks its results with from `CF_TEST_RECORDS_VARIANT`. The
-topology is read only for a spool that holds results, and a file no such command
-declares results for is left out with a warning. Its
-`main(args, { repository })` takes `-- <command...>` and runs the command, as
-one recorded run with those variables, in the process's own working directory,
-whatever `INIT_CWD` an enclosing `deno task` set. A repository wires it as one
-more tool of its own dispatcher, handing it the repository's `LocalRepository`;
-cfs calls it so, as `records-local -- <command...>`. A hangup, interrupt or
-termination signal sent to it goes on to the command; it ships the run once the
-command has ended, and exits with 128 plus the signal's number. An interrupt on
-a terminal, which Ctrl-C sends to the command too, is not passed on, and the
-command's own status stands.
+commands with: the spool in `CF_TEST_RECORDS_DIR`, the seed the run is stamped
+with in `CF_TEST_SHUFFLE_SEED`, and in `CF_TEST_ROOT` the directory the process
+was started in, with every symbolic link resolved, which its tests name their
+files relative to wherever the commands themselves start, and whose topology
+places their results. A repository starts it in its root. `startRunRecording()`
+takes a `LocalRepository`: a `RecordsRepository`, the `topology()` of the
+repository's `Repository`, and the `keyNames` saying where the personal key is
+(below). A run records under that repository's name into its store. Shipping a
+spool turns the results files its tests wrote into records as a lane running
+each test file would: under the kind and scope, and with the names qualified by
+file or not, as the command of the suite holding the file as a unit declares for
+its results, in the suite whose variant the tests ran in, which the test module
+marks its results with from `CF_TEST_RECORDS_VARIANT`. The topology is read only
+for a spool that holds results, and a file no such command declares results for
+is left out with a warning. Its `main(args, { repository })` takes
+`-- <command...>` and runs the command, as one recorded run with those
+variables, in the process's own working directory, whatever `INIT_CWD` an
+enclosing `deno task` set. A repository wires it as one more tool of its own
+dispatcher, handing it the repository's `LocalRepository`; cfs calls it so, as
+`records-local -- <command...>`. A hangup, interrupt or termination signal sent
+to it goes on to the command; it ships the run once the command has ended, and
+exits with 128 plus the signal's number. An interrupt on a terminal, which
+Ctrl-C sends to the command too, is not passed on, and the command's own status
+stands.
 
 `./records-key` takes no repository: its `main()` is handed what
 `defaultDeps(broker)` builds from the `KeyBroker` (`./personal-key`), which

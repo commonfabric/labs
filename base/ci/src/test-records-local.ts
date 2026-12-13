@@ -476,16 +476,21 @@ export async function finishRunRecording(
 
 /**
  * Environment additions for an entry point's children: producers join the
- * owned run through the records variable, and name the files they test
- * relative to the root variable. A run that joined one has both already.
+ * owned run through the records variable, name the files they test relative
+ * to the root variable, and shuffle by the seed the run is stamped with. A
+ * run that joined one is given nothing here: whoever owns it set these.
  */
 export function recordingChildEnv(
   recording: RunRecording,
 ): Record<string, string> {
   if (recording.mode === "own") {
+    const { shuffleSeed } = recording.context;
     return {
       [RECORDS_DIR_VARIABLE]: recording.spool.dir,
       [ROOT_VARIABLE]: recording.checkout,
+      ...(shuffleSeed === undefined
+        ? {}
+        : { [SHUFFLE_SEED_VARIABLE]: String(shuffleSeed) }),
     };
   }
   return {};

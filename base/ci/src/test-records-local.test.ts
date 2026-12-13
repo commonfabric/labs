@@ -470,6 +470,7 @@ describe("test-records-local", () => {
         expect(recordingChildEnv(recording)).toEqual({
           CF_TEST_RECORDS_DIR: recording.spool.dir,
           CF_TEST_ROOT: real,
+          CF_TEST_SHUFFLE_SEED: String(recording.context.shuffleSeed),
         });
         expect(recording.checkout).toBe(real);
         expect(real).not.toBe(link);
@@ -1058,8 +1059,47 @@ describe("test-records-local", () => {
       expect(started).toEqual([["probe", [], Deno.realPathSync(here), {
         CF_TEST_RECORDS_DIR: expect.any(String),
         CF_TEST_ROOT: Deno.realPathSync(here),
+        CF_TEST_SHUFFLE_SEED: expect.stringMatching(/^\d{8}$/),
       }]]);
       expect(checkout).not.toBe(Deno.realPathSync(here));
+    });
+
+    it("stamps the run with the seed its command is to shuffle by", async () => {
+      const keyPath = join(root, "key.json");
+      await Deno.writeTextFile(keyPath, JSON.stringify(KEY));
+      // The commit's seed, and the one the environment names instead.
+      const { shuffleSeed } = await buildLocalContext(
+        BAKERY,
+        Deno.cwd(),
+        () => undefined,
+      );
+      for (
+        const [named, seed] of [[undefined, shuffleSeed], ["7", 7]] as const
+      ) {
+        const requests: { url: string; body: Uint8Array }[] = [];
+        const started: Parameters<Spawn>[] = [];
+        await main(["--", "probe"], {
+          repository: BAKERY,
+          env: (name) => {
+            if (name === "CF_TEST_RECORDS_KEY_FILE") return keyPath;
+            if (name === "CF_TEST_RECORDS_SPOOL_ROOT") return root;
+            return name === "CF_TEST_SHUFFLE_SEED" ? named : undefined;
+          },
+          spawn: fakeSpawn({ success: true, code: 0, signal: null }, started),
+          ship: {
+            mintToken: () => Promise.resolve("stub-token"),
+            fetchImpl: okFetch(requests),
+          },
+        });
+        expect(started[0]![3].CF_TEST_SHUFFLE_SEED).toBe(String(seed));
+        const payload = findGzipStart(requests[0]!.body);
+        expect(
+          await gunzipToText(
+            requests[0]!.body.slice(payload.start, payload.end),
+          ),
+        ).toContain(`"shuffleSeed":${seed}`);
+      }
+      expect(shuffleSeed).not.toBe(7);
     });
 
     it("runs the command in its own working directory, recording nothing, with neither a run nor a key", async () => {
