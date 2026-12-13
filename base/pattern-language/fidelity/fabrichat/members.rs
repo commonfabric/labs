@@ -31,7 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let state = mint(
             &identity,
             &Cause::State {
-                owner: Id::from_bytes(executable_hash(&root)?.0),
+                owner: db.configured_instance(root.header.lineage)?,
                 site: SiteId(site),
                 partition: Partition::Space,
             },
