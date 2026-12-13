@@ -794,6 +794,25 @@ describe("test-records-local", () => {
         });
       });
 
+      it("passes on what reading the results warned of, and ships the rest", async () => {
+        const unread = { ...result("glaze.test.ts", ["sets"], "pass") };
+        const shipped = await shipResults(
+          [result("glaze.test.ts", ["melts"], "fail"), {
+            ...unread,
+            durationMs: -1,
+          }],
+          [suite("glaze", "bakery", ["glaze.test.ts"])],
+          "/work",
+        );
+        expect(shipped.records).toEqual([
+          [{ k: "gate", s: "repo", n: "icing" }, "pass"],
+          [{ k: "unit", s: "bakery", n: "melts" }, "fail"],
+        ]);
+        expect(shipped.warned).toEqual([
+          expect.stringContaining("dropped a line no reader accepts in"),
+        ]);
+      });
+
       it("ships the rest, warning, from a run that started outside a checkout", async () => {
         const shipped = await shipResults(
           [result("oven/bake.test.ts", ["rises"], "pass")],
@@ -1229,23 +1248,37 @@ describe("test-records-local", () => {
     ignore: Deno.build.os === "windows",
   }, () => {
     const src = dirname(fromFileUrl(import.meta.url));
-    const recorder = JSON.stringify(join(src, "test-records-local.ts"));
+    const config = join(src, "../deno.jsonc");
+    const recorder = JSON.stringify(
+      new URL("./test-records-local.ts", import.meta.url).href,
+    );
 
     /**
      * Runs `script` in a process of its own, which the signal is sent to,
      * holding open a socket that `WHILE_RECORDER_RUNS` waits on.
      */
-    function inProcess(script: string): Promise<Deno.CommandOutput> {
-      return runDenoCommandWithTemporaryLock({
+    async function inProcess(script: string): Promise<Deno.CommandOutput> {
+      const path = join(root, "recorder.ts");
+      await Deno.writeTextFile(
+        path,
+        `const held = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+        Deno.env.set("RECORDER_PORT", String(held.addr.port));
+        ${script}`,
+      );
+      return await runDenoCommandWithTemporaryLock({
         root: resolve(src, "../../.."),
         cwd: src,
-        args: (lock) => [
-          "eval",
+        args: (
+          lock,
+        ) => [
+          "run",
+          "-A",
+          "--no-check",
           "--lock",
           lock,
-          `const held = Deno.listen({ hostname: "127.0.0.1", port: 0 });
-          Deno.env.set("RECORDER_PORT", String(held.addr.port));
-          ${script}`,
+          "--config",
+          config,
+          path,
         ],
       });
     }
