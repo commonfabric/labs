@@ -61,6 +61,10 @@ import type {
   StateNeedToolOutput,
 } from "./tools/state-need.ts";
 import type {
+  GiveValueToolInput,
+  GiveValueToolOutput,
+} from "./tools/give-value.ts";
+import type {
   StartBrowsingToolInput,
   StartBrowsingToolOutput,
 } from "./tools/start-browsing.ts";
@@ -118,7 +122,10 @@ import type {
 import type {
   BrowsingAgentOutcome,
   BrowsingAgentSpec,
+  BrowsingConsent,
+  BrowsingConsentVerdict,
 } from "./browsing/agents.ts";
+import type { ReadingRunOutcome, ReadingRunSpec } from "./browsing/reading.ts";
 import { browsingCheckerFamilies } from "./browsing/checkers.ts";
 import type { HarnessDocsCorpusRecord } from "./contracts/docs-corpus.ts";
 import {
@@ -449,6 +456,7 @@ export interface BuiltinToolInputMap {
   browse: BrowseToolInput;
   page: PageToolInput;
   answer: AnswerToolInput;
+  give_value: GiveValueToolInput;
 }
 
 export interface BuiltinToolOutputMap {
@@ -502,6 +510,7 @@ export interface BuiltinToolOutputMap {
   browse: BrowsingToolOutput;
   page: BrowsingToolOutput;
   answer: AnswerToolOutput;
+  give_value: GiveValueToolOutput;
 }
 
 /** A structured-result schema and the host path its JSON file is kept at. */
@@ -521,23 +530,35 @@ export type BrowsingAgentRunner = (
 ) => Promise<BrowsingAgentOutcome>;
 
 /**
+ * Runs a reading run for the main agent's tool call `parentToolCallId`, and
+ * settles when it ends (CFC BD36).
+ */
+export type ReadingRunRunner = (
+  spec: ReadingRunSpec,
+  signal: AbortSignal | undefined,
+  parentToolCallId: string | undefined,
+) => Promise<ReadingRunOutcome>;
+
+/**
  * The prompt loop's means of running what `start_browsing` starts, for the
  * job's agent's tool call `parentToolCallId`.
  */
 export interface BrowsingStartRunner {
   continuation: BrowsingStartContext["continuation"];
   judge: (
+    consent: BrowsingConsent,
     question: string,
     told: readonly CfcConfClause[],
     site: string | null,
     signal: AbortSignal | undefined,
     parentToolCallId: string | undefined,
-  ) => Promise<string | undefined>;
+  ) => Promise<BrowsingConsentVerdict | undefined>;
   runMain: (
     spec: BrowsingRunSpec,
     signal: AbortSignal | undefined,
     parentToolCallId: string | undefined,
   ) => Promise<BrowsingRunOutcome>;
+  read: ReadingRunRunner;
 }
 
 export interface CreateHarnessEngineOptions
@@ -877,6 +898,7 @@ export class CfHarnessEngine {
   readonly #browserHost?: HarnessBrowserHost;
   readonly #browsing?: BrowsingAccess;
   #browsingAgentRunner?: BrowsingAgentRunner;
+  #readingRunRunner?: ReadingRunRunner;
   readonly #browsingStarter?: BrowsingStarter;
   #browsingStartRunner?: BrowsingStartRunner;
   readonly #skillsShSearchClientFactory?: HarnessSkillsShSearchClientFactory;
@@ -1719,6 +1741,15 @@ export class CfHarnessEngine {
   }
 
   /**
+   * Gives this run a way to read a need's value at a site (CFC BD36). The
+   * model belongs to the prompt loop, so the loop supplies the runner and the
+   * engine carries it to the tools.
+   */
+  setReadingRunRunner(runner: ReadingRunRunner): void {
+    this.#readingRunRunner = runner;
+  }
+
+  /**
    * How the run's agent starts browsing runs, or `undefined` when its job may
    * not.
    */
@@ -2242,7 +2273,8 @@ export class CfHarnessEngine {
 
   /**
    * Helper for `submit_result`, which writes a validated result to the
-   * configured file, replacing whatever an earlier submission left.
+   * configured file as the model gave it, replacing whatever an earlier
+   * submission left.
    */
   async #recordStructuredResult(
     value: unknown,
@@ -3373,6 +3405,7 @@ export class CfHarnessEngine {
   ) {
     const researchTaskCfcLabel = this.#researchTaskCfcLabel();
     const browsingAgentRunner = this.#browsingAgentRunner;
+    const readingRunRunner = this.#readingRunRunner;
     const browsingStarter = this.#browsingStarter;
     const browsingStartRunner = this.#browsingStartRunner;
     const webFetchRecordPath = this.config.webFetchRecordPath;
@@ -3410,6 +3443,12 @@ export class CfHarnessEngine {
               ) => browsingAgentRunner(spec, runSignal, toolCallId),
             }
             : {}),
+          ...(readingRunRunner !== undefined
+            ? {
+              runReadingRun: (spec: ReadingRunSpec, runSignal?: AbortSignal) =>
+                readingRunRunner(spec, runSignal, toolCallId),
+            }
+            : {}),
         }
         : {}),
       ...(browsingStarter !== undefined && browsingStartRunner !== undefined
@@ -3419,12 +3458,14 @@ export class CfHarnessEngine {
             observedOutput: this.#runState.toolOutputs.length > 0,
             continuation: browsingStartRunner.continuation,
             judge: (
+              consent: BrowsingConsent,
               question: string,
               told: readonly CfcConfClause[],
               site: string | null,
               runSignal?: AbortSignal,
             ) =>
               browsingStartRunner.judge(
+                consent,
                 question,
                 told,
                 site,
@@ -3433,6 +3474,8 @@ export class CfHarnessEngine {
               ),
             runMain: (spec: BrowsingRunSpec, runSignal?: AbortSignal) =>
               browsingStartRunner.runMain(spec, runSignal, toolCallId),
+            read: (spec: ReadingRunSpec, runSignal?: AbortSignal) =>
+              browsingStartRunner.read(spec, runSignal, toolCallId),
           },
         }
         : {}),

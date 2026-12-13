@@ -134,6 +134,7 @@ import {
   MAX_DELEGATE_PATTERN_REFS,
   MAX_SUBAGENT_MAX_MODEL_TURNS,
   PATTERN_AUTHOR_SUBAGENT_PROFILE,
+  READING_RUN_PROFILE,
   SUBAGENT_FAILURE_REASON_CODES,
   subagentProfileAcceptsCallerReturnSchema,
   WEB_FETCH_SUBAGENT_PROFILE,
@@ -224,6 +225,8 @@ import {
   BROWSING_MAIN_GUIDANCE,
   BROWSING_RUN_SYSTEM_PROMPT,
   BROWSING_STARTER_GUIDANCE,
+  READING_RUN_GUIDANCE,
+  READING_RUN_SYSTEM_PROMPT,
 } from "./browsing/guidance.ts";
 import {
   type BrowsingRunOutcome,
@@ -233,17 +236,29 @@ import {
 } from "./browsing/starter.ts";
 import { readHarnessRunArtifacts } from "./artifacts.ts";
 import { type BrowsingAccess, BrowsingAnswerSlot } from "./browsing/access.ts";
-import { needJsonSchema } from "./browsing/needs.ts";
+import { needJsonSchema, STATED_NEED } from "./browsing/needs.ts";
+import {
+  readingNeedText,
+  type ReadingRunOutcome,
+  type ReadingRunSpec,
+  ReadingSlot,
+  readingTaskText,
+} from "./browsing/reading.ts";
 import { finderAnswerJsonSchema } from "./tools/answer.ts";
 import type { BrowsingSessions } from "./browsing/sessions.ts";
 import {
   browsingCeilingOf,
   browsingHoldsMaterialRisk,
+  browsingInertLabel,
+  browsingResultConfidentiality,
+  joinClauses,
 } from "./cfc-browsing.ts";
 import { webFetchCaveatLabel } from "./cfc-web-fetch.ts";
 import {
   type BrowsingAgentOutcome,
   type BrowsingAgentSpec,
+  consentVerdictOf,
+  consentVerdictSchema,
   receiptQuestionOf,
   VERDICT_SCHEMA,
 } from "./browsing/agents.ts";
@@ -4123,7 +4138,9 @@ export class CfHarnessPromptLoop {
       );
     // A host the run cannot delegate to has nothing to brief the parent on.
     const browserGuidance = this.engine.browsing?.role === "main"
-      ? BROWSING_MAIN_GUIDANCE
+      ? this.engine.browsing.reading !== undefined
+        ? READING_RUN_GUIDANCE
+        : BROWSING_MAIN_GUIDANCE
       : this.engine.browsingStarter !== undefined &&
           this.#allowedToolIds.has("start_browsing")
       ? BROWSING_STARTER_GUIDANCE
@@ -4285,6 +4302,16 @@ export class CfHarnessPromptLoop {
           childOptions(signal, parentToolCallId),
         )
       );
+      // A reading run reads at one site for its need, and starts none.
+      if (parentAccess.reading === undefined) {
+        this.engine.setReadingRunRunner((spec, signal, parentToolCallId) =>
+          this.#runReadingRun(
+            sessions,
+            spec,
+            childOptions(signal, parentToolCallId),
+          )
+        );
+      }
     }
     // A job's agent starts browsing runs, and the model they spend is this
     // loop's.
@@ -4304,16 +4331,29 @@ export class CfHarnessPromptLoop {
             throw error;
           }
         },
-        judge: async (question, told, site, signal, parentToolCallId) => {
-          const verdict = await this.#runBrowsingAgent(
+        judge: async (
+          consent,
+          question,
+          told,
+          site,
+          signal,
+          parentToolCallId,
+        ) =>
+          consentVerdictOf(
+            consent,
+            await this.#runBrowsingAgent(
+              starter.sessions,
+              { role: "consent-checker", site, question, consent },
+              { ...childOptions(signal, parentToolCallId), context: told },
+            ),
+            (intentId) => starter.sessions.holdsConsent(intentId),
+          ),
+        read: (spec, signal, parentToolCallId) =>
+          this.#runReadingRun(
             starter.sessions,
-            { role: "consent-checker", site, question },
-            { ...childOptions(signal, parentToolCallId), context: told },
-          );
-          return verdict.status === "answered" && verdict.value === true
-            ? verdict.id
-            : undefined;
-        },
+            spec,
+            childOptions(signal, parentToolCallId),
+          ),
         runMain: (spec, signal, parentToolCallId) => {
           // A message the run takes is held for the agent's next turn, so on
           // its last turn the run takes none, and the driver keeps them.
@@ -4339,8 +4379,10 @@ export class CfHarnessPromptLoop {
       promptSlotBinding,
       promptSlotBindingSource,
     );
+    // A reading run's prompt is fixed words and its need's text, which it
+    // observes as it starts, and none of the person's.
     const browsing = this.engine.browsing;
-    if (browsing?.role === "main") {
+    if (browsing?.role === "main" && browsing.reading === undefined) {
       await this.#observePrompt(browsing.sessions.promptConfidentiality);
     }
     await this.engine.persistRunState();
@@ -7697,6 +7739,210 @@ export class CfHarnessPromptLoop {
   }
 
   /**
+   * Runs a reading run for `spec`'s need (CFC §13.13.19.13, BD36) as this
+   * run's child, and settles when it ends, with the value it gave its need,
+   * with none, or failed where its session did not open or it ended in an
+   * error, and the label of what it observed. It works in a browsing
+   * scope minted for it, in the one locked-down session the harness opens at
+   * the need's site, under the consent `parent` holds; every session of that
+   * scope is closed when it ends, however it ends. Its main agent's context
+   * starts with the need's text, by reference where that holds what a page
+   * wrote, which it may not read. It is recorded by a `reading` receipt, and
+   * is not this run's browsing run.
+   */
+  async #runReadingRun(
+    parent: BrowsingSessions,
+    spec: ReadingRunSpec,
+    options: {
+      /** The main agent's tool call the run works for. */
+      parentToolCallId?: string;
+      model: string;
+      promptSlotBinding?: PromptSlotBinding;
+      signal?: AbortSignal;
+      recordModelUsage: (usage: HarnessModelUsage | undefined) => Promise<void>;
+      onTranscriptEvent?: (
+        event: HarnessTranscriptEvent,
+      ) => void | Promise<void>;
+    },
+  ): Promise<ReadingRunOutcome> {
+    const { need } = spec;
+    const site = need.at.site;
+    const scope = `reading-${crypto.randomUUID()}`;
+    const sessions = parent.readingScope(scope);
+    const { childRunId, sequence } = this.#reserveChildRun();
+    const parentToolCallId = options.parentToolCallId ??
+      `reading-${sequence}`;
+    const session = sessions.newSessionName("locked-down");
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+    // A need whose text holds what a page wrote, which the main agent's
+    // observation policy refuses, is held by reference, which the agent hands
+    // to the logged-in agents it asks, and never reads.
+    const what = browsingHoldsMaterialRisk(spec.taskLabel)
+      ? sessions.mintRef({
+        kind: "value",
+        value: need.what,
+        content: readingNeedText(need),
+        description: "what the need asks for, and its form",
+        confidentiality: spec.taskLabel,
+        release: { site, by: STATED_NEED, intentId: spec.intentId },
+      })
+      : undefined;
+    const slot = new ReadingSlot(site, spec.taskLabel, what);
+    const task = readingTaskText(need, spec.schema, session, what);
+    // A run that throws comes to no outcome, and its receipt says it failed.
+    let outcome: ReadingRunOutcome = {
+      id: childRunId,
+      status: "failed",
+      observed: [],
+    };
+    // The run's child engine once it has one, and what that engine's run
+    // observed so far, less the need's text: all its main agent read, and the
+    // value it gave.
+    let started: CfHarnessEngine | undefined;
+    const observedSoFar = (engine: CfHarnessEngine): CfcConfClause[] => {
+      const observed = [
+        ...slot.withoutTask(
+          engine.getRunState().cfcModelContext?.label.confidentiality ?? [],
+        ),
+      ];
+      joinClauses(observed, slot.given?.confidentiality ?? []);
+      return observed;
+    };
+    try {
+      // The harness opens the run's one session, at the need's site, which
+      // the need's text was released to.
+      const opened = await sessions.perform(session, {
+        action: "session-open",
+        kind: "locked-down",
+        url: `${site}/`,
+      }, options.signal);
+      if (opened.status !== "ok" || sessions.session(session)?.site !== site) {
+        // A run whose session did not open read nothing, and fails. That it
+        // did not open tells of the site's page.
+        outcome = {
+          id: childRunId,
+          status: "failed",
+          observed: browsingResultConfidentiality(
+            opened.page?.sites ?? [site],
+            [],
+          ),
+        };
+        return outcome;
+      }
+      const childEngine = this.#browsingChildEngine({
+        childRunId,
+        parentToolCallId,
+        model: options.model,
+        taskText: task,
+        browsing: { role: "main", sessions, reading: slot },
+      });
+      started = childEngine;
+      const told = browsingInertLabel(spec.taskLabel).confidentiality ?? [];
+      await childEngine.recordCfcModelContextObservations([{
+        toolCallId: parentToolCallId,
+        toolId: READING_RUN_PROFILE,
+        outputId: childEngine.nextToolOutputId(READING_RUN_PROFILE),
+        channels: ["output"],
+        label: { confidentiality: [...told] },
+      }]);
+      const profileConfig = getHarnessSubagentProfileConfig(
+        READING_RUN_PROFILE,
+      );
+      const childLoop = new CfHarnessPromptLoop({
+        engine: childEngine,
+        modelClient: this.modelClient,
+        cacheAffinityKey: childRunId,
+        maxModelTurns: this.#maxModelTurns,
+        allowedToolIds: profileConfig.allowedToolIds,
+        allowedSubagentProfiles: [],
+      });
+      const context: HarnessTranscriptSubagentContext = {
+        parentToolCallId,
+        childRunId,
+        profile: READING_RUN_PROFILE,
+        goal: task,
+      };
+      // A run that ends in an error fails, whatever it gave.
+      let failed = false;
+      try {
+        await childLoop.runPrompt({
+          systemPrompt: READING_RUN_SYSTEM_PROMPT,
+          prompt: task,
+          model: options.model,
+          maxModelTurns: this.#maxModelTurns,
+          ...(options.promptSlotBinding !== undefined
+            ? { promptSlotBinding: options.promptSlotBinding }
+            : {}),
+          ...(options.signal !== undefined ? { signal: options.signal } : {}),
+          onModelUsage: ({ usage }) => options.recordModelUsage(usage),
+          ...(options.onTranscriptEvent === undefined ? {} : {
+            // An agent the run asks reports one loop further down, for this
+            // run's call.
+            onTranscriptEvent: (event: HarnessTranscriptEvent) =>
+              options.onTranscriptEvent?.(
+                event.subagent === undefined
+                  ? { ...event, subagent: context, ...labelOfLoop(childEngine) }
+                  : {
+                    ...event,
+                    subagent: {
+                      ...event.subagent,
+                      parentToolCallId,
+                      depth: (event.subagent.depth ?? 1) + 1,
+                    },
+                  },
+              ),
+          }),
+        });
+      } catch (error) {
+        options.signal?.throwIfAborted();
+        if (!isTerminalHarnessRunStatus(childEngine.getRunState().status)) {
+          await childEngine.failRun("setup_error", error, {
+            source: "run_error",
+          });
+        }
+        failed = true;
+      }
+      const { given } = slot;
+      const observed = observedSoFar(childEngine);
+      outcome = failed
+        ? { id: childRunId, status: "failed", observed }
+        : given === undefined
+        ? { id: childRunId, status: "none", observed }
+        : {
+          id: childRunId,
+          status: "found",
+          value: given.value,
+          confidentiality: given.confidentiality,
+          author: given.author,
+          observed,
+        };
+      return outcome;
+    } finally {
+      await sessions.closeAll();
+      // The receipt tells of the need's text and of all the run observed,
+      // however it ended.
+      const label = [...spec.taskLabel];
+      joinClauses(
+        label,
+        started === undefined ? outcome.observed : observedSoFar(started),
+      );
+      await parent.receipt({
+        type: "reading",
+        at: new Date().toISOString(),
+        run: this.engine.getRunState().runId,
+        id: childRunId,
+        scope,
+        site,
+        need,
+        task,
+        evidence: [spec.evidence],
+        outcome: outcome.status,
+        label: { confidentiality: label },
+      });
+    }
+  }
+
+  /**
    * Starts the browsing subagent `spec` describes, in an engine of its own
    * that shares the main agent's `sessions`, and settles when it finishes: with
    * its typed answer, or with none when it ended without one. Either way the
@@ -7727,7 +7973,9 @@ export class CfHarnessPromptLoop {
       ) => void | Promise<void>;
     },
   ): Promise<BrowsingAgentOutcome> {
-    const schema = "schema" in spec && spec.role !== "finder"
+    const schema = spec.role === "consent-checker"
+      ? consentVerdictSchema(spec.consent, spec.nameable)
+      : "schema" in spec && spec.role !== "finder"
       ? spec.schema
       : VERDICT_SCHEMA;
     const answer = new BrowsingAnswerSlot(schema);
@@ -7748,7 +7996,15 @@ export class CfHarnessPromptLoop {
         need: spec.need,
         schema: spec.schema,
       }
-      : { role: spec.role, sessions, session: spec.session, answer };
+      : {
+        role: spec.role,
+        sessions,
+        session: spec.session,
+        answer,
+        ...("scrolls" in spec && spec.scrolls === true
+          ? { scrolls: true as const }
+          : {}),
+      };
     const profileConfig = getHarnessSubagentProfileConfig(spec.role);
     const site = spec.role === "consent-checker"
       ? spec.site
@@ -7832,7 +8088,10 @@ export class CfHarnessPromptLoop {
       await childLoop.runPrompt({
         systemPrompt: [
           "You are a cf-harness browsing subagent. You start with a fresh context and know nothing of the conversation that started you; your task holds everything you are told.",
-          ...BROWSING_AGENT_GUIDANCE[spec.role],
+          // A reader that may scroll reads as a logged-in agent does.
+          ...BROWSING_AGENT_GUIDANCE[
+            "scrolls" in spec && spec.scrolls === true ? "logged-in" : spec.role
+          ],
         ].join("\n"),
         prompt: "schema" in spec && spec.role !== "finder"
           ? `${spec.question}\n\nThe schema your answer must match:\n${

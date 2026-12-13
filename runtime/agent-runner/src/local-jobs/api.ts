@@ -33,8 +33,12 @@
  *   name or writable access to a readonly grant is `400 beyond_profile`.
  * - `GET /jobs?limit=n` — the newest matching jobs, with optional `caller`
  *   and `profile` filters. `contextKey` and `contextValue` together match a
- *   top-level context string or a string member of its array. Values may be
- *   empty and have at most 4,096 UTF-16 code units; names and cursor ids
+ *   top-level context string or a string member of its array, as given or
+ *   with each payment card number described as the store writes it, so a value
+ *   shaped like a card number also matches the jobs that hold another ending
+ *   in the same four digits: a `context` is shown to models as the person's
+ *   screen, and the store holds it described. Values
+ *   may be empty and have at most 4,096 UTF-16 code units; names and cursor ids
  *   are nonempty and have at most 200. `nextCursor` is the id of the last
  *   returned job when more match, otherwise null; pass it as
  *   `before` with the same filters to continue. New jobs do not shift pages.
@@ -74,6 +78,13 @@
  *   its own: every operation, outstanding or later, ends `session-ended`. It
  *   succeeds for a job with no browser host, or one already detached, and
  *   changes nothing there.
+ *
+ * The API hands out jobs, messages and events as the store holds them, so no
+ * answer holds a payment card number: the store describes each, by words that
+ * show only its last four digits, in every string it writes but those that
+ * hold ids, tokens, digests, codes and labels (`./store.ts`). Only the
+ * browser host's stream carries a number the person wrote, into the field it
+ * is entered in.
  *
  * A schema-less job answers with its final assistant text. The durable event
  * stream includes whole root assistant `text {turn, text, label?}` messages
@@ -688,9 +699,9 @@ const wantsDelivered = async (
 };
 
 /** Helper for the stream, which writes one event as a server-sent event. */
-const sse = (event: LocalJobEvent): string =>
-  `id: ${event.seq}\nevent: ${event.kind}\ndata: ${
-    JSON.stringify({ seq: event.seq, at: event.at, ...event.body })
+const sse = ({ seq, at, kind, body }: LocalJobEvent): string =>
+  `id: ${seq}\nevent: ${kind}\ndata: ${
+    JSON.stringify({ seq, at, ...body })
   }\n\n`;
 
 /** Whether an event ends its job's stream. */
@@ -1017,7 +1028,7 @@ async (request: Request): Promise<Response> => {
       const matches = store.list(limit + 1, of);
       const jobs = matches.slice(0, limit);
       return json(200, {
-        jobs,
+        jobs: jobs,
         nextCursor: matches.length > limit ? jobs[jobs.length - 1].id : null,
       });
     }
@@ -1065,7 +1076,9 @@ async (request: Request): Promise<Response> => {
         return refuse(400, enqueued.refusal.code, enqueued.refusal.error);
       }
       if (enqueued.created) options.kick();
-      return json(enqueued.created ? 201 : 200, { job: enqueued.job });
+      return json(enqueued.created ? 201 : 200, {
+        job: enqueued.job,
+      });
     }
     return refuse(405, "method_not_allowed", "Use GET or POST.");
   }
@@ -1076,14 +1089,15 @@ async (request: Request): Promise<Response> => {
   ) {
     return await acceptMessage(options, id, request);
   }
-  if (store.get(id) === undefined) {
+  const job = store.get(id);
+  if (job === undefined) {
     return refuse(404, "not_found", `No job \`${id}\`.`);
   }
   if (parts.length === 2 && request.method === "GET") {
     const browser = options.browserHost?.(id);
     return json(200, {
       job: {
-        ...store.get(id),
+        ...job,
         ...(browser !== undefined ? { browser: browser.view() } : {}),
       },
     });
@@ -1113,7 +1127,7 @@ async (request: Request): Promise<Response> => {
     parts.length === 3 && parts[2] === "cancel" && request.method === "POST"
   ) {
     options.cancel(id);
-    return json(200, { job: store.get(id) });
+    return json(200, { job: store.get(id) ?? job });
   }
   if (parts.length === 3 && parts[2] === "events" && request.method === "GET") {
     const after = Number(

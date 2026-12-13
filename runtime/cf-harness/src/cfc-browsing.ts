@@ -23,6 +23,7 @@ import {
   type CfcConfClause,
   type CfcObservedConfidentiality,
   clauseAlternatives,
+  clausesEqual,
   type IFCLabel,
 } from "@commonfabric/runner/cfc";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
@@ -52,6 +53,12 @@ export const URL_ADDRESS_CLASS = "url-address";
  * sessions of one browsing scope contact, for the task the words state.
  */
 export const BROWSER_TASK_CLASS = "browser-task";
+
+/**
+ * The resource class of a payment card number the person wrote, scoped to the
+ * consent whose words hold it, which no agent's ceiling admits.
+ */
+export const CARD_NUMBER_CLASS = "card-number";
 
 /** Whose browsing a run does, and in which browsing scope. */
 export interface BrowsingTask {
@@ -132,6 +139,23 @@ export const browsingPromptConfidentiality = (
   task: BrowsingTask,
 ): CfcConfClause => ({
   anyOf: [cfcAtom.user(task.person), browserTaskAtom(task)],
+});
+
+/**
+ * The confidentiality of a payment card number in `person`'s words: theirs,
+ * or, for each consent of `intentIds` whose words hold it, a card number under
+ * that consent.
+ */
+export const cardNumberConfidentiality = (
+  person: string,
+  intentIds: readonly string[],
+): CfcConfClause => ({
+  anyOf: [
+    cfcAtom.user(person),
+    ...intentIds.map((intentId) =>
+      cfcAtom.resource(CARD_NUMBER_CLASS, person, { intentId })
+    ),
+  ],
 });
 
 /**
@@ -359,6 +383,16 @@ export const browsingCeilingAdmits = (
 const isCaveatClause = (clause: CfcConfClause): boolean => {
   const alternatives = clauseAlternatives(clause);
   return alternatives.length > 0 && alternatives.every(isPageCaveat);
+};
+
+/** Adds to `into` each of `clauses` it does not already hold. */
+export const joinClauses = (
+  into: CfcConfClause[],
+  clauses: readonly CfcConfClause[],
+): void => {
+  for (const clause of clauses) {
+    if (!into.some((held) => clausesEqual(held, clause))) into.push(clause);
+  }
 };
 
 /** Whether `atom` is a resource of class `resourceClass`. */

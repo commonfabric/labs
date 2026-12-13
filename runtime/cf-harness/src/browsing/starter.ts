@@ -30,7 +30,6 @@ import {
 import {
   type CfcConfClause,
   clauseAlternatives,
-  clausesEqual,
   type IFCLabel,
 } from "@commonfabric/runner/cfc";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
@@ -42,6 +41,7 @@ import {
   browsingPromptConfidentiality,
   type BrowsingTask,
   isResourceOf,
+  joinClauses,
   RELEASED_TO_SITE_CLASS,
   URL_ADDRESS_CLASS,
   WEB_ACCOUNT_DATA_CLASS,
@@ -51,8 +51,10 @@ import {
   type HarnessTranscriptMessage,
   inspectHarnessTranscriptPairing,
 } from "../contracts/transcript.ts";
+import type { BrowsingConsent, BrowsingConsentVerdict } from "./agents.ts";
 import { personRelease } from "./declassifiers.ts";
 import type { Need } from "./needs.ts";
+import type { RunReadingRun } from "./reading.ts";
 import type { BrowsingSessions } from "./sessions.ts";
 
 /** The longest task text a starter may write. */
@@ -116,22 +118,29 @@ export interface BrowsingStartContext {
   continuation: () => Promise<BrowsingRunRecord | undefined>;
 
   /**
-   * Asks the consent checker `question`, which tells what `told` labels, with
-   * the ceiling of `site`'s checker, and settles with the checker's run when it
-   * answered true.
+   * Asks the consent checker `question`, which shows `consent` and tells what
+   * `told` labels, with the ceiling of `site`'s checker, and settles with its
+   * verdict when it named a consent the run still holds.
    */
   judge: (
+    consent: BrowsingConsent,
     question: string,
     told: readonly CfcConfClause[],
     site: string | null,
     signal?: AbortSignal,
-  ) => Promise<string | undefined>;
+  ) => Promise<BrowsingConsentVerdict | undefined>;
 
   /** Runs `spec`'s main agent as a child, and settles when it ends. */
   runMain: (
     spec: BrowsingRunSpec,
     signal?: AbortSignal,
   ) => Promise<BrowsingRunOutcome>;
+
+  /**
+   * Reads a need's value at the site it names, in a reading run of the job's
+   * browsing scope (CFC BD36), and settles when the run ends.
+   */
+  read: RunReadingRun;
 }
 
 /** What a job's agent may start browsing runs with. */
@@ -307,8 +316,8 @@ export const startReleaseOf = (
     return { rule: "prompt", held: [words], confidentiality: [words] };
   }
   const whole: CfcConfClause[] = [words];
-  join(whole, held);
-  if (givenMore) join(whole, givenMoreConfidentiality(task.person));
+  joinClauses(whole, held);
+  if (givenMore) joinClauses(whole, givenMoreConfidentiality(task.person));
   const scoped = whole.filter(isSiteScoped);
   const released = personRelease(
     whole.filter((clause) => !isSiteScoped(clause)),
@@ -403,14 +412,4 @@ export const continuableRun = (
     ).filter((message) => message.role !== "user" || !message.turnLocal),
     modelContext: cfcModelContext,
   };
-};
-
-/** Helper, which adds to `into` each of `clauses` it does not hold. */
-const join = (
-  into: CfcConfClause[],
-  clauses: readonly CfcConfClause[],
-): void => {
-  for (const clause of clauses) {
-    if (!into.some((held) => clausesEqual(held, clause))) into.push(clause);
-  }
 };

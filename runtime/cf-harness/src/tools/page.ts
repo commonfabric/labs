@@ -125,7 +125,11 @@ export const pageTool: HarnessToolDefinition<
     if (Object.hasOwn(input, "urlPattern")) {
       return refuse("page waits for a ref or a load state, never an address");
     }
-    if (access.role === "reader" && input.action === "scroll") {
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+    if (
+      access.role === "reader" && access.scrolls !== true &&
+      input.action === "scroll"
+    ) {
       return {
         outputId,
         status: "error",

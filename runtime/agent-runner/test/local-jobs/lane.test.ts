@@ -2622,6 +2622,72 @@ describe("local-jobs/lane", () => {
         await reached(store, id, "cancelled");
       });
 
+      it("hands the run the person's task, instructions, grant words and message words as written while the job runs, which the store holds described", async () => {
+        const card = "4111 1111 1111 1111";
+        const described =
+          "[the payment card number the person wrote, ending 1111]";
+        const { store, lane, nextRun, enqueue } = laneWith({
+          profiles: BROWSING,
+        });
+        await lane.start();
+        const id = enqueue("a", {
+          ...DECLARED,
+          task: `buy socks with ${card}`,
+          instructions: `the person said: ${card}`,
+          context: {
+            ...CONSENT,
+            standingGrants: [{ want: "want-1", text: `pay with ${card}` }],
+          },
+        });
+        const run = await nextRun(0);
+        store.acceptMessage(id, {
+          caller: "cfs:weaver",
+          idempotencyKey: "m",
+          message: `use ${card}`,
+        });
+        const taken = JSON.stringify(await run.options.takeMessages!(1));
+
+        expect(run.spec.task).toContain(`buy socks with ${card}`);
+        expect(run.spec.instructions).toContain(`the person said: ${card}`);
+        expect(run.options.browsing?.standingGrants).toEqual([
+          { want: "want-1", text: `pay with ${card}` },
+        ]);
+        expect(taken).toContain(`use ${card}`);
+        expect(store.get(id)?.request).toMatchObject({
+          task: `buy socks with ${described}`,
+          instructions: `the person said: ${described}`,
+          context: {
+            standingGrants: [{ want: "want-1", text: `pay with ${described}` }],
+          },
+        });
+        run.settle({ outcome: "cancelled" });
+        await reached(store, id, "cancelled");
+      });
+
+      it("tells the run that its host keeps the scopes reading runs need exactly when the host declared them", async () => {
+        const { store, lane, nextRun, enqueue } = laneWith({
+          profiles: BROWSING,
+        });
+        await lane.start();
+        for (
+          const [index, [browserHost, scopes]] of ([
+            [{ sessions: true, scopes: true }, true],
+            [{ sessions: true }, false],
+            [{ sessions: true, scopes: "yes" }, false],
+          ] as const satisfies readonly (readonly [
+            Record<string, unknown>,
+            boolean,
+          ])[]).entries()
+        ) {
+          const id = enqueue(`job-${index}`, { ...DECLARED, browserHost });
+          const run = await nextRun(index);
+
+          expect(run.options.browsing?.readingScopes).toBe(scopes);
+          run.settle({ outcome: "cancelled" });
+          await reached(store, id, "cancelled");
+        }
+      });
+
       it("ends the standing grant, and the browsing scope, of a running job when the command host says they end, and of no other job", async () => {
         const { store, lane, nextRun, enqueue } = laneWith({
           profiles: BROWSING,

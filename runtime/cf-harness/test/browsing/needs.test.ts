@@ -35,8 +35,11 @@ import {
 const PERSON = "did:key:zPerson";
 const TASK = { person: PERSON, browsingScope: "scope-1" };
 const OWNER = { type: CFC_ATOM_TYPE.User, subject: PERSON };
-const OTHER = { type: CFC_ATOM_TYPE.User, subject: "did:key:zSomeoneElse" };
+const OTHER_PERSON = "did:key:zSomeoneElse";
+const OTHER = { type: CFC_ATOM_TYPE.User, subject: OTHER_PERSON };
 const CLINIC = "https://clinic.example";
+const SHOP = "https://shop.example";
+const BENEFITS = "https://benefits.example";
 const CONNECTOR_CAVEAT = {
   type: CFC_ATOM_TYPE.Caveat,
   kind: CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
@@ -619,7 +622,7 @@ describe("releaseNeedToTask()", () => {
     expect(releaseNeedToTask(release({ basis: undefined }))).toBeUndefined();
   });
 
-  it("releases nothing read in a signed-in session", () => {
+  it("releases nothing read in a signed-in session for a need that names no site to read it at", () => {
     const account: CfcConfClause = {
       anyOf: [OWNER, webAccountDataAtom(PERSON, CLINIC)],
     };
@@ -704,16 +707,47 @@ describe("releaseNeedToTask()", () => {
     ).toEqual([{ anyOf: [OWNER, OTHER, browserTaskAtom(TASK)] }]);
   });
 
-  it("releases nothing for a need whose value is read at a site, and releases one a search finds or a starter supplies", () => {
-    expect(releaseNeedToTask(release({ need: { ...OFFICE } }))).toBeDefined();
-    expect(
-      releaseNeedToTask(release({ need: { ...OFFICE, from: "ref-1" } })),
-    ).toBeDefined();
-    expect(
-      releaseNeedToTask(
-        release({ need: { ...OFFICE, at: { site: CLINIC } } }),
-      ),
-    ).toBeUndefined();
+  describe("a need read at a site", () => {
+    const AT: Need = { ...OFFICE, at: { site: CLINIC } };
+    const read: CfcConfClause[] = [
+      { anyOf: [OWNER, webAccountDataAtom(PERSON, CLINIC)] },
+      CONNECTOR_CAVEAT,
+    ];
+
+    it("releases to the task the site's account data, beside the person and the site, with the need in its evidence", () => {
+      const released = releaseNeedToTask(
+        release({ need: AT, confidentiality: read }),
+      );
+
+      expect(released?.confidentiality).toEqual([
+        {
+          anyOf: [
+            OWNER,
+            webAccountDataAtom(PERSON, CLINIC),
+            browserTaskAtom(TASK),
+          ],
+        },
+        CONNECTOR_CAVEAT,
+      ]);
+      expect(released?.integrity[0]).toMatchObject({
+        type: NEED_RELEASED,
+        need: AT,
+      });
+    });
+
+    it("releases nothing that holds another site's account data, or a clause the person cannot add to", () => {
+      for (
+        const confidentiality of [
+          [{ anyOf: [OWNER, webAccountDataAtom(PERSON, SHOP)] }],
+          [...read, { anyOf: [OWNER, webAccountDataAtom(PERSON, SHOP)] }],
+          [{ anyOf: [OWNER, webAccountDataAtom(OTHER_PERSON, CLINIC)] }],
+          [...read, OTHER],
+        ] satisfies CfcConfClause[][]
+      ) {
+        expect(releaseNeedToTask(release({ need: AT, confidentiality })))
+          .toBeUndefined();
+      }
+    });
   });
 
   it("releases nothing to the task for a need that names a site", () => {
@@ -746,7 +780,7 @@ describe("releaseNeedToSite()", () => {
     intentId: "intent-1",
   };
 
-  it("releases nothing read in a signed-in session", () => {
+  it("releases nothing read in a signed-in session for a need that names no site to read it at", () => {
     const account: CfcConfClause = {
       anyOf: [OWNER, webAccountDataAtom(PERSON, CLINIC)],
     };
@@ -778,17 +812,42 @@ describe("releaseNeedToSite()", () => {
     });
   });
 
-  it("releases nothing to a site for a need whose value is read at a site, and releases one a starter supplies", () => {
+  it("releases to one site what was read at another that its need names, beside the person, by the stated-need declassifier", () => {
+    const account: CfcConfClause = {
+      anyOf: [OWNER, webAccountDataAtom(PERSON, BENEFITS)],
+    };
+    const released = releaseNeedToSite({
+      ...release,
+      need: { ...NUMBER, at: { site: BENEFITS } },
+      confidentiality: [account, CONNECTOR_CAVEAT],
+    });
+
+    expect(released?.confidentiality).toEqual([
+      {
+        anyOf: [
+          OWNER,
+          webAccountDataAtom(PERSON, BENEFITS),
+          releasedToSiteAtom(PERSON, CLINIC),
+        ],
+      },
+      CONNECTOR_CAVEAT,
+    ]);
+    expect(released?.integrity[0]).toMatchObject({
+      declassifier: "stated-need",
+      site: CLINIC,
+    });
+    // What was read at a site the need does not name goes nowhere.
     expect(
       releaseNeedToSite({
         ...release,
-        need: { ...release.need, at: { site: CLINIC } },
+        need: { ...NUMBER, at: { site: CLINIC } },
+        confidentiality: [account],
       }),
     ).toBeUndefined();
     expect(
       releaseNeedToSite({
         ...release,
-        need: { ...release.need, from: "ref-1" },
+        need: { ...NUMBER, from: "ref-1" },
       }),
     ).toBeDefined();
   });

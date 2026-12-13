@@ -21,6 +21,10 @@
  *   code copies, and gives what the task needs of the person's as needs whose
  *   values it supplies (BD31's `from`).
  * - The start, its task text, its needs and its basis are recorded.
+ * - A need may name a site, `at`, whose signed-in session shows its value
+ *   (BD36). A reading run reads it there before the run starts, on the
+ *   start's basis, where the starter's context passes the label test for
+ *   that site; the main agent is given it by reference whatever its form.
  *
  * The run's answer is the main agent's answer to the person. The agent passes
  * it on whole: a passage reference in it resolves only for the person's
@@ -28,6 +32,7 @@
  */
 
 import type { JSONSchema } from "@commonfabric/api";
+import { cfcAtom } from "@commonfabric/api/cfc";
 import {
   type CfcConfClause,
   clausesEqual,
@@ -37,6 +42,7 @@ import { isObjectNotArray } from "@commonfabric/js-values/types";
 
 import { startConsentQuestion } from "../browsing/agents.ts";
 import { cardNumbersIn, replaceCardNumbers } from "../browsing/card-numbers.ts";
+import { caveatsAlone, personRelease } from "../browsing/declassifiers.ts";
 import {
   CARD_NUMBER_REMOVED,
   digestOfValue,
@@ -47,8 +53,10 @@ import {
   type NeedBasis,
   needBasisOf,
   needConsented,
+  needDecided,
   needReleased,
   type NeedSchema,
+  NONE_DIGEST,
   parseNeed,
   releaseNeedToSite,
   releaseNeedToTask,
@@ -56,6 +64,7 @@ import {
   validateNeedValue,
   withoutCardNumbers,
 } from "../browsing/needs.ts";
+import type { ReadingRunOutcome } from "../browsing/reading.ts";
 import {
   BROWSING_CONSENT_ENDED,
   BROWSING_GRANT_ENDED,
@@ -67,8 +76,11 @@ import {
   startReleaseOf,
 } from "../browsing/starter.ts";
 import {
+  browserTaskAtom,
   browsingHoldsMaterialRisk,
   browsingInertLabel,
+  joinClauses,
+  releasedToSiteAtom,
 } from "../cfc-browsing.ts";
 import type { BrowsingStartReceipt } from "../contracts/browsing-receipt.ts";
 import type { HarnessToolDefinition } from "./types.ts";
@@ -83,6 +95,9 @@ export interface StartBrowsingNeedInput {
 
   /** The value, as the starter found it, at the need's level. */
   value?: unknown;
+
+  /** In place of `value`: the site whose signed-in session shows it. */
+  at?: unknown;
 }
 
 /** What a `start_browsing` call carries. */
@@ -145,8 +160,13 @@ const NEED_SCHEMA: JSONSchema = {
       description:
         "The value you found, at the need's level and in its schema's form.",
     },
+    at: {
+      type: "string",
+      description:
+        "In place of value, where the value is in the person's account at a site and not in what you found: that https site, such as https://benefits.example. A run of its own reads it there, signed in as the person, before the browsing run starts, and the site learns what you ask for.",
+    },
   },
-  required: ["what", "level", "schema", "why", "to", "value"],
+  required: ["what", "level", "schema", "why", "to"],
   additionalProperties: false,
 };
 
@@ -215,8 +235,8 @@ export const startBrowsingTool: HarnessToolDefinition<
     const { sessions } = starter;
     const { task, consent } = sessions;
     // A start rests on the consent the run holds as it is asked for, so a
-    // standing grant among it that ends before the start starts nothing.
-    const grant = sessions.standingGrantEnds;
+    // standing grant it may rest on that ends before the start starts nothing.
+    let grant = sessions.standingGrantEnds;
     const grantEnded = () => grant?.aborted === true;
     if (!sessions.consented) {
       return fail("refused", BROWSING_CONSENT_ENDED);
@@ -248,8 +268,14 @@ export const startBrowsingTool: HarnessToolDefinition<
     }
     const needs: { need: Need; schema: NeedSchema; value: unknown }[] = [];
     for (const each of stated) {
-      if (!isObjectNotArray(each) || !Object.hasOwn(each, "value")) {
-        return fail("invalid_input", "each need gives its value");
+      if (
+        !isObjectNotArray(each) ||
+        Object.hasOwn(each, "value") === Object.hasOwn(each, "at")
+      ) {
+        return fail(
+          "invalid_input",
+          "each need gives its value, or the site to read it at",
+        );
       }
       // A card number in words the starter wrote reaches no record or agent.
       const words = (text: unknown) =>
@@ -262,7 +288,9 @@ export const startBrowsingTool: HarnessToolDefinition<
         to: each.to,
         // The need names the value it was given by its digest, which binds
         // the release's evidence to it.
-        from: `value-${digestOfValue(each.value)}`,
+        ...(Object.hasOwn(each, "at")
+          ? { at: { site: each.at } }
+          : { from: `value-${digestOfValue(each.value)}` }),
       });
       if (parsed.error !== undefined) {
         return fail("invalid_input", parsed.error);
@@ -344,10 +372,11 @@ export const startBrowsingTool: HarnessToolDefinition<
           "there is no earlier browsing run of this conversation to go on from",
         );
       }
-      // A start, and each value released for it, made while the run holds a
-      // standing grant may rest on it, and so ends with it.
+      // A start, and each value released for it, rests on the consent the
+      // consent checker names. One that no checker judged, made while the run
+      // holds a standing grant, may rest on the grant, and so ends with it.
       const [standing] = consent.standingGrants;
-      const intentId = standing !== undefined
+      let intentId = standing !== undefined
         ? `want:${standing.want}`
         : consent.intents[consent.intents.length - 1].authorizedBy;
       // The start, and each need, rests on what the starter holds, or on one
@@ -357,7 +386,8 @@ export const startBrowsingTool: HarnessToolDefinition<
         : needBasisOf(release.held);
       let assessor: string | undefined;
       if (basis === undefined) {
-        assessor = await start.judge(
+        const verdict = await start.judge(
+          consent,
           // The needs' schemas, too, are the starter's words. A run gone on
           // from is given the latest request alone, which is judged as the
           // task text beside the others.
@@ -370,6 +400,12 @@ export const startBrowsingTool: HarnessToolDefinition<
           confinedSite(release.confidentiality) ?? null,
           context.signal,
         );
+        // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+        if (verdict !== undefined) {
+          assessor = verdict.assessor;
+          intentId = verdict.consent.intentId;
+          if (!verdict.consent.grant) grant = undefined;
+        }
         if (assessor === undefined) {
           await record("refused", "none");
           return fail(
@@ -397,7 +433,11 @@ export const startBrowsingTool: HarnessToolDefinition<
       const outcomes: ("released" | "none")[] = [];
       const released: { what?: string; value: unknown }[] = [];
       const label = [...release.confidentiality];
-      for (const { need, schema, value: candidate } of needs) {
+      // What the starter learns of each need read at a site, whether a value
+      // was released, carries what its reading run observed.
+      const told: CfcConfClause[] = [];
+      for (const each of needs) {
+        const { need, schema } = each;
         const site = need.to === "task" ? null : need.to.site;
         const needBasis = basis === "uninfluenced" || assessor === undefined
           ? basis
@@ -419,7 +459,95 @@ export const startBrowsingTool: HarnessToolDefinition<
           outcomes.push("none");
           continue;
         }
-        const checked = validateNeedValue(schema, candidate);
+        // A need read at a site has its candidate from a reading run there,
+        // which a starter that holds a clause scoped to one site starts none
+        // of, since its text goes to that site.
+        let candidate = each.value;
+        let author = context.runId;
+        let read: readonly CfcConfClause[] = confidentiality;
+        let observed: CfcConfClause[] | undefined;
+        if (need.at !== undefined) {
+          const at = need.at.site;
+          const taskLabel = scoped ? undefined : personRelease(
+            release.held,
+            task.person,
+            releasedToSiteAtom(task.person, at),
+          ) ??
+            (release.held.every(caveatsAlone) ? [...release.held] : undefined);
+          const reads = taskLabel !== undefined && sessions.readsInScopes &&
+            !grantEnded();
+          let reading: ReadingRunOutcome | undefined;
+          try {
+            reading = reads
+              ? await start.read({
+                need: { ...need, at: { site: at } },
+                schema,
+                taskLabel,
+                evidence: needDecided(at, intentId, digestOfValue(need)),
+                intentId,
+              }, context.signal)
+              : undefined;
+          } catch (error) {
+            // A reading run that threw comes to no outcome, and so is not
+            // counted.
+            if (site === null) sessions.releaseTaskNeed();
+            throw error;
+          }
+          if (reading === undefined) {
+            if (site === null) sessions.releaseTaskNeed();
+            await sessions.receipt({
+              type: "need",
+              at: new Date().toISOString(),
+              run: context.runId,
+              need,
+              outcome: "refused",
+              reason: !sessions.readsInScopes
+                ? "reading-unavailable"
+                : taskLabel === undefined
+                ? "label"
+                : "consent-ended",
+              label: { confidentiality: [...release.confidentiality] },
+            });
+            outcomes.push("none");
+            continue;
+          }
+          const whole = [cfcAtom.user(task.person), ...reading.observed];
+          observed = personRelease(
+            whole,
+            task.person,
+            site === null
+              ? browserTaskAtom(task)
+              : releasedToSiteAtom(task.person, site),
+          ) ?? whole;
+          joinClauses(told, observed);
+          // A reading run that failed read nothing that answers the need,
+          // which then has no outcome: it is not counted, and nothing is held
+          // for its site.
+          if (reading.status === "failed") {
+            if (site === null) sessions.releaseTaskNeed();
+            await sessions.receipt({
+              type: "need",
+              at: new Date().toISOString(),
+              run: context.runId,
+              need,
+              outcome: "failed",
+              reason: "search-failed",
+              label: { confidentiality: [...release.confidentiality] },
+            });
+            outcomes.push("none");
+            continue;
+          }
+          if (reading.status === "found") {
+            candidate = reading.value;
+            author = reading.author;
+            read = reading.confidentiality;
+          } else {
+            candidate = undefined;
+          }
+        }
+        const checked = need.at !== undefined && candidate === undefined
+          ? { error: "none was found" }
+          : validateNeedValue(schema, candidate);
         // Nothing released to the task holds a payment card number: one in a
         // string is replaced by words, and a value that holds one otherwise
         // is not released (CFC §13.13.19.15). A value for one site goes
@@ -435,7 +563,7 @@ export const startBrowsingTool: HarnessToolDefinition<
           : generalizeToLevel(
             candidateValue,
             need.level,
-            context.runId,
+            author,
             checked.value,
           );
         const decided = generalized === undefined
@@ -445,7 +573,7 @@ export const startBrowsingTool: HarnessToolDefinition<
             need,
             value: generalized.value,
             generalized: generalized.evidence,
-            confidentiality,
+            confidentiality: read,
             task,
             intentId,
             basis: needBasis,
@@ -455,7 +583,7 @@ export const startBrowsingTool: HarnessToolDefinition<
             need,
             value: generalized.value,
             generalized: generalized.evidence,
-            confidentiality,
+            confidentiality: read,
             person: task.person,
             intentId,
           });
@@ -475,7 +603,22 @@ export const startBrowsingTool: HarnessToolDefinition<
           },
         });
         outcomes.push(decided === undefined ? "none" : "released");
-        if (decided === undefined) continue;
+        // The outcome of a need read at a site reaches the main agent as a
+        // value would: with the task's text, or with a session at its site.
+        if (observed !== undefined && site === null) {
+          joinClauses(label, observed);
+        }
+        if (decided === undefined) {
+          if (observed !== undefined && site !== null) {
+            sessions.holdForSite(site, {
+              ...(described ? { what: need.what } : {}),
+              value: null,
+              confidentiality: observed,
+              integrity: [{ ...needDecided(site, intentId, NONE_DIGEST) }],
+            });
+          }
+          continue;
+        }
         const valueOf = (text: string) =>
           sessions.mintRef({
             kind: "value",
@@ -487,12 +630,14 @@ export const startBrowsingTool: HarnessToolDefinition<
             confidentiality: decided.confidentiality,
             release: { site, by: STATED_NEED, intentId },
           });
-        // A value released to one site is entered there blind.
+        // A value released to one site is entered there blind, and one a
+        // page wrote is read by no main agent.
+        // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
         const shown = heldNeedValue(
           schema,
           decided.value,
           valueOf,
-          site !== null,
+          site !== null || need.at !== undefined,
         );
         const what = described ? { what: need.what } : {};
         // A value for a site the main agent already has a locked-down session
@@ -504,12 +649,14 @@ export const startBrowsingTool: HarnessToolDefinition<
           )
         ) {
           released.push({ ...what, value: shown });
-          join(label, decided.confidentiality);
+          joinClauses(label, decided.confidentiality);
         } else {
+          const held = [...decided.confidentiality];
+          joinClauses(held, observed ?? []);
           sessions.holdForSite(site, {
             ...what,
             value: shown,
-            confidentiality: decided.confidentiality,
+            confidentiality: held,
             integrity: decided.integrity.map((atom) => ({ ...atom })),
           });
         }
@@ -552,7 +699,16 @@ export const startBrowsingTool: HarnessToolDefinition<
         ...(outcome.answer !== undefined ? { answer: outcome.answer } : {}),
         ...(outcomes.length > 0 ? { needs: outcomes } : {}),
         cfc: {
-          observedLabel: { confidentiality: [...outcome.confidentiality] },
+          observedLabel: {
+            confidentiality: [
+              ...outcome.confidentiality,
+              ...told.filter((clause) =>
+                !outcome.confidentiality.some((held) =>
+                  clausesEqual(held, clause)
+                )
+              ),
+            ],
+          },
         },
       };
     } finally {
@@ -572,13 +728,3 @@ const holdsCardNumber = (value: unknown): boolean =>
 /** `text` with each payment card number in it replaced by words. */
 const withoutCardNumbersIn = (text: string): string =>
   replaceCardNumbers(text, () => CARD_NUMBER_REMOVED);
-
-/** Helper, which adds to `into` each of `clauses` it does not hold. */
-const join = (
-  into: CfcConfClause[],
-  clauses: readonly CfcConfClause[],
-): void => {
-  for (const clause of clauses) {
-    if (!into.some((held) => clausesEqual(held, clause))) into.push(clause);
-  }
-};

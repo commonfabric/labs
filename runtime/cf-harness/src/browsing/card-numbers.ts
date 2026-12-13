@@ -14,8 +14,19 @@ const DIGIT = "[0-9\\uff10-\\uff19]";
  */
 const SEPARATOR = "[\\s\\u200b-\\u200d\\u2060./\\u2010-\\u2015\\u2212-]+";
 
+/**
+ * What may not stand just before or after a run: an ASCII letter or digit, or
+ * a fullwidth digit. So the digits inside an identifier or a hexadecimal
+ * digest are never taken for a run, while a number written against Chinese,
+ * Japanese or Korean words, which put no space around it, still is.
+ */
+const NOT_BESIDE = "[0-9A-Za-z\\uff10-\\uff19]";
+
 /** A run of digits in groups, as a card number is written. */
-const DIGIT_RUN = new RegExp(`${DIGIT}+(?:${SEPARATOR}${DIGIT}+)*`, "g");
+const DIGIT_RUN = new RegExp(
+  `(?<!${NOT_BESIDE})${DIGIT}+(?:${SEPARATOR}${DIGIT}+)*(?!${NOT_BESIDE})`,
+  "g",
+);
 
 /** One group of a run's digits, with the separator after it, if any. */
 const GROUP = new RegExp(`(${DIGIT}+)(${SEPARATOR})?`, "g");
@@ -115,6 +126,33 @@ const separatorKind = (separator: string): string => {
     ? "-"
     : mark;
 };
+
+/** Words that name a payment card number by its last four digits alone. */
+export const describeCardNumber = (digits: string): string =>
+  `the payment card number the person wrote, ending ${digits.slice(-4)}`;
+
+/**
+ * `text` as a copy of the person's words that a model may later read is
+ * stored: each payment card number in it replaced by its
+ * {@link describeCardNumber description}, in brackets, which names no handle,
+ * since nothing but the run that minted one resolves it.
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+export const describeCardNumbers = (text: string): string =>
+  replaceCardNumbers(text, (digits) => `[${describeCardNumber(digits)}]`);
+
+/**
+ * `value` as indented JSON, with each payment card number described in every
+ * string it holds ({@link describeCardNumbers}), for a file that may outlive
+ * the run: the run's models read the words as given, and its files hold no
+ * number.
+ */
+export const cardNumbersDescribedJson = (value: unknown): string =>
+  JSON.stringify(
+    value,
+    (_key, held) => typeof held === "string" ? describeCardNumbers(held) : held,
+    2,
+  );
 
 /**
  * `text` with each payment card number in it replaced by what `replace`

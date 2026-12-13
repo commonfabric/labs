@@ -14,11 +14,13 @@ import {
   BrowsingAnswerSlot,
   mainBrowsingAccess,
 } from "../../src/browsing/access.ts";
-import type {
-  BrowsingAgentSpec,
-  RunBrowsingAgent,
+import {
+  type BrowsingAgentSpec,
+  consentChoicesOf,
+  type RunBrowsingAgent,
 } from "../../src/browsing/agents.ts";
 import { parseNeed } from "../../src/browsing/needs.ts";
+import { ReadingSlot } from "../../src/browsing/reading.ts";
 import { MemoryScopeRecord } from "../../src/browsing/scope-record.ts";
 import {
   BrowsingSessions,
@@ -197,7 +199,7 @@ describe("browsing tools", () => {
       value: spec.role === "checker"
         ? spec.checker === "goal"
         : spec.role === "consent-checker"
-        ? true
+        ? consentChoicesOf(spec.consent)[0].name
         : 7,
       confidentiality: [],
     });
@@ -506,6 +508,25 @@ describe("browsing tools", () => {
 
       expect(scrolled).toMatchObject({ status: "ok" });
       expect(reader).toMatchObject({ status: "error", code: "not_allowed" });
+      expect(host.actionsOn(shop)).toEqual(["session-open", "scroll"]);
+    });
+
+    it("lets a reading run's reader scroll, whose only released value is its need's text", async () => {
+      const shop = await open("locked-down", `${SHOP}/`);
+      const reader: BrowsingAccess = {
+        role: "reader",
+        sessions,
+        session: shop,
+        answer: new BrowsingAnswerSlot({ type: "boolean" }),
+        scrolls: true,
+      };
+
+      const scrolled = (await engineFor(reader).invokeBuiltinTool("page", {
+        action: "scroll",
+        direction: "down",
+      })).output;
+
+      expect(scrolled).toMatchObject({ status: "ok" });
       expect(host.actionsOn(shop)).toEqual(["session-open", "scroll"]);
     });
 
@@ -1014,6 +1035,37 @@ describe("browsing tools", () => {
   });
 
   describe("browser_sessions", () => {
+    it("opens and closes no session for a reading run, which uses the one the harness opened, and lists it", async () => {
+      const shop = await open("locked-down", `${SHOP}/`);
+      const engine = engineFor({
+        role: "main",
+        sessions,
+        reading: new ReadingSlot(SHOP, []),
+      });
+
+      const opened = (await engine.invokeBuiltinTool("browser_sessions", {
+        action: "open",
+        kind: "locked-down",
+        url: `${SHOP}/account`,
+        purpose: "read the person's account",
+      })).output;
+      const closed = (await engine.invokeBuiltinTool("browser_sessions", {
+        action: "close",
+        session: shop,
+      })).output;
+      const listed = (await engine.invokeBuiltinTool("browser_sessions", {
+        action: "list",
+      })).output;
+
+      expect(opened).toMatchObject({ status: "error", code: "not_allowed" });
+      expect(closed).toMatchObject({ status: "error", code: "not_allowed" });
+      expect(listed).toMatchObject({
+        status: "ok",
+        sessions: [{ name: shop }],
+      });
+      expect(host.actionsOn(shop)).toEqual(["session-open"]);
+    });
+
     it("opens, lists, and closes sessions, telling the main agent nothing of a page, and labels an opening by its first load and a list by what decided which sessions there are", async () => {
       const news = caveats("https://news.example");
       const engine = engineFor(main(), { holding: news });
@@ -2583,6 +2635,17 @@ describe("browsing tools", () => {
       expect(byGrant?.sessions.holdsConsent("want:w")).toBe(true);
     });
 
+    it("lets a run read in minted scopes only where its host declared them", () => {
+      const inputs = { authorizedBy: "intent-1", person: PERSON };
+
+      expect(
+        mainBrowsingAccess(host, { ...inputs, readingScopes: true }, "buy")
+          ?.sessions.readsInScopes,
+      ).toBe(true);
+      expect(mainBrowsingAccess(host, inputs, "buy")?.sessions.readsInScopes)
+        .toBe(false);
+    });
+
     it("gives no other run any", () => {
       const inputs = {
         authorizedBy: "intent-1",
@@ -2607,6 +2670,73 @@ describe("browsing tools", () => {
     it("cannot be made without the person's consent", () => {
       expect(() => scope({ consent: { intents: [], standingGrants: [] } }))
         .toThrow("without the person's consent");
+    });
+
+    it("keeps a reading run's sessions in the scope minted for it, apart from the run's own", async () => {
+      const own = await open("locked-down", `${SHOP}/`);
+      const reading = sessions.readingScope("reading-1");
+      const read = await open("locked-down", `${SHOP}/account`, reading);
+
+      expect(host.requestsIn("reading-1").map((request) => request.session))
+        .toEqual([read]);
+      expect(reading.session(own)).toBeUndefined();
+      expect(sessions.session(read)).toBeUndefined();
+      expect(reading.task.browsingScope).toBe("reading-1");
+      expect(reading.consent).toEqual(sessions.consent);
+      expect(() => sessions.readingScope("scope-2")).toThrow(
+        "not a browsing scope the harness mints",
+      );
+    });
+
+    it("closes every session of a reading run's scope once the consent it rested on has ended, and leaves the run's own open", async () => {
+      const grantEnds = new AbortController();
+      sessions = scope({
+        consent: { intents: [], standingGrants: [{ want: "w", text: "t" }] },
+        standingGrantEnds: grantEnds.signal,
+      });
+      const own = await open("locked-down", `${SHOP}/`);
+      const reading = sessions.readingScope("reading-1");
+      const first = await open("locked-down", `${SHOP}/a`, reading);
+      const second = await open("locked-down", `${SHOP}/b`, reading);
+      grantEnds.abort();
+
+      await reading.closeAll();
+
+      expect(host.sessionsIn("reading-1")).toEqual([]);
+      expect(host.actionsOn(first)).toEqual(["session-open", "session-close"]);
+      expect(host.actionsOn(second)).toEqual(["session-open", "session-close"]);
+      expect(reading.sessions).toEqual([]);
+      expect(host.actionsOn(own)).toEqual(["session-open"]);
+    });
+
+    it("closes a session of a reading run's scope that the host opened after the run stopped waiting for it", async () => {
+      // The host opens the session, and the run stops before the answer
+      // reaches it.
+      const stopped = new AbortController();
+      const reading = new BrowsingSessions({
+        perform: async (request, signal) => {
+          const result = await host.perform(request, signal);
+          if (request.operation.action === "session-open") stopped.abort();
+          signal?.throwIfAborted();
+          return result;
+        },
+      }, { person: PERSON, consent: CONSENT }).readingScope("reading-1");
+      const name = reading.newSessionName("locked-down");
+      await expect(
+        reading.perform(name, {
+          action: "session-open",
+          kind: "locked-down",
+          url: `${SHOP}/`,
+        }, stopped.signal),
+      ).rejects.toThrow();
+      expect(reading.session(name)).toBeUndefined();
+      expect(host.sessionsIn("reading-1")).toEqual([name]);
+
+      await reading.closeAll();
+      await reading.closeAll();
+
+      expect(host.sessionsIn("reading-1")).toEqual([]);
+      expect(host.actionsOn(name)).toEqual(["session-open", "session-close"]);
     });
 
     it("refuses to name a new session as one the scope already has", async () => {

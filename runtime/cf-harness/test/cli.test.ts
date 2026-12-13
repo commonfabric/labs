@@ -3317,6 +3317,67 @@ test("runCfHarnessCli gives a job that may browse its prompt and instructions wi
   expect(ordinary.given?.systemPrompt ?? "").toContain(EARLIER);
 });
 
+test("runCfHarnessCli gives the model of a job that may browse the person's screen with each payment card number described, and an ordinary job's the screen as written", async () => {
+  const browserHost: HarnessBrowserHost = {
+    perform: () =>
+      Promise.resolve({ status: "session-ended", message: "never used" }),
+  };
+  const run = async (browses: boolean) => {
+    const { io } = createIoBuffers();
+    let given: RunHarnessPromptOptions | undefined;
+    await runCfHarnessCli(
+      [
+        "--model-provider",
+        "openai-compatible-gateway",
+        "--workspace",
+        "/tmp/project",
+        "--prompt",
+        "Buy socks on amazon.com with 4111 1111 1111 1111",
+        "--prompt-slot-role",
+        "direct-command",
+        "--model",
+        "gpt-5.4",
+      ],
+      {
+        io,
+        env: { CF_HARNESS_API_KEY: "test-key" },
+        quotedContext: { form: ["card 4111 1111 1111 1111", "size 10"] },
+        ...(browses
+          ? {
+            browserHost,
+            browsing: { authorizedBy: "intent-1", person: "did:key:zPerson" },
+          }
+          : {}),
+        createPromptLoop: () => ({
+          runPrompt: (options) => {
+            given = options;
+            return Promise.reject(new Error("the loop stops here"));
+          },
+          runTranscript: () =>
+            Promise.reject(new Error("unexpected resume path")),
+        }),
+      },
+    );
+    return given?.turnContextMessage;
+  };
+
+  expect(await run(true)).toBe(
+    JSON.stringify({
+      quotedContext: {
+        form: [
+          "card [the payment card number the person wrote, ending 1111, which this run cannot enter]",
+          "size 10",
+        ],
+      },
+    }),
+  );
+  expect(await run(false)).toBe(
+    JSON.stringify({
+      quotedContext: { form: ["card 4111 1111 1111 1111", "size 10"] },
+    }),
+  );
+});
+
 test("runCfHarnessCli starts a job that may browse when it is handed a screen snapshot, as one given more than the person's words", async () => {
   const browserHost: HarnessBrowserHost = {
     perform: () =>

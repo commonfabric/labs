@@ -2,7 +2,9 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
 
 import {
+  cardNumbersDescribedJson,
   cardNumbersIn,
+  describeCardNumbers,
   replaceCardNumbers,
 } from "../../src/browsing/card-numbers.ts";
 
@@ -88,6 +90,61 @@ describe("card-numbers", () => {
         expect([written, cardNumbersIn(written)]).toEqual([written, []]);
       }
     });
+
+    it("returns nothing for digits with a letter or digit just before or after them, as in a digest, and a card number with neither", () => {
+      // The SHA-256 digest of "receipt 1443" holds 41510699825715689, which
+      // passes the Luhn check, between the letters f and a.
+
+      const digest =
+        "c3735d86f55b599c3e1979c95b6a622f41510699825715689aaef8455fbc0daa";
+
+      expect(cardNumbersIn(digest)).toEqual([]);
+      expect(cardNumbersIn("id x4111111111111111 or 4111111111111111z"))
+        .toEqual([]);
+      expect(cardNumbersIn("f 41510699825715689 a")).toEqual([{
+        digits: "41510699825715689",
+        start: 2,
+        end: 19,
+      }]);
+    });
+
+    it("returns a number written against Chinese, Japanese or Korean words, in ASCII or fullwidth digits", () => {
+      expect(
+        [
+          "卡号4111111111111111",
+          "番号４１１１１１１１１１１１１１１１",
+          "카드번호 4111111111111111로",
+          "カード4111 1111 1111 1111で払って",
+        ].map((written) => cardNumbersIn(written)),
+      ).toEqual([
+        [{ digits: "4111111111111111", start: 2, end: 18 }],
+        [{ digits: "4111111111111111", start: 2, end: 18 }],
+        [{ digits: "4111111111111111", start: 5, end: 21 }],
+        [{ digits: "4111111111111111", start: 3, end: 22 }],
+      ]);
+    });
+  });
+
+  describe("cardNumbersDescribedJson()", () => {
+    it("returns indented JSON with each card number described in every string at any depth, and keys, other values and other numbers as they are", () => {
+      const value = {
+        "4111111111111111": [{ text: "pay with 4111 1111 1111 1111" }],
+        turn: 4111111111111111,
+        order: "order 1234 5678",
+      };
+
+      expect(JSON.parse(cardNumbersDescribedJson(value))).toEqual({
+        "4111111111111111": [{
+          text:
+            "pay with [the payment card number the person wrote, ending 1111]",
+        }],
+        turn: 4111111111111111,
+        order: "order 1234 5678",
+      });
+      expect(cardNumbersDescribedJson({ order: "a" })).toBe(
+        '{\n  "order": "a"\n}',
+      );
+    });
   });
 
   describe("replaceCardNumbers()", () => {
@@ -100,6 +157,22 @@ describe("card-numbers", () => {
       ).toBe("use <1111> or <4444>, exp 12/29");
       expect(replaceCardNumbers("buy 2 pairs, size 10", () => "<card>"))
         .toBe("buy 2 pairs, size 10");
+    });
+  });
+
+  describe("describeCardNumbers()", () => {
+    it("replaces each card number by words that show only its last four digits, and leaves other numbers and its own words as they are", () => {
+      const described = describeCardNumbers(
+        "pay with 4111 1111 1111 1111, exp 12/29, order 1234567",
+      );
+
+      expect(described).toBe(
+        "pay with [the payment card number the person wrote, ending 1111], exp 12/29, order 1234567",
+      );
+      expect(describeCardNumbers(described)).toBe(described);
+      expect(describeCardNumbers("call 415 555 0100")).toBe(
+        "call 415 555 0100",
+      );
     });
   });
 });

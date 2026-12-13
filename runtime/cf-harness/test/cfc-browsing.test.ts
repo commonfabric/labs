@@ -25,6 +25,7 @@ import {
   browsingResultConfidentiality,
   browsingSentConfidentiality,
   type BrowsingTask,
+  cardNumberConfidentiality,
   releasedToSiteAtom,
   urlAddressAtom,
   webAccountDataAtom,
@@ -381,6 +382,26 @@ describe("cfc-browsing", () => {
     });
     const admits = (ceiling: BrowsingCeiling, clause: CfcConfClause) =>
       browsingCeilingAdmits([clause], ceiling, TASK);
+
+    it("admits a payment card number the person wrote to no agent that acts or reads a site, and releases it to no site by the label rules, while the person's words go to both", () => {
+      const card = cardNumberConfidentiality(PERSON, ["intent-1"]);
+      const roles = [
+        "main",
+        "research",
+        "logged-in",
+        "reader",
+        "checker",
+        "consent-checker",
+      ] as const;
+
+      for (const role of roles) {
+        expect(admits(browsingCeilingOf(role, bank), card)).toBe(false);
+        expect(admits(browsingCeilingOf(role, bank), words)).toBe(true);
+      }
+      expect(browsingReleasableToSite([card], bank, TASK, true)).toBe(false);
+      expect(browsingReleasableToSite([words], bank, TASK, true)).toBe(true);
+      expect(browsingReleasableToResearch([card], TASK)).toBe(false);
+    });
 
     it("admits to each role the task's words, and account data and releases on the role's sites alone", () => {
       const clauses = [words, account(bank), released(bank), account(shop)];

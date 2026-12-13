@@ -703,8 +703,8 @@ the rule on the person's `User` atom (§13.13.19.8). The two release functions,
 the section names holds, and read the need's own schema again to do so, so each
 is fail-closed at the strict default. As the pending
 [specs#126](https://github.com/commonfabric/specs/pull/126) has it, each also
-refuses a value read in a signed-in session, which only a need with `at` would
-release, and `releaseNeedToTask()` one that holds a payment card number, which
+refuses a value read in a signed-in session at any site but the one its need
+names with `at`, and `releaseNeedToTask()` one that holds a payment card number, which
 the tool replaces with words before it binds the value to its evidence; every
 need to the task that comes to an outcome, `none` included, is counted before
 its search; and `none` is released with the same evidence as a value, bound to
@@ -716,12 +716,15 @@ would cost more than a fixed amount of work to check is refused when the need is
 stated. Two parts are stricter than the
 section. `needBasisOf()` gives no basis to a context that holds any caveat,
 where the section exempts the caveats of text that R-prompt covers; such a need
-goes to the consent checker. Both release functions refuse a need that gives
-`at`, since the rule for a value read at a site (BD36) is not built. The
+goes to the consent checker. The
 `state_need` tool (`runtime/cf-harness/src/tools/state-need.ts`) and the
 `start_browsing` tool (`runtime/cf-harness/src/tools/start-browsing.ts`), for
-the values a starter supplies by `from` (BD33), are the callers of the two
-release functions; `answer` and the prompt loop use the module's schema helpers
+the values a starter supplies by `from` (BD33) and those a need names a site
+for with `at` (BD36), are the callers of the two release functions; a reading
+run (`runtime/cf-harness/src/browsing/reading.ts`, run by the prompt loop)
+supplies the candidate of a need with `at`, and its two points that
+specs#126 settles, a reader that scrolls and a need's text held by
+reference, carry that request's marker; `answer` and the prompt loop use the module's schema helpers
 for the finder. The ceiling of its finder subagent
 (`browsingCeilingOf("finder")` in `cfc-browsing.ts`) admits the person's `User`
 atom, which the section requires of the agent that reads what search returns;

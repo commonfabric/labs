@@ -14,14 +14,24 @@
  *    validates it against the need's schema, and releases it: to the task,
  *    or to the site of one locked-down session.
  *
+ * A need that names a site with `at`, whose signed-in session shows the
+ * value, is answered by a reading run at that site in place of steps 2 and 3
+ * (CFC BD36). Its text goes to that site, so code requires a host that keeps
+ * the scopes reading runs work in, a context whose every clause is the
+ * person's to add to and that is scoped to no other site, and a basis,
+ * whether the need goes to the task or to a site, before the run starts. What
+ * the run gives is held by reference, whatever its form.
+ *
  * The main agent never observes a hit. Of a search that answered with the
  * person's own data it learns one of two outcomes: a value was released, or
  * none was, whatever the reason. A search that did not complete, that the
  * command host refused, or that read data which is not the person's alone is
  * an error and no outcome, as it is for `loom_search_released`. Once a
- * standing grant the run holds has ended, a need whose search read the
+ * standing grant the need rests on has ended, a need whose search read the
  * person's sources comes to the error `consent-ended` instead of an outcome,
- * and keeps its count. Of a released
+ * and keeps its count. A need rests on the consent the consent checker names
+ * as covering it, or, where no checker judged it, on the run's standing grant
+ * while it holds one. Of a released
  * value the main agent reads the closed forms, and holds every other string by
  * a value reference.
  */
@@ -36,9 +46,14 @@ import {
 } from "@commonfabric/runner/cfc";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 
-import { finderQuestion, needConsentQuestion } from "../browsing/agents.ts";
-import { personRelease } from "../browsing/declassifiers.ts";
 import {
+  consentVerdictOf,
+  finderQuestion,
+  needConsentQuestion,
+} from "../browsing/agents.ts";
+import { caveatsAlone, personRelease } from "../browsing/declassifiers.ts";
+import {
+  digestOfValue,
   generalizeToLevel,
   heldNeedValue,
   MAX_TASK_RELEASES,
@@ -61,9 +76,15 @@ import {
 import {
   browserTaskAtom,
   browsingInertLabel,
+  joinClauses,
   releasedToSiteAtom,
 } from "../cfc-browsing.ts";
-import { runLoomCommand } from "../loom-commands.ts";
+import type { RunReadingRun } from "../browsing/reading.ts";
+import { confinedSite } from "../browsing/starter.ts";
+import {
+  type HarnessLoomCommandsConfig,
+  runLoomCommand,
+} from "../loom-commands.ts";
 import { LOOM_SEARCH_COMMAND, NO_SOURCE_CODE } from "./loom-search-released.ts";
 import type {
   BrowsingNeedReason,
@@ -71,6 +92,22 @@ import type {
   BrowsingSourceLeftOut,
 } from "../contracts/browsing-receipt.ts";
 import type { HarnessToolDefinition } from "./types.ts";
+
+/**
+ * How a need is answered: by a search of the person's data, or by a reading
+ * run at the site it names (CFC BD36).
+ */
+type NeedSource =
+  | { search: HarnessLoomCommandsConfig }
+  | { read: RunReadingRun; site: string };
+
+/**
+ * Like {@link NeedSource}, once a need read at a site has passed the label
+ * test, with the label of its text released to that site.
+ */
+type NeedAnswering =
+  | { search: HarnessLoomCommandsConfig }
+  | { read: RunReadingRun; site: string; taskLabel: CfcConfClause[] };
 
 /** The most hits search gives, all of which the finder reads. */
 const SEARCH_MAX_HITS = 100;
@@ -82,6 +119,7 @@ export interface StateNeedToolInput {
   schema?: unknown;
   why?: string;
   to?: string;
+  at?: string;
 }
 
 /** A source a need's search did not ask, by the id CFS gives it, and why. */
@@ -149,6 +187,11 @@ const INPUT_SCHEMA: JSONSchema = {
       description:
         'Where the value goes: "task", for every site the task visits, or the name of the one locked-down session whose site it is for.',
     },
+    at: {
+      type: "string",
+      description:
+        "Only where the value is in the person's account at a site and not in their data: that https site, such as https://benefits.example. A run of its own reads it there, signed in as the person, and the site learns what you ask for.",
+    },
   },
   required: ["what", "level", "schema", "why", "to"],
   additionalProperties: false,
@@ -193,18 +236,28 @@ export const stateNeedTool: HarnessToolDefinition<
         "a passage reference goes only into your answer to the person",
       );
     }
-    const config = context.loomCommands;
-    if (config === undefined || context.runBrowsingAgent === undefined) {
+    // A need is answered by a search of the person's data, or, where it
+    // names a site to read at, by a reading run there.
+    const { loomCommands, runReadingRun, runBrowsingAgent } = context;
+    const source: NeedSource | undefined = input.at === undefined
+      ? loomCommands === undefined ? undefined : { search: loomCommands }
+      : runReadingRun === undefined
+      ? undefined
+      : { read: runReadingRun, site: input.at };
+    if (runBrowsingAgent === undefined || source === undefined) {
       return fail(
         "not_allowed",
-        "this run cannot search the person's data for a need",
+        input.at === undefined
+          ? "this run cannot search the person's data for a need"
+          : "this run cannot read a need's value at a site",
       );
     }
     const { sessions } = access;
     const { person, task, consent } = sessions;
     // A need rests on the consent the run holds as it is stated, so a
-    // standing grant among it that ends before the release releases nothing.
-    const grant = sessions.standingGrantEnds;
+    // standing grant it may rest on that ends before the release releases
+    // nothing.
+    let grant = sessions.standingGrantEnds;
     if (!sessions.consented) {
       return fail("refused", BROWSING_CONSENT_ENDED);
     }
@@ -227,16 +280,18 @@ export const stateNeedTool: HarnessToolDefinition<
       schema: input.schema,
       why: input.why,
       to,
+      ...(input.at !== undefined ? { at: { site: input.at } } : {}),
     });
     if (parsed.error !== undefined) {
       return fail("invalid_input", parsed.error);
     }
     const { need, schema } = parsed;
     const site = need.to === "task" ? null : need.to.site;
-    // A release made while the run holds a standing grant may rest on it, and
-    // so ends with it.
+    // A release rests on the consent the consent checker names. One that no
+    // checker judged, made while the run holds a standing grant, may rest on
+    // the grant, and so ends with it.
     const [standing] = consent.standingGrants;
-    const intentId = standing !== undefined
+    let intentId = standing !== undefined
       ? `want:${standing.want}`
       : consent.intents[0].authorizedBy;
     const pc = context.toolInputCfcLabel?.confidentiality ?? [];
@@ -269,32 +324,77 @@ export const stateNeedTool: HarnessToolDefinition<
         `this run has counted ${MAX_TASK_RELEASES} needs to its task, and counts no more`,
       );
     };
+    // A need read at a site sends its text there, as a value released to that
+    // site, so the stating agent's context must be the person's to release
+    // there, and the host must keep the scope the reading run works in. A
+    // context scoped to another site, that site's account data among it, is
+    // not (CFC S1): the rule `start_browsing` keeps, by `confinedSite()`.
+    let answering: NeedAnswering;
+    if ("read" in source) {
+      if (!sessions.readsInScopes) {
+        await record("refused", [], { reason: "reading-unavailable" });
+        return fail(
+          "refused",
+          "this run's browser host cannot read a value at a site",
+        );
+      }
+      const confined = confinedSite(pc) ?? source.site;
+      const taskLabel = confined !== source.site ? undefined : personRelease(
+        pc,
+        person,
+        releasedToSiteAtom(person, source.site),
+      ) ?? (pc.every(caveatsAlone) ? [...pc] : undefined);
+      if (taskLabel === undefined) {
+        await record("refused", [], { reason: "label" });
+        return fail(
+          "not_allowed",
+          "you hold what is not the person's alone to release to that site, so nothing you ask for goes there",
+        );
+      }
+      answering = { ...source, taskLabel };
+    } else {
+      answering = source;
+    }
     let basis: NeedBasis | undefined;
     // Every need to the task that comes to an outcome counts, none included.
     // It is counted once its basis is settled and before anything is
     // searched, and the count is given back where no outcome comes of it.
+    // A need read at a site has a basis whatever its destination.
     let counted: number | undefined;
-    if (site === null) {
-      if (sessions.taskNeeds >= MAX_TASK_RELEASES) return uncounted();
+    if (site === null || "read" in answering) {
+      if (site === null && sessions.taskNeeds >= MAX_TASK_RELEASES) {
+        return uncounted();
+      }
       basis = needBasisOf(pc);
       if (basis === undefined) {
-        const verdict = await context.runBrowsingAgent({
+        const outcome = await runBrowsingAgent({
           role: "consent-checker",
           site: null,
           question: needConsentQuestion(consent, need),
+          consent,
         }, context.signal);
-        if (verdict.status !== "answered" || verdict.value !== true) {
-          await record("refused", verdict.confidentiality, {
+        const verdict = consentVerdictOf(
+          consent,
+          outcome,
+          (id) => sessions.holdsConsent(id),
+        );
+        if (verdict === undefined) {
+          await record("refused", outcome.confidentiality, {
             reason: "no-basis",
           });
           return fail(
             "refused",
             "you hold what pages or other people wrote, and the consent checker did not find this need within what the person asked for",
-            verdict.confidentiality,
+            outcome.confidentiality,
           );
         }
-        basis = needConsented(need, intentId, verdict.id);
+        // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+        intentId = verdict.consent.intentId;
+        if (!verdict.consent.grant) grant = undefined;
+        basis = needConsented(need, intentId, verdict.assessor);
       }
+    }
+    if (site === null) {
       // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
       counted = sessions.claimTaskNeed();
       if (counted === undefined) return uncounted();
@@ -317,9 +417,9 @@ export const stateNeedTool: HarnessToolDefinition<
         searched: readonly CfcConfClause[],
       ): CfcConfClause[] => {
         const whole: CfcConfClause[] = [cfcAtom.user(person)];
-        join(whole, searched);
+        joinClauses(whole, searched);
         const outcome = personRelease(whole, person, alternative) ?? whole;
-        join(outcome, pc);
+        joinClauses(outcome, pc);
         return outcome;
       };
       // Nothing released says the person has no such data in the sources the
@@ -358,20 +458,21 @@ export const stateNeedTool: HarnessToolDefinition<
           },
         };
       };
-      const answer = await runLoomCommand(config, {
-        command: LOOM_SEARCH_COMMAND,
-        args: { query: need.what, peek: true, limit: SEARCH_MAX_HITS },
-      }, context.signal);
       // A search that gave no answer is no outcome of the need: the tool says
-      // so, under the label an outcome has.
+      // so, under the label an outcome has, with what a reading run that
+      // failed observed, released as an outcome is.
       const unsearched = async (
         code: "refused" | "failed",
         reason: BrowsingNeedReason,
         message: string,
+        observed: readonly CfcConfClause[] = [],
       ): Promise<StateNeedToolOutput> => {
-        const confidentiality = [{
+        const confidentiality: CfcConfClause[] = [{
           anyOf: [cfcAtom.user(person), alternative],
         }];
+        if (observed.length > 0) {
+          joinClauses(confidentiality, outcomeLabel(observed));
+        }
         await record(code, confidentiality, { reason });
         return fail(code, message, confidentiality);
       };
@@ -394,6 +495,121 @@ export const stateNeedTool: HarnessToolDefinition<
       // comes once it has ended, whichever it would have been.
       const consentEnded = (read: readonly CfcConfClause[]) =>
         refusedAfterReading("consent-ended", BROWSING_GRANT_ENDED, read);
+      // A value released, as the main agent holds it: by reference, and
+      // every form so where it goes to one site or was read at one.
+      // That it was released carries, beside the value's label, all that a
+      // reading run observed in coming to it, released as the value is.
+      const holding = async (
+        released:
+          | NonNullable<ReturnType<typeof releaseNeedToTask>>
+          | NonNullable<ReturnType<typeof releaseNeedToSite>>,
+        read: readonly CfcConfClause[] = [],
+      ): Promise<StateNeedToolOutput> => {
+        const whole: CfcConfClause[] = [
+          { anyOf: [cfcAtom.user(person), alternative] },
+        ];
+        joinClauses(whole, released.confidentiality);
+        if (read.length > 0) joinClauses(whole, outcomeLabel(read));
+        joinClauses(whole, pc);
+        const referenced = [...released.confidentiality];
+        joinClauses(referenced, pc);
+        reached = true;
+        await record("released", whole, { evidence: [...released.integrity] });
+        const held = heldNeedValue(
+          schema,
+          released.value,
+          (text) =>
+            sessions.mintRef({
+              kind: "value",
+              value: text,
+              content: JSON.stringify(text),
+              description: `the person's data for a stated need, released for ${
+                site ?? "this task"
+              }`,
+              confidentiality: referenced,
+              release: { site, by: STATED_NEED, intentId },
+            }),
+          // The main agent enters a value released to one site blind, and
+          // reads none of a value a page wrote.
+          // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+          site !== null || "read" in answering,
+        );
+        // The closed forms are from sets code checked, and every other string
+        // stays behind its reference, so what the main agent reads is inert.
+        const { integrity = [], ...observed } = browsingInertLabel(whole);
+        return {
+          outputId,
+          status: "released",
+          value: held,
+          cfc: {
+            observedLabel: {
+              ...observed,
+              integrity: [
+                ...integrity,
+                ...released.integrity.map((atom) => ({ ...atom })),
+              ],
+            },
+          },
+        };
+      };
+      // A need read at a site is answered by a reading run there, which
+      // gives one value or none.
+      if ("read" in answering) {
+        const { site: at, taskLabel } = answering;
+        const read = await answering.read({
+          need: { ...need, at: { site: at } },
+          schema,
+          taskLabel,
+          evidence: needDecided(at, intentId, digestOfValue(need)),
+          intentId,
+        }, context.signal);
+        // A run that failed read nothing that answers the need, which then
+        // has no outcome, as for a search that did not complete. One that did
+        // not fail read the person's account, so the need keeps its count.
+        if (read.status === "failed") {
+          return unsearched(
+            "failed",
+            "search-failed",
+            "the reading run did not complete",
+            read.observed,
+          );
+        }
+        reached = true;
+        if (read.status === "none") return none([], read.observed);
+        if (grant?.aborted === true) return consentEnded(read.observed);
+        const { value, evidence: generalized } = generalizeToLevel(
+          site === null ? withoutCardNumbers(read.value) : read.value,
+          need.level,
+          read.author,
+          read.value,
+        );
+        const released = site === null
+          ? releaseNeedToTask({
+            need,
+            value,
+            generalized,
+            confidentiality: read.confidentiality,
+            task,
+            intentId,
+            basis,
+            counted: counted ?? MAX_TASK_RELEASES,
+          })
+          : releaseNeedToSite({
+            need,
+            value,
+            generalized,
+            confidentiality: read.confidentiality,
+            person,
+            intentId,
+          });
+        return released === undefined
+          ? none([], read.observed)
+          : holding(released, read.observed);
+      }
+      const answer = await runLoomCommand(answering.search, {
+        command: LOOM_SEARCH_COMMAND,
+        args: { query: need.what, peek: true, limit: SEARCH_MAX_HITS },
+      }, context.signal);
       if (answer.status !== "ok") {
         return unsearched(
           "failed",
@@ -432,7 +648,7 @@ export const stateNeedTool: HarnessToolDefinition<
           );
         }
         hits.push(read.shown);
-        join(searched, read.confidentiality);
+        joinClauses(searched, read.confidentiality);
       }
       // Nothing found says the person has no such data only where every source
       // the search asked was read: the value may be in one that was not.
@@ -467,7 +683,7 @@ export const stateNeedTool: HarnessToolDefinition<
           searched,
         );
       }
-      const finder = await context.runBrowsingAgent({
+      const finder = await runBrowsingAgent({
         role: "finder",
         question: finderQuestion(need, hits),
         shown: searched,
@@ -478,7 +694,7 @@ export const stateNeedTool: HarnessToolDefinition<
       // it is and released by nothing: only what was searched, and what the
       // finder read beyond that context, goes to the release.
       const derived = [...searched];
-      join(
+      joinClauses(
         derived,
         finder.confidentiality.filter((clause) =>
           !pc.some((held) => clausesEqual(held, clause))
@@ -524,50 +740,7 @@ export const stateNeedTool: HarnessToolDefinition<
       if (released === undefined) {
         return unread === "none" ? none(leftOut, derived) : notRead(derived);
       }
-      const whole: CfcConfClause[] = [
-        { anyOf: [cfcAtom.user(person), alternative] },
-      ];
-      join(whole, released.confidentiality);
-      join(whole, pc);
-      const referenced = [...released.confidentiality];
-      join(referenced, pc);
-      reached = true;
-      await record("released", whole, { evidence: [...released.integrity] });
-      const held = heldNeedValue(
-        schema,
-        released.value,
-        (text) =>
-          sessions.mintRef({
-            kind: "value",
-            value: text,
-            content: JSON.stringify(text),
-            description: `the person's data for a stated need, released for ${
-              site ?? "this task"
-            }`,
-            confidentiality: referenced,
-            release: { site, by: STATED_NEED, intentId },
-          }),
-        // The main agent enters a value released to one site blind.
-        // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
-        site !== null,
-      );
-      // The closed forms are from sets code checked, and every other string
-      // stays behind its reference, so what the main agent reads is inert.
-      const { integrity = [], ...observed } = browsingInertLabel(whole);
-      return {
-        outputId,
-        status: "released",
-        value: held,
-        cfc: {
-          observedLabel: {
-            ...observed,
-            integrity: [
-              ...integrity,
-              ...released.integrity.map((atom) => ({ ...atom })),
-            ],
-          },
-        },
-      };
+      return holding(released);
     } finally {
       if (counted !== undefined && !reached) sessions.releaseTaskNeed();
     }
@@ -755,14 +928,4 @@ const hitOf = (
     },
     confidentiality,
   };
-};
-
-/** Helper, which adds to `into` each of `clauses` it does not hold. */
-const join = (
-  into: CfcConfClause[],
-  clauses: readonly CfcConfClause[],
-): void => {
-  for (const clause of clauses) {
-    if (!into.some((held) => clausesEqual(held, clause))) into.push(clause);
-  }
 };

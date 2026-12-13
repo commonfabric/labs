@@ -8,6 +8,12 @@
  *
  * A question carries everything the main agent has read, so it goes only to
  * an agent whose ceiling admits that.
+ *
+ * The main agent of a reading run (CFC BD36) asks logged-in agents alone.
+ * The only value it may hand one is the reference that stands for its need's
+ * text, and the only released value its question then holds is that text, so
+ * the agent reads as a reader that may scroll. Each answer it is given is
+ * kept for `give_value`, by the output that returned it.
  */
 
 import type { JSONSchema } from "@commonfabric/api";
@@ -134,7 +140,7 @@ export const askAgentTool: HarnessToolDefinition<
     if (context.runBrowsingAgent === undefined) {
       return refuse("this run cannot start agents", "not_allowed");
     }
-    const { sessions } = access;
+    const { sessions, reading } = access;
     const { role, session, question } = input;
     if (typeof question !== "string" || question.trim() === "") {
       return refuse("ask_agent asks a question");
@@ -164,6 +170,12 @@ export const askAgentTool: HarnessToolDefinition<
     }
     const asked = context.toolInputCfcLabel?.confidentiality ?? [];
     let spec: BrowsingAgentSpec;
+    if (role === "research" && reading !== undefined) {
+      return refuse(
+        "a reading run asks only logged-in agents about its session",
+        "not_allowed",
+      );
+    }
     if (role === "research") {
       if (record.kind !== "read-only") {
         return refuse(
@@ -243,10 +255,13 @@ export const askAgentTool: HarnessToolDefinition<
         const released = sessions.valueRef(token);
         if (
           released === undefined || released.release.site !== site ||
-          !sessions.holdsConsent(released.release.intentId)
+          !sessions.holdsConsent(released.release.intentId) ||
+          (reading !== undefined && token !== reading.what)
         ) {
           return refuse(
-            "each value is one loom_search_released released to the session's site, under consent this run holds",
+            reading === undefined
+              ? "each value is one loom_search_released released to the session's site, under consent this run holds"
+              : "the only value a reading run hands an agent is the reference to what its need asks for",
             "not_allowed",
           );
         }
@@ -276,17 +291,29 @@ export const askAgentTool: HarnessToolDefinition<
         };
       }
       // An agent holding a released value reads without scrolling, since the
-      // page observes a scroll.
+      // page observes a scroll, unless it is a reading run's, whose only
+      // released value was released to the site before the run started.
+      // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
       const shown = handed.flatMap((released) => released.confidentiality);
+      const reader = browsingHoldsReleasedValue(carried);
+      const scrolls = reader && reading !== undefined &&
+        !browsingHoldsReleasedValue(reading.withoutTask(carried));
       spec = {
-        role: browsingHoldsReleasedValue(carried) ? "reader" : "logged-in",
+        role: reader ? "reader" : "logged-in",
         session,
+        ...(scrolls ? { scrolls: true as const } : {}),
         ...(shown.length > 0 ? { shown } : {}),
         question: handed.length === 0 ? question : [
           question,
           "",
-          "Hits of the person's data, released to this site, which you may read to answer:",
-          ...handed.map((released) => released.content),
+          reading === undefined
+            ? "Hits of the person's data, released to this site, which you may read to answer:"
+            : "What the question names by reference, which you may read to answer:",
+          ...handed.map((released) =>
+            reading === undefined
+              ? released.content
+              : `${reading.what}: ${released.content}`
+          ),
         ].join("\n"),
         schema,
       };
@@ -316,6 +343,13 @@ export const askAgentTool: HarnessToolDefinition<
         ),
         cfc: { observedLabel: browsingInertLabel(outcome.confidentiality) },
       };
+    }
+    if (outcome.status === "answered") {
+      reading?.recordAnswer(outputId, {
+        value: outcome.value,
+        confidentiality: outcome.confidentiality,
+        subagent: outcome.id,
+      });
     }
     if (outcome.status !== "answered") {
       return {

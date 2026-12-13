@@ -1,7 +1,7 @@
 import { expect } from "@std/expect";
 import { describe, it } from "@commonfabric/test-support/test";
 import { CFC_ATOM_TYPE, CFC_CONCEPT_KIND } from "@commonfabric/api/cfc";
-import { normalizeClause } from "@commonfabric/runner/cfc";
+import { type CfcConfClause, normalizeClause } from "@commonfabric/runner/cfc";
 
 import {
   type BrowsingAccess,
@@ -16,7 +16,9 @@ import {
 import {
   browserTaskAtom,
   browsingPageCaveat,
+  releasedToSiteAtom,
   urlAddressAtom,
+  webAccountDataAtom,
   webAccountDataConfidentiality,
 } from "../src/cfc-browsing.ts";
 import type { BrowserHostSessionKind } from "../src/contracts/browser-host.ts";
@@ -538,6 +540,398 @@ describe("prompt-loop with browser sessions", () => {
     expect(browsing.sessions.taskNeeds).toBe(1);
   });
 
+  describe("a need read at a site", () => {
+    const BENEFITS = "https://benefits.example";
+    const NEED = {
+      what: "the person's insurance membership number",
+      level: "exact",
+      schema: { type: "string", maxLength: 40 },
+      why: "to search for dentists that take it",
+      to: "task",
+      at: BENEFITS,
+    };
+
+    /**
+     * A fetch that answers each request with the payload at its place in
+     * `payloads`, or with what a function there returns, given the request;
+     * a payload that is a `Response` is the answer itself.
+     */
+    const answeringFetch = (
+      payloads: readonly (unknown | ((body: unknown) => unknown))[],
+      requestBodies: unknown[],
+    ): typeof fetch =>
+    (_input, init) => {
+      const body = JSON.parse(String(init?.body));
+      requestBodies.push(body);
+      const payload = payloads[requestBodies.length - 1];
+      if (payload === undefined) {
+        throw new Error("the fetch ran out of payloads");
+      }
+      const answer = typeof payload === "function" ? payload(body) : payload;
+      return Promise.resolve(
+        answer instanceof Response ? answer : new Response(
+          JSON.stringify(responsesBodyFromChatFixture(answer)),
+          { status: 200 },
+        ),
+      );
+    };
+
+    /** The text of every message `body` holds. */
+    const textOf = (body: unknown) =>
+      JSON.stringify(chatViewOfRequest(body).messages);
+
+    /**
+     * The turns of a reading run whose reader scrolls, reads the page, and
+     * selects the number as a passage, and whose main agent gives it and
+     * finishes. `opened` is told the name of the run's session.
+     */
+    const readingTurns = (
+      host: FakeBrowserHost,
+      opened: (session: string) => void,
+    ) => [
+      (body: unknown) => {
+        const session = /locked-down session (site-[0-9a-f-]+)/.exec(
+          textOf(body),
+        )?.[1] ?? "";
+        opened(session);
+        host.setText(session, "Member number: M-123456");
+        return toolCallTurn("call-ask", "ask_agent", {
+          role: "logged-in",
+          session,
+          question: "What is the member number the page shows?",
+          answer: { type: "passage" },
+          ...(/value reference (value-[0-9a-f-]+)/.exec(textOf(body))
+            ? {
+              values: [
+                /value reference (value-[0-9a-f-]+)/.exec(textOf(body))
+                  ?.[1],
+              ],
+            }
+            : {}),
+        });
+      },
+      toolCallTurn("call-scroll", "page", {
+        action: "scroll",
+        direction: "down",
+      }),
+      toolCallTurn("call-look", "page", { action: "snapshot" }),
+      toolCallTurn("call-answer", "answer", { value: "M-123456" }),
+      (body: unknown) =>
+        toolCallTurn("call-give", "give_value", {
+          found: true,
+          answer: JSON.parse(
+            String(
+              chatViewOfRequest(body).messages.find((message) =>
+                message.tool_call_id === "call-ask"
+              )?.content,
+            ),
+          ).outputId,
+        }),
+      finalTurn("Read."),
+    ];
+
+    /**
+     * Runs a main agent that states `NEED` holding `holding`, and a reading run
+     * whose reader scrolls, reads the page, and selects the number as a
+     * passage, or whose turns are `turns`. `before` comes first in the
+     * model's turns: the consent checker's, where there is one.
+     */
+    const readingRun = async (
+      host: FakeBrowserHost,
+      options: {
+        holding?: CfcConfClause[];
+        before?: unknown[];
+        turns?: unknown[];
+        signal?: AbortSignal;
+        receipts?: BrowsingReceipt[];
+      } = {},
+    ) => {
+      const requestBodies: unknown[] = [];
+      const receipts = options.receipts ?? [];
+      const browsing = mainAccess(host, {
+        readingScopes: true,
+        onReceipt: (receipt) => {
+          receipts.push(receipt);
+        },
+      });
+      let session = "";
+      const loop = new CfHarnessPromptLoop({
+        apiKey: "test-key",
+        engine: new CfHarnessEngine({
+          sandboxRuntime: sandbox,
+          runId: `run-browsing-${crypto.randomUUID()}`,
+          model: "gpt-5.4",
+          cfcEnforcementMode: "disabled",
+          browsing,
+          ...(options.holding !== undefined
+            ? {
+              inheritedCfcModelContext: {
+                type: "cf-harness.cfc-model-context",
+                version: 1,
+                updatedAt: "2026-12-11T00:00:00.000Z",
+                label: { confidentiality: options.holding },
+                observations: [],
+              },
+            }
+            : {}),
+          loomCommands: NO_COMMAND_HOST,
+        }),
+        allowedToolIds: [...MAIN_TOOLS, "state_need"],
+        allowedSubagentProfiles: [],
+        fetchFn: answeringFetch([
+          toolCallTurn("call-need", "state_need", NEED),
+          ...options.before ?? [],
+          ...options.turns ?? readingTurns(host, (name) => {
+            session = name;
+          }),
+          finalTurn("Searching with your membership number."),
+        ], requestBodies),
+      });
+      const result = await loop.runPrompt({
+        prompt: "find me blue socks",
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      });
+      return { result, requestBodies, receipts, browsing, session };
+    };
+
+    it("reads the value in a scope of its own, in one locked-down session at the site that the harness opens and closes, and releases it to the task by reference", async () => {
+      const host = new FakeBrowserHost();
+
+      const { result, requestBodies, receipts, browsing, session } =
+        await readingRun(host);
+
+      const reading = chatViewOfRequest(requestBodies[1]);
+      const reader = chatViewOfRequest(requestBodies[2]);
+      const scopes = new Set(
+        host.requests.flatMap((request) =>
+          request.scope === undefined ? [] : [request.scope]
+        ),
+      );
+      expect(scopes.size).toBe(1);
+      const [scope] = scopes;
+      expect(scope).toMatch(/^reading-/);
+      expect(host.requests.every((request) => request.scope === scope)).toBe(
+        true,
+      );
+      expect(host.actionsOn(session)).toEqual([
+        "session-open",
+        "scroll",
+        "snapshot",
+        "session-close",
+      ]);
+      expect(host.operationsOn(session)[0]).toEqual({
+        action: "session-open",
+        kind: "locked-down",
+        url: `${BENEFITS}/`,
+      });
+      expect(host.sessionsIn(scope)).toEqual([]);
+      expect(reading.tools.sort()).toEqual([
+        "ask_agent",
+        "browser_act",
+        "browser_sessions",
+        "give_value",
+      ]);
+      expect(textOf(requestBodies[1])).toContain(
+        `Read one value of the person's at ${BENEFITS}`,
+      );
+      expect(textOf(requestBodies[1])).toContain(NEED.what);
+      expect(reader.tools.sort()).toEqual(["answer", "page"]);
+      // The stating agent was given a reference, and never the number.
+      const told = JSON.parse(
+        String(
+          chatViewOfRequest(requestBodies[7]).messages.find((message) =>
+            message.tool_call_id === "call-need"
+          )?.content,
+        ),
+      );
+      expect(told).toMatchObject({ status: "released" });
+      expect(browsing.sessions.valueRef(told.value)).toMatchObject({
+        value: "M-123456",
+        release: { site: null },
+      });
+      expect(textOf(requestBodies[7])).not.toContain("M-123456");
+      expect(textOf(requestBodies[5])).not.toContain("M-123456");
+      expect(receipts).toContainEqual(expect.objectContaining({
+        type: "reading",
+        scope,
+        site: BENEFITS,
+        outcome: "found",
+      }));
+      expect(result.finalAssistantText).toBe(
+        "Searching with your membership number.",
+      );
+      expect(result.runState.browsingRun).toBeUndefined();
+    });
+
+    it("reads a need a job's agent gives a run it starts before the run starts, and gives the run's main agent a reference to the value", async () => {
+      const host = new FakeBrowserHost();
+      const requestBodies: unknown[] = [];
+      const receipts: BrowsingReceipt[] = [];
+      const sessions = new BrowsingSessions(host, {
+        person: PERSON,
+        browsingScope: "want-1",
+        consent: {
+          intents: [{ authorizedBy: "intent-1", prompt: "find me blue socks" }],
+          standingGrants: [],
+        },
+        onReceipt: (receipt) => {
+          receipts.push(receipt);
+        },
+        readingScopes: true,
+      });
+      const { at: _at, ...rest } = NEED;
+      const loop = new CfHarnessPromptLoop({
+        apiKey: "test-key",
+        engine: new CfHarnessEngine({
+          sandboxRuntime: sandbox,
+          runId: `run-job-${crypto.randomUUID()}`,
+          model: "gpt-5.4",
+          cfcEnforcementMode: "disabled",
+          browsingStarter: new BrowsingStarter({
+            sessions,
+            words: "find me blue socks",
+            givenMore: false,
+          }),
+          loomCommands: NO_COMMAND_HOST,
+        }),
+        allowedToolIds: [...MAIN_TOOLS, "start_browsing"],
+        allowedSubagentProfiles: [],
+        fetchFn: answeringFetch([
+          toolCallTurn("call-start", "start_browsing", {
+            task: "find a dentist that takes my insurance",
+            needs: [{ ...rest, at: BENEFITS }],
+          }),
+          ...readingTurns(host, () => {}),
+          finalTurn("Dr. Molar takes it."),
+          finalTurn("Done."),
+        ], requestBodies),
+      });
+
+      const result = await loop.runPrompt({ prompt: "find me blue socks" });
+
+      const main = textOf(requestBodies[7]);
+      expect(main).toContain("find a dentist that takes my insurance");
+      expect(main).toContain("value-");
+      expect(main).not.toContain("M-123456");
+      expect(receipts).toContainEqual(expect.objectContaining({
+        type: "reading",
+        site: BENEFITS,
+        outcome: "found",
+      }));
+      expect(host.requests.filter((request) => request.scope !== undefined))
+        .not.toEqual([]);
+      expect(result.finalAssistantText).toBe("Done.");
+    });
+
+    it("fails, and gives back the need's count, where the session does not open at the site or the run ends in an error, and closes the run's sessions", async () => {
+      const unopened = new FakeBrowserHost();
+      unopened.refuseNext("session-open", {
+        status: "failed",
+        message: "the site cannot be reached",
+      });
+      const erring = new FakeBrowserHost();
+
+      for (
+        const { host, turns } of [
+          { host: unopened, turns: [] },
+          {
+            host: erring,
+            turns: [new Response("the model refused", { status: 400 })],
+          },
+        ]
+      ) {
+        const { result, receipts, browsing } = await readingRun(host, {
+          turns,
+        });
+
+        expect(receipts).toContainEqual(
+          expect.objectContaining({ type: "reading", outcome: "failed" }),
+        );
+        expect(receipts).toContainEqual(
+          expect.objectContaining({
+            type: "need",
+            outcome: "failed",
+            reason: "search-failed",
+          }),
+        );
+        expect(browsing.sessions.taskNeeds).toBe(0);
+        const [scope] = host.requests.flatMap((request) =>
+          request.scope === undefined ? [] : [request.scope]
+        );
+        expect(host.sessionsIn(scope)).toEqual([]);
+        expect(result.finalAssistantText).toBe(
+          "Searching with your membership number.",
+        );
+      }
+      expect(
+        erring.requests.map((request) => request.operation.action),
+      ).toEqual(["session-open", "session-close"]);
+    });
+
+    it("labels its receipt with the need's text and all the run observed, though the run is stopped before it gives a value", async () => {
+      const finished = await readingRun(new FakeBrowserHost());
+      const sent = {
+        anyOf: [
+          OWNER,
+          browserTaskAtom(finished.browsing.sessions.task),
+          releasedToSiteAtom(PERSON, BENEFITS),
+        ],
+      };
+      const read = { anyOf: [OWNER, webAccountDataAtom(PERSON, BENEFITS)] };
+      const stopping = new AbortController();
+      const host = new FakeBrowserHost();
+      const [ask, scroll, look, answer] = readingTurns(host, () => {});
+      const receipts: BrowsingReceipt[] = [];
+
+      await expect(readingRun(host, {
+        signal: stopping.signal,
+        receipts,
+        turns: [ask, scroll, look, answer, () => {
+          stopping.abort();
+          return finalTurn("Stopped.");
+        }],
+      })).rejects.toThrow();
+
+      for (
+        const { outcome, from } of [
+          { outcome: "found", from: finished.receipts },
+          { outcome: "failed", from: receipts },
+        ]
+      ) {
+        const reading = from.find((receipt) => receipt.type === "reading");
+        expect(reading).toMatchObject({ outcome });
+        expect(reading?.label?.confidentiality).toContainEqual(sent);
+        expect(reading?.label?.confidentiality).toContainEqual(read);
+      }
+    });
+
+    it("holds the need's text by reference where it holds what a page wrote, which the reading run's main agent does not read and its reader does", async () => {
+      const host = new FakeBrowserHost();
+      const caveat = browsingPageCaveat("https://dentists.example");
+
+      const { requestBodies, receipts } = await readingRun(host, {
+        holding: [caveat],
+        before: [
+          toolCallTurn("call-verdict", "answer", { value: "request 1" }),
+        ],
+      });
+
+      expect(chatViewOfRequest(requestBodies[1]).tools).toEqual(["answer"]);
+      expect(textOf(requestBodies[2])).not.toContain(NEED.what);
+      expect(textOf(requestBodies[2])).toContain(
+        "The value is a string that the value reference value-",
+      );
+      // The need's schema, which its stating agent wrote, goes with its text.
+      expect(textOf(requestBodies[2])).not.toContain("maxLength");
+      expect(textOf(requestBodies[3])).toContain("maxLength");
+      expect(textOf(requestBodies[3])).toContain(NEED.what);
+      expect(receipts).toContainEqual(expect.objectContaining({
+        type: "reading",
+        outcome: "found",
+      }));
+    });
+  });
+
   describe("the person's words", () => {
     /** The label of words the person consented with, as a run keeps it. */
     const releasedTo = ({ sessions }: BrowsingAccess) =>
@@ -650,6 +1044,38 @@ describe("prompt-loop with browser sessions", () => {
     expect(nudged).toContain("you have not given an accepted answer");
     expect(asked).toMatchObject({ status: "no-answer" });
     expect(JSON.stringify(asked)).not.toContain("clouds");
+  });
+
+  it("has the consent checker for an input that enters a card number answer with a nameable consent, which one it may not name does not finish", async () => {
+    const requestBodies: unknown[] = [];
+    const payloads: unknown[] = [finalTurn("Done.")];
+    const { loop } = mainLoop(new FakeBrowserHost(), payloads, requestBodies);
+    await loop.runPrompt({ prompt: "Buy me blue socks." });
+    payloads.push(
+      toolCallTurn("answer-1", "answer", { value: "request 1" }),
+      toolCallTurn("answer-2", "answer", { value: "request 2" }),
+    );
+    const consent = {
+      intents: [
+        { authorizedBy: "intent-1", prompt: "buy me blue socks" },
+        { authorizedBy: "intent-2", prompt: "pay with 4111 1111 1111 1111" },
+      ],
+      standingGrants: [],
+    };
+
+    const outcome = await loop.engine.accessForTestingOnly.toolContext()
+      .runBrowsingAgent!({
+        role: "consent-checker",
+        site: "https://shop.example",
+        question: "Which request covers entering the card number?",
+        consent,
+        nameable: ["intent-2"],
+      });
+
+    expect(outcome).toMatchObject({ status: "answered", value: "request 2" });
+    expect(
+      JSON.stringify(chatViewOfRequest(requestBodies[2]).messages),
+    ).toContain("invalid_answer");
   });
 
   it("classifies a web purchase as acting when the run manages browser sessions", async () => {
@@ -1102,7 +1528,9 @@ describe("prompt-loop with browser sessions", () => {
                 task: "find wool socks",
               }),
               toolCallTurn("call-request", "start_browsing", { request: true }),
-              toolCallTurn("call-verdict", "answer", { value: agrees }),
+              toolCallTurn("call-verdict", "answer", {
+                value: agrees ? "request 1" : "none",
+              }),
               ...(agrees ? [finalTurn("Found them.")] : []),
               finalTurn("Done."),
             ],
@@ -1148,7 +1576,7 @@ describe("prompt-loop with browser sessions", () => {
           new FakeBrowserHost(),
           [
             toolCallTurn("call-request", "start_browsing", { request: true }),
-            toolCallTurn("call-verdict", "answer", { value: true }),
+            toolCallTurn("call-verdict", "answer", { value: "request 1" }),
             finalTurn("Found them."),
             finalTurn("Done."),
           ],

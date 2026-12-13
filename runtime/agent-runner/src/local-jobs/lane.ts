@@ -18,6 +18,7 @@
 import { basename, dirname, join, resolve } from "@std/path";
 
 import type { MainBrowsingInputs } from "@commonfabric/cf-harness/browsing/access";
+import { declaresBrowsingScopes } from "@commonfabric/cf-harness/browsing/host-sessions";
 import type { CfHarnessHostMountConfig } from "@commonfabric/cf-harness/host-mounts";
 import type { BrowsingReceipt } from "@commonfabric/cf-harness/contracts/browsing-receipt";
 import type { HarnessTranscriptEvent } from "@commonfabric/cf-harness/contracts/transcript";
@@ -777,7 +778,9 @@ export class LocalJobLane {
     const abort = new AbortController();
     const grantEnds = new AbortController();
     const scopeEnds = new AbortController();
-    const done = this.#run(job, abort.signal, {
+    // The harness runs the job with the person's words as written, which
+    // the store holds only in memory.
+    const done = this.#run(this.#options.store.asWritten(job), abort.signal, {
       standingGrantEnds: grantEnds.signal,
       scopeEnds: scopeEnds.signal,
     }).finally(() => {
@@ -907,6 +910,9 @@ export class LocalJobLane {
                     ...ends,
                     ...(scopeEnded ? { scopeEnds: AbortSignal.abort() } : {}),
                     ...(scopeRecord !== undefined ? { scopeRecord } : {}),
+                    readingScopes: declaresBrowsingScopes(
+                      job.request.browserHost,
+                    ),
                     // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
                     // A receipt is the person's own record of their job,
                     // kept with it for them to inspect. The job's record

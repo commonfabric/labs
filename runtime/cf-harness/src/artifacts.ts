@@ -7,6 +7,7 @@ import {
   relative,
   resolve,
 } from "@std/path";
+import { cardNumbersDescribedJson } from "./browsing/card-numbers.ts";
 import type { HarnessRunState } from "./run-state.ts";
 import type { HarnessCellLabels } from "./contracts/cell-labels.ts";
 import type { HarnessCfcPolicySnapshot } from "./contracts/cfc-policy-snapshot.ts";
@@ -93,8 +94,10 @@ const resolveTranscriptPathWithinRunRoot = (
 // write would leave a half-written file that breaks resume and corrupts the CFC
 // audit trail. Write to a sibling temp file and rename, which is atomic on the
 // same filesystem, so readers only ever observe a complete prior or new version.
+// Every string is written with each payment card number in it described, so a
+// run continued or resumed from these records reads the descriptions.
 const writeJsonFile = async (path: string, value: unknown): Promise<void> => {
-  const contents = `${JSON.stringify(value, null, 2)}\n`;
+  const contents = `${cardNumbersDescribedJson(value)}\n`;
   const tempPath = `${path}.${crypto.randomUUID()}.tmp`;
   try {
     await Deno.writeTextFile(tempPath, contents);
