@@ -69,6 +69,9 @@ defined once, here or in the module that owns it, and the module is named.
   references, write rows, and enqueue effect requests.
 - **Verb.** A handler that a plan exports by name, with input and result
   types.
+- **Bound handler.** A handler that an event binding of its plan names, or
+  that its plan gives out as a verb reference. A session may send it an
+  event, and it is not an export.
 - **Rule.** A trigger query and the handler it fires, with a principal and a
   budget ([07](07-queries-views-and-rules.md)).
 - **Function representation (IR).** The typed form in which a plan carries

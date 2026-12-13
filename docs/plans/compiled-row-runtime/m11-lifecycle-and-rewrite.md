@@ -224,7 +224,9 @@ M11.1's parity harness and M11.6's skill exist.
 
 - M11.1 passes.
 - A plan recompiled from its stored bundle is installed as an upgrade with
-  its succession recorded (T-LIFE-15).
+  its succession recorded (T-LIFE-15). A statement that names a plan
+  holds for its successors with `successor_trust` on and does not with it
+  off (T-LABEL-32).
 - Every pattern on the owner's list is rewritten and passes its original's
   tests.
 - The transition has run on a copy of each of the team's real spaces, with

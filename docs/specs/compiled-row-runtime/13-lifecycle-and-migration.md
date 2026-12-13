@@ -588,7 +588,12 @@ an outcome, a retry key, and a place in the batch log
   read. A write by a tool has an ingress identifier and an outcome. The
   inspector's output for a space equals what the server reads for an
   operator. Every address a tool prints is accepted by the reference
-  parser.
+  parser. The command that saves a bundle of three modules to a space,
+  followed by the command that fetches it, gives the same modules and
+  lock byte for byte, and the fetch of a plan installed with no bundle
+  says that the plan has none. For that space the inspector shows each
+  plan's source record and the modules of its bundle, and shows the plan
+  with no bundle as having no source.
 - **T-LIFE-13. Saving a pattern.** A bundle of an entry module and two
   modules it imports is saved to a space. The space then holds the plan,
   each module, the lock the compile returned, and a source record for the
