@@ -182,7 +182,8 @@ struct MembershipChange {
     subject: Subject,
     before: Option<Role>,
     after: Option<Role>,
-    cause: ChangeCause, // Genesis, Grant, Revoke, Leave, or Redemption(invitation)
+    // Genesis, Grant, Revoke, Leave, or Redemption(invitation)
+    cause: ChangeCause,
     evidence_digest: Option<[u8; 32]>,
 }
 ```

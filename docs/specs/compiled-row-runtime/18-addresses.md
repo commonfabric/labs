@@ -246,7 +246,8 @@ enum Resolved {
 enum Kind {
     Space,
     Instance { lineage: LineageId, plan: PlanHash },
-    Export { export: ExportId, what: ExportKind }, // View, Query, Verb, or Output
+    // View, Query, Verb, or Output
+    Export { export: ExportId, what: ExportKind },
     Row,
     Field { path: Vec<FieldId> },
 }

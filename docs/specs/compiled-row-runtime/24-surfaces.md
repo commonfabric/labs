@@ -183,8 +183,9 @@ the shell serves the same build and holds no key of the person.
 The agent harness is a row client (CONN-1). It opens a session from a key
 file with a key of its own and an `acts-for` delegation from the person it
 works for, and its session's principal is that person (IDENT-13). The
-server treats its events as it treats any session's (EFFECT-49). A background worker that runs a person's agent
-requests is the same kind of client.
+server treats its events as it treats any session's (EFFECT-49). A
+background worker that runs a person's agent requests is the same kind of
+client.
 
 | Need | Served by | How |
 | --- | --- | --- |
