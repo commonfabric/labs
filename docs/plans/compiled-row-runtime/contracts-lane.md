@@ -173,8 +173,10 @@ different files run at the same time.
   `runtime/core/server/src/directory/`.
 - **Rules.** After this package no space is made by configuration, and
   the setup tool sends `create`. The reviewed verbs need evidence, which
-  [M8](m8-client.md) supplies: T-SPACE-7 is written here and passes then.
-- **Tests.** T-SPACE-1 to T-SPACE-10.
+  [M8](m8-client.md) supplies for the shell: T-SPACE-7 is written here
+  and passes then. The evidence of SPACE-25 needs no template and is
+  built here.
+- **Tests.** T-SPACE-1 to T-SPACE-10, T-SPACE-12.
 
 ### C.9 Identity and delegation
 

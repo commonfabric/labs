@@ -224,6 +224,30 @@ struct MembershipChange {
   An invitation's redemption
   ([SHARE-9](23-sharing-and-invitations.md#redemption)) is the one other
   way an entry is added.
+- **SPACE-25.** The space instance has no template, so evidence for one
+  of its reviewed verbs is not the evidence of
+  [CLIENT-65](09-client-and-rendering.md#trusted-actions). The client
+  sends `review` with the space and the verb, and the server returns
+  `nonce` with a nonce and the time it lapses, and records with the nonce
+  the space, the verb, and the session's principal. The evidence is a
+  signature by the session's signing key over the space, the verb's
+  permanent identifier, the digest of the event's arguments in the
+  encoding of the `abi` crate, the nonce, the time of the gesture, and
+  the kind of surface that showed the arguments: `shell` or `terminal`.
+  The server verifies each covered field against the nonce's record and
+  the event that carries the evidence, builds none of it (LABEL-25), and
+  consumes the nonce in the transaction that commits
+  ([CLIENT-69](09-client-and-rendering.md#trusted-actions)). A client
+  produces this evidence only on a surface of its own that showed the
+  person every argument, and what the verb's requirement adds, and on
+  which the person then acted: the shell's surface outside every
+  pattern's elements (CLIENT-73), or the command line's prompt on a
+  terminal. The command line produces none when its input is not a
+  terminal. A session with an `acts-for` link is sent no nonce
+  ([IDENT-15](22-identity-and-delegation.md#acting-for-a-principal)). The
+  record of SPACE-20 holds the kind of surface, and this
+  holds for every reviewed verb the space instance has, in this module
+  and in others.
 - **SPACE-19.** `leave` is admitted from any principal that has an entry
   of its own, with no evidence. It removes that entry and leaves the
   `everyone` entry as it is, so a principal that leaves a space that
@@ -274,6 +298,7 @@ struct MembershipChange {
 | A change of the access-control list ends every session of the space, including the session of the owner who made it | SPACE-15 | T-SPACE-6 | E-055 |
 | A recovery or a restore brings back a member who was removed | SPACE-9, SPACE-20 | T-SPACE-8 | E-056 |
 | An agent that acts for an owner adds a member the owner never saw | SPACE-18 | T-SPACE-7 | E-064 |
+| A reviewed verb of the space instance has no template, so no evidence can be formed for it, and a tool that administers a space sends it with none | SPACE-25 | T-SPACE-12 | E-051, E-064 |
 | A member added to a space reads what was shared there earlier, and nobody who shared it was told | SPACE-18 | T-SPACE-7 | E-057 |
 | A deleted space is told apart from a missing one by a principal with no role, or its identifier is taken by a new space | SPACE-23 | T-SPACE-9 | E-026 |
 | A server lists its spaces or a principal's spaces to a caller | SPACE-24 | T-SPACE-10 | E-043 |
@@ -347,6 +372,16 @@ struct MembershipChange {
   ([XSPACE-17](12-across-spaces-and-servers.md)), and a commit that
   depends on the mirror is refused after the fence.
 
+- **T-SPACE-12. Evidence for a verb with no template.** For `grant`,
+  `revoke`, `delete`, `invite`, and `recover`, an event whose evidence
+  was signed over other arguments, over another verb, over another
+  space, with a nonce issued to another principal, with a lapsed nonce,
+  or by a key that is not the session's signing key is refused, and each
+  is refused again after a restart. A `grant` confirmed at the command
+  line's prompt commits, and its record states `terminal`. The command
+  line run with its input closed sends no event. A session with an
+  `acts-for` link is sent no nonce.
+
 ## Interfaces to other modules
 
 - [Data model](05-data-model.md) defines the refusal a missing row and a
@@ -382,6 +417,7 @@ built as this module proposes behind a marker that names the requirement.
 | Several owners, and the last one | SPACE-12, SPACE-13 | Not stated |
 | No owner by configuration | SPACE-14 gives no role to a service principal or to the space's key | The specification gives the owner capability to service principals without defining them |
 | Adding a member as a release | SPACE-18 requires a gesture that showed what the member will read | The specification says a new member reads existing data, and also that a wider audience is a new release judgment |
+| Evidence for a verb with no template | SPACE-25 signs the verb and its arguments, and counts a terminal's prompt as a surface | The specification defines a reviewed surface as a rendered tree and has no surface for an act of the system itself |
 | Removal | SPACE-15 applies it at the next check and rewrites no label | Not stated |
 | Who reads the member list | SPACE-16 gives it to owners, and each member its own role | Not stated |
 | A deleted space | SPACE-23 makes it equal to a missing one for every principal | Not stated |
@@ -395,4 +431,9 @@ built as this module proposes behind a marker that names the requirement.
 - **Moving a space to another server** changes where its address
   resolves and nothing else here. The procedure is a host operation that
   [Server host](11-server-host.md#open-questions) leaves open.
+- **The message that issues a nonce.**
+  [Client and rendering](09-client-and-rendering.md#trusted-actions) says
+  the server issues a nonce for a review and names no message. SPACE-25
+  names `review` for the verbs of the space instance. One message should
+  serve a template's review as well.
 - **A limit of spaces per principal** is configuration with no default.

@@ -123,6 +123,7 @@ open.
 | `resolve`, `resolved` | Client to server, and back | A canonical address, and what it designates ([ADDR-14](18-addresses.md#resolution)) |
 | `describe`, `described` | Client to server, and back | An instance, and its interface ([READ-4](19-interface-and-reads.md#describing)) |
 | `outcome`, `settled` | Client to server, and back | A client event identifier and its target, and the event's recorded outcome or its state ([CALL-18](20-invocation-and-outcomes.md#finding-an-outcome-again)) |
+| `review`, `nonce` | Client to server, and back | A space and a reviewed verb of its space instance, and a nonce for evidence of a gesture ([SPACE-25](21-spaces-and-membership.md#the-space-instance)) |
 | `create`, `created` | Client to server, and back | A genesis, and the space it made ([SPACE-5](21-spaces-and-membership.md#what-a-space-is)) |
 
 A `subscribe` may also carry the flag `once`

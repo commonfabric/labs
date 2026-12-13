@@ -78,6 +78,8 @@ and an implementer does not settle one silently.
 | Q18 | The numbers with no default: the retry window, the lifetimes of a session, a build, the description, a delegation, and an invitation, the uses of an invitation, and the spaces a principal may create | 17, 20, 21, 22, 23 |
 | Q19 | The exit status the command line gives for each class of outcome | 20 |
 | Q20 | May a pattern declare a release of the one fact that an action was taken, for a handler that branches on confidential data? | 20 |
+| Q21 | May a pattern ask its host to move to another instance, set a title, or open a location outside, and through what? No module covers it | 24, 09 |
+| Q22 | May a host's own native control produce evidence of a gesture, as the shell's surface and a terminal's prompt do? | 21, 24 |
 
 ## Rulings the CFC specification has to make
 
@@ -90,7 +92,7 @@ built as proposed and marked.
 | --- | --- | --- | --- |
 | Outcomes | The parts of an outcome under separate labels. What the sender of an undisclosed outcome learns. An outcome delivered after access changed | CALL-15, CALL-16, CALL-21 | None |
 | Metadata | Who may read an interface. Listings as row-set reads. A name readable by every reader. One result for everything not found | READ-6, READ-15, READ-16, ADDR-15, ADDR-17, SPACE-23 | None |
-| Members | A principal's role where `everyone` has an entry. Several owners, the last owner, no owner by configuration. Adding a member as a release. Removing a member. Who reads the member list. The members of a home space | SPACE-11 to SPACE-18 | None |
+| Members | A principal's role where `everyone` has an entry. Several owners, the last owner, no owner by configuration. Adding a member as a release. Removing a member. Who reads the member list. The members of a home space. Evidence for a verb with no template | SPACE-11 to SPACE-18, SPACE-25 | None |
 | Sending without reading | A role that admits a write without a read, and the label of what it writes | SPACE-10, SHARE-14 to SHARE-16 | `sender_role` |
 | Delegation | The acting principal of a device's session. A profile that acts as itself. The acting principal, integrity, and access of an agent's session. A bound a session states for itself. When a revoked delegation stops | IDENT-9 to IDENT-21 | None |
 | Invitations | An invitation addressed to a principal. What a preview shows | SHARE-3, SHARE-9, SHARE-11 | None |

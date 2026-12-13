@@ -63,6 +63,7 @@ named features.
   | Plans | The plan formats and execution profiles the server installs and sends ([PLAN-13](03-compiler-and-plan.md)) |
   | Compiler | The compiler's version and the language versions it accepts |
   | Builds | For each engine-client build the server serves: its identifier, the formats and profiles its core runs, and its manifest (CONN-20) |
+  | Server build | An identifier of the server's own build, for diagnosis. No client compares it (CONN-5) |
   | Valid for | How long a client may keep the description |
   | Signature | By the deployment's key, over the other parts and the authority |
 
