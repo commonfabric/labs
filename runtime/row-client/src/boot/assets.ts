@@ -64,6 +64,10 @@ interface Navigation {
   identity?: string;
   generation: string;
   live: string;
+
+  /** Enables owner controls on the signed development relay. */
+  history?: boolean;
+
   viewer: number;
   viewers: string[];
   localEditors?: [number, number][];

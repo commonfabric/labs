@@ -180,11 +180,13 @@ export function binarySocket(
   socket: Duplex,
   compress: boolean,
   receive: (bytes: Uint8Array) => boolean,
+  controlMessage?: (message: string) => boolean,
 ) {
   const output = writer(socket);
   const { write, close } = output;
   let prefix: Buffer | null = null;
   let length: number | undefined;
+  let text = false;
   let fragmented = false;
   let deflated = false;
   let message = Buffer.alloc(0);
@@ -201,12 +203,13 @@ export function binarySocket(
       const opcode = flags & 15;
       const rsv1 = (flags & 0x40) !== 0;
       const control = opcode >= 8;
+      const data = opcode === 2 || (opcode === 1 && !!controlMessage);
       const size = prefix[1] & 127;
       if (
         !(prefix[1] & 128) || (flags & 0x30) ||
-        (rsv1 && (!compress || opcode !== 2)) ||
+        (rsv1 && (!compress || !data)) ||
         (control && (!fin || size > 125 || opcode > 10)) ||
-        (!control && (fragmented ? opcode !== 0 : opcode !== 2))
+        (!control && (fragmented ? opcode !== 0 : !data))
       ) return close(status(opcode === 1 ? 1003 : 1002));
 
       if (length === undefined) {
@@ -236,7 +239,10 @@ export function binarySocket(
         if (opcode === 9) write(frame(10, body));
         continue;
       }
-      if (!fragmented) deflated = rsv1;
+      if (!fragmented) {
+        text = opcode === 1;
+        deflated = rsv1;
+      }
       if (fragmented || !fin) {
         const end = used + body.length;
         if (end > message.length) {
@@ -260,16 +266,31 @@ export function binarySocket(
         try {
           body = inflateRawSync(Buffer.concat([body, trailer]), {
             finishFlush: constants.Z_SYNC_FLUSH,
-            maxOutputLength: MAX_FRAME_BYTES,
+            maxOutputLength: text ? 128 : MAX_FRAME_BYTES,
           });
         } catch (error) {
           return close(status(error instanceof RangeError ? 1009 : 1002));
         }
       }
-      if (!receive(body)) return close(status(1013));
+      if (text) {
+        if (body.length > 128 || body.some((b) => b > 127)) {
+          return close(status(1007));
+        }
+        if (!controlMessage?.(body.toString())) return close(status(1008));
+      } else if (!receive(body)) return close(status(1013));
     }
   });
   return {
+    control(message: object) {
+      const bytes = Buffer.from(
+        JSON.stringify(
+          message,
+          (_, value) => typeof value === "bigint" ? String(value) : value,
+        ),
+      );
+      if (bytes.length > MAX_FRAME_BYTES) return close(status(1009));
+      if (!output.closed) write(frame(1, bytes));
+    },
     send(bytes: Uint8Array) {
       if (!output.closed) write(binary(bytes, compress));
     },

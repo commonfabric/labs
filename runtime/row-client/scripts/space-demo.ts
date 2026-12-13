@@ -1,12 +1,18 @@
-/** Launches one development space from slug=directory arguments. */
+/** Launches one development space from compiled directories and built-in fixtures. */
 
 import { parseArgs } from "@std/cli/parse-args";
-import { resolve } from "@std/path";
+import { fromFileUrl, join, resolve } from "@std/path";
 
 import { serve } from "../demo/serve.ts";
+import { build } from "./build-browser.ts";
+
+const builtins = new Map([
+  ["lunch", "lunch-poll"],
+  ["note", "shared-note"],
+]);
 
 const usage =
-  "Usage: space-demo.ts --space NAME [--port PORT] [--home-root DIR] [--cache-assets] [--dev-origin ORIGIN] [--fixture SLUG]... SLUG=DIR ...";
+  "Usage: space-demo.ts --space NAME [--port PORT] [--home-root DIR] [--cache-assets] [--dev-origin ORIGIN] [--fixture lunch|note|SLUG]... [SLUG=DIR]...";
 const args = parseArgs(Deno.args, {
   string: ["_", "space", "port", "home-root", "dev-origin", "fixture"],
   collect: ["dev-origin", "fixture"],
@@ -17,7 +23,10 @@ const args = parseArgs(Deno.args, {
     return true;
   },
 });
-if (args["home-root"] === "" || !args.space || !args._.length) {
+if (
+  args["home-root"] === "" || !args.space ||
+  (!args._.length && !args.fixture.length)
+) {
   throw new Error(usage);
 }
 const fixtures = new Set(args.fixture);
@@ -32,9 +41,25 @@ const instances = args._.map((arg) => {
     fixture: fixtures.delete(slug),
   };
 });
-if (fixtures.size) throw new Error("Unknown fixture slug.");
-const path = await Deno.makeTempFile();
+const temp = await Deno.makeTempDir();
 try {
+  for (const slug of fixtures) {
+    const app = builtins.get(slug);
+    if (!app) throw new Error("Unknown fixture slug.");
+    const directory = join(temp, slug);
+    const file = (path: string) => fromFileUrl(new URL(path, import.meta.url));
+    await build(
+      file(`../../../patterns-row/apps/${app}/main.tsx`),
+      directory,
+      undefined,
+      file(`../demo/${app}.json`),
+      args["cache-assets"],
+      undefined,
+      "rust",
+    );
+    instances.push({ slug, directory, fixture: true });
+  }
+  const path = join(temp, "space.json");
   await Deno.writeTextFile(
     path,
     JSON.stringify({
@@ -50,5 +75,5 @@ try {
     path,
   ]);
 } finally {
-  await Deno.remove(path);
+  await Deno.remove(temp, { recursive: true });
 }

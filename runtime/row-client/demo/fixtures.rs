@@ -160,7 +160,58 @@ fn install(
     Ok(())
 }
 
+/// Materializes a fresh branch in an offline, disposable engine database.
+/// Keep the current membership and policy catalog. The engine applies its
+/// normal per-viewer release checks to these labeled rows.
+fn preview(path: PathBuf, actor: String, id: u64) -> HostResult<()> {
+    use commonfabric_core_store::{history::Branch, log::rebuild_at_batch};
+
+    let mut db = Store::open(path)?;
+    let actor = PrincipalId(parse_did(&actor).ok_or("Invalid principal")?.digest());
+    let branch = Branch::open(&db, actor, id)?;
+    if !branch.events().is_empty() {
+        return Err("Expected a fresh preview".into());
+    }
+    let (upserts, deletes) = db.reader()?.read(|snapshot| {
+        let base = rebuild_at_batch(
+            snapshot,
+            branch.generation(),
+            branch.base_batch(),
+            &snapshot.relations(),
+        )?;
+        let mut upserts = Vec::new();
+        let mut deletes = Vec::new();
+        for (key, mut rows) in base {
+            for row in snapshot.scan_relation(key)? {
+                match rows.remove(&row.id) {
+                    None => deletes.push((key, row.id)),
+                    Some(old) if old != row => upserts.push((key, old)),
+                    _ => {}
+                }
+            }
+            upserts.extend(rows.into_values().map(|row| (key, row)));
+        }
+        Ok((upserts, deletes))
+    })?;
+    LabelStore::open(&db)?.write(&mut db, |tx| {
+        for (key, id) in deletes {
+            tx.delete_row(key, &id)?;
+        }
+        for (key, row) in upserts {
+            tx.upsert_row(key, &row)?;
+        }
+        Ok(())
+    })?;
+    db.park()?;
+    Ok(())
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--preview") {
+        let (path, actor, id): (PathBuf, String, String) =
+            serde_json::from_reader(io::stdin()).unwrap();
+        return preview(path, actor, id.parse().unwrap()).unwrap();
+    }
     let (path, plans, libraries, viewers, seed, has_source): (
         PathBuf,
         Vec<PathBuf>,
