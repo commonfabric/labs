@@ -4,6 +4,7 @@ use super::*;
 
 pub(super) struct Demand {
     pub subscription: BrowserSubscription,
+    pub caller_digest: Option<[u8; 32]>,
     pub relations: BTreeSet<RelationId>,
     pub targets: BTreeSet<RelationId>,
     pub mounted: BTreeSet<ViewId>,
@@ -195,6 +196,7 @@ impl Demand {
             controls: Default::default(),
             position: policy.position,
             cache: commonfabric_core_exec::demand::Views::new(0, 0),
+            caller_digest: None,
             subscription,
             relations,
         })
