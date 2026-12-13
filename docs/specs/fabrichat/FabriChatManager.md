@@ -60,15 +60,14 @@ reader that syncs such a list would walk into every room it names.
 The notices' instances run over the notices in the order the manager stores
 them, so a notice dropped moves the instances of the notices after it.
 
-The manager wishes for `#profile` twice. The user's wish, stored per user,
-supplies the profile `rooms` and `outgoingNotices`, which are the user's, are
-derived from. A second wish, declared
-`PerSession`, supplies the profile each session finds for itself: whether the
-start controls are disabled, the chat address the rendering shows, and the
-profile each act is taken as are derived from it, each per session. A session
-whose wish finds no profile, or fails, writes that into its own instance of the
-second wish, never over the one another session of the user reads (see
-[`ChatManagerOutput`](ChatManagerOutput.md#scopes)).
+The manager wishes for `#profile` once, declared `PerSession`, so the profile
+it supplies is the one each session finds for itself: whether the start
+controls are disabled, the chat address the rendering shows, and the profile
+each act is taken as are derived from it, each per session. A session whose
+wish finds no profile, or fails, writes that into its own instance of the wish,
+never over the one another session of the user reads (see
+[`ChatManagerOutput`](ChatManagerOutput.md#scopes)). `rooms` and
+`outgoingNotices`, which are the user's, are derived from no profile.
 
 Each saved membership lists its room, with what its handler recorded: the
 room's kind, from its `about`, a direct room's counterpart, verified as the
