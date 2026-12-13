@@ -360,21 +360,32 @@ the list's key lookup.
 
 `onEvent` receives the instance reference, binding index, event type, and
 declared handle values. When the binding declares scalar payload fields,
-`onEvent` also receives `payload`. The renderer reads those fields from the
-event's own detail data and falls back to scalar event or element fields when
-the detail field is absent. During IME composition the renderer suppresses
-editing and submit events, including `cf-submit`, `keydown`, `keypress`,
-`cf-keydown`, and `cf-keypress`. It keeps the latest core value write for each
-composing control's destination and applies it on `compositionend`. The optional
-`onDeferredIssue` callback receives sink violations from these deferred writes.
+`onEvent` also receives `payload`. By default the renderer reads those fields
+from the event's own detail data and falls back to scalar event or element
+fields when the detail field is absent.
 
-`ComponentBindingRegistry` can bind component properties and supply handle
-values. A property writer receives `undefined` for a reset. Bindings can manage
-component-owned DOM while leaving template-owned children in place. Bindings
-with subscriptions or other resources can return `{ write, dispose }`. The
-renderer calls `dispose` when it removes the instance or rolls back a failed
-mount. A handle reader returns `{ handled: true, value }` to supply a value,
-including `undefined`, or `{ handled: false }` to use the default DOM reader.
+For a `cf-submit` from `cf-input` (Enter) or `cf-textarea` (Ctrl/Cmd+Enter), the
+standard component bindings read `detail.value` from the live editor. This
+includes an empty string when the user clears the editor. A submit handler works
+without a `value` binding or an `oncf-input` handler, even when the component
+buffers changes.
+
+During IME composition the renderer suppresses editing and submit events,
+including `cf-submit`, `keydown`, `keypress`, `cf-keydown`, and `cf-keypress`.
+It keeps the latest core value write for each composing control's destination
+and applies it on `compositionend`. The optional `onDeferredIssue` callback
+receives sink violations from these deferred writes.
+
+`ComponentBindingRegistry` can bind component properties and supply handles and
+scalar payload fields. Its optional `readPayload` receives the detail field name
+(`value` for the compiled `detail` argument) and returns `undefined` to delegate
+to the default reader. A property writer receives `undefined` for a reset.
+Bindings can manage component-owned DOM while leaving template-owned children in
+place. Bindings with subscriptions or other resources can return
+`{ write, dispose }`. The renderer calls `dispose` when it removes the instance
+or rolls back a failed mount. A handle reader returns `{ handled: true, value }`
+to supply a value, including `undefined`, or `{ handled: false }` to use the
+default DOM reader.
 
 Text writes use `textContent`. URL writes accept HTTP, HTTPS, mailto, and
 explicit relative paths or fragments, including the empty string. Style writes
