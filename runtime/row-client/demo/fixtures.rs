@@ -193,16 +193,64 @@ fn preview(path: PathBuf, actor: String, id: u64) -> HostResult<()> {
         }
         Ok((upserts, deletes))
     })?;
-    LabelStore::open(&db)?.write(&mut db, |tx| {
-        for (key, id) in deletes {
-            tx.delete_row(key, &id)?;
-        }
-        for (key, row) in upserts {
-            tx.upsert_row(key, &row)?;
-        }
-        Ok(())
-    })?;
+    let mut labels = LabelStore::open(&db)?;
+    apply_preview_deletes(&mut labels, &mut db, &deletes)?;
+    apply_preview_upserts(&mut labels, &mut db, &upserts)?;
     db.park()?;
+    Ok(())
+}
+
+/// Applies preview row deletions in bounded transactions inside the WAL budget.
+fn apply_preview_deletes(
+    labels: &mut LabelStore,
+    db: &mut Store,
+    deletes: &[(RelationKey, commonfabric_core_store::image::RowId)],
+) -> HostResult<()> {
+    use commonfabric_core_store::{binding::Error as BindingError, labels::Error as LabelError};
+
+    for chunk in deletes.chunks(256) {
+        match labels.write(db, |tx| {
+            for (key, id) in chunk {
+                tx.delete_row(*key, id)?;
+            }
+            Ok(())
+        }) {
+            Ok(()) => {}
+            Err(LabelError::Binding(BindingError::WalBudgetExceeded)) if chunk.len() > 1 => {
+                let (left, right) = chunk.split_at(chunk.len() / 2);
+                apply_preview_deletes(labels, db, left)?;
+                apply_preview_deletes(labels, db, right)?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Applies preview row upserts in bounded transactions inside the WAL budget.
+fn apply_preview_upserts(
+    labels: &mut LabelStore,
+    db: &mut Store,
+    upserts: &[(RelationKey, Row)],
+) -> HostResult<()> {
+    use commonfabric_core_store::{binding::Error as BindingError, labels::Error as LabelError};
+
+    for chunk in upserts.chunks(256) {
+        match labels.write(db, |tx| {
+            for (key, row) in chunk {
+                tx.upsert_row(*key, row)?;
+            }
+            Ok(())
+        }) {
+            Ok(()) => {}
+            Err(LabelError::Binding(BindingError::WalBudgetExceeded)) if chunk.len() > 1 => {
+                let (left, right) = chunk.split_at(chunk.len() / 2);
+                apply_preview_upserts(labels, db, left)?;
+                apply_preview_upserts(labels, db, right)?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
     Ok(())
 }
 
