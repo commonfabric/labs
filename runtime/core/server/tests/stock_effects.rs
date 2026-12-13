@@ -816,6 +816,15 @@ fn configure_pool(root: &Path, hash: PlanHash) {
     fs::write(root.join("server.json"), config.to_string()).unwrap();
 }
 
+/// Waits for the writer to close its readers and release the store lock.
+async fn wait_for_park(root: &Path) {
+    let lock = fs::File::open(root.join("space.sqlite-lock")).unwrap();
+    tokio::task::spawn_blocking(move || lock.lock())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 #[tokio::test]
 async fn pooled_writer_recovers_before_reconnect_and_parks_after_settlement() {
     timeout(LIMIT, async {
@@ -863,11 +872,7 @@ async fn pooled_writer_recovers_before_reconnect_and_parks_after_settlement() {
         drop(reader);
 
         // Acquiring the writer lock proves that this read crosses a real park.
-        let lock = fs::File::open(root.join("space.sqlite-lock")).unwrap();
-        tokio::task::spawn_blocking(move || lock.lock())
-            .await
-            .unwrap()
-            .unwrap();
+        wait_for_park(root).await;
         let (mut owner, after) = connect(addr, 1, hash, 1, false).await;
         assert_eq!(after.positions.space, 2);
         send_event(&mut owner, 1, hash, &[7]).await;
@@ -1019,11 +1024,7 @@ async fn pooled_demand_coalesces_and_settles_without_a_viewer() {
         drop((owner, reader));
         Sink::reply(held).await;
 
-        let lock = fs::File::open(root.join("space.sqlite-lock")).unwrap();
-        tokio::task::spawn_blocking(move || lock.lock())
-            .await
-            .unwrap()
-            .unwrap();
+        wait_for_park(root).await;
         let mut reader = authenticate(addr, 1, 2).await;
         assert_eq!(
             subscribe_demand(&mut reader, view, &site.instance, "one").await,
@@ -1031,6 +1032,40 @@ async fn pooled_demand_coalesces_and_settles_without_a_viewer() {
         );
         drop((reader, child));
         assert_eq!(sink.keys.len(), 1);
+        assert!(sink.listener.accept().now_or_never().is_none());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn pooled_compiled_demand_recovers_an_interrupted_request_without_a_viewer() {
+    timeout(LIMIT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut sink = Sink::new().await;
+        let (hash, view, site) = configure_demand(root, &sink);
+        configure_pool(root, hash);
+        let (child, addr) = binary(root).await;
+        let mut reader = authenticate(addr, 1, 2).await;
+        assert_eq!(
+            subscribe_demand(&mut reader, view, &site.instance, "one").await,
+            0
+        );
+        let held = sink.accept().await;
+        // Kill the writer after delivery but before the sink acknowledges it.
+        drop(child);
+        drop((reader, held));
+
+        let (child, _) = binary(root).await;
+        let retry = sink.accept().await;
+        assert_eq!(sink.attempts.len(), 2);
+        assert_eq!(sink.attempts[0], sink.attempts[1]);
+        assert_eq!(sink.keys.len(), 1);
+        Sink::reply(retry).await;
+        wait_for_park(root).await;
+        drop(child);
+        verify_compiled(&root.join("space.sqlite"), &site, &sink);
         assert!(sink.listener.accept().now_or_never().is_none());
     })
     .await
@@ -1466,12 +1501,7 @@ async fn directory_publishes_a_live_reply_and_parks_before_the_next_read() {
         let delta = settled(&mut owner).await;
         drop(owner);
 
-        // The writer releases this lock only after its readers have closed.
-        let lock = fs::File::open(data.join("space.sqlite-lock")).unwrap();
-        tokio::task::spawn_blocking(move || lock.lock())
-            .await
-            .unwrap()
-            .unwrap();
+        wait_for_park(&data).await;
         let (owner, first) = subscription(
             signed_socket(addr, 1).await,
             space.to_vec(),
