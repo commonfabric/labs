@@ -201,10 +201,10 @@ fn shape(plan: &ExecutablePlan) -> BTreeMap<u32, (u8, Option<u32>, Option<u32>)>
 
 /// Trusted ownership at the event's durable prefix. The installation's
 /// singleton identity is independent of this principal.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub struct PatternSpace {
     pub id: crate::directory::SpaceId,
-    pub owner: PrincipalId,
+    pub roles: SpaceRoles,
 }
 
 /// The basis for admitting a save or a lineage upgrade.
@@ -219,11 +219,11 @@ pub enum UpgradeAuthority {
 /// unspecified, so a matching lineage alone confers no authority.
 pub fn authorize_pattern_upgrade(
     actor: PrincipalId,
-    space: PatternSpace,
+    space: &PatternSpace,
     _lineage: impl Into<Option<LineageId>>,
     _offered: impl Into<Option<PlanHash>>,
 ) -> Result<UpgradeAuthority, RefusalReason> {
-    if actor == space.owner {
+    if role(actor, &space.roles) == Some(Role::Owner) {
         Ok(UpgradeAuthority::Owner)
     } else {
         Err(RefusalReason::Refused("Pattern upgrade denied".into()))
@@ -234,7 +234,7 @@ impl PatternSpace {
     /// Preflights a request before compilation and checks the concrete offer
     /// again at the writer's durable prefix.
     pub(crate) fn authorize(
-        self,
+        &self,
         actor: PrincipalId,
         offer: Option<(LineageId, PlanHash)>,
     ) -> Result<UpgradeAuthority, RefusalReason> {
@@ -245,7 +245,7 @@ impl PatternSpace {
     /// Stages a save or upgrade in the event's overlay only after admission.
     /// An instance made from a reference uses its own write (DATA-72).
     pub fn stage_upgrade(
-        self,
+        &self,
         event: &QueuedEvent,
         offered: &commonfabric_core_verify::InstalledPlan,
         stage: impl FnOnce(

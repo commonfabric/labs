@@ -17,6 +17,8 @@ pub mod labels;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod log;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub mod members;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod park;
 pub mod schema;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]

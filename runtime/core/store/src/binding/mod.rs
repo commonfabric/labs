@@ -320,6 +320,7 @@ enum OpenMode {
 
 /// A locked space with one primary connection and a separate checkpointer for writes.
 pub struct Store {
+    pub(crate) members: crate::members::Members,
     db: Database,
     checkpointer: Option<Checkpointer>,
     catalog: Catalog,
@@ -444,19 +445,19 @@ impl Store {
         #[cfg(all(test, unix))]
         crate::park::fault::wake("catalog")?;
         let catalog = Catalog::load(&db)?;
-        Ok((
-            Self {
-                db,
-                checkpointer,
-                catalog,
-                path,
-                page_size,
-                readers: Arc::default(),
-                retry_limits: Default::default(),
-                _lock: lock,
-            },
-            head,
-        ))
+        let mut store = Self {
+            members: Default::default(),
+            db,
+            checkpointer,
+            catalog,
+            path,
+            page_size,
+            readers: Arc::default(),
+            retry_limits: Default::default(),
+            _lock: lock,
+        };
+        store.open_members()?;
+        Ok((store, head))
     }
 
     fn prepare_metadata(
@@ -880,6 +881,7 @@ impl Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
+        self.members.close();
         self.readers.close();
     }
 }
@@ -914,7 +916,8 @@ fn current_metadata(db: &Database) -> Result<bool> {
     }
     let ready = db.query(
         "SELECT v FROM meta WHERE k='format'
-         AND EXISTS (SELECT 1 FROM meta WHERE k='store_instance_id')",
+         AND EXISTS (SELECT 1 FROM meta WHERE k='store_instance_id')
+         AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='member_changes' AND type='table')",
         [],
         |row| row.get::<_, Vec<u8>>(0),
     )?;

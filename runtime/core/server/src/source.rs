@@ -15,10 +15,12 @@ use commonfabric_core_compiler::{
     Analysis, CompileRequest, CompileResponse, CompiledPlan, Diagnostic, LockMode, PlanLock,
     SourceBundle, lock::Namespace,
 };
+use commonfabric_core_exec::roles::SpaceRoles;
 use commonfabric_core_ir::plan::{PlanHash, SubPlanTarget, decode_plan, executable_hash};
 use commonfabric_core_store::{
     binding::{self, SourceBundleRecord, SourceFiles, SourcePlan, Store, StoredSourceBundle},
     events::{AdmittedEvent, PrincipalId},
+    members::Members,
     sequencer::Sequencer,
 };
 use commonfabric_core_verify::{InstalledPlan, succession::PlanSource};
@@ -77,7 +79,7 @@ impl From<binding::Error> for SaveError {
 
 type Reply<T> = oneshot::Sender<Result<T, SaveError>>;
 
-/// Binds an operator-provisioned owner and compiler to one running space.
+/// Binds a compiler to one running space.
 /// Callers pass the authenticated actor, never an owner or artifact from the wire.
 pub struct PatternService<'a> {
     space: PatternSpace,
@@ -99,7 +101,10 @@ impl<'a> PatternService<'a> {
         let id = worker.queue.id.as_slice().try_into()?;
         Ok(Self::from_queue(
             worker.queue.clone(),
-            PatternSpace { id, owner },
+            PatternSpace {
+                id,
+                roles: SpaceRoles::default().with_owner(owner),
+            },
             pool,
             emitter,
         ))
@@ -124,7 +129,11 @@ impl<'a> PatternService<'a> {
 
     /// Compiles a canonical request and queues only a verified result.
     pub async fn save(&self, actor: PrincipalId, frame: &[u8]) -> Result<Saved, SaveError> {
-        self.space
+        let mut space = self.space.clone();
+        space.roles = space
+            .roles
+            .with_members(&membership(&self.queue, self.notify).await?);
+        space
             .authorize(actor, None)
             .map_err(|_| SaveError::Refused)?;
         self.compile_and_install(actor, frame, None).await
@@ -137,12 +146,16 @@ impl<'a> PatternService<'a> {
         actor: PrincipalId,
         hash: PlanHash,
     ) -> Result<Saved, SaveError> {
-        self.space
-            .authorize(actor, None)
-            .map_err(|_| SaveError::Refused)?;
         let (reply, source) = oneshot::channel();
-        self.queue
-            .pattern(PatternCommand::Recompile { hash, reply }, 32)?;
+        self.queue.pattern(
+            PatternCommand::Recompile {
+                hash,
+                actor,
+                space: self.space.clone(),
+                reply,
+            },
+            32,
+        )?;
         let stored = source.await.map_err(|_| SaveError::Busy)??;
         let bundle = decode_bundle(&stored)?;
         if bundle.lock.is_none() {
@@ -195,7 +208,7 @@ impl<'a> PatternService<'a> {
             |admission, time| PatternCommand::Install {
                 admission,
                 time,
-                space: self.space,
+                space: self.space.clone(),
                 offer: Box::new(offer),
                 reply,
             },
@@ -207,13 +220,29 @@ impl<'a> PatternService<'a> {
     }
 }
 
+/// Obtains the writer's shared relation without opening another store.
+pub(crate) async fn membership(
+    queue: &Queue,
+    notify: Option<&(dyn Fn() + Sync)>,
+) -> Result<Members, SaveError> {
+    let (reply, receiver) = oneshot::channel();
+    queue.pattern(PatternCommand::Membership(reply), 0)?;
+    if let Some(notify) = notify {
+        notify();
+    }
+    receiver.await.map_err(|_| SaveError::Busy)
+}
+
 pub(crate) enum PatternCommand {
+    Membership(oneshot::Sender<Members>),
     Fetch {
         session: Arc<Session>,
         hash: PlanHash,
         reply: Reply<wire::Fetched>,
     },
     Recompile {
+        actor: PrincipalId,
+        space: PatternSpace,
         hash: PlanHash,
         reply: Reply<StoredSourceBundle>,
     },
@@ -236,6 +265,9 @@ impl PatternCommand {
     ) -> crate::HostResult<()> {
         let store = sequencer.store();
         match self {
+            Self::Membership(reply) => {
+                let _ = reply.send(store.members().clone());
+            }
             Self::Fetch {
                 session,
                 hash,
@@ -251,14 +283,24 @@ impl PatternCommand {
                 };
                 let _ = reply.send(result);
             }
-            Self::Recompile { hash, reply } => {
-                let result = read(store, hash).and_then(|stored| {
-                    let history = store.source_history(hash)?;
-                    if !history.is_empty() && !history.iter().any(|(plan, _)| *plan == hash) {
-                        return Err(SaveError::InvalidSource);
-                    }
-                    Ok(stored)
-                });
+            Self::Recompile {
+                hash,
+                actor,
+                mut space,
+                reply,
+            } => {
+                space.roles = space.roles.with_members(store.members());
+                let result = space
+                    .authorize(actor, None)
+                    .map_err(|_| SaveError::Refused)
+                    .and_then(|_| read(store, hash))
+                    .and_then(|stored| {
+                        let history = store.source_history(hash)?;
+                        if !history.is_empty() && !history.iter().any(|(plan, _)| *plan == hash) {
+                            return Err(SaveError::InvalidSource);
+                        }
+                        Ok(stored)
+                    });
                 let _ = reply.send(result);
             }
             Self::Install {
@@ -499,9 +541,10 @@ impl Offer {
     fn prepare(
         &mut self,
         store: &Store,
-        space: PatternSpace,
+        mut space: PatternSpace,
         actor: PrincipalId,
     ) -> Result<(), SaveError> {
+        space.roles = space.roles.with_members(store.members());
         let PlanSource {
             lineage,
             plan_hash,

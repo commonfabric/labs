@@ -338,17 +338,14 @@ async fn check_publication(compiled: CompiledPlan, predict: bool) {
 
 const POLL: &str = r#"
 import { handler, pattern, UI, type PatternState, type PerSession, type PerSpace,
-  type Principal, type Default, type Confidential, type CurrentPrincipal, type WriteAuthorizedBy } from "@commonfabric/pattern-language";
+  type Principal, type Default, type Confidential, type CurrentPrincipal, type Verb, type WriteAuthorizedBy } from "@commonfabric/pattern-language";
 interface Option { title: string; author: Principal }
 interface State {
   host?: PerSpace<Principal>;
   draft: PerSession<Confidential<Default<string, "">, readonly [{
     type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
   }]>>;
-  options: PerSpace<Default<Option[], []>>;
-}
-interface Poll extends State {
-  options: WriteAuthorizedBy<State["options"], typeof add>;
+  options: PerSpace<WriteAuthorizedBy<Default<Option[], []>, typeof add>>;
 }
 const claim = handler<void, State>((_, s, { issuer }) => {
   if (s.host === undefined) s.host = issuer;
@@ -356,14 +353,15 @@ const claim = handler<void, State>((_, s, { issuer }) => {
 const edit = handler<{ detail: { value: string } }, Pick<State, "draft">>(
   ({ detail }, s) => { s.draft = detail.value; }
 );
-const add = handler<{ detail: { value: string } }, State>(({ detail }, s, { issuer }) => {
+type Submission = { detail: { value: string } };
+const add: (state: State) => Verb<Submission> = handler<Submission, State>(({ detail }, s, { issuer }) => {
   if (s.host !== issuer) throw new Error("Only the host can add an option");
   const title = detail.value.trim();
   if (title === "") return;
   s.options.push({ title, author: issuer });
   s.draft = "";
 });
-export const Ballot = pattern((s: PatternState<Poll>) => {
+export const Ballot = pattern((s: PatternState<State>) => {
   const submission = { value: s.draft };
   const addHere = add(s);
   return { [UI]: <div>

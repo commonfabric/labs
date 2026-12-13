@@ -44,6 +44,7 @@ use commonfabric_core_exec::{
         release::{CheckedFrame, Recipient, Release},
     },
     eval::Evaluator,
+    roles::{Role, SpaceRoles, role},
     runtime::{Change, apply_rows},
     subs::ViewWindow,
 };
@@ -299,9 +300,12 @@ impl BrowserBindings {
     fn new(assets: Arc<PlanAssets>, principals: Vec<PrincipalId>, seed: Bootstrap) -> Self {
         Self {
             assets,
-            principals,
             seed,
-            roots: Default::default(),
+            roots: roots::Roots {
+                roles: SpaceRoles::provisioned(principals.iter().copied()),
+                ..Default::default()
+            },
+            principals,
             routes: Default::default(),
             indexes: BTreeMap::new(),
             peers: BTreeMap::new(),
@@ -557,7 +561,7 @@ fn window(request: &crate::protocol::ViewWindow) -> HostResult<ViewWindow> {
     })
 }
 
-fn is_refresh(message: &EventMessage) -> bool {
+pub(crate) fn is_refresh(message: &EventMessage) -> bool {
     HandlerId(message.handler) == views::REFRESH && message.arguments.is_empty()
 }
 
@@ -602,7 +606,12 @@ impl BrowserBindings {
                 Failure::new("validate", commonfabric_core_exec::Refusal::InvalidInput),
             )
         };
-        if request.rule.is_none() && is_refresh(&request.message) {
+        let refresh = request.rule.is_none() && is_refresh(&request.message);
+        let required = if refresh { Role::Reader } else { Role::Writer };
+        if role(actor.principal, &self.roots.roles).is_none_or(|r| r < required) {
+            return Ok(invalid("space access refused"));
+        }
+        if refresh {
             let policy = self.policy(plan, labels, actor, request.admitted_at_ms())?;
             let Some(peer) = self.peers.get(&actor.id) else {
                 return Ok(invalid("unknown session"));
@@ -936,6 +945,9 @@ impl BrowserBindings {
         actor: ActingSession,
         request: &SubscribeMessage,
     ) -> HostResult<FirstMessage> {
+        if !role(actor.principal, &self.roots.roles).is_some_and(Role::can_read) {
+            return Err("Space read refused".into());
+        }
         let hash = self.root_hash(read.store(), request)?;
         let verified = self
             .assets
@@ -1098,6 +1110,9 @@ impl BrowserBindings {
         let mut active = None;
         let mut states = Vec::new();
         let result: HostResult<FrameDelivery> = (|| {
+            if !role(peer.actor.principal, &self.roots.roles).is_some_and(Role::can_read) {
+                return Err("Space read refused".into());
+            }
             let mut classes = BTreeMap::new();
             let mut new_children = BTreeSet::new();
             let mut applied_updates = Vec::new();
@@ -1339,7 +1354,7 @@ impl Bindings for BrowserBindings {
         } else {
             None
         };
-        if !store.write(|w| w.root_event(actor.principal, event, target))? {
+        if !commonfabric_core_exec::roles::designate_root(store, actor.principal, event, target)? {
             return Ok(false);
         }
         if self.root_required() {
@@ -1394,6 +1409,9 @@ impl Bindings for BrowserBindings {
         Ok(delivery)
     }
     fn may_receive_plan(&self, actor: ActingSession, hash: PlanHash) -> bool {
+        if !role(actor.principal, &self.roots.roles).is_some_and(Role::can_read) {
+            return false;
+        }
         let Some(peer) = self.peers.get(&actor.id).filter(|peer| peer.actor == actor) else {
             return false;
         };
@@ -1440,6 +1458,9 @@ impl Bindings for BrowserBindings {
         actor: ActingSession,
         request: &SubscribeMessage,
     ) -> HostResult<()> {
+        if !role(actor.principal, &self.roots.roles).is_some_and(Role::can_read) {
+            return Err("Space read refused".into());
+        }
         let hash = self.root_hash(store, request)?;
         let verified = self
             .assets
@@ -1557,7 +1578,16 @@ impl Bindings for BrowserBindings {
     fn event_preparer(&self) -> EventPreparer {
         let assets = self.assets.clone();
         let supplied = self.supplied.clone();
+        let roles = self.roots.roles.clone();
         Box::new(move |actor, message| {
+            let required = if is_refresh(message) {
+                Role::Reader
+            } else {
+                Role::Writer
+            };
+            if role(actor.principal, &roles).is_none_or(|r| r < required) {
+                return None;
+            }
             let plan_hash = message.instance.as_slice().try_into().ok()?;
             let hash = PlanHash(plan_hash);
             let verified = assets.instance(hash)?.installed.verified();
@@ -1909,13 +1939,8 @@ pub struct ExecSpaceCore<B = BrowserBindings> {
 }
 
 impl ExecSpaceCore {
-    pub(crate) fn route_roots(
-        &mut self,
-        space: [u8; 32],
-        owner: Option<PrincipalId>,
-        homes: roots::Homes,
-    ) {
-        self.bindings.roots.owner = owner;
+    pub(crate) fn route_roots(&mut self, space: [u8; 32], roles: SpaceRoles, homes: roots::Homes) {
+        self.bindings.roots.roles = roles;
         self.bindings.roots.space = space;
         self.bindings.roots.homes = homes;
     }

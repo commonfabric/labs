@@ -21,6 +21,8 @@ pub mod members;
 #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod pattern_refs;
 pub mod render;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod roles;
 #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod rules;
 pub mod runtime;

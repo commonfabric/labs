@@ -24,6 +24,7 @@ use axum::{
     serve::Listener,
 };
 use commonfabric_core_abi::source::{SaveResult, SourceMessage, SourceResult};
+use commonfabric_core_exec::roles::{Role, SpaceRoles, role};
 use commonfabric_core_ir::plan::{
     ExecutablePlan, PlanHash, SubPlanTarget, TemplateNode, ViewId, decode_executable, decode_plan,
     encode_executable, executable_hash,
@@ -436,7 +437,14 @@ pub async fn serve_with_compiler(
         space.shutdown().await?;
         return Err("The space database must be outside the public asset root".into());
     }
+    let members = crate::source::membership(&space.queue, None)
+        .await
+        .map_err(|_| "Space unavailable")?;
     let routes = Routes::Single(Endpoint {
+        roles: config
+            .auth
+            .pattern_space(&space.queue.id)
+            .with_members(&members),
         queue: space.queue.clone(),
         plans: config.plans,
     });
@@ -990,30 +998,30 @@ async fn websocket(
             }
             let established = match (&state.routes, target, principal) {
                 (Routes::Single(endpoint), _, Some(p)) => endpoint
-                    .queue
                     .connect(p)
-                    .map(|(s, o)| (endpoint.queue.clone(), s, o, None)),
+                    .map(|(s, o)| (endpoint.clone(), s, o, None)),
                 (Routes::Multi { pool, .. }, Some(id), Some(p)) => pool
                     .access(id, move |root| {
                         let Root::Sessions(endpoint, connections) = root else {
                             return None;
                         };
-                        let (session, output) = endpoint.queue.connect(p)?;
+                        let (session, output) = endpoint.connect(p)?;
                         let browser = crate::exec_core::browser(connections, session.acting);
-                        Some((endpoint.queue.clone(), session, output, Some((id, browser))))
+                        Some((endpoint.clone(), session, output, Some((id, browser))))
                     })
                     .await
                     .ok()
                     .flatten(),
                 _ => None,
             };
-            let Some((queue, session, output, target)) = established else {
+            let Some((endpoint, session, output, target)) = established else {
                 let _ = timeout(WRITE_DEADLINE, socket.send(Message::Close(None))).await;
                 return;
             };
             let mut connection = Connection {
                 source_token: None,
-                queue,
+                queue: endpoint.queue,
+                roles: endpoint.roles,
                 session,
                 state,
                 target,
@@ -1041,11 +1049,22 @@ async fn authenticate(
 }
 
 struct Connection {
+    roles: SpaceRoles,
     source_token: Option<[u8; 32]>,
     state: Arc<HttpState>,
     target: Option<(SpaceId, commonfabric_core_exec::client::BrowserSession)>,
     queue: Arc<Queue>,
     session: Arc<Session>,
+}
+
+impl Endpoint {
+    fn connect(
+        &self,
+        actor: commonfabric_core_store::events::PrincipalId,
+    ) -> Option<(Arc<Session>, mpsc::Receiver<Outbound>)> {
+        role(actor, &self.roles).filter(|r| *r >= Role::Reader)?;
+        self.queue.connect(actor)
+    }
 }
 
 impl Drop for Connection {
@@ -1143,14 +1162,18 @@ impl Connection {
                 let actor = self.session.acting.principal;
                 let queue = self.queue.clone();
                 let state = self.state.clone();
-                let Some(binding) = state
-                    .auth
-                    .pattern_space(&queue.id)
-                    .filter(|binding| space == queue.id && binding.authorize(actor, None).is_ok())
-                else {
+                let Ok(id) = queue.id.as_slice().try_into() else {
                     reply(SaveResult::Refused);
                     return true;
                 };
+                let binding = crate::exec_core::PatternSpace {
+                    id,
+                    roles: self.roles.clone(),
+                };
+                if space != queue.id || binding.authorize(actor, None).is_err() {
+                    reply(SaveResult::Refused);
+                    return true;
+                }
                 let Ok(slot) = state.compile_slots.clone().try_acquire_owned() else {
                     reply(SaveResult::Busy {
                         retry_after_ms: 100,
@@ -1224,6 +1247,21 @@ impl Connection {
                                 if !self.source_request(message, &mut saves).await { break; }
                                 continue;
                             };
+                            // Retry delivery can finish in the queue before event preparation.
+                            if let ClientMessage::Event(event) = &message
+                                && !crate::exec_core::is_refresh(event)
+                                && !role(self.session.acting.principal, &self.roles).is_some_and(Role::can_write)
+                            {
+                                use crate::protocol::{EventOutcome, FrameMessage, Outcome, ServerMessage};
+                                self.session.send(ServerMessage::Frame(FrameMessage {
+                                    outcomes: vec![EventOutcome {
+                                        client_event_id: event.client_event_id.clone(),
+                                        kind: Outcome::Refused { reason: "Refused".encode_utf16().collect() },
+                                    }],
+                                    ..Default::default()
+                                }));
+                                continue;
+                            }
                             if let ClientMessage::Subscribe(request) = &message
                                 && request.space != self.queue.id
                                 && let (Routes::Multi { pool, .. }, Some((id, browser))) = (&self.state.routes, &self.target)

@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS pattern_versions(
     PRIMARY KEY(lineage,hash), UNIQUE(lineage,revision)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS root_events(
-    event BLOB PRIMARY KEY, instance BLOB
+    actor BLOB NOT NULL, event BLOB NOT NULL, instance BLOB,
+    PRIMARY KEY(actor,event)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS space_root(
     singleton INTEGER PRIMARY KEY CHECK(singleton=1), owner BLOB NOT NULL, instance BLOB
@@ -155,6 +156,18 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 }
 
 impl Store {
+    /// The initial root principal for a space without a populated ACL.
+    pub fn root_founder(&self) -> Result<Option<crate::events::PrincipalId>> {
+        Ok(self
+            .db()
+            .query(
+                "SELECT owner FROM space_root WHERE length(owner)=32",
+                [],
+                |r| Ok(crate::events::PrincipalId(r.get(0)?)),
+            )?
+            .pop())
+    }
+
     /// Installs the space's composition tables before opening readers.
     pub fn prepare_instances(&mut self) -> Result<()> {
         self.write(|writer| writer.write_op(|db| {
@@ -162,6 +175,14 @@ impl Store {
                 db.batch("ALTER TABLE pattern_references RENAME TO pattern_refs")?;
             }
             db.batch(SCHEMA)?;
+            // Unscoped retries belong to the founding principal.
+            if db.query("SELECT 1 FROM pragma_table_info('root_events') WHERE name='actor'", [], |_| Ok(()))?.is_empty() {
+                db.batch("ALTER TABLE root_events RENAME TO founder_events")?;
+                db.batch(SCHEMA)?;
+                db.batch("INSERT INTO root_events(actor,event,instance)
+                    SELECT space_root.owner, event, founder_events.instance FROM founder_events CROSS JOIN space_root;
+                    DROP TABLE founder_events;")?;
+            }
             db.batch(interface::SCHEMA)
         }))
     }
@@ -169,25 +190,28 @@ impl Store {
 
 impl Writer<'_> {
     /// Records the founding principal once, before any designation event.
-    pub fn initialize_root(&self, owner: crate::events::PrincipalId) -> Result<bool> {
+    pub fn initialize_root(&self, owner: Option<crate::events::PrincipalId>) -> Result<bool> {
         self.write_op(|db| {
             Ok(db.execute(
-                "INSERT OR IGNORE INTO space_root(singleton,owner) VALUES(1,?)",
-                [owner.0],
+                "INSERT INTO space_root(singleton,owner) VALUES(1,?)
+                 ON CONFLICT(singleton) DO UPDATE SET owner=excluded.owner
+                 WHERE length(space_root.owner)=0 AND length(excluded.owner)=32
+                   AND NOT EXISTS(SELECT 1 FROM root_events)",
+                [owner.as_ref().map_or(&[][..], |p| p.0.as_slice())],
             )? == 1)
         })
     }
 
-    /// Applies the authenticated owner's designation in the event transaction.
-    pub fn designate_root(&self, actor: crate::events::PrincipalId, id: Option<Id>) -> Result<()> {
+    /// Writes a root candidate selected by the executor after authorization.
+    pub fn set_root(&self, id: Option<Id>) -> Result<()> {
         self.write_op(|db| {
             let target = id.map(|id| *id.as_bytes());
             let changed = db.execute(
-                "UPDATE space_root SET instance=?1 WHERE owner=?2
+                "UPDATE space_root SET instance=?1 WHERE singleton=1
                  AND (?1 IS NULL OR EXISTS(
                    SELECT 1 FROM instances WHERE id=?1 AND owner IS NULL
                  ))",
-                params![target, actor.0],
+                params![target],
             )?;
             if changed != 1 {
                 return Err(Error::Format("Root designation refused"));
@@ -204,21 +228,12 @@ impl Writer<'_> {
         event: &[u8],
         id: Option<Id>,
     ) -> Result<bool> {
-        if !self.write_op(|db| {
-            Ok(!db
-                .query("SELECT 1 FROM space_root WHERE owner=?", [actor.0], |_| {
-                    Ok(())
-                })?
-                .is_empty())
-        })? {
-            return Ok(false);
-        }
         let target = id.map(|id| *id.as_bytes());
         let prior = self.write_op(|db| {
             Ok(db
                 .query(
-                    "SELECT instance FROM root_events WHERE event=?",
-                    [event],
+                    "SELECT instance FROM root_events WHERE actor=? AND event=?",
+                    params![actor.0, event],
                     |r| r.get::<_, Option<[u8; 32]>>(0),
                 )?
                 .pop())
@@ -226,11 +241,11 @@ impl Writer<'_> {
         if let Some(prior) = prior {
             return Ok(prior == target);
         }
-        self.designate_root(actor, id)?;
+        self.set_root(id)?;
         self.write_op(|db| {
             db.execute(
-                "INSERT INTO root_events(event,instance) VALUES(?,?)",
-                params![event, target],
+                "INSERT INTO root_events(actor,event,instance) VALUES(?,?,?)",
+                params![actor.0, event, target],
             )?;
             Ok(true)
         })

@@ -7,6 +7,7 @@ use std::{
 };
 
 use axum::http::uri::Authority;
+use commonfabric_core_exec::roles::{SpaceRoles, role};
 use commonfabric_core_store::events::PrincipalId;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -52,8 +53,8 @@ impl Challenge {
 /// The authorized signers and bounded challenge state of one HTTP server.
 pub struct Auth {
     server: String,
-    allowed: HashSet<PrincipalId>,
-    pattern_owners: BTreeMap<[u8; 32], PrincipalId>,
+    signers: SpaceRoles,
+    spaces: BTreeMap<[u8; 32], SpaceRoles>,
     dev: Vec<SigningKey>,
     pub(crate) dev_origins: BTreeMap<String, Authority>,
     pending: Semaphore,
@@ -77,8 +78,8 @@ impl Auth {
         allowed.extend(dev.iter().map(|key| principal(key.verifying_key())));
         Ok(Self {
             server: did(&server),
-            allowed,
-            pattern_owners: BTreeMap::new(),
+            signers: SpaceRoles::provisioned(allowed),
+            spaces: BTreeMap::new(),
             dev,
             dev_origins: BTreeMap::new(),
             pending: Semaphore::new(max_challenges),
@@ -86,8 +87,7 @@ impl Auth {
         })
     }
 
-    /// Binds space IDs to operator-provisioned owner DIDs. Spaces without
-    /// a binding accept no saves, even with only one authorized viewer.
+    /// Supplies founding principals for spaces without a durable ACL.
     pub fn with_pattern_owners(
         mut self,
         owners: BTreeMap<String, String>,
@@ -95,17 +95,21 @@ impl Auth {
         for (space, did) in owners {
             let id = decode_hex(&space).ok_or("Invalid pattern owner space ID")?;
             let owner = principal(parse_did(&did).ok_or("Invalid pattern owner DID")?);
-            if !self.allowed.contains(&owner) {
+            if role(owner, &self.signers).is_none() {
                 return Err("Pattern owner must be an authorized principal".into());
             }
-            self.pattern_owners.insert(id, owner);
+            self.spaces
+                .insert(id, self.signers.clone().with_owner(owner));
         }
         Ok(self)
     }
 
-    pub(crate) fn pattern_space(&self, space: &[u8]) -> Option<crate::exec_core::PatternSpace> {
-        let (&id, &owner) = self.pattern_owners.get_key_value(space)?;
-        Some(crate::exec_core::PatternSpace { id, owner })
+    pub(crate) fn pattern_space(&self, space: &[u8]) -> SpaceRoles {
+        self.spaces.get(space).unwrap_or(&self.signers).clone()
+    }
+
+    pub(crate) fn signers(&self) -> &SpaceRoles {
+        &self.signers
     }
 
     /// Adds exact browser origins for loopback-proxied development sessions.
@@ -126,7 +130,7 @@ impl Auth {
 
     /// Returns the identities provisioned for this space.
     pub fn principals(&self) -> Vec<PrincipalId> {
-        self.allowed.iter().copied().collect()
+        self.signers.principals()
     }
 
     /// Returns the development signers in selector order.
@@ -175,7 +179,7 @@ impl Auth {
         let key = parse_key_token(fields.next()?)?;
         let signature = Signature::from_bytes(&decode_hex::<64>(fields.next()?)?);
         let identity = principal(key);
-        if fields.next().is_some() || !self.allowed.contains(&identity) {
+        if fields.next().is_some() || role(identity, &self.signers).is_none() {
             return None;
         }
         let payload = challenge.message.signing_bytes(&self.server)?;

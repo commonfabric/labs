@@ -191,7 +191,7 @@ impl MultiConfig {
             if let Some(d) = entry.deadline {
                 let key = parse_did(&d.installer).ok_or("Invalid rule installer")?;
                 let installer = PrincipalId(key.to_bytes());
-                if !principals.contains(&installer) {
+                if commonfabric_core_exec::roles::role(installer, auth.signers()).is_none() {
                     return Err("Unauthorized rule installer".into());
                 }
                 schedule.next_due = Some(
@@ -243,12 +243,12 @@ impl MultiConfig {
         } else {
             Arc::new(homes)
         };
-        let owners = spaces
+        let roles = spaces
             .iter()
-            .filter_map(|(id, _)| auth.pattern_space(id).map(|space| (*id, space.owner)))
+            .map(|(id, _)| (*id, auth.pattern_space(id)))
             .collect();
         let core = Browser {
-            owners,
+            roles,
             homes,
             remote,
             home_bootstrap: self.home_bootstrap,
