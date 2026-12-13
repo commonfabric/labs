@@ -1,7 +1,7 @@
 // @jsxImportSource @commonfabric/pattern-language
 // @jsxImportSourceTypes @commonfabric/pattern-language
 
-/** Two independently authored pieces presented through one attachment slot. */
+/** Three independently authored pieces presented through one attachment slot. */
 
 // deno-lint-ignore cf-package/no-self-import -- Exercise the public authoring surface.
 import {
@@ -44,6 +44,7 @@ export const Note = pattern((s: PatternState<NoteInput>) => ({
   open: show(s),
   [UI]: <article>{s.expanded ? s.text : s.title}</article>,
 }));
+
 /** Uses the poll question as its exported heading. */
 export const Poll = pattern((s: PatternState<PollInput>) => ({
   title: s.question,
@@ -52,6 +53,24 @@ export const Poll = pattern((s: PatternState<PollInput>) => ({
     <article>{s.question}{s.expanded && <span>{s.votes} votes</span>}</article>
   ),
 }));
+
+interface LinkInput extends Disclosure {
+  title: string;
+  url: string;
+}
+
+/** Reveals the provider's destination through the same disclosure verb. */
+export const LinkCard = pattern((s: PatternState<LinkInput>) => ({
+  title: s.title,
+  open: show(s),
+  [UI]: (
+    <article>
+      {s.title}
+      {s.expanded && <a href={s.url}>{s.url}</a>}
+    </article>
+  ),
+}));
+
 interface Envelope {
   card: InstanceRef<Card>;
 }
@@ -69,15 +88,18 @@ export const Adapter = pattern((s: PatternState<Envelope>) => ({
     </article>
   ),
 }));
-/** Supplies the same consumer with two different instances. */
+
+/** Supplies the same consumer with three different instances. */
 export const Conversation = pattern((s: PatternState<{ title: string }>) => {
   const note = Note({ title: s.title, text: "North entrance" });
   const poll = Poll({ question: "Which entrance?", votes: 4 });
+  const link = LinkCard({ title: "Map", url: "https://example.org/" });
   return {
     [UI]: (
       <section>
         <Adapter card={note} />
         <Adapter card={poll} />
+        <Adapter card={link} />
       </section>
     ),
   };

@@ -21,8 +21,7 @@ import {
 
 import type { Attachment } from "./pieces.tsx";
 
-// Each field has one reviewed writer. The owner removes the authored row
-// and stamps a separate moderation field on the surviving message.
+/** Stamps the issuer and restricts a field to the declared handlers. */
 type Reviewed<T, Writer> = AuthoredByCurrentUser<WriteAuthorizedBy<T, Writer>>;
 
 /** A room label is computed from the placement's public minimum. */
@@ -41,6 +40,7 @@ export interface Room {
 /** One piece in the shared attachment picker. */
 export interface Card {
   item?: InstanceRef<Attachment>;
+  pinChanges: number;
   room: string;
   title: string;
   kind: string;
@@ -50,7 +50,7 @@ export interface Card {
 interface Body {
   author: Reviewed<Principal, typeof submit>;
   name: Reviewed<string, typeof submit>;
-  text: Reviewed<string, typeof submit>;
+  text: Reviewed<string, readonly [typeof submit, typeof obliterate]>;
 }
 
 /** A tombstone keeps its location and time. Obliteration also clears the byline. */
@@ -329,6 +329,7 @@ export const obliterate: (state: Moderation) => Verb<{ confirm: boolean }> =
     } else if (room.owner !== issuer) {
       throw new Error("Only the owner can remove this message.");
     }
+    body.text = "";
     m.body = undefined;
     s.bodies.remove(body);
     m.status = "obliterated";

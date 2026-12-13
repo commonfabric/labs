@@ -10,26 +10,25 @@ import {
   type InstanceRef,
   pattern,
   type PatternState,
-  type PerSession,
   UI,
   type Verb,
 } from "@commonfabric/pattern-language";
 
-/** Each provider defines the effect of toggling its preview. */
+/** Each provider defines the effect of pinning its preview. */
 export interface Attachment {
   title: string;
   toggle: Verb<void>;
 }
 
-interface Disclosure {
-  expanded: PerSession<Default<boolean, false>>;
+interface Pin {
+  pinned: Default<boolean, false>;
 }
 
-const toggle = handler<void, Disclosure>((_, s) => {
-  s.expanded = !s.expanded;
+const toggle = handler<void, Pin>((_, s) => {
+  s.pinned = !s.pinned;
 });
 
-interface NoteInput extends Disclosure {
+interface NoteInput extends Pin {
   title: Default<string, "Field notes">;
 }
 
@@ -37,15 +36,17 @@ interface NoteInput extends Disclosure {
 export const Note = pattern((s: PatternState<NoteInput>) => ({
   title: s.title,
   toggle: toggle(s),
-  expanded: s.expanded,
   [UI]: (
-    <strong style="display:inline-block;padding:3px 7px;border-radius:7px;font-size:12px;margin-right:5px;color:#215468;background-color:#dbf2f5">
-      Note
+    <strong
+      title={s.title}
+      style="display:inline-block;padding:3px 7px;border-radius:7px;font-size:12px;margin-right:5px;color:#215468;background-color:#dbf2f5"
+    >
+      {s.pinned ? "Note · Pinned" : "Note"}
     </strong>
   ),
 }));
 
-interface PollInput extends Disclosure {
+interface PollInput extends Pin {
   question: Default<string, "Best day?">;
 }
 
@@ -53,15 +54,17 @@ interface PollInput extends Disclosure {
 export const Poll = pattern((s: PatternState<PollInput>) => ({
   title: s.question,
   toggle: toggle(s),
-  expanded: s.expanded,
   [UI]: (
-    <strong style="display:inline-block;padding:3px 7px;border-radius:7px;font-size:12px;margin-right:5px;color:#7649a1;background-color:#f0e5ff">
-      Poll
+    <strong
+      title={s.question}
+      style="display:inline-block;padding:3px 7px;border-radius:7px;font-size:12px;margin-right:5px;color:#7649a1;background-color:#f0e5ff"
+    >
+      {s.pinned ? "Poll · Pinned" : "Poll"}
     </strong>
   ),
 }));
 
-interface LinkInput extends Disclosure {
+interface LinkInput extends Pin {
   title: Default<string, "Reference">;
 }
 
@@ -69,10 +72,12 @@ interface LinkInput extends Disclosure {
 export const LinkCard = pattern((s: PatternState<LinkInput>) => ({
   title: s.title,
   toggle: toggle(s),
-  expanded: s.expanded,
   [UI]: (
-    <strong style="display:inline-block;padding:3px 7px;border-radius:7px;font-size:12px;margin-right:5px;color:#244db4;background-color:#e1eaff">
-      Link
+    <strong
+      title={s.title}
+      style="display:inline-block;padding:3px 7px;border-radius:7px;font-size:12px;margin-right:5px;color:#244db4;background-color:#e1eaff"
+    >
+      {s.pinned ? "Link · Pinned" : "Link"}
     </strong>
   ),
 }));

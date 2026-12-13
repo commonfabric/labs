@@ -117,11 +117,28 @@ try {
         await main.locator('nav button[aria-pressed="true"]').getByText(name, {
           exact: true,
         }).waitFor();
-        expect(
-          await main.locator('nav button[aria-pressed="true"] span').evaluate(
-            (el) => getComputedStyle(el).backgroundColor,
-          ),
-        ).toBe("rgb(23, 87, 79)");
+        const selected = await main.locator(
+          'nav button[aria-pressed="true"] span',
+        ).evaluate(async (el) => {
+          await Promise.all(el.getAnimations().map((a) => a.finished));
+          const css = getComputedStyle(el);
+          return [
+            css.backgroundColor,
+            css.cursor,
+            css.borderTopStyle,
+            css.boxShadow !== "none",
+            css.transitionProperty,
+            css.fontFamily,
+          ];
+        });
+        expect(selected).toEqual([
+          "rgb(23, 87, 79)",
+          "pointer",
+          "solid",
+          true,
+          "box-shadow",
+          "system-ui",
+        ]);
         console.log(name, commits);
       };
 
@@ -143,9 +160,19 @@ try {
         .waitFor();
       await main.locator("cf-card cf-badge").getByText("To do").waitFor();
       await main.screenshot({ path: join(dir, "spaces.png") });
+      // A second owner session can observe the same private row. The visitor
+      // stays subscribed to the unavailable branch during both updates.
+      const observer = await browser.newPage();
+      const watching = await open(observer, 0);
+      await commitGesture(watching, () =>
+        observer.getByRole("button", { name: "Greenhouse" }).click());
+      const peerBadge = observer.locator("cf-card cf-badge");
+      await peerBadge.getByText("To do").waitFor();
       await click("Complete");
+      await peerBadge.getByText("Done").waitFor();
       await text("Done").waitFor();
       await click("Reopen");
+      await peerBadge.getByText("To do").waitFor();
       await text("To do").waitFor();
       await edit("Piece title", "Plant beans");
       await click("New task");
@@ -153,6 +180,7 @@ try {
       await edit("Piece title", "Planting notes");
       await click("New note");
       await text("Planting notes").waitFor();
+      await observer.getByText("Planting notes", { exact: true }).waitFor();
       await commit(() =>
         main.locator("cf-card").filter({ hasText: "Weeding" }).getByRole(
           "button",
@@ -161,7 +189,9 @@ try {
       );
       await click("Close");
       await edit("Space label", "Potting shed");
-      await commit(() => input("Space label").press("Enter"));
+      await commit(() =>
+        input("Space label").press("Enter")
+      );
       await text("Potting shed · Local label").waitFor();
       await commit(() =>
         main.getByRole("button", { name: "Remove space" }).last().click()
@@ -287,10 +317,16 @@ try {
           );
         }
       }
-      expect([...sessions, ...fresh].every((socket) => !socket.isClosed()))
+      expect(
+        [...sessions, watching, ...fresh].every((socket) => !socket.isClosed()),
+      )
         .toBe(true);
       expect(errors).toEqual([]);
-      console.log("Committed", commits, "gestures with both viewers connected");
+      console.log(
+        "Committed",
+        commits,
+        "gestures, two signers, owner updates and visitor isolation",
+      );
     }), { ROW_FIXTURE_SERVER: fixture });
 } finally {
   await Deno.remove(scratch, { recursive: true });

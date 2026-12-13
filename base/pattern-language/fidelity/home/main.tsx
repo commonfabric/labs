@@ -82,38 +82,24 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     { id: "other", label: "Other states" },
   ];
   const active: string =
-    "display:block;padding:8px 12px;border-radius:8px;background-color:#17574f;color:white;font-weight:600";
+    "display:block;padding:8px 12px;border-radius:8px;background-color:var(--home-accent);color:white;font-weight:600;cursor:pointer;border:1px solid var(--home-accent);box-shadow:0 2px 5px #173f3b33;transition:box-shadow 120ms;font-family:system-ui";
   const inactive: string =
-    "display:block;padding:8px 12px;border-radius:8px;background-color:white;color:#475963;font-weight:500";
+    "display:block;padding:8px 12px;border-radius:8px;background-color:white;color:#475963;font-weight:500;cursor:pointer;border:1px solid transparent;transition:box-shadow 120ms;font-family:system-ui";
 
-  // The browser sends durable writes through exported verbs.
   return {
     registerSharedSpace: registerSharedSpace(state),
     changeSharedSpaceMembership: archive,
     retitleSharedSpace: retitleSharedSpace(state),
     removeSharedSpace: removeSharedSpace(state),
-    createProfile: newProfile,
-    chooseProfile: selectProfile,
-    createPiece: create,
-    toggleTask: toggle,
-    pinFavorite: promote,
-    setUrl: updateUrl,
-    setRetired: retire,
-    addJournalEntry: record,
-    addSpace: add,
-    removeSpace: drop,
     renameSpace: renameSpace(state),
-    tagFavorite: tag,
     adoptSpace: adoptSpace(state),
-    addFavorite: save,
-    removeFavorite: unfavorite,
     // A list view opens only in the selected branch. Keep private counts
     // and searches there so the visitor's root query reads only the owner.
     [UI]: viewer === state.owner
       ? (
         <div style="font-family:system-ui,sans-serif;color:#172f35;line-height:1.5;padding:12px">
           {state.directory.slice(0, 1).map((home) => (
-            <section style="--home-line:#dae6e4;--home-ink:#173f3b;max-width:900px;margin:0 auto 24px;background-color:white;color:var(--home-ink);border:1px solid var(--home-line);border-radius:18px;box-shadow:0 8px 32px #15393814;overflow-wrap:anywhere">
+            <section style="--home-accent:#17574f;--home-line:#dae6e4;--home-ink:#173f3b;max-width:900px;margin:0 auto 24px;background-color:white;color:var(--home-ink);border:1px solid var(--home-line);border-radius:18px;box-shadow:0 8px 32px #15393814;overflow-wrap:anywhere">
               <header style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:20px 24px 12px">
                 <svg
                   width="36"

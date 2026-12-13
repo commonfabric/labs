@@ -24,3 +24,8 @@ compiler="$CARGO_TARGET_DIR/debug/commonfabric-compiler"
 "$out/verify" "$out/initial"
 "$out/verify" "$out/replay"
 cat "$out/initial/manifest.json"
+(
+  cd test
+  "$compiler" --compile open.tsx --out-dir "$out/open"
+  "$out/verify" "$out/open" open
+)
