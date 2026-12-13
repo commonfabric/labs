@@ -11,7 +11,9 @@ import type { MemorySpace } from "./storage/interface.ts";
 /**
  * A slug that did not resolve, with a `code` saying how. `inside-piece` and
  * `missing-member` come from resolving a slug that names a collection;
- * `not-piece` is the target that is neither a piece nor a member of one.
+ * `not-piece` is the target that is neither a piece nor a member of one;
+ * `other-space` is a piece reached in a space other than the slug's, which a
+ * resolution to an id alone cannot name.
  */
 export class SlugResolutionError extends Error {
   constructor(
@@ -22,7 +24,8 @@ export class SlugResolutionError extends Error {
       | "malformed"
       | "not-piece"
       | "inside-piece"
-      | "missing-member",
+      | "missing-member"
+      | "other-space",
   ) {
     super(message);
     this.name = "SlugResolutionError";

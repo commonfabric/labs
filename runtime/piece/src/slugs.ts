@@ -542,7 +542,8 @@ export interface SlugTarget {
  * names, with the path returned whole, or through the collection it names to
  * the member the path's first segment selects, with the rest of the path.
  *
- * Fails as `resolveSlugReference` fails.
+ * Fails as `resolveSlugReference` fails, and with `other-space` when the
+ * piece reached is in another space.
  */
 export async function resolvePieceReference(
   pieces: PiecesController,
@@ -558,6 +559,7 @@ export async function resolvePieceReference(
     token,
     path,
   );
+  assertInSpace(pieces, token, target.piece);
   // Scope selects which instance of an id is addressed, so a member held
   // through a narrowed link is a different cell from the one the id alone
   // names. Reporting it is what keeps a read and a write on that member from
@@ -584,7 +586,8 @@ export async function resolvePieceAddress(
 
 /**
  * Resolves a slug to the piece its target sits in and the path to the target
- * inside it. Fails with `not-piece` when that document is no piece.
+ * inside it. Fails with `not-piece` when that document is no piece, and with
+ * `other-space` when it is in another space.
  */
 export async function resolveSlugTarget(
   pieces: PiecesController,
@@ -595,10 +598,32 @@ export async function resolveSlugTarget(
     pieces.getSpace(),
     token,
   );
+  assertInSpace(pieces, token, target.piece);
   return {
     piece: pieceId(target.piece),
     pathInside: target.pathInside,
   };
+}
+
+/**
+ * Helper for `resolvePieceReference()` and `resolveSlugTarget()`, which
+ * refuses a piece `token` reached in a space other than `pieces`'. Both name
+ * the piece by id alone, and a caller opens that id in its own space, so a
+ * piece of another space would otherwise be read and written as whatever this
+ * space holds at the same id.
+ */
+function assertInSpace(
+  pieces: PiecesController,
+  token: string,
+  piece: Cell<unknown>,
+): void {
+  const { space } = piece.getAsNormalizedFullLink();
+  if (space === pieces.getSpace()) return;
+  throw new SlugResolutionError(
+    `"${token}" reaches piece ${pieceId(piece)} in space ${space}; address ` +
+      `that piece in its own space.`,
+    "other-space",
+  );
 }
 
 export async function resolveSlugTargetCell(

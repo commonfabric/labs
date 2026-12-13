@@ -760,6 +760,45 @@ describe("piece slugs", () => {
           /"top\/3" does not name a piece/,
         );
       });
+
+      it("fails with `other-space` when the member is a piece in another space, and when the slug names one", async () => {
+        // The reference names its piece by id alone, which a caller opens in
+        // this space, so a piece of another space would be read and written
+        // as whatever this space holds at the same id.
+
+        const otherSpace = await runtime.createSpace();
+        const foreign = runtime.getCell(otherSpace, {
+          space: otherSpace,
+          random: "foreign",
+        });
+        await runtime.editWithRetry((tx) => {
+          const withTx = foreign.withTx(tx);
+          withTx.set({ value: 1 });
+          withTx.setMetaRaw(
+            "patternIdentity",
+            { identity: "pattern-foreign", symbol: "default" },
+            rawMetaWriteAuthorization,
+          );
+        });
+        await runtime.editWithRetry((tx) => {
+          board.withTx(tx).key("names").key("4").set(foreign);
+        });
+        await setSlugLink(pieces, "far", foreign);
+
+        for (
+          const work of [
+            resolvePieceReference(pieces, "top", ["4"]),
+            resolvePieceReference(pieces, "far", []),
+            resolvePieceAddress(pieces, "far"),
+            resolveSlugTarget(pieces, "far"),
+          ]
+        ) {
+          const error = await failureOf(work);
+          expect(error).toBeInstanceOf(SlugResolutionError);
+          expect((error as SlugResolutionError).code).toBe("other-space");
+          expect((error as Error).message).toContain(otherSpace);
+        }
+      });
     });
 
     describe("resolveSlugTarget()", () => {
