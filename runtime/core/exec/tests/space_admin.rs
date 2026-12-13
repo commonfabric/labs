@@ -1,0 +1,1156 @@
+//! File-backed LIFE-63 through LIFE-72 administration contract tests.
+
+#![cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#![forbid(unsafe_code)]
+
+use commonfabric_core_exec::space_instance::*;
+use commonfabric_core_ir::{bundle::content_hash, plan::*};
+use commonfabric_core_kernel::{
+    Clearance, make_principal,
+    trusted::{Evidence as TemplateEvidence, SessionCrypto, Values},
+};
+use commonfabric_core_store::{
+    binding::{Row, SourceFiles, SourcePlan, Store},
+    instances::{Binding, Labeled, Source},
+    log::{EventOutcome, RefusalReason},
+    schema::{
+        Index, RelationKey, Value,
+        outcome::{Disposition, ReasonClass},
+    },
+    sequencer::{
+        BatchLimits, BatchOptions, EventOverlay, OutboxEntry, OverlayView, QueuedEvent, Sequencer,
+    },
+};
+use commonfabric_core_verify::{
+    BOOTSTRAP_EXECUTION_PROFILE,
+    upgrade::{Change, LockScope, LockSnapshot, UpgradeRejection},
+};
+use std::{collections::BTreeMap, fs, path::PathBuf};
+
+const OWNER: PrincipalId = PrincipalId([1; 32]);
+const WRITER: PrincipalId = PrincipalId([2; 32]);
+const OTHER: PrincipalId = PrincipalId([3; 32]);
+const READER: PrincipalId = PrincipalId([4; 32]);
+const LINEAGE: LineageId = LineageId([5; 32]);
+const R: RelationId = RelationId(1);
+const F: FieldId = FieldId(2);
+const INPUT: InputId = InputId(4);
+const INT: TypeId = TypeId(0);
+const BOOL: TypeId = TypeId(1);
+const ROW: TypeId = TypeId(2);
+const REL: RelationKey = RelationKey {
+    lineage: LINEAGE,
+    relation: R,
+};
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "space-admin-{}-{}-{name}",
+            std::process::id(),
+            std::thread::current().name().unwrap()
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn store(&self) -> Store {
+        Store::open(self.0.join("space")).unwrap()
+    }
+    fn open(&self) -> SpaceInstance {
+        SpaceInstance::open(self.store(), false).unwrap()
+    }
+    fn create(&self) -> SpaceInstance {
+        SpaceInstance::create(
+            self.store(),
+            Genesis {
+                space_id: [9; 32],
+                first_owner: OWNER,
+                root_lineage: Some(LINEAGE),
+                created_at_ms: 1,
+            },
+            false,
+        )
+        .unwrap()
+    }
+    fn journal(&self) -> PathBuf {
+        self.0.join("space.space")
+    }
+    fn bytes(&self) -> BTreeMap<PathBuf, [u8; 32]> {
+        fs::read_dir(&self.0)
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            // SQLite updates reader marks in shared memory during a read.
+            .filter(|path| path.file_name().unwrap() != "space-shm")
+            .map(|path| {
+                let bytes = fs::read(&path).unwrap();
+                (path, content_hash(&bytes))
+            })
+            .collect()
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+// The test verifier distinguishes every key and payload byte. Production
+// signature verification belongs to the authenticated host.
+struct Crypto;
+
+fn signature(key: &[u8; 32], bytes: &[u8]) -> Vec<u8> {
+    content_hash(&[key.as_slice(), bytes].concat()).to_vec()
+}
+
+impl SessionCrypto for Crypto {
+    fn verify_principal(&self, key: &[u8; 32], bytes: &[u8], sig: &[u8]) -> bool {
+        signature(key, bytes) == sig
+    }
+
+    fn decode(&self, _: &str) -> Option<TemplateEvidence> {
+        panic!("Unexpected template")
+    }
+
+    fn disclosure_digest(&self, _: &Values) -> String {
+        panic!("Unexpected template")
+    }
+}
+
+fn session(principal: PrincipalId) -> Session {
+    Session {
+        principal,
+        session_signing_key: [principal.0[0] + 10; 32],
+        acts_for: false,
+    }
+}
+
+fn signed(review: Review, actor: PrincipalId) -> ReviewEvidence {
+    ReviewEvidence {
+        review,
+        signature: signature(
+            &session(actor).session_signing_key,
+            &space_review_signing_bytes(&review),
+        ),
+    }
+}
+
+fn review(
+    space: &mut SpaceInstance,
+    actor: PrincipalId,
+    verb: SpaceVerbId,
+    args_digest: [u8; 32],
+) -> Review {
+    let space_id = space.space_id();
+    let issued = space
+        .reviews()
+        .issue_nonce(space_id, verb, actor, false, 100, 20)
+        .unwrap();
+    assert_eq!(issued.expires_at_ms, 120);
+    Review {
+        space_id,
+        verb_id: verb,
+        args_digest,
+        nonce: issued.nonce,
+        gesture_time_ms: 101,
+        surface: ReviewSurface::Terminal,
+    }
+}
+
+fn field(ty: TypeId) -> FieldType {
+    FieldType {
+        ty,
+        optional: false,
+        requires_integrity: None,
+    }
+}
+
+fn stored(plan: &mut ExecutablePlan, fields: &[(FieldId, FieldType)]) {
+    let types: PlanTable<_, _> = fields.iter().cloned().collect();
+    plan.types[2] = TypeDef::Row {
+        fields: types.clone(),
+    };
+    plan.relations.insert(
+        R,
+        RelationDef {
+            row_type: ROW,
+            kind: RowKind::Record,
+            scope: Scope::PerSpace,
+            fields: types
+                .into_iter()
+                .map(|(id, ty)| {
+                    (
+                        id,
+                        FieldDef {
+                            ty,
+                            nested_path: None,
+                            storage: StorageClass::Column,
+                            default: None,
+                            floor: None,
+                            write_ceiling: None,
+                        },
+                    )
+                })
+                .collect(),
+            owner_column: None,
+            policies: Default::default(),
+            allow_skip: false,
+            indexes: Default::default(),
+            source: RelationSource::Stored,
+        },
+    );
+}
+
+fn plan() -> ExecutablePlan {
+    let mut plan = ExecutablePlan {
+        header: Header {
+            format_version: 1,
+            language_version: 1,
+            execution_profile: BOOTSTRAP_EXECUTION_PROFILE,
+            lineage: LINEAGE,
+        },
+        types: vec![TypeDef::Int, TypeDef::Bool, TypeDef::Unit],
+        relations: Default::default(),
+        inputs: Default::default(),
+        queries: Default::default(),
+        views: Default::default(),
+        constants: vec![],
+        functions: vec![],
+        handlers: Default::default(),
+        rules: Default::default(),
+        effects: Default::default(),
+        templates: Default::default(),
+        sub_plans: Default::default(),
+        policies: Default::default(),
+        labels: Default::default(),
+        interface: Default::default(),
+    };
+    stored(&mut plan, &[(F, field(INT))]);
+    plan
+}
+
+fn constant(
+    plan: &mut ExecutablePlan,
+    parameters: Vec<TypeId>,
+    result: TypeId,
+    kind: FunctionKind,
+    result_label: LabelExpr,
+) {
+    let output = ValueId(parameters.len() as u32);
+    let signature = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Signature {
+        parameters: parameters.clone(),
+        result,
+    });
+    let value = if result == BOOL {
+        Literal::Bool { value: true }
+    } else {
+        Literal::Int { value: 0 }
+    };
+    plan.constants.push(Constant::Value { ty: result, value });
+    plan.functions.push(Function {
+        signature,
+        kind,
+        locals: vec![],
+        effects: Default::default(),
+        calls: Default::default(),
+        result_label,
+        body: Block {
+            parameters,
+            result: None,
+            instructions: vec![Instruction {
+                result: Some(result),
+                operation: Operation::Constant {
+                    constant: ConstantId(0),
+                },
+            }],
+            exit: Exit::Return {
+                value: Some(output),
+            },
+        },
+    });
+}
+
+fn grant(space: &mut SpaceInstance, principal: PrincipalId, role: Role) {
+    let verb = SpaceVerb::Grant(Subject::Principal(principal), role);
+    let evidence = signed(review(space, OWNER, verb.id(), verb.args_digest()), OWNER);
+    let outcome = space
+        .invoke(
+            &Crypto,
+            session(OWNER),
+            &principal.0,
+            verb,
+            Some(&evidence),
+            110,
+        )
+        .unwrap();
+    assert!(matches!(outcome.disposition, Disposition::Committed { .. }));
+}
+
+fn handler(n: i64) -> ExecutablePlan {
+    let mut p = plan();
+    constant(
+        &mut p,
+        vec![ROW],
+        INT,
+        FunctionKind::Handler,
+        LabelExpr::Dynamic,
+    );
+    p.constants[0] = Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: n },
+    };
+    p.handlers.insert(
+        HandlerId(7),
+        HandlerDef {
+            function: FunctionId(0),
+            argument_row_type: ROW,
+            result: INT,
+            state: Default::default(),
+            exported_verb: None,
+            bound: false,
+            effects: Default::default(),
+        },
+    );
+    p
+}
+
+fn extended(optional: bool) -> ExecutablePlan {
+    let mut p = plan();
+    stored(
+        &mut p,
+        &[
+            (F, field(INT)),
+            (
+                FieldId(3),
+                FieldType {
+                    optional,
+                    ..field(BOOL)
+                },
+            ),
+        ],
+    );
+    p
+}
+
+fn lock(lineage: LineageId) -> LockSnapshot<'static> {
+    LockSnapshot::new(
+        lineage,
+        [
+            (1, LockScope::Relation, Some("rows")),
+            (2, LockScope::Fields(R), Some("amount")),
+            (3, LockScope::Fields(R), Some("ready")),
+            (7, LockScope::Handler, Some("edit")),
+        ],
+        BTreeMap::new(),
+    )
+    .unwrap()
+}
+
+fn request(event: &[u8], condition: SaveCondition) -> SaveRequest<'_> {
+    SaveRequest {
+        client_event_id: event,
+        condition,
+        expected_plan_hash: None,
+        check: false,
+        branch: None,
+        now_ms: 100,
+    }
+}
+
+fn save(
+    space: &mut SpaceInstance,
+    actor: Session,
+    request: SaveRequest<'_>,
+    p: &ExecutablePlan,
+    text: &str,
+) -> Result<SaveResult, AdminError> {
+    let lineage = p.header.lineage;
+    let files = SourceFiles {
+        entry: "main.ts".into(),
+        modules: [("main.ts".into(), text.as_bytes().to_vec())].into(),
+        lock: b"fixed".to_vec(),
+    };
+    let plans = [SourcePlan {
+        plan: p,
+        entry: &files.entry,
+        export: "default",
+        debug: None,
+    }];
+    let lock = lock(lineage);
+    let previous_lock = space
+        .lineages(OWNER)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.lineage == lineage)
+        .map(|s| (s.bundle_id, &lock));
+    space.save(actor, request, || {
+        Ok(CompiledSave {
+            plans: &plans,
+            files: &files,
+            compiler_version: if request.client_event_id[0] == 99 {
+                "v2"
+            } else {
+                "v1"
+            },
+            lock: &lock,
+            previous_lock,
+            consumers: &[],
+            diagnostics: vec!["compiled".into()],
+        })
+    })
+}
+
+fn install(space: &mut SpaceInstance, id: u8, p: &ExecutablePlan, text: &str) -> Saved {
+    let SaveResult::Saved(result) = save(
+        space,
+        session(OWNER),
+        request(&[id; 16], SaveCondition::None),
+        p,
+        text,
+    )
+    .unwrap() else {
+        panic!()
+    };
+    result
+}
+
+fn policy<T: std::fmt::Debug>(result: Result<T, AdminError>) {
+    assert!(
+        matches!(result, Err(AdminError::Refused(ReasonClass::Policy))),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn conditional_saves_detect_handler_and_comment_edits_in_either_order() {
+    for changed in [true, false] {
+        for first in [2, 3] {
+            let f = Fixture::new(&format!("{changed}-{first}"));
+            let mut s = f.create();
+            let old = install(&mut s, 1, &handler(0), "base");
+            let next = handler(i64::from(changed));
+            let expected = executable_hash(&next).unwrap();
+            assert_eq!(expected != old.plan_hash, changed);
+            let condition = SaveCondition::Revision(old.revision);
+            let apply = |s: &mut SpaceInstance, id: u8| {
+                save(
+                    s,
+                    session(OWNER),
+                    SaveRequest {
+                        expected_plan_hash: Some(expected),
+                        ..request(&[id; 16], condition)
+                    },
+                    &next,
+                    if id == 2 { "// A" } else { "// B" },
+                )
+            };
+            let SaveResult::Saved(winner) = apply(&mut s, first).unwrap() else {
+                panic!()
+            };
+            assert_eq!(winner.revision, 2);
+            let Err(AdminError::Save(reason)) = apply(&mut s, 5 - first) else {
+                panic!()
+            };
+            assert_eq!(reason.class(), ReasonClass::Guard);
+            assert_eq!(
+                reason,
+                SaveRefusal::Condition {
+                    present_revision: Some(2)
+                }
+            );
+            assert_eq!(s.source(OWNER, LINEAGE).unwrap().0, winner);
+            assert!(matches!(
+                save(
+                    &mut s,
+                    session(OWNER),
+                    request(&[4; 16], SaveCondition::Absent),
+                    &next,
+                    "lost"
+                ),
+                Err(AdminError::Save(SaveRefusal::Condition { .. }))
+            ));
+            let before = f.bytes();
+            let claim = SaveRequest {
+                expected_plan_hash: Some(PlanHash([0; 32])),
+                ..request(&[5; 16], SaveCondition::Revision(2))
+            };
+            assert!(matches!(
+                save(&mut s, session(OWNER), claim, &next, "lost"),
+                Err(AdminError::Save(SaveRefusal::Claim { .. }))
+            ));
+            assert_eq!(f.bytes(), before);
+            assert_eq!(
+                s.lineages(OWNER).unwrap()[0].succession.len(),
+                usize::from(changed)
+            );
+        }
+    }
+}
+
+#[test]
+fn retry_after_lost_response_reopens_the_original_receipt_even_after_another_edit() {
+    let f = Fixture::new("retry");
+    let mut s = f.create();
+    let req = request(&[1; 16], SaveCondition::Absent);
+    let receipt = save(&mut s, session(OWNER), req, &plan(), "first").unwrap();
+    drop(s);
+    // Interrupt publication just after the installing batch synced.
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(f.journal())
+        .unwrap();
+    file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+    drop(file);
+    let mut s = f.open();
+    assert_eq!(s.lineages(OWNER).unwrap()[0].revision, 1);
+    install(&mut s, 2, &plan(), "second");
+    drop(s);
+    let mut s = f.open();
+    let new_session = Session {
+        session_signing_key: [99; 32],
+        ..session(OWNER)
+    };
+    assert_eq!(
+        s.save(new_session, req, || panic!("duplicate compile"))
+            .unwrap(),
+        receipt
+    );
+    assert_eq!(s.history(OWNER).unwrap().len(), 2);
+    assert_eq!(s.lineages(OWNER).unwrap()[0].revision, 2);
+}
+
+#[test]
+fn checks_return_schema_work_and_refusals_without_changing_durable_state() {
+    let f = Fixture::new("check");
+    let mut s = f.create();
+    grant(&mut s, WRITER, Role::Writer);
+    install(&mut s, 1, &plan(), "base");
+    let req = SaveRequest {
+        check: true,
+        ..request(&[2; 16], SaveCondition::Revision(1))
+    };
+    let before = f.bytes();
+    for (p, added, refused) in [
+        (extended(true), true, false),
+        (extended(false), true, true),
+        (plan(), false, false),
+    ] {
+        let SaveResult::Checked(result) = save(&mut s, session(OWNER), req, &p, "comment").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(result.diagnostics, ["compiled"]);
+        assert_eq!(
+            result
+                .changes
+                .iter()
+                .any(|c| matches!(c.change, Change::AddedField { .. })),
+            added
+        );
+        assert_eq!(result.refusal.is_some(), refused);
+        if refused {
+            assert!(matches!(
+                result.refusal,
+                Some(SaveRefusal::Upgrade(UpgradeRejection::MissingDefault(_)))
+            ));
+        }
+    }
+    let stale = SaveRequest {
+        condition: SaveCondition::Absent,
+        ..req
+    };
+    assert!(matches!(
+        save(&mut s, session(OWNER), stale, &plan(), "check"),
+        Ok(SaveResult::Checked(SaveCheck {
+            refusal: Some(SaveRefusal::Condition { .. }),
+            ..
+        }))
+    ));
+    policy(s.save(session(WRITER), req, || panic!()));
+    policy(s.save(
+        session(WRITER),
+        SaveRequest {
+            check: false,
+            ..req
+        },
+        || panic!(),
+    ));
+    assert_eq!(before, f.bytes());
+    assert_eq!(s.saved_receipt(OWNER, req.client_event_id).unwrap(), None);
+}
+
+#[test]
+fn unused_source_and_recompilation_belong_to_the_lineage_in_one_space() {
+    let f = Fixture::new("source");
+    let other = Fixture::new("other");
+    let mut s = f.create();
+    let mut second = other.create();
+    grant(&mut s, WRITER, Role::Writer);
+    let original = install(&mut s, 1, &handler(0), "saved");
+    install(&mut second, 1, &handler(0), "saved");
+    assert!(s.instances(OWNER).unwrap().is_empty());
+    let view = &s.lineages(OWNER).unwrap()[0];
+    assert!(view.has_bundle);
+    assert_eq!(view.bundle_id, original.bundle_id);
+    assert!(s.can_read_lineage_source(Role::Owner, LINEAGE));
+    assert_eq!(
+        s.source(OWNER, LINEAGE).unwrap().1.files.unwrap().modules["main.ts"],
+        b"saved"
+    );
+    assert!(matches!(
+        s.source(WRITER, LINEAGE),
+        Err(AdminError::Refused(ReasonClass::NotFound))
+    ));
+    let next = install(&mut s, 99, &handler(1), "saved");
+    assert_eq!((next.revision, next.bundle_id), (2, original.bundle_id));
+    assert!(s.lineages(OWNER).unwrap()[0].succession[0].same_bundle);
+    assert_eq!(s.source(OWNER, LINEAGE).unwrap().1.compiler_version, "v2");
+    let mut fork = plan();
+    fork.header.lineage = LineageId([12; 32]);
+    assert_eq!(install(&mut s, 3, &fork, "fork").revision, 1);
+    assert_eq!(s.lineages(OWNER).unwrap().len(), 2);
+    assert_eq!(second.source(OWNER, LINEAGE).unwrap().0, original);
+}
+
+fn binding(n: i64) -> Binding {
+    Binding {
+        source: Source::Value(Labeled {
+            value: Value::Int(n),
+            label: 0,
+        }),
+        fields: BTreeMap::new(),
+        allow_skip: false,
+    }
+}
+
+#[test]
+fn creators_and_owners_control_instances_and_only_the_genesis_lineage_gets_one_root() {
+    let f = Fixture::new("instances");
+    let mut s = f.create();
+    grant(&mut s, WRITER, Role::Writer);
+    grant(&mut s, OTHER, Role::Writer);
+    grant(&mut s, READER, Role::Reader);
+    let mut p = plan();
+    p.inputs.insert(
+        INPUT,
+        InputDef {
+            ty: INT,
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+            wish: None,
+            scope: None,
+        },
+    );
+    install(&mut s, 1, &p, "base");
+    let bindings = [(INPUT, binding(10))].into();
+    let writer = session(WRITER);
+    let owner = session(OWNER);
+    policy(s.instantiate(session(READER), LINEAGE, &bindings, false, 100));
+    policy(s.instantiate(writer, LINEAGE, &bindings, true, 100));
+    policy(s.instances(WRITER));
+    policy(s.lineages(READER));
+    let instance = s
+        .instantiate(writer, LINEAGE, &bindings, false, 100)
+        .unwrap();
+    let id = instance.instance_id;
+    assert_eq!(instance.created_by, WRITER);
+    assert_eq!(instance.created_at_position, 2);
+    assert_eq!(instance.owning_row, None);
+    assert!(matches!(
+        s.forget(owner, LINEAGE, 101),
+        Err(AdminError::Refused(ReasonClass::Guard))
+    ));
+    policy(s.bind(session(OTHER), id, INPUT, &binding(11), 101));
+    policy(s.remove(session(OTHER), id, 101));
+    s.bind(writer, id, INPUT, &binding(12), 102).unwrap();
+    assert_eq!(s.bound_by(OWNER, id, INPUT).unwrap(), WRITER);
+    s.bind(owner, id, INPUT, &binding(13), 103).unwrap();
+    let store = s.into_store().unwrap();
+    assert_eq!(
+        store
+            .reader()
+            .unwrap()
+            .read(|snapshot| snapshot.bindings(id))
+            .unwrap()[&INPUT],
+        binding(13)
+    );
+    drop(store);
+    let mut s = f.open();
+    assert_eq!(s.instances(OWNER).unwrap(), [instance]);
+    assert_eq!(s.bound_by(OWNER, id, INPUT).unwrap(), OWNER);
+    s.remove(writer, id, 104).unwrap();
+    let second = s
+        .instantiate(writer, LINEAGE, &bindings, false, 105)
+        .unwrap();
+    s.remove(owner, second.instance_id, 106).unwrap();
+    s.forget(owner, LINEAGE, 107).unwrap();
+    drop(s);
+    let mut s = f.open();
+    assert!(s.instances(OWNER).unwrap().is_empty());
+    assert!(s.lineages(OWNER).unwrap().is_empty());
+    assert!(s.source(OWNER, LINEAGE).is_err());
+    assert_eq!(install(&mut s, 2, &p, "again").revision, 2);
+    let mut other = plan();
+    other.header.lineage = LineageId([6; 32]);
+    install(&mut s, 3, &other, "fork");
+    assert!(matches!(
+        s.instantiate(owner, other.header.lineage, &BTreeMap::new(), true, 108),
+        Err(AdminError::Refused(ReasonClass::Guard))
+    ));
+    let root = s.instantiate(owner, LINEAGE, &bindings, true, 109).unwrap();
+    assert!(root.is_root);
+    assert!(matches!(
+        s.instantiate(owner, LINEAGE, &bindings, true, 110),
+        Err(AdminError::Refused(ReasonClass::Guard))
+    ));
+    s.remove(owner, root.instance_id, 111).unwrap();
+    drop(s);
+    assert!(matches!(
+        f.open().instantiate(owner, LINEAGE, &bindings, true, 112),
+        Err(AdminError::Refused(ReasonClass::Guard))
+    ));
+}
+
+fn event(ingress: u64, actor: PrincipalId) -> QueuedEvent {
+    QueuedEvent {
+        ingress,
+        principal: actor.0,
+        target: b"edit".to_vec(),
+        retry_key: None,
+        plan_hash: executable_hash(&plan()).unwrap().0,
+        arguments: vec![],
+        evidence: None,
+        admitted_at_ms: 110,
+        random_seed: [0; 32],
+    }
+}
+
+fn edit(n: i64) -> EventOverlay {
+    let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+    overlay.upserts.push((
+        REL,
+        Row {
+            id: [10; 32],
+            partition: 0,
+            owner: [11; 32],
+            issuer: None,
+            labels: Default::default(),
+            expiry: None,
+            version: 0,
+            occurrence: None,
+            fields: [(F.0, Value::Int(n))].into(),
+            field_labels: Default::default(),
+            reference_labels: Default::default(),
+            visibility: [(Index::Owner, 0)].into(),
+        },
+    ));
+    overlay
+}
+
+fn populated(f: &Fixture) -> SpaceInstance {
+    let mut s = f.create();
+    grant(&mut s, WRITER, Role::Writer);
+    grant(&mut s, READER, Role::Reader);
+    let agent = Session {
+        acts_for: true,
+        ..session(OWNER)
+    };
+    save(
+        &mut s,
+        agent,
+        request(&[1; 16], SaveCondition::Absent),
+        &plan(),
+        "original",
+    )
+    .unwrap();
+    s.instantiate(agent, LINEAGE, &BTreeMap::new(), false, 100)
+        .unwrap();
+    let mut store = s.into_store().unwrap();
+    let mut sequencer = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+    for n in [10, 20] {
+        let options = BatchOptions {
+            coarse_time_ms: 110,
+            ..Default::default()
+        };
+        sequencer
+            .submit(
+                vec![event(n, WRITER)],
+                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                    use commonfabric_core_store::schema::outcome::{Outcome, Positions, Shown};
+                    let mut overlay = edit(n as i64);
+                    overlay.commit_decision = EventOutcome::Invocation {
+                        applied: true,
+                        receipt: Box::new(Outcome {
+                            event: Some(vec![n as u8; 16]),
+                            request: None,
+                            generation: 0,
+                            disposition: Disposition::Committed {
+                                positions: Positions {
+                                    space: n / 10,
+                                    user: None,
+                                },
+                                result: Shown::Value(Value::Unit),
+                                minted: vec![],
+                            },
+                        }),
+                    };
+                    Ok(overlay)
+                },
+                options,
+            )
+            .unwrap();
+    }
+    drop(sequencer);
+    SpaceInstance::open(store, false).unwrap()
+}
+
+fn main_value(store: &Store) -> Value {
+    store
+        .reader()
+        .unwrap()
+        .read(|s| Ok(s.get(REL, &[10; 32])?.unwrap().fields[&F.0].clone()))
+        .unwrap()
+}
+
+#[test]
+fn recovery_requires_a_direct_owner_and_a_fresh_gesture_for_that_batch() {
+    let f = Fixture::new("recover");
+    let mut s = populated(&f);
+    let owner = session(OWNER);
+    let agent = Session {
+        acts_for: true,
+        ..owner
+    };
+    let branch = s.branch(agent, 3).unwrap();
+    s.discard_branch(agent, branch).unwrap();
+    let arguments = [
+        1, 0, 0, 0, 1, 0, 0, 0, 5, 8, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    assert_eq!(recovery_digest(3), content_hash(&arguments));
+    let proof = signed(
+        review(&mut s, OWNER, SpaceVerbId::Recover, recovery_digest(3)),
+        OWNER,
+    );
+    policy(s.recover(&Crypto, session(WRITER), 3, Some(&proof), 110));
+    assert!(matches!(
+        s.recover(&Crypto, agent, 3, Some(&proof), 110),
+        Err(AdminError::Refused(ReasonClass::Evidence))
+    ));
+    assert!(matches!(
+        s.recover(&Crypto, owner, 3, None, 110),
+        Err(AdminError::Refused(ReasonClass::Evidence))
+    ));
+    assert!(s.recover(&Crypto, owner, 4, Some(&proof), 110).is_err());
+    assert_eq!(s.history(OWNER).unwrap().len(), 4);
+    let report = s.recover(&Crypto, owner, 3, Some(&proof), 110).unwrap();
+    assert_eq!((report.batch, report.restored), (5, 1));
+    drop(s);
+    let mut s = f.open();
+    assert!(s.recover(&Crypto, owner, 3, Some(&proof), 110).is_err());
+    assert_eq!(main_value(&s.into_store().unwrap()), Value::Int(10));
+}
+
+#[test]
+fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
+    let f = Fixture::new("branch");
+    let mut s = populated(&f);
+    let owner = session(OWNER);
+    let writer = session(WRITER);
+    let history = s.history(OWNER).unwrap();
+    assert_eq!(
+        history[2],
+        HistoryView {
+            position: 3,
+            time_ms: 110
+        }
+    );
+    policy(s.history(READER));
+    policy(s.branches(READER));
+    policy(s.branch(writer, 3));
+    let id = s.branch(owner, 3).unwrap();
+    let clearance = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+    let read = |s: &SpaceInstance| {
+        s.branch_row(READER, id, &clearance, REL, &[10; 32])
+            .unwrap()
+            .unwrap()
+            .fields[&F.0]
+            .clone()
+    };
+    assert_eq!(read(&s), Value::Int(10));
+    let mut overlay = edit(30);
+    overlay.outbox.push(OutboxEntry {
+        idempotency_key: [5; 32],
+        sink: vec![8; 32],
+        payload: vec![1],
+        label: 0,
+        principal: WRITER.0,
+        expires_at_ms: 200,
+    });
+    policy(s.branch_event(writer, id, event(30, OWNER), edit(40)));
+    s.branch_event(writer, id, event(30, WRITER), overlay)
+        .unwrap();
+    let req = SaveRequest {
+        branch: Some(id),
+        ..request(&[2; 16], SaveCondition::Revision(1))
+    };
+    let SaveResult::Rehearsed(saved, changes) =
+        save(&mut s, owner, req, &extended(true), "upgrade").unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(saved.revision, 2);
+    assert!(
+        changes
+            .iter()
+            .any(|c| matches!(c.change, Change::AddedField { .. }))
+    );
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(read(&s), Value::Int(30));
+    assert_eq!(
+        s.branches(OWNER).unwrap(),
+        [BranchView {
+            branch_id: id,
+            base_batch: 3,
+            created_by: OWNER,
+            event_count: 2,
+            recorded_effects_count: 1
+        }]
+    );
+    assert_eq!(s.history(OWNER).unwrap(), history);
+    assert_eq!(s.source(OWNER, LINEAGE).unwrap().0.revision, 1);
+    policy(s.discard_branch(writer, id));
+    policy(s.merge_branch(writer, id, 111, |_| panic!()));
+    let candidate = extended(true);
+    let lock = lock(LINEAGE);
+    let previous_lock = Some((s.lineages(OWNER).unwrap()[0].bundle_id, &lock));
+    let report = s
+        .merge_branch(owner, id, 111, |replay| match replay {
+            Replay::Event(store, event) => {
+                assert_eq!(main_value(store), Value::Int(20));
+                assert_eq!(event.target, b"edit");
+                Ok(EventOutcome::Refused(RefusalReason::class(
+                    ReasonClass::Guard,
+                )))
+            }
+            Replay::Save(save) => {
+                let bundle = save.bundle();
+                let files = SourceFiles {
+                    entry: bundle.entry.clone(),
+                    modules: bundle
+                        .modules
+                        .iter()
+                        .map(|(path, text)| (path.clone(), text.as_bytes().to_vec()))
+                        .collect(),
+                    lock: bundle.lock.clone().unwrap(),
+                };
+                let plans = [SourcePlan {
+                    plan: &candidate,
+                    entry: &files.entry,
+                    export: "default",
+                    debug: None,
+                }];
+                save.install(|| {
+                    Ok(CompiledSave {
+                        plans: &plans,
+                        files: &files,
+                        compiler_version: "v1",
+                        lock: &lock,
+                        previous_lock,
+                        consumers: &[],
+                        diagnostics: vec![],
+                    })
+                })
+            }
+        })
+        .unwrap();
+    assert_eq!(report.outcomes.len(), 2);
+    assert!(!report.outcomes[0].1.applied());
+    assert!(report.outcomes[1].1.applied());
+    assert_eq!(s.source(OWNER, LINEAGE).unwrap().0.revision, 2);
+    assert!(s.branches(OWNER).unwrap().is_empty());
+    assert!(s.branch_row(OWNER, id, &clearance, REL, &[10; 32]).is_err());
+    let store = s.into_store().unwrap();
+    assert_eq!(main_value(&store), Value::Int(20));
+    use commonfabric_core_store::{
+        events::{AdmissionConfig, EventAdmission},
+        outbox::Outbox,
+    };
+    let admission = EventAdmission::open(store, AdmissionConfig::default(), 0, |_| Ok(())).unwrap();
+    assert!(Outbox::open(admission).unwrap().ready().unwrap().is_empty());
+}
+
+#[test]
+fn one_queue_turn_has_one_winner_and_retries_are_scoped_to_the_actor() {
+    for order in [[OWNER, OTHER], [OTHER, OWNER]] {
+        let f = Fixture::new("queue");
+        let mut s = f.create();
+        grant(&mut s, OTHER, Role::Owner);
+        let p = plan();
+        let first = install(&mut s, 1, &p, "base");
+        let lock = lock(LINEAGE);
+        let plans = [SourcePlan {
+            plan: &p,
+            entry: "main.ts",
+            export: "default",
+            debug: None,
+        }];
+        let files = order.map(|actor| SourceFiles {
+            entry: "main.ts".into(),
+            modules: [("main.ts".into(), vec![b'/'; actor.0[0] as usize + 1])].into(),
+            lock: b"fixed".to_vec(),
+        });
+        let request = request(&[2; 16], SaveCondition::Revision(1));
+        let calls = order.into_iter().zip(&files).map(|(actor, files)| {
+            let plans = &plans;
+            let lock = &lock;
+            (session(actor), request, move || {
+                Ok(CompiledSave {
+                    plans,
+                    files,
+                    compiler_version: "v1",
+                    lock,
+                    previous_lock: Some((first.bundle_id, lock)),
+                    consumers: &[],
+                    diagnostics: vec![],
+                })
+            })
+        });
+        let outcomes = s.save_batch(calls);
+        assert!(matches!(
+            outcomes.as_slice(),
+            [
+                Ok(SaveResult::Saved(Saved { revision: 2, .. })),
+                Err(AdminError::Save(SaveRefusal::Condition {
+                    present_revision: Some(2)
+                }))
+            ]
+        ));
+        assert_eq!(
+            s.source(OWNER, LINEAGE).unwrap().1.files.as_ref(),
+            Some(&files[0])
+        );
+        drop(s);
+        let mut s = f.open();
+        assert!(matches!(
+            s.save(session(order[1]), request, || panic!()),
+            Err(AdminError::Save(SaveRefusal::Condition {
+                present_revision: Some(2)
+            }))
+        ));
+    }
+}
+
+#[test]
+fn undo_targets_the_senders_event_and_history_starts_at_the_retained_floor() {
+    let f = Fixture::new("undo");
+    let mut s = populated(&f);
+    grant(&mut s, OTHER, Role::Writer);
+    policy(s.undo(session(OTHER), WRITER, &[20; 16], 120));
+    let report = s.undo(session(WRITER), WRITER, &[20; 16], 120).unwrap();
+    assert_eq!(report.batch, 5);
+    let mut store = s.into_store().unwrap();
+    assert_eq!(main_value(&store), Value::Int(10));
+    while commonfabric_core_store::log::trim_batch_log(&mut store, 4).unwrap() < 4 {}
+    let mut s = SpaceInstance::open(store, false).unwrap();
+    assert_eq!(
+        s.history(OWNER)
+            .unwrap()
+            .iter()
+            .map(|r| r.position)
+            .collect::<Vec<_>>(),
+        [4, 5]
+    );
+    assert!(s.branch(session(OWNER), 3).is_err());
+    assert!(matches!(
+        s.undo(session(OWNER), WRITER, &[10; 16], 121),
+        Err(AdminError::Refused(ReasonClass::NotFound))
+    ));
+}
+
+#[test]
+fn configured_genesis_is_listed_once_and_removed_ids_stay_retired() {
+    use commonfabric_core_store::instances::Instance;
+    let f = Fixture::new("configured");
+    let mut store = f.store();
+    let p = plan();
+    store.install_plan(&p).unwrap();
+    store.prepare_instances().unwrap();
+    let id = store.configured_instance(LINEAGE).unwrap();
+    store
+        .write(|writer| {
+            writer.initialize_root(Some(OWNER))?;
+            writer.install_root_candidate(Instance {
+                id,
+                lineage: LINEAGE,
+                plan: executable_hash(&p).unwrap(),
+                owner: None,
+            })?;
+            writer.set_root(Some(id))
+        })
+        .unwrap();
+    let mut s = SpaceInstance::create(
+        store,
+        Genesis {
+            space_id: [9; 32],
+            first_owner: OWNER,
+            root_lineage: Some(LINEAGE),
+            created_at_ms: 1,
+        },
+        false,
+    )
+    .unwrap();
+    assert!(s.live_instance(id));
+    assert_eq!(
+        s.instances(OWNER).unwrap(),
+        [InstanceView {
+            instance_id: id,
+            lineage: LINEAGE,
+            owning_row: None,
+            created_by: OWNER,
+            created_at_position: 0,
+            is_root: true
+        }]
+    );
+    let view = &s.lineages(OWNER).unwrap()[0];
+    assert!(!view.has_bundle);
+    assert_eq!(view.revision, 1);
+    s.remove(session(OWNER), id, 110).unwrap();
+    drop(s);
+    let s = f.open();
+    assert!(!s.live_instance(id));
+    assert!(s.instances(OWNER).unwrap().is_empty());
+}
+
+#[test]
+fn a_refused_recovery_leaves_the_review_unconsumed() {
+    let f = Fixture::new("refused");
+    let mut s = f.create();
+    let proof = signed(
+        review(&mut s, OWNER, SpaceVerbId::Recover, recovery_digest(1)),
+        OWNER,
+    );
+    assert!(matches!(
+        s.recover(&Crypto, session(OWNER), 1, Some(&proof), 110),
+        Err(AdminError::History(
+            commonfabric_core_store::history::Error::OutsideHistory { .. }
+        ))
+    ));
+    drop(s);
+    let mut s = f.open();
+    assert!(s.history(OWNER).unwrap().is_empty());
+    s.reviews()
+        .verify_and_consume_evidence(
+            &Crypto,
+            session(OWNER),
+            SpaceVerbId::Recover,
+            recovery_digest(1),
+            Some(&proof),
+            111,
+        )
+        .unwrap();
+}

@@ -111,7 +111,7 @@ impl SpaceInstance {
         Ok(self.metadata)
     }
 
-    fn owner(&self, actor: PrincipalId) -> Result<(), ReasonClass> {
+    pub(super) fn owner(&self, actor: PrincipalId) -> Result<(), ReasonClass> {
         if !self.require_role(actor)?.is_owner() {
             return Err(ReasonClass::Policy);
         }

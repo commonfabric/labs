@@ -1,6 +1,7 @@
 //! The reserved space instance. The directory opens it under the space
 //! writer lock before routing any messages or evaluating stored plans.
 
+pub mod admin;
 mod evidence;
 mod invitations;
 mod journal;
@@ -16,6 +17,7 @@ use commonfabric_core_store::{
     schema::outcome::{Outcome, ReasonClass},
 };
 
+pub use admin::*;
 pub use commonfabric_core_store::{
     events::PrincipalId,
     members::{Member, Members, Role, Subject},
@@ -32,7 +34,7 @@ pub use views::*;
 pub const SPACE_INSTANCE: &str = "~space";
 
 /// Fixed views exposed by the reserved entity.
-pub const SPACE_VIEWS: [&str; 7] = [
+pub const SPACE_VIEWS: [&str; 11] = [
     "me",
     "space",
     "members",
@@ -40,10 +42,14 @@ pub const SPACE_VIEWS: [&str; 7] = [
     "invitation",
     "invitations",
     "redemptions",
+    "lineages",
+    "instances",
+    "history",
+    "branches",
 ];
 
 /// Built-in verb names and permanent wire identifiers for description.
-pub const SPACE_VERBS: [(&str, SpaceVerbId); 7] = [
+pub const SPACE_VERBS: [(&str, SpaceVerbId); 16] = [
     ("grant", SpaceVerbId::Grant),
     ("revoke", SpaceVerbId::Revoke),
     ("leave", SpaceVerbId::Leave),
@@ -51,6 +57,15 @@ pub const SPACE_VERBS: [(&str, SpaceVerbId); 7] = [
     ("invite", SpaceVerbId::Invite),
     ("withdraw", SpaceVerbId::Withdraw),
     ("redeem", SpaceVerbId::Redeem),
+    ("instantiate", SpaceVerbId::Instantiate),
+    ("bind", SpaceVerbId::Bind),
+    ("remove", SpaceVerbId::Remove),
+    ("forget", SpaceVerbId::Forget),
+    ("branch", SpaceVerbId::Branch),
+    ("merge", SpaceVerbId::Merge),
+    ("discard", SpaceVerbId::Discard),
+    ("undo", SpaceVerbId::Undo),
+    ("recover", SpaceVerbId::Recover),
 ];
 
 /// Immutable fields from the genesis admitted by the directory.
@@ -78,6 +93,7 @@ pub struct SpaceInstance {
     metadata: Space,
     sender_role_enabled: bool,
     position: u64,
+    admin: admin::Administration,
     sharing: invitations::Sharing,
     changes: Vec<MembershipChange>,
     subjects: HashSet<Subject>,
@@ -127,6 +143,7 @@ impl SpaceInstance {
             },
             sender_role_enabled,
             position: 1,
+            admin: Default::default(),
             sharing: Default::default(),
             subjects: HashSet::from([founder]),
             changes: vec![MembershipChange {
@@ -173,6 +190,7 @@ impl SpaceInstance {
             }
         }
         space.check_invitation_projection()?;
+        space.open_admin()?;
         Ok(space)
     }
 
@@ -230,6 +248,7 @@ impl SpaceInstance {
             return Err(Error::Format("Unexpected record after space deletion"));
         }
         match record {
+            Record::Admin(entry) => self.index_admin(entry)?,
             Record::Prepare(pending) => self.sharing.prepare(pending)?,
             Record::Resolve(resolution) => self.resolve_invitation(resolution)?,
             Record::Issue(nonce, issued) => {

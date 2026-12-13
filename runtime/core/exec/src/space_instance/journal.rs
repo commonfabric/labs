@@ -35,6 +35,7 @@ pub(super) struct Journal {
 }
 
 pub(super) enum Record {
+    Admin(super::admin::Entry),
     Issue([u8; 32], Issued),
     Consume([u8; 32]),
     Prepare(Pending),
@@ -169,6 +170,10 @@ impl Journal {
     pub(super) fn append(&mut self, record: &Record) -> Result<()> {
         let mut data = Vec::new();
         match record {
+            Record::Admin(entry) => {
+                data.push(6);
+                entry.encode(&mut data);
+            }
             Record::Prepare(call) => {
                 data.push(4);
                 data.extend(call.actor.0);
@@ -247,6 +252,7 @@ impl Journal {
         };
         let data = &mut frame.as_slice();
         let record = match byte(data)? {
+            6 => Record::Admin(super::admin::Entry::decode(data)?),
             1 => Record::Issue(
                 take(data)?,
                 Issued {
@@ -286,7 +292,7 @@ impl Journal {
     }
 }
 
-fn write_proof(data: &mut Vec<u8>, proof: Option<VerifiedReview>) {
+pub(super) fn write_proof(data: &mut Vec<u8>, proof: Option<VerifiedReview>) {
     data.push(u8::from(proof.is_some()));
     if let Some(proof) = proof {
         data.extend(proof.nonce);
@@ -295,7 +301,7 @@ fn write_proof(data: &mut Vec<u8>, proof: Option<VerifiedReview>) {
     }
 }
 
-fn read_proof(data: &mut &[u8]) -> Result<Option<VerifiedReview>> {
+pub(super) fn read_proof(data: &mut &[u8]) -> Result<Option<VerifiedReview>> {
     let proof = match byte(data)? {
         0 => None,
         1 => Some(VerifiedReview {
@@ -351,13 +357,13 @@ fn settlement(data: &mut &[u8]) -> Result<Record> {
     })
 }
 
-fn take<const N: usize>(data: &mut &[u8]) -> Result<[u8; N]> {
+pub(super) fn take<const N: usize>(data: &mut &[u8]) -> Result<[u8; N]> {
     let mut bytes = [0; N];
     data.read_exact(&mut bytes)?;
     Ok(bytes)
 }
 
-fn byte(data: &mut &[u8]) -> Result<u8> {
+pub(super) fn byte(data: &mut &[u8]) -> Result<u8> {
     Ok(take::<1>(data)?[0])
 }
 
@@ -371,6 +377,14 @@ fn verb(data: &mut &[u8]) -> Result<SpaceVerbId> {
         6 => Ok(SpaceVerbId::Recover),
         7 => Ok(SpaceVerbId::Withdraw),
         8 => Ok(SpaceVerbId::Redeem),
+        9 => Ok(SpaceVerbId::Instantiate),
+        10 => Ok(SpaceVerbId::Bind),
+        11 => Ok(SpaceVerbId::Remove),
+        12 => Ok(SpaceVerbId::Forget),
+        13 => Ok(SpaceVerbId::Branch),
+        14 => Ok(SpaceVerbId::Merge),
+        15 => Ok(SpaceVerbId::Discard),
+        16 => Ok(SpaceVerbId::Undo),
         _ => Err(INVALID),
     }
 }
