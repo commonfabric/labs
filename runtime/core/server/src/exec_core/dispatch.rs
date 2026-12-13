@@ -1,5 +1,8 @@
 //! Delivers verified member calls inside the originating event’s overlay.
 
+#[path = "outbox.rs"]
+mod outbox;
+
 use super::*;
 use commonfabric_core_exec::{
     Reference, VerifiedPlan,
@@ -15,6 +18,7 @@ pub(super) type Routes = BTreeMap<(PlanHash, InterfaceId, Id), Option<PlanHash>>
 #[derive(Default)]
 pub(super) struct Edits {
     edited: BTreeSet<commonfabric_core_exec::RowKey>,
+    enqueues: Vec<Staged>,
 }
 
 impl Edits {
@@ -48,6 +52,7 @@ impl Edits {
                 Change::MoveAfter(row, _) => {
                     reordered.insert(row.relation);
                 }
+                Change::Enqueue(..) => self.enqueues.push(entry.clone()),
                 Change::SendMember(..) => {}
                 _ => return Err("Unsupported effect destination".into()),
             }
@@ -82,11 +87,36 @@ impl Edits {
         projection: &world::Projection,
         result: &mut EventOverlay,
     ) -> HostResult<()> {
-        let host = tx.host;
-        let actor = tx.request.session;
+        self.persist_rows(
+            &RowContext {
+                host: tx.host,
+                actor: tx.request.session,
+                labels: tx.labels,
+                overlay: tx.overlay,
+            },
+            plan,
+            projection,
+            result,
+        )
+    }
+
+    fn persist_rows(
+        self,
+        context: &RowContext,
+        plan: &ExecutablePlan,
+        projection: &world::Projection,
+        result: &mut EventOverlay,
+    ) -> HostResult<()> {
+        if !self.enqueues.is_empty() {
+            return Err("Missing checked outbox".into());
+        }
+        let RowContext {
+            host,
+            actor,
+            labels,
+            overlay,
+        } = *context;
         let partition = partition(actor.principal);
-        let labels = tx.labels;
-        let overlay = tx.overlay;
         let dictionary = &projection.dictionary;
         let world = &projection.world;
         for row_key in self.edited {
@@ -217,6 +247,13 @@ pub(super) fn prepare(
         }
     }
     Ok(())
+}
+
+struct RowContext<'a, 'store> {
+    host: &'a BrowserBindings,
+    actor: ActingSession,
+    labels: &'a LabelStore,
+    overlay: &'a OverlayView<'store>,
 }
 
 pub(super) struct Transaction<'a, 'store> {
