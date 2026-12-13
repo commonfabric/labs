@@ -426,41 +426,45 @@ and a case that shows it:
   apply to it. It imports a pattern's modules for their types, so the name
   of a verb, the type of its event, and the type of a view's rows are
   checked when the test is type-checked.
-- **LIFE-79.** A pattern test is a client (LIFE-49) and reaches nothing
-  that a client does not. It makes principals, creates a space, saves the
-  pattern's bundle, makes instances, calls verbs, reads and follows
-  exported views and queries, and states what each outcome and each read
-  has to be. It reads a row only through an export and changes one only
-  through a verb (LIFE-73). The server has no message, route, or
-  configuration key that exists for a test. What a test has to observe,
-  the pattern exports. The functions a test calls are the row client's
+- **LIFE-79.** A pattern test is a client (LIFE-49) and reaches nothing that
+  a client does not. It makes principals, creates a space, saves the
+  pattern's bundle, makes instances, calls verbs, reads and follows exported
+  views and queries, and states what each outcome and each read has to be.
+  It reads a row only through an export and changes one only through a verb
+  (LIFE-73). The server has no message, route, or configuration key that
+  exists for a test. What a test has to observe, the pattern exports. A test
+  holds sessions of several principals at once, and several sessions of one
+  principal, and their acts run in the order the test states. The functions
+  a test calls are the row client's
   ([CONN-1](17-connection-and-compatibility.md)), with one module beside
-  them that starts the deployment of LIFE-80 and makes principals. There
-  is no second client for tests.
+  them that starts the deployment of LIFE-80 and makes principals. There is
+  no second client for tests.
 - **LIFE-80.** The command that runs pattern tests starts the server's
   shipped binary ([VERIFY-23](14-verification.md)) on a directory that it
-  makes and removes, with the configuration a deployment has by default
-  and the settings the test file states. Each test has a space of its own.
-  Each principal a test names is a key the runner makes. It opens its
-  sessions by the handshake, is an owner only of a space it created, and
-  has any other role only through `grant` or a redeemed invitation. For a
-  reviewed verb, of the space instance or of a pattern, the runner signs
-  the evidence with the test principal's key. This is the one case in
-  which a client this repository ships produces evidence where no person
-  acted, and the runner does it only with a key it made and only toward
-  the server it started.
-- **LIFE-81.** One test file runs in two ways. In the _plain run_ each
-  session is a row client, and an act is an event the test sends. In the
-  _rendered run_ each session is the engine client in a browser, and an
-  act is made on the page. A test states an act once: the verb, its
-  event, and, for the rendered run, the controls a person would fill and
-  the control that sends the verb, each named by its role and its
-  accessible name. The plain run sends the event. The rendered run fills
-  and activates the controls, and fails where the event the page sent
-  differs from the event the test stated. A read of an exported view is
-  the same in both runs, and a test may also state what the page has to
-  show. A test that names no control has a plain run only. A counterpart
-  of LIFE-39 is a pattern test that has both runs.
+  makes, with the configuration a deployment has by default and the settings
+  the test file states. Each test has a space of its own. Each principal a
+  test names is a key the runner makes. It opens its sessions by the
+  handshake, is an owner only of a space it created, and has any other role
+  only through `grant` or a redeemed invitation. For a reviewed verb, of the
+  space instance or of a pattern, the runner signs the evidence with the
+  test principal's key. This is the one case in which a client this
+  repository ships produces evidence where no person acted, and the runner
+  does it only with a key it made and only toward the server it started. The
+  command removes the directory when the run ends. An option keeps it and
+  prints its path, and the inspector opens the files there (LIFE-50).
+- **LIFE-81.** One test file runs in two ways, and the command makes the
+  plain run alone unless the rendered run is asked for. In the _plain run_
+  each session is a row client, and an act is an event the test sends. In
+  the _rendered run_ each session is the engine client in a browser, and an
+  act is made on the page. A test states an act once: the verb, its event,
+  and, for the rendered run, the controls a person would fill and the
+  control that sends the verb, each named by its role and its accessible
+  name. The plain run sends the event. The rendered run fills and activates
+  the controls, and fails where the event the page sent differs from the
+  event the test stated. A read of an exported view is the same in both
+  runs, and a test may also state what the page has to show. A test that
+  names no control has a plain run only. A counterpart of LIFE-39 is a
+  pattern test that has both runs.
 - **LIFE-82.** The command prints, for each test, whether it passed. For
   a test that failed it prints the step, what the test stated, and what
   the session was sent: the outcome with its class, or the rows. The
@@ -799,13 +803,16 @@ an outcome, a retry key, and a place in the batch log
   the second principal a role, calls both verbs, and reads a view. The
   server it started is the shipped binary, each reviewed event carried
   evidence the runner signed, and the directory is gone afterward. With the
-  pattern changed so that the second principal's call is refused, the run
-  fails and prints the step and the class of the refusal. With a handler
-  changed to fault, the run prints the cause from the operator's log. The
-  rendered run passes, and with the template changed so that the control
-  sends another value in the event, it fails and prints both events. A test
-  file with a verb's name misspelled fails the type check, and nothing runs.
-  Two runs with one seed send the same events in the same order.
+  option that keeps it, the directory remains, its path is printed, and the
+  inspector opens its files. A test in which the second principal follows a
+  view is sent the change the first principal's event made. With the pattern
+  changed so that the second principal's call is refused, the run fails and
+  prints the step and the class of the refusal. With a handler changed to
+  fault, the run prints the cause from the operator's log. The rendered run
+  passes, and with the template changed so that the control sends another
+  value in the event, it fails and prints both events. A test file with a
+  verb's name misspelled fails the type check, and nothing runs. Two runs
+  with one seed send the same events in the same order.
 
 ## Interfaces to other modules
 
