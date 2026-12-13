@@ -35,7 +35,7 @@ import {
   readValue,
   textContent,
 } from "../../tools/test-support/vnode-helpers.ts";
-import { FabriChatManagerCore } from "./manager.tsx";
+import { FabriChatManagerCore, GROUP_MEMBERS_REFUSAL } from "./manager.tsx";
 import FabriChatRoom from "./room.tsx";
 import {
   CHAT_ROOM_OFFER_KIND,
@@ -204,8 +204,8 @@ export default pattern(() => {
     })
   );
 
-  // A group room, which states its title, and leaves this user out of its
-  // other members.
+  // A group room, which states its title, and is created with this user
+  // alone.
   const groupNotices = Writable.of<ChatManagerNotice[]>([]);
   const groupRequests = Writable.of<Record<string, ChatRequestOutcome>>({});
   const groupCatalog = emptyCatalog();
@@ -217,9 +217,6 @@ export default pattern(() => {
     requests: groupRequests,
     outgoingNotices: groupNotices,
   } as ManagerArg);
-  // This user's own principal, which the group's members name as well.
-  const self = Writable.of<string>("");
-  const action_note_self = action(() => self.set(currentPrincipal() ?? ""));
   const action_open_direct_with_self = action(() =>
     group.openDirect.send({
       requestId: "d-self",
@@ -423,24 +420,20 @@ export default pattern(() => {
         ),
       },
 
-      // A group room.
-      { action: action_note_self },
+      // A group room, whose space admits no one but this user.
       {
         action: group.createGroup,
-        event: {
-          requestId: "g-1",
-          title: "Team",
-          members: [CAROL, CAROL, self],
-        },
+        event: { requestId: "g-1", title: "Team", members: [] },
         trustedUi: startGesture,
       },
       {
         assertion: assert(() =>
           group.rooms.length === 1 &&
-          recipientsOf(groupNotices) === CAROL &&
           group.rooms[0]?.kind === "group" &&
           group.rooms[0]?.title === "Team" &&
-          !equals(group.rooms[0]?.room, directHeld.key("room"))
+          !equals(group.rooms[0]?.room, directHeld.key("room")) &&
+          spaceAccessOf(roomOf(groupRequests, "g-1"), CAROL) === "none" &&
+          recipientsOf(groupNotices) === ""
         ),
       },
       // A group room is registered with its title.
@@ -453,16 +446,13 @@ export default pattern(() => {
       // A request already decided changes nothing when it arrives again.
       {
         action: group.createGroup,
-        event: { requestId: "g-1", title: "Changed", members: [BOB] },
+        event: { requestId: "g-1", title: "Changed", members: [] },
         trustedUi: startGesture,
       },
       {
         assertion: assert(() =>
           group.rooms.length === 1 &&
-          group.rooms[0]?.title === "Team" &&
-          recipientsOf(groupNotices) === CAROL &&
-          spaceAccessOf(roomOf(groupRequests, "g-1"), CAROL) === "OWNER" &&
-          spaceAccessOf(roomOf(groupRequests, "g-1"), BOB) === "none"
+          group.rooms[0]?.title === "Team"
         ),
       },
       // The start controls are enabled, and a start the manager can't act on
@@ -490,7 +480,7 @@ export default pattern(() => {
       },
       {
         action: group.createGroup,
-        event: { requestId: "g-blank", title: "  ", members: [CAROL] },
+        event: { requestId: "g-blank", title: "  ", members: [] },
         trustedUi: startGesture,
       },
       {
@@ -501,8 +491,7 @@ export default pattern(() => {
             "The counterpart is not a principal." &&
           reasonOf(groupRequests, "g-blank") ===
             "A group room needs a title." &&
-          group.rooms.length === 1 &&
-          recipientsOf(groupNotices) === CAROL
+          group.rooms.length === 1
         ),
       },
       // The session is shown its latest refusal, and for text that isn't a
@@ -536,44 +525,41 @@ export default pattern(() => {
               `"${BOB}."`
         ),
       },
-      // A group whose members include text that isn't a principal is
-      // refused, and the session is shown that text.
+      // A group whose request names other members, by principal or by
+      // profile, is refused, with a reason telling the person to update their
+      // app, and creates no room, grants no one and queues no notice.
       {
         action: group.createGroup,
-        event: { requestId: "g-junk", title: "Team", members: [CAROL, "junk"] },
+        event: { requestId: "g-members", title: "Team", members: [CAROL] },
         trustedUi: startGesture,
       },
       {
         assertion: assert(() =>
-          reasonOf(groupRequests, "g-junk") ===
-            "A group's members must be principals." &&
-          shownRefusal(group[UI]) ===
-            'block:A group\'s members must be principals. Received: ["junk"]' &&
-          group.rooms.length === 1
+          reasonOf(groupRequests, "g-members") === GROUP_MEMBERS_REFUSAL &&
+          shownRefusal(group[UI]) === `block:${GROUP_MEMBERS_REFUSAL}` &&
+          group.rooms.length === 1 &&
+          recipientsOf(groupNotices) === ""
         ),
       },
-      // A group asked to admit everyone who has its link is refused, and
-      // creates no room: its space admits people by invitation links instead.
       {
         action: group.createGroup,
         event: {
-          requestId: "g-by-link",
-          title: "Open",
-          members: [CAROL],
-          joinableByLink: true,
+          requestId: "g-profiles",
+          title: "Team",
+          members: [],
+          profiles: [profile],
         },
         trustedUi: startGesture,
       },
       {
         assertion: assert(() =>
-          reasonOf(groupRequests, "g-by-link") ===
-            "A group can't admit everyone who has its link. Invite people with an invitation link instead." &&
-          group.rooms.length === 1 &&
-          recipientsOf(groupNotices) === CAROL
+          reasonOf(groupRequests, "g-profiles") === GROUP_MEMBERS_REFUSAL &&
+          group.rooms.length === 1
         ),
       },
       // A request missing what its stream needs is refused, with why, rather
-      // than dropped: an event's type doesn't refuse it.
+      // than dropped: an event's type doesn't refuse it. A group needs no
+      // `members` at all.
       { action: group.forget, event: { requestId: "f-none" } },
       { action: group.accept, event: { requestId: "a-none" } },
       { action: group.delivered, event: { requestId: "n-none" } },
@@ -588,9 +574,8 @@ export default pattern(() => {
           reasonOf(groupRequests, "a-none") === "The request names no room." &&
           reasonOf(groupRequests, "n-none") ===
             "The request names no notice." &&
-          reasonOf(groupRequests, "g-none") ===
-            "A group's members must be listed." &&
-          group.rooms.length === 1
+          statusOf(groupRequests, "g-none") === "done" &&
+          group.rooms.length === 2
         ),
       },
       // A profile that attests no principal offers no chat address.

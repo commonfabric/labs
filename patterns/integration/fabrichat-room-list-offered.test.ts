@@ -44,8 +44,8 @@ describe("fabrichat-room-list-offered", () => {
   });
 
   describe("adopting a room whose roster lacks the person", () => {
-    // Ivan makes the room with the person as a member by principal alone, so
-    // its roster lists Ivan alone, and adopting the room leaves it so.
+    // Ivan makes the room and grants the person its space by principal alone,
+    // so its roster lists Ivan alone, and adopting the room leaves it so.
 
     const adopting = once(async () => {
       const { person } = await fabric.personWithRooms("hana", 0);
@@ -139,8 +139,9 @@ describe("fabrichat-room-list-offered", () => {
   });
 
   describe("two people adopting one room at once", () => {
-    // Ivan makes the room with both as members by principal alone, and each
-    // one's Home lists it with no membership. Both clients adopt it at once.
+    // Ivan makes the room and grants both its space by principal alone, and
+    // each one's Home lists it with no membership. Both clients adopt it at
+    // once.
 
     const adopting = once(async () => {
       const people = [await identityNamed("kim"), await identityNamed("lee")];

@@ -601,15 +601,6 @@ export type ChatRequestOutcome =
      */
     entry?: ChatIndexEntry;
 
-    /**
-     * How the manager told a member of a room it offered them. No act records
-     * it; it stays a field a stored outcome may carry.
-     */
-    // TODO(stage-4-offer-room): Remove, with `ChatOfferDelivery`, once
-    // `offerRoom` leaves the manager's output, in the change that removes
-    // `createGroup`'s `members` and breaks Home's contract.
-    delivery?: ChatOfferDelivery;
-
     /** When the manager recorded the outcome, where it has dated it. */
     at?: FabricEpochNsec;
   }
@@ -648,14 +639,6 @@ export interface ChatStartOutcome {
  * outcome may carry.
  */
 export type ChatRefusalCode = "space-own-chat" | "shared-inbox";
-
-/**
- * How a manager told a member of a room it offered them: `offered`, sent to
- * at least one share inbox a profile of theirs points at, which says nothing
- * of whether it arrived; `noticed`, queued as a notice for a client to
- * deliver, since no profile of theirs it knows points at an inbox.
- */
-export type ChatOfferDelivery = "offered" | "noticed";
 
 /** The outcome of a retitle of a room, by its `requestId`. */
 export type SetTitleOutcome =
