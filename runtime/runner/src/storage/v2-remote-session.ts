@@ -35,9 +35,12 @@ import {
   decodeRoutedFrame,
   decodeRoutedFrameAsync,
   encodeRoutedFrame,
+  parseRoutedText,
 } from "@commonfabric/memory/v2/routed-parser";
 import {
   isRouterControl,
+  ROUTED_BODY_BOUNDS,
+  ROUTER_BODY_BYTES,
   ROUTER_CHUNK_BYTES,
   ROUTER_UPLOAD_WINDOW,
   routerRecords,
@@ -841,11 +844,21 @@ export class WebSocketTransport implements MemoryClient.Transport {
     const credits = this.#uploadCredits;
     const send = this.#sending.then(async () => {
       const connection = await opening;
+      // A streamed body is read only by the toolshed, and has its bounds; a
+      // control message is one the router assembles and reads, and has the
+      // bounds of a frame the router parses.
       const decoded = streaming
-        ? decodeRoutedFrame(payload, false, frameSlots)
+        ? parseRoutedText(
+          payload,
+          frameSlots,
+          undefined,
+          undefined,
+          ROUTED_BODY_BOUNDS,
+        )
         : undefined;
       const control = decoded !== undefined &&
         isRouterControl(decoded.body.type);
+      if (control) checkedRoutedText(payload, frameSlots);
       // A streamed message travels as the routed compression envelope when
       // compression is on and `routedCompressionV1` was negotiated: the router
       // reads only the controls it answers or counts, and the toolshed expands
@@ -856,6 +869,8 @@ export class WebSocketTransport implements MemoryClient.Transport {
             payload,
             new TextEncoder().encode(payload),
             decoded.space,
+            undefined,
+            ROUTED_BODY_BOUNDS.expanded,
           )
           : payload
         : compressionEnabled
@@ -865,6 +880,20 @@ export class WebSocketTransport implements MemoryClient.Transport {
         : routed
         ? checkedRoutedText(payload, frameSlots)
         : payload;
+      // The router closes a connection whose body declares more, and the
+      // payload would be sent again on the next one, so it is refused here,
+      // before any of it is written.
+      if (decoded !== undefined) {
+        const bytes = typeof frame === "string"
+          ? utf8ByteLength(frame)
+          : frame.length;
+        if (bytes > ROUTER_BODY_BYTES) {
+          throw new Error(
+            `A routed message takes at most ${ROUTER_BODY_BYTES} bytes, ` +
+              `and this one takes ${bytes}`,
+          );
+        }
+      }
       if (this.#socket !== connection.socket) {
         throw MemoryClient.unsentConnectionError(
           "Memory websocket changed before send",
@@ -1238,12 +1267,16 @@ export class WebSocketTransport implements MemoryClient.Transport {
               // A streamed connection takes compressed bodies only once
               // `routedCompressionV1` was negotiated; a legacy one, from its
               // own negotiated compression.
+              // A response body comes from the toolshed through the router
+              // unread, and has the bounds of a streamed body.
               const decoded = await decodeRoutedFrameAsync(
                 routedFrame,
                 this.#routerStreaming
                   ? this.#routedCompression
                   : this.#receiveCompressionEnabled,
                 this.#routedFrameSlots,
+                undefined,
+                ROUTED_BODY_BOUNDS,
               );
               if (decoded.body.type === "router.credit") {
                 throw new Error("Unexpected text router credit");

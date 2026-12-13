@@ -2094,9 +2094,7 @@ Semantics:
 - the server refuses a message of more than 8 MiB in UTF-8
   (`PATTERN_LIFECYCLE_MAX_BYTES`) with `payload-too-large`. A client refuses
   before sending a request whose encoding takes more than that, or more than
-  its connection takes in one request: 4 MiB on a routed connection
-  (`ROUTED_QUEUE_LIMIT`), which the router would otherwise refuse by closing
-  the connection
+  its connection takes in one request
 - the DID the session was opened as must itself hold WRITE on the space; a
   grant reached only through a proof chain's root issuer (section 4.5.1) does
   not count, since the verb commits with the requester's own trust. An

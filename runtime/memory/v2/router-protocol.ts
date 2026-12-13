@@ -6,9 +6,10 @@
 import { isCanonicalEd25519DID } from "@commonfabric/identity";
 import { isPlainObject } from "@commonfabric/js-values/types";
 
+import { MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES } from "./message-compression.ts";
 import {
   parseRoutedJson,
-  ROUTED_RAW_LIMIT,
+  type RoutedBounds,
   routedIdentifier,
   routedObject,
 } from "./routed-parser.ts";
@@ -20,11 +21,39 @@ export const ROUTER_PROTOCOL_VERSION = 1;
 /** Maximum opaque bytes in one forwarding record. */
 export const ROUTER_CHUNK_BYTES = 32 * 1024;
 
-/** Maximum data records in one logical body, bounding per-record work. */
-export const ROUTER_CHUNK_COUNT = 512;
+/**
+ * Maximum data records in one logical body, bounding per-record work: enough
+ * for a body of {@link ROUTER_BODY_BYTES} in records of
+ * {@link ROUTER_CHUNK_BYTES}.
+ */
+export const ROUTER_CHUNK_COUNT = 2048;
 
 /** Maximum routing header bytes, including its record prefix. */
 export const ROUTER_HEADER_BYTES = 4096;
+
+/**
+ * Maximum encoded bytes of one streamed body, a request or a response: the
+ * most a record header may declare. The router's `BODY_BYTES`.
+ *
+ * The value is the cap Deno's WebSocket server puts on one message that the
+ * toolshed's direct memory endpoint receives. A routed body travels as
+ * records of at most {@link ROUTER_CHUNK_BYTES}, so no WebSocket message on
+ * the routed path carries it whole, and that cap does not bind it. The router
+ * forwards a body record by record and never expands it, so the bound counts
+ * the opaque bytes a body takes on the wire, compressed or not.
+ */
+export const ROUTER_BODY_BYTES = 64 * 1024 * 1024;
+
+/**
+ * The bounds of a streamed body, which only its endpoints read:
+ * {@link ROUTER_BODY_BYTES} on the wire, and once an endpoint expands it the
+ * bound a direct connection's compression envelope has,
+ * `MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES`.
+ */
+export const ROUTED_BODY_BOUNDS: RoutedBounds = Object.freeze({
+  raw: ROUTER_BODY_BYTES,
+  expanded: MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES,
+});
 
 /**
  * Record bytes the toolshed sender passes to its socket ahead of their write
@@ -43,12 +72,13 @@ export const ROUTER_UPLOAD_WINDOW = 262_144;
 
 /**
  * Request credit a toolshed grants on one private data socket, in declared
- * body bytes: its whole input budget (`ROUTED_QUEUE_LIMIT`). The toolshed
- * grants the window once the socket is ready and returns each request's bytes
- * when that request's turn ends; the router sends a request header only within
- * the credit it holds, and its body right behind it.
+ * body bytes: its whole input budget, room for one body of
+ * {@link ROUTER_BODY_BYTES}. The toolshed grants the window once the socket
+ * is ready and returns each request's bytes when that request's turn ends;
+ * the router sends a request header only within the credit it holds, and its
+ * body right behind it.
  */
-export const ROUTER_REQUEST_WINDOW = 4 * 1024 * 1024;
+export const ROUTER_REQUEST_WINDOW = 64 * 1024 * 1024;
 
 /**
  * Largest private request ordinal. Ordinals start at 1 on each data socket
@@ -123,7 +153,7 @@ export function routerHeader(value: unknown): RouterHeader {
   const header = routedObject(value);
   requireRouted(
     Number.isSafeInteger(header.bytes) && typeof header.bytes === "number" &&
-      header.bytes > 0 && header.bytes <= ROUTED_RAW_LIMIT &&
+      header.bytes > 0 && header.bytes <= ROUTER_BODY_BYTES &&
       typeof header.binary === "boolean",
   );
   const route = routedObject(header.route);
@@ -495,8 +525,8 @@ export class RouterSender {
   /**
    * Constructs an instance with a socket-completion callback and the bound on
    * bytes queued behind other output; `null` disables that bound. A body sent
-   * while nothing is retained is admitted up to `ROUTED_RAW_LIMIT` either way,
-   * and no body larger than that is admitted.
+   * while nothing is retained is admitted up to {@link ROUTER_BODY_BYTES}
+   * either way, and no body larger than that is admitted.
    */
   constructor(
     send: (record: Uint8Array, done: (error?: Error | null) => void) => void,
@@ -606,7 +636,7 @@ export class RouterSender {
     const bounded = this.boundedBytes;
     try {
       requireRouted(
-        body.length <= ROUTED_RAW_LIMIT &&
+        body.length <= ROUTER_BODY_BYTES &&
           (part || bounded === 0 || this.#limit === null ||
             bounded + body.length <= this.#limit),
       );

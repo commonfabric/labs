@@ -32,7 +32,6 @@ import {
   isRoutedIdentifier,
   parseRoutedJson,
   ROUTED_DEFAULT_SLOT_LIMIT,
-  ROUTED_EXPANDED_LIMIT,
   ROUTED_HOLDINGS_LIMIT,
   ROUTED_PART_BYTES,
   ROUTED_QUEUE_LIMIT,
@@ -60,6 +59,8 @@ import type { RoutedEpochStore } from "./routed-epochs.ts";
 import {
   decodeRouterHeader,
   decodeRouterRecord,
+  ROUTED_BODY_BOUNDS,
+  ROUTER_BODY_BYTES,
   ROUTER_MAX_REQUEST_ORDINAL,
   ROUTER_PROTOCOL_VERSION,
   ROUTER_REQUEST_WINDOW,
@@ -379,7 +380,7 @@ type OutputLimit = {
   readonly bufferedBytes: number;
 
   /**
-   * The bound that refused the send: `ROUTED_RAW_LIMIT` for a message too
+   * The bound that refused the send: `ROUTER_BODY_BYTES` for a message too
    * large to send alone, else `limits.outputBytesPerSocket`, the bound on the
    * larger queue measurement plus the attempted payload bytes, or for a part
    * of a split sync the bound on the parts retained plus the part.
@@ -390,7 +391,7 @@ type OutputLimit = {
   readonly endpoint: "data" | "control";
 
   /**
-   * `single-message` when the message exceeds `ROUTED_RAW_LIMIT`, which no
+   * `single-message` when the message exceeds `ROUTER_BODY_BYTES`, which no
    * socket may send; `queued-output` when it would fit alone but not behind
    * the output the socket already retains; `sync-parts` when it is a part of
    * a split sync that would fit alone but not behind the parts the socket
@@ -856,7 +857,7 @@ export interface RoutedHostLimits {
    * Bytes of output one private socket may hold queued: the larger of its
    * retained logical bodies and its unflushed socket bytes, plus the message
    * being sent. A message sent while nothing is queued is admitted up to
-   * `ROUTED_RAW_LIMIT` (8 MiB) regardless, since the router forwards a
+   * `ROUTER_BODY_BYTES` (64 MiB) regardless, since the router forwards a
    * response of that size and the SDK accepts it; this bound decides what
    * may queue behind other output. Retained output at half this bound pauses
    * reads of new requests and their dispatch, released when retained output
@@ -865,8 +866,8 @@ export interface RoutedHostLimits {
    * past the bound is still refused as `queued-output`. The parts of split
    * syncs are not counted here: they are bounded together by eight times this
    * bound, and the pause counts them. `null` disables both bounds and leaves
-   * the 8 MiB ceiling in its place for the marks; the ceiling on one message
-   * always holds. At most `ROUTED_RAW_LIMIT`.
+   * the 64 MiB ceiling in its place for the marks; the ceiling on one message
+   * always holds. At most `ROUTER_BODY_BYTES`.
    */
   outputBytesPerSocket: number | null;
 }
@@ -964,7 +965,7 @@ export function routedHostLimits(
   );
   requireLimit(nestedLimit(limits.contextsPerLink, limits.tickets), "tickets");
   requireLimit(
-    nestedLimit(limits.outputBytesPerSocket, ROUTED_RAW_LIMIT),
+    nestedLimit(limits.outputBytesPerSocket, ROUTER_BODY_BYTES),
     "outputBytesPerSocket",
   );
   return limits;
@@ -2010,13 +2011,13 @@ export class RoutedMemoryHost {
     const accounting = new Map<string, Promise<void>>();
     let chain = Promise.resolve();
     // Retained output pauses reads of new requests and their dispatch at the
-    // high mark, half the socket's queued-output bound (half the 8 MiB message
+    // high mark, half the socket's queued-output bound (half the 64 MiB message
     // ceiling when that bound is disabled), and releases both below the low
     // mark, a quarter of it. A slow but live reader is back-pressured first;
     // the bound's `queued-output` refusal is reached only by a message that
     // would take retained output past the bound itself.
     const outputHighMark =
-      (this.#limits.outputBytesPerSocket ?? ROUTED_RAW_LIMIT) / 2;
+      (this.#limits.outputBytesPerSocket ?? ROUTER_BODY_BYTES) / 2;
     const outputLowMark = outputHighMark / 2;
     let outputPaused = false;
     let outputResumed: PromiseWithResolvers<boolean> | undefined;
@@ -2131,7 +2132,7 @@ export class RoutedMemoryHost {
     const awaitExpandedRoom = async (bytes: number): Promise<void> => {
       while (
         !failed && expandedBytes > 0 &&
-        expandedBytes + bytes > ROUTED_QUEUE_LIMIT
+        expandedBytes + bytes > ROUTED_BODY_BOUNDS.expanded
       ) {
         expandedRoom ??= Promise.withResolvers<boolean>();
         requireRouted(await expandedRoom.promise);
@@ -2388,6 +2389,7 @@ export class RoutedMemoryHost {
             ? message.space
             : undefined,
           nativeGzip,
+          ROUTED_BODY_BOUNDS.expanded,
         )
         : payload;
       const size = typeof frame === "string" ? bytes.length : frame.length;
@@ -2440,7 +2442,7 @@ export class RoutedMemoryHost {
                 lastRequestOrdinal < ROUTER_MAX_REQUEST_ORDINAL &&
                 header.requestOrdinal === lastRequestOrdinal + 1,
             );
-            if (header.bytes > ROUTED_QUEUE_LIMIT) {
+            if (header.bytes > ROUTER_REQUEST_WINDOW) {
               fail("data-queue-limit");
               return;
             }
@@ -2476,7 +2478,7 @@ export class RoutedMemoryHost {
             ? pendingBytes += typeof frame === "string"
               ? new TextEncoder().encode(frame).length
               : frame.length
-            : pendingBytes) > ROUTED_QUEUE_LIMIT
+            : pendingBytes) > ROUTER_REQUEST_WINDOW
       ) {
         fail(frame === undefined ? "data-protocol" : "data-queue-limit");
         return;
@@ -2519,11 +2521,17 @@ export class RoutedMemoryHost {
         if (ticket !== undefined) {
           const size = typeof frame === "string"
             ? frameBytes
-            : routedDeclaredExpansion(frame, compression);
+            : routedDeclaredExpansion(frame, compression, ROUTED_BODY_BOUNDS);
           // A body that alone expands past the budget is refused, as one
-          // sent past it is: a routed request is at most 4 MiB expanded.
-          if (size > ROUTED_QUEUE_LIMIT) return fail("data-queue-limit");
-          if (expandedBytes > 0 && expandedBytes + size > ROUTED_QUEUE_LIMIT) {
+          // sent past it is: a routed request expands to at most
+          // `MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES`, as on a direct connection.
+          if (size > ROUTED_BODY_BOUNDS.expanded) {
+            return fail("data-queue-limit");
+          }
+          if (
+            expandedBytes > 0 &&
+            expandedBytes + size > ROUTED_BODY_BOUNDS.expanded
+          ) {
             await awaitExpandedRoom(size);
           }
           expanded = size;
@@ -2552,6 +2560,7 @@ export class RoutedMemoryHost {
             compression,
             this.#limits.frameSlots,
             this.#limits.holdingsPerSession,
+            ROUTED_BODY_BOUNDS,
           );
         const body = parsed.body;
         if (ticket === undefined) {
@@ -2670,16 +2679,17 @@ export class RoutedMemoryHost {
               context.spaces.get(space) === this.#options.ownership(space),
             // A sync that one message could not carry, past the frame cap or
             // the bytes a message may take, is split for a client that takes
-            // one in parts. A compressed message may take the 16 MiB its
-            // receiver expands it to, as text the 8 MiB on the socket; read
-            // at each send, since a client can turn compression off.
+            // one in parts. A compressed message may take what its receiver
+            // expands a body to, as text the 64 MiB a body takes on the
+            // socket; read at each send, since a client can turn compression
+            // off.
             {
               bytes: ROUTED_PART_BYTES,
               values: this.#limits.frameSlots,
               get whole() {
                 return sendCompression
-                  ? ROUTED_EXPANDED_LIMIT
-                  : ROUTED_RAW_LIMIT;
+                  ? ROUTED_BODY_BOUNDS.expanded
+                  : ROUTED_BODY_BOUNDS.raw;
               },
             },
           );
@@ -3293,7 +3303,7 @@ export function sendBounded(
 
 /**
  * Checks output and records operands before terminating a full socket. A
- * message larger than `ROUTED_RAW_LIMIT` is refused on any socket: the router
+ * message larger than `ROUTER_BODY_BYTES` is refused on any socket: the router
  * accepts no larger response header and the SDK no larger frame. A smaller
  * message is admitted when the socket holds nothing (`bufferedBytes` is zero),
  * however large; otherwise `queueLimit`, when enabled, bounds the queued bytes
@@ -3312,7 +3322,7 @@ function checkOutput(
   diagnostics?: () => RoutedOutputSnapshot,
   queued: "queued-output" | "sync-parts" = "queued-output",
 ): void {
-  const tooLarge = size > ROUTED_RAW_LIMIT;
+  const tooLarge = size > ROUTER_BODY_BYTES;
   if (
     tooLarge ||
     (bufferedBytes > 0 && queueLimit !== null &&
@@ -3324,7 +3334,7 @@ function checkOutput(
       Object.freeze({
         frameBytes: size,
         bufferedBytes,
-        limitBytes: tooLarge ? ROUTED_RAW_LIMIT : queueLimit as number,
+        limitBytes: tooLarge ? ROUTER_BODY_BYTES : queueLimit as number,
         endpoint,
         classification: tooLarge ? "single-message" : queued,
         ...(messageType === undefined ? {} : { messageType }),

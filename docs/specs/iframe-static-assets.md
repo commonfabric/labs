@@ -203,12 +203,11 @@ followed by a `setsrc` attaches the same bytes.
 
 Nothing caps a file on its own. What bounds assets is the request that carries
 the program. Under server execution, `upload` and `setsrc` send the whole
-program in one request, which takes at most 8 MiB, and 4 MiB on a connection
-through the memory router; the client refuses a larger one with
-`payload-too-large` before sending
+program in one request, which takes at most 8 MiB; the client refuses a larger
+one with `payload-too-large` before sending
 (`docs/features/server-pattern-lifecycle.md`). A binary file counts at four
-thirds of its size, so on a routed deployment a program's code and assets
-together have room for about 3 MiB of image, font, and audio bytes. Part 7
+thirds of its size, so a program's code and assets together have room for
+about 6 MiB of image, font, and audio bytes. Part 7
 would turn that into a bound per file.
 
 ### Reading
@@ -399,9 +398,10 @@ to that document in place of the file's contents, and the server would read a
 file sent that way from the document the reference names, after checking that
 the space holds it.
 
-Each asset would then be bounded by one request, about 3 MiB of bytes on a
-routed deployment, and a program's assets together would not be bounded by the
-program's request. A single file larger than one request would need a document
+Each asset would then be bounded by one request, a commit, which takes up to
+64 MiB on the wire rather than the 8 MiB of a lifecycle request, and a
+program's assets together would not be bounded by the program's request. A
+single file larger than one request would need a document
 stored in parts, which this spec does not propose.
 
 This needs a change to the program a lifecycle request carries, which

@@ -131,8 +131,8 @@ router restarts. Public streaming and credit framing are unchanged.
 
 Private request headers carry consecutive per-socket `requestOrdinal` values
 starting at `1`, without wrapping past `2^53 - 1`. Admission is by credit: once
-the data socket is ready the host grants its whole 4 MiB pending-input budget as
-an 8-byte binary `mri\x02` record, the router sends a header only within the
+the data socket is ready the host grants its whole 64 MiB pending-input budget
+as an 8-byte binary `mri\x02` record, the router sends a header only within the
 credit it holds and the body immediately after it, and the host returns each
 request's declared bytes when its turn ends. This covers streamed requests,
 buffered controls and legacy uploads. Both private `router.hello` and
@@ -143,12 +143,13 @@ headers must not carry request ordinals.
 The credit counts bodies as sent. The host refuses a header past the credit the
 router has received or past its budget, so a router that ignores its credit
 closes its socket; it expands a compressed body only while the expanded bodies
-being decoded or waiting for their turns fit the same budget, and closes the
-socket on a body whose declared expansion alone exceeds it. One sender counter
-lets credit interleave between response records, coalesced, without releasing
-logical output-body counts. The router consumes credit before response assembly
-and public ownership checks; a blocked public downstream may delay credit
-without unbounded read-ahead. Malformed credit or out-of-order records close the
+being decoded or waiting for their turns fit a 256 MiB budget, the bound a
+direct connection's compression envelope has, and closes the socket on a body
+whose declared expansion alone exceeds it. One sender counter lets credit
+interleave between response records, coalesced, without releasing logical
+output-body counts. The router consumes credit before response assembly and
+public ownership checks; a blocked public downstream may delay credit without
+unbounded read-ahead. Malformed credit or out-of-order records close the
 connection, and cancellation releases each owned reservation exactly once.
 Request credit is independent of public `mrc\x01` credits.
 
@@ -189,7 +190,7 @@ defines the positions and expansion budget.
 The toolshed bounds request-driven output with a high mark and a low mark on
 retained logical output. It decodes and dispatches the next request, or produces
 a host refusal, while retained output is below the high mark: half of
-`limits.outputBytesPerSocket` when set, else half the 8 MiB message ceiling. At
+`limits.outputBytesPerSocket` when set, else half the 64 MiB message ceiling. At
 the high mark reads pause at body boundaries and dispatch waits; both resume
 once retained output falls below the low mark, a quarter of the bound, as
 completion-record write callbacks release bodies. Records are passed to the
@@ -227,8 +228,8 @@ included when the sender has a structured Memory message. The output bound
 (`limits.outputBytesPerSocket`, default 4 MiB, `null` disables it) applies to
 the larger of retained logical output and outstanding socket bytes, plus the
 attempted payload, when the socket already holds output; a message sent to a
-socket holding nothing is admitted up to 8 MiB, and no message over 8 MiB is
-sent, whatever the quotas. `single-message` means over 8 MiB. The audit carries
+socket holding nothing is admitted up to 64 MiB, and no message over 64 MiB is
+sent, whatever the quotas. `single-message` means over 64 MiB. The audit carries
 no payload or error text.
 
 Structured data refusals also carry `outputLimit.diagnostics`: separate

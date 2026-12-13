@@ -40,8 +40,9 @@ clients use its `hello`, `connection.challenge`, `connection.auth`,
   `binary:true`, the toolshed or the SDK expands the body,
   and the router expands only the controls it reads (`connection.*`,
   `memory.compression`, `session.open`, `session.watch.*`). The sender keeps a
-  message as text when it is under 1 KiB, over the 16 MiB expanded bound,
-  would pass the 32-times expansion bound, or gzip would not make it smaller.
+  message as text when it is under 1 KiB, over the 256 MiB a streamed body may
+  expand to, would pass the 32-times expansion bound, or gzip would not make it
+  smaller.
   The router answers `memory.compression` itself, for every toolshed on the
   connection, and its reply governs only the client's uploads: `enabled` is
   what the client asked for, if the compression its framing uses was
@@ -59,7 +60,7 @@ clients use its `hello`, `connection.challenge`, `connection.auth`,
   before authentication, on the same ordered send queue as its requests. Every
   subsequent logical Memory upload, including authentication, compression
   controls, session opens and watch mutations, uses the `mrt\x01` records
-  described below (at most 32 KiB of body per record, at most 512 records per
+  described below (at most 32 KiB of body per record, at most 2,048 records per
   message). The router assembles control messages completely and applies their
   byte, slot and admission limits before processing them; ordinary data is
   forwarded incrementally.
@@ -368,20 +369,34 @@ Every data record is one complete binary WebSocket message. It starts with bytes
 `6d 72 74 01` and a one-byte kind:
 
 - `0`: a UTF-8 JSON header `{bytes,binary,route}`, at most 4,096 bytes including
-  the prefix. `bytes` declares the exact encoded body length; `binary` identifies
-  its public WebSocket representation. `route` carries message kind, applicable
-  request/space/session/principal identifiers, response error presence, and an
-  assigned session ID when applicable. It contains no application document data.
+  the prefix. `bytes` declares the exact encoded body length, at most 64 MiB;
+  `binary` identifies its public WebSocket representation. `route` carries
+  message kind, applicable request/space/session/principal identifiers,
+  response error presence, and an assigned session ID when applicable. It
+  contains no application document data.
   Private request headers additionally require `requestOrdinal`, as specified
   below. Public upload headers and private response headers must not carry it.
 - `1`: one nonempty opaque chunk, at most 32 KiB after the five-byte prefix.
 - `2`: an empty completion record, valid only after exactly `bytes` body bytes.
 
-There is one active body per source socket, with at most 512 data records. The router verifies routing bindings
-before forwarding a chunk. Private responses become public WebSocket fragments;
-the final `FIN` is withheld until valid completion. Private request credit may
-interleave between response records and is consumed by the router; only
-WebSocket control frames may interleave with the resulting public fragments.
+There is one active body per source socket. A streamed body, a request or a
+response, takes at most 64 MiB on the wire, compressed or not
+(`ROUTER_BODY_BYTES`, infra `BODY_BYTES`), in at most 2,048 data records
+(`ROUTER_CHUNK_COUNT`, infra `CHUNK_COUNT`). That is the cap Deno's WebSocket
+server puts on one message the toolshed's direct memory endpoint receives, so a
+routed connection takes what a direct one does. A body travels as records of at
+most 32 KiB, so no WebSocket message on the routed path carries it whole and
+that cap does not bind it; the router forwards a body record by record, never
+expands or parses it, and counts the opaque bytes it takes on the wire. A
+message the router assembles and parses itself, a control message or a complete
+public envelope, keeps the router's own bounds: 4 MiB as assembled
+(`ROUTED_QUEUE_LIMIT`, router `QUEUE_LIMIT`), 8 MiB raw (`ROUTED_RAW_LIMIT`)
+and 16 MiB expanded (`ROUTED_EXPANDED_LIMIT`). The router verifies routing
+bindings before forwarding a chunk. Private responses become public WebSocket
+fragments; the final `FIN` is withheld until valid completion. Private request
+credit may interleave between response records and is consumed by the router;
+only WebSocket control frames may interleave with the resulting public
+fragments.
 Other upstreams pause while one owns public message output; local
 responses wait in a queue. Blocked output stops source reads and resumes
 on writable readiness. A truncated, malformed or lost source closes the affected
@@ -409,8 +424,9 @@ to that socket, not to a session, a request ID, or a replacement connection.
 Public upload headers do not supply ordinals.
 
 Admission is by credit, in declared body bytes. Once the data socket is ready,
-right after `router.ready`, the endpoint grants its whole 4 MiB pending-input
-budget (`ROUTER_REQUEST_WINDOW`, infra `REQUEST_WINDOW`). The router sends a
+right after `router.ready`, the endpoint grants its whole 64 MiB pending-input
+budget (`ROUTER_REQUEST_WINDOW`, infra `REQUEST_WINDOW`), room for one body of
+the largest size. The router sends a
 request header only when the credit it holds covers the header's declared
 bytes, spends them as it sends the header, and sends the body and completion
 record immediately after it. A header the credit does not cover waits at the
@@ -422,9 +438,11 @@ request. The credit counts bodies as sent. The endpoint refuses a header past
 the credit the router has received (what it granted, less what the router
 spent and what the endpoint has not yet written) or past its budget. It
 expands a compressed body only while the expanded bodies being decoded or
-waiting for their turns fit the same 4 MiB budget, and closes the data socket
-(`data-queue-limit`) on a body whose declared expansion alone exceeds it, so a
-routed request is at most 4 MiB expanded. This applies to ordinary
+waiting for their turns fit a 256 MiB budget
+(`MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES`, the bound a direct connection's
+compression envelope has), and closes the data socket on a body whose declared
+expansion alone exceeds it, so a routed request is at most
+64 MiB on the wire and 256 MiB expanded. This applies to ordinary
 streamed requests, buffered control messages and legacy public envelopes
 forwarded over the private socket.
 
@@ -433,12 +451,15 @@ Credit is a binary WebSocket record of exactly 8 bytes:
 | Offset | Width | Value |
 | --- | --- | --- |
 | 0 | 4 bytes | `6d 72 69 02` (`mri\x02`) |
-| 4 | 4 bytes | unsigned big-endian count of declared body bytes, 1 through 4 MiB |
+| 4 | 4 bytes | unsigned big-endian count of declared body bytes, 1 through 64 MiB |
 
 Credit is additive: the router adds each record to what it holds, and refuses
 a record that would take its credit past the window. It reserves input
 capacity; it does not acknowledge execution or replenish public upload credit.
 Public `mrc\x01` credit keeps its independent record-byte accounting and format.
+A router whose window is smaller than the endpoint's grant refuses the grant and
+closes every routed connection, so a router that accepts 64 MiB of request
+credit is deployed before the toolsheds that grant it.
 
 The endpoint sender returns credit at the next record boundary, ahead of
 further response-body records, and joins returns not yet written into one
@@ -460,18 +481,18 @@ reservation exactly once.
 Private sockets enforce the 32 KiB plus five-byte record limit at WebSocket
 assembly, not just after decoding. Endpoints retain complete logical bodies under
 the existing message and queue bounds. Toolshed output to one private socket is
-admitted by `limits.outputBytesPerSocket` (default 4 MiB; `null` disables it):
-a message is refused when the socket already holds output (retained logical
-bodies or unflushed socket bytes) and that plus the message would exceed the
-bound. A message sent to a socket holding nothing is admitted up to 8 MiB, the
-router's response-header limit and the SDK's frame limit, and written as the
-usual 32 KiB records; no message over 8 MiB is sent on any socket. A refusal
-closes the socket with an `output-limit` verdict classified `single-message`
-(over 8 MiB) or `queued-output`.
+admitted by `limits.outputBytesPerSocket` (default 4 MiB, at most 64 MiB;
+`null` disables it): a message is refused when the socket already holds output
+(retained logical bodies or unflushed socket bytes) and that plus the message
+would exceed the bound. A message sent to a socket holding nothing is admitted
+up to 64 MiB, the most a streamed body takes, and written as the usual 32 KiB
+records; no message over 64 MiB is sent on any socket. A refusal closes the
+socket with an `output-limit` verdict classified `single-message` (over 64 MiB)
+or `queued-output`.
 
 The toolshed splits a sync that one message could not carry, past
-`limits.frameSlots` or the bytes a message may take (16 MiB once expanded,
-when the socket compresses its output, else the 8 MiB on the socket), into
+`limits.frameSlots` or the bytes a message may take (256 MiB once expanded,
+when the socket compresses its output, else the 64 MiB on the socket), into
 parts of at most 1 MiB
 (`ROUTED_PART_BYTES`), for a client that advertised `syncPartsV1`
 ([04-protocol.md](04-protocol.md) section 4.2.3), and sends them back to back
@@ -483,7 +504,7 @@ toolsheds' messages for the connection go out between them. The
 `outputBytesPerSocket` bound neither refuses nor counts parts. The parts a data
 socket retains, of however many split syncs, are bounded together by eight
 times it, 32 MiB at the default, and none when it is `null`; a part past that
-is refused as `sync-parts`, and each part is still at most 8 MiB. The server
+is refused as `sync-parts`, and each part is still at most 64 MiB. The server
 builds and encodes a whole sync before its first part goes, so a sync whose
 parts exceed that bound cannot be delivered, and a socket retains a split
 sync's parts as it would have retained the sync. Every message that is not a
@@ -502,7 +523,7 @@ requests and private responses do not.
 
 Toolshed request dispatch and decoding, including host refusals, continue while
 the sender's retained logical output is below a high mark: half of
-`limits.outputBytesPerSocket` when set, else half the 8 MiB message ceiling. At
+`limits.outputBytesPerSocket` when set, else half the 64 MiB message ceiling. At
 or above the high mark the input socket pauses at body boundaries and the next
 request is neither decoded nor dispatched; both resume once retained output
 falls below the low mark, a quarter of the bound. Retained output falls only as
@@ -514,7 +535,7 @@ requests ws delivers from one receive chunk dispatch back to back when their
 handling is microtask-only. The output bound closes the socket as before,
 whatever the mark state: a message that would exceed
 `limits.outputBytesPerSocket` behind retained output is refused as
-`queued-output`, and one over 8 MiB as `single-message`. A slow but live reader
+`queued-output`, and one over 64 MiB as `single-message`. A slow but live reader
 is therefore back-pressured first, and the refusal is reached only by a message
 that would take retained output past the bound itself; a reader that stops
 acknowledging sits paused with retained output under the bound (under 1.5 times
@@ -667,12 +688,14 @@ matches the router's default `max_frame_slots`; `null` disables value counting.
 The router enforces the enabled cap on complete public envelopes; opaque
 streamed bodies are checked at the toolshed and SDK. The SDK refuses to send a
 frame exceeding the advertised cap and closes on receiving one. Endpoint
-exposure is also bounded by the byte caps (8 MiB raw, 16 MiB expanded, 8 MiB
-for one message sent alone and 4 MiB of output queued behind other output per
-data socket), including when value counting is disabled. A sync past those
-byte caps or the value cap is sent in parts to a client that takes one in
-parts, so these bounds apply to each part; a single document past them still
-cannot be delivered, nor can a sync whose compressed whole exceeds 8 MiB.
+exposure is also bounded by the byte caps (64 MiB on the wire and 256 MiB
+expanded for a streamed body, 8 MiB raw and 16 MiB expanded for a message the
+router parses, 64 MiB for one message sent alone and 4 MiB of output queued
+behind other output per data socket), including when value counting is
+disabled. A sync past those byte caps or the value cap is sent in parts to a
+client that takes one in parts, so these bounds apply to each part; a single
+document past them still cannot be delivered, nor can a sync whose compressed
+whole exceeds 64 MiB.
 Context, principal, router and toolshed quotas cover sessions, watches and
 holdings; resource bounds and exact values are in the infra router README.
 
@@ -772,8 +795,8 @@ hold, default 2,048, which may not exceed `watchesPerContext` when both are
 enabled. Matching a disabled watch quota means `null` on both sides. The two are
 sized together: a session is restored by a `session.watch.set` that names its
 whole watch set with its selectors, views and holdings. A set past the 4 MiB
-a request may take or the frame cap the SDK learned is staged in parts of at
-most 1 MiB
+a control message may take or the frame cap the SDK learned is staged in
+parts of at most 1 MiB
 ([04-protocol.md](04-protocol.md) section 4.3.5), which the router and the
 toolshed count as the set the parts make, so the restore of a set within the
 watch limit fits however many frames it takes. A server that does not
@@ -844,13 +867,13 @@ failed send, before socket accounting can change during close:
   split syncs excluded, and npm `ws`'s `bufferedAmount`; for a part of a split
   sync, the bytes of parts retained. Control sockets use `bufferedAmount`
   alone. Socket writable bytes can include framing.
-- `limitBytes`: the bound that refused the send: 8 MiB for a message too large
+- `limitBytes`: the bound that refused the send: 64 MiB for a message too large
   to send alone, the bound on parts for a part of a split sync, else
   `limits.outputBytesPerSocket` (default 4 MiB) on their sum; equality is
   admitted.
 - `endpoint`: `data` or `control`. A control-link failure carries its snapshot
   into each context it closes, unless that context already has a socket failure.
-- `classification`: `single-message` when `frameBytes` exceeds 8 MiB,
+- `classification`: `single-message` when `frameBytes` exceeds 64 MiB,
   `sync-parts` for a part of a split sync that would take the parts the socket
   retains past their bound, otherwise `queued-output` (the message would fit
   alone but not behind the output the socket holds).

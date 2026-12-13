@@ -14,10 +14,10 @@ import {
 import { RoutedEpochStore } from "../../v2/routed-epochs.ts";
 import { RoutedMemoryHost } from "../../v2/routed-host.ts";
 import { listenRoutedMemory } from "../../v2/routed-listener.ts";
-import { ROUTED_QUEUE_LIMIT } from "../../v2/routed-parser.ts";
 import {
   decodeRouterHeader,
   decodeRouterRecord,
+  ROUTER_REQUEST_WINDOW,
 } from "../../v2/router-protocol.ts";
 import { verifySessionOpenAuthorization } from "../../v2/session-open-auth.ts";
 import { parseClientMessage, Server } from "../../v2/server.ts";
@@ -50,7 +50,7 @@ export interface RoutedToolshedFixture {
 /** Builds counters for one deliberately blocked backend transaction burst. */
 function requestAdmissionReport() {
   return {
-    inputLimitBytes: ROUTED_QUEUE_LIMIT,
+    inputLimitBytes: ROUTER_REQUEST_WINDOW,
     blocked: false,
     released: false,
     closed: false,
@@ -263,12 +263,13 @@ export async function startRoutedToolshed(config: RoutedToolshedFixture) {
         if (
           !hold.report.released && state !== undefined &&
           socket.readyState === socket.OPEN && state.assemblingBytes === 0 &&
-          ROUTED_QUEUE_LIMIT - state.pendingBytes < hold.report.lastRequestBytes
+          ROUTER_REQUEST_WINDOW - state.pendingBytes <
+            hold.report.lastRequestBytes
         ) {
           hold.report.exhausted = true;
           hold.report.pendingBytesAtWait = state.pendingBytes;
           hold.report.assemblingBytesAtWait = state.assemblingBytes;
-          hold.report.creditAtWait = ROUTED_QUEUE_LIMIT - state.pendingBytes;
+          hold.report.creditAtWait = ROUTER_REQUEST_WINDOW - state.pendingBytes;
         }
       }
       if (hold !== undefined) {

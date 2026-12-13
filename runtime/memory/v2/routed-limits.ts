@@ -19,8 +19,12 @@ export const ROUTED_HOLDINGS_LIMIT = 8192;
 export const ROUTED_DEFAULT_SLOT_LIMIT = 150_000;
 
 /**
- * Maximum queued bytes on one ticketed data socket, and the most one routed
- * request may take: the router's `QUEUE_LIMIT`.
+ * The most a message the router assembles may take: a control message, such
+ * as a watch set, or a whole public frame. The router's `QUEUE_LIMIT`. Also
+ * the default bound on a toolshed data socket's queued output
+ * (`limits.outputBytesPerSocket`). A streamed body, which the router forwards
+ * without assembling it, has the larger `ROUTER_BODY_BYTES` of
+ * `router-protocol.ts`.
  */
 export const ROUTED_QUEUE_LIMIT = 4 * 1024 * 1024;
 
@@ -28,11 +32,11 @@ export const ROUTED_QUEUE_LIMIT = 4 * 1024 * 1024;
  * Most encoded bytes of one part of a message split for a routed peer: a sync
  * the toolshed splits for a client that takes one in parts (`syncPartsV1`),
  * and a watch set the SDK stages in parts (`watchSetPartsV1`). A message is
- * split only when it could not go whole, past the bytes a response (16 MiB
- * expanded when compressed, 8 MiB as text) or a request (4 MiB) may take, or
- * past the frame cap; a part is well under
- * those, so that the router can send other toolsheds' messages to the client
- * between one sync's parts. A toolshed sends a sync's parts back to back on
- * its socket.
+ * split only when it could not go whole, past the bytes a response (256 MiB
+ * expanded when compressed, 64 MiB as text) or a watch set (4 MiB, a control
+ * message the router assembles) may take, or past the frame cap; a part is
+ * well under those, so that the router can send other toolsheds' messages to
+ * the client between one sync's parts. A toolshed sends a sync's parts back to
+ * back on its socket.
  */
 export const ROUTED_PART_BYTES = 1024 * 1024;

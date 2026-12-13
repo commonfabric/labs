@@ -250,8 +250,8 @@ certificate private key, compromise exposes that key too.
     router sends body or completion records, for streamed data, buffered controls
     and legacy uploads alike. A consecutive safe-integer ordinal binds the grant
     to one request on one socket, without wrap or reuse. The endpoint retains at
-    most one 4 KiB header without body allocation when its 4 MiB input budget is
-    full, and admits it on reservation release. Its successful grant-write
+    most one 4 KiB header without body allocation when its 64 MiB input budget
+    is full, and admits it on reservation release. Its successful grant-write
     callback enables body reception. Wrong, duplicate, unsolicited or malformed
     grants and premature body records fail closed. Cancellation releases owned
     reservations exactly once. One bounded sender control slot permits admission
