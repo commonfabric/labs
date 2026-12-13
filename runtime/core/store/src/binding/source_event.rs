@@ -181,7 +181,7 @@ impl Sequencer<'_> {
                 debug: d.debug.as_deref(),
             })
             .collect::<Vec<_>>();
-        self.save_source(
+        self.commit_source(
             SourceInstall {
                 event: QueuedEvent {
                     ingress: event.ingress,
@@ -203,6 +203,23 @@ impl Sequencer<'_> {
 
     /// Commits the installation and its event in the same transaction.
     pub fn save_source(
+        &mut self,
+        install: SourceInstall<'_>,
+        image: Option<&mut MemoryImage>,
+    ) -> Result<BatchReport> {
+        if let Some(root) = install.plans.last()
+            && self
+                .store()
+                .is_lineage_followed(root.plan.header.lineage.0)?
+        {
+            return Err(Error::Format("Cannot save a followed lineage"));
+        }
+        self.commit_source(install, image)
+    }
+
+    // Replay uses the original admission decision even when the restored
+    // monotone plane already contains a later follow.
+    fn commit_source(
         &mut self,
         install: SourceInstall<'_>,
         image: Option<&mut MemoryImage>,

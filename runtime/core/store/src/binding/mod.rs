@@ -515,6 +515,7 @@ impl Store {
             db.batch(METADATA)?;
             crate::members::prepare(db)?;
             db.batch(crate::space::SCHEMA)?;
+            db.batch(crate::space::follow::SCHEMA)?;
             db.execute(
                 "INSERT OR IGNORE INTO meta (k, v) VALUES ('format', ?)",
                 [FORMAT],
@@ -717,7 +718,14 @@ impl Store {
         let source = source
             .map(|(record, files)| record.validate(plans, files))
             .transpose()?;
-        self.write(|writer| writer.install(&[], plans, source.as_ref(), &mut visibility))
+        self.write(|writer| {
+            for item in plans {
+                if writer.is_lineage_followed(item.plan.header.lineage.0)? {
+                    return Err(Error::Format("Cannot save a followed lineage"));
+                }
+            }
+            writer.install(&[], plans, source.as_ref(), &mut visibility)
+        })
     }
 
     /// Commits a batch of relation writes atomically.
@@ -973,7 +981,9 @@ fn current_metadata(db: &Database) -> Result<bool> {
     let ready = db.query(
         "SELECT v FROM meta WHERE k='format'
          AND EXISTS (SELECT 1 FROM meta WHERE k='store_instance_id')
-         AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='event_provenance' AND type='table')",
+         AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='event_provenance' AND type='table')
+         AND (SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN
+              ('publications','release_statements','follows','standing_follows','upgrade_records','follow_log'))=6",
         [],
         |row| row.get::<_, Vec<u8>>(0),
     )?;
