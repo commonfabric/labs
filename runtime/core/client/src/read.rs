@@ -1,0 +1,353 @@
+//! Resolves names before binding reads and events to permanent instance IDs.
+
+use std::collections::BTreeSet;
+
+use commonfabric_core_abi::{
+    administration::on_branch,
+    describe::{Describe, Described, Export, ExportKind},
+    resolve::{Kind, Resolve, Resolved, ResolvedMessage, released_rows},
+};
+use commonfabric_core_address::parse_strict;
+use commonfabric_core_server::protocol::{
+    Dictionaries, FrameMessage, ReadOptions, ServerMessage, SubscribeMessage, ViewWindow,
+};
+
+use crate::{Address, Client, Entity, Failure, Id, Json, Result, at, json, space, usage, values};
+
+#[derive(Default)]
+pub struct Read {
+    pub count: Option<u32>,
+    pub after: Option<Id>,
+    pub projection: Option<Vec<u32>>,
+    pub parameters: Vec<u8>,
+}
+
+pub(crate) struct Target {
+    pub address: Address,
+    pub instance: Id,
+    pub description: Described,
+    pub export: Export,
+}
+
+impl Client {
+    pub(crate) fn check_authority(&self, address: &Address) -> Result<()> {
+        if address.authority() != &self.authority {
+            return Err(usage("Address belongs to another deployment").into());
+        }
+        Ok(())
+    }
+
+    fn scoped(&self, bytes: Option<Vec<u8>>) -> Result<Vec<u8>> {
+        let bytes = bytes.ok_or("Invalid request")?;
+        Ok(match self.branch {
+            Some(n) => on_branch(bytes, n).ok_or("Invalid branch")?,
+            None => bytes,
+        })
+    }
+
+    async fn lookup(&mut self, address: &Address) -> Result<(Address, Id, Kind)> {
+        self.check_authority(address)?;
+        let request = Resolve {
+            request_id: 1,
+            address: address.to_string(),
+        };
+        let bytes = self.exchange(self.scoped(request.encode())?).await?;
+        let Some(ResolvedMessage {
+            seq,
+            request_id: 1,
+            result,
+        }) = ResolvedMessage::decode(&bytes)
+        else {
+            return Err("Expected resolved".into());
+        };
+        self.sequence(seq)?;
+        match result {
+            Resolved::Found {
+                kind,
+                space: found,
+                entity,
+                canonical,
+            } => {
+                let canonical = parse_strict(&canonical)?;
+                self.check_authority(&canonical)?;
+                if found != space(address)? || found != space(&canonical)? {
+                    return Err("Resolution changed space".into());
+                }
+                Ok((canonical, entity, kind))
+            }
+            Resolved::NotFound => {
+                Err(Failure(json!({"status":"not-found","address":address.to_string()})).into())
+            }
+            Resolved::Unavailable { retry_after_ms } => {
+                Err(Failure(json!({"status":"busy","retry_after_ms":retry_after_ms})).into())
+            }
+        }
+    }
+
+    pub async fn resolve(&mut self, address: &Address) -> Result<Json> {
+        let (address, id, kind) = self.lookup(address).await?;
+        let detail = match kind {
+            Kind::Space => json!({"kind":"space"}),
+            Kind::Instance { lineage, plan } => {
+                json!({"kind":"instance","lineage":hex::encode(lineage.0),"plan_hash":hex::encode(plan.0)})
+            }
+            Kind::Export { export, what } => {
+                json!({"kind":format!("{what:?}").to_lowercase(),"id":export})
+            }
+            Kind::Row => json!({"kind":"row"}),
+            Kind::Field { path } => {
+                json!({"kind":"field","path":path.iter().map(|f|f.0).collect::<Vec<_>>()})
+            }
+        };
+        Ok(
+            json!({"status":"found","address":address.to_string(),"entity":hex::encode(id),"target":detail}),
+        )
+    }
+
+    async fn interface(&mut self, address: &Address, instance: Id) -> Result<Described> {
+        let request = Describe {
+            request_id: 1,
+            space: space(address)?,
+            instance,
+        };
+        let bytes = self.exchange(self.scoped(request.encode())?).await?;
+        let reply = Described::decode(&bytes)
+            .filter(|m| m.request_id == 1)
+            .ok_or("Expected described")?;
+        self.sequence(reply.seq)?;
+        Ok(reply)
+    }
+
+    pub async fn describe(&mut self, address: &Address) -> Result<Json> {
+        let (address, instance, kind) = self.lookup(address).await?;
+        if !matches!(kind, Kind::Instance { .. } | Kind::Export { .. }) {
+            return Err(usage("Expected instance address").into());
+        }
+        let d = self.interface(&address, instance).await?;
+        let exports = d
+            .exports
+            .iter()
+            .map(|e| {
+                let mut item = values::export(e);
+                item["address"] =
+                    json!(at(&address, Entity::Row(instance), vec![e.name.clone()])?.to_string());
+                Ok(item)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(json!({
+            "status": "described", "address": address.to_string(),
+            "lineage": hex::encode(d.lineage.0), "plan_hash": hex::encode(d.plan_hash.0),
+            "exports": exports
+        }))
+    }
+
+    pub(crate) async fn target(&mut self, address: &Address, verb: bool) -> Result<Target> {
+        let [name] = address.tokens() else {
+            return Err(usage("Expected one export name").into());
+        };
+        let instance_address = at(
+            address,
+            address.entity().ok_or("Missing entity")?.clone(),
+            vec![],
+        )?;
+        let (base, instance, kind) = self.lookup(&instance_address).await?;
+        let Kind::Instance { plan, .. } = kind else {
+            return Err(usage("Expected instance").into());
+        };
+        let description = self.interface(&base, instance).await?;
+        if description.plan_hash != plan {
+            return Err(Failure(json!({"status":"plan-changed"})).into());
+        }
+        let mut candidates = description
+            .exports
+            .iter()
+            .filter(|e| e.name == *name && (e.kind == ExportKind::Verb) == verb);
+        let export = candidates
+            .next()
+            .ok_or_else(|| {
+                Failure(json!({
+                    "status": "not-found", "address": address.to_string(),
+                    "message": "No such visible export"
+                }))
+            })?
+            .clone();
+        if candidates.next().is_some() {
+            return Err(usage("Ambiguous export").into());
+        }
+        Ok(Target {
+            address: at(&base, Entity::Row(instance), vec![export.name.clone()])?,
+            instance,
+            description,
+            export,
+        })
+    }
+
+    pub async fn read(&mut self, address: &Address, options: Read) -> Result<Json> {
+        let target = self.target(address, false).await?;
+        self.subscribe(
+            &target.address,
+            target.instance,
+            target.export.id,
+            options,
+            true,
+        )
+        .await
+    }
+
+    /// Reads the invitation before the recipient has access to resolve or describe.
+    pub async fn preview(
+        &mut self,
+        address: &Address,
+        id: [u8; 16],
+        secret: Option<Vec<u8>>,
+    ) -> Result<Json> {
+        self.check_authority(address)?;
+        let Some(Entity::Row(instance)) = address.entity() else {
+            return Err(
+                usage("Supply the canonical space instance address from the issuer").into(),
+            );
+        };
+        let parameters = values::preview(id, secret)?;
+        self.subscribe(
+            address,
+            *instance,
+            5,
+            Read {
+                parameters,
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+    }
+
+    async fn subscribe(
+        &mut self,
+        address: &Address,
+        instance: Id,
+        view: u32,
+        read: Read,
+        once: bool,
+    ) -> Result<Json> {
+        let count = read.count.unwrap_or(100.min(self.limits.window));
+        if count == 0 || count > self.limits.window {
+            return Err(usage("Window outside session limits").into());
+        }
+        let request = SubscribeMessage {
+            sub_id: 1,
+            request_id: 1,
+            space: space(address)?.to_vec(),
+            instance: instance.to_vec(),
+            view,
+            parameters: read.parameters,
+            window: ViewWindow {
+                cursor: read.after.map(Vec::from).unwrap_or_default(),
+                count,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        };
+        let bytes = self
+            .exchange(request.encode_scoped(
+                &ReadOptions {
+                    once,
+                    projection: read.projection,
+                    ..Default::default()
+                },
+                self.branch,
+            )?)
+            .await?;
+        let (ServerMessage::First(first), generation) = ServerMessage::decode_positioned(&bytes)?
+        else {
+            return Err("Expected first".into());
+        };
+        self.sequence(first.seq)?;
+        if first.request_id != 1 || first.sub_id != 1 {
+            return Err("Unexpected subscription".into());
+        }
+        delivery(
+            address,
+            &first.rows,
+            false,
+            first.positions,
+            generation,
+            &first.dictionaries,
+        )
+    }
+
+    /// Streams the baseline and all subsequent changes on a dedicated session.
+    pub async fn follow(
+        mut self,
+        address: &Address,
+        options: Read,
+        mut emit: impl FnMut(Json) -> Result<()>,
+    ) -> Result<()> {
+        let t = self.target(address, false).await?;
+        emit(
+            self.subscribe(&t.address, t.instance, t.export.id, options, false)
+                .await?,
+        )?;
+        loop {
+            let bytes = self.receive().await?;
+            let (message, generation) = ServerMessage::decode_positioned(&bytes)?;
+            match message {
+                ServerMessage::First(m) if m.sub_id == 1 => {
+                    self.sequence(m.seq)?;
+                    emit(delivery(
+                        &t.address,
+                        &m.rows,
+                        false,
+                        m.positions,
+                        generation,
+                        &m.dictionaries,
+                    )?)?
+                }
+                ServerMessage::Frame(m) => {
+                    self.sequence(m.seq)?;
+                    if !FrameMessage::decode_batch(&bytes)?.1.is_empty() {
+                        return Err(Failure(json!({"status":"refused"})).into());
+                    }
+                    for d in m.deltas {
+                        if d.sub_id != 1 {
+                            return Err("Unexpected subscription".into());
+                        }
+                        emit(delivery(
+                            &t.address,
+                            &d.delta,
+                            true,
+                            d.positions,
+                            generation,
+                            &m.dictionaries,
+                        )?)?
+                    }
+                }
+                _ => return Err("Unexpected subscription message".into()),
+            }
+        }
+    }
+}
+
+fn delivery(
+    address: &Address,
+    bytes: &[u8],
+    delta: bool,
+    positions: commonfabric_core_server::protocol::Positions,
+    generation: Option<u64>,
+    dictionaries: &Dictionaries,
+) -> Result<Json> {
+    let mut seen = BTreeSet::new();
+    let rows = released_rows(bytes, delta)
+        .ok_or("Invalid row projection")?
+        .into_iter()
+        .filter(|id| seen.insert(*id))
+        .map(|id| Ok(at(address, Entity::Row(id), vec![])?.to_string()))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(json!({
+        "status": if delta { "delta" } else { "first" },
+        "address": address.to_string(), "position": positions.space,
+        "user_position": positions.user, "generation": generation, "rows": rows,
+        "projection": hex::encode(bytes), "identifiers": hex::encode(&dictionaries.identifiers),
+        "labels": hex::encode(&dictionaries.labels)
+    }))
+}

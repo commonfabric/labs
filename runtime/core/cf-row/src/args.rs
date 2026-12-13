@@ -1,0 +1,267 @@
+//! The CLI grammar keeps local, source, read and verb arguments separate.
+
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde_json::Value;
+
+#[derive(Parser)]
+#[command(name = "cf-row", about = "Authenticated row client. Results are JSON.")]
+pub struct Cli {
+    /// Deployment WebSocket origin
+    #[arg(long, global = true, env = "CF_ROW_SERVER")]
+    pub server: Option<String>,
+    /// Raw 32-byte seed or 64 hex digits
+    #[arg(long, global = true, env = "CF_ROW_KEY_FILE")]
+    pub key: Option<PathBuf>,
+    /// Pin the deployment DID
+    #[arg(long, global = true, env = "CF_ROW_DEPLOYMENT")]
+    pub deployment: Option<String>,
+    /// Signed binary link, in issuer-to-signer order
+    #[arg(long, global = true)]
+    pub delegation: Vec<PathBuf>,
+    /// JSON scope with optional role, spaces, verbs, reads and further
+    #[arg(long, global = true)]
+    #[arg(value_parser=parse_json)]
+    pub scope: Option<Value>,
+    /// Local request and receipt directory
+    #[arg(long, global = true, env = "CF_ROW_JOURNAL")]
+    pub journal_dir: Option<PathBuf>,
+    /// Select a branch by number for reads, calls, checks and saves
+    #[arg(long, global = true)]
+    pub branch: Option<u64>,
+    /// Fresh event identifier in hex
+    #[arg(long, global = true)]
+    pub event_id: Option<String>,
+    /// Read one explicit yes from stdin for a scripted review
+    #[arg(long, global = true)]
+    pub confirm_stdin: bool,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Args)]
+pub struct Install {
+    pub space: String,
+    pub entry: PathBuf,
+    /// Require a new lineage
+    #[arg(
+        long,
+        conflicts_with = "revision",
+        required_unless_present = "revision"
+    )]
+    pub first: bool,
+    /// Require this lineage revision and the corresponding lock
+    #[arg(long, requires = "lock")]
+    pub revision: Option<u64>,
+    /// Bundle root, defaulting to the entry directory
+    #[arg(long)]
+    pub root: Option<PathBuf>,
+    /// Read the compiler lock from this path
+    #[arg(long)]
+    pub lock: Option<PathBuf>,
+    /// Allow the compiler to update the supplied lock
+    #[arg(long, requires = "lock")]
+    pub update_lock: bool,
+}
+
+#[derive(Args)]
+pub struct View {
+    pub address: String,
+    #[arg(long)]
+    pub count: Option<u32>,
+    #[arg(long)]
+    pub after: Option<String>,
+    #[arg(long, value_delimiter = ',')]
+    pub projection: Option<Vec<u32>>,
+    /// ABI view parameters in hex
+    #[arg(long)]
+    pub parameters: Option<String>,
+}
+
+#[derive(Args)]
+pub struct Invitation {
+    pub space_instance: String,
+    pub id: String,
+    #[arg(long)]
+    pub secret: Option<String>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+#[repr(u8)]
+pub enum Role {
+    Sender,
+    Reader,
+    Writer,
+    Owner,
+}
+
+#[derive(Subcommand)]
+pub enum Delegation {
+    /// Sign a link, save it privately and request recording in the home space
+    Issue {
+        home: String,
+        delegate: String,
+        #[arg(long)]
+        expires: u64,
+        #[arg(long)]
+        acts_for: bool,
+        #[arg(long)]
+        #[arg(value_parser=parse_json)]
+        grant_scope: Option<Value>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Read the recorded delegations
+    List { home: String },
+    /// Sign a revocation for a link ID or delegate DID
+    Revoke { home: String, id: String },
+}
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Generate a private seed and print its DID
+    Keygen { path: PathBuf },
+    /// Print the signing key’s DID
+    Identity,
+    /// Sign a genesis and create a space
+    Create {
+        #[arg(long)]
+        home: bool,
+        #[arg(long)]
+        root: Option<String>,
+    },
+    /// Compile and install the entry module and its imports
+    Save(Install),
+    /// Report compile diagnostics and proposed changes without installing
+    Check(Install),
+    /// Fetch the saved source bundle for a plan hash
+    Source { space: String, plan_hash: String },
+    /// Find the canonical address and target kind
+    Resolve { address: String },
+    /// List visible exports, argument types and requirements
+    Describe { address: String },
+    /// Read one window of a view
+    Read(View),
+    /// Stream the first window and subsequent changes
+    Follow(View),
+    /// Invoke a verb with a JSON argument record
+    Call {
+        address: String,
+        #[arg(default_value = "{}")]
+        #[arg(value_parser=parse_json)]
+        args: Value,
+    },
+    /// Query the recorded outcome of a verb by event ID
+    Outcome {
+        id: String,
+        #[arg(long, requires = "target")]
+        space: Option<String>,
+        #[arg(long, requires = "space")]
+        target: Option<String>,
+    },
+    /// Resend the original journaled request within its retry window
+    Replay { id: String },
+    /// List local events and their receipts
+    Journal {
+        #[arg(long)]
+        pending: bool,
+    },
+    /// Create an instance with optional JSON input bindings
+    Instantiate {
+        space: String,
+        lineage: String,
+        #[arg(long, default_value = "{}")]
+        #[arg(value_parser=parse_json)]
+        bindings: Value,
+        #[arg(long)]
+        root: bool,
+    },
+    /// Change one input binding by numeric ID
+    Bind {
+        space: String,
+        instance: String,
+        input: u32,
+        #[arg(value_parser=parse_json)]
+        value: Value,
+    },
+    /// Remove an instance
+    Remove { space: String, instance: String },
+    /// Forget a lineage with no remaining instances
+    Forget { space: String, lineage: String },
+    /// Read the lineage catalog
+    Lineages { space: String },
+    /// Read the instance catalog
+    Instances { space: String },
+    /// Read space history
+    History { space: String },
+    /// List branches
+    Branches { space: String },
+    /// Create a branch at a history position
+    Branch { space: String, position: u64 },
+    /// Merge a branch by number
+    Merge { space: String, id: u64 },
+    /// Discard a branch by number
+    Discard { space: String, id: u64 },
+    /// Undo an event by client event ID
+    Undo {
+        space: String,
+        event: String,
+        #[arg(long)]
+        sender: Option<String>,
+    },
+    /// Review recovery at a history position
+    Recover { space: String, position: u64 },
+    /// Review deletion of the entire space
+    Delete { space: String },
+    /// Read the member list
+    Members { space: String },
+    /// Review granting a role to a DID or everyone
+    Grant {
+        space: String,
+        subject: String,
+        role: Role,
+    },
+    /// Review revoking a grant
+    Revoke { space: String, subject: String },
+    /// End your membership
+    Leave { space: String },
+    /// Bind a name to a row
+    Name {
+        space: String,
+        name: String,
+        entity: String,
+    },
+    /// Release a name
+    Unname { space: String, name: String },
+    /// List named entities
+    Names { space: String },
+    /// Review an invitation with expiry in Unix milliseconds
+    Invite {
+        space: String,
+        role: Role,
+        #[arg(long)]
+        expires: u64,
+        #[arg(long, default_value_t = 1)]
+        uses: u32,
+        #[arg(long, default_value = "")]
+        note: String,
+        #[arg(long)]
+        addressee: Option<String>,
+        #[arg(long)]
+        secret: Option<String>,
+    },
+    /// Withdraw an invitation by ID
+    Withdraw { space: String, id: String },
+    /// Read an invitation using the issuer’s space instance address
+    Preview(Invitation),
+    /// Accept an invitation using the issuer’s space instance address
+    Redeem(Invitation),
+    #[command(subcommand)]
+    /// Manage signed delegations in the home space
+    Delegation(Delegation),
+}
+
+fn parse_json(s: &str) -> Result<Value, String> {
+    serde_json::from_str(s).map_err(|error| error.to_string())
+}

@@ -1,0 +1,270 @@
+//! Signed genesis and verb submission, including template-free terminal review.
+
+use commonfabric_core_abi::space::{
+    Create, CreateResult, Created, Genesis, Nonce, Review, invitation_arguments, reviewed_verb,
+    space_verb,
+};
+use commonfabric_core_exec::space_instance::{
+    self, ReviewSurface, SpaceVerb, SpaceVerbId, space_review_signing_bytes,
+};
+use commonfabric_core_identity::{MlDsa65Did, SigningKey};
+use commonfabric_core_ir::{bundle::content_hash, plan::LineageId};
+use commonfabric_core_server::protocol::{ClientMessage, EventMessage};
+
+use crate::{
+    Address, Client, Entity, Failure, Id, Json, Result, at, json, now, read::Target, space, usage,
+    values,
+};
+
+/// Called with all reviewed arguments after the server issues a nonce.
+pub type Confirmation<'a> = &'a mut dyn FnMut(&Json) -> Result<bool>;
+
+impl Client {
+    /// A fresh space uses an independent genesis signer. A home space uses the
+    /// principal's own signing key.
+    pub async fn create(&mut self, home: bool, root: Option<Id>, id: Id) -> Result<Json> {
+        let fresh;
+        let signer = if home {
+            if self.credentials.signer.did() != &self.principal {
+                return Err(usage("Home creation requires the principal key").into());
+            }
+            &self.credentials.signer
+        } else {
+            fresh = SigningKey::generate()?;
+            &fresh
+        };
+        let address = Address::new(
+            self.authority.clone(),
+            Some(signer.did().to_string()),
+            None,
+            vec![],
+        )?;
+        let mut genesis = Genesis {
+            space_id: signer.did().digest(),
+            first_owner: self.principal.digest(),
+            root: root.map(LineageId),
+            created_at_ms: now(),
+            signature: vec![],
+        };
+        genesis.signature = signer.try_sign(&genesis.signing_bytes())?.to_vec();
+        let request = Create {
+            request_id: 1,
+            genesis,
+        }
+        .encode()
+        .ok_or("Invalid genesis")?;
+        self.submit(
+            id,
+            &address,
+            "create",
+            json!({"home":home,"root":root.map(hex::encode)}),
+            request,
+            false,
+        )
+        .await
+    }
+
+    pub(crate) fn created(&mut self, bytes: &[u8], address: &Address) -> Result<Json> {
+        let Some(Created {
+            seq,
+            request_id: 1,
+            result,
+        }) = Created::decode(bytes)
+        else {
+            return Err("Expected created".into());
+        };
+        self.sequence(seq)?;
+        Ok(match result {
+            CreateResult::Created {
+                space_id,
+                generation,
+                space_instance,
+            } if space_id == space(address)? => {
+                json!({
+                    "status": "committed", "generation": generation,
+                    "space_instance": at(address,Entity::Row(space_instance),vec![])?.to_string(),
+                    "owner": self.principal.as_str()
+                })
+            }
+            CreateResult::Created { .. } => return Err("Created space mismatch".into()),
+            CreateResult::Refused => json!({"status":"refused"}),
+            CreateResult::Busy { retry_after_ms } => {
+                json!({"status":"busy","retry_after_ms":retry_after_ms})
+            }
+        })
+    }
+
+    /// Submits an exported verb by its described argument record.
+    pub async fn call(
+        &mut self,
+        address: &Address,
+        args: Json,
+        id: Id,
+        confirm: Confirmation<'_>,
+    ) -> Result<Json> {
+        let t = self.target(address, true).await?;
+        let reserved = t.description.lineage.0 == *b"commonfabric-space-instance-v001";
+        if address.entity() == Some(&Entity::SpaceInstance) && !reserved {
+            return Err("Unexpected space interface".into());
+        }
+        let event = if reserved {
+            let arguments = values::reserved(&t.export, &args)?;
+            let evidence = if let Some(verb) = reviewed_verb(t.export.id) {
+                Some(self.review(&t, verb, &arguments, confirm).await?)
+            } else {
+                None
+            };
+            EventMessage {
+                space: space(address)?.to_vec(),
+                instance: t.instance.to_vec(),
+                handler: t.export.id,
+                client_event_id: id.to_vec(),
+                plan: Some(t.description.plan_hash.0),
+                created_at_ms: now() as f64,
+                arguments,
+                evidence,
+                session_values: vec![],
+                owning_row: None,
+                dependencies: vec![],
+            }
+        } else {
+            values::event(
+                address,
+                t.instance,
+                t.description.plan_hash,
+                &t.export,
+                id,
+                &args,
+            )?
+        };
+        let bytes = ClientMessage::Event(event).encode_scoped(self.branch)?;
+        self.submit(id, &t.address, &t.export.name, args, bytes, reserved)
+            .await
+    }
+
+    /// A recipient may have no membership until this event commits.
+    pub async fn redeem(
+        &mut self,
+        address: &Address,
+        invitation: [u8; 16],
+        secret: Option<Vec<u8>>,
+        id: Id,
+    ) -> Result<Json> {
+        self.check_authority(address)?;
+        let Some(Entity::Row(instance)) = address.entity() else {
+            return Err(usage("Expected canonical space instance address").into());
+        };
+        let verb = SpaceVerb::Redeem(invitation, secret.as_deref());
+        let arguments = invitation_arguments(verb).ok_or("Invalid redemption")?;
+        let event = EventMessage {
+            space: space(address)?.to_vec(),
+            instance: instance.to_vec(),
+            handler: verb.id() as u32,
+            client_event_id: id.to_vec(),
+            plan: None,
+            created_at_ms: now() as f64,
+            arguments,
+            evidence: None,
+            session_values: vec![],
+            owning_row: None,
+            dependencies: vec![],
+        };
+        self.submit(
+            id,
+            address,
+            "redeem",
+            json!({"id":hex::encode(invitation),"secret":secret.map(hex::encode)}),
+            ClientMessage::Event(event).encode_scoped(self.branch)?,
+            true,
+        )
+        .await
+    }
+
+    async fn review(
+        &mut self,
+        t: &Target,
+        verb: SpaceVerbId,
+        arguments: &[u8],
+        confirm: Confirmation<'_>,
+    ) -> Result<Vec<u8>> {
+        let space_id = space(&t.address)?;
+        if !space_instance::SPACE_VERBS.contains(&(t.export.name.as_str(), verb)) {
+            return Err("Inconsistent reviewed verb".into());
+        }
+        let (digest, terms) = review_terms(verb, arguments)?;
+        let request = Review {
+            request_id: 1,
+            space_id,
+            verb_id: verb as u32,
+        };
+        let bytes = self
+            .exchange(request.encode().ok_or("Invalid review")?)
+            .await?;
+        let Some(Nonce {
+            seq,
+            request_id: 1,
+            nonce,
+            expires_at_ms,
+        }) = Nonce::decode(&bytes)
+        else {
+            return Err("Expected review nonce".into());
+        };
+        self.sequence(seq)?;
+        let terms = json!({
+            "principal": self.principal.as_str(), "target": t.address.to_string(),
+            "verb": t.export.name, "requirements": t.export.requirements,
+            "arguments": terms, "expires_at_ms": expires_at_ms
+        });
+        if !confirm(&terms)? || now() >= expires_at_ms {
+            return Err(Failure(json!({"status":"refused","class":"evidence"})).into());
+        }
+        let mut proof = space_review_signing_bytes(&space_instance::Review {
+            space_id,
+            verb_id: verb,
+            args_digest: digest,
+            nonce,
+            gesture_time_ms: now() as i64,
+            surface: ReviewSurface::Terminal,
+        });
+        proof.extend(self.credentials.signer.try_sign(&proof)?);
+        Ok(proof)
+    }
+}
+
+/// Derives the display and signature from the same canonical argument bytes.
+/// Numeric aliases from a generic call receive the same review as named fields.
+fn review_terms(verb: SpaceVerbId, bytes: &[u8]) -> Result<(Id, Json)> {
+    use commonfabric_core_abi::{outcome::Value, space::read_arguments};
+    use space_instance::Subject;
+    if verb == SpaceVerbId::Recover {
+        let fields = read_arguments(bytes).ok_or("Invalid position")?;
+        let Some(Value::Bytes(position)) = fields.get(&1) else {
+            return Err("Missing position".into());
+        };
+        return Ok((
+            content_hash(bytes),
+            json!({"position":u64::from_le_bytes(position.as_slice().try_into()?)}),
+        ));
+    }
+    let subject = |s| match s {
+        Subject::Everyone => "everyone".into(),
+        Subject::Principal(p) => MlDsa65Did::from_digest(p.0).to_string(),
+    };
+    let action =
+        space_verb(verb as u32, bytes).ok_or_else(|| usage("Invalid reviewed arguments"))?;
+    let terms = match action {
+        SpaceVerb::Grant(s, role) => {
+            json!({"subject":subject(s),"role":format!("{role:?}").to_lowercase()})
+        }
+        SpaceVerb::Revoke(s) => json!({"subject":subject(s)}),
+        SpaceVerb::Delete(id) => json!({"space":MlDsa65Did::from_digest(id).as_str()}),
+        SpaceVerb::Invite(i) => json!({
+            "id":hex::encode(i.id),"role":format!("{:?}",i.role).to_lowercase(),
+            "addressee":i.addressee.map(|p|subject(Subject::Principal(p))),
+            "max_uses":i.max_uses,"expires_at_ms":i.expires_at_ms,"note":i.note,
+            "secret_digest":i.secret.map(|s|hex::encode(content_hash(s)))
+        }),
+        _ => return Err("Unexpected reviewed action".into()),
+    };
+    Ok((action.args_digest(), terms))
+}
