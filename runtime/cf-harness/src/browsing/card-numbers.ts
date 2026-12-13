@@ -173,13 +173,20 @@ export const holdsIdentifier = (field: string, held: unknown): boolean =>
   IDENTIFIER_FIELD.test(field) ||
   (IDENTIFIER_FIELD_END.test(field) && isUnspaced(held));
 
-/** Helper for {@link holdsIdentifier}: whether no string in `held` has white space. */
+/**
+ * Helper for {@link holdsIdentifier}: whether no string in what JSON holds of
+ * `held` has white space in it, or a zero-width space or joiner.
+ */
 const isUnspaced = (held: unknown): boolean =>
   typeof held === "string"
-    ? !/\s/.test(held)
+    ? !/[\s\u200b-\u200d\u2060]/.test(held)
     : Array.isArray(held)
     ? held.every(isUnspaced)
-    : !isObjectNotArray(held) || Object.values(held).every(isUnspaced);
+    : !isObjectNotArray(held)
+    ? true
+    : typeof held.toJSON === "function"
+    ? isUnspaced(held.toJSON())
+    : Object.values(held).every(isUnspaced);
 
 /**
  * `value` as it is stored as JSON: each payment card number described, in

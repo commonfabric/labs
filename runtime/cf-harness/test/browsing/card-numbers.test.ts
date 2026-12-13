@@ -222,6 +222,13 @@ describe("card-numbers", () => {
       expect(holdsIdentifier("runRef", { runId: "a-1", depth: 1 })).toBe(true);
       expect(holdsIdentifier("runRef", { runId: "a-1", note: words }))
         .toBe(false);
+      expect(holdsIdentifier("runRef", { toJSON: () => words })).toBe(false);
+      expect(holdsIdentifier("runRef", { toJSON: () => "a-1" })).toBe(true);
+      // A zero-width space may stand between the digits of a card number.
+      expect(
+        holdsIdentifier("customerRef", "4111\u200b1111\u200b1111\u200b1111"),
+      )
+        .toBe(false);
     });
   });
 

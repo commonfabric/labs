@@ -2809,16 +2809,16 @@ identifier naming a top-level context field, and the string it equals or its
 array contains, as given or as the runner writes it, with each payment card
 number described. So a value shaped like a card number also matches the jobs
 whose context holds another that ends in the same four digits: the runner keeps
-a request's `context` described, since models are shown it as the person's
-screen where the request gives no `quotedContext`. The value may be empty and is
-limited to 4,096 UTF-16 code units; names and cursor ids are nonempty and
-limited to 200. Each filter and cursor parameter may occur only once. All
-filters apply before the limit. The response's `nextCursor` is the id of the
-last returned job when more match, and null at the end of retained history;
-otherwise pass it as `before`, keeping the same filters, to read the next page.
-Jobs added between pages do not shift the continuation. An unknown cursor is
-refused. These are read filters on the private socket, not grants of authority
-over a job.
+a request's `context` described, since a job's model is shown it as the person's
+screen where the request gives no `quotedContext`. A browsing run that the job
+starts is shown neither. The value may be empty and is limited to 4,096 UTF-16
+code units; names and cursor ids are nonempty and limited to 200. Each filter
+and cursor parameter may occur only once. All filters apply before the limit.
+The response's `nextCursor` is the id of the last returned job when more match,
+and null at the end of retained history; otherwise pass it as `before`, keeping
+the same filters, to read the next page. Jobs added between pages do not shift
+the continuation. An unknown cursor is refused. These are read filters on the
+private socket, not grants of authority over a job.
 
 `interactive` is an optional boolean indicating that a person is waiting.
 Interactive queued jobs start ahead of every queued background job, oldest first

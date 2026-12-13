@@ -809,9 +809,11 @@ The JSON files a run writes under its run root (`run-state.json`,
 in their strings and field names as words that show only its last four digits
 (`src/browsing/card-numbers.ts`), though the run's models read the words as
 given. So a run resumed or continued from those files reads the descriptions.
-The fields that name an identifier (`holdsIdentifier()`), such as a run's id, a
+The fields that hold an identifier (`holdsIdentifier()`), such as a run's id, a
 tool call's id, a digest or a path, are written as they are, since one may be
-shaped like a card number; in a tool's output, only its own fields are, and not
+shaped like a card number. Where only the end of a field's name says that it
+does, as `Ref` and `Key` do, a value with white space in it is taken for words,
+and its numbers described. In a tool's output, only its own fields are, and not
 what they hold. The structured result `submit_result` writes is the model's own
 output. Its file, at the path the caller configured, holds the value exactly as
 the model gave it, a payment card number included, and the caller that reads it
@@ -4123,10 +4125,11 @@ each such consent, which no agent's ceiling admits and only that input releases
 consent whose words hold it lasts, and discards it when the last ends. The files
 a run writes of itself under its run root, and a task the model is given by file
 (`.job-task`), hold the reference where the prompt does, and every other number
-only as its last four digits, while the structured result's file holds what the
-model gave; the agent runner keeps the person's words as written only in its
-process's memory while the job runs, and writes every number to its database,
-and hands it out through its job API, only as its last four digits.
+only as its last four digits, but for a field that names an identifier, which is
+kept exact though it be shaped like one, and the structured result's file, which
+holds what the model gave; the agent runner keeps the person's words as written
+only in its process's memory while the job runs, and writes every number to its
+database, and hands it out through its job API, only as its last four digits.
 
 The words the person gives a run are theirs: the run's model context holds each
 prompt and message, from before the model reads it, as `User(<person>)` with the
