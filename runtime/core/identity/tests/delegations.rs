@@ -138,6 +138,7 @@ fn shared_vectors() {
     }
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
 #[test]
 fn issued_ids_are_fresh_and_revocations_are_issuer_local() {
     let key = SigningKey::from_seed(&[3; 32]);
