@@ -22,3 +22,6 @@ fn canonical_number_bits(value: f64) -> u64 {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bundle;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod pattern_test;

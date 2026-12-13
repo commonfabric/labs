@@ -1,0 +1,769 @@
+//! Executes one authenticated step against the preceding committed snapshot.
+
+use super::*;
+use commonfabric_core_exec::{
+    cfc::Session,
+    runtime::{Change, apply_rows},
+};
+use commonfabric_core_kernel::Clearance;
+use commonfabric_core_store::{
+    binding,
+    events::{Admission, AdmissionConfig, EventTarget, IngressReservations, ReadAdmission},
+    log::{EventOutcome, LoggedArgument},
+    schema::{
+        RelationKey,
+        outcome::{Outcome as Receipt, Reason},
+    },
+    sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer},
+};
+use commonfabric_core_store::{instances::Source, labels::LabelStore};
+
+struct Snapshot {
+    world: World,
+    session: Session,
+    display: Clearance,
+    identity: SpaceIdentity,
+    partition: u32,
+}
+
+fn partition(scope: Scope, actor: u32) -> u32 {
+    if scope == Scope::PerSpace { 0 } else { actor }
+}
+
+fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u8; 32] {
+    if scope == Scope::PerUser {
+        content_hash(&[instance, principal].concat())
+    } else {
+        instance
+    }
+}
+
+impl Runner<'_> {
+    fn role(&self, actor: usize) -> Option<space::Role> {
+        space::role(
+            self.store.members(),
+            self.actors[actor].session.principal,
+            true,
+        )
+    }
+
+    fn snapshot(&mut self, actor: usize, index: usize) -> Result<Snapshot> {
+        let instance = &self.instances[index];
+        let plan = instance.plan.verified();
+        let principal = &self.actors[actor];
+        let who = principal.session.principal.0;
+        let partition_id = u32::from_le_bytes(who[..4].try_into().unwrap()).max(1);
+        let mut rows = vec![];
+        let inputs = self
+            .store
+            .reader()
+            .map_err(debug)?
+            .read(|snapshot| {
+                for (&relation, def) in &plan.relations {
+                    if def.scope == Scope::PerSession {
+                        continue;
+                    }
+                    for row in snapshot.scan_relation(RelationKey {
+                        lineage: plan.header.lineage,
+                        relation,
+                    })? {
+                        if row.owner == owner(instance.id, who, def.scope)
+                            && row.partition == partition(def.scope, partition_id)
+                        {
+                            rows.push(client::ConfirmedRow {
+                                relation,
+                                row: row.into(),
+                            });
+                        }
+                    }
+                }
+                snapshot.bindings(commonfabric_core_ir::identity::Id::from_bytes(instance.id))
+            })
+            .map_err(debug)?;
+        let durable = LabelStore::open(&self.store).map_err(debug)?;
+        let mut classes = Map::new();
+        for r in &rows {
+            for &id in r
+                .row
+                .field_labels
+                .values()
+                .chain([&r.row.labels.existence, &r.row.labels.derived])
+            {
+                let shape = durable.class_shape(id).ok_or("unknown durable label")?;
+                classes.insert(id, self.labels.intern(shape.clone()).map_err(debug)?);
+            }
+        }
+        let browser = client::BrowserSession {
+            id: principal.session.principal.0.to_vec(),
+            principal: principal.key.did().to_string(),
+        };
+        // The VM checks handler identities at each write. These declarations
+        // have no additional host-supplied confidentiality restriction.
+        let bindings = plan
+            .policies
+            .iter()
+            .filter(|(_, p)| {
+                p.authorized_writers.is_some()
+                    && p.confidentiality.clauses.is_empty()
+                    && p.authorship.is_none()
+                    && p.represented_principal.is_none()
+            })
+            .map(|(&id, _)| (id, 0))
+            .collect();
+        let mut policy = client::BrowserPolicy {
+            bindings,
+            instance: instance.id,
+            time: (self.time / 1000) as u64,
+            partition: partition_id,
+            ..Default::default()
+        };
+        let (session, display) = policy
+            .session(&browser, self.time / 1000, &self.labels)
+            .map_err(debug)?;
+        let names = &instance.source.names;
+        let root = &instance.source.plans.last().unwrap().root;
+        for (path, &r) in &names[&ScopeName::Relation] {
+            let relation = RelationId(r);
+            let Some(def) = plan.relations.get(&relation) else {
+                continue;
+            };
+            if path != &format!("{root}/{:?}", def.scope) {
+                continue;
+            }
+            let part = partition(def.scope, partition_id);
+            let mut row = commonfabric_core_store::image::Row {
+                partition: part,
+                id: *client::session_key(instance.id, relation, part)
+                    .id
+                    .as_bytes(),
+                ..Default::default()
+            };
+            for (field, &col) in &names[&ScopeName::Field(r)] {
+                let column = FieldId(col);
+                let data = &def.fields[&column];
+                for kind in ["state", "input"] {
+                    let input =
+                        InputId(names[&ScopeName::Export][&format!("{kind}:{root}.{field}")]);
+                    policy.inputs.insert(
+                        input,
+                        FieldUse {
+                            relation,
+                            field: column,
+                        },
+                    );
+                }
+                let input = InputId(names[&ScopeName::Export][&format!("input:{root}.{field}")]);
+                if let Some(binding) = inputs.get(&input) {
+                    let Source::Value(v) = &binding.source else {
+                        return Err("expected a literal input".into());
+                    };
+                    if v.label != self.public {
+                        return Err("input not available".into());
+                    }
+                    row.fields.insert(col, v.value.clone());
+                    row.field_labels.insert(col, v.label);
+                } else if let Some(c) = data.default
+                    && let Constant::Value { value, .. } = &plan.constants[c.0 as usize]
+                {
+                    let v =
+                        commonfabric_core_exec::eval::constant_datum(value, &self.labels.public());
+                    row.fields.insert(
+                        col,
+                        client::encode_field(&plan, data.ty.ty, &v).map_err(debug)?,
+                    );
+                }
+            }
+            if def.scope != Scope::PerSession && !rows.iter().any(|r| r.relation == relation) {
+                rows.push(client::ConfirmedRow { relation, row });
+            }
+        }
+        classes.insert(self.public, self.labels.public());
+        let mut world = client::materialize(&policy, &plan, rows, &mut self.labels, &classes)
+            .map_err(|e| format!("policy resolution: {e:?}"))?;
+        for (key, SessionRow { row, order }) in instance.sessions.get(&actor).into_iter().flatten()
+        {
+            world.rows.insert(key.clone(), row.clone());
+            world
+                .partitions
+                .insert(key.clone(), partition_id.to_le_bytes().to_vec());
+            if let Some(order) = order {
+                world.row_order.insert(key.clone(), order.clone());
+            }
+        }
+        Ok(Snapshot {
+            world,
+            session,
+            display,
+            identity: self.store.space_identity().map_err(debug)?,
+            partition: partition_id,
+        })
+    }
+
+    pub(super) fn query(
+        &mut self,
+        actor: usize,
+        index: usize,
+        view: ViewId,
+        params: Option<Json>,
+    ) -> Result<QueryOutput> {
+        if !space::admits_message(self.role(actor), space::SpaceMessageKind::Read, true) {
+            return Err("read refused: not-found".into());
+        }
+        let snap = self.snapshot(actor, index)?;
+        let plan = self.instances[index].plan.verified();
+        let query = plan.views[&view].query;
+        let mut args = vec![];
+        if let Some(params) = params {
+            let parameter = plan.queries[&query]
+                .parameters
+                .iter()
+                .find(|p| matches!(p.source, ParameterSource::Caller))
+                .ok_or("unexpected query parameters")?;
+            args.push(value::datum(
+                &plan,
+                parameter.ty,
+                &params,
+                &self.labels.public(),
+            )?);
+        }
+        let bindings = Default::default();
+        let authority = Default::default();
+        let evaluator = Evaluator::new(
+            &plan,
+            &snap.world,
+            &snap.session,
+            &snap.identity,
+            &bindings,
+            &authority,
+        );
+        let output = evaluator
+            .query(
+                query,
+                &args,
+                &mut self.labels,
+                FUEL,
+                &mut Default::default(),
+            )
+            .map_err(|e| format!("query refused: {e:?}"))?;
+        let packed =
+            client::views::pack(&evaluator, &snap.display, view, &output, &mut self.labels)
+                .map_err(|e| format!("delivery refused: {e:?}"))?;
+        let image = Map::from([((view, 0), packed)]);
+        if plan
+            .templates
+            .values()
+            .any(|template| template.view == view)
+        {
+            let request = client::BrowserSubscription {
+                id: 1,
+                space: vec![],
+                instance: self.instances[index].id.to_vec(),
+                plan: plan.hash(),
+                view,
+                params: vec![],
+                window: Default::default(),
+            };
+            client::views::check(evaluator, &request, snap.display, &image, &mut self.labels)
+                .map_err(|e| format!("display refused: {e:?}"))?;
+        }
+        client::views::restore(&plan, &image, &mut self.labels)
+            .map_err(debug)?
+            .remove(&(query, 0))
+            .ok_or_else(|| "missing delivered view".into())
+    }
+
+    pub(super) fn read(
+        &mut self,
+        actor: usize,
+        target: &Export,
+        params: Option<Json>,
+    ) -> Result<Json> {
+        let index = target.instance;
+        let plan = self.instances[index].plan.verified();
+        let (&view, out) = plan
+            .interface
+            .outputs
+            .iter()
+            .find(|(_, o)| text(&o.name.current) == target.name)
+            .ok_or("missing export")?;
+        let field = out
+            .fields
+            .values()
+            .next()
+            .ok_or("missing output field")?
+            .field;
+        let output = self.query(actor, index, view, params)?;
+        let shape = &self.instances[index].source.outputs[&target.name];
+        let plan = self.instances[index].plan.verified();
+        let shape = match shape {
+            Shape::Query(_, r) => r.as_ref(),
+            s => s,
+        };
+        let q = &plan.queries[&plan.views[&view].query];
+        if let Shape::Array(item) = shape
+            && (matches!(q.identity, ElementIdentity::Input { .. }) || output.rows.len() != 1)
+        {
+            return Ok(Json::Array(
+                output
+                    .rows
+                    .iter()
+                    .map(|row| value::project(row.field(field).map_err(debug)?, item))
+                    .collect::<Result<_>>()?,
+            ));
+        }
+        let row = output.rows.first().ok_or("missing output row")?;
+        value::project(row.field(field).map_err(debug)?, shape)
+    }
+
+    // Use field IDs from the installed verb. Omitting an optional field
+    // must not shift the remaining arguments into earlier slots.
+    pub(super) fn event(
+        &mut self,
+        actor: usize,
+        target: &Export,
+        ty: TypeId,
+        event: &Expr,
+    ) -> Result<Datum> {
+        let index = target.instance;
+        let instance = &self.instances[index];
+        let plan = instance.plan.verified();
+        let Shape::Verb(schema) = &instance.source.outputs[&target.name] else {
+            return Err("expected verb".into());
+        };
+        let (Shape::Record(names), TypeDef::Row { fields }, Expr::Record(values)) =
+            (&**schema, &plan.types[ty.0 as usize], event)
+        else {
+            let v = self.eval(actor, event, &mut vec![])?;
+            return value::datum(
+                &self.instances[index].plan.verified(),
+                ty,
+                &v,
+                &self.labels.public(),
+            );
+        };
+        let schema = names
+            .keys()
+            .zip(fields)
+            .map(|(name, (&id, f))| {
+                (
+                    values.get(name),
+                    id,
+                    f.ty,
+                    matches!(
+                        plan.types[f.ty.0 as usize],
+                        TypeDef::Reference {
+                            kind: RefKind::RowRef { .. }
+                        }
+                    ),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut args = PlanTable::new();
+        for (expr, id, ty, reference) in schema {
+            let Some(expr) = expr else { continue };
+            let v = if reference {
+                self.row_argument(actor, index, expr)?
+            } else {
+                let v = self.eval(actor, expr, &mut vec![])?;
+                value::datum(
+                    &self.instances[index].plan.verified(),
+                    ty,
+                    &v,
+                    &self.labels.public(),
+                )?
+            };
+            args.insert(id.0, v);
+        }
+        Ok(Datum::new(Value::Record(args), self.labels.public()))
+    }
+
+    // A row's identity comes from a delivered export. A structural copy of
+    // its visible fields is not a reference to the stored row.
+    fn row_argument(&mut self, actor: usize, index: usize, expr: &Expr) -> Result<Datum> {
+        let Expr::Index(list, position) = expr else {
+            return Err("expected a row from read".into());
+        };
+        let Expr::Read(target, parameters) = &**list else {
+            return Err("expected a list export".into());
+        };
+        if target.instance != index {
+            return Err("row belongs to another instance".into());
+        }
+        let params = parameters
+            .as_deref()
+            .map(|e| self.eval(actor, e, &mut vec![]))
+            .transpose()?;
+        let i = self
+            .eval(actor, position, &mut vec![])?
+            .as_f64()
+            .filter(|n| *n >= 0. && n.fract() == 0.)
+            .ok_or("invalid row index")? as usize;
+        let plan = self.instances[index].plan.verified();
+        let (&view, out) = plan
+            .interface
+            .outputs
+            .iter()
+            .find(|(_, o)| text(&o.name.current) == target.name)
+            .ok_or("missing export")?;
+        let field = out
+            .fields
+            .values()
+            .next()
+            .ok_or("missing output field")?
+            .field;
+        let output = self.query(actor, index, view, params)?;
+        if let [row] = output.rows.as_slice()
+            && let Value::Array(rows) = &*row.field(field).map_err(debug)?.value
+        {
+            return rows.get(i).cloned().ok_or_else(|| "missing row".into());
+        }
+        Ok(output
+            .rows
+            .get(i)
+            .ok_or("missing row")?
+            .field(field)
+            .map_err(debug)?
+            .clone())
+    }
+
+    pub(super) fn send(
+        &mut self,
+        actor: usize,
+        index: usize,
+        handler: HandlerId,
+        arg: Datum,
+    ) -> Result<Disposition> {
+        let Some(role) = self.role(actor) else {
+            return Ok(refused(ReasonClass::NotFound));
+        };
+        let mut snap = self.snapshot(actor, index)?;
+        let instance = &mut self.instances[index];
+        let plan = instance.plan.verified();
+        let declared = plan
+            .interface
+            .sender_handlers
+            .contains(&handler)
+            .then_some(space::Role::Sender);
+        if !space::admit_sender_verb(role, declared, true) {
+            return Ok(refused(ReasonClass::Policy));
+        }
+        let config = AdmissionConfig {
+            block_size: 1.try_into().unwrap(),
+            ..Default::default()
+        };
+        let block = IngressReservations::open(&mut self.store, config.block_size, 0, |_| Ok(()))
+            .map_err(debug)?
+            .take_block(&mut self.store)
+            .map_err(debug)?;
+        let mut queue = ReadAdmission::open(&self.store, config, block).map_err(debug)?;
+        let principal = self.actors[actor].session.principal;
+        let target = EventTarget {
+            instance: instance.id,
+            handler: handler.0,
+            owning_row: None,
+        };
+        let Some(Admission::New(admission)) = queue
+            .admit(principal, target, None, self.time, self.time)
+            .map_err(debug)?
+        else {
+            return Err("event admission failed".into());
+        };
+        let ingress = admission.ingress();
+        let random =
+            commonfabric_core_identity::derive_child_seed(&self.seed, &format!("random/{ingress}"));
+        let bindings = Default::default();
+        let authority = Default::default();
+        let eval = Evaluator::new(
+            &plan,
+            &snap.world,
+            &snap.session,
+            &snap.identity,
+            &bindings,
+            &authority,
+        );
+        let definition = &plan.handlers[&handler];
+        client::event_relations(&plan, definition.argument_row_type, &arg)
+            .ok_or("invalid event arguments")?;
+        let Value::Record(fields) = &*arg.value else {
+            return Err("expected an event record".into());
+        };
+        let wire = commonfabric_core_abi::Core::encode_event(&client::Event {
+            subscription: 0,
+            id: vec![],
+            space: vec![],
+            instance: instance.id.to_vec(),
+            plan: plan.hash(),
+            handler,
+            target: None,
+            causes: Default::default(),
+            session_values: Default::default(),
+            created_at: self.time as f64,
+            owning_row: None,
+            arguments: fields.clone(),
+            dependencies: vec![],
+        })
+        .ok_or("event encoding failed")?;
+        let payload = argument_payload(&wire).ok_or("invalid event frame")?;
+        let arguments = vec![LoggedArgument {
+            value: payload.to_vec(),
+            label: self.public,
+        }];
+        commonfabric_core_abi::event_arguments(payload, &self.labels.public())
+            .ok_or("invalid event payload")?;
+        let mut args = vec![arg];
+        for &input in definition.state.values() {
+            args.push(eval.input(input, &mut self.labels).map_err(debug)?);
+        }
+        let mut cause = None;
+        let (mut changes, mut disposition) = match eval.invoke(
+            handler,
+            args.clone(),
+            ingress,
+            &mut self.labels,
+            FUEL,
+            &snap.display,
+        ) {
+            Ok((run, d)) => (run.changes, d),
+            Err(d) => {
+                if d == Disposition::Fault
+                    && let Ok(run) =
+                        eval.trace_handler(handler, args, ingress, &mut self.labels, FUEL)
+                    && let Err(error) = run.result
+                {
+                    cause = Some(debug(error.fault));
+                }
+                (vec![], d)
+            }
+        };
+        if role == space::Role::Sender {
+            let owners = self.actors.iter().filter(|a| {
+                space::role(self.store.members(), a.session.principal, true)
+                    == Some(space::Role::Owner)
+            });
+            let mut owners_clearance = std::collections::HashMap::new();
+            for a in owners {
+                let browser = client::BrowserSession {
+                    id: vec![],
+                    principal: a.key.did().to_string(),
+                };
+                owners_clearance.insert(
+                    a.session.principal,
+                    client::BrowserPolicy::default()
+                        .session(&browser, self.time / 1000, &self.labels)
+                        .map_err(debug)?
+                        .0,
+                );
+            }
+            for change in &changes {
+                let label = self.labels.resolve(&change.label).map_err(debug)?;
+                if space::check_sender_write_owner_readable(
+                    role,
+                    label,
+                    owners_clearance.keys().copied(),
+                    |id, l| owners_clearance[&id].clearance().allows(l),
+                )
+                .is_err()
+                {
+                    disposition = refused(ReasonClass::Policy);
+                    changes.clear();
+                    break;
+                }
+            }
+        }
+        let mut touched = std::collections::BTreeSet::new();
+        for staged in &changes {
+            let key = match &staged.change {
+                Change::Set(k, ..)
+                | Change::Remove(k)
+                | Change::Create(k, _)
+                | Change::MoveAfter(k, _) => k,
+                _ => return Err("unsupported non-row handler effect".into()),
+            };
+            touched.insert(key.clone());
+        }
+        let previous = snap.world.row_order.clone();
+        apply_rows(&mut snap.world, &changes, &snap.partition.to_le_bytes());
+        for (key, order) in &snap.world.row_order {
+            if previous.get(key) != Some(order) {
+                touched.insert(key.clone());
+            }
+        }
+        let mut classes = LabelStore::open(&self.store).map_err(debug)?;
+        let mut class = |v: &TimedLabel| -> Result<u32> {
+            let label = self.labels.resolve(v).map_err(debug)?;
+            if let Some(id) = classes.find_class(label) {
+                return Ok(id);
+            }
+            classes
+                .write(&mut self.store, |tx| tx.intern_class_shape(label))
+                .map_err(debug)
+        };
+        let mut records = vec![];
+        let mut deletes = vec![];
+        let public = self.public;
+        let event = admission.queue(plan.hash().0, arguments, None, self.time, random);
+        let mut edits = vec![];
+        for key in touched {
+            let rel = RelationKey {
+                lineage: plan.header.lineage,
+                relation: key.relation,
+            };
+            let def = &plan.relations[&key.relation];
+            let part = partition(def.scope, snap.partition);
+            let id = *key.id.as_bytes();
+            let Some(row) = snap.world.rows.get(&key) else {
+                if def.scope != Scope::PerSession {
+                    deletes.push((rel, id));
+                } else {
+                    edits.push((key, None));
+                }
+                continue;
+            };
+            let order = snap.world.row_order.get(&key).cloned();
+            if def.scope != Scope::PerSession {
+                let mut fields = Map::new();
+                for (&k, v) in &row.fields {
+                    if matches!(*v.value, Value::Undefined) {
+                        continue;
+                    }
+                    fields.insert(
+                        k.0,
+                        client::encode_field(&plan, def.fields[&k].ty.ty, v).map_err(debug)?,
+                    );
+                }
+                let mut field_labels = Map::new();
+                for (&k, v) in &row.fields {
+                    field_labels.insert(k.0, class(&v.label)?);
+                }
+                let labels = binding::RowLabels {
+                    declared: public,
+                    derived: public,
+                    existence: class(&row.existence)?,
+                    link: public,
+                    integrity: public,
+                };
+                let stored = binding::Row {
+                    id,
+                    partition: part,
+                    owner: owner(instance.id, principal.0, def.scope),
+                    issuer: matches!(def.kind, RowKind::Statement { .. }).then_some(principal.0),
+                    labels,
+                    expiry: None,
+                    version: ingress as i64,
+                    occurrence: order.as_ref().map(|(n, _)| n.to_be_bytes().to_vec()),
+                    fields,
+                    field_labels,
+                    reference_labels: Map::new(),
+                    visibility: Default::default(),
+                };
+                records.push((rel, stored));
+                continue;
+            }
+            edits.push((
+                key,
+                Some(SessionRow {
+                    row: row.clone(),
+                    order,
+                }),
+            ));
+        }
+        let mut sequencer = Sequencer::open(&mut self.store, Default::default()).map_err(debug)?;
+        if let Disposition::Committed { positions, .. } = &mut disposition {
+            let durable = sequencer.durable();
+            let changed = |scope| {
+                records
+                    .iter()
+                    .map(|(rel, _)| rel)
+                    .chain(deletes.iter().map(|(rel, _)| rel))
+                    .any(|r| plan.relations[&r.relation].scope == scope)
+            };
+            positions.space = durable.space_position + u64::from(changed(Scope::PerSpace));
+            positions.user = changed(Scope::PerUser).then(|| {
+                durable
+                    .partition_positions
+                    .get(&snap.partition)
+                    .copied()
+                    .unwrap_or_default()
+                    + 1
+            });
+        }
+        let receipt = Receipt {
+            event: None,
+            request: None,
+            generation: sequencer.durable().generation,
+            disposition: disposition.clone(),
+        };
+        let mut overlay = EventOverlay::new(EventOutcome::Invocation {
+            receipt: Box::new(receipt),
+            applied: !matches!(
+                disposition,
+                Disposition::Refused { .. } | Disposition::Fault
+            ),
+        });
+        overlay.deletes = deletes;
+        for (rel, mut stored) in records {
+            stored.visibility = sequencer
+                .store()
+                .indexes(rel)
+                .map_err(debug)?
+                .into_iter()
+                .map(|i| (i, stored.labels.existence))
+                .collect();
+            overlay.upserts.push((rel, stored));
+        }
+        let options = BatchOptions {
+            coarse_time_ms: self.time,
+            ..Default::default()
+        };
+        let mut pending = Some(overlay);
+        let report = sequencer
+            .submit(
+                vec![event],
+                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(pending.take().unwrap()),
+                options,
+            )
+            .map_err(|e| format!("commit: {e:?}"))?;
+        if report.accepted == 1 {
+            let rows = instance.sessions.entry(actor).or_default();
+            for (k, edit) in edits {
+                if let Some(v) = edit {
+                    rows.insert(k, v);
+                } else {
+                    rows.remove(&k);
+                }
+            }
+        }
+        if let Some(cause) = cause {
+            return Err(format!("fault: {cause}"));
+        }
+        match &report.outcomes[0].1 {
+            EventOutcome::Invocation { receipt, .. } => Ok(receipt.disposition.clone()),
+            EventOutcome::Refused(reason) => Ok(reason.clone().disposition()),
+            _ => Ok(disposition),
+        }
+    }
+}
+fn refused(class: ReasonClass) -> Disposition {
+    Disposition::Refused {
+        reason: Reason::new(class),
+    }
+}
+
+// The journal stores only the argument blob of a CRAB event. The native
+// codec exports the frame encoder and argument decoder separately.
+fn argument_payload(frame: &[u8]) -> Option<&[u8]> {
+    fn blob<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let (length, tail) = bytes.split_at_checked(4)?;
+        let (blob, rest) =
+            tail.split_at_checked(u32::from_le_bytes(length.try_into().ok()?) as usize)?;
+        *bytes = rest;
+        Some(blob)
+    }
+    let mut body = frame.strip_prefix(b"CRAB\x01\x03")?.get(4..)?;
+    for _ in 0..3 {
+        blob(&mut body)?;
+    }
+    // Handler, creation time, and an absent owning row.
+    let mut rest = body.get(4 + 8..)?.strip_prefix(&[0])?;
+    blob(&mut rest)
+}

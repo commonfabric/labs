@@ -87,7 +87,7 @@ enum Binding {
 }
 
 #[derive(Default)]
-struct Module {
+pub(crate) struct Module {
     bindings: BTreeMap<u32, String>,
     symbols: usize,
     requests: BTreeMap<String, u32>,
@@ -184,7 +184,7 @@ pub(crate) fn jsx_attribute(s: &StringLiteral<'_>) -> Text {
     jsx_text(&raw[1..raw.len() - 1]).as_str().into()
 }
 
-fn parse<'a>(
+pub(crate) fn parse<'a>(
     file: &str,
     text: &'a str,
     budget: &mut Budget,
@@ -437,6 +437,21 @@ pub fn collect_modules(
     entry: &str,
     mut read: impl FnMut(&str) -> std::io::Result<Option<String>> + Send,
 ) -> Result<BTreeMap<String, String>, Diagnostic> {
+    collect(entry, &mut read, false)
+}
+
+pub(crate) fn collect_test_modules(
+    entry: &str,
+    mut read: impl FnMut(&str) -> std::io::Result<Option<String>> + Send,
+) -> Result<BTreeMap<String, String>, Diagnostic> {
+    collect(entry, &mut read, true)
+}
+
+fn collect(
+    entry: &str,
+    read: &mut (impl FnMut(&str) -> std::io::Result<Option<String>> + Send),
+    test: bool,
+) -> Result<BTreeMap<String, String>, Diagnostic> {
     use crate::limits::{self, Limits};
     crate::parser_stack(entry, || {
         let limits = Limits::default();
@@ -474,6 +489,9 @@ pub fn collect_modules(
             let arena = Allocator::default();
             let (module, _) = parse(&file, &text, &mut budget, &arena)?;
             for (spec, start) in module.requests {
+                if test && file == entry && spec == "@commonfabric/pattern-language/test" {
+                    continue;
+                }
                 let path = resolve(&file, &text, &spec, start, |name| load(name, &mut pending))?;
                 budget.charge(&file, path.len())?;
             }
@@ -483,7 +501,7 @@ pub fn collect_modules(
     })?
 }
 
-fn resolve(
+pub(crate) fn resolve(
     file: &str,
     text: &str,
     spec: &str,
@@ -705,6 +723,15 @@ pub(crate) fn analyze(
     budget: &mut Budget,
     stage: crate::Stage,
 ) -> Result<crate::Output, Vec<Diagnostic>> {
+    analyze_with(request, budget, stage, None)
+}
+
+pub(crate) fn analyze_with(
+    request: &CompileRequest,
+    budget: &mut Budget,
+    stage: crate::Stage,
+    types: Option<&mut crate::pattern_test::Interface>,
+) -> Result<crate::Output, Vec<Diagnostic>> {
     let arena = Allocator::default();
     let mut sources = BTreeMap::<&str, crate::types::Source>::new();
     let mut modules = BTreeMap::new();
@@ -786,7 +813,7 @@ pub(crate) fn analyze(
                 analysis: &analysis,
                 budget,
             };
-            executable = crate::lower::compile(graph)?.map(Box::new);
+            executable = crate::lower::compile(graph, types)?.map(Box::new);
         }
     }
     Ok(crate::Output {

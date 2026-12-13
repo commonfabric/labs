@@ -13,6 +13,8 @@ pub mod emit;
 pub mod flow;
 mod frontend;
 mod lower;
+pub mod pattern_test;
+pub use pattern_test::{TestPlan, compile_test_bundle, compile_test_file};
 mod resolve;
 #[cfg(not(feature = "oxc-0-158"))]
 use {compat_oxc_ast as ast_lib, compat_oxc_span as spans};
@@ -193,6 +195,16 @@ impl From<Diagnostic> for Vec<Diagnostic> {
     }
 }
 fn analyze(request: &CompileRequest, stage: Stage) -> Result<([u8; 32], Output), Vec<Diagnostic>> {
+    if stage == Stage::Emit
+        && let Some(file) = request.modules.keys().find(|p| pattern_test::is_test(p))
+    {
+        return Err(Diagnostic::error(
+            file,
+            "LIFE-78",
+            "a test module cannot be saved as a pattern",
+        )
+        .into());
+    }
     let mut budget = limits::validate(request)?;
     request
         .lock_mode
