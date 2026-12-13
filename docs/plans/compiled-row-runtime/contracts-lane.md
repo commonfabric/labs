@@ -246,11 +246,14 @@ the same time.
 
 - [ ] **Goal.** Invitations, redemption in one transaction, the preview,
       withdrawal with the issuer's ownership, and the `sender` role with
-      its bounds, each behind its setting (SHARE-1 to SHARE-17).
+      its bounds, each behind its setting (SHARE-1 to SHARE-17, SHARE-22).
 - **Read first.** Sharing and invitations. Labels and policy: "Settings
   for proposed relaxations".
 - **Files owned.** `runtime/core/store/src/invitations/`, the verbs of
   the space instance that this module adds.
+- **Rules.** The compiler lowers `AdmitsSender` into the requirements of
+  the plan's interface (SHARE-22). The server evaluates no export of a
+  pattern to decide who may call a verb.
 - **Tests.** T-SHARE-1 to T-SHARE-10, T-SHARE-12.
 
 ### C.11 Administration

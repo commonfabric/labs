@@ -161,10 +161,11 @@ mail.
 
 - **SHARE-14.** A space admits events from principals who read nothing by
   giving a subject the `sender` role
-  ([SPACE-10](21-spaces-and-membership.md#members-and-roles)). An event
-  from a principal whose role is `sender` is admitted only to a verb whose
+  ([SPACE-10](21-spaces-and-membership.md#members-and-roles)). An event from
+  a principal whose role is `sender` is admitted only to a verb whose
   declared requirements ([PLAN-51](03-compiler-and-plan.md)) name the
-  `sender` role. A verb that declares no role requires `writer`.
+  `sender` role. A verb that declares no role requires `writer`, and
+  SHARE-22 is how a pattern declares one.
 - **SHARE-15.** A principal whose role is `sender` is sent its own
   outcomes ([CALL-15](20-invocation-and-outcomes.md#what-the-sender-is-shown)),
   the interface of an instance it holds an address for, limited to the
@@ -180,6 +181,31 @@ mail.
   configuration sets apart from the members' ([SERVER-24](11-server-host.md)).
   When the share is full, such an event gets `busy`, and a member's event
   is not delayed by it.
+- **SHARE-22.** A pattern declares that a verb admits senders by wrapping
+  the event type of the verb's handler in `AdmitsSender`, as the example
+  below shows. `AdmitsSender` is declared beside the policy types and is not
+  one of them. It states who may send the event, says nothing of a label,
+  and changes neither the fields of the event type nor what the handler is
+  given. It is written outermost on a handler's event type. On a field, on a
+  state type, or inside another wrapper it is a compile error. The compiler
+  resolves it to its declaration as [LANG-28](02-pattern-language.md)
+  resolves a policy type, so a local alias means the same and a
+  pattern-local type with the same spelling means nothing, and it writes the
+  `sender` role into the handler's requirements in the plan's interface
+  (PLAN-51). No other role is declared this way: a verb for one principal
+  alone is handler code ([LANG-30](02-pattern-language.md)). The server
+  reads a handler's requirement from the interface and evaluates nothing of
+  the pattern to decide admission, and no name among a pattern's exports
+  changes who may call a verb.
+
+  ```text
+  const leaveNote = handler<
+    AdmitsSender<{ flavor: string; note: string }>,
+    Pick<TastingState, "notes">
+  >(({ flavor, note }, s, { issuer }) => {
+    s.notes.push({ from: issuer, flavor, note });
+  });
+  ```
 
 ### Product protocols
 
@@ -299,14 +325,19 @@ from, and what the engine does not hold for it.
   an earlier position and a restore of an earlier backup each leave the
   redemption, the use count, and the member entry as they were, and the
   redeemer's next `redeem` commits without a use.
-- **T-SHARE-9. Senders.** A home space gives `everyone` the `sender`
-  role. Two strangers each send an offer to a verb that admits senders.
-  Each receives its own outcome, and a subscription by either to the
-  offers gets the refusal of an unreadable row. In two worlds that differ
-  only in the other stranger's offer, each stranger receives equal bytes
-  for every message kind. An event from a sender to a verb that declares
-  no role is refused. With `sender_role` off, a `grant` of `sender` is
-  refused.
+- **T-SHARE-9. Senders.** A home space gives `everyone` the `sender` role.
+  Two strangers each send an offer to a verb that admits senders. Each
+  receives its own outcome, and a subscription by either to the offers gets
+  the refusal of an unreadable row. In two worlds that differ only in the
+  other stranger's offer, each stranger receives equal bytes for every
+  message kind. An event from a sender to a verb that declares no role is
+  refused. With `sender_role` off, a `grant` of `sender` is refused. A verb
+  whose handler's event type is wrapped in `AdmitsSender` admits a sender,
+  under a local alias of the type as well, and `describe` states the
+  requirement. A pattern-local type with the same spelling admits no sender.
+  The wrapper on a field of the event type does not compile. An exported
+  constant that maps the names of verbs to roles changes nothing about who
+  is admitted.
 - **T-SHARE-10. What a sender cannot do.** A sender's write with a label
   that no owner may read is refused at commit. Senders fill their share
   of the queue: the next sender's event gets `busy`, and a member's event
@@ -372,11 +403,6 @@ no invitation and no capability that admits a write without a read.
 
 ## Open questions
 
-- **How a verb declares the role it needs.** SHARE-14 reads the role from
-  the requirements of PLAN-51, and the pattern language has no form that
-  states one. One candidate is an exported constant record from each
-  verb's name to a role. Until the language modules define a form, a name
-  that the server reserves among a pattern's exports is not one.
 - **Preview before signing in.** SHARE-8 needs an authenticated session,
   so a person with no identity makes one before seeing who invited them.
   Whether a preview may be read with no principal is the owner's to say.

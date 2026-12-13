@@ -160,6 +160,7 @@ open to review.
 | D29 | A save may carry a condition on the revision of the lineage it changes, tested at commit. It is separate from the claim about the compiled plan's hash. | Proposed |
 | D30 | Every principal and every space is the identifier of an ML-DSA-65 key. The engine accepts no identifier, signature, or binding of an Ed25519 key. | Ruled |
 | D31 | The transition carries a principal as the identifier of its bound ML-DSA-65 key and gives a carried profile a new key. It makes carried spaces as an ordinary client, and a home space is created by its person. | Proposed |
+| D32 | A pattern declares that a verb admits senders by wrapping its handler's event type in `AdmitsSender`. The compiler writes the requirement into the plan's interface, and the server reserves no name among a pattern's exports. | Ruled |
 
 ## Conventions
 

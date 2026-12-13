@@ -290,6 +290,10 @@ semantics. What a declaration decides is the CFC specification's, and how it
 is represented and enforced is in
 [Labels and policy](08-labels-and-policy.md#policy-representation).
 
+One wrapper of a handler's event type is not a policy type. `AdmitsSender`
+states that the verb admits a principal whose role is `sender`, and
+[SHARE-22](23-sharing-and-invitations.md#sending-without-reading) defines it.
+
 - **LANG-23.** A policy declaration is structured. An atom is an object with
   typed parameters, and a clause is a list of alternatives. No policy is
   given as a string or a list of strings.

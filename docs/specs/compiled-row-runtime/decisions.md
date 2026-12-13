@@ -35,6 +35,7 @@ one.
 | Only the space's owner saves or upgrades a pattern | LIFE-59 | "The owner" is defined in SPACE-12, and the ruling then covers every owner |
 | Who may read a plan's source | LABEL-96 | Who may describe an interface follows it |
 | Identifiers, keys, and signatures are those of the hybrid identity specification, and a later runtime that breaks compatibility drops Ed25519 principals and their bindings | `docs/specs/hybrid-identity.md`, in pull request commonfabric/labs#10546 until it merges. D30 | IDENT-1 and IDENT-23 take the ML-DSA-65 identifier and signature and nothing else |
+| A verb admits senders by a wrapper type on its handler's event type, which the compiler resolves into the plan's interface. No name among a pattern's exports is reserved for it | The owner. D32 | SHARE-22 defines `AdmitsSender`, and SHARE-14 reads the requirement from the interface |
 | A row with no ruling is built as proposed, marked, and behind a setting where it relaxes a rule | Module 08, rule 7 of the plan | Every rule of modules 21 to 23 on principals and members is built this way |
 
 ## Proposed decisions
@@ -120,7 +121,6 @@ and an implementer does not settle one silently.
 | Q23 | Does the cutover wait until every person to be carried has a binding, or is a person with none left out of every member relation and asked to join again (LIFE-76)? | 13 |
 | Q24 | Is data written with no label carried? LIFE-34 leaves it behind, and a rehearsal on a copy of a real space found no label on any document of the kinds to be carried. Either the data is labeled in the runtime this engine replaces before it stops, or a carry map may name the class "no label" and the owner accepts, per kind, the label the rewritten pattern's verb gives | 13 |
 | Q25 | May a deployment restrict which principals open a session at all? CONN-23 lets configuration bound who creates a space and nothing else, so that `everyone` and an invitation by secret admit a principal the operator never listed | 17 |
-| Q26 | How does a pattern declare the role a verb needs (SHARE-14)? The pattern language has no form for it | 23 |
 
 ## Rulings the CFC specification has to make
 
