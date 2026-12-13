@@ -12,7 +12,8 @@ use std::{
 use commonfabric_core_abi::source::{LockMode, SourceBundle, SourceMessage};
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_server::{
-    auth::{Challenge, PROTOCOL},
+    auth::PROTOCOL,
+    lifecycle::{open_bytes, welcome_bytes},
     protocol::{
         ClientMessage, DecodeError, EventMessage, Outcome, Positions, ServerMessage,
         SubscribeMessage, UnsubscribeMessage, ViewWindow, WindowMessage,
@@ -74,6 +75,7 @@ pub struct RowDriver {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     space: Vec<u8>,
     pub root: Root,
+    pub generation: Option<u64>,
     messages: Vec<Delivery>,
     request: u32,
 }
@@ -87,7 +89,61 @@ impl RowDriver {
         server: &str,
         plan: Option<[u8; 32]>,
     ) -> Self {
-        let (status, body) = super::socket::get(addr, &format!("{prefix}/api/bootstrap")).await;
+        let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
+        let (mut socket, _) = connect_async(request).await.unwrap();
+        use commonfabric_core_abi::session::{ClientKind, Control, Open};
+        let Control::Challenge {
+            identity, nonce, ..
+        } = Control::decode(&socket.next().await.unwrap().unwrap().into_data()).unwrap()
+        else {
+            panic!("Missing challenge")
+        };
+        assert_eq!(server, identity);
+        let mut client_nonce = [0; 16];
+        getrandom::fill(&mut client_nonce).unwrap();
+        let message = Control::Open(Open {
+            kind: ClientKind::Row,
+            understands: vec!["base".into()],
+            requires: vec!["base".into()],
+            client_nonce,
+            signing_key: key.did().to_string(),
+            signature: key
+                .try_sign(&open_bytes(&nonce, server, &addr.to_string()))
+                .unwrap()
+                .to_vec(),
+            chain: vec![],
+            scope: None,
+            client: None,
+        });
+        socket
+            .send(Message::Binary(message.encode().unwrap().into()))
+            .await
+            .unwrap();
+        let Control::Welcome {
+            principal,
+            server_signature,
+            token,
+            ..
+        } = Control::decode(&socket.next().await.unwrap().unwrap().into_data()).unwrap()
+        else {
+            panic!("Missing welcome")
+        };
+        assert_eq!(principal, key.did().as_str());
+        commonfabric_core_identity::verify_principal_signature(
+            server,
+            &welcome_bytes(&client_nonce, &principal),
+            &server_signature,
+        )
+        .unwrap();
+        let (status, body) = super::socket::get_with_bearer(
+            addr,
+            &format!("{prefix}/api/bootstrap"),
+            Some(&hex::encode(token)),
+        )
+        .await;
         assert_eq!(status, 200);
         let metadata: Bootstrap = serde_json::from_slice(&body).unwrap();
         let instance = metadata
@@ -103,24 +159,12 @@ impl RowDriver {
             plan_hash: hex::decode(instance.plan_hash).unwrap().try_into().unwrap(),
             root_view_id: instance.root_view_id,
         };
-        let mut request = format!("ws://{addr}{prefix}/ws")
-            .into_client_request()
-            .unwrap();
-        request
-            .headers_mut()
-            .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
-        let (mut socket, _) = connect_async(request).await.unwrap();
-        let challenge: Challenge =
-            serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-        let proof = challenge
-            .proof(key, server)
-            .expect("Unexpected server challenge");
-        socket.send(Message::Text(proof.into())).await.unwrap();
         Self {
             socket,
             space: hex::decode(metadata.space_id).unwrap(),
             root,
             messages: vec![],
+            generation: None,
             request: 0,
         }
     }
@@ -153,8 +197,13 @@ impl RowDriver {
             };
             let message = match bytes.get(5) {
                 Some(10 | 11) => Delivery::Source(SourceMessage::decode(&bytes).unwrap()),
-                _ => match ServerMessage::decode(&bytes) {
-                    Ok(view) => Delivery::View(view),
+                _ => match ServerMessage::decode_positioned(&bytes) {
+                    Ok((view, generation)) => {
+                        if generation.is_some() {
+                            self.generation = generation;
+                        }
+                        Delivery::View(view)
+                    }
                     Err(DecodeError::Unknown { .. }) => continue,
                     Err(error) => panic!("{error}"),
                 },
@@ -176,7 +225,21 @@ impl RowDriver {
 
     async fn view(&mut self, message: ClientMessage, sub_id: u32) -> ServerMessage {
         let request = self.request;
-        self.exchange(message.encode().unwrap(), |delivery| {
+        let mut bytes = message.encode().unwrap();
+        if matches!(
+            message,
+            ClientMessage::Subscribe(SubscribeMessage {
+                positions: Some(_),
+                ..
+            })
+        ) {
+            bytes = commonfabric_core_server::protocol::with_generation(
+                bytes,
+                self.generation.expect("Missing resume generation"),
+            )
+            .unwrap();
+        }
+        self.exchange(bytes, |delivery| {
             let Delivery::View(view) = delivery else {
                 return None;
             };
@@ -194,7 +257,15 @@ impl RowDriver {
         .await
     }
 
-    pub async fn subscribe(&mut self, sub_id: u32, positions: Option<Positions>) -> ServerMessage {
+    pub async fn subscribe(
+        &mut self,
+        sub_id: u32,
+        held: Option<(u64, Positions)>,
+    ) -> ServerMessage {
+        if let Some((generation, _)) = held {
+            self.generation = Some(generation);
+        }
+        let positions = held.map(|(_, positions)| positions);
         self.request += 1;
         let message = SubscribeMessage {
             sub_id,

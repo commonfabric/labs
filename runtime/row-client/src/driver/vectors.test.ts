@@ -7,11 +7,32 @@ import vectors from "../../../core/abi/vectors/messages.json" with {
 };
 import {
   decodeClientMessage,
+  decodeControl,
   decodeServerMessage,
+  encodeControl,
   encodeMessage,
 } from "../protocol/mod.ts";
 
 function decoder(direction: string) {
+  return (bytes: Uint8Array<ArrayBuffer>) => {
+    if (bytes[5] >= 13 && bytes[5] <= 19) {
+      const message = decodeControl(bytes);
+      if (
+        (message.kind === "open" || message.kind === "renew") !==
+          (direction === "client")
+      ) throw new TypeError("Invalid control direction");
+      return { message, canonical: encodeControl(message) };
+    }
+    const message = rowDecoder(direction)(bytes);
+    return {
+      message,
+      canonical: message.kind === "unknown"
+        ? undefined
+        : encodeMessage(message),
+    };
+  };
+}
+function rowDecoder(direction: string) {
   if (direction === "client") return decodeClientMessage;
   if (direction === "server") return decodeServerMessage;
   throw new Error("Missing vector direction");
@@ -24,7 +45,9 @@ function check(vector: {
   value: { kind: string };
   canonical?: string;
 }) {
-  const message = decoder(vector.direction)(Uint8Array.fromHex(vector.hex));
+  const { message, canonical } = decoder(vector.direction)(
+    Uint8Array.fromHex(vector.hex),
+  );
   const actual = JSON.stringify(message, (_, value) => {
     if (typeof value === "bigint") return value.toString();
     if (value instanceof Uint8Array) return value.toHex();
@@ -33,7 +56,7 @@ function check(vector: {
   });
   expect(JSON.parse(actual)).toEqual(vector.value);
   if (message.kind !== "unknown") {
-    expect(encodeMessage(message).toHex()).toBe(vector.canonical ?? vector.hex);
+    expect(canonical?.toHex()).toBe(vector.canonical ?? vector.hex);
   }
 }
 

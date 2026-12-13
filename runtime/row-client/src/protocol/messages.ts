@@ -9,6 +9,7 @@ import type { Outcome, Response } from "./outcome.ts";
 /** Confirmed positions in the space and the viewer's optional user partition. */
 export interface Positions {
   readonly space: bigint;
+  readonly generation?: bigint;
   readonly user?: bigint;
 }
 

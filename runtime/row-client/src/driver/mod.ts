@@ -1,6 +1,10 @@
 /** A signed row session for driving a live server without prediction. */
 
-import { challengeProof } from "../../demo/session.ts";
+import {
+  authenticateSocket,
+  discontinuity,
+  sessionSocket,
+} from "../host/transport.ts";
 import type { SigningKey } from "../identity/mod.ts";
 import {
   type Bytes,
@@ -25,8 +29,10 @@ interface Root {
 const digest = /^[a-f0-9]{64}$/;
 
 /** Resolves a configured plan to the instance minted for this space. */
-async function bootstrap(base: string, planHash?: string) {
-  const response = await fetch(base + "/api/bootstrap");
+async function bootstrap(base: string, token: string, planHash?: string) {
+  const response = await fetch(base + "/api/bootstrap", {
+    headers: { Authorization: "Bearer " + token },
+  });
   if (!response.ok) throw new Error("Bootstrap failed with " + response.status);
   const { spaceId, instances }: { spaceId: string; instances: Root[] } =
     await response.json();
@@ -98,13 +104,13 @@ export class RowDriver {
   }
 
   /** Subscribes from a baseline or resumes using retained positions. */
-  subscribe(subId: number, positions?: Positions, options: Partial<
+  async subscribe(subId: number, positions?: Positions, options: Partial<
     Pick<
       SubscribeMessage,
       "view" | "window" | "parameters" | "includeChanges" | "heldPlanHashes"
     >
   > = {}) {
-    return this.#view({
+    const request: SubscribeMessage = {
       kind: "subscribe",
       subId,
       requestId: ++this.#request,
@@ -117,7 +123,26 @@ export class RowDriver {
       includeChanges: false,
       positions,
       ...options,
-    });
+    };
+    const reply = await this.#view(request);
+    const next = reply.kind === "first"
+      ? reply.positions
+      : reply.kind === "frame"
+      ? reply.deltas.find((d) => d.subId === subId)?.positions
+      : undefined;
+    const reason = next && discontinuity(positions, next);
+    if (reason) {
+      if (reason === "regression") {
+        console.error("Server position regressed within one generation");
+      }
+      return this.#view({
+        ...request,
+        requestId: ++this.#request,
+        positions: undefined,
+        heldPlanHashes: [],
+      });
+    }
+    return reply;
   }
 
   /** Moves a window and waits for the corresponding delivery. */
@@ -272,19 +297,20 @@ export class RowDriver {
     planHash?: string,
   ) {
     const base = url.replace(/\/$/, "");
-    const { spaceId, root } = await bootstrap(base, planHash);
-    const socket = new WebSocket(
-      base.replace(/^http/, "ws") + "/ws",
-      "cf-row-v1",
-    );
-    socket.binaryType = "arraybuffer";
+    const socket = await sessionSocket(base, server);
     try {
-      const challenge = await new Promise<string>((resolve, reject) => {
-        socket.onmessage = ({ data }) => resolve(data);
-        socket.onclose = () => reject(new Error("Missing server challenge"));
-        socket.onerror = () => reject(new Error("Row connection failed"));
+      const welcome = await authenticateSocket(socket, {
+        key,
+        identity: server,
       });
-      socket.send(challengeProof(key, server, challenge));
+      const { spaceId, root } = await bootstrap(
+        base,
+        welcome.token.toHex(),
+        planHash,
+      );
+      if (socket.readyState !== WebSocket.OPEN) {
+        throw new Error("Row session closed during bootstrap");
+      }
       return new RowDriver(socket, spaceId, root);
     } catch (error) {
       socket.close();

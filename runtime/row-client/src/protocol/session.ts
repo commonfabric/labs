@@ -1,0 +1,305 @@
+/** Tagged deployment control messages outside the row delivery sequence. */
+
+import {
+  type Bytes,
+  FrameReader,
+  FrameWriter,
+  readEnvelope,
+} from "./binary.ts";
+
+/** Formats and execution profiles accepted by an engine. */
+export interface CoreSupport {
+  formats: readonly number[];
+  profiles: readonly string[];
+}
+
+/** The server's one-use challenge and clock in Unix milliseconds. */
+export interface Challenge {
+  kind: "challenge";
+  nonce: Bytes;
+  identity: string;
+  time: bigint;
+  offers: readonly string[];
+  requires: readonly string[];
+}
+
+/** A principal proof and the capabilities of the connecting client. */
+export type Open = {
+  kind: "open";
+  understands: readonly string[];
+  requires: readonly string[];
+  clientNonce: Bytes;
+  signingKey: string;
+  signature: Bytes;
+  chain: readonly Bytes[];
+  scope?: Bytes;
+  client?: { name: string; build: string };
+} & ({ clientKind: "row" } | { clientKind: "engine"; core: CoreSupport });
+
+/** The authenticated session and its out-of-band request credential. */
+export interface Welcome {
+  kind: "welcome";
+  principal: string;
+  expires: bigint;
+  renewalNonce: Bytes;
+  retryWindowMs: bigint;
+  limits: { message: number; window: number; eventsPerSecond: number };
+  token: Bytes;
+  serverSignature: Bytes;
+}
+
+const refusals = [
+  "features",
+  "update-required",
+  "authentication",
+  "unavailable",
+] as const;
+const endings = ["restart", "expired", "authority", "features"] as const;
+
+/** Terminal responses carry no space information. */
+export type EndSession =
+  | {
+    kind: "refused";
+    reason: typeof refusals[number];
+    features: readonly string[];
+    retryAfterMs?: number;
+  }
+  | { kind: "closing"; reason: typeof endings[number]; retryAfterMs?: number };
+
+/** Complete set of handshake and session maintenance messages. */
+export type Control = Challenge | Open | Welcome | EndSession | {
+  kind: "renew";
+  signature: Bytes;
+} | { kind: "renewed"; expires: bigint; renewalNonce: Bytes };
+
+const tags = {
+  challenge: 13,
+  open: 14,
+  welcome: 15,
+  refused: 16,
+  renew: 17,
+  renewed: 18,
+  closing: 19,
+};
+const proofBytes = 1952 + 3309;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function payload(write: (w: FrameWriter) => void) {
+  const w = new FrameWriter("payload");
+  write(w);
+  return w.finish();
+}
+
+function names(list: readonly string[]) {
+  return payload((w) => w.list(list, (s) => w.text(s)));
+}
+
+/** Writes a canonical control envelope and checks the bounded fields. */
+export function encodeControl(m: Control): Bytes {
+  const w = new FrameWriter();
+  w.messageKind(tags[m.kind]);
+  const fields: [number, Bytes][] = [];
+  const put = (tag: number, value: Bytes) => fields.push([tag, value]);
+  const wait = (tag: number, ms?: number) => {
+    if (ms !== undefined) put(tag, payload((w) => w.u32(ms)));
+  };
+  switch (m.kind) {
+    case "challenge":
+      put(1, m.nonce);
+      put(2, encoder.encode(m.identity));
+      put(3, payload((w) => w.u64(m.time)));
+      put(4, names(m.offers));
+      put(5, names(m.requires));
+      break;
+    case "open":
+      put(1, Uint8Array.of(m.clientKind === "engine" ? 1 : 0));
+      put(2, names(m.understands));
+      put(3, names(m.requires));
+      put(4, m.clientNonce);
+      put(5, encoder.encode(m.signingKey));
+      put(6, m.signature);
+      put(7, payload((w) => w.list(m.chain, (b) => w.blob(b))));
+      if (m.scope) put(8, m.scope);
+      if (m.clientKind === "engine") {
+        put(
+          9,
+          payload((w) => {
+            w.list(m.core.formats, (n) => w.u32(n));
+            w.list(m.core.profiles, (p) => {
+              if (!/^[0-9a-f]{64}$/.test(p)) {
+                throw new TypeError("Invalid execution profile");
+              }
+              w.bytes(Uint8Array.fromHex(p));
+            });
+          }),
+        );
+      }
+      if (m.client) {
+        const { name, build } = m.client;
+        put(
+          10,
+          payload((w) => {
+            w.text(name);
+            w.text(build);
+          }),
+        );
+      }
+      break;
+    case "welcome":
+      put(1, encoder.encode(m.principal));
+      put(2, payload((w) => w.u64(m.expires)));
+      put(3, m.renewalNonce);
+      put(4, payload((w) => w.u64(m.retryWindowMs)));
+      put(
+        5,
+        payload((w) => {
+          w.u32(m.limits.message);
+          w.u32(m.limits.window);
+          w.u32(m.limits.eventsPerSecond);
+        }),
+      );
+      put(6, m.token);
+      put(7, m.serverSignature);
+      break;
+    case "refused":
+      put(1, Uint8Array.of(refusals.indexOf(m.reason)));
+      put(2, names(m.features));
+      wait(3, m.retryAfterMs);
+      break;
+    case "renew":
+      put(1, m.signature);
+      break;
+    case "renewed":
+      put(1, payload((w) => w.u64(m.expires)));
+      put(2, m.renewalNonce);
+      break;
+    case "closing":
+      put(1, Uint8Array.of(endings.indexOf(m.reason)));
+      wait(2, m.retryAfterMs);
+      break;
+  }
+  const bytes = w.finishMessage(fields);
+  decodeControl(bytes);
+  return bytes;
+}
+
+/** Decodes exactly one control, skipping unknown extensions. */
+export function decodeControl(bytes: Bytes): Control {
+  const { kind, body } = readEnvelope(bytes);
+  const lastTag = [5, 10, 7, 3, 1, 2, 2][kind - 13];
+  if (!lastTag) throw new TypeError("Unknown session control");
+  const fields = new Map<number, Bytes>();
+  new FrameReader(body, "payload").endMessage((tag, b) => {
+    if (tag < 1 || tag > lastTag) return;
+    if (fields.has(tag)) throw new TypeError("Duplicate session field");
+    fields.set(tag, b);
+  });
+  const field = (tag: number, length?: number) => {
+    const b = fields.get(tag);
+    if (!b || length !== undefined && b.length !== length) {
+      throw new TypeError("Invalid session field");
+    }
+    return b;
+  };
+  function read<T>(tag: number, run: (r: FrameReader) => T) {
+    const r = new FrameReader(field(tag), "payload");
+    const v = run(r);
+    r.end();
+    return v;
+  }
+  const text = (r: FrameReader) => {
+    const s = r.text();
+    if (!s.isWellFormed()) throw new TypeError("Invalid session text");
+    return s;
+  };
+  const did = (tag: number) => {
+    const d = decoder.decode(field(tag, 57));
+    if (d.length !== 57) throw new TypeError("Invalid DID");
+    return d;
+  };
+  const list = (tag: number) => {
+    const names = read(tag, (r) => r.list(() => text(r), 256));
+    if (names.includes("") || new Set(names).size !== names.length) {
+      throw new TypeError("Invalid features");
+    }
+    return names;
+  };
+  const time = (tag: number) => read(tag, (r) => r.u64());
+  const wait = (tag: number) =>
+    fields.has(tag) ? { retryAfterMs: read(tag, (r) => r.u32()) } : {};
+  switch (kind) {
+    case 13:
+      return {
+        kind: "challenge",
+        nonce: field(1, 16),
+        identity: did(2),
+        time: time(3),
+        offers: list(4),
+        requires: list(5),
+      };
+    case 14: {
+      const type = field(1, 1)[0];
+      if (type > 1 || fields.has(9) !== (type === 1)) {
+        throw new TypeError("Invalid client kind");
+      }
+      return {
+        kind: "open",
+        understands: list(2),
+        requires: list(3),
+        clientNonce: field(4, 16),
+        signingKey: did(5),
+        signature: field(6, proofBytes),
+        chain: read(7, (r) => r.list(() => r.blob(), 4)),
+        ...(fields.has(8) ? { scope: field(8) } : {}),
+        ...(type === 0 ? { clientKind: "row" as const } : {
+          clientKind: "engine" as const,
+          core: read(
+            9,
+            (r) => ({
+              formats: r.list(() => r.u32(), 256),
+              profiles: r.list(() => r.bytes(32).toHex(), 256),
+            }),
+          ),
+        }),
+        ...(fields.has(10)
+          ? { client: read(10, (r) => ({ name: text(r), build: text(r) })) }
+          : {}),
+      };
+    }
+    case 15:
+      return {
+        kind: "welcome",
+        principal: did(1),
+        expires: time(2),
+        renewalNonce: field(3, 16),
+        retryWindowMs: time(4),
+        limits: read(
+          5,
+          (r) => ({
+            message: r.u32(),
+            window: r.u32(),
+            eventsPerSecond: r.u32(),
+          }),
+        ),
+        token: field(6, 32),
+        serverSignature: field(7, proofBytes),
+      };
+    case 16: {
+      const reason = refusals[field(1, 1)[0]];
+      if (!reason) throw new TypeError("Invalid refusal reason");
+      return { kind: "refused", reason, features: list(2), ...wait(3) };
+    }
+    case 17:
+      return { kind: "renew", signature: field(1, proofBytes) };
+    case 18:
+      return { kind: "renewed", expires: time(1), renewalNonce: field(2, 16) };
+    case 19: {
+      const reason = endings[field(1, 1)[0]];
+      if (!reason) throw new TypeError("Invalid closing reason");
+      return { kind: "closing", reason, ...wait(2) };
+    }
+    default:
+      throw new TypeError("Expected session control");
+  }
+}
