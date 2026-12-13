@@ -170,3 +170,5 @@ pub mod mirror;
 pub mod remote;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod space_instance;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub mod upgrade;
