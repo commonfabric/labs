@@ -35,7 +35,9 @@ counts a compiled plan has to match.
    module and its fixtures.
 3. M7.6 and M7.7 after M7.2.
 4. M7.8 after M7.3 to M7.7.
-5. M7.10 with M7.2. M7.11 after M7.10, and M7.12 after M7.11.
+5. M7.10 starts with M7.2 and is merged after M7.8, because its program
+   compiles through every lowering and the verifier. M7.11 after M7.10,
+   and M7.12 after M7.11.
 6. M7.9 last.
 
 ## Work packages
@@ -63,7 +65,9 @@ counts a compiled plan has to match.
   declaration reordered compiles to a plan with the same behavior. A source
   whose policy is given through an unresolved constant fails. An imported
   component that does not resolve fails. Mixed numeric types without a
-  conversion fail.
+  conversion fail. T-LANG-20's comparison of types, which
+  [L.11](language-lane.md) runs on the types the checker prints, runs
+  here on the types in each emitted plan, and the two agree.
 
 ### M7.2 Declarations
 
@@ -214,15 +218,20 @@ counts a compiled plan has to match.
 - [ ] **Goal.** The compiler is a function of a bundle. Its program builds
       a bundle from files, compiles it, and prints the result, and each
       plan it emits has a source record.
+- **Needs.** M7.1 to start, and M7.2 to M7.8 to be merged. Reading a
+  bundle, resolving its imports, and checking its limits need only the
+  checker. The rest of the package calls the lowerings and the verifier.
 - **Read first.** Compiler and plan: "The compiler as a function",
   PLAN-90 to PLAN-96.
 - **Files owned.** `runtime/core/compiler/src/bundle/`, the program in
   `runtime/core/compiler/src/bin/`, and the bundle's codec in
   `runtime/core/ir/`.
-- **Rules.** Every limit of PLAN-94 is checked before a module is parsed.
-  The identifier of a new lineage comes from entropy passed as an option
-  of the compile. The crate reads a file and an environment variable only
-  in its program (PLAN-90).
+- **Rules.** The limits of PLAN-94 on a module's bytes, the bundle's bytes, the
+  number of modules, and the depth of nesting are checked before a module is
+  parsed. The compile's work is counted against its budget through every stage,
+  and a compile over it stops with "Limit exceeded". The identifier of a new
+  lineage comes from entropy passed as an option of the compile. The crate
+  reads a file and an environment variable only in its program (PLAN-90).
 - **Tests.** The rest of T-PLAN-24, and T-PLAN-5 run through the program.
 
 ### M7.11 Compiling in the server
@@ -264,6 +273,8 @@ counts a compiled plan has to match.
   hand-written plans', or the record says which and why.
 - The compiler has no case that emits a placeholder, and the harness proves
   it by fixture.
+- The types in each emitted plan equal the types TypeScript gives the
+  source (T-LANG-20).
 - A pattern saved to the server is compiled in a child process and stored
   with its bundle, and T-SERVER-16, T-LIFE-13, and T-LIFE-14 pass.
 - The census is recorded, with its counts per module and per executable

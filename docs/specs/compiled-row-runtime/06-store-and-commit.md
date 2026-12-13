@@ -376,7 +376,7 @@ keeps.
 | --- | --- |
 | Header | Batch number, the space's generation, the position each partition reached, the coarse time of the batch |
 | Remote basis | For a batch admitted behind a freshness fence: each remote space, its generation, and the position its authority confirmed (XSPACE-34) |
-| Events | For each event: ingress identifier, principal, target, the hash of the plan it ran under, arguments with their labels, the evidence submitted with it, the time it was admitted, the seed for randomness, and the outcome |
+| Events | For each event: ingress identifier, principal, target, the hash of the plan it ran under, arguments as admitted ([SHARE-6](23-sharing-and-invitations.md#an-invitation)) with their labels, the evidence submitted with it, the time it was admitted, the seed for randomness, and the outcome |
 | Prior values | For each row the batch changed: relation, identifier, the header as it was before the batch, and each changed field as it was, or a mark that the row did not exist. A large value is named by its hash (STORE-76). |
 | Plane records | Policy changes, grants, revocations, and consumed claims made in the batch |
 

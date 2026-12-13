@@ -57,6 +57,12 @@ milestones 0 to 6.
       their diagnostics for patterns on today's runtime, the compiler's
       own checker in Rust, and the language's definition. It emits no
       plans before Gate A.
+- [ ] [The contracts lane](contracts-lane.md), beside M3 to M11. What a
+      client other than the browser connects through: sessions and
+      features, addresses, describing and reading, outcomes, spaces and
+      members, delegation, and invitations. It moves the command line,
+      the mount, the inspector, the shell, and the agent harness onto
+      them, and gives clients outside this repository a kit.
 - [ ] [M7 The compiler](m7-compiler.md). Lowering to plans, the complete plan
       verifier, the plain-evaluation test, the four workload patterns
       compiled from source and holding Gate A's targets, and a pattern
@@ -84,6 +90,7 @@ milestones 0 to 6.
 | Client | The browser part of M3, then M8 | The entry points from M1 |
 | Outside | M9, M10 | Gate A, and M7 for compiled workloads |
 | Lifecycle | M11, M12 | M7 and M8 |
+| Contracts | The contracts lane | M1 for its vectors and the address codec, M3 for sessions, then the milestone each package names |
 
 Within a milestone, work packages that own different files run at the same
 time. Two work packages never write the same file.

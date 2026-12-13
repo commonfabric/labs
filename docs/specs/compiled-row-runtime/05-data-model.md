@@ -286,22 +286,25 @@ the space itself provides, such as the list a new item is added to. It
 names neither by a reference it was handed. It states a _wish_, and the
 core reads the wish from a _root instance_.
 
-- **DATA-89.** A space designates at most one of its instances as its
-  _root instance_. The designation is a row of the space. It is written
-  and changed by an event that only the space's owner sends (LIFE-59). A
-  space with no designation has no root. The exports of a root instance
-  are what its space _offers_.
-- **DATA-90.** Every principal has one _home space_, which the principal
-  owns. Its identifier is computed from the principal by a recipe that
-  uses no secret, so every server computes the same one, no directory is
-  consulted, and no session can present another space as its home.
+- **DATA-89.** A space's _root instance_ is the instance of the root
+  lineage that the space's genesis names (SPACE-2), which `~root`
+  designates (ADDR-9). An owner makes it, once, with `instantiate`
+  (LIFE-69). A space whose genesis names no root lineage, and a space
+  whose root has not been made, has no root instance. The exports of a
+  root instance are what its space _offers_.
+- **DATA-90.** A person's _home space_ is the space whose identifier is
+  the person's principal identifier (SPACE-1). It is therefore found
+  from the principal alone, and no session can present another space as
+  its home. The person creates it, as any space is created (SPACE-4),
+  and a person who has created none has no home space.
 - **DATA-91.** A _wish_ is an input that states a source, `space` or
   `home`, and the name of an export. Where the input has a binding
   (DATA-33), the wish does nothing. Where it has none, a read of the
   input is a read of that export of the root instance of the source
   space. For `space` that is the space the instance is in. For `home` it
   is the home space of the viewer in a view, and of the acting principal
-  in a handler and in a rule (LABEL-24). The read is a read through an
+  in a handler and in a rule (LABEL-24). On a session that is open as a
+  profile, IDENT-24 says which home a wish reads. The read is a read through an
   output reference, and everything that holds for a reference holds for
   it: it grants nothing (DATA-10), it is decided at each read against
   current policy (DATA-11), and where the source is another space it is
@@ -330,8 +333,8 @@ core reads the wish from a _root instance_.
   through it as that reader (XSPACE-4) and is given every field, some
   fields, or nothing, as the policy of the space it names decides. The
   wish gave the wisher the reference and gives no reader anything.
-- **DATA-94.** A view that reads a wish depends on the designation of the
-  source's root and on the export, as it depends on any row it reads. A
+- **DATA-94.** A view that reads a wish depends on the source's root
+  instance and on the export, as it depends on any row it reads. A
   person who changes what their home offers, such as which of their
   profiles is current, changes what each of their open views shows, in
   every space.
@@ -347,7 +350,7 @@ instance per row (D8).
   state row that does not exist reads as the declared defaults. A collection
   whose rows have no local state stores nothing for them.
 - **DATA-38.** The sub-pattern's handlers take the owning row as an argument
-  the runtime supplies. An event names the handler and the owning row.
+  the runtime supplies. An event names the verb and the owning row.
 - **DATA-39.** The sub-pattern's derived values are columns of a join
   between the collection and the state relation, evaluated for the rows in
   the window.
@@ -782,7 +785,7 @@ they typed.
   an empty offer, and the third's becomes available when their home gets
   a root. The same plan applied with the input bound reads the binding
   and reads no home. A wish from `space` reads the root of the instance's
-  own space, and designating another root changes what it reads. One
+  own space, and is unavailable until an owner makes that root. One
   home offers a reference to an instance in a third space, and a
   handler stores that reference in a shared row. A second person whom
   the third space lets read one field sees that field and a refusal for

@@ -48,9 +48,11 @@ proposed and marked, and the owner rules on it after the build.
 | The CFC specification in `commonfabric/specs` | Kept, and the authority |
 | `runtime/ui`: the `cf-*` components | Kept, and bound to templates through handles. Most of its source files import `runtime-client`, `runner`, or `html` today. Before any component is bound it is moved onto an interface of handles and services that imports none of them, and the components that exist only to show cells are retired ([09](09-client-and-rendering.md)). |
 | `runtime/shell`, `runtime/lib-shell`, `runtime/navigation` | Kept as the application around the engine. The shell loads the WebAssembly build, signs gesture evidence, and draws confirmation surfaces ([09](09-client-and-rendering.md)). Its views import the replaced packages today and are moved onto the browser host. |
-| `base/identity`: principals, keys, signatures | Kept as the format. The core verifies the same signatures. |
+| `base/identity`: principals, keys, signatures | Kept as the one identity library, for ML-DSA-65 principals alone. The core verifies with it from Rust, and delegations are specified in [22](22-identity-and-delegation.md). |
 | Language-model, blob, and connector services | Kept, and reached as connectors ([10](10-effects-and-agents.md)) |
-| `runtime/cli`, `runtime/fuse`, `runtime/state-inspector` | Kept as surfaces, and pointed at the new protocol ([13](13-lifecycle-and-migration.md)) |
+| `runtime/cli`, `runtime/fuse`, `runtime/state-inspector` | Kept as surfaces, and pointed at the new protocol. The command line is a binary of its own (D35) ([13](13-lifecycle-and-migration.md), [17](17-connection-and-compatibility.md) to [20](20-invocation-and-outcomes.md)). [24](24-surfaces.md) lists what each needs. |
+| `runtime/cf-harness`: the agent harness | Kept as a surface: a client with its own key that acts for a person ([10](10-effects-and-agents.md), [22](22-identity-and-delegation.md)) |
+| Access-control lists, invitations, and the routes that serve them | Replaced by the member relation and the space instance ([21](21-spaces-and-membership.md), [23](23-sharing-and-invitations.md)) |
 
 ## Modules
 
@@ -77,13 +79,31 @@ knowledge a review needs.
 | [14 Verification](14-verification.md) | The tests that define what correct means, the rules every test follows, and the catalog of each module's tests | Testing and continuous integration |
 | [15 Search](15-search.md) | Full-text search ranked by relevance, nearest neighbors among embedding vectors, their indexes in SQLite through FTS5 and sqlite-vec, and embeddings | Search ranking, SQLite, and the embedding services |
 | [16 Chat extensions: a conformance workload](16-chat-extensions-workload.md) | One workload in full: a chat that holds message kinds and reaction kinds its source does not name, with the scenarios and the counts a run must pass | Pattern authors, and anyone checking that the design composes |
+| [17 Connection and compatibility](17-connection-and-compatibility.md) | The server description, features, opening, renewing, and ending a session, client builds and assets, what a client may keep | Protocol evolution and operating a deployment through an upgrade |
+| [18 Addresses](18-addresses.md) | The written form that names a deployment, a space, an instance, an export, a row, or a field, its one encoding, and resolution | The command line and links between products |
+| [19 Interface and reads](19-interface-and-reads.md) | Describing an instance, reading once, following a view from a client with no plan, and what each reveals | Tools, the agent harness, and CFC's rules on metadata |
+| [20 Invocation and outcomes](20-invocation-and-outcomes.md) | What a caller of a verb sends, the states of an event, the parts of an outcome, finding an outcome again | The command line, the agent harness, and services that call verbs |
+| [21 Spaces and membership](21-spaces-and-membership.md) | Creating a space, roles, what "the owner" means, the space instance, the end of a space | Access control and the products that create spaces |
+| [22 Identity and delegation](22-identity-and-delegation.md) | Principals, devices, profiles, agents, delegations, which principal a delegated session acts as, revocation | The identity package and capability delegation |
+| [23 Sharing and invitations](23-sharing-and-invitations.md) | Invitations, redemption, sending into a space without reading it, and what a product builds from them | The products that share spaces between people |
+| [24 Surfaces](24-surfaces.md) | A coverage matrix: what the command line, the mount, the inspector, the shell, the agent harness, CFS, and the Weavers each need, and which requirement serves it | Whoever owns one of those surfaces |
 
 Dependencies run in one direction. 02 and 03 depend on 05. 04 depends on 03.
 06, 07, and 08 depend on 04 and 05. 09 to 12 depend on 06 to 08. 15 depends
 on 06 to 08 and 10. 13 depends on all of them. 01 and 14 state what every
 module is held to. 16 states no requirement and exercises 02 to 09.
 
-Two documents sit beside the specification:
+17 to 23 specify the engine as something other programs connect to. 17
+depends on 09 and 11. 18 depends on 05 and 17. 19 and 20 depend on 03, 08,
+09, and 18. 21 depends on 06, 08, and 20. 22 depends on 11, 12, and 21. 23
+depends on 21 and 22. 13 depends on these as well. 24 states no requirement
+and maps each surface's needs onto 09 to 23.
+
+These documents sit beside the specification:
+
+- [The decision register](decisions.md) lists what the owner has ruled,
+  what this specification proposes, what is left for the owner to
+  decide, and which rulings the CFC specification has to make.
 
 - [The implementation plan](../../plans/compiled-row-runtime/README.md) orders
   the work into milestones and work packages that an agent with subagents can
@@ -95,6 +115,11 @@ Two documents sit beside the specification:
 - [Ledger D](../../history/development/2026-12-10-compiled-row-runtime-specification-review/ledger-d-specification-review.md)
   records the findings of two reviews of this specification, which the
   failure tables cite in the same way.
+- [Ledger
+  E](../../history/development/2026-12-12-compiled-row-runtime-replacement-contracts/ledger-e-replacement-contracts.md)
+  records what the runtime being replaced, its tools, and the products around it
+  do that modules 17 to 24 and the administration section of module 13 had to
+  cover.
 
 ## Decisions
 
@@ -125,6 +150,22 @@ open to review.
 | D19 | The deployment moves to this engine once, with every space at the same time. Data is carried for a few kinds of pattern the owner chooses, on a best effort, by a tool that is an ordinary client. Nothing in the design exists for the move, and the deployment does not move back. | Ruled |
 | D20 | All instances of a pattern in a space run one version of its plan and are upgraded together. | Ruled |
 | D21 | Full-text search ranked by relevance, and nearest-neighbor search among embedding vectors, are part of the engine. Both are kept in the space's SQLite file, through FTS5 and the sqlite-vec extension compiled into the core, and both return exactly what their plain JavaScript definitions return. | Ruled |
+| D22 | A client and a server decide whether they can work together by named features, and by the format and execution profile a plan states. No protocol version number is compared, and a deployment retires a client by requiring a feature. | Proposed |
+| D23 | Every tool, agent, and service is a client of the one protocol a browser uses. A client with no core is sent rows and no plans. There is no second path to read or to write, and no message writes a field by its address. | Proposed |
+| D24 | An address is one written form with one reader and one writer in each language. It designates and grants nothing. Its authority locates a space and is no part of any identity. No address of the runtime this replaces resolves. | Proposed |
+| D25 | A client finds things through what patterns export and through a space instance with a fixed interface. The server has no interface for queries a client composes, and no listing of spaces. | Proposed |
+| D26 | A space is created by a genesis its creator signs. Its members are a relation in the monotone plane, its owners are equal and at least one, "the owner" in every module means any of them, and it is administered by verbs of its space instance. No principal has a role by configuration. | Proposed |
+| D27 | A device represents its person, and its session acts as the person. An agent or a service acts for a principal under a delegation that narrows the issuer's access (D33). A profile acts as itself through its person. | Proposed |
+| D28 | The engine's primitives for sharing are a role, a grant, a delegation, an invitation, and a role that sends without reading. Offers, inboxes, rosters, lists of spaces, and meeting rooms are protocols of products, and the engine names no product. | Proposed |
+| D29 | A save may carry a condition on the revision of the lineage it changes, tested at commit. It is separate from the claim about the compiled plan's hash. | Proposed |
+| D30 | Every principal and every space is the identifier of an ML-DSA-65 key. The engine accepts no identifier, signature, or binding of an Ed25519 key. | Ruled |
+| D31 | The transition carries a principal as the identifier of its bound ML-DSA-65 key and gives a carried profile a new key. It makes carried spaces as an ordinary client, and a home space is created by its person. | Proposed |
+| D32 | A pattern declares that a verb admits senders by wrapping its handler's event type in `AdmitsSender`. The compiler writes the requirement into the plan's interface, and the server reserves no name among a pattern's exports. | Ruled |
+| D33 | A session that acts for a principal runs its events as that principal, with that principal's integrity, and records the delegate with each event. An agent as the acting principal of its own events is a later step. | Ruled |
+| D34 | A pattern test is a module in the pattern language that the pattern compiler compiles and the command line runs in its own process: steps that send to verbs, read exports, and activate rendered controls, with no server process, no browser, and no JavaScript engine. Tests in a browser are the repository's tests of the engine client and the shell. | Ruled |
+| D35 | The command line is a binary in Rust on a client library in Rust, separate from the command line of the runtime this engine replaces, and takes its name at the cutover. The agent harness, the mount, and the shell keep the TypeScript row client. | Proposed |
+| D36 | One connection carries several sessions, each opened by its own proof and each one principal, so a client acts as a person and as the person's profiles on one connection. | Proposed |
+| D37 | A person may let a profile read as the person, by a delegation from the person to the profile. What is read keeps the person's label, and nothing is written as the person. It holds in every deployment, and a scope finer than a delegation's scope states is left open. | Ruled |
 
 ## Conventions
 
@@ -137,7 +178,9 @@ open to review.
 - **Evidence** is cited by ledger entry, as `B-076` or `C-012`. The ledgers
   are part of the lessons record: `A` holds what the prototype's own
   documents say, `B` what its reviewers found, and `C` what a further review
-  measured. `D` holds what reviewers of this specification found. A
+  measured. `D` holds what reviewers of this specification found, and `E`
+  what the runtime being replaced and its clients do that this
+  specification had to cover. A
   module's table of failure modes says, for each failure, which
   requirement prevents it, which test finds it, and which entries show it
   happening.

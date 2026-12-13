@@ -160,7 +160,7 @@ of the specification is named neither by a work package nor here.
   packages before then, and each stays out of production's reach. A
   binding for an existing component ([M8](m8-client.md)) changes the
   component only where today's renderer sees no difference. An adapter in a
-  tool ([M11](m11-lifecycle-and-rewrite.md)) is a new module that the tool
+  tool ([the contracts lane](contracts-lane.md)) is a new module that the tool
   selects only when it connects to a server of this engine. A rewritten
   pattern (M11) is a new file in a root that today's checks skip, and the
   original stays the one today's runtime loads.

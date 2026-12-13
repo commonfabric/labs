@@ -202,6 +202,7 @@ M8.9 needs M8.3 and M8.4. M8.10 needs M8.2 to M8.6 and M8.9. M8.11 needs
   every condition with both settings off and with both on (T-VERIFY-5).
 - M8.9 is merged with T-CLIENT-21 passing, and the shared-text targets
   hold with five people typing.
+- M8.11 is merged with T-CLIENT-22 passing.
 - The three end-to-end rows of
   [the mixed-kind targets](../../specs/compiled-row-runtime/01-targets-and-measurement.md#mixed-kind-targets)
   hold in browsers on the mixed list and the mixed board. These two run

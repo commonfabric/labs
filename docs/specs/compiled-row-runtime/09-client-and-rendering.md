@@ -103,7 +103,9 @@ against the registered components (T-CLIENT-1).
 
 The transport and the session are [Server host](11-server-host.md)'s. This
 section fixes what a client and a server say to each other once a session is
-open.
+open. Every message is framed with its kind, its length, and tagged fields
+that a reader can skip
+([CONN-6](17-connection-and-compatibility.md#features)).
 
 | Message | Direction | Carries |
 | --- | --- | --- |
@@ -119,6 +121,19 @@ open.
 | `saved` | Server to client | The response to a `save`: the diagnostics, and where the compile reported no error, the hash of each plan, the lock as the compile changed it, and the outcome of the event that installed them |
 | `source` | Client to server | A request identifier, the space, and the hash of a plan |
 | `bundle` | Server to client | The response to a `source`: the plan's source record, its bundle, and its debug section, or a statement that the plan has none |
+| `challenge`, `open`, `welcome`, `refused`, `renew`, `renewed`, `closing` | Both | Opening, keeping, and ending a session ([Connection and compatibility](17-connection-and-compatibility.md#opening-a-session)) |
+| `resolve`, `resolved` | Client to server, and back | A canonical address, and what it designates ([ADDR-14](18-addresses.md#resolution)) |
+| `describe`, `described` | Client to server, and back | An instance, and its interface ([READ-4](19-interface-and-reads.md#describing)) |
+| `outcome`, `settled` | Client to server, and back | A client event identifier and its target, and the event's recorded outcome or its state ([CALL-18](20-invocation-and-outcomes.md#finding-an-outcome-again)) |
+| `review`, `nonce` | Client to server, and back | A space and a reviewed verb of its space instance, and a nonce for evidence of a gesture ([SPACE-25](21-spaces-and-membership.md#the-space-instance)) |
+| `create`, `created` | Client to server, and back | A genesis, and the space it made ([SPACE-5](21-spaces-and-membership.md#what-a-space-is)) |
+
+A `subscribe` may also carry the flag `once`
+([READ-10](19-interface-and-reads.md#reading)), a projection (READ-11),
+and a branch ([LIFE-70](13-lifecycle-and-migration.md#administration)). A
+`save` may also carry a client event identifier, a condition, the flag
+`check`, and a branch (LIFE-64 to LIFE-70), and `saved` and `bundle` state
+the lineage's revision (LIFE-63). An `event` may name a branch.
 
 - **CLIENT-14.** Server messages to one session carry consecutive sequence
   numbers. The client applies each exactly once and in order. It drops a
@@ -170,14 +185,15 @@ open.
   diagnostics of the `saved` message at their locations. A `save` can be
   answered `busy`, as SERVER-53 states, and the client sends it again
   after the stated time.
-- **CLIENT-88.** A `subscribe` that names a space and no instance is a
-  subscription to the view of the space's root instance (DATA-89), and
-  it is refused as one to an unknown instance is where the space has no
-  root. The shell draws no profile, no chooser, and no list of what a
-  home offers. Each of those is a view of a pattern, shown where a
-  pattern's view places it.
+- **CLIENT-88.** A shell that is given a space's address and nothing
+  more shows the view of `~root` (ADDR-9, READ-2), which designates
+  nothing where the space has no root. The shell draws no profile, no
+  chooser, and no list of what a home offers. Each of those is a view
+  of a pattern, shown where a pattern's view places it.
 
-An event ends in one of five outcomes, and the client acts on each:
+An event ends in one of five outcomes, and the client acts on each.
+[Invocation and outcomes](20-invocation-and-outcomes.md#what-an-outcome-holds)
+states what a committed outcome and a refusal carry:
 
 | Outcome | Sent when | What the client does |
 | --- | --- | --- |
@@ -185,7 +201,7 @@ An event ends in one of five outcomes, and the client acts on each:
 | Refused | A handler, a label check, or an earlier refusal in its dependencies stopped it | Removes the pending event and its dependents and shows the reason (CLIENT-48) |
 | `fault` | The core faulted on the event, as [Server host](11-server-host.md#faults) describes. The outcome names no cause. | As for a refusal, with a reason that says only that the action failed. It does not send the event again. |
 | `busy` | The space's queue is full, or the principal is over the bound of LABEL-59. The outcome says when to retry. | Keeps the pending event and its prediction, and sends it again as CLIENT-24 describes |
-| `plan-changed` | The space moved to a new plan and the handler no longer admits the event, as [Lifecycle and migration](13-lifecycle-and-migration.md) describes | Removes the pending event and its dependents, and loads the new plan as CLIENT-26 describes |
+| `plan-changed` | The space moved to a new plan and the verb no longer accepts the event's arguments, as [Lifecycle and migration](13-lifecycle-and-migration.md) describes | Removes the pending event and its dependents, and loads the new plan as CLIENT-26 describes |
 
 - **CLIENT-24.** After a `busy` outcome the client waits the stated time and
   sends that event again, and after it every later event it had sent to the
@@ -292,9 +308,8 @@ instance of the sub-pattern's template per item.
   relation by that identity and is never kept in the element.
 - **CLIENT-38.** State follows the row through a reorder, through leaving and
   entering the window, and through a remount.
-- **CLIENT-39.** An event from an item names the handler and the owning row.
-  Two items of one list that bind the same handler send events for
-  different rows.
+- **CLIENT-39.** An event from an item names the verb and the owning row. Two
+  items of one list that bind the same verb send events for different rows.
 - **CLIENT-40.** A session draft of an item is a row in the session
   partition, keyed by the site and the owning row. A trusted action's
   bindings in an item belong to that item's row.
@@ -519,13 +534,13 @@ it. This is the one case in which a rendered tree is stored. Verifying by
 recomputing the disclosure set is a row in
 [Rulings needed](08-labels-and-policy.md#rulings-needed).
 
-- **CLIENT-65.** Evidence of a gesture is produced by the shell's own
-  surface, outside every pattern's elements, and is signed with the session
-  principal's key. The signature covers the plan hash, the template hash, the
-  action node, the session's handles for the instance and the owning row
-  the action belongs to, the positions the surface was drawn at, the digest
-  of the disclosed values, the values the person entered, a nonce the
-  server issued, and the time of the gesture.
+- **CLIENT-65.** Evidence of a gesture is produced by the shell's own surface,
+  outside every pattern's elements, and is signed with the session's signing key
+  ([IDENT-4](22-identity-and-delegation.md#principals)). The signature covers
+  the plan hash, the template hash, the action node, the session's handles for
+  the instance and the owning row the action belongs to, the positions the
+  surface was drawn at, the digest of the disclosed values, the values the
+  person entered, a nonce the server issued, and the time of the gesture.
 - **CLIENT-80.** When the server issues a nonce for a review, it records
   with the nonce the instance, the owning row, the template hash, the
   action node, and the positions of the review. When it verifies evidence
@@ -710,8 +725,9 @@ process, with the registered `cf-*` components.
   view is open. The rows leave the screen, the core's memory, and the host's
   caches.
 - **T-CLIENT-12. Trusted actions.** Each of these is refused: evidence built
-  by hand, evidence signed by another principal's key, no evidence, evidence
-  whose arguments are bound to a row other than the one disclosed, positions
+  by hand, evidence signed by a key that is not the session's signing key,
+  no evidence, evidence whose arguments are bound to a row other than the
+  one disclosed, positions
   later than the current ones, a nonce used a second time after a server
   restart, and a required further proof with no verifier. A request that
   carries values for bound arguments does not change what the handler
@@ -808,8 +824,8 @@ owner has ruled: verifying a trusted action by recomputing its disclosure
 set, release on a frame tick to cleared viewers, delivering a person's
 gestures without a cap per pattern, guest frames as opaque functions, a
 label check performed by the kernel in the browser on a value computed from
-session-scope rows, and gesture evidence signed with the session
-principal's key by the shell. The last is evidence at the assurance of the
+session-scope rows, and gesture evidence signed with the session's
+signing key by the shell. The last is evidence at the assurance of the
 client shell and the session's key, and the server never mints it.
 
 One further item is open. It is also in that table:

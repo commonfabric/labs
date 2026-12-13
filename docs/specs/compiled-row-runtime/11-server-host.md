@@ -101,9 +101,11 @@ whole life.
   No field of any message selects a principal. A message that names another
   principal in its body is run as the session's principal or refused.
 - **SERVER-15.** A session that acts for another principal presents a
-  delegation that the existing identity package verifies. The server checks
-  it when the session opens and again at each use of the authority it
-  conveys, so a revoked delegation stops working without a reconnect.
+  chain of delegations, which the identity library verifies
+  ([Identity and delegation](22-identity-and-delegation.md#a-delegation)).
+  The server checks it when the session opens and again at each use of the
+  authority it conveys, so a revoked delegation stops working without a
+  reconnect.
 - **SERVER-16.** The host gives each event its time, from one clock, when the
   event is admitted, coarsened to one second. Within a space an event's time
   is never earlier than its predecessor's. No constant and no time of
@@ -203,12 +205,12 @@ what the server's own process relies on.
   diagnostics to the session that sent the bundle and to no other, and it
   passes a plan to `install_plan` as it passes any plan.
 - **SERVER-56.** The host knows of a root instance, a home space, and a
-  wish what this specification says and nothing more. When a principal's
-  first session opens, the host creates the principal's home space and
-  designates as its root an instance of the plan that the deployment's
-  configuration names for new home spaces. It names no export, reads
-  none, and holds no code for a profile or for any other thing a home
-  offers (SERVER-6).
+  wish what this specification says and nothing more. It creates no home
+  space and makes no root instance: a person's client sends `create`
+  with a genesis that names the root lineage (SPACE-4, SPACE-5), and an
+  owner makes the root (LIFE-69). The host names no export, reads none,
+  and holds no code for a profile or for any other thing a home offers
+  (SERVER-6).
 
 ### The directory
 
@@ -415,10 +417,11 @@ relies on are taken outside the code they measure:
   messages are present and keep their identifiers.
 - **T-SERVER-11. No application names.** The check of SERVER-6 fails when a
   pattern's relation name, or the name of an export that a pattern
-  wishes for, is added to a host source file. A deployment whose
-  configuration names another plan for new home spaces gives a new
-  principal a home with that plan as its root, with no host source
-  changed.
+  wishes for, is added to a host source file. Two home spaces whose
+  geneses name different root lineages are both served, and a wish
+  reads each one's root, with no host source and no configuration
+  changed. A session of a person who has created no home space creates
+  none.
 - **T-SERVER-12. Setup.** A seed whose third handler is refused makes the
   setup tool exit with an error that names the event.
 - **T-SERVER-13. Reachability.** For each entry point and each message kind
@@ -486,12 +489,15 @@ relies on are taken outside the code they measure:
 - **The transport between servers** uses this framing over a mutually
   authenticated connection. Whether that connection is TCP with TLS or QUIC
   is not decided.
-- **Which server holds a space.** SERVER-43 assumes something outside this
-  module routes a space to its one server. Moving a space between servers is
-  not specified.
-- **Delegation.** SERVER-15 relies on the delegation form the existing
-  identity package verifies. Whether an agent acting for a person uses that
-  form or a session of its own principal is a product decision.
+- **Which server holds a space.** An address names the deployment that
+  holds a space ([ADDR-3](18-addresses.md#the-authority)), and a
+  deployment routes inside itself
+  ([CONN-12](17-connection-and-compatibility.md#opening-a-session)).
+  Moving a space between deployments is not specified.
+- **Services that are not about a space.** D15 leaves them where they
+  are. Which of them the deployment serves at its first release, and under
+  which credential, is a question of
+  [the decision register](decisions.md#open-owner-questions).
 - **The numbers.** The batch caps, the queue bound, the hop bound, the idle
   time, and the per-principal rate are configuration with no chosen
   defaults yet.

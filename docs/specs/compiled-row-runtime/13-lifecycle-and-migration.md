@@ -280,6 +280,42 @@ archive.
   reference between two carried entities becomes a reference to the new
   identifier. A reference to something that was not carried is left out
   and reported.
+- **LIFE-76.** A principal is carried as an ML-DSA-65 principal
+  ([IDENT-23](22-identity-and-delegation.md#principals)) or not at all. The
+  tool reads, from the record that decides it in the runtime this engine
+  replaces, the binding of each Ed25519 principal, and writes the identifier
+  of the bound ML-DSA-65 key wherever a carried member entry, label, or
+  user-scope value named that principal. A principal with no binding is not
+  carried: what names it is left out and reported. A profile, whose key no
+  one holds, is carried with a key the tool makes for it: the tool verifies
+  the profile's earlier root statement, signs a control statement
+  ([IDENT-11](22-identity-and-delegation.md#representing-a-principal)) to
+  the person that statement named, as carried, and discards the key. The
+  report holds the map from each earlier identifier to its new one, for a
+  product that keeps principals outside a space. The engine reads no binding
+  and no earlier statement at any time.
+- **LIFE-77.** The tool makes a carried space as any client does (LIFE-28).
+  For each one it makes a key, signs a genesis that names the transition
+  principal as first owner, and sends `create`
+  ([SPACE-5](21-spaces-and-membership.md#what-a-space-is)), so the space has
+  a new identifier (LIFE-31). As owner it saves the rewritten patterns and
+  calls their verbs. It then sends a `grant` for each carried member, with
+  the principals of LIFE-76, and `leave`. The evidence for those grants is
+  of the kind `terminal`
+  ([SPACE-25](21-spaces-and-membership.md#the-space-instance)): the tool
+  shows the operator the member lists it carries, and on the operator's
+  confirmation at its prompt it signs one evidence for each `grant`, each
+  with its own nonce. A space whose source holds no member list, or whose
+  carried members hold no owner, is not carried. A home space is not
+  carried, because only its person can sign its genesis: each person creates
+  theirs after this engine opens. The tool writes the addresses of the
+  carried spaces each person is a member of as rows of a space it makes for
+  that purpose, each row readable by its person, and a product reads them
+  from there. That space's pattern is part of the tool and is the one
+  pattern that exists for the transition. No product pattern gets a verb for
+  it. When the tool has finished, the transition principal holds a role in
+  that one space and in no other, and the operator keeps its key for as long
+  as that space is kept.
 - **LIFE-32.** A value becomes a reference only where the carry map says
   the field is one. A value that merely has the shape of a reference is
   carried as data.
@@ -296,12 +332,16 @@ archive.
   carry map names, for each label class of source document it accepts, the
   verb and the destination. A source document with no label, or with a
   label class the carry map does not name, is not carried.
-- **LIFE-35.** What was carried is checked against the source. For each
-  kind on the carry list and a stated set of viewers, the fields of each
-  carried entity, read through today's runtime on the copy, are compared
-  with what the rewritten pattern's views return here. The check never
-  compares the tool's output with itself. Its differences are in the
-  report, and the owner decides whether they are acceptable.
+- **LIFE-35.** What was carried is checked against the source. For each kind
+  on the carry list and a stated set of viewers, the fields of each carried
+  entity, read through today's runtime on the copy, are compared with what
+  the rewritten pattern's views return here. The check never compares the
+  tool's output with itself. Its differences are in the report, and the
+  owner decides whether they are acceptable. The tool holds no person's key.
+  It reads this engine as principals it makes for the check, each granted
+  the role of one carried member for the length of the check and removed
+  before the tool leaves. What a label lets only a named person read is not
+  checked, and the report lists it.
 - **LIFE-36.** The transition runs in this order. Today's runtime stops
   admitting events for every space, runs each event it has admitted to an
   outcome, and syncs. The tool reads copies taken at that position and
@@ -327,8 +367,9 @@ pattern that is rewritten is held to what the original passed.
   rewritten one, or a recorded decision that the behavior is dropped. A
   _parity map_ committed with the rewritten pattern lists each original test
   and its counterpart, and a check fails when an original test has neither.
-- **LIFE-40.** A counterpart is run twice: against the plan with no browser,
-  and through the rendered control in a browser.
+- **LIFE-40.** A counterpart is a pattern test (LIFE-78) that reaches the
+  behavior both ways: by a send to the verb, and by an activation of the
+  rendered control (LIFE-81). Neither starts a browser.
 - **LIFE-41.** Parity covers who may act. A person the original keeps from
   an action is kept from it in the handler and is shown no control for it.
 - **LIFE-42.** A view of the rewritten pattern returns the same rows as the
@@ -367,13 +408,256 @@ and a case that shows it:
   the dictionary, the batch log, events and their outcomes, plans and their
   hashes, each plan's source record and the modules of its bundle,
   instances, bindings, overrides, and the outbox.
-- **LIFE-52.** An address a tool accepts or prints for a row or a field is
-  accepted by the repository's reference parser.
+- **LIFE-52.** An address a tool accepts or prints is an address of
+  [Addresses](18-addresses.md), read and written by the one reader and
+  writer of [ADDR-13](18-addresses.md#one-encoding).
 - **LIFE-53.** These commands exist: check a pattern against the language
   and report each rejected construct; run the census; save a pattern's
-  bundle to a space; fetch the bundle of a plan a space holds; rehearse
-  the transition on copies and print its report; rehearse a plan upgrade
-  and report its changes. Each is described in a live document.
+  bundle to a space; fetch the bundle of a plan a space holds; rehearse the
+  transition on copies and print its report; rehearse a plan upgrade and
+  report its changes; run a pattern's tests (LIFE-78 to LIFE-82). Each is
+  described in a live document.
+
+### Pattern tests
+
+- **LIFE-78.** A _pattern test_ is a module whose name ends in `.test.ts`
+  or `.test.tsx`, kept beside the pattern it tests and written in the
+  pattern language. It applies the pattern with its inputs bound
+  ([LANG-113](02-pattern-language.md)), names the principals that act and
+  the role each holds, and gives a list of steps. The pattern compiler
+  compiles it under the typing rules of every pattern, so a misspelled
+  verb and an event of the wrong type are compile errors. What it
+  compiles to is a _test plan_, which no space holds and no `save`
+  carries. A test file imports patterns and the test functions of the
+  authoring package and nothing else, and it has no input or output of
+  its own, as no pattern has.
+- **LIFE-79.** A step names the principal that makes it and is one of
+  these:
+
+  | Step | What it does |
+  | --- | --- |
+  | Send | Sends an event to a verb and states the outcome: committed, with a predicate over the result, or refused, with the class |
+  | Expect | Reads an exported view or query and states a predicate over its rows |
+  | Activate | Finds a control in the rendered view, sets the fields the step names, and activates it (LIFE-81) |
+  | Wait | Moves the clock forward by a stated time |
+
+  The event of a send, the values of an activation, and each predicate
+  are pure functions in the pattern language over what the step's
+  principal reads from exports at that step, so a step can send the row
+  an earlier step made. Steps run in the order listed, and a test has as
+  many principals as it names. A step does nothing that a session of its
+  principal could not do: it reads a row only through an export and
+  changes one only through a verb (LIFE-73). What a test has to observe,
+  the pattern exports.
+- **LIFE-80.** The command that runs pattern tests runs them in its own
+  process, with no server process, no socket, no browser, and no JavaScript
+  engine. It links the crates the server's binary links, and each step
+  passes the code that a session's message passes: admission by role, the
+  handler, the commit path, and the labels on every read. The server has no
+  message, route, or configuration key that exists for a test. Each test has
+  a space of its own, in a store with the layout a deployment's has, opened
+  in memory, so a run writes no file. Each principal is a key the runner
+  makes. The first one is the owner by the space's genesis, and each other
+  has its role through `grant`. For a reviewed verb, of the space instance
+  or of a pattern, the runner signs the evidence with the test principal's
+  key. This is the one case in which a tool this repository ships produces
+  evidence where no person acted, and the runner does it only with a key it
+  made and only for a store it made. The runner owns the clock: a test
+  starts at a fixed time, and the time moves only by a wait step. A pattern
+  test is an author's test of a pattern and not a test of a requirement of
+  this specification, so [VERIFY-23](14-verification.md) does not apply to
+  it.
+- **LIFE-81.** For an activation, the runner evaluates the view's
+  template for the step's principal with the core, as the engine client
+  does, and gets the tree of view nodes with their bindings. It finds a
+  node by its role and its accessible name and sends the event that the
+  node's binding yields from the values the step set. A control that the
+  principal is not shown is not found, which is how a test states
+  LIFE-41. The runner has no layout, no styles, no focus, and none of a
+  host element's own behavior. No pattern test starts a browser. Tests in
+  a browser are this repository's tests of the engine client and of the
+  shell ([Client and rendering](09-client-and-rendering.md#tests)), and a
+  pattern's author writes none: what a pattern test cannot find is a
+  defect of the engine client or of layout.
+- **LIFE-82.** The command prints, for each test, whether it passed. For a
+  test that failed it prints the step as the file writes it, with its line,
+  and what its principal was sent. For an expectation stated as a value it
+  prints each row that differs, field by field, with what was stated beside
+  what was read. For a predicate it prints the predicate's source text and
+  the rows it was given. For a send it prints the outcome with its class.
+  For a `fault` it prints the cause, which the runner holds because it ran
+  the handler. The command has a form of output that a program reads, and
+  its exit status tells a failed test from a test file that did not compile.
+  A run takes a seed and prints it. The seed decides the keys of the
+  principals and every random value, and two runs with one seed write the
+  same batch log. An option writes each test's store to a directory and
+  prints the path, and the inspector opens the files there (LIFE-50).
+- **LIFE-83.** A test file is written with these functions of the
+  authoring package and no others:
+
+  | Written | States |
+  | --- | --- |
+  | `test(name, fn)` | One test. `fn` is given the functions that make principals, applies the pattern, and returns the list of steps |
+  | `owner(name)`, `writer(name)`, `reader(name)`, `sender(name)`, `stranger(name)` | A principal and the role it holds in the test's space. A stranger holds none |
+  | `p.sends(verb, event)` | A send that commits. `.returns(expected)` states its result, and `.refused(reason)` states a refusal in its place |
+  | `p.sees(export, expected)` | An expectation over a view or a query, with `.given(parameters)` for a query |
+  | `p.fills(control, value)`, `p.presses(control)` | An activation: the first sets a field as typing does, and the second activates a control |
+  | `p.lacks(control)` | That the principal is shown no such control |
+  | `wait(duration)` | A wait |
+  | `button(name)`, `field(name)`, `control(role, name)` | A control by its role and accessible name, in the rendered view of the instance the test applied, or of the instance given as a last argument |
+
+  An expected row states the fields it compares, and its other fields are
+  not compared. A list states every row in order, and `including(rows)`
+  states rows that have to be among them. A function in place of a value
+  is a predicate, for what a value cannot state. Where an event or an
+  expected value depends on what the principal reads at that step, it is
+  a function of `read`. A step has no name. A file exports as many tests
+  as it states, and each runs alone.
+
+  ```text
+  import {
+    button, field, test, wait,
+  } from "@commonfabric/pattern-language/test";
+  import Tasting from "./main.tsx";
+
+  export const countedOnce = test("a vote is counted once", (t) => {
+    const ada = t.owner("ada");
+    const ben = t.writer("ben");
+    const tasting = Tasting({ title: "Autumn flavors" });
+
+    return [
+      ada.fills(field("New flavor"), "plum"),
+      ada.presses(button("Add flavor")),
+      ben.lacks(button("Add flavor")),
+      ben.sends(tasting.vote, ({ read }) => ({
+        flavor: read(tasting.flavors)[0],
+      })),
+      ben.sends(tasting.vote, { flavor: "fig" }).refused("handler"),
+      ada.sees(tasting.tally, [{ name: "plum", votes: 1 }]),
+      wait({ hours: 25 }),
+      ben.sends(tasting.close, {}).refused("policy"),
+    ];
+  });
+  ```
+
+  When the tally holds two votes, the run prints the `sees` step with its
+  line, the row `plum`, and `votes: stated 1, read 2`.
+
+### Administration
+
+A pattern's source is edited by people and by agents, often by several at
+once, and every edit reaches a space as a `save`. The operations around a
+save (finding what a space runs, making an instance, trying an upgrade,
+going back) are verbs and views of the space instance
+([SPACE-16](21-spaces-and-membership.md#the-space-instance)), so each has
+an outcome, a retry key, and a place in the batch log
+([Invocation and outcomes](20-invocation-and-outcomes.md)).
+
+- **LIFE-63.** A space keeps, for each lineage it holds, a _revision_: a
+  count that the installing event raises by one each time it installs
+  anything for the lineage. A first install, a plan upgrade, a
+  recompilation (LIFE-61), and a save that replaces only the bundle and
+  the source record (LIFE-56) each raise it. `saved` and `bundle` state
+  the lineage's revision with the plan's hash and the bundle's identity.
+- **LIFE-64.** A `save` may carry a _condition_: the revision of the
+  lineage that the editor read before it made its change, or the
+  statement that the space holds no plan of the lineage. The installing
+  event tests the condition when it commits. Where the lineage's
+  revision differs, the event is refused with class `guard`, installs
+  nothing, and tells an owner the present revision. A save with no
+  condition installs over whatever the space holds.
+- **LIFE-65.** The condition and the claim of LIFE-54 are two checks, and
+  a save may carry either, both, or neither:
+
+  | | The claim (LIFE-54) | The condition (LIFE-64) |
+  | --- | --- | --- |
+  | What the client states | The hash of the plan it expects the compile to give | The revision it read from the space |
+  | What it is compared with | The plan the server compiled from this bundle | What the space holds when the event commits |
+  | What a mismatch means | The client's compiler and the server's differ, or the bundle changed on the way | Someone else saved after the editor read |
+  | When it is tested | After the compile, before any event | At commit, in the installing event's transaction |
+  | Sees a change of a comment only | No. The plan hash is equal | Yes. The revision was raised |
+
+- **LIFE-66.** A `save` carries a client event identifier, and the
+  installing event is the event of that identifier
+  ([CALL-8](20-invocation-and-outcomes.md#the-states-of-an-event)). A save
+  sent again returns the recorded `saved` and compiles nothing. A client
+  that lost the response to a save never installs twice and never needs
+  the condition to protect a retry.
+- **LIFE-67.** A `save` with the flag `check` compiles, compares the
+  result with what the space runs (LIFE-10), tests the condition, and
+  returns the diagnostics, the list of changes, and whether an install
+  would be refused and why. It admits no event and writes nothing. It is
+  admitted from whoever a save is admitted from.
+- **LIFE-68.** The space instance exports these views, readable by an
+  owner:
+
+  | View | Rows |
+  | --- | --- |
+  | `lineages` | Each lineage the space holds: its identifier, the hash of the plan it runs, its revision, whether it has a bundle, the bundle's identity, and its succession (LIFE-62) |
+  | `instances` | Each instance: its identifier, its lineage, the row that owns it where one does, the principal that made it, and the position it was made at |
+  | `branches` | Each branch: its identifier, the position it was made from, and the principal that made it |
+  | `history` | Each durable position within the retention of the batch log, with the time of its batch and nothing else |
+
+- **LIFE-69.** The space instance exports these verbs:
+
+  | Verb | Arguments | Admitted from | Effect |
+  | --- | --- | --- | --- |
+  | `instantiate` | A lineage the space holds, the bindings of its inputs, and whether it is the root | A `writer`. An owner where it is the root | Makes an instance that no row owns, by the write of [DATA-72](05-data-model.md). The root is made once, for the lineage the genesis names |
+  | `bind` | An instance, an input, and a value or a reference | The principal that made the instance, or an owner | Sets the binding and records who bound it |
+  | `remove` | An instance | The principal that made it, or an owner | Removes the instance as [Removal](05-data-model.md#removal) specifies |
+  | `forget` | A lineage | An owner | Removes the plans and bundles of a lineage that has no instance. Refused where one exists |
+  | `branch` | A position | An owner | Makes a branch (LIFE-21) and returns its identifier |
+  | `merge`, `discard` | A branch | An owner | Replays the branch (LIFE-23), or drops it |
+  | `undo` | A client event identifier | The principal that sent the event, or an owner | Undoes it (LIFE-18) |
+  | `recover` | A position | An owner, as a reviewed action | The recovery of LIFE-24 |
+
+  `recover`, like the reviewed actions of
+  [SPACE-18](21-spaces-and-membership.md#the-space-instance), needs
+  evidence of a person's gesture, so no session that acts for another
+  principal runs it.
+- **LIFE-70.** A `subscribe`, an `event`, a `save`, a `describe`, and a
+  `resolve` may name a branch of the space they name. The principal's
+  role is its role in the space. A read on a branch is the read of
+  LIFE-21, and an event sent to a branch is recorded in the branch's log
+  and sends no effect. A rehearsal of an upgrade (LIFE-16) is a `save`
+  that names a branch.
+- **LIFE-71.** Each space upgrades a lineage by its own event (LIFE-15). A
+  tool that upgrades one lineage in many spaces sends one `save` to each,
+  each with its condition, and reports each outcome. No operation
+  upgrades two spaces together, and a refused upgrade in one space
+  changes no other. A fork is the copy of LIFE-57: it starts a lineage,
+  runs beside the original where both are in one space, and no instance
+  moves from one lineage to the other.
+- **LIFE-72.** A space may hold a lineage with no instance: a pattern that
+  was saved and not yet used. An owner reads its bundle with `source`,
+  whether or not any subscription carries the plan. This adds the owner
+  to those [LABEL-96](08-labels-and-policy.md) admits, and is a row of
+  [Rulings needed](08-labels-and-policy.md#rulings-needed).
+- **LIFE-73.** No message writes a field by its address. A tool changes a
+  row only through a verb that a pattern or the space instance exports.
+  A tool that presents writes through another interface, such as files,
+  reports success only after a committed outcome and reports a refusal
+  or a fault as a failure of that operation.
+- **LIFE-74.** The inspector also shows the member relation and its
+  changes, invitations and redemptions, names, recorded delegations and
+  revocations, each lineage's revision, and branches. It reads a file
+  that the operator's backup produced
+  ([SERVER-46](11-server-host.md#configuration-deployment-and-backup)).
+  The server serves no route that returns a space's file or its tables.
+- **LIFE-75.** Beside the commands of LIFE-53, the command line has one
+  command for each message and each verb of the space instance that a person
+  or an agent uses: resolve, describe, read, follow, call, find an outcome,
+  create a space, list and change members, issue, withdraw, and redeem an
+  invitation, issue, list, and revoke a delegation, bind and release a name,
+  save with a condition and with `check`, list lineages and instances,
+  instantiate, bind, remove, and forget, branch, merge, discard, undo, and
+  recover. Each prints canonical addresses
+  ([ADDR-13](18-addresses.md#one-encoding)), has a form of output that a
+  program reads, and exits with a status that tells a committed outcome, a
+  refusal by class, an undisclosed outcome, and an unsettled event apart.
+  `save` and its `check` take the path of a pattern's entry file and build
+  the bundle from the files that entry imports, and `check` prints each
+  diagnostic of the compile.
 
 ## Failure modes this design rules out
 
@@ -388,6 +672,8 @@ and a case that shows it:
 | An importer and the live handlers produce different rows from the same events | LIFE-28: there is no importer, and the tool calls the handlers | T-LIFE-7 | B-137 |
 | An import leaves a sequence where the next value collides with an imported one | LIFE-28, LIFE-31, and system-minted identity (D5) | T-LIFE-7 | B-138, A-023 |
 | A value shaped like a capability is imported as one | LIFE-32 | T-LIFE-6 | B-139 |
+| Principals are carried under keys of the earlier kind, so the engine has to accept those keys and their bindings for as long as it runs | LIFE-76 | T-LIFE-23 | E-065 |
+| A carried space is created or given its members by a path only the transition has, which then stays in the server | LIFE-77 | T-LIFE-23 | E-054 |
 | A label comparison with no baseline accepts a downgrade | LIFE-34 | T-LIFE-6 | B-140 |
 | A bridge emits an address the old reference parser refuses | LIFE-26: there is no bridge. LIFE-52 | T-LIFE-11 | B-141 |
 | A fingerprint maps two different values to one | LIFE-33 | T-LIFE-6 | B-142 |
@@ -402,6 +688,16 @@ and a case that shows it:
 | A raised integrity floor trusts old rows without checking them | The schema-change table, LIFE-24 | T-LIFE-2, T-LIFE-8 | A-054 |
 | A migration stalls live events | LIFE-8 | T-LIFE-3 | A-063, A-194 |
 | An undo restores integrity that belonged to an earlier value | LIFE-19 | T-LIFE-8 | A-190 |
+| Two editors read one source, and the second save silently replaces the first | LIFE-63, LIFE-64 | T-LIFE-16 | E-081 |
+| A condition by plan hash misses a concurrent change of a comment, and the first editor's text is lost | LIFE-63, LIFE-65 | T-LIFE-16 | E-081 |
+| A save sent again after a lost response installs twice, or is refused by its own condition | LIFE-66 | T-LIFE-17 | E-081 |
+| A check of an upgrade writes to the space, or makes the server compute values it then stores | LIFE-67 | T-LIFE-18 | E-042 |
+| An agent that may save a pattern also rewinds the space | LIFE-69, IDENT-15 | T-LIFE-19 | E-064 |
+| Instances made by a tool or an agent cannot be listed or removed | LIFE-68, LIFE-69 | T-LIFE-19 | E-083 |
+| A saved pattern with no instance has a bundle nobody may read | LIFE-72 | T-LIFE-20 | E-084 |
+| A tool writes a value directly, outside any handler, or reports success before the write committed | LIFE-73 | T-LIFE-21 | E-031, E-093 |
+| The inspector fetches a space's file from a route that checks a list and not the space's members | LIFE-74 | T-LIFE-21 | E-094 |
+| A restore of one pattern's earlier version, or a view of the space at an earlier step, has no protocol and is done by a tool reading the store | LIFE-68 to LIFE-70 | T-LIFE-22 | E-082 |
 
 ## Tests
 
@@ -433,8 +729,9 @@ and a case that shows it:
   carried exists here under a new identifier, a reference between two
   carried entities points at the new identifier, and the report lists each
   thing left behind. The check of LIFE-35 runs for three viewers with
-  different access. The tool holds a session of the transition principal
-  and nothing else, and the originals are unchanged.
+  different access. The tool holds sessions of the transition principal and
+  of the principals it makes for the check and no other key, and the
+  originals are unchanged.
 - **T-LIFE-6. What is not carried.** A source value with the shape of a
   reference in a data field stays data. A source document with no label,
   and one whose label class the carry map does not name, are not carried
@@ -454,16 +751,22 @@ and a case that shows it:
   in place, leaves out expired rows, and is refused whole when a row fails
   a raised floor.
 - **T-LIFE-9. Parity.** For each workload pattern the parity map is
-  complete, and each counterpart passes with no browser and through the
-  rendered control. The cases include a person who has not joined, two
-  parents of one view, a window with more rows than it holds, each handler
-  input, an empty value, and each text-matching rule of the original.
+  complete, and each counterpart passes, by a send and by an activation of
+  the rendered control, with no browser. The cases include a person who has
+  not joined, two parents of one view, a window with more rows than it
+  holds, each handler input, an empty value, and each text-matching rule of
+  the original.
 - **T-LIFE-10. Migration cases.** Each case in the migration table passes.
 - **T-LIFE-11. Tools.** A tool's session reads only what its principal may
   read. A write by a tool has an ingress identifier and an outcome. The
   inspector's output for a space equals what the server reads for an
   operator. Every address a tool prints is accepted by the reference
-  parser.
+  parser. The command that saves a bundle of three modules to a space,
+  followed by the command that fetches it, gives the same modules and
+  lock byte for byte, and the fetch of a plan installed with no bundle
+  says that the plan has none. For that space the inspector shows each
+  plan's source record and the modules of its bundle, and shows the plan
+  with no bundle as having no source.
 - **T-LIFE-13. Saving a pattern.** A bundle of an entry module and two
   modules it imports is saved to a space. The space then holds the plan,
   each module, the lock the compile returned, and a source record for the
@@ -503,6 +806,79 @@ and a case that shows it:
   no, today's runtime serves again with its databases unchanged. Until the
   owner says yes, this engine accepts no client. The core's build exports
   no call that writes rows other than through an event.
+- **T-LIFE-16. A conditional save.** Two editors fetch a bundle at one
+  revision. The first saves with its condition and commits. The second
+  saves with the same condition and is refused with class `guard`, the
+  space is unchanged, and an owner is told the present revision. This
+  holds where the first save changed a handler and where it changed only
+  a comment, in which case the plan hashes are equal. The two saves in
+  one batch commit one, in either order. A save with a claim that
+  matches and a condition that does not is refused by the condition. A
+  save with a condition that matches and a claim that does not admits no
+  event. A condition of "no plan" is refused where the lineage exists.
+- **T-LIFE-17. A save sent again.** The connection is cut after the
+  installing event is durable. The same `save` on a new session returns
+  the recorded `saved`, the revision was raised once, and the compiler
+  ran once, counted by the compile pool.
+- **T-LIFE-18. A check.** A `save` with `check` returns the diagnostics
+  and the changes of an upgrade, of a refused upgrade, and of a comment
+  change. The space's positions, event table, rows, plans, and bundles
+  are equal before and after. A check from a `writer` is refused as a
+  save is.
+- **T-LIFE-19. Instances and who may act.** A `writer` instantiates a
+  saved lineage, binds an input, and removes the instance. A second
+  `writer` is refused `bind` and `remove` on it, and an owner is not. A
+  second root is refused. `forget` is refused while an instance exists
+  and commits after. A session that acts for an owner with the `owner`
+  role in scope saves, instantiates, and branches, and is refused
+  `recover`. `recover` without evidence is refused.
+- **T-LIFE-20. A lineage with no instance.** After a save and before any
+  instance, `lineages` lists the lineage, an owner's `source` returns
+  the bundle, and a `writer`'s `source` gets the uniform refusal.
+- **T-LIFE-21. No other write.** Every message kind is sent with an
+  address of a field and a value: none changes the field. The mount
+  returns from a write only after the outcome, and returns an error for
+  a refused event, checked by a handler that refuses on a marked input.
+  Every route of the server is requested with a space's identifier by an
+  owner: none returns the space's file.
+- **T-LIFE-22. Branches and history.** An owner reads `history`, makes a
+  branch at an earlier position, and subscribes on it: the rows are those
+  of that position. An event on the branch changes the branch, sends no
+  effect, and leaves the main line's positions unchanged. A `save` that
+  names the branch reports the upgrade's changes and installs nothing on
+  the main line. A `reader` is refused `history` and `branches`.
+- **T-LIFE-23. Principals and spaces through the transition.** A copy
+  holds a person with a binding, a person with none, a profile, a home
+  space, and a social space with both people and the profile as members.
+  After the transition the bound person opens a session with the
+  ML-DSA-65 key, reads in the social space what the original let them
+  read, creates a home space, and finds the social space's address in
+  the rows the tool left for them and no row left for anyone else. The
+  person with no binding is in no member relation and is in the report.
+  The profile's person opens a session as the profile with the new
+  control statement, and the tool's key for the profile is found
+  nowhere. A session opened with the earlier key, alone or in the bound
+  form, is refused. The report maps each earlier identifier to its new
+  one. Every space the tool made has a signed genesis and a recorded
+  `grant` with evidence for each carried member, and the transition
+  principal holds a role only in the space of LIFE-77's last sentence. A
+  run of the tool with its input closed makes no grant.
+- **T-LIFE-24. Pattern tests.** A pattern with one verb a `writer` may call,
+  one reviewed verb, an invitation that expires, and a control shown only to
+  its owner has a test file with two principals. The run passes, and it
+  starts no server process, opens no socket, and starts no browser. With the
+  pattern changed so that the second principal's send is refused, the run
+  fails and prints the step with its line and the class of the refusal. A
+  failed expectation stated as a value prints the one field that differs,
+  with the value stated and the value read. With a handler changed to fault,
+  the run prints the cause. A step that sends the row an earlier expectation
+  read removes that row. An activation of the owner's control by the second
+  principal finds no control. With the template changed so that the
+  control's binding yields another value, the expectation after the
+  activation fails. A wait past the expiry makes the next send refused, and
+  no real time passes. A test file with a verb's name misspelled does not
+  compile, and nothing runs. Two runs with one seed write the same batch
+  log. With the option that keeps the store, the inspector opens it.
 
 ## Interfaces to other modules
 
@@ -519,23 +895,38 @@ and a case that shows it:
   protocol the transition tool writes through.
 - [Across spaces and servers](12-across-spaces-and-servers.md) checks
   contracts when either side of a binding is upgraded.
+- [Addresses](18-addresses.md) is the form of every address a tool
+  accepts or prints (LIFE-52).
+- [Invocation and outcomes](20-invocation-and-outcomes.md) gives the
+  verbs of LIFE-69 and a `save` their outcomes and retries.
+- [Spaces and membership](21-spaces-and-membership.md) defines the space
+  instance and the `owner` role that LIFE-59 names.
+- [Identity and delegation](22-identity-and-delegation.md) says what a
+  session that acts for an owner may do here.
 
 ## Rulings needed
 
 Every row is also in
-[the tables of module 08](08-labels-and-policy.md#rulings-needed), and both
-are parked until the milestone on lifecycle.
+[the tables of module 08](08-labels-and-policy.md#rulings-needed). The
+first two are parked until the milestone on lifecycle.
 
 | Item | Why it needs a ruling |
 | --- | --- |
 | Undo, recovery, and merge as fresh writes | That a restored value is a new write under the join of its old label and the location's declared label is an inference from §8.12 |
 | Declared-policy changes that are local to a branch | A rehearsal tests a tightened policy without changing the main line, while revocations stay global |
+| An owner reads the bundle of a lineage with no instance | LIFE-72 adds the owner to those who may read a plan's source |
+| An owner reads the times of a space's positions | The `history` view of LIFE-68 shows when the space changed, which says when others acted |
 
 ## Open questions
 
 - **The carry list and the list of rewritten patterns** are the owner's to
   choose, and neither is chosen. The transition tool and the rewrite are
   sized by them.
+- **Data written with no label.** LIFE-34 carries no document that has no
+  label. A deployment whose data was written before labels existed
+  carries nothing unless the data is labeled before the stop of LIFE-36,
+  or unless a carry map may name the class "no label" and the owner
+  accepts, per kind, the label the verb gives. The owner decides which.
 - **Authorship of carried data.** A carried entity is issued by the
   transition principal (LIFE-34), so the person who wrote it under today's
   runtime cannot later act on it as its issuer. If that is wanted for a
@@ -552,10 +943,16 @@ are parked until the milestone on lifecycle.
   and is a product decision.
 - **State of a removed site.** LIFE-11 keeps it for the retention period.
   Whether a later plan may claim it is not decided.
-- **An address for a row and a field.** LIFE-52 needs a form the reference
-  parser accepts, and the parser's grammar is defined for today's cells.
-- **The file-system mount's layout** over relations and rows is not
-  designed.
+- **The file-system mount's layout.** [Surfaces](24-surfaces.md#the-file-system-mount)
+  gives a layout over names, exports, and rows. Whether a view's rows
+  are files or one file is decided when the mount is built.
+- **A write for development.** LIFE-73 gives a tool no way to set a
+  field that no verb writes. A developer who wants one exports a verb,
+  or works on a branch. Whether a space may be put in a mode that admits
+  such writes is the owner's to decide.
+- **Publishing a pattern.** A bundle is fetched from one space and saved
+  to another by a tool. A place where patterns are published and found,
+  and how it relates to successor versions, is not designed.
 - **The size of the rewrite.** How much of each chosen pattern changes is
   not known until the census runs. Every rewritten pattern needs the tests
   of its original as its acceptance, and a pattern without tests needs them

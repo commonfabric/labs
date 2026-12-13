@@ -6,14 +6,52 @@ defined once, here or in the module that owns it, and the module is named.
 
 ## People and places
 
-- **Principal.** An identity that acts: a person, a service, or an agent. It
-  is a public key, as today.
-- **Space.** A set of state with one owner, one access-control list, one
-  sequencer, and one database file.
+- **Principal.** An identity that acts: a person, a profile, a service, or
+  an agent. It is the identifier of an ML-DSA-65 key
+  ([22](22-identity-and-delegation.md)).
+- **Space.** A set of state with one member relation, one or more owners,
+  one sequencer, and one database file ([21](21-spaces-and-membership.md)).
+- **Home space.** The space whose identifier is a principal's identifier.
+- **Member.** A principal, or `everyone`, with an entry in a space's member
+  relation. The entry holds one _role_: `sender`, `reader`, `writer`, or
+  `owner`.
+- **Owner.** Any principal that holds the `owner` role in a space when a
+  check runs. "The space's owner" means any one of them.
+- **Space instance.** The instance every space has, with a fixed interface
+  that the core implements, through which a space is administered.
 - **Session.** One connection of one principal from one client.
+- **Signing key.** The key a session authenticated with. It is the
+  session's principal, or a key that a chain of delegations links to it.
+- **Delegation.** A signed statement by which one principal lets a key act
+  as it, either with no mark (`represents`) or within a scope, with no
+  evidence of a gesture and with the delegate recorded (`acts-for`).
+- **Invitation.** A record by which an owner lets a principal it cannot yet
+  name, or one it can, take a role by one event, the _redemption_
+  ([23](23-sharing-and-invitations.md)).
 - **Viewer.** The principal a read is evaluated for.
 - **Issuer.** The principal a statement belongs to.
 - **Acting principal.** The principal whose event a handler is running.
+
+## Connecting
+
+- **Deployment.** One or more server processes that present one authority
+  and one server description.
+- **Engine client.** A client that holds a build of the core and predicts.
+- **Row client.** A client that holds no core. It is sent rows and outcomes
+  and no plans ([17](17-connection-and-compatibility.md)).
+- **Feature.** A name for message kinds, fields, or behaviors that are
+  defined together. A client and a server compare features and no version
+  number.
+- **Address.** The one written form that names a deployment, a space, an
+  instance, an export, a row, or a field ([18](18-addresses.md)). Its
+  _authority_ names the deployment. It designates and grants nothing.
+- **Name.** A word a space binds to one row or instance, resolved when an
+  address that holds it is used.
+- **Describe.** To ask for an instance's interface. **Read.** A
+  subscription that returns once and holds nothing
+  ([19](19-interface-and-reads.md)).
+- **Revision.** A count a space keeps per lineage, raised by each install,
+  which a save's _condition_ names ([13](13-lifecycle-and-migration.md)).
 
 ## Programs
 
@@ -34,11 +72,9 @@ defined once, here or in the module that owns it, and the module is named.
 - **Bound handler.** A handler that an event binding of its plan names, or
   that its plan gives out as a verb reference. A session may send it an
   event, and it is not an export.
-- **Root instance.** The instance a space designates as its root. A space
-  has at most one, and its exports are what the space offers
-  ([05](05-data-model.md)).
-- **Home space.** The one space that belongs to a principal and is found
-  from the principal alone.
+- **Root instance.** The instance of a space's root lineage, which the
+  address `~root` designates. A space has at most one, and its exports
+  are what the space offers ([05](05-data-model.md)).
 - **Wish.** An input that, where nothing binds it, reads a named export of
   the root instance of its space or of a person's home space.
 - **Rule.** A trigger query and the handler it fires, with a principal and a
