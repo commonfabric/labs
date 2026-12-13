@@ -16,6 +16,7 @@
 
 import { coverageGateSuite } from "@commonfabric/ci/coverage-gates";
 import type { Suite } from "@commonfabric/ci/suite";
+import { LINUX } from "./ci-capabilities.ts";
 import { loadBinarySuites } from "./test-topology/binaries.ts";
 import { loadCliSuites } from "./test-topology/cli.ts";
 import { loadGateSuites } from "./test-topology/gates.ts";
@@ -28,7 +29,8 @@ import {
 } from "./test-topology/unit.ts";
 
 /**
- * Every suite, read from a working tree.
+ * Every suite, read from a working tree, each naming the platform it runs
+ * on, which for every suite here is Linux.
  *
  * The suites are built rather than declared, because what a suite can be
  * pointed at is a fact about the tree in front of it: which workspace
@@ -46,7 +48,7 @@ export async function loadTopology(
     ...await loadPackageIntegrationSuites(root),
     ...await loadCliSuites(root),
     ...loadBinarySuites(),
-  ];
+  ].map((suite) => ({ ...suite, needs: [...suite.needs, LINUX] }));
   // Built from the measured sets the suites above declare.
   return [...suites, coverageGateSuite(suites, await coverageMembers(root))];
 }

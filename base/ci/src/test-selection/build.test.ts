@@ -40,6 +40,7 @@ import type { Suite } from "../test-topology/suite.ts";
 import {
   excusedMeasurementName,
   hooksMeasurementName,
+  PARTIAL_MEASUREMENT_NAME,
 } from "../lane-measurement.ts";
 import {
   COST_RULE,
@@ -140,7 +141,7 @@ const EXCLUDED: ReadonlyMap<string, CoverageExclusion> = new Map([
 describe("build", () => {
   describe("provenance()", () => {
     it("reads a push to main as a run on main", () => {
-      expect(provenance(context(), CI_NAME)).toEqual({
+      expect(provenance(context(), CI_NAME, "main")).toEqual({
         place: "main",
         source: "main",
       });
@@ -149,17 +150,25 @@ describe("build", () => {
     it("reads a scheduled run of main as a run on main", () => {
       const scheduled = context();
       scheduled.ci!.event = "schedule";
-      expect(provenance(scheduled, CI_NAME)).toEqual({
+      expect(provenance(scheduled, CI_NAME, "main")).toEqual({
         place: "main",
         source: "main",
       });
     });
 
+    it("reads a push to the default branch it is given as a run on main", () => {
+      expect(provenance(context({ branch: "trunk" }), CI_NAME, "trunk"))
+        .toEqual({ place: "main", source: "trunk" });
+      expect(provenance(context(), CI_NAME, "trunk"))
+        .toEqual({ place: "pr", source: "main" });
+    });
+
     it("reads any other branch as a pull request", () => {
-      expect(provenance(context({ branch: "fix-writes" }), CI_NAME)).toEqual({
-        place: "pr",
-        source: "fix-writes",
-      });
+      expect(provenance(context({ branch: "fix-writes" }), CI_NAME, "main"))
+        .toEqual({
+          place: "pr",
+          source: "fix-writes",
+        });
     });
 
     it("names the reporting person for a local run", () => {
@@ -168,7 +177,7 @@ describe("build", () => {
         branch: "fix-writes",
       });
       delete local.ci;
-      expect(provenance(local, LOCAL_NAME)).toEqual({
+      expect(provenance(local, LOCAL_NAME, "main")).toEqual({
         place: "local",
         source: "ianh",
       });
@@ -182,7 +191,7 @@ describe("build", () => {
       const forked = context({ branch: "fix-writes" });
       forked.ci!.event = "pull_request";
       forked.ci!.fork = true;
-      expect(provenance(forked, CI_NAME)).toEqual({
+      expect(provenance(forked, CI_NAME, "main")).toEqual({
         place: "pr",
         source: "fix-writes",
       });
@@ -195,7 +204,7 @@ describe("build", () => {
 
       const forked = context();
       forked.ci!.fork = true;
-      expect(provenance(forked, CI_NAME)).toEqual({
+      expect(provenance(forked, CI_NAME, "main")).toEqual({
         place: "pr",
         source: "main",
       });
@@ -207,11 +216,11 @@ describe("build", () => {
 
       const bare = context();
       delete bare.ci;
-      expect(provenance(bare, CI_NAME)).toBeUndefined();
+      expect(provenance(bare, CI_NAME, "main")).toBeUndefined();
     });
 
     it("declines a report with no context", () => {
-      expect(provenance(undefined, CI_NAME)).toBeUndefined();
+      expect(provenance(undefined, CI_NAME, "main")).toBeUndefined();
     });
 
     it("declines a continuous-integration run that names no branch", () => {
@@ -220,8 +229,9 @@ describe("build", () => {
       // with none.
       const nameless = context();
       delete nameless.branch;
-      expect(provenance(nameless, CI_NAME)).toBeUndefined();
-      expect(provenance(context({ branch: "" }), CI_NAME)).toBeUndefined();
+      expect(provenance(nameless, CI_NAME, "main")).toBeUndefined();
+      expect(provenance(context({ branch: "" }), CI_NAME, "main"))
+        .toBeUndefined();
     });
   });
 
@@ -267,6 +277,7 @@ describe("build", () => {
           record(),
         ]),
         NO_ALIASES,
+        "main",
       );
       expect([...read.surfaces.values()][0]!.unit).toEqual(
         "runtime/memory/test/space.test.ts",
@@ -332,10 +343,37 @@ describe("build", () => {
       const read = readReport(
         stored(CI_NAME, context(), [record(), record({ outcome: "fail" })]),
         NO_ALIASES,
+        "main",
       );
       expect(read.observations.length).toBe(2);
       expect(read.observations[0]!.place).toBe("main");
       expect(read.observations[0]!.day).toBe("2026-08-20");
+    });
+
+    describe("a lane that ran part of its platform's share", () => {
+      /** A lane's records, in a run of `fields`, saying it ran part. */
+      const partial = (fields: Partial<RunContext["ci"]> = {}) =>
+        readReport(
+          stored(CI_NAME, context({ ci: { ...context().ci!, ...fields } }), [
+            record({
+              test: { k: "gate", s: "ci", n: PARTIAL_MEASUREMENT_NAME },
+              durationMs: 0,
+            }),
+            record(),
+          ]),
+          NO_ALIASES,
+          "main",
+        );
+
+      it("reads a run of the default branch that says so as a pull request's", () => {
+        // A push runs of a platform run whole only nightly what a pull
+        // request would, and what it left out was not run rather than
+        // stopped being recorded.
+        for (const read of [partial(), partial({ event: "schedule" })]) {
+          expect(read.observations.map((seen) => seen.place)).toEqual(["pr"]);
+          expect([...read.surfaces.keys()]).toEqual([]);
+        }
+      });
     });
 
     it("names the job a continuous-integration run recorded with, and none for a workstation", () => {
@@ -343,6 +381,7 @@ describe("build", () => {
       const ci = readReport(
         stored(CI_NAME, context(), [record(), record()]),
         NO_ALIASES,
+        "main",
       );
       expect(ci.observations[0]!.ci).toEqual({
         runId: "1",
@@ -354,7 +393,11 @@ describe("build", () => {
       // An attempt no manifest could carry names no job.
       const odd = context();
       odd.ci = { ...odd.ci!, runAttempt: 0 };
-      const unnamed = readReport(stored(CI_NAME, odd, [record()]), NO_ALIASES);
+      const unnamed = readReport(
+        stored(CI_NAME, odd, [record()]),
+        NO_ALIASES,
+        "main",
+      );
       expect(unnamed.observations.length).toBe(1);
       expect(unnamed.observations[0]!.ci).toBeUndefined();
       const local = context({ env: "local", branch: "fix-writes" });
@@ -362,6 +405,7 @@ describe("build", () => {
       const read = readReport(
         stored(LOCAL_NAME, local, [record()]),
         NO_ALIASES,
+        "main",
       );
       expect(read.observations[0]!.place).toBe("local");
       expect(read.observations[0]!.ci).toBeUndefined();
@@ -376,6 +420,7 @@ describe("build", () => {
           record({ outcome: "fail", durationMs: 300_000 }),
         ]),
         NO_ALIASES,
+        "main",
       );
       expect(read.observations.map((seen) => seen.durationMs)).toEqual([
         10,
@@ -394,6 +439,7 @@ describe("build", () => {
       const read = readReport(
         stored(LOCAL_NAME, local, [record({ durationMs: 10 })]),
         NO_ALIASES,
+        "main",
       );
       expect(read.observations.map((seen) => seen.place)).toEqual(["local"]);
       expect(read.observations[0]!.durationMs).toBeUndefined();
@@ -406,6 +452,7 @@ describe("build", () => {
         const read = readReport(
           stored(LOCAL_NAME, local, [record()]),
           NO_ALIASES,
+          "main",
         );
         expect(read.observations.map((seen) => seen.dirty)).toEqual([dirty]);
       }
@@ -420,6 +467,7 @@ describe("build", () => {
           durationMs: 300_000,
         })]),
         NO_ALIASES,
+        "main",
       );
       expect(read.observations.map((seen) => seen.outcome)).toEqual(["fail"]);
       expect(read.observations[0]!.durationMs).toBeUndefined();
@@ -434,6 +482,7 @@ describe("build", () => {
             record(),
           ]),
           NO_ALIASES,
+          "main",
         ).observations,
       ).toEqual([]);
     });
@@ -443,7 +492,7 @@ describe("build", () => {
       forked.ci!.event = "pull_request";
       forked.ci!.fork = true;
       expect(
-        readReport(stored(CI_NAME, forked, [record()]), NO_ALIASES)
+        readReport(stored(CI_NAME, forked, [record()]), NO_ALIASES, "main")
           .observations.map((seen) => seen.place),
       ).toEqual(["pr"]);
     });
@@ -472,6 +521,7 @@ describe("build", () => {
           }),
         ]),
         NO_ALIASES,
+        "main",
       );
       // The test beside them is read, so this is the measurements being
       // left out rather than the whole group.
@@ -524,6 +574,7 @@ describe("build", () => {
           from: { k: "gate", s: "ci", n: "ci-lane batch workspace-unit" },
           to: { k: "unit", s: "memory", n: "space > writes" },
         }]),
+        "main",
       );
       expect(read.observations).toEqual([]);
       expect([...read.surfaces.keys()]).toEqual([]);
@@ -581,6 +632,7 @@ describe("build", () => {
           }),
         ]),
         NO_ALIASES,
+        "main",
       );
       expect(read.lanes).toEqual([
         { day: "2026-08-20", capability: "fuse", seconds: 14.8 },
@@ -611,6 +663,7 @@ describe("build", () => {
           }),
         ]),
         NO_ALIASES,
+        "main",
       );
       expect(read.durations).toEqual(
         new Map([[name, new Map([["2026-08-20", [3500, 4000]]])]]),
@@ -630,6 +683,7 @@ describe("build", () => {
           record({ test: { k: "gate", s: "ci", n: name }, durationMs: 3500 }),
         ]),
         NO_ALIASES,
+        "main",
       );
       expect([...read.durations.keys()]).toEqual([]);
     });
@@ -654,6 +708,7 @@ describe("build", () => {
           record(),
         ]),
         NO_ALIASES,
+        "main",
       );
       expect(read.lanes).toEqual([]);
       // The test beside them is not one, so this counts the lane's own
@@ -663,7 +718,7 @@ describe("build", () => {
 
     it("counts nothing declined in a group it could read", () => {
       expect(
-        readReport(stored(CI_NAME, context(), [record()]), NO_ALIASES)
+        readReport(stored(CI_NAME, context(), [record()]), NO_ALIASES, "main")
           .declinedDays,
       ).toEqual([]);
     });
@@ -681,6 +736,7 @@ describe("build", () => {
             }),
           ]),
           NO_ALIASES,
+          "main",
         ).lanes,
       ).toEqual([{ day: "2026-08-20", capability: "fuse", seconds: 14.8 }]);
     });
@@ -713,12 +769,14 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       const streamed = new Fold(
         emptyAggregate("2026-08-20"),
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       for (const report of reports) {
         await streamed.addUnordered(replaying([report]));
@@ -738,7 +796,13 @@ describe("build", () => {
           "2026-08-01": samplesOf([60_000]),
         },
       };
-      const fold = new Fold(carried, NO_ALIASES, "2026-08-20", TEST_DIALS);
+      const fold = new Fold(
+        carried,
+        NO_ALIASES,
+        "2026-08-20",
+        TEST_DIALS,
+        "main",
+      );
       await fold.addUnordered(replaying([
         stored(CI_NAME, context(), [
           record({ test: { k: "gate", s: "ci", n: name }, durationMs: 3500 }),
@@ -754,7 +818,7 @@ describe("build", () => {
       const carried = emptyAggregate("2026-08-20");
       carried.hooks = { [name]: { "2026-08-01": samplesOf([3000]) } };
       expect(
-        new Fold(carried, NO_ALIASES, "2026-08-20", TEST_DIALS).finish()
+        new Fold(carried, NO_ALIASES, "2026-08-20", TEST_DIALS, "main").finish()
           .aggregate.hooks,
       ).toEqual({});
     });
@@ -768,8 +832,9 @@ describe("build", () => {
       const carried = emptyAggregate("2026-08-20");
       carried.states[KEY] = emptyState();
       carried.files[KEY] = UNIT;
-      const surfaces = new Fold(carried, NO_ALIASES, "2026-08-20", TEST_DIALS)
-        .finish().surfaces;
+      const surfaces =
+        new Fold(carried, NO_ALIASES, "2026-08-20", TEST_DIALS, "main")
+          .finish().surfaces;
       expect(surfaces.get(KEY)).toEqual({
         suite: "unit:memory",
         unit: UNIT,
@@ -783,8 +848,9 @@ describe("build", () => {
       // has nothing else to be placed by either.
       const carried = emptyAggregate("2026-08-20");
       carried.states[KEY] = emptyState();
-      const surfaces = new Fold(carried, NO_ALIASES, "2026-08-20", TEST_DIALS)
-        .finish().surfaces;
+      const surfaces =
+        new Fold(carried, NO_ALIASES, "2026-08-20", TEST_DIALS, "main")
+          .finish().surfaces;
       expect(surfaces.get(KEY)).toEqual({
         suite: "unit:memory",
         unit: "space > writes",
@@ -799,6 +865,7 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       expect(folded.aggregate.files).toEqual({ [KEY]: UNIT });
     });
@@ -812,7 +879,13 @@ describe("build", () => {
       const carried = emptyAggregate("2026-08-20");
       carried.states["not an identity key"] = emptyState();
       carried.states[KEY] = emptyState();
-      const folded = new Fold(carried, NO_ALIASES, "2026-08-20", TEST_DIALS)
+      const folded = new Fold(
+        carried,
+        NO_ALIASES,
+        "2026-08-20",
+        TEST_DIALS,
+        "main",
+      )
         .finish();
       expect(folded.states.has("not an identity key")).toBe(true);
       expect(folded.surfaces.has("not an identity key")).toBe(false);
@@ -826,7 +899,13 @@ describe("build", () => {
       // nothing else removes an entry from it.
       const carried = emptyAggregate("2026-08-20");
       carried.files[KEY] = UNIT;
-      const folded = new Fold(carried, NO_ALIASES, "2026-08-20", TEST_DIALS)
+      const folded = new Fold(
+        carried,
+        NO_ALIASES,
+        "2026-08-20",
+        TEST_DIALS,
+        "main",
+      )
         .finish();
       expect(folded.surfaces.has(KEY)).toBe(false);
       expect(folded.aggregate.files).toEqual({});
@@ -838,7 +917,13 @@ describe("build", () => {
       const carried = emptyAggregate("2026-08-20");
       carried.states[KEY] = emptyState();
       carried.files[KEY] = UNIT;
-      const fold = new Fold(carried, NO_ALIASES, "2026-08-20", TEST_DIALS);
+      const fold = new Fold(
+        carried,
+        NO_ALIASES,
+        "2026-08-20",
+        TEST_DIALS,
+        "main",
+      );
       await fold.addUnordered(
         replaying([stored(CI_NAME, context(), [record()])]),
       );
@@ -866,6 +951,7 @@ describe("build", () => {
           moved("2026-08-21"),
           "2026-08-20",
           TEST_DIALS,
+          "main",
         );
         expect(folded.aggregate.files).toEqual({ [KEY]: UNIT });
         expect(folded.surfaces.get(KEY)).toEqual({
@@ -882,6 +968,7 @@ describe("build", () => {
           moved("2026-08-20"),
           "2026-08-20",
           TEST_DIALS,
+          "main",
         );
         expect(folded.aggregate.files).toEqual({ [KEY]: OLD_UNIT });
       });
@@ -897,6 +984,7 @@ describe("build", () => {
           moved("2026-08-20"),
           "2026-08-20",
           TEST_DIALS,
+          "main",
         )
           .finish();
         expect(folded.aggregate.files).toEqual({ [KEY]: UNIT });
@@ -915,6 +1003,7 @@ describe("build", () => {
           moved("2026-08-20"),
           "2026-08-20",
           TEST_DIALS,
+          "main",
         )
           .finish();
         expect(folded.aggregate.files).toEqual({ [KEY]: OLD_UNIT });
@@ -931,6 +1020,7 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       expect(fold.settled(CI_SOURCE, "2026/08/18")).toBe(false);
       fold.markSettled(CI_SOURCE, "2026/08/18");
@@ -947,6 +1037,7 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       fold.markSettled(CI_SOURCE, "2026/08/10");
       expect(fold.settled("local/ianh", "2026/08/10")).toBe(false);
@@ -963,6 +1054,7 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       expect(fold.hasRaw(CI_SOURCE, "2026/08/20")).toBe(true);
       expect(fold.hasRaw("local/ianh", "2026/08/20")).toBe(true);
@@ -976,6 +1068,7 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       first.markSettled(CI_SOURCE, "2026/08/10");
       const saved = parseAggregate(
@@ -983,7 +1076,13 @@ describe("build", () => {
         TEST_DIALS,
       );
       expect(saved).toBeDefined();
-      const second = new Fold(saved!, NO_ALIASES, "2026-08-21", TEST_DIALS);
+      const second = new Fold(
+        saved!,
+        NO_ALIASES,
+        "2026-08-21",
+        TEST_DIALS,
+        "main",
+      );
       expect(second.settled(CI_SOURCE, "2026/08/10")).toBe(true);
     });
 
@@ -1023,6 +1122,7 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       await first.addUnordered(
         replaying([stored(CI_NAME, context({ commit: "c1" }), [record()])]),
@@ -1033,7 +1133,13 @@ describe("build", () => {
       )!;
       expect(saved.context!.outcomesAtCommit.length).toBeGreaterThan(0);
 
-      const second = new Fold(saved, NO_ALIASES, "2026-08-20", TEST_DIALS);
+      const second = new Fold(
+        saved,
+        NO_ALIASES,
+        "2026-08-20",
+        TEST_DIALS,
+        "main",
+      );
       await second.addUnordered(replaying([
         stored(
           `${CI_NAME}2`,
@@ -1070,6 +1176,7 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       ).finish();
       const states = folded.states;
       expect(states.has(measurement)).toBe(false);
@@ -1090,6 +1197,7 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       await fold.addUnordered(replaying([report]));
       await fold.addUnordered(replaying([report]));
@@ -1110,6 +1218,7 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       const report = stored(CI_NAME, placeless(), [
         record({
@@ -1128,6 +1237,7 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       const report = stored(CI_NAME, placeless(), [
         record({
@@ -1150,6 +1260,7 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       await fold.addUnordered(replaying([
         stored(CI_NAME, older, [
@@ -1165,20 +1276,24 @@ describe("build", () => {
     it("counts no declined measurement from a group with no context", () => {
       // A group carrying no context at all says neither where it ran nor
       // when, so its measurements are declined and dated nowhere.
-      const read = readReport({
-        objectName: CI_NAME,
-        context: undefined,
-        records: [],
-        reports: [{
+      const read = readReport(
+        {
+          objectName: CI_NAME,
           context: undefined,
-          records: [
-            record({
-              test: { k: "gate", s: "ci", n: "ci-lane setup fuse" },
-              durationMs: 14_800,
-            }),
-          ],
-        }],
-      }, NO_ALIASES);
+          records: [],
+          reports: [{
+            context: undefined,
+            records: [
+              record({
+                test: { k: "gate", s: "ci", n: "ci-lane setup fuse" },
+                durationMs: 14_800,
+              }),
+            ],
+          }],
+        },
+        NO_ALIASES,
+        "main",
+      );
       expect(read.lanes).toEqual([]);
       expect(read.declinedDays).toEqual([]);
     });
@@ -1193,6 +1308,7 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       await fold.addUnordered(replaying([
         stored(CI_NAME, undated, [
@@ -1216,6 +1332,7 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       expect(folded.observations).toBe(1);
       expect(folded.states.get(KEY)!.runsByDay["2026-08-20"]).toBe(1);
@@ -1229,6 +1346,7 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       await fold.addUnordered(replaying([report, report]));
       const finished = fold.finish();
@@ -1240,7 +1358,13 @@ describe("build", () => {
     it("counts nothing from an object a saved aggregate already held", async () => {
       const aggregate = emptyAggregate("2026-08-20");
       aggregate.folded.push(CI_NAME);
-      const fold = new Fold(aggregate, NO_ALIASES, "2026-08-20", TEST_DIALS);
+      const fold = new Fold(
+        aggregate,
+        NO_ALIASES,
+        "2026-08-20",
+        TEST_DIALS,
+        "main",
+      );
       await fold.addUnordered(
         replaying([stored(CI_NAME, context(), [record()])]),
       );
@@ -1252,7 +1376,13 @@ describe("build", () => {
     it("does not fold an object it has already folded", () => {
       const aggregate = emptyAggregate("2026-08-20");
       aggregate.folded.push(CI_NAME);
-      const fold = new Fold(aggregate, NO_ALIASES, "2026-08-20", TEST_DIALS);
+      const fold = new Fold(
+        aggregate,
+        NO_ALIASES,
+        "2026-08-20",
+        TEST_DIALS,
+        "main",
+      );
       expect(fold.knows(CI_NAME)).toBe(true);
       expect(fold.knows(`${CI_NAME}2`)).toBe(false);
     });
@@ -1299,6 +1429,7 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       const state = folded.states.get(KEY)!;
       expect(state.runsByDay["2026-08-20"]).toBe(3);
@@ -1317,6 +1448,7 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       const after = skipped.states.get(KEY)!;
       expect(after.ordersOnMain).toEqual(["2026-08-18", "2026-08-19"]);
@@ -1353,10 +1485,11 @@ describe("build", () => {
         compacted: [`${CI_SOURCE}\t2026/08/05`, `${CI_SOURCE}\t2026/08/07`],
       };
       const after =
-        new Fold(aggregate, NO_ALIASES, "2026-08-20", TEST_DIALS).finish({
-          from: "2026/08/19",
-          through: "2026/08/20",
-        }).aggregate;
+        new Fold(aggregate, NO_ALIASES, "2026-08-20", TEST_DIALS, "main")
+          .finish({
+            from: "2026/08/19",
+            through: "2026/08/20",
+          }).aggregate;
       expect(after.closed).toBe("2026/08/13");
       expect(after.folded).toEqual([
         "bakery/test-records/submissions/ci/v1/2026/08/05/run-1-a.ndjson",
@@ -1379,6 +1512,7 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       ).finish().aggregate;
       expect(parseAggregate(JSON.stringify(stamped), TEST_DIALS)?.catchRule)
         .toBe(
@@ -1398,7 +1532,7 @@ describe("build", () => {
       const parsed = parseAggregate(JSON.stringify(older), TEST_DIALS)!;
       expect(parsed.catchRule).toBeUndefined();
       expect(
-        new Fold(parsed, NO_ALIASES, "2026-08-20", TEST_DIALS).finish()
+        new Fold(parsed, NO_ALIASES, "2026-08-20", TEST_DIALS, "main").finish()
           .aggregate
           .catchRule,
       ).toBeUndefined();
@@ -1476,6 +1610,7 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       await fold.addUnordered(
         replaying([stored(CI_NAME, context(), [record({ outcome: "fail" })])]),
@@ -1514,6 +1649,7 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       await fold.addUnordered(
         replaying([stored(CI_NAME, context(), [record({ durationMs: 1024 })])]),
@@ -1799,7 +1935,7 @@ describe("build", () => {
       const parsed = parseAggregate(JSON.stringify(later), TEST_DIALS);
       expect(parsed?.lanes).toEqual(lanes);
       expect(
-        new Fold(parsed!, NO_ALIASES, "2026-08-20", TEST_DIALS).finish()
+        new Fold(parsed!, NO_ALIASES, "2026-08-20", TEST_DIALS, "main").finish()
           .aggregate.lanes,
       ).toEqual(lanes);
     });
@@ -2209,6 +2345,7 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       expect(folded.states.has(named("space > ignored"))).toBe(true);
       expect([...vanished(folded.states, inUnit([...folded.states.keys()]))])
@@ -2437,7 +2574,7 @@ describe("build", () => {
     }
 
     const fold = (aggregate = carrying()) =>
-      new Fold(aggregate, NO_ALIASES, "2026-08-20", TEST_DIALS);
+      new Fold(aggregate, NO_ALIASES, "2026-08-20", TEST_DIALS, "main");
 
     for (
       const { name, objectName, runContext } of [
@@ -2615,6 +2752,7 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       const manifest = buildManifest({
         states: folded.states,
@@ -2643,6 +2781,7 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       const manifest = buildManifest({
         states: folded.states,
@@ -2736,6 +2875,7 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       const manifest = buildManifest({
         states: folded.states,
@@ -2784,6 +2924,7 @@ describe("build", () => {
         NO_ALIASES,
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       const manifest = buildManifest({
         states: folded.states,
@@ -2818,6 +2959,7 @@ describe("a fold's count of what it has folded", () => {
       new AliasResolver([]),
       "2026-08-20",
       TEST_DIALS,
+      "main",
     );
     await fold.addUnordered(
       replaying([stored(CI_NAME, context(), [record(), record()])]),
@@ -2991,6 +3133,7 @@ describe("a batch whose reports interleave in time", () => {
       new AliasResolver([]),
       "2026-08-20",
       TEST_DIALS,
+      "main",
     );
     await fold.addUnordered(replaying(reports));
     return fold.finish().states.get(KEY)!;
@@ -3049,6 +3192,7 @@ describe("a run of main under the next day's seed", () => {
       new AliasResolver([]),
       "2026-08-20",
       TEST_DIALS,
+      "main",
     );
     await fold.addUnordered(replaying([
       stored(CI_NAME, pushed, [record({ outcome: pushOutcome })]),
@@ -3108,6 +3252,7 @@ describe("a read that fails part way", () => {
       NO_ALIASES,
       "2026-08-20",
       TEST_DIALS,
+      "main",
     );
 
   it("leaves the fold holding nothing of what did arrive", async () => {
@@ -3193,6 +3338,7 @@ describe("a batch read one shard at a time", () => {
       NO_ALIASES,
       "2026-08-20",
       TEST_DIALS,
+      "main",
     );
 
   it("gives a fold what reading it in order gives", async () => {
@@ -3253,6 +3399,7 @@ describe("a report holding a whole day", () => {
       new AliasResolver([]),
       "2026-08-20",
       TEST_DIALS,
+      "main",
     );
     await fold.addUnordered(replaying([stored(CI_NAME, context(), many)]));
     expect(fold.finish().observations).toBe(many.length);
@@ -3294,6 +3441,7 @@ describe("the days a fold keeps a lane's measurements over", () => {
       NO_ALIASES,
       "2026-08-20",
       TEST_DIALS,
+      "main",
     );
     for (const day of days) {
       await fold.addUnordered(replaying([laneRanOn(day, 30)]));
@@ -3338,7 +3486,7 @@ describe("the days a fold keeps a lane's measurements over", () => {
       { day: "2026-08-20", capability: "fuse", seconds: 2.1 },
     ];
     expect(
-      new Fold(aggregate, NO_ALIASES, "2026-08-20", TEST_DIALS).finish()
+      new Fold(aggregate, NO_ALIASES, "2026-08-20", TEST_DIALS, "main").finish()
         .aggregate.lanes,
     ).toEqual([{ day: "2026-08-20", capability: "fuse", seconds: 2.1 }]);
   });
@@ -3352,7 +3500,7 @@ describe("the days a fold keeps a lane's measurements over", () => {
       { day: "2026-08-20", capability: "fuse", seconds: 2.1 },
     ];
     expect(
-      new Fold(aggregate, NO_ALIASES, "2026-08-20", TEST_DIALS).finish()
+      new Fold(aggregate, NO_ALIASES, "2026-08-20", TEST_DIALS, "main").finish()
         .aggregate.lanes,
     ).toEqual([{ day: "2026-08-20", capability: "fuse", seconds: 2.1 }]);
   });
@@ -3363,6 +3511,7 @@ describe("the days a fold keeps a lane's measurements over", () => {
       NO_ALIASES,
       "2026-08-20",
       TEST_DIALS,
+      "main",
     );
     await first.addUnordered(replaying([laneRanOn("2026-08-20", 30)]));
     const saved = parseAggregate(
@@ -3370,7 +3519,13 @@ describe("the days a fold keeps a lane's measurements over", () => {
       TEST_DIALS,
     );
     expect(saved).toBeDefined();
-    const second = new Fold(saved!, NO_ALIASES, "2026-08-20", TEST_DIALS);
+    const second = new Fold(
+      saved!,
+      NO_ALIASES,
+      "2026-08-20",
+      TEST_DIALS,
+      "main",
+    );
     expect(second.finish().aggregate.lanes).toEqual([
       {
         day: "2026-08-20",
@@ -3401,6 +3556,7 @@ describe("a fold reading cost days another set of rules sealed", () => {
       NO_ALIASES,
       "2026-08-20",
       TEST_DIALS,
+      "main",
     );
     if (reports.length > 0) await fold.addUnordered(replaying(reports));
     return fold.finish();
@@ -3454,6 +3610,7 @@ describe("the days a fold measures cost over", () => {
       new AliasResolver([]),
       "2026-08-20",
       TEST_DIALS,
+      "main",
     );
     for (const day of days) {
       await fold.addUnordered(replaying([ranOn(day, 1000)]));
@@ -3608,6 +3765,7 @@ describe("history held under a name an alias has since replaced", () => {
       RENAMED,
       "2026-08-20",
       TEST_DIALS,
+      "main",
     ).finish().aggregate;
     expect(
       [...parseContext(after.context, TEST_DIALS).credited.keys()].sort(),
@@ -3664,7 +3822,7 @@ describe("history held under a name an alias has since replaced", () => {
     // test failures folded before it under the new name.
     const aggregate = emptyAggregate("2026-08-20");
     aggregate.states[testIdentityKey(OLD)] = either();
-    const fold = new Fold(aggregate, RENAMED, "2026-08-20", TEST_DIALS);
+    const fold = new Fold(aggregate, RENAMED, "2026-08-20", TEST_DIALS, "main");
     expect(fold.resolved).toBe(1);
     const { states } = fold.finish();
     expect(states.get(testIdentityKey(NEW))?.prCatches).toBe(1);
@@ -3685,10 +3843,11 @@ describe("the days a fold closes", () => {
       folded: [on("2026/08/10"), on("2026/08/14"), on("2026/08/19")],
       compacted: ["ci\t2026/08/09", "ci\t2026/08/18"],
     };
-    const after = new Fold(aggregate, NO_ALIASES, TODAY, TEST_DIALS).finish({
-      from: "2026/08/19",
-      through: "2026/08/20",
-    }).aggregate;
+    const after =
+      new Fold(aggregate, NO_ALIASES, TODAY, TEST_DIALS, "main").finish({
+        from: "2026/08/19",
+        through: "2026/08/20",
+      }).aggregate;
     // Seven days behind the twentieth is the thirteenth. The ninth is
     // the first day the history holds, so its receipt stays.
     expect(after.closed).toBe("2026/08/13");
@@ -3702,6 +3861,7 @@ describe("the days a fold closes", () => {
       NO_ALIASES,
       TODAY,
       TEST_DIALS,
+      "main",
     );
     // A run over a wide window lists it again, and must not fold it again.
     expect(fold.knows(on("2026/08/13"))).toBe(true);
@@ -3720,18 +3880,24 @@ describe("the days a fold closes", () => {
       closed: "2026/07/29",
       folded: [on("2026/08/05")],
     };
-    const after = new Fold(aggregate, NO_ALIASES, TODAY, TEST_DIALS).finish({
-      from: "2026/08/19",
-      through: "2026/08/20",
-    }).aggregate;
+    const after =
+      new Fold(aggregate, NO_ALIASES, TODAY, TEST_DIALS, "main").finish({
+        from: "2026/08/19",
+        through: "2026/08/20",
+      }).aggregate;
     expect(after.closed).toBe("2026/07/29");
     expect(after.folded).toEqual([on("2026/08/05")]);
   });
 
   it("closes nothing where it was not told what was read", () => {
-    const after =
-      new Fold(emptyAggregate("2026-08-19"), NO_ALIASES, TODAY, TEST_DIALS)
-        .finish().aggregate;
+    const after = new Fold(
+      emptyAggregate("2026-08-19"),
+      NO_ALIASES,
+      TODAY,
+      TEST_DIALS,
+      "main",
+    )
+      .finish().aggregate;
     expect(after.closed).toBeUndefined();
   });
 });

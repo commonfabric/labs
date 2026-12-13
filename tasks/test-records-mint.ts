@@ -22,13 +22,16 @@ import {
   isRecipient,
   recipientFingerprint,
   seal,
-} from "./test-records-crypto.ts";
+} from "@commonfabric/ci/records-crypto";
+import {
+  parseRevocation,
+  type Revocation,
+} from "@commonfabric/ci/personal-key";
 import {
   DATASET_PREFIXES,
   KEY_HOLDER_PROJECT,
+  LABS_KEY_NAMES,
   LABS_STORE,
-  parseRevocation,
-  type Revocation,
 } from "./test-records-config.ts";
 
 /**
@@ -39,7 +42,7 @@ export function isGitHubUsername(name: string): boolean {
   return /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/.test(name);
 }
 
-const ACCOUNT_PREFIX = "test-records-gh-";
+const ACCOUNT_PREFIX = LABS_KEY_NAMES.accountPrefix;
 const ACCOUNT_ID_LIMIT = 30;
 
 /**

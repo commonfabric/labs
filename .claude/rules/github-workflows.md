@@ -77,7 +77,9 @@ inputs in a `hashFiles(...)` call instead puts a second description of
 carries a `hashFiles()` over the pattern sources, so that a lane that restored
 an older entry saves a fresher one. Each built Toolshed binary is kept under
 `.ci-cache/binaries/<name>`, keyed on what `tasks/binary-cache-key.ts` prints in
-a step of its own, under an exact key with no restore prefix.
+a step of its own, under an exact key with no restore prefix. Each of those
+steps, and the step resolving its key, runs only where the `🗺️ Plan the lane`
+step's `capabilities` output holds the capability reading that cache.
 
 "a lane keeps each binary under an exact key and its compile cache by compiler"
 in `tasks/ci-workflow.test.ts` holds all of that, including the step order: a
@@ -133,9 +135,10 @@ comparing against a base ref is not this: `check-baselines-append-only` and
 record.
 
 Outside the workflows, `deno task run-recorded` belongs on a command that is
-itself the check, and not on one whose own tests are the checks. A gate that a
-suite of the topology runs is one such command, and so is a local `deno task`
-run of a check. A wrapper records the command under it and passes recording
+itself the check, and not on one whose own tests are the checks: a local
+`deno task` run of a check is one such command. A lane needs no wrapper, since
+it records a gate's exit from the identity the suite's invocation names in
+`exitStatus`. A wrapper records the command under it and passes recording
 through, so a wrapped test command files a summary of the invocation beside
 whatever its tests record. The CFC Property Suite's test step runs `deno test`
 directly and unwrapped, since `workspace-unit` records those tests; it and the

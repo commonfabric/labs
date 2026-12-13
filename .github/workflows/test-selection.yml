@@ -72,6 +72,8 @@ jobs:
       # write path.
       - name: 📥 Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # No cache, as the relay does for the same reason: the cache steps
       # inside this composite action are the one place a credentialed job
@@ -90,109 +92,12 @@ jobs:
           deno cache --frozen tasks/ci-repository.ts
           base/ci/src/test-selection-publish.ts base/ci/src/step-summary.ts
 
-      # The store is public to read, so building the manifest needs no
-      # credential, and this step is not given the access token. The
-      # token is minted after it, because a token lasts an hour and a run
-      # that folds the whole history again takes longer than that.
-      #
-      # The dispatch inputs reach the shell through the environment rather
-      # than through expansion into the script. An expansion is substituted
-      # before the shell parses the line, so a crafted value would run as
-      # part of this step, and every step of this job can ask for the
-      # federated identity's token.
-      # The window is quoted, then checked against the one shape it may
-      # take before it becomes an argument.
-      - name: 📊 Build the manifest
-        env:
-          PUBLISH_BOOTSTRAP: ${{ inputs.bootstrap }}
-          PUBLISH_DAYS: ${{ inputs.days }}
-        run: |
-          set -euo pipefail
-          args=()
-          if [ "${PUBLISH_BOOTSTRAP:-}" = "true" ]; then
-            args+=(--bootstrap)
-          fi
-          if [ -n "${PUBLISH_DAYS:-}" ]; then
-            case "$PUBLISH_DAYS" in
-              *[!0-9]*|"")
-                echo "::error::days must be a positive whole number"
-                exit 1
-                ;;
-            esac
-            if [ "$((PUBLISH_DAYS))" -lt 1 ]; then
-              # A window of no days reads as a typo rather than a request,
-              # and the failure belongs here, where the input was given,
-              # rather than several steps later inside the publisher.
-              echo "::error::days must be at least 1"
-              exit 1
-            fi
-            args+=(--days "$PUBLISH_DAYS")
-          fi
-          # The standard error joins the standard output in the log. The
-          # publisher says on it what stopped a run — which stored
-          # aggregates it could not read, what stopped it in each, and
-          # what to do about it — and the summary below, which is where a
-          # person reads a failed run, is built from this log alone.
-          #
-          # Git is what names the checked-out commit, which the manifest
-          # records as the commit its topology was read at.
-          deno run --unstable-lazy-dynamic-imports --allow-read --allow-env --allow-net \
-            --allow-write --allow-run=git \
-            tasks/ci.ts publish --dry-run --out selection \
-            "${args[@]}" 2>&1 | tee publish.log
-
-      - name: 🔑 Authenticate to Google Cloud
-        id: auth
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+      - name: 📊 Publish the manifest
+        uses: ./.github/actions/test-selection-publish
         with:
-          project_id: commontools-core
-          workload_identity_provider: ${{ vars.TEST_SELECTION_WIF_PROVIDER }}
-          service_account: ${{ vars.TEST_SELECTION_SERVICE_ACCOUNT }}
-          token_format: access_token
-          create_credentials_file: false
-
-      - name: 📤 Create the manifest
-        env:
-          TEST_RECORDS_GCS_TOKEN: ${{ steps.auth.outputs.access_token }}
-        run: |
-          set -euo pipefail
-          deno run --unstable-lazy-dynamic-imports --allow-read --allow-env --allow-net \
-            tasks/ci.ts publish --create selection \
-            2>&1 | tee -a publish.log
-
-      # A job summary is taken whole or not at all: GitHub refuses one
-      # past 1024 KiB, and what it held is lost rather than shortened. So
-      # the log goes through the same cut every task in the tree writes a
-      # summary through, and the rest stays in the job log, which holds
-      # the run's output in full either way. The room asked for leaves
-      # the heading and the fences out of it.
-      - name: 📝 Summarize
-        if: always()
-        env:
-          SUMMARY_BYTES: 1000000
-        run: |
-          set -euo pipefail
-          # Built whole before any of it is appended, so a step that dies
-          # partway adds nothing rather than a heading and an opening
-          # fence with no text and no closing fence under them.
-          {
-            echo "## Test selection"
-            echo ""
-            if [ -s publish.log ]; then
-              # A `grep` that matched nothing is a log of nothing but
-              # folded lines; one that could not read the file is a
-              # failure, and says so by failing.
-              grep -v '^test selection: folded [0-9]* of ' publish.log \
-                > summary.log || [ $? -eq 1 ]
-              echo '```'
-              deno run base/ci/src/step-summary.ts --room "$SUMMARY_BYTES" \
-                < summary.log
-              echo '```'
-            else
-              # The publish step died before it printed anything, or
-              # never ran. An empty block here would read as a run with
-              # nothing to report, which is the one thing it is not.
-              echo "The publisher printed nothing. The job log has why."
-            fi
-          } > body.md
-          cat body.md >> "$GITHUB_STEP_SUMMARY"
+          dispatcher: tasks/ci.ts
+          bootstrap: ${{ inputs.bootstrap }}
+          days: ${{ inputs.days }}
+          project-id: commontools-core
+          workload-identity-provider: ${{ vars.TEST_SELECTION_WIF_PROVIDER }}
+          service-account: ${{ vars.TEST_SELECTION_SERVICE_ACCOUNT }}

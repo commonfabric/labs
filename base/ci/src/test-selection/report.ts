@@ -887,10 +887,9 @@ const SELECTION_PROSE: Record<ReportedSelection, string> = {
     "tests that had to run and filled the rest of their budget with other " +
     "tests, and this was not one of them.",
   "crowded-out": "This pull request did not run it, and nothing about " +
-    "this test decided that. The tests that had to run, which are the " +
-    "ones the change's edits reach and the units nothing had measured " +
-    "that the default branch had not already gained, left no room in the " +
-    "lanes for anything else.",
+    "this test decided that. The lanes held only the tests that had to " +
+    "run, which are the ones the change's edits reach and the units " +
+    "nothing had measured that the default branch had not already gained.",
   "withheld-unit": "This pull request did not run it: its unit runs as " +
     "a whole, and the store holds back another test in that unit as too " +
     "flaky to judge a change by, so a pull request runs the unit only " +

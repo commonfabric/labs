@@ -1,5 +1,5 @@
 import { assert, assertEquals, assertObjectMatch } from "@std/assert";
-import { join } from "@std/path";
+import { join, toFileUrl } from "@std/path";
 import { Identity } from "@commonfabric/identity";
 import { test } from "@commonfabric/test-support/test";
 import { setCompileCacheRuntimeVersionForTesting } from "../src/compilation-cache/cell-cache.ts";
@@ -889,23 +889,26 @@ test("ingest ignores zero-count hits", () => {
 });
 
 test("writePatternCoverageLcov writes the tagged report to a file", async () => {
-  const collector = new PatternCoverageCollector();
-  collector.registerSpan({
-    fileName: "/subject.tsx",
-    id: 1,
-    kind: "runtime",
-    startLine: 1,
-    endLine: 1,
-    startColumn: 1,
-    endColumn: 10,
-  });
-  collector.hit("/subject.tsx", 1);
-
   const dir = await Deno.makeTempDir({ prefix: "write-pattern-lcov-" });
   try {
+    await Deno.writeTextFile(join(dir, "subject.tsx"), "export {};\n");
+    const collector = new PatternCoverageCollector();
+    collector.registerSpan({
+      fileName: "/subject.tsx",
+      id: 1,
+      kind: "runtime",
+      startLine: 1,
+      endLine: 1,
+      startColumn: 1,
+      endColumn: 10,
+    });
+    collector.hit("/subject.tsx", 1);
+
     // A nested path exercises the mkdir the writer does before writing.
     const outputPath = join(dir, "nested", "coverage.lcov");
     await writePatternCoverageLcov(collector, outputPath, {
+      root: dir,
+      checkoutRoot: dir,
       testName: PATTERN_COVERAGE_INTEGRATION_TEST_NAME,
     });
 
@@ -913,13 +916,69 @@ test("writePatternCoverageLcov writes the tagged report to a file", async () => 
     assertEquals(
       written,
       patternCoverageReportToLcov(
-        collector.report(),
+        collector.report({ root: dir }),
         PATTERN_COVERAGE_INTEGRATION_TEST_NAME,
       ),
     );
     assert(written.includes("TN:pattern-runtime-integration"));
   } finally {
     await Deno.remove(dir, { recursive: true });
+  }
+});
+
+test("writePatternCoverageLcov names only files of the checkout", async () => {
+  // A lane refuses a runner's report naming any other. A mounted module has
+  // no file to name, and a file that is not there, or that lies outside the
+  // checkout, is coverage lost, which is worth a warning; every producer,
+  // `cf test` and the integration harnesses alike, writes through here.
+  const outer = await Deno.makeTempDir({ prefix: "write-pattern-lcov-" });
+  const dir = join(outer, "checkout");
+  const warn = console.warn;
+  const warnings: string[] = [];
+  console.warn = (...args: unknown[]) => warnings.push(args.join(" "));
+  try {
+    await Deno.mkdir(dir);
+    await Deno.writeTextFile(join(dir, "main.tsx"), "export {};\n");
+    const outside = join(outer, "outside.tsx");
+    await Deno.writeTextFile(outside, "export {};\n");
+    const collector = new PatternCoverageCollector();
+    for (
+      const fileName of [
+        "/main.tsx",
+        "/~cf/abc123/main.tsx",
+        "/gone.tsx",
+        toFileUrl(outside).href,
+      ]
+    ) {
+      collector.registerSpan({
+        fileName,
+        id: 1,
+        kind: "runtime",
+        startLine: 1,
+        endLine: 1,
+        startColumn: 1,
+        endColumn: 10,
+      });
+      collector.hit(fileName, 1);
+    }
+    const outputPath = join(dir, "coverage.lcov");
+    await writePatternCoverageLcov(collector, outputPath, {
+      root: dir,
+      checkoutRoot: dir,
+    });
+
+    assertEquals(
+      (await Deno.readTextFile(outputPath)).split("\n")
+        .filter((line) => line.startsWith("SF:")),
+      [`SF:${join(dir, "main.tsx")}`],
+    );
+    assertEquals(warnings.length, 1);
+    assert(warnings[0].includes(join(dir, "gone.tsx")));
+    assert(warnings[0].includes(outside));
+    assert(!warnings[0].includes("abc123"), "a mounted module is not lost");
+  } finally {
+    console.warn = warn;
+    await Deno.remove(outer, { recursive: true });
   }
 });
 

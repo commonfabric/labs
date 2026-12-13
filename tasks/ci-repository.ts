@@ -317,6 +317,7 @@ export async function workflowRecords(root: string): Promise<HandRecorded[]> {
 export const LABS = {
   ...LABS_RECORDS,
   workflow: CI_WORKFLOW,
+  defaultBranch: "main",
   dials: LABS_DIALS,
   topology: loadTopology,
   capabilities: CAPABILITIES,

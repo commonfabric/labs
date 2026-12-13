@@ -50,44 +50,19 @@ jobs:
       # this one sets.
       - name: 📥 Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: 🦕 Setup Deno
         uses: ./.github/actions/deno-setup
         with:
           cache: false
 
-      - name: 🔑 Authenticate to Google Cloud
-        id: auth
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
-        with:
-          project_id: commontools-core
-          workload_identity_provider: ${{ vars.TEST_RECORDS_COMPACTOR_WIF_PROVIDER }}
-          service_account: ${{ vars.TEST_RECORDS_COMPACTOR_SERVICE_ACCOUNT }}
-          token_format: access_token
-          create_credentials_file: false
-
-      # The dispatch input reaches the shell through the environment
-      # rather than through expansion into the script. An expansion is
-      # substituted before the shell parses the line, so a crafted value
-      # would run as part of this step — which is the step holding the
-      # access token. The window is quoted, then checked against the one
-      # shape it may take before it becomes an argument.
       - name: 📊 Compact closed days
-        env:
-          TEST_RECORDS_GCS_TOKEN: ${{ steps.auth.outputs.access_token }}
-          COMPACT_DAYS: ${{ inputs.days }}
-        run: |
-          set -euo pipefail
-          if [ -n "${COMPACT_DAYS}" ]; then
-            case "${COMPACT_DAYS}" in
-              ''|*[!0-9]*)
-                echo "days must be a whole number of days" >&2
-                exit 1
-                ;;
-            esac
-            deno run --unstable-lazy-dynamic-imports --allow-read --allow-env --allow-net \
-              tasks/ci.ts records-compact --days "${COMPACT_DAYS}"
-          else
-            deno run --unstable-lazy-dynamic-imports --allow-read --allow-env --allow-net \
-              tasks/ci.ts records-compact
-          fi
+        uses: ./.github/actions/test-records-compact
+        with:
+          dispatcher: tasks/ci.ts
+          days: ${{ inputs.days }}
+          project-id: commontools-core
+          workload-identity-provider: ${{ vars.TEST_RECORDS_COMPACTOR_WIF_PROVIDER }}
+          service-account: ${{ vars.TEST_RECORDS_COMPACTOR_SERVICE_ACCOUNT }}

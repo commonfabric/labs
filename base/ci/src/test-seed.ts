@@ -1,13 +1,14 @@
-#!/usr/bin/env -S deno run --allow-env=CF_TEST_SHUFFLE_SEED --allow-run=git
-
 /**
- * Prints the seed every test runner in this repository shuffles by, so
- * that a `deno test` spelled in a task can be handed it.
+ * Prints the seed every test runner of the repository it runs in shuffles
+ * by (`@commonfabric/test-support/shuffle`), so that a `deno test` written
+ * in a task can be handed it.
+ *
+ *   test-seed [--tomorrow]
  *
  * With `--tomorrow`, it prints the seed of the Pacific day after the
  * current one instead, which is the order the next day's commits will run
- * in. The workflow in `.github/workflows/test-order-tomorrow.yml` runs the
- * suites in that order.
+ * in, and which a repository's tomorrow's-order workflow runs the suites
+ * in (`./test-order-tomorrow`).
  *
  * The seed goes to standard output alone, which is what a command
  * substitution reads. The line naming it goes to standard error, so that
@@ -42,7 +43,7 @@ export function requestedSeed(args: readonly string[], now: Date): number {
  */
 export function main(
   args: readonly string[],
-  now: Date,
+  now: Date = new Date(),
   print: (line: string) => void = console.log,
   announce: (line: string) => void = console.error,
 ): number {
@@ -57,5 +58,3 @@ export function main(
   print(String(seed));
   return 0;
 }
-
-if (import.meta.main) Deno.exitCode = main(Deno.args, new Date());

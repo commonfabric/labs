@@ -274,6 +274,14 @@ describe("test-records-agent-config", () => {
       ]);
     });
 
+    it("writes no configuration for a harness that has none", async () => {
+      await install();
+      expect(
+        await reexportFromAgentConfigs(VARIABLE, KEY, MOVED, env, harnesses),
+      ).toEqual([]);
+      await expect(Deno.stat(config)).rejects.toThrow(Deno.errors.NotFound);
+    });
+
     it("reports an update that stood down as changed", async () => {
       await install();
       await Deno.writeTextFile(

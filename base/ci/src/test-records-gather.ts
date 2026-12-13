@@ -24,6 +24,7 @@ import {
   readResults,
   readSpool,
   recordsDir,
+  type ResultsDeclaration,
   serializeRecordLine,
   type TestIdentity,
   type TestRecord,
@@ -33,7 +34,7 @@ import {
   parseSeed,
   SHUFFLE_SEED_VARIABLE,
 } from "@commonfabric/test-support/shuffle";
-import { isObjectOrArray } from "@commonfabric/js-values/types";
+import { field, type Json } from "./json.ts";
 
 /** Facts only the job itself knows, shipped beside its records. */
 export interface JobFacts {
@@ -51,13 +52,8 @@ export interface JobFacts {
 }
 
 /** The head commit of the pull request the event describes, when any. */
-export function headCommitOfEvent(payload: unknown): string | undefined {
-  if (!isObjectOrArray(payload)) return undefined;
-  const pr = (payload as Record<string, unknown>).pull_request;
-  if (!isObjectOrArray(pr)) return undefined;
-  const head = (pr as Record<string, unknown>).head;
-  if (!isObjectOrArray(head)) return undefined;
-  const sha = (head as Record<string, unknown>).sha;
+export function headCommitOfEvent(payload: Json): string | undefined {
+  const sha = field(field(field(payload, "pull_request"), "head"), "sha");
   return typeof sha === "string" && sha.length > 0 ? sha : undefined;
 }
 
@@ -70,7 +66,7 @@ export interface CollectOptions {
    * What the results the execution's tests wrote into the spool are
    * recorded as. Absent where the execution ran no tests that write any.
    */
-  results?: { kind: string; scope: string };
+  results?: ResultsDeclaration;
 
   /**
    * The configuration these records were produced in. Every record takes
@@ -151,15 +147,16 @@ export async function collectRecords(
   const hooks: TestRecord[] = [];
   const failures = new Map<TestRecord, string>();
   const listed: TestRecord[] = [];
+  const { results } = options;
   if (options.spoolDir !== undefined) {
     const spooled = await readSpool(options.spoolDir);
     for (const warning of spooled.warnings) {
       console.warn(`test records: ${warning}`);
     }
     for (const record of spooled.records) records.push(record);
-    if (options.results !== undefined) {
+    if (results !== undefined) {
       const read = await readResults(options.spoolDir, {
-        ...options.results,
+        place: () => results,
         ...(options.known === undefined ? {} : { known: options.known }),
       });
       for (const warning of read.warnings) {
@@ -232,8 +229,9 @@ export async function gather(options: GatherOptions): Promise<void> {
   const eventPath = readEnv("GITHUB_EVENT_PATH", env);
   if (eventPath !== undefined && eventPath.length > 0) {
     try {
-      const payload = JSON.parse(await Deno.readTextFile(eventPath));
-      const headCommit = headCommitOfEvent(payload);
+      const headCommit = headCommitOfEvent(
+        JSON.parse(await Deno.readTextFile(eventPath)),
+      );
       if (headCommit !== undefined) facts.headCommit = headCommit;
     } catch {
       // The event payload is optional context; a job without one still

@@ -13,6 +13,7 @@ import {
   logTail,
   onPath,
   type OpenCapability,
+  platform,
   spawnOf,
   succeeds,
 } from "@commonfabric/ci/capabilities";
@@ -519,12 +520,19 @@ const compileCache: Capability = {
 };
 
 /**
+ * The platform every suite of this repository runs on: the Linux runners
+ * the lanes' job names, every one of whose suites runs whole on every push.
+ */
+export const LINUX = "linux";
+
+/**
  * Every capability a suite of this repository may name, by name: the
  * common ones, and this repository's own.
  */
 export const CAPABILITIES: ReadonlyMap<string, LabsCapability> = new Map(
   [
     ...COMMON_CAPABILITIES,
+    platform(LINUX, "a Linux runner", "every-push"),
     fuse,
     toolshed,
     bakedToolshed("default"),

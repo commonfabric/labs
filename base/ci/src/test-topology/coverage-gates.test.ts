@@ -82,17 +82,80 @@ describe("coverage-gates", () => {
         .toEqual(["runtime/bakery/e2e.ts"]);
     });
 
-    it("lists a gate once where a suite declares its set twice", () => {
-      const twice = coverageGateSuite([suite("workspace-unit", [
-        bakery,
-        { ...bakery, units: ["runtime/bakery/e2e.ts"] },
-        cellar,
-      ])], members);
-      expect(twice.units).toEqual([
-        "workspace-unit/runtime/bakery",
-        "workspace-unit/runtime/cellar",
-      ]);
-      expect(twice.whole).toEqual(twice.units);
+    it("throws where a suite declares one member's set twice", () => {
+      expect(() =>
+        coverageGateSuite([suite("workspace-unit", [
+          bakery,
+          { ...bakery, units: ["runtime/bakery/e2e.ts"] },
+          cellar,
+        ])], members)
+      ).toThrow(
+        "the gates of workspace-unit/runtime/bakery and " +
+          "workspace-unit/runtime/bakery both record as",
+      );
+    });
+
+    describe("over two members of one scope", () => {
+      // A member's scope is the package its records name, and two members
+      // can be counted under one, such as a package's code and its tools.
+      const shared: CoverageMember[] = [
+        {
+          name: "runtime/bakery",
+          scope: "bakery",
+          sources: ["runtime/bakery"],
+        },
+        {
+          name: "runtime/bakery/tools",
+          scope: "bakery",
+          sources: ["runtime/bakery/tools"],
+        },
+      ];
+      const tools: MeasuredSet = {
+        member: "runtime/bakery/tools",
+        reachedBy: ["runtime/bakery/tools/"],
+        units: ["runtime/bakery/tools/sift.test.ts"],
+      };
+      const both = coverageGateSuite(
+        [suite("workspace-unit", [bakery, tools])],
+        shared,
+      );
+
+      it("gives each set an identity of its own", () => {
+        expect(both.units).toEqual([
+          "workspace-unit/runtime/bakery",
+          "workspace-unit/runtime/bakery/tools",
+        ]);
+        expect(both.judges!.get("workspace-unit/runtime/bakery")?.identity)
+          .toEqual({
+            k: "gate",
+            s: "bakery",
+            n: "coverage-gate workspace-unit/runtime/bakery",
+          });
+        expect(
+          both.judges!.get("workspace-unit/runtime/bakery/tools")?.identity,
+        ).toEqual({
+          k: "gate",
+          s: "bakery",
+          n: "coverage-gate workspace-unit/runtime/bakery/tools",
+        });
+      });
+
+      it("locates each set's record to that set's gate alone", () => {
+        for (
+          const ref of measuredSets([suite("workspace-unit", [bakery, tools])])
+        ) {
+          expect(both.locate({ test: coverageGateIdentity(ref, shared) }))
+            .toEqual({
+              level: "unit",
+              unit: `workspace-unit/${ref.set.member}`,
+            });
+        }
+        expect(
+          both.locate({
+            test: { k: "gate", s: "bakery", n: "coverage-gate workspace-unit" },
+          }),
+        ).toBeUndefined();
+      });
     });
 
     it("judges the units of its set that this configuration runs", () => {
@@ -110,7 +173,11 @@ describe("coverage-gates", () => {
       expect(partial.judges!.get("workspace-unit/runtime/bakery")).toEqual({
         suite: "workspace-unit",
         units: ["runtime/bakery/glaze.test.ts"],
-        identity: { k: "gate", s: "bakery", n: "coverage-gate workspace-unit" },
+        identity: {
+          k: "gate",
+          s: "bakery",
+          n: "coverage-gate workspace-unit/runtime/bakery",
+        },
       });
     });
 
@@ -136,7 +203,7 @@ describe("coverage-gates", () => {
       const identity = {
         k: "gate",
         s: "bakery",
-        n: "coverage-gate workspace-unit",
+        n: "coverage-gate workspace-unit/runtime/bakery",
       };
       expect(gates.locate({ test: { ...identity, k: "unit" } }))
         .toBeUndefined();
@@ -144,6 +211,11 @@ describe("coverage-gates", () => {
         .toBeUndefined();
       expect(gates.locate({ test: { ...identity, n: "coverage-gate runner" } }))
         .toBeUndefined();
+      expect(
+        gates.locate({
+          test: { ...identity, n: "coverage-gate workspace-unit" },
+        }),
+      ).toBeUndefined();
       expect(gates.locate({ test: { ...identity, v: "server-execution" } }))
         .toBeUndefined();
     });
@@ -162,8 +234,11 @@ describe("coverage-gates", () => {
   describe("coverageGateIdentity()", () => {
     it("records a gate under the scope of the member it counts", () => {
       const ref = { suite: "workspace-unit", set: cellar };
-      expect(coverageGateIdentity(ref, members))
-        .toEqual({ k: "gate", s: "cellar", n: "coverage-gate workspace-unit" });
+      expect(coverageGateIdentity(ref, members)).toEqual({
+        k: "gate",
+        s: "cellar",
+        n: "coverage-gate workspace-unit/runtime/cellar",
+      });
     });
 
     it("throws for a set over a member the repository does not declare", () => {

@@ -44,13 +44,13 @@ import {
   describeCapabilityLogs,
   describeConflicts,
   gitOutput,
+  joinedPlan,
   judgeBatch,
   landedFiles,
   type LaneDeps,
   type LaneOptions,
   LaneStop,
   pathsOf,
-  planOver,
   rerunCommands,
   resolveManifest,
   runBatch,
@@ -62,8 +62,9 @@ import {
   finishRunRecording,
   type RunRecording,
   startRunRecording,
-} from "./test-records.ts";
+} from "@commonfabric/ci/records-local";
 import {
+  census,
   pricedForRun,
   type PricedManifest,
 } from "@commonfabric/ci/selection/census";
@@ -90,6 +91,7 @@ import {
 import type { Suite } from "@commonfabric/ci/suite";
 import { wholeUnits } from "@commonfabric/ci/topology";
 import { LABS } from "./ci-repository.ts";
+import { LABS_LOCAL } from "./local-recording.ts";
 import { BUILDING_SUITE } from "./test-topology/binaries.ts";
 import { changeReach, MODULE_EXTENSIONS } from "./typecheck.ts";
 
@@ -977,15 +979,24 @@ export async function main(
     );
   }
   const landed = await landedFiles(root, base, fetched.manifest?.commit);
-  const { read, laid } = planOver({
-    suites,
+  const dials = deriveDials(repository.dials);
+  const { excluded } = repository.coverage;
+  const ci = joinedPlan(suites, repository.capabilities, {
     manifest: fetched.manifest,
     changed,
     landed,
     full: false,
-    dials: deriveDials(repository.dials),
-    excluded: repository.coverage.excluded,
+    dials,
+    excluded,
   });
+  const read = census(
+    suites,
+    fetched.manifest,
+    changed,
+    landed,
+    dials,
+    excluded,
+  );
   // A pull request prices the suites of the coverage gates it chose as run
   // with coverage on. This run measures nothing, so it prices none so.
   const manifest = pricedForRun(read, suites, () => false).manifest;
@@ -994,7 +1005,7 @@ export async function main(
   const gap = gapOf({
     manifest,
     suites,
-    ci: laid,
+    ci,
     reached: unitsReached(changed, reach(changed), sources),
     budgetSeconds: options.seconds,
     registry: repository.capabilities,
@@ -1039,7 +1050,7 @@ if (import.meta.main) {
     ...(githubToken === undefined ? {} : { githubToken }),
     manifest: ({ at }) => fetchManifest({ at, store: LABS.store }),
     repository: LABS,
-    recording: () => startRunRecording(),
+    recording: () => startRunRecording(LABS_LOCAL),
     stop: stopOnSignals,
   });
 }

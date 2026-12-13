@@ -5,7 +5,10 @@
 /**
  * Every continuous-integration tool this repository runs, by name, each
  * handed this repository's value: `LABS`, or `LABS_RECORDS`, whose module
- * loads no topology, for a tool that holds a write token.
+ * loads no topology, for a tool that holds a write token. The personal key
+ * tool is handed the key broker, `LABS_KEY_BROKER`, instead, and
+ * tomorrow's-order tool the few constants it reads, so that it loads no
+ * topology either.
  *
  *   deno run --unstable-lazy-dynamic-imports <permissions> tasks/ci.ts \
  *     <tool> [args]
@@ -56,6 +59,27 @@ const TOOLS: Record<string, Tool> = {
   "records-relay": records(() => import("@commonfabric/ci/records-relay")),
   "records-compact": records(() => import("@commonfabric/ci/records-compact")),
   "records-report": records(() => import("@commonfabric/ci/records-report")),
+  "test-order-tomorrow": async (args) => {
+    const [{ main }, { CI_WORKFLOW, ORDER_JOB_NAME, REPO }] = await Promise
+      .all([
+        import("@commonfabric/ci/test-order-tomorrow"),
+        import("./test-records-config.ts"),
+      ]);
+    return main(args, {
+      name: REPO,
+      workflow: CI_WORKFLOW,
+      job: ORDER_JOB_NAME,
+    });
+  },
+  "test-records-key": async (args) => {
+    const [{ defaultDeps, main }, { LABS_KEY_BROKER }] = await Promise.all([
+      import("@commonfabric/ci/records-key"),
+      import("./test-records-config.ts"),
+    ]);
+    return main(args, defaultDeps(LABS_KEY_BROKER));
+  },
+  "test-seed": async (args) =>
+    (await import("@commonfabric/ci/test-seed")).main(args),
   "write-coverage-lcov": async (args) => {
     const [{ main }, { isTrackedSourcePath }, { dirname, fromFileUrl }] =
       await Promise.all([

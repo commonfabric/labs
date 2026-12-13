@@ -191,6 +191,17 @@ export function laneMeasurementName(kind: LaneMeasurementKind): string {
  */
 export const RERUN_MEASUREMENT_NAME = `${LANE_MEASUREMENT_PREFIX}reruns`;
 
+/**
+ * What a lane that did not run its platform's share whole records, as a
+ * record with no figure: a pull request's lanes, and a push's lanes of a
+ * platform run whole only nightly, which run what a pull request would.
+ * A reader takes a run of the default branch whose lane records this as a
+ * pull request's run, so that what the lane left out is not read as
+ * something the default branch stopped running. A lane before this record
+ * existed ran its platform whole wherever it ran on the default branch.
+ */
+export const PARTIAL_MEASUREMENT_NAME = `${LANE_MEASUREMENT_PREFIX}partial`;
+
 /** Which of the three a lane measurement is, from its name. */
 export function laneMeasurement(name: string): LaneMeasurementKind | undefined {
   for (const kind of ["spent", "projected", "bound"] as const) {

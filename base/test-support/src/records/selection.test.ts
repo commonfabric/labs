@@ -399,6 +399,13 @@ describe("selection", () => {
       expect(parsed?.entries.length).toBe(manifest.entries.length);
     });
 
+    it("carries the flake counts an entry names", () => {
+      const manifest = sampleManifest();
+      manifest.entries[0]!.flakeEvidence = { flakes: 2, runs: 10 };
+      expect(parseManifest(JSON.stringify(manifest))?.entries[0]?.flakeEvidence)
+        .toEqual({ flakes: 2, runs: 10 });
+    });
+
     it("rejects flake counts that cannot both be true", () => {
       // Counts of runs, and a test cannot disagree with itself more
       // often than it ran. A count past its own denominator would put
@@ -475,6 +482,18 @@ describe("selection", () => {
       });
       const parsed = parseManifest(JSON.stringify(manifest));
       expect(parsed?.entries[0]?.disagreements).toEqual([kept]);
+    });
+
+    it("carries a disagreement whose passing run is not named", () => {
+      const disagreement = {
+        day: "2026-08-19",
+        commit: "c2",
+        failed: { place: "local" as const },
+      };
+      const manifest = sampleManifest();
+      manifest.entries[0]!.disagreements = [disagreement];
+      expect(parseManifest(JSON.stringify(manifest))?.entries[0]?.disagreements)
+        .toEqual([disagreement]);
     });
 
     it("reads an entry whose disagreements all fail to read as holding none", () => {

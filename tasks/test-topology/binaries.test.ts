@@ -57,9 +57,15 @@ describe("the binary build suites", () => {
       { root: "/repo", outputDir: "/out", spoolDir: "/spool" },
     );
     return invocations.then((made) => {
-      expect(made.length).toBe(2);
-      expect(made[0]!.command).toContain("build-binary cf");
-      expect(made[1]!.command).toContain("build-binary toolshed");
+      expect(made.map((invocation) => invocation.exitStatus)).toEqual([
+        { k: "gate", s: "repo", n: "build-binary cf" },
+        { k: "gate", s: "repo", n: "build-binary toolshed" },
+      ]);
+      expect(made[0]!.command.slice(1)).toEqual([
+        "task",
+        "build-binaries",
+        "cf",
+      ]);
     });
   });
 

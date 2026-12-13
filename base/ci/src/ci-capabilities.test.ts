@@ -5,6 +5,7 @@ import {
   type Capability,
   COMMON_CAPABILITIES,
   type ExecOptions,
+  exitOf,
   openCapabilities,
   resolveCapabilities,
   run,
@@ -433,6 +434,15 @@ describe("spawn()", () => {
     } finally {
       await Deno.remove(dir, { recursive: true });
     }
+  });
+});
+
+describe("exitOf()", () => {
+  it("says which signal killed a process, or the code it exited with", () => {
+    expect(exitOf({ success: false, code: 143, signal: "SIGTERM" }))
+      .toBe("was killed by SIGTERM");
+    expect(exitOf({ success: false, code: 143, signal: null }))
+      .toBe("exited with code 143");
   });
 });
 

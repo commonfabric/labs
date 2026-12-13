@@ -6,9 +6,13 @@ import {
 } from "@commonfabric/test-support/records";
 import { describe, it } from "@commonfabric/test-support/test";
 import {
+  commandSuite,
   coverageMemberDirectory,
   denoTestCommand,
   fileSuite,
+  type Invocation,
+  pathSuite,
+  reachedByChange,
   type Suite,
   unavailableFrom,
   unavailableUnits,
@@ -46,15 +50,19 @@ function twoParts() {
 
 describe("reading a configuration's skip registry", () => {
   it("takes a whole-file entry out and leaves a step entry's file in", () => {
-    const { excluded, unavailable } = unavailableFrom([
-      { file: "a.test.ts", phase: "phase-3", reason: "not landed" },
-      {
-        file: "b.test.ts",
-        step: "bakes > slowly",
-        phase: "phase-4",
-        reason: "that step is not landed",
-      },
-    ], "runtime/oven");
+    const { excluded, unavailable } = unavailableFrom(
+      [
+        { file: "a.test.ts", phase: "phase-3", reason: "not landed" },
+        {
+          file: "b.test.ts",
+          step: "bakes > slowly",
+          phase: "phase-4",
+          reason: "that step is not landed",
+        },
+      ],
+      "runtime/oven",
+      { kind: "integration", scope: "oven" },
+    );
     expect([...excluded]).toEqual(["runtime/oven/a.test.ts"]);
     expect(unavailable.map((entry) => entry.leafName)).toEqual([
       undefined,
@@ -106,6 +114,64 @@ describe("a suite of deno test files over several packages", () => {
     expect(JSON.parse(await Deno.readTextFile(listed!))).toEqual({
       "runtime/oven/integration/bake.test.ts": ["bakes > slowly"],
     });
+    await Deno.remove(outputDir, { recursive: true });
+  });
+
+  it("writes the runner's own names in the skip list of a suite whose names its files qualify", async () => {
+    // The identities hold the file, and the runner reading the list knows
+    // each test by the rest of its name, a leaf its registry declares
+    // unavailable included.
+    const outputDir = await Deno.makeTempDir({ prefix: "file-suite-" });
+    const unit = "tools/test/parse.test.ts";
+    const registry = [{
+      file: "test/parse.test.ts",
+      step: "parse > slowly",
+      reason: "the parser it needs has not landed",
+    }];
+    const suiteRecording = (qualifying: { qualifiedByFile?: boolean }) => {
+      const records = { kind: "unit", scope: "tools", ...qualifying };
+      return fileSuite({
+        id: "tools",
+        needs: ["deno"],
+        parts: [{
+          packageDir: "tools",
+          flags: [],
+          records,
+          files: [unit],
+          unavailable: unavailableFrom(registry, "tools", records).unavailable,
+        }],
+      });
+    };
+    const qualified = suiteRecording({ qualifiedByFile: true });
+    expect(qualified.unavailable.map(({ leafName }) => leafName)).toEqual([
+      `${unit}::parse > slowly`,
+    ]);
+    const [invocation] = await qualified.command(
+      [{ unit, skip: [`${unit}::parse > empty`] }],
+      { ...context, outputDir },
+    );
+    expect(invocation!.results?.qualifiedByFile).toBe(true);
+    expect(
+      parseSkipList(
+        await Deno.readTextFile(invocation!.env![SKIP_LIST_VARIABLE]!),
+      ),
+    ).toEqual({ [unit]: ["parse > empty", "parse > slowly"] });
+    // A name the file does not qualify is no identity of the unit's.
+    await expect(
+      qualified.command(
+        [{ unit, skip: ["parse > empty"] }],
+        { ...context, outputDir },
+      ),
+    ).rejects.toThrow("is not qualified by");
+    // Unqualified, the names go into the list as the plan and the registry
+    // gave them.
+    const [plain] = await suiteRecording({}).command(
+      [{ unit, skip: ["parse > empty"] }],
+      { ...context, outputDir },
+    );
+    expect(
+      parseSkipList(await Deno.readTextFile(plain!.env![SKIP_LIST_VARIABLE]!)),
+    ).toEqual({ [unit]: ["parse > empty", "parse > slowly"] });
     await Deno.remove(outputDir, { recursive: true });
   });
 
@@ -241,11 +307,11 @@ describe("a suite of deno test files over several packages", () => {
       .toEqual([]);
   });
 
-  it("tells its runner the unscored coverage directory through the variable it names", async () => {
+  it("tells its runner the member's coverage directory through the variable it names", async () => {
     const reporting = fileSuite({
       id: "reporting",
       needs: ["deno"],
-      unscoredCoverageVariable: "OVEN_LCOV_DIR",
+      lcovVariable: "OVEN_LCOV_DIR",
       parts: [{
         packageDir: "runtime/oven",
         flags: ["-A"],
@@ -256,19 +322,26 @@ describe("a suite of deno test files over several packages", () => {
     const requests = [{ unit: "runtime/oven/a.test.ts", skip: [] }];
     const [handed] = await reporting.command(requests, {
       ...context,
-      unscoredCoverageDir: "/cov/unscored/reporting",
+      coverageDir: "/cov/reporting",
     });
-    expect(handed!.env?.OVEN_LCOV_DIR).toBe("/cov/unscored/reporting");
-    // A run that collects no unscored coverage names no directory.
+    // Its reports go beside the profiles of the member they measure.
+    expect(handed!.env?.OVEN_LCOV_DIR).toBe("/cov/reporting/runtime__oven");
+    expect(handed!.env?.DENO_COVERAGE_DIR).toBe("/cov/reporting/runtime__oven");
+    // A run that measures nothing, or not this member, names no directory.
     const [unasked] = await reporting.command(requests, context);
     expect(unasked!.env).not.toHaveProperty("OVEN_LCOV_DIR");
-    // A runner that writes no reports of its own is told nothing.
+    const [elsewhere] = await reporting.command(requests, {
+      ...context,
+      coverageDir: "/cov/reporting",
+      measuredMembers: new Set(["runtime/mill"]),
+    });
+    expect(elsewhere!.env).not.toHaveProperty("OVEN_LCOV_DIR");
+    // A runner that writes no reports of its own is told nothing more.
     const [silent] = await twoParts().command(
       [{ unit: "runtime/mill/integration/grind.test.ts", skip: [] }],
-      { ...context, unscoredCoverageDir: "/cov/unscored/package" },
+      { ...context, coverageDir: "/cov/package" },
     );
-    expect(Object.values(silent!.env ?? {}))
-      .not.toContain("/cov/unscored/package");
+    expect(Object.keys(silent!.env ?? {})).not.toContain("OVEN_LCOV_DIR");
   });
 });
 
@@ -439,5 +512,274 @@ describe("naming a member's coverage directory", () => {
     expect(() => coverageMemberDirectory("runtime/one__two")).toThrow(
       "cannot be measured",
     );
+  });
+});
+
+describe("what a change reaches a declaration by", () => {
+  const reaches = (reachedBy: readonly string[], at: string) =>
+    reachedByChange(reachedBy, new Set([at]));
+
+  it("reaches a file entry by that file alone", () => {
+    expect(reaches(["src/a.ts"], "src/a.ts")).toBe(true);
+    expect(reaches(["src/a.ts"], "src/a.tsx")).toBe(false);
+    expect(reaches(["src/a.ts"], "lib/src/a.ts")).toBe(false);
+  });
+
+  it("reaches a directory entry by everything under it, and not a lookalike", () => {
+    expect(reaches(["src/lib/"], "src/lib/a/b.ts")).toBe(true);
+    expect(reaches(["src/lib/"], "src/library.ts")).toBe(false);
+    expect(reaches(["src/lib/"], "src/lib")).toBe(false);
+  });
+
+  it("reaches a `*` entry by any name within its one segment", () => {
+    const entry = ["src/lib/search/eval_*.py"];
+    expect(reaches(entry, "src/lib/search/eval_recall.py")).toBe(true);
+    expect(reaches(entry, "src/lib/search/eval_.py")).toBe(true);
+    // A lookalike by name, and one a directory deeper.
+    expect(reaches(entry, "src/lib/search/evaluate.py")).toBe(false);
+    expect(reaches(entry, "src/lib/search/eval_x/run.py")).toBe(false);
+    expect(reaches(entry, "src/lib/search/eval_recall.pyc")).toBe(false);
+  });
+
+  it("reaches a `**` entry by any run of directories, none included", () => {
+    expect(reaches(["src/**/test/"], "src/test/a.ts")).toBe(true);
+    expect(reaches(["src/**/test/"], "src/a/b/test/c/d.ts")).toBe(true);
+    expect(reaches(["src/**/test/"], "src/a/contest/d.ts")).toBe(false);
+    expect(reaches(["**/deno.json"], "deno.json")).toBe(true);
+    expect(reaches(["**/deno.json"], "a/b/deno.json")).toBe(true);
+    expect(reaches(["**/deno.json"], "a/b/deno.jsonc")).toBe(false);
+  });
+
+  it("reaches `**` alone by every path of the tree", () => {
+    for (const at of ["README.md", ".github/workflows/ci.yml", "a/b/c/d"]) {
+      expect(reaches(["**"], at)).toBe(true);
+    }
+    expect(reachedByChange(["**"], new Set())).toBe(false);
+  });
+
+  it("takes back out what an entry opening with `!` names", () => {
+    const entry = ["docs/", "!docs/history/"];
+    expect(reaches(entry, "docs/a.md")).toBe(true);
+    expect(reaches(entry, "docs/history/a.md")).toBe(false);
+    expect(
+      reachedByChange(entry, new Set(["docs/history/a.md", "docs/b.md"])),
+    ).toBe(true);
+    expect(reaches(["**", "!*.md"], "README.md")).toBe(false);
+    expect(reaches(["**", "!*.md"], "docs/a.md")).toBe(true);
+  });
+});
+
+describe("a suite of checks", () => {
+  const checks = commandSuite({
+    id: "repo-checks",
+    needs: ["deno"],
+    scope: "repo",
+    checks: [
+      {
+        name: "deno-lint",
+        kind: "lint",
+        reachedBy: ["**/*.ts"],
+        command: () => ["deno", "lint"],
+      },
+      {
+        name: "check-aliases",
+        kind: "gate",
+        reachedBy: ["aliases/"],
+        cwd: "tools",
+        command: (
+          context,
+        ) => ["deno", "task", "aliases", context.baseRef ?? ""],
+      },
+    ],
+  });
+  const context = { root: "/repo", outputDir: "/out", spoolDir: "/spool" };
+
+  it("makes each check one whole unit on its kind's surface", () => {
+    expect(checks.units).toEqual(["deno-lint", "check-aliases"]);
+    expect(checks.whole).toEqual(checks.units);
+    expect(checks.recordSurfaces).toEqual([
+      { kind: "lint", scope: "repo" },
+      { kind: "gate", scope: "repo" },
+    ]);
+  });
+
+  it("reaches the checks a change touches what they declare, and no others", () => {
+    expect(checks.unitsForChange!(new Set(["aliases/a.jsonl"]))).toEqual([
+      "check-aliases",
+    ]);
+    expect(checks.unitsForChange!(new Set(["README.md"]))).toEqual([]);
+  });
+
+  it("locates a record only under its own check's kind, scope and no variant", () => {
+    const lint = { k: "lint", s: "repo", n: "deno-lint" };
+    expect(checks.locate({ test: lint })).toEqual({
+      level: "unit",
+      unit: "deno-lint",
+    });
+    expect(checks.locate({ test: { ...lint, k: "gate" } })).toBeUndefined();
+    expect(checks.locate({ test: { ...lint, s: "runner" } })).toBeUndefined();
+    expect(checks.locate({ test: { ...lint, v: "slow" } })).toBeUndefined();
+    expect(checks.locate({ test: { ...lint, n: "deno-fmt" } }))
+      .toBeUndefined();
+  });
+
+  it("asks the lane to record each check from its command's exit status", async () => {
+    const made = await checks.command([
+      { unit: "check-aliases", skip: [] },
+    ], { ...context, baseRef: "origin/main" });
+    expect(made).toEqual([{
+      command: ["deno", "task", "aliases", "origin/main"],
+      cwd: "/repo/tools",
+      exitStatus: { k: "gate", s: "repo", n: "check-aliases" },
+    }]);
+    const [lint] = await checks.command(
+      [{ unit: "deno-lint", skip: [] }],
+      context,
+    );
+    expect(lint!.cwd).toBe("/repo");
+  });
+
+  it("refuses a unit that is none of its checks rather than leaving it unrun", async () => {
+    await expect(
+      checks.command([
+        { unit: "deno-lint", skip: [] },
+        { unit: "elsewhere", skip: [] },
+      ], context),
+    ).rejects.toThrow("the suite repo-checks holds no unit elsewhere");
+  });
+
+  it("refuses two checks of one name, and takes two of different names", () => {
+    const check = {
+      name: "deno-lint",
+      kind: "lint",
+      reachedBy: [],
+      command: () => ["deno", "lint"],
+    };
+    expect(() =>
+      commandSuite({
+        id: "twice",
+        needs: [],
+        scope: "repo",
+        checks: [check, { ...check, kind: "gate" }],
+      })
+    ).toThrow("the suite twice has two checks named deno-lint");
+    expect(
+      commandSuite({
+        id: "once",
+        needs: [],
+        scope: "repo",
+        checks: [check, { ...check, name: "deno-lint-again" }],
+      }).units,
+    ).toEqual(["deno-lint", "deno-lint-again"]);
+  });
+
+  it("types an invocation as recording either its results or its exit status", () => {
+    // An exit status is the outcome itself, so results read beside it would
+    // record the one check twice.
+    const exit: Invocation = {
+      command: ["deno", "task", "aliases"],
+      cwd: "/repo",
+      exitStatus: { k: "gate", s: "repo", n: "check-aliases" },
+    };
+    const results: Invocation = {
+      command: ["deno", "test"],
+      cwd: "/repo",
+      results: { kind: "unit", scope: "repo" },
+    };
+    // @ts-expect-error: an invocation records one way or the other.
+    const both: Invocation = {
+      ...exit,
+      results: { kind: "unit", scope: "repo" },
+    };
+    expect([exit.results, results.exitStatus, both.command]).toEqual([
+      undefined,
+      undefined,
+      exit.command,
+    ]);
+  });
+});
+
+describe("a suite of paths", () => {
+  const units = ["patterns/a/a.test.tsx", "patterns/b/b.test.tsx"];
+  const patterns = pathSuite({
+    id: "pattern-unit",
+    needs: ["deno"],
+    command: (paths) => ["run-patterns", ...paths, "--root", "."],
+    units,
+    records: { kind: "pattern", scope: "patterns" },
+    lcovVariable: "PATTERN_LCOV",
+  });
+  const context = { root: "/repo", outputDir: "/out", spoolDir: "/spool" };
+
+  it("runs its command over exactly the paths it was given", async () => {
+    const [invocation] = await patterns.command(
+      [{ unit: units[1]!, skip: [] }],
+      context,
+    );
+    expect(invocation!.command).toEqual([
+      "run-patterns",
+      units[1],
+      "--root",
+      ".",
+    ]);
+    expect(invocation!.cwd).toBe("/repo");
+    // Unmeasured, it is told nowhere to write coverage.
+    expect(invocation!.env).toEqual({});
+    expect(await patterns.command([], context)).toEqual([]);
+  });
+
+  it("refuses a path it does not hold rather than leaving it unrun", async () => {
+    await expect(
+      patterns.command([
+        { unit: units[0]!, skip: [] },
+        { unit: "patterns/gone.test.tsx", skip: [] },
+      ], context),
+    ).rejects.toThrow(
+      "the suite pattern-unit holds no unit patterns/gone.test.tsx",
+    );
+  });
+
+  it("writes both kinds of coverage into one directory of its own", async () => {
+    const [invocation] = await patterns.command(
+      [{ unit: units[0]!, skip: [] }],
+      {
+        root: "/repo",
+        outputDir: "/out",
+        spoolDir: "/spool",
+        coverageDir: "/cov",
+      },
+    );
+    expect(invocation!.env).toEqual({
+      DENO_COVERAGE_DIR: "/cov/pattern-unit",
+      PATTERN_LCOV: "/cov/pattern-unit",
+    });
+  });
+
+  it("runs unmeasured where the batch measures only members it is not", async () => {
+    const run = (measuredMembers: ReadonlySet<string>) =>
+      patterns.command([{ unit: units[0]!, skip: [] }], {
+        root: "/repo",
+        outputDir: "/out",
+        spoolDir: "/spool",
+        coverageDir: "/cov",
+        measuredMembers,
+      });
+    const [unmeasured] = await run(new Set(["runtime/bakery"]));
+    expect(unmeasured!.env).toEqual({});
+    const [measured] = await run(new Set(["pattern-unit"]));
+    expect(measured!.env?.DENO_COVERAGE_DIR).toBe("/cov/pattern-unit");
+  });
+
+  it("locates a record named for one of its files, on its surface, with no variant", () => {
+    const test = { k: "pattern", s: "patterns", n: units[0]! };
+    expect(patterns.locate({ test })).toEqual({
+      level: "unit",
+      unit: units[0],
+    });
+    expect(patterns.locate({ test: { ...test, n: "patterns/gone.test.tsx" } }))
+      .toBeUndefined();
+    expect(patterns.locate({ test: { ...test, k: "unit" } })).toBeUndefined();
+    expect(patterns.locate({ test: { ...test, v: "slow" } })).toBeUndefined();
+    expect(patterns.whole).toEqual(units);
   });
 });

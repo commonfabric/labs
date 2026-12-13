@@ -999,7 +999,11 @@ describe("plan", () => {
     ): GateChoice {
       return {
         entry: sampleEntry(
-          { k: "gate", s: "memory", n: "coverage-gate workspace-unit" },
+          {
+            k: "gate",
+            s: "memory",
+            n: "coverage-gate workspace-unit/runtime/memory",
+          },
           {
             suite: "coverage-gate",
             unit: "workspace-unit/runtime/memory",
@@ -1027,7 +1031,7 @@ describe("plan", () => {
         gates: [gate],
       });
       expect(result.gates.map((s) => [s.entry.test.n, s.reason])).toEqual([[
-        "coverage-gate workspace-unit",
+        "coverage-gate workspace-unit/runtime/memory",
         "value",
       ]]);
       expect(forGate(result).map((s) => testIdentityKey(s.entry.test)).sort())
