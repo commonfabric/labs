@@ -100,11 +100,9 @@ import {
 } from "./test-selection/census.ts";
 import type { CoverageGateSelection } from "./test-selection/coverage.ts";
 import { coverageGateSuite } from "./test-topology/coverage-gates.ts";
-import { collectSetReports } from "./coverage-gate.ts";
 import {
   type CommandContext,
   commandSuite,
-  coverageMemberDirectory,
   fileSuite,
   type Invocation,
   type Suite,
@@ -5039,8 +5037,8 @@ describe("the lane's own housekeeping", () => {
     expect(partial.records).toContain(marker);
     expect(change.records).not.toContain(marker);
     expect(whole.records).not.toContain(marker);
-    // What it measured is part of what the repository-wide figure counts,
-    // so the coverage report reads that figure as incomparable.
+    // It measures nothing of its platform, so the coverage report reads the
+    // repository-wide figure as incomparable.
     expect(partial.incomparable).toBe(
       `${TEST_PLATFORM.id}: the lane ran part of the platform's share, as ` +
         "a pull request would\n",
@@ -8660,124 +8658,6 @@ describe("what a lane measures", () => {
       expect(laid.lanes[0]!.projectedSeconds).toBe(30);
     });
   });
-
-  it("marks, in a partial lane, the report of every set whose gate its plan did not choose", async () => {
-    // The lane's one suite measures two members, its runner writes a
-    // profile for each, and the change reaches only the bakery, so the
-    // plan chooses only the bakery's gate and runs only that set whole.
-    const repo = await Deno.makeTempDir({ prefix: "lane-partial-" });
-    const work = await Deno.makeTempDir({ prefix: "lane-partial-out-" });
-    const git = (...args: string[]) =>
-      new Deno.Command("git", {
-        args: ["-c", "commit.gpgsign=false", ...args],
-        cwd: repo,
-        env: {
-          ...Deno.env.toObject(),
-          GIT_AUTHOR_NAME: "A",
-          GIT_AUTHOR_EMAIL: "a@example.com",
-          GIT_COMMITTER_NAME: "A",
-          GIT_COMMITTER_EMAIL: "a@example.com",
-        },
-        stdout: "null",
-        stderr: "null",
-      }).output();
-    const members = ["runtime/bakery", "runtime/oven"];
-    const measured = suite({
-      id: "workspace-unit",
-      units: members.map((member) => `${member}/one.test.ts`),
-      measured: members.map((member) => ({
-        member,
-        reachedBy: [`${member}/`],
-        units: [`${member}/one.test.ts`],
-      })),
-      command: async (_units, context) => {
-        for (const member of members) {
-          if (context.coverageDir === undefined) continue;
-          await Deno.mkdir(
-            `${context.coverageDir}/${coverageMemberDirectory(member)}`,
-            { recursive: true },
-          );
-        }
-        return [];
-      },
-    });
-    const suites = [
-      measured,
-      coverageGateSuite(
-        [measured],
-        members.map((name) => ({
-          name,
-          scope: basename(name),
-          sources: [name],
-        })),
-      ),
-    ];
-    // The oven's one test costs more than a lane holds, so its gate,
-    // which would run it, is chosen nowhere.
-    const manifest = manifestOf([
-      ...members.map((member) => ({
-        test: {
-          k: "gate",
-          s: basename(member),
-          n: "coverage-gate workspace-unit",
-        },
-        suite: "coverage-gate",
-        unit: `workspace-unit/${member}`,
-        cost: 0,
-        score: 0.9,
-      })),
-      ...members.map((member, i) => ({
-        test: { k: "unit", s: "bakery", n: member },
-        unit: `${member}/one.test.ts`,
-        cost: i === 0 ? 10 : TEST_DIALS.LANE_BUDGET_SECONDS * 10,
-      })),
-    ]);
-    const log = console.log;
-    console.log = () => {};
-    try {
-      await git("init", "-q");
-      await Deno.writeTextFile(`${repo}/kept.ts`, "a");
-      await git("add", ".");
-      await git("commit", "-q", "-m", "one");
-      await git("branch", "base");
-      await Deno.mkdir(`${repo}/runtime/bakery`, { recursive: true });
-      await Deno.writeTextFile(`${repo}/runtime/bakery/glaze.ts`, "b");
-      await git("add", ".");
-      await git("commit", "-q", "-m", "two");
-      const marked = async (partial: boolean) => {
-        const coverageDir = `${work}/${partial ? "partial" : "change"}`;
-        await runLane({
-          lane: 1,
-          of: 1,
-          full: false,
-          base: "base",
-          at: "2026-09-01T00:00:00.000Z",
-          ...(partial ? { partial } : {}),
-          dryRun: false,
-          laneCount: false,
-          root: repo,
-          coverageDir,
-        }, {
-          repository: {
-            ...BAKERY,
-            aliases: noAliasesFrom(repo),
-            topology: () => Promise.resolve(suites),
-          },
-          manifest: () => Promise.resolve({ manifest }),
-          spool: () => undefined,
-        });
-        return (await collectSetReports(coverageDir)).marked;
-      };
-      // The figures leave out the oven's set, and only a partial lane
-      // marks it.
-      expect([...await marked(true)]).toEqual(["workspace-unit/runtime__oven"]);
-      expect([...await marked(false)]).toEqual([]);
-    } finally {
-      console.log = log;
-      await Deno.remove(repo, { recursive: true });
-      await Deno.remove(work, { recursive: true });
-    }
-  });
 });
 
 describe("planOver()", () => {
@@ -8828,7 +8708,7 @@ describe("planOver()", () => {
     const chosen = (
       fullRun: "every-push" | "nightly",
       changed: readonly string[],
-      full = false,
+      { full = false, published = true } = {},
     ) => {
       const { laid, coverage } = planOver({
         dials: TEST_DIALS,
@@ -8841,7 +8721,7 @@ describe("planOver()", () => {
             sources: ["runtime/bakery"],
           }]),
         ],
-        manifest: manifestOf([
+        manifest: !published ? undefined : manifestOf([
           { test: { k: "unit", s: "bakery", n: "glaze" }, unit: glaze },
           {
             test: { k: "unit", s: "bakery", n: "proof" },
@@ -8867,7 +8747,15 @@ describe("planOver()", () => {
       units: [],
       gates: 0,
     });
-    expect(chosen("nightly", [], true)).toEqual(everything);
+    expect(chosen("nightly", [], { full: true })).toEqual(everything);
+    // Without a manifest every unit is mandatory, so the gate's whole set
+    // runs, and its gate is still not chosen.
+    const bare = { published: false };
+    expect(chosen("nightly", [glaze], bare)).toEqual({
+      units: [glaze, proof],
+      gates: 0,
+    });
+    expect(chosen("every-push", [glaze], bare)).toEqual(everything);
     expect(chosen("every-push", [glaze])).toEqual(everything);
     expect(chosen("every-push", ["runtime/bakery/oven.ts"])).toEqual(
       everything,
@@ -9155,35 +9043,6 @@ describe("converting what a lane collected", () => {
       expect(
         (await Array.fromAsync(Deno.readDir(dir))).map((entry) => entry.name),
       ).toEqual([COVERAGE_FAILURE_MARKER]);
-    } finally {
-      await Deno.remove(root, { recursive: true });
-    }
-  });
-
-  it("marks a set a partial lane ran in part, and no other", async () => {
-    // A partial lane ran whole only the sets whose gates its plan chose,
-    // so what it measured of any other set is no baseline.
-    const root = await Deno.makeTempDir({ prefix: "lane-coverage-" });
-    try {
-      const marked = await markMeasuredFailures(
-        options(root),
-        [
-          measuring("workspace-unit", "runtime/bakery", ["one.test.ts"]),
-          measuring("runner-unit", "runtime/runner", ["two.test.ts"]),
-        ],
-        new Set(),
-        new Set(["workspace-unit/runtime__bakery"]),
-      );
-      expect(marked).toEqual(["workspace-unit/runtime/bakery"]);
-      const sets = `${root}/coverage/${COVERAGE_REPORT_DIR}`;
-      expect(
-        await Deno.readTextFile(
-          `${sets}/workspace-unit/runtime__bakery/${COVERAGE_FAILURE_MARKER}`,
-        ),
-      ).toBe("(ran in part)\n");
-      await expect(
-        Deno.stat(`${sets}/runner-unit/runtime__runner`),
-      ).rejects.toThrow();
     } finally {
       await Deno.remove(root, { recursive: true });
     }

@@ -187,8 +187,7 @@ export async function repositoryFigures(
  * run stayed green because a flake rate excused the failure, and the
  * number is short by whatever the failing test would have reached, so
  * publishing it holds every later pull request to a bar this run did not
- * clear either. A partial lane marks the same way a set it ran only in
- * part, whose figure is short for the same reason.
+ * clear either.
  */
 export async function measuredSetFigures(
   options: ReportOptions,

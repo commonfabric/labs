@@ -1116,9 +1116,10 @@ and `writeIncomparable()` in `base/ci/src/ci-lane.ts` writes one
 `<capability>: <why>` line for each to `coverage-incomparable.txt` at the top of
 the lane's report directory, where the lane's coverage artifact carries it. A
 lane told `--partial`, a push's lane of a platform run whole only nightly,
-writes a line naming the platform too, since it measured part of what the
-repository-wide figure counts. A lane that ran its
-share whole and none of whose capabilities said anything writes no such file.
+measures nothing. It writes a line naming the platform too, since the
+repository-wide figure then lacks the coverage that platform has where it runs
+whole. A lane that ran its share whole and none of whose capabilities said
+anything writes no such file.
 
 `tasks/ci.ts coverage-report` marks the run's coverage measurements `cold` when any
 lane's artifact holds that file, and not otherwise. The dashboard's

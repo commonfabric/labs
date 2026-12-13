@@ -233,14 +233,14 @@ platform whole. A push to the default branch is counted with `--push --base
 <before>`, naming the commit before the push: it runs whole each platform whose
 policy is `every-push`, and plans one whose policy is `nightly` as a pull
 request would plan the change the push brought, adding `--partial`. Only a lane
-told `--partial` records that it ran part of its platform's share, marks the
-coverage it measured as not comparable with a whole run's, and publishes no
-baseline for a set it ran in part. Where `<before>` is not an ancestor of the
-pushed commit (a first or forced push, or a checkout too shallow to hold it),
-the count runs a `nightly` platform whole as well. The count hands each
-platform's lanes those decided words, `--full` or a base and a scale, so a lane
-never decides whether its platform runs whole. Labs' suites all run on
-`every-push` Linux, so its push's lanes are all `--full`.
+told `--partial` records that it ran part of its platform's share. It measures
+nothing, and marks the run's coverage as not comparable with a whole run's.
+Where `<before>` is not an ancestor of the pushed commit (a first or forced
+push, or a checkout too shallow to hold it), the count runs a `nightly` platform
+whole as well. The count hands each platform's lanes those decided words,
+`--full` or a base and a scale, so a lane never decides whether its platform
+runs whole. Labs' suites all run on `every-push` Linux, so its push's lanes are
+all `--full`.
 
 Where a `nightly` platform does not run whole, its plan holds only the tests the
 change makes mandatory. It chooses no test by score and no coverage gate, so a
@@ -832,9 +832,7 @@ report goes on merging into the repository-wide figure while the set
 publishes nothing. What the marker stops is a number the run did not
 clear becoming the bar every later pull request is held to: the run can
 stay green through such a failure, so nothing else downstream would know
-the number is short by whatever the failing test would have reached. A lane
-told `--partial` writes the same marker beside every report it wrote for a set
-whose gate its plan did not choose, since it ran that set only in part.
+the number is short by whatever the failing test would have reached.
 
 ## Every dial
 

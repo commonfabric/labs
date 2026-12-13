@@ -197,8 +197,8 @@ export interface LaneOptions {
    * The lane runs part of a platform's share where the default branch's
    * run would otherwise run it whole: the count says so of a push's lanes
    * of a platform run whole only nightly. The lane records that, so no
-   * reader takes the run as one that ran the platform whole, and nothing
-   * it measured of a set it ran in part becomes a baseline.
+   * reader takes the run as one that ran the platform whole. Its plan
+   * chooses no coverage gate, so it measures nothing.
    */
   partial?: boolean;
 
@@ -1121,8 +1121,7 @@ export function batchCoverage(
  * green, so nothing else downstream would know. The report still merges
  * into the repository-wide figure, which is a trend; what this stops is
  * the set's own number becoming the baseline every later pull request is
- * held to. A partial lane writes it too beside a set it ran only in part,
- * since that number is short in the same way.
+ * held to.
  */
 export const COVERAGE_FAILURE_MARKER = "measured-through-a-failure.txt";
 
@@ -1136,24 +1135,21 @@ export const COVERAGE_FAILURE_MARKER = "measured-through-a-failure.txt";
 export const COVERAGE_INCOMPARABLE_FILE = "coverage-incomparable.txt";
 
 /**
- * Marks each measured set whose units a lane saw fail, and each whose
- * report directory `partly` names as one it ran in part, beside the
- * report it wrote for that set, so that no baseline is taken from it.
+ * Marks each measured set whose units a lane saw fail, beside the report
+ * it wrote for that set, so that no baseline is taken from it.
  */
 export async function markMeasuredFailures(
   options: LaneOptions,
   suites: readonly Suite[],
   failed: ReadonlySet<string>,
-  partly: ReadonlySet<string> = new Set(),
 ): Promise<string[]> {
-  if (failed.size === 0 && partly.size === 0) return [];
+  if (failed.size === 0) return [];
   const root = coverageRoot(options);
   const marked: string[] = [];
   for (const ref of measuredSets(suites)) {
-    const hit = [
-      ...ref.set.units.filter((unit) => failed.has(`${ref.suite}\t${unit}`)),
-      ...(partly.has(measuredSetDirectory(ref)) ? ["(ran in part)"] : []),
-    ];
+    const hit = ref.set.units.filter((unit) =>
+      failed.has(`${ref.suite}\t${unit}`)
+    );
     if (hit.length === 0) continue;
     const at = path.join(
       root,
@@ -3436,19 +3432,9 @@ export async function runLane(
   // What the job's upload step reads, which a lane that passed would
   // otherwise not reach.
   if (kept && temp !== undefined) setStepOutput("kept", "true");
-  // A partial lane ran whole only the sets whose gates the plan chose, and
-  // measured part of what the repository-wide figure counts.
-  const gated = new Set(coverage.sets.map(measuredSetDirectory));
-  const marked = await markMeasuredFailures(
-    options,
-    suites,
-    failedUnits,
-    options.partial
-      ? new Set(
-        (converted?.reports ?? []).filter((report) => !gated.has(report)),
-      )
-      : new Set(),
-  );
+  const marked = await markMeasuredFailures(options, suites, failedUnits);
+  // A partial lane measures nothing, so the repository-wide figure lacks
+  // the coverage its platform has where it runs whole.
   await writeIncomparable(options, [
     ...opened.incomparable,
     ...(options.partial
@@ -3694,8 +3680,7 @@ export function describeCoverage(
   );
   section(
     lines,
-    "Measured through a failing test, or in part, so no baseline is " +
-      "published:",
+    "Measured through a failing test, so no baseline is published:",
     marked,
   );
   say(lines);
