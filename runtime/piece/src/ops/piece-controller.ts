@@ -5805,10 +5805,12 @@ export class PieceController<T = unknown> {
    * {@link PieceSourceRevisionExistsError}, before either pin;
    * `options.expectedPattern` other than the pattern loaded for the review, or
    * `options.expectedRevision` other than where the log ends, refuses with
-   * {@link PieceSourceChangedError}.
+   * {@link PieceSourceChangedError}. `options.origin` this piece cannot
+   * follow refuses as the update refuses it, before the source is read.
    *
    * @throws PieceSourceRevisionExistsError, PieceSourceChangedError as above;
-   * a pinned check of a piece running no pattern, PieceSourceChangedError.
+   * a pinned check of a piece running no pattern, PieceSourceChangedError;
+   * PieceOriginError for an origin the update refuses.
    */
   async checkPattern(
     program: RuntimeProgram,
@@ -5816,10 +5818,12 @@ export class PieceController<T = unknown> {
       expectedPattern?: { identity: string; symbol: string };
       expectedRevision?: string | null;
       revisionId?: string;
+      origin?: string;
     } = {},
   ): Promise<PatternCompatibilityReport> {
-    assertCallerSourceRevisionId(options.revisionId);
     await this.#loadResult();
+    if (options.origin !== undefined) this.#acceptUpdateOrigin(options.origin);
+    assertCallerSourceRevisionId(options.revisionId);
     const previous = await this
       .#loadCurrentPatternOrPointer({ repairCache: false })
       .catch((failure) => {
@@ -5851,6 +5855,21 @@ export class PieceController<T = unknown> {
         ? {}
         : { message: pieceSourceCompatibilityMessage(review.issues) }),
     };
+  }
+
+  /**
+   * Helper for {@link checkPattern} and `#updatePattern()`, which accepts the
+   * origin an update of this piece would record, as entered, or throws the
+   * refusal the update gives for it ({@link acceptEnteredOrigin}): one this
+   * piece cannot follow, itself among them.
+   */
+  #acceptUpdateOrigin(entered: string): string {
+    return acceptEnteredOrigin(
+      this.#pieces.runtime,
+      this.#pieces.getSpace(),
+      entered,
+      { self: { space: this.#pieces.getSpace(), pieceId: this.id } },
+    );
   }
 
   /**
@@ -5959,12 +5978,9 @@ export class PieceController<T = unknown> {
     knownCandidateIdentity?: string,
   ): Promise<PatternUpdateReceipt> {
     await this.#loadResult();
-    const origin = options?.origin === undefined ? null : acceptEnteredOrigin(
-      this.#pieces.runtime,
-      this.#pieces.getSpace(),
-      options.origin,
-      { self: { space: this.#pieces.getSpace(), pieceId: this.id } },
-    );
+    const origin = options?.origin === undefined
+      ? null
+      : this.#acceptUpdateOrigin(options.origin);
     // What the piece will store, which a rooted path is normalized into.
     const recordedOrigin = origin === null
       ? null

@@ -1809,9 +1809,11 @@ process on every deployment.
 A source update detaches the piece from the origin it follows. With
 `--origin <origin>`, a `system:` ref or a fabric URL, the update records that
 origin with its revision instead: the piece runs the source the command names,
-and takes what the origin serves the next time it is opened. An embedder that
-deploys its own copy of a first-party pattern uses this to keep the piece on the
-pattern's later releases.
+and takes what the origin serves the next time it is opened. An origin the piece
+cannot follow, the piece itself or one of no form a follow takes, is refused
+before anything is written, and `--check` refuses it the same way. An embedder
+that deploys its own copy of a first-party pattern uses this to keep the piece
+on the pattern's later releases.
 
 A caller that wrote its change against the source it read pins the update to
 that source, so a piece another writer changed in between is left as it is.

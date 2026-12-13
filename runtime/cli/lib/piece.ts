@@ -2958,10 +2958,13 @@ export async function setPiecePattern(
  * checks all three again when it commits. On a serving deployment that takes
  * neither revision option, either refuses as the update would, before the
  * piece is read, and so does `options.origin` on one whose verbs take no
- * origin (`origin-unsupported`).
+ * origin (`origin-unsupported`). An `options.origin` the piece cannot
+ * follow, itself or one of no form a follow takes, is refused by the
+ * validation the update runs.
  *
  * @throws Error when the address redirects to a piece in another space, as
- * the update would; PieceSourceChangedError when the piece is off
+ * the update would; `PieceOriginError` for an origin the update refuses;
+ * PieceSourceChangedError when the piece is off
  * `options.expectedPattern` or `options.expectedRevision`;
  * `PieceSourceRevisionExistsError` when its log holds `options.revisionId`;
  * `ServedLifecycleError` (`revision-unsupported`) for either revision option
@@ -3024,6 +3027,7 @@ export async function checkPiecePattern(
     ...(options.revisionId === undefined
       ? {}
       : { revisionId: options.revisionId }),
+    ...(options.origin === undefined ? {} : { origin: options.origin }),
   });
 }
 
