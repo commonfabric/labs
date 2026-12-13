@@ -318,6 +318,8 @@ const DIRECTIVE_CASES: Array<[string, string, string | undefined]> = [
   ["cf exec ", "files", undefined],
   ["cf profile set-picture x0 ", "files", undefined],
   ["cf profile get-picture x0 ", "files", undefined],
+  ["cf row journal --journal-dir ", "dirs", undefined],
+  ["cf row save x0 ", "files", "*.json"],
   ["cf space clone --to ", "dirs", undefined],
   ["cf space clone x --from ", "files", undefined],
   ["cf space verify ", "dirs", undefined],
