@@ -12,6 +12,7 @@ import {
   type PerSpace,
   type Principal,
   type RepresentsCurrentUser,
+  type Verb,
   type Wish,
   type WriteAuthorizedBy,
 } from "@commonfabric/pattern-language";
@@ -69,13 +70,16 @@ interface Option {
 /** The pair of row references identifies a ballot slot. */
 interface Vote {
   /** Roster entry that cast this vote. */
-  voter: Participant;
+  voter: WriteAuthorizedBy<Participant, typeof cast>;
 
   /** Restaurant receiving the vote. */
-  option: Option;
+  option: WriteAuthorizedBy<Option, typeof cast>;
 
   /** Authored choice with event seconds and UTC day. */
-  mark: AuthoredByCurrentUser<{ color: Color; at: number; day: number }>;
+  mark: WriteAuthorizedBy<
+    AuthoredByCurrentUser<{ color: Color; at: number; day: number }>,
+    typeof cast
+  >;
 }
 
 /** Meal history survives option removal and vote reset. */
@@ -96,19 +100,19 @@ interface Visit {
   votes: { voter: Participant; name: string; option: string; color: Color }[];
 }
 
-/** State visible to handlers before writer restrictions. */
-interface Poll {
+/** Shared poll with a home profile, writer restrictions, and session drafts. */
+export interface Poll {
   /** Heading shown to every visitor. */
   question: Default<string, "Where should we eat?">;
 
   /** Identity checked against the authenticated principal. */
-  profile?: SelectedProfile;
+  profile?: Wish<SelectedProfile, "home", "profile">;
 
   /** Participant authorized to manage options and history. */
   host?: PerSpace<Participant>;
 
   /** Roster of signed joins. */
-  people: PerSpace<Default<Participant[], []>>;
+  people: PerSpace<WriteAuthorizedBy<Default<Participant[], []>, typeof join>>;
 
   /** Live suggestions in ballot order. */
   options: PerSpace<Default<Option[], []>>;
@@ -157,7 +161,9 @@ function requireHost(state: Administration, issuer: Principal): Participant {
 }
 
 /** Adds the verified profile once and assigns the first host. */
-export const join = handler<void, Pick<Poll, "host" | "profile" | "people">>(
+export const join: (
+  state: Pick<Poll, "host" | "profile" | "people">,
+) => Verb<void> = handler<void, Pick<Poll, "host" | "profile" | "people">>(
   (_, state, { issuer }) => {
     const profile = selectedProfile(state.profile, issuer);
     if (profile === undefined) throw new Error("Your profile is unavailable.");
@@ -185,7 +191,12 @@ export const claimHost = handler<
 );
 
 /** Creates, updates, or toggles the caller’s mark on one option. */
-export const cast = handler<{ option: Option; color: Color }, Ballot>(
+export const cast: (
+  state: Ballot,
+) => Verb<{ option: Option; color: Color }> = handler<
+  { option: Option; color: Color },
+  Ballot
+>(
   ({ option, color }, state, { issuer, time, utcDay }) => {
     const profile = selectedProfile(state.profile, issuer);
     const person = state.people.find((p) => p.principal === issuer);
@@ -377,27 +388,3 @@ export const clearVisits = handler<
     for (const visit of state.visits.slice()) state.visits.remove(visit);
   },
 );
-
-/** Shared poll with a home profile and restricted writers. */
-export interface PollInput extends Poll {
-  /** Roster of signed joins. */
-  people: WriteAuthorizedBy<Poll["people"], typeof join>;
-
-  /** Vote records for this collection. */
-  votes: PerSpace<Default<RecordedVote[], []>>;
-
-  /** Identity checked against the authenticated principal. */
-  profile?: Wish<SelectedProfile, "home", "profile">;
-}
-
-/** Only the voting handler creates marks and their references. */
-interface RecordedVote extends Vote {
-  /** Authored choice with event seconds and UTC day. */
-  mark: WriteAuthorizedBy<Vote["mark"], typeof cast>;
-
-  /** Roster entry that cast this vote. */
-  voter: WriteAuthorizedBy<Participant, typeof cast>;
-
-  /** Restaurant receiving the vote. */
-  option: WriteAuthorizedBy<Option, typeof cast>;
-}

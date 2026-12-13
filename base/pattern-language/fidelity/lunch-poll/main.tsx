@@ -14,7 +14,7 @@ import {
   clearVisits,
   join,
   logVisit,
-  type PollInput,
+  type Poll,
   removeOption,
   removeVisit,
   reset,
@@ -37,7 +37,7 @@ import {
 
 /** Renders member controls in option order and a separate shared ranking. */
 export const LunchPoll = pattern(
-  (state: PatternState<PollInput>, { viewer, utcDay }) => {
+  (state: PatternState<Poll>, { viewer, utcDay }) => {
     const {
       question,
       people,

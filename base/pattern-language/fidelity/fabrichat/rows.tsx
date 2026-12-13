@@ -242,25 +242,27 @@ interface Write {
   name: string;
 }
 
+type Submission = Pick<
+  Chat,
+  | "draft"
+  | "replyDraft"
+  | "messages"
+  | "current"
+  | "pending"
+  | "bodies"
+  | "editing"
+  | "reactions"
+  | "picked"
+  | "cards"
+  | "members"
+  | "quote"
+  | "thread"
+>;
+
 /** Checks the issuer for every change to an authored message. */
-export const submit: (state: Chat) => Verb<Write> = handler<
+export const submit: (state: Submission) => Verb<Write> = handler<
   Write,
-  Pick<
-    Chat,
-    | "draft"
-    | "replyDraft"
-    | "messages"
-    | "current"
-    | "pending"
-    | "bodies"
-    | "editing"
-    | "reactions"
-    | "picked"
-    | "cards"
-    | "members"
-    | "quote"
-    | "thread"
-  >
+  Submission
 >(
   ({ erase, text, inThread, name }, s, { issuer, time }) => {
     if (!erase && s.pending !== undefined) {
