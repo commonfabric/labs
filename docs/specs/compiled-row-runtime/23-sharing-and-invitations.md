@@ -33,7 +33,9 @@ protocol over these primitives, and
   ([LABEL-52](08-labels-and-policy.md)), and a delegation
   ([IDENT-5](22-identity-and-delegation.md#a-delegation)). An address, a
   link, a reference, a name, and an invitation's identifier give none
-  ([DATA-8](05-data-model.md#references)). A link that carries a secret
+  ([DATA-8](05-data-model.md#references)). A follow gives the publisher
+  it names none either: no role, no read, and no session
+  ([FOLLOW-28](25-releases-and-following.md#which-principal-an-upgrade-under-a-follow-acts-as)). A link that carries a secret
   carries an invitation's secret, which is redeemed by an event and never
   followed as a reference.
 - **SHARE-2.** The core and the server hold no relation, verb, view,

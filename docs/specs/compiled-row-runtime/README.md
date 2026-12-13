@@ -87,6 +87,7 @@ knowledge a review needs.
 | [22 Identity and delegation](22-identity-and-delegation.md) | Principals, devices, profiles, agents, delegations, which principal a delegated session acts as, revocation | The identity package and capability delegation |
 | [23 Sharing and invitations](23-sharing-and-invitations.md) | Invitations, redemption, sending into a space without reading it, and what a product builds from them | The products that share spaces between people |
 | [24 Surfaces](24-surfaces.md) | A coverage matrix: what the command line, the mount, the inspector, the shell, the agent harness, CFS, and the Weavers each need, and which requirement serves it | Whoever owns one of those surfaces |
+| [25 Releases and following](25-releases-and-following.md) | Publishing a version of a pattern, a space that follows a publisher's releases, which principal an upgrade under a follow acts as, what a release may add without an owner, and what carries to a successor | Pattern updates, capability delegation, and CFC's rules on the acting principal and on trust in code |
 
 Dependencies run in one direction. 02 and 03 depend on 05. 04 depends on 03.
 06, 07, and 08 depend on 04 and 05. 09 to 12 depend on 06 to 08. 15 depends
@@ -96,8 +97,9 @@ module is held to. 16 states no requirement and exercises 02 to 09.
 17 to 23 specify the engine as something other programs connect to. 17
 depends on 09 and 11. 18 depends on 05 and 17. 19 and 20 depend on 03, 08,
 09, and 18. 21 depends on 06, 08, and 20. 22 depends on 11, 12, and 21. 23
-depends on 21 and 22. 13 depends on these as well. 24 states no requirement
-and maps each surface's needs onto 09 to 23.
+depends on 21 and 22. 13 depends on these as well. 25 depends on 08, 12,
+13, 21, and 22. 24 states no requirement and maps each surface's needs
+onto 09 to 23 and 25.
 
 These documents sit beside the specification:
 
@@ -119,6 +121,11 @@ These documents sit beside the specification:
   E](../../history/development/2026-12-12-compiled-row-runtime-replacement-contracts/ledger-e-replacement-contracts.md)
   records what the runtime being replaced, its tools, and the products around it
   do that modules 17 to 24 and the administration section of module 13 had to
+  cover.
+- [Ledger
+  F](../../history/development/2026-12-13-pattern-updates-in-the-runtime-being-replaced/ledger-f-pattern-updates.md)
+  records how the runtime being replaced brings an instance to a later
+  version of its pattern and what fails there, which module 25 had to
   cover.
 
 ## Decisions
@@ -166,6 +173,9 @@ open to review.
 | D35 | The command line is a binary in Rust on a client library in Rust, separate from the command line of the runtime this engine replaces, and takes its name at the cutover. The agent harness, the mount, and the shell keep the TypeScript row client. | Proposed |
 | D36 | One connection carries several sessions, each opened by its own proof and each one principal, so a client acts as a person and as the person's profiles on one connection. | Proposed |
 | D37 | A person may let a profile read as the person, by a delegation from the person to the profile. What is read keeps the person's label, and nothing is written as the person. It holds in every deployment, and a scope finer than a delegation's scope states is left open. | Ruled |
+| D38 | A pattern's later versions reach a space as releases that the pattern's publisher signs and a space's owner follows, per lineage and per space. The server installs a release on an occasion, with no session sending it, and the upgrade acts as the owner who recorded the follow, with the publisher and the release in its record. | Proposed |
+| D39 | An upgrade under a follow never puts in force more than an owner accepted: what a release adds past its own rows is installed inactive, and what widens something accepted waits for an owner. | Proposed |
+| D40 | A grant carries to a successor by the identifier it names or by a succession statement. A release statement is a succession statement, a follow names the publisher for its owners' statements, and nothing carries across two lineages. | Proposed |
 
 ## Conventions
 
@@ -178,9 +188,10 @@ open to review.
 - **Evidence** is cited by ledger entry, as `B-076` or `C-012`. The ledgers
   are part of the lessons record: `A` holds what the prototype's own
   documents say, `B` what its reviewers found, and `C` what a further review
-  measured. `D` holds what reviewers of this specification found, and `E`
+  measured. `D` holds what reviewers of this specification found, `E`
   what the runtime being replaced and its clients do that this
-  specification had to cover. A
+  specification had to cover, and `F` how that runtime updates the
+  instances of a pattern. A
   module's table of failure modes says, for each failure, which
   requirement prevents it, which test finds it, and which entries show it
   happening.

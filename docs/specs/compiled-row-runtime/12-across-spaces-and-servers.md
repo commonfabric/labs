@@ -120,8 +120,10 @@ commits, and they run one after the other.
 - **XSPACE-18.** Every message between servers has one specified byte
   encoding in the `abi` crate: a lease request, a lease, a delta, a
   heartbeat, a release, a revocation and its acknowledgment, a remote stage
-  request and its response, a fence request and its confirmation, and a
-  cross-space event. A reported size is the encoded length.
+  request and its response, a fence request and its confirmation, a
+  cross-space event, and a material request and its response
+  ([FOLLOW-41](25-releases-and-following.md#across-spaces-and-servers)).
+  A reported size is the encoded length.
 - **XSPACE-19.** A message names the source space's generation
   ([SERVER-46](11-server-host.md#configuration-deployment-and-backup)). A
   receiver discards a message for a generation it no longer holds.
@@ -419,6 +421,9 @@ Label identifiers are local to a space
   sub-plans and treats a mirror as an input.
 - [Labels and policy](08-labels-and-policy.md) decides grants, delivery, and
   what a revocation means.
+- [Releases and following](25-releases-and-following.md) reads a
+  publication's `releases` view through a snapshot or a mirror, and reads
+  a release's material by its hash.
 - [Server host](11-server-host.md) provides the connection, generations, and
   the queue cross-space events enter.
 

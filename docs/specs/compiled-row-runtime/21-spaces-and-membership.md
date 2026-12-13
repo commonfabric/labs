@@ -209,7 +209,10 @@ struct MembershipChange {
   [Sharing and invitations](23-sharing-and-invitations.md) adds
   `invitations` and `redemptions`, and
   [Lifecycle and migration](13-lifecycle-and-migration.md#administration)
-  adds `lineages` and `instances`.
+  adds `lineages` and `instances`, and
+  [Releases and following](25-releases-and-following.md#views-verbs-and-commands)
+  adds `publications`, `releases`, and `follows`, with the verbs that
+  change them. `follow` is a reviewed action as SPACE-18 defines one.
 - **SPACE-17.** The space instance exports these verbs. Each is admitted
   only from an owner, except `leave`:
 
@@ -407,6 +410,9 @@ struct MembershipChange {
 - [Lifecycle and migration](13-lifecycle-and-migration.md) uses the
   `owner` role for saves, upgrades, and recoveries, and adds views to the
   space instance.
+- [Releases and following](25-releases-and-following.md) uses the `owner`
+  role for publishing and following, tests a follow's issuer with the
+  function of SPACE-15, and adds views and verbs to the space instance.
 - [Connection and compatibility](17-connection-and-compatibility.md)
   opens the session that `create` is sent on.
 - [Identity and delegation](22-identity-and-delegation.md) defines

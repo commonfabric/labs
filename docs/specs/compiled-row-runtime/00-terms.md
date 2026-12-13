@@ -52,6 +52,16 @@ defined once, here or in the module that owns it, and the module is named.
   ([19](19-interface-and-reads.md)).
 - **Revision.** A count a space keeps per lineage, raised by each install,
   which a save's _condition_ names ([13](13-lifecycle-and-migration.md)).
+- **Publication.** A space's offer of one lineage to other spaces, with a
+  _publisher_ and an audience. A **release** is one published version,
+  stated by a statement the publisher signs
+  ([25](25-releases-and-following.md)).
+- **Follow.** An owner's record that a lineage in a space takes a named
+  publisher's releases. Its _issuer_ is the owner whose gesture recorded
+  it, and an upgrade it admits acts as the issuer.
+- **Reach.** What a plan declares that goes past its own rows: its sinks,
+  its verbs that admit senders, the references it writes through, and its
+  rules. The _accepted reach_ is what an owner has accepted for a lineage.
 
 ## Programs
 
