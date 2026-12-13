@@ -41,6 +41,7 @@ import {
   linkPiecesFromCommand,
   listPieceVerbsFromCommand,
   mapSpaceFromCommand,
+  parsePieceOptions,
   type PieceCommandDependencies,
   PIN_REFUSED_EXIT_CODE,
   removePieceFromCommand,
@@ -580,6 +581,61 @@ describe("piece-command-actions", () => {
           checkDeps,
         );
         expect(report.compatible).toBe(true);
+      } finally {
+        await Deno.remove(directory, { recursive: true });
+      }
+    });
+  });
+
+  describe("checkPiecePattern() and setPiecePattern() over an origin", () => {
+    it("gives the check and the update one verdict for each origin: the piece itself, a malformed one, and another piece", async () => {
+      // The check previews the update: an origin the update refuses for the
+      // piece it writes is refused by the check of that piece, and one the
+      // update takes passes. Each row is checked, then applied.
+      const card = await create(CARD, { title: "Following" });
+      const other = await create(CARD, { title: "Followed" });
+      const directory = await Deno.makeTempDir();
+      const mainPath = join(directory, "main.tsx");
+      await Deno.writeTextFile(
+        mainPath,
+        CARD.files[0].contents.replace("tagged", "revised"),
+      );
+      const config = parsePieceOptions(target(card.id));
+      const verdict = (error: unknown) =>
+        error instanceof Error ? error.message : String(error);
+      const row = async (origin: string, revisionId: string) => ({
+        check: await checkPiecePattern(
+          config,
+          { mainPath },
+          { origin, revisionId },
+          deps,
+        ).then(
+          (report) => report.compatible ? "passed" : "incompatible",
+          verdict,
+        ),
+        update: await setPiecePattern(
+          config,
+          { mainPath },
+          { origin, revisionId },
+          deps,
+        ).then(() => "passed", verdict),
+      });
+      try {
+        const self = await row(`cf:/${space}/${card.id}`, "cfs-self");
+        expect(self.check).toContain("a piece cannot follow itself");
+        expect(self.check).toBe(self.update);
+
+        const malformed = await row(
+          "https://source.test/pattern.tsx",
+          "cfs-malformed",
+        );
+        expect(malformed.check).toContain("not a source origin");
+        expect(malformed.check).toBe(malformed.update);
+
+        expect(await row(`cf:/${space}/${other.id}`, "cfs-other")).toEqual({
+          check: "passed",
+          update: "passed",
+        });
       } finally {
         await Deno.remove(directory, { recursive: true });
       }
