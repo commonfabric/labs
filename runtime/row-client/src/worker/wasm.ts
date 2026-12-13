@@ -1,11 +1,13 @@
 /** The browser-core ABI adapter used inside the dedicated worker. */
 
+// The worker must install its message handler synchronously. The protocol
+// barrel also initializes the asynchronous hash implementation.
 import {
   type Bytes,
   FrameReader,
   FrameWriter,
   MAX_FRAME_BYTES,
-} from "../protocol/mod.ts";
+} from "../protocol/binary.ts";
 import type { CoreBridge, UnsubscribeTarget } from "./core-bridge.ts";
 
 type Entry = (address: number, length: number) => bigint;

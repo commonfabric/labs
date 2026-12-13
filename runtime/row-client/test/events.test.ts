@@ -2,6 +2,8 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { browserCoreCodec } from "../../core/abi/browser-codec.ts";
+import { editorCodec } from "../src/boot/editors.ts";
 import {
   type Change,
   componentBindings,
@@ -22,7 +24,7 @@ import {
 } from "./fixtures.ts";
 
 /** Mounts a compiled event binding with separate host and editor values. */
-function textField(tag: string, controlled = false) {
+function textField(tag: string, edit?: "cf-input" | "cf-change") {
   const events: RenderEvent[] = [];
   const { document, root, renderer } = fixture({
     components: componentBindings,
@@ -36,18 +38,18 @@ function textField(tag: string, controlled = false) {
     ]),
   };
   const bindings = new Map([["cf-submit", gesture]]);
-  if (controlled) bindings.set("cf-input", gesture);
+  if (edit) bindings.set(edit, gesture);
   renderer.registerTemplate(
     key(1),
     template({
       kind: "Component",
       component: tag,
       children: [],
-      properties: controlled
+      properties: edit
         ? new Map([["value", { kind: "Hole", hole: 0 }]])
         : new Map(),
       events: bindings,
-    }, controlled ? [{ kind: "ComponentProperty", property: "value" }] : []),
+    }, edit ? [{ kind: "ComponentProperty", property: "value" }] : []),
   );
   expect(renderer.apply([mount(1, 1)])).toEqual([]);
   const [host] = root.elements(tag);
@@ -63,7 +65,7 @@ function textField(tag: string, controlled = false) {
     host.dispatch(event);
     return event;
   };
-  return { renderer, host, inner, events, submit };
+  return { renderer, root, host, inner, events, submit };
 }
 
 describe("events", () => {
@@ -114,13 +116,72 @@ describe("events", () => {
         ]);
       });
 
+      it("keeps newer edits through delayed echoes and accepts a submit clear", () => {
+        const { renderer, root, host, inner, events, submit } = textField(
+          tag,
+          "cf-input",
+        );
+        expect(renderer.apply([mount(2, 1)])).toEqual([]);
+        const peer = root.elements(tag)[1];
+        let changes: Change[] = [];
+        const codec = editorCodec({
+          ...browserCoreCodec,
+          decodeSubmit: () => ({ changes }),
+        }, undefined);
+        const type = (value: string) => {
+          inner.value = value;
+          host.dispatch(new CustomEvent("cf-input", { detail: { value } }));
+        };
+        const reply = (value: string) => {
+          changes = [setHole(1, 0, value), setHole(2, 0, value)];
+          const batch = codec.decodeSubmit(new Uint8Array());
+          expect(renderer.apply(batch.changes)).toEqual([]);
+          expect(peer.value).toBe(value);
+        };
+        type("ab");
+        codec.encodeGesture(events[0]);
+        type("");
+        type("ax");
+        reply("ab");
+        expect(inner.value).toBe("ax");
+        codec.encodeGesture(events[1]);
+        reply("");
+        expect(inner.value).toBe("ax");
+        submit(host.value);
+        expect(events[3].payload?.value).toBe("ax");
+        codec.encodeGesture(events[2]);
+        reply("ax");
+        expect(host.value).toBe("ax");
+        codec.encodeGesture(events[3]);
+        reply("");
+        expect([host.value, inner.value]).toEqual(["", ""]);
+      });
+
+      it("keeps a buffered edit when the preceding change returns", () => {
+        const { renderer, host, inner, events } = textField(tag, "cf-change");
+        const codec = editorCodec({
+          ...browserCoreCodec,
+          decodeSubmit: () => ({ changes: [setHole(1, 0, "a")] }),
+        }, undefined);
+        inner.value = "a";
+        host.dispatch(new CustomEvent("cf-change", { detail: { value: "a" } }));
+        codec.encodeGesture(events[0]);
+        inner.value = "ab";
+        host.dispatch(new Event("input"));
+        const batch = codec.decodeSubmit(new Uint8Array());
+        expect(renderer.apply(batch.changes)).toEqual([]);
+        expect(inner.value).toBe("ab");
+        expect(renderer.apply([setHole(1, 0, "a")])).toEqual([]);
+        expect(inner.value).toBe("a");
+      });
+
       for (const timing of ["immediate", "debounce"]) {
         it(
           "submits and clears a controlled editor with " + timing + " timing",
           () => {
             const { renderer, host, inner, events, submit } = textField(
               tag,
-              true,
+              "cf-input",
             );
             inner.value = "draft";
             host.dispatch(

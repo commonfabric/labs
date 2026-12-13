@@ -5,7 +5,6 @@ import { fromFileUrl, join } from "@std/path";
 
 import type { Page } from "playwright-core";
 
-import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { commitGesture } from "../scripts/browser-transfers.ts";
@@ -98,21 +97,6 @@ async function exercise(
       undefined,
       "rust",
     );
-    const worker = await runDenoCommandWithTemporaryLock({
-      root: workspace,
-      args: (lock) => [
-        "bundle",
-        "--frozen",
-        "--lock=" + lock,
-        "--platform=browser",
-        "--minify",
-        "runtime/row-client/integration/parity-worker.ts",
-      ],
-    });
-    if (!worker.success) {
-      throw new Error(new TextDecoder().decode(worker.stderr));
-    }
-    await Deno.writeFile(join(dir, "public/worker.js"), worker.stdout);
     await withShell([
       "runtime/row-client/integration/source-shell.ts",
       "--cache-assets",
@@ -161,7 +145,8 @@ function contains(frame: Uint8Array, value: string) {
 }
 
 describe("parity-browser", { ignore: unitOnly }, () => {
-  it("shares a new Lunch Poll option and keeps the second viewer's vote across reload", async () => {
+  /** Exercises a fresh poll so each typing speed submits the same title. */
+  async function lunchPoll(delay: number) {
     const seed = JSON.parse(
       await Deno.readTextFile(
         new URL("../demo/lunch-poll.json", import.meta.url),
@@ -195,8 +180,7 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           expect(await viewer.page.locator("article h2").allTextContents())
             .toEqual(["Soup", "Rice"]);
         }
-        await input.click();
-        await alice.page.keyboard.insertText("Noodles");
+        await input.pressSequentially("Noodles", { delay });
         expect(await input.inputValue()).toBe("Noodles");
         await alice.commit(() => input.press("Enter"));
         const tally = (viewer: Viewer, green: number) =>
@@ -207,7 +191,10 @@ describe("parity-browser", { ignore: unitOnly }, () => {
         for (const viewer of viewers) await tally(viewer, 0);
         expect(await input.inputValue()).toBe("");
         const option = bob.page.locator("article").filter({
-          has: bob.page.getByRole("heading", { name: "Noodles", exact: true }),
+          has: bob.page.getByRole("heading", {
+            name: "Noodles",
+            exact: true,
+          }),
         });
         await bob.commit(() =>
           option.getByRole("button", { name: "green" }).click()
@@ -223,7 +210,13 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           .waitFor();
       },
     );
-  });
+  }
+
+  it("shares a new Lunch Poll option and keeps the second viewer's vote across reload", () =>
+    lunchPoll(0));
+
+  it("submits the complete Lunch Poll title at 15 ms per keystroke", () =>
+    lunchPoll(15));
 
   it("shows a newly filed Topics discussion and its reply live and after reload", async () => {
     await exercise("apps/topics/ui.tsx", [], async (alice, bob) => {
