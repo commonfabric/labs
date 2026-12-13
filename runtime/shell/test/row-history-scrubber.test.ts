@@ -1,0 +1,379 @@
+/** Exercises the owner toolbar in Chrome against a signed native directory. */
+
+import { expect } from "@std/expect";
+
+import { parseAddressStrict } from "@commonfabric/row-client/address";
+import {
+  decodeRows,
+  type EventOutcome,
+  invitationKey,
+  type RowDelivery,
+  spaceArguments,
+  spaceVerbs,
+} from "@commonfabric/row-client/protocol";
+import { describe, it } from "@commonfabric/test-support/test";
+
+import { chrome } from "../../row-client/integration/browser.ts";
+import { withHistoryDemo } from "../../row-client/scripts/history-demo.ts";
+import {
+  type MergeOutcome,
+  RowDriver,
+  RowUnavailable,
+  type SpaceBranch,
+} from "../../row-client/src/driver/mod.ts";
+import { parseDid, SigningKey } from "../../row-client/src/identity/mod.ts";
+import { HistoryScrubberController, type HistoryView } from "../src/row/mod.ts";
+import { invite, withDirectory } from "./row-shell-directory.ts";
+
+/** Captures the binding handed to the app at each subscription change. */
+function fixture() {
+  const saved = new Map<bigint, SpaceBranch>();
+  const views: (bigint | undefined)[] = [];
+  const calls: (bigint | undefined)[] = [];
+  const report: MergeOutcome[] = [{ ingress: 1n, status: "committed" }, {
+    ingress: 2n,
+    status: "refused",
+    reason: 5,
+  }, { ingress: 3n, status: "undisclosed" }];
+  let next = 10n;
+  let invoke: Parameters<HistoryView["show"]>[1];
+  const client = {
+    history: () =>
+      Promise.resolve(
+        [1n, 3n, 8n].map((position) => ({
+          position,
+          timeMs: position * 1000n,
+        })),
+      ),
+    branches: () => Promise.resolve([...saved.values()]),
+    branch(basePosition: bigint) {
+      const id = ++next;
+      saved.set(id, { id, basePosition, principal: "owner", events: 0n });
+      return Promise.resolve(id);
+    },
+    discard(id: bigint) {
+      expect(saved.delete(id)).toBe(true);
+      return Promise.resolve();
+    },
+    merge(id: bigint) {
+      expect(saved.delete(id)).toBe(true);
+      return Promise.resolve(report);
+    },
+    recover: () => Promise.resolve(false),
+    call(
+      _handler: number,
+      _args: Uint8Array,
+      { branch }: { branch?: bigint } = {},
+    ): Promise<EventOutcome> {
+      calls.push(branch);
+      if (branch !== undefined) saved.get(branch)!.events++;
+      return Promise.resolve({
+        kind: "committed",
+        clientEventId: "ff",
+        result: { kind: "value", value: { kind: "unit" } },
+        positions: { space: 1n },
+        generation: 1n,
+        minted: [],
+      });
+    },
+  };
+  const controller = new HistoryScrubberController(client, {
+    show(id, action) {
+      views.push(id);
+      invoke = action;
+      return Promise.resolve();
+    },
+    close() {
+      views.push(undefined);
+    },
+  });
+  return {
+    client,
+    controller,
+    views,
+    calls,
+    saved,
+    report,
+    click: () =>
+      invoke(1, new Uint8Array(), { instance: "app", planHash: "plan" }),
+  };
+}
+
+/** Extracts the text rows released by the server for the demo export. */
+function choices(rows: RowDelivery) {
+  return rows.edits.flatMap((edit) => {
+    if (edit.kind !== "update") return [];
+    return [...edit.fields.values()].map((field) => {
+      if (field?.value?.kind !== "text") throw new Error("Expected text row");
+      return field.value.value;
+    });
+  });
+}
+
+describe("HistoryScrubberController", () => {
+  it("replaces untouched previews and releases the last one on disconnect", async () => {
+    const { controller, views, saved } = fixture();
+    await controller.connect();
+    await controller.scrub(1n);
+    await controller.scrub(3n);
+    expect(views).toEqual([undefined, 11n, 12n]);
+    expect([...saved.keys()]).toEqual([12n]);
+    await controller.live();
+    expect(saved.size).toBe(0);
+    await controller.scrub(1n);
+    await controller.disconnect();
+    expect(saved.size).toBe(0);
+  });
+
+  it("routes edits to the preview and preserves it across scrubs and remounts", async () => {
+    const { controller, click, saved, calls, report } = fixture();
+    await controller.connect();
+    await controller.scrub(3n);
+    await click();
+    expect(controller.state.active).toMatchObject({
+      preview: false,
+      events: 1n,
+    });
+    await controller.scrub(1n);
+    await controller.live();
+    expect([...saved.keys()]).toEqual([11n]);
+    await controller.resume(11n);
+    await controller.merge();
+    expect(controller.state.outcomes).toEqual(report);
+    expect(controller.state.active).toBeUndefined();
+    expect(saved.size).toBe(0);
+    await click();
+    expect(calls).toEqual([11n, undefined]);
+    await controller.scrub(3n);
+    await click();
+    await controller.disconnect();
+    expect([...saved.keys()]).toEqual([13n]);
+  });
+
+  it("keeps main active and hides controls on a refused history read", async () => {
+    const { controller, client, views } = fixture();
+    client.history = () => Promise.reject(new RowUnavailable("not-found"));
+    await controller.connect();
+    expect(controller.state.owner).toBe(false);
+    expect(controller.state.error).toBe("");
+    expect(views).toEqual([undefined]);
+    await controller.disconnect();
+  });
+
+  it("hides owner history for a signed writer who can read the space", async () => {
+    const owner = new SigningKey(), writer = new SigningKey();
+    await withDirectory(owner, writer.did, async (deployment) => {
+      const invitation = await invite(deployment, owner);
+      const address = parseAddressStrict(
+        invitation.searchParams.get("address")!,
+      );
+      const space = parseDid(address.space!)!.toHex();
+      const secret = Uint8Array.fromBase64(invitation.hash.slice(1), {
+        alphabet: "base64url",
+      });
+      const instance = secret.slice(0, 32).toHex();
+      const driver = await RowDriver.connectDirectory(
+        deployment.url,
+        writer,
+        deployment.identity,
+        space,
+      );
+      try {
+        const id = Uint8Array.fromHex(invitation.searchParams.get("invite")!);
+        const joined = await driver.call(
+          spaceVerbs.redeem,
+          invitationKey(id, secret),
+          { instance },
+        );
+        expect(joined.kind).toBe("committed");
+        let readable = false;
+        const controller = new HistoryScrubberController(driver, {
+          async show() {
+            readable = (await driver.read(1, { instance })).edits.some((e) =>
+              e.kind === "place"
+            );
+          },
+          close() {},
+        });
+        await controller.connect();
+        expect(readable).toBe(true);
+        expect(controller.state.owner).toBe(false);
+        expect(controller.state.error).toBe("");
+        await controller.disconnect();
+      } finally {
+        await driver.close();
+      }
+    });
+  });
+
+  it("keeps failed merges available for explicit discard", async () => {
+    const { controller, client, click, saved } = fixture();
+    await controller.connect();
+    await controller.scrub(1n);
+    await click();
+    client.merge = () => Promise.reject(new Error("Merge refused"));
+    await expect(controller.merge()).rejects.toThrow("Merge refused");
+    expect(controller.state.active?.id).toBe(11n);
+    await controller.discard();
+    expect(controller.state.active).toBeUndefined();
+    expect(saved.size).toBe(0);
+    await controller.disconnect();
+  });
+
+  it("finishes a pending fork before disconnecting", async () => {
+    const { controller, client, saved } = fixture();
+    const pending = Promise.withResolvers<void>();
+    const branch = client.branch;
+    client.branch = async (position) => {
+      await pending.promise;
+      return branch(position);
+    };
+    await controller.connect();
+    const scrub = controller.scrub(1n);
+    const close = controller.disconnect();
+    pending.resolve();
+    await Promise.all([scrub, close]);
+    expect(saved.size).toBe(0);
+  });
+
+  it("rewinds, replays, discards and reviews recovery in real headless Chrome", async () => {
+    await withHistoryDemo(async ({ url, reader, instance, view }) => {
+      const ticks = await reader.history();
+      expect(ticks.length).toBeGreaterThanOrEqual(6);
+      const description = await reader.describe(instance);
+      const main = async () =>
+        choices(await reader.read(view, { instance }, description));
+      const original = ["Tacos", "Pizza", "Tacos", "Ramen"];
+      expect(await main()).toEqual(original);
+      const live = await reader.subscribe(1, undefined, { instance, view });
+      expect(live.kind).toBe("first");
+      await chrome(async (page) => {
+        const errors: string[] = [];
+        page.on("pageerror", (error) => errors.push(error.message));
+        page.on("console", (message) => {
+          if (message.type() === "error") errors.push(message.text());
+        });
+        page.setDefaultTimeout(10000);
+        await page.goto(url.href);
+        const panel = page.locator('fieldset[aria-busy="false"]');
+        const liveHead = panel.getByText("Live (head)", { exact: true });
+        const slider = panel.getByRole("slider");
+        const button = (name: string) =>
+          panel.getByRole("button", { name, exact: true });
+        const visible = () => page.locator("main li").allTextContents();
+        const back = async () => {
+          await button("Step back").click();
+          await panel.getByText(/Preview #/).waitFor();
+        };
+        await liveHead.waitFor();
+        expect(await slider.getAttribute("max")).toBe(String(ticks.length - 1));
+        expect(await slider.inputValue()).toBe(String(ticks.length - 1));
+        expect(await visible()).toEqual(original);
+        await back();
+        expect(await visible()).toEqual(original.slice(0, 3));
+        expect(await main()).toEqual(original);
+        await slider.press("ArrowLeft");
+        await panel.getByText(`Preview #${ticks.at(-3)!.position}`, {
+          exact: false,
+        }).waitFor();
+        expect(await visible()).toEqual(original.slice(0, 2));
+        const [preview] = await reader.branches();
+        expect(preview.basePosition).toBe(ticks.at(-3)!.position);
+        expect(await reader.branches()).toHaveLength(1);
+        await page.getByRole("button", { name: "Pizza", exact: true }).click();
+        await panel.getByText(/1 local change · effects paused/).waitFor();
+        expect(await visible()).toEqual(["Tacos", "Pizza", "Pizza"]);
+        expect(await main()).toEqual(original);
+        await button("Return to Live").click();
+        await liveHead.waitFor();
+        expect(await visible()).toEqual(original);
+        expect((await reader.branches()).map((b) => b.id)).toEqual([
+          preview.id,
+        ]);
+        await panel.getByRole("combobox").selectOption(String(preview.id));
+        await panel.getByText(/1 local change/).waitFor();
+        expect(await visible()).toEqual(["Tacos", "Pizza", "Pizza"]);
+        const index = reader.messages.length;
+        await button("Merge to Main").click();
+        await liveHead.waitFor();
+        await panel.getByText("Merge · 1 committed · 0 refused").waitFor();
+        await panel.getByText(/Event #\d+ · committed/).waitFor();
+        const merged = [...original, "Pizza"];
+        expect(await visible()).toEqual(merged);
+        expect(await main()).toEqual(merged);
+        const frame = reader.messages.slice(index).find((m) =>
+          m.kind === "frame" && m.deltas.some((d) => d.subId === 1)
+        );
+        if (frame?.kind !== "frame") {
+          throw new Error("Missing live merge delta");
+        }
+        expect(choices(decodeRows(frame, 1, description))).toEqual(["Pizza"]);
+        expect(await reader.branches()).toEqual([]);
+        await back();
+        await page.getByRole("button", { name: "Ramen", exact: true }).click();
+        await panel.getByText(/1 local change/).waitFor();
+        await button("Discard Branch").click();
+        await liveHead.waitFor();
+        expect(await visible()).toEqual(merged);
+        expect(await main()).toEqual(merged);
+        expect(await reader.branches()).toEqual([]);
+        await back();
+        const base = await visible();
+        expect(base).not.toEqual(merged);
+        const [branch] = await reader.branches();
+        const recover = button("Recover to This Point");
+        page.once("dialog", (dialog) => dialog.dismiss());
+        await recover.click();
+        await panel.getByText(/Preview #/).waitFor();
+        expect(await main()).toEqual(merged);
+        let prompt = "";
+        page.once("dialog", (dialog) => {
+          prompt = dialog.message();
+          return dialog.accept();
+        });
+        await recover.click();
+        await liveHead.waitFor();
+        expect(prompt).toContain("position #" + branch.basePosition);
+        expect(await main()).toEqual(base);
+        expect(await visible()).toEqual(base);
+        expect(await reader.branches()).toEqual([]);
+
+        await back();
+        const [external] = await reader.branches();
+        const verb = description.exports.find((e) =>
+          e.kind === "verb" && e.name === "Tacos"
+        )!;
+        const edit = await reader.call(verb.id, spaceArguments(new Map()), {
+          instance,
+          planHash: description.planHash,
+          branch: external.id,
+        });
+        expect(edit.kind).toBe("committed");
+        await panel.getByText(/1 local change/).waitFor();
+        await button("Return to Live").click();
+        await liveHead.waitFor();
+        expect((await reader.branches()).map((b) => b.id)).toEqual([
+          external.id,
+        ]);
+        await reader.discard(external.id);
+        await back();
+        const reserved = await reader.spaceInstance();
+        const listing = await reader.subscribe(2, undefined, {
+          instance: reserved,
+          view: 11,
+        });
+        expect(listing.kind).toBe("first");
+        const next = reader.receive();
+        await page.goto("about:blank");
+        const cleanup = await next;
+        expect(
+          cleanup.kind === "frame" && cleanup.deltas.some((d) => d.subId === 2),
+        ).toBe(true);
+        reader.unsubscribe(2);
+        expect(await reader.branches()).toEqual([]);
+        expect(errors).toEqual([]);
+      });
+      reader.unsubscribe(1);
+    });
+  });
+});

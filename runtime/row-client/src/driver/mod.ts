@@ -5,23 +5,45 @@ import {
   discontinuity,
   sessionSocket,
 } from "../host/transport.ts";
-import type { SigningKey } from "../identity/mod.ts";
+import { didFromDigest, type SigningKey } from "../identity/mod.ts";
 import {
   type Bytes,
+  type Column,
+  decodeDescription,
+  decodeResolution,
+  decodeRows,
   decodeServerMessage,
   decodeSettled,
+  decodeSpaceMessage,
+  type Describe,
+  type Described,
+  encodeDescription,
   encodeMessage,
   encodeOutcomeQuery,
+  encodeResolution,
+  encodeSpaceMessage,
   type EventMessage,
+  type FrameMessage,
+  FrameReader,
   type KnownClientMessage,
   type KnownServerMessage,
   type LockMode,
   type OutcomeQuery,
   outcomeQuery,
   type Positions,
+  type Resolve,
+  type ResolvedMessage,
+  type ResultValue,
+  type SavePattern,
   SETTLED,
   type Settled,
   type SourceBundle,
+  spacePosition,
+  type SpaceReply,
+  type SpaceRequest,
+  spaceReviewEvidence,
+  spaceReviewSigningBytes,
+  spaceVerbs,
   type SubscribeMessage,
   type ViewWindow,
 } from "../protocol/mod.ts";
@@ -33,7 +55,99 @@ interface Root {
 }
 
 /** Deliveries recorded in the authenticated session transcript. */
-type Delivery = KnownServerMessage | Settled;
+type Delivery =
+  | KnownServerMessage
+  | Settled
+  | ResolvedMessage
+  | Described
+  | SpaceReply;
+
+/** Outgoing messages on one authenticated connection. */
+type Request =
+  | KnownClientMessage
+  | OutcomeQuery
+  | Resolve
+  | Describe
+  | SpaceRequest;
+
+/** Optional destination and evidence for an invocation. */
+type CallOptions = Pick<EventMessage, "branch" | "planHash" | "evidence"> & {
+  instance?: string;
+};
+
+/** A directory lookup or view unavailable to this session. */
+export class RowUnavailable extends Error {}
+
+/** One retained main batch. */
+export type HistoryTick = { position: bigint; timeMs: bigint };
+
+/** Private branch ownership and durable event count. */
+export type SpaceBranch = {
+  id: bigint;
+  basePosition: bigint;
+  principal: string;
+  events: bigint;
+};
+
+/** One replay verdict, in branch ingress order. */
+export type MergeOutcome = {
+  ingress: bigint;
+  status: "committed" | "refused" | "undisclosed";
+  reason?: number;
+};
+
+/** Requests trusted confirmation of the exact recovery target. */
+export type ConfirmRecovery = (
+  space: string,
+  position: bigint,
+) => boolean | Promise<boolean>;
+
+/** Dispatches extension envelopes that have their own codecs. */
+function decodeDelivery(bytes: Bytes) {
+  switch (bytes[5]) {
+    case SETTLED:
+      return decodeSettled(bytes);
+    case 21:
+      return decodeResolution(bytes);
+    case 23:
+      return decodeDescription(bytes);
+    case 27:
+    case 29:
+      return decodeSpaceMessage(bytes);
+    default:
+      return decodeServerMessage(bytes);
+  }
+}
+
+/** Keeps extension requests on the same sequence as subscriptions. */
+function encodeRequest(request: Request) {
+  switch (request.kind) {
+    case "outcome":
+      return encodeOutcomeQuery(request);
+    case "describe":
+      return encodeDescription(request);
+    case "resolve":
+      return encodeResolution(request);
+    case "review":
+    case "create":
+      return encodeSpaceMessage(request);
+    default:
+      return encodeMessage(request);
+  }
+}
+
+/** Reads a fixed-width unsigned identifier from a reserved record. */
+function unsigned(value?: ResultValue) {
+  if (value?.kind !== "bytes" || value.value.length !== 8) {
+    throw new TypeError("Invalid unsigned identifier");
+  }
+  return new FrameReader(value.value, "payload").u64();
+}
+
+function integer(value?: ResultValue) {
+  if (value?.kind !== "int") throw new TypeError("Expected an integer");
+  return value.value;
+}
 
 const digest = /^[a-f0-9]{64}$/;
 
@@ -57,22 +171,32 @@ async function bootstrap(base: string, token: string, planHash?: string) {
   return { spaceId, root };
 }
 
-/** One connection, one selected root, and a transcript in CLIENT-14 order. */
+/** One space connection and its transcript in CLIENT-14 order. */
 export class RowDriver {
   readonly #socket: WebSocket;
   readonly #space: string;
-  readonly #root: Root;
+  readonly #root?: Root;
+  readonly #key: SigningKey;
+  #reserved?: string;
   readonly #messages: Delivery[] = [];
+  readonly #listeners = new Set<(frame: FrameMessage) => void>();
   readonly #closed = Promise.withResolvers<void>();
   #changed = Promise.withResolvers<void>();
   #failure?: Error;
   #request = 0;
 
-  private constructor(socket: WebSocket, space: string, root: Root) {
+  private constructor(
+    socket: WebSocket,
+    space: string,
+    key: SigningKey,
+    root?: Root,
+  ) {
+    this.#key = key;
     this.#socket = socket;
     this.#space = space;
     this.#root = root;
     socket.onclose = () => {
+      this.#listeners.clear();
       this.#failure ??= new Error("Row session closed");
       this.#changed.resolve();
       this.#closed.resolve();
@@ -83,10 +207,8 @@ export class RowDriver {
           throw new Error("Expected binary reply");
         }
         const bytes = new Uint8Array(data);
-        const message = bytes[5] === SETTLED
-          ? decodeSettled(bytes)
-          : decodeServerMessage(bytes);
-        if (message.kind === "unknown") return;
+        const message = decodeDelivery(bytes);
+        if (!("seq" in message)) return;
         if (message.seq !== BigInt(this.#messages.length + 1)) {
           throw new Error("Unexpected session sequence " + message.seq);
         }
@@ -97,6 +219,11 @@ export class RowDriver {
         this.#failure = new Error("Invalid row delivery", { cause: error });
         this.#changed.resolve();
         socket.close();
+        return;
+      }
+      const frame = this.#messages.at(-1);
+      if (frame?.kind === "frame") {
+        for (const listener of this.#listeners) listener(frame);
       }
     };
   }
@@ -107,6 +234,7 @@ export class RowDriver {
 
   /** The selected root and the executable currently installed there. */
   get root(): Readonly<Root> {
+    if (!this.#root) throw new Error("Specify the directory instance and view");
     return this.#root;
   }
 
@@ -115,11 +243,189 @@ export class RowDriver {
     return this.#messages;
   }
 
+  /** Observes new frames, including changes committed by another session. */
+  onFrame(listener: (frame: FrameMessage) => void) {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  /** Resolves a canonical address on main or in a private branch. */
+  async resolve(address: string, { branch }: { branch?: bigint } = {}) {
+    const requestId = ++this.#request;
+    return await this.#exchange(
+      { kind: "resolve", requestId, address, branch },
+      (m) =>
+        m.kind === "resolved" && m.requestId === requestId
+          ? m.result
+          : undefined,
+    );
+  }
+
+  /** Requests the structural interface at the selected branch. */
+  describe(
+    instance = this.root.instanceId,
+    { branch }: { branch?: bigint } = {},
+  ) {
+    const requestId = ++this.#request;
+    return this.#exchange(
+      { kind: "describe", requestId, instance, space: this.#space, branch },
+      (m) =>
+        m.kind === "described" && m.requestId === requestId ? m : undefined,
+    );
+  }
+
+  /** Reads a projected baseline without retaining a subscription. */
+  async read(
+    view: number,
+    options: Partial<
+      Pick<
+        SubscribeMessage,
+        "instance" | "branch" | "window" | "parameters" | "projection"
+      >
+    > = {},
+    description?: Described,
+  ) {
+    const instance = options.instance ?? this.root.instanceId;
+    const subId = 0xffff_ffff - this.#request;
+    const first = await this.subscribe(subId, undefined, {
+      ...options,
+      instance,
+      view,
+      once: true,
+    });
+    if (first.kind === "refusal" && first.reason === "refused") {
+      throw new RowUnavailable("View unavailable");
+    }
+    if (first.kind !== "first") throw new Error("Missing read baseline");
+    const rows = decodeRows(
+      first,
+      subId,
+      description ?? await this.describe(instance, options),
+    );
+    if (rows.instance !== instance || rows.view !== view) {
+      throw new Error("Unexpected row target");
+    }
+    return rows;
+  }
+
+  /** Resolves the permanent space instance independently of the app root. */
+  async spaceInstance() {
+    if (this.#reserved) return this.#reserved;
+    const did = didFromDigest(Uint8Array.fromHex(this.#space));
+    const target = await this.resolve(
+      `cf://${new URL(this.#socket.url).host}/${did}/~space`,
+    );
+    if (target.kind === "unavailable") throw new Error("Directory busy");
+    if (
+      target.kind !== "found" || target.space !== this.#space ||
+      target.target.kind !== "instance"
+    ) throw new RowUnavailable("Space unavailable");
+    this.#reserved = target.entity;
+    return this.#reserved;
+  }
+
+  /** Returns all retained main positions, oldest first. */
+  history(): Promise<HistoryTick[]> {
+    return this.#listing(10, (fields) => ({
+      position: integer(fields.get(1)?.value),
+      timeMs: integer(fields.get(2)?.value),
+    }));
+  }
+
+  /** Lists the owner's retained branches, including their replay lengths. */
+  branches(): Promise<SpaceBranch[]> {
+    return this.#listing(11, (fields) => {
+      const principal = fields.get(3)?.value;
+      if (principal?.kind !== "bytes") {
+        throw new TypeError("Missing branch principal");
+      }
+      return {
+        id: unsigned(fields.get(1)?.value),
+        basePosition: integer(fields.get(2)?.value),
+        principal: didFromDigest(principal.value),
+        events: integer(fields.get(4)?.value),
+      };
+    });
+  }
+
+  /** Forks a private preview at a retained main position. */
+  async branch(position: bigint) {
+    return unsigned(
+      await this.#admin(spaceVerbs.branch, spacePosition(position)),
+    );
+  }
+
+  /** Removes one private branch without replay. */
+  async discard(id: bigint) {
+    await this.#admin(spaceVerbs.discard, spacePosition(id));
+  }
+
+  /** Replays the branch in order and preserves each disclosure decision. */
+  async merge(id: bigint): Promise<MergeOutcome[]> {
+    const value = await this.#admin(spaceVerbs.merge, spacePosition(id));
+    if (value.kind !== "array") throw new TypeError("Invalid merge result");
+    return value.items.map((item) => {
+      if (item?.kind !== "record") throw new TypeError("Invalid merge record");
+      const ingress = unsigned(item.fields.get(1));
+      const status = item.fields.get(2);
+      const reason = item.fields.get(3);
+      if (
+        status?.kind !== "text" ||
+        (status.value !== "committed" && status.value !== "refused" &&
+          status.value !== "undisclosed") ||
+        (reason && reason.kind !== "enum")
+      ) throw new TypeError("Invalid merge verdict");
+      return {
+        ingress,
+        status: status.value,
+        ...(reason && { reason: reason.value }),
+      };
+    });
+  }
+
+  /** Signs a fresh shell review only after confirmation of the target. */
+  async recover(position: bigint, confirm: ConfirmRecovery) {
+    const requestId = ++this.#request;
+    const space = this.#space, verbId = spaceVerbs.recover;
+    const args = spacePosition(position);
+    const review = await this.#exchange({
+      kind: "review",
+      space,
+      verbId,
+      requestId,
+    }, (m) => m.kind === "nonce" && m.requestId === requestId ? m : undefined);
+    if (!await confirm(space, position)) return false;
+    const gestureTimeMs = BigInt(Date.now());
+    if (gestureTimeMs >= review.expiresAtMs) throw new Error("Review expired");
+    const signed = spaceReviewSigningBytes({
+      space,
+      verbId,
+      arguments: args,
+      nonce: review.nonce,
+      gestureTimeMs,
+      surface: "shell",
+    });
+    await this.#admin(
+      verbId,
+      args,
+      spaceReviewEvidence(signed, this.#key.sign(signed)),
+    );
+    return true;
+  }
+
   /** Subscribes from a baseline or resumes using retained positions. */
   async subscribe(subId: number, positions?: Positions, options: Partial<
     Pick<
       SubscribeMessage,
-      "view" | "window" | "parameters" | "includeChanges" | "heldPlanHashes"
+      | "instance"
+      | "branch"
+      | "once"
+      | "projection"
+      | "view"
+      | "window"
+      | "parameters"
+      | "includeChanges"
+      | "heldPlanHashes"
     >
   > = {}) {
     const request: SubscribeMessage = {
@@ -127,11 +433,11 @@ export class RowDriver {
       subId,
       requestId: ++this.#request,
       space: this.#space,
-      instance: this.root.instanceId,
-      view: this.root.rootViewId,
+      instance: options.instance ?? this.root.instanceId,
+      view: options.view ?? this.root.rootViewId,
       parameters: new Uint8Array(),
       window: { cursor: new Uint8Array(), count: 50 },
-      heldPlanHashes: positions ? [this.root.planHash] : [],
+      heldPlanHashes: positions && this.#root ? [this.#root.planHash] : [],
       includeChanges: false,
       positions,
       ...options,
@@ -177,19 +483,28 @@ export class RowDriver {
     handler: number,
     args: Bytes,
     clientEventId = crypto.getRandomValues(new Uint8Array(32)).toHex(),
+    options: CallOptions = {},
   ): EventMessage {
     return {
       kind: "event",
       clientEventId,
       space: this.#space,
-      instance: this.root.instanceId,
-      planHash: this.root.planHash,
+      instance: options.instance ?? this.root.instanceId,
+      planHash: options.planHash ??
+        (options.instance ? undefined : this.root.planHash),
+      ...(options.branch !== undefined && { branch: options.branch }),
+      ...(options.evidence && { evidence: options.evidence }),
       handler,
       createdAtMs: Date.now(),
       arguments: args,
       sessionValues: new Uint8Array(),
       dependencies: [],
     };
+  }
+
+  /** Invokes a fresh gesture using the executable that supplied its binding. */
+  call(handler: number, args: Bytes, options: CallOptions = {}) {
+    return this.invoke(this.event(handler, args, undefined, options));
   }
 
   /** Returns the full receipt or admission response for this event. */
@@ -205,8 +520,14 @@ export class RowDriver {
     );
   }
 
-  /** Looks up an invocation on any session of its principal. */
+  /** Looks up a main invocation on any session of its principal. */
   async queryOutcome(event: EventMessage) {
+    // The lookup envelope has no branch scope. The same ID can exist on main.
+    if (event.branch !== undefined) {
+      throw new Error(
+        "Retry the original branch event to retrieve its receipt",
+      );
+    }
     const requestId = ++this.#request;
     const query = await outcomeQuery(requestId, event);
     return this.#exchange(
@@ -240,7 +561,15 @@ export class RowDriver {
   }
 
   /** Compiles and installs a source bundle. */
-  save(bundle: SourceBundle, lockMode: LockMode, expectedPlanHash?: string) {
+  save(
+    bundle: SourceBundle,
+    lockMode: LockMode,
+    expectedPlanHash?: string,
+    options: Pick<
+      SavePattern,
+      "branch" | "condition" | "check" | "clientEventId"
+    > = {},
+  ) {
     const requestId = ++this.#request;
     return this.#exchange(
       {
@@ -250,6 +579,7 @@ export class RowDriver {
         bundle,
         lockMode,
         expectedPlanHash,
+        ...options,
       },
       (message) =>
         message.kind === "saved" && message.requestId === requestId
@@ -293,16 +623,66 @@ export class RowDriver {
     return this.#closed.promise;
   }
 
-  #send(request: KnownClientMessage | OutcomeQuery) {
+  /** Reads complete windows in server order, advancing by the last row ID. */
+  async #listing<T>(
+    view: number,
+    project: (fields: ReadonlyMap<number, Column | undefined>) => T,
+  ) {
+    const instance = await this.spaceInstance();
+    const description = await this.describe(instance);
+    const result: T[] = [];
+    let cursor = new Uint8Array();
+    while (true) {
+      const rows = await this.read(view, {
+        instance,
+        window: { count: 1024, cursor },
+      }, description);
+      const updates = new Map(
+        rows.edits.filter((e) => e.kind === "update").map(
+          (e) => [e.id, e.fields],
+        ),
+      );
+      const placed = rows.edits.filter((e) => e.kind === "place").sort((a, b) =>
+        a.at - b.at
+      );
+      for (const { id } of placed) {
+        const fields = updates.get(id);
+        if (!fields) throw new TypeError("Missing row fields");
+        result.push(project(fields));
+      }
+      if (!rows.hasMore) return result;
+      const last = placed.at(-1);
+      if (!last || cursor.toHex() === last.id) {
+        throw new Error("Incomplete space listing");
+      }
+      cursor = Uint8Array.fromHex(last.id);
+    }
+  }
+
+  /** Requires an acknowledged space operation before changing local state. */
+  async #admin(handler: number, args: Bytes, evidence?: Bytes) {
+    const outcome = await this.call(handler, args, {
+      instance: this.#reserved ?? await this.spaceInstance(),
+      evidence,
+    });
+    if (outcome.kind !== "committed") {
+      throw new Error(
+        "Space action " + outcome.kind +
+          ("reason" in outcome ? " (" + outcome.reason.class + ")" : ""),
+      );
+    }
+    if (outcome.result.kind !== "value") {
+      throw new Error("Space result withheld");
+    }
+    return outcome.result.value;
+  }
+
+  #send(request: Request) {
     if (this.#failure) throw this.#failure;
     if (this.#socket.readyState !== WebSocket.OPEN) {
       throw new Error("Row session closed");
     }
-    this.#socket.send(
-      request.kind === "outcome"
-        ? encodeOutcomeQuery(request)
-        : encodeMessage(request),
-    );
+    this.#socket.send(encodeRequest(request));
   }
 
   /** Matches window and resume deltas by both subscription and request. */
@@ -324,13 +704,22 @@ export class RowDriver {
 
   /** Each caller scans only deliveries received after its own send. */
   async #exchange<T>(
-    request: KnownClientMessage | OutcomeQuery,
+    request: Request,
     select: (message: Delivery) => T | undefined,
   ): Promise<T> {
     let index = this.#messages.length;
     this.#send(request);
     while (true) {
-      const match = select(await this.receive(index++));
+      const message = await this.receive(index++);
+      if (
+        (request.kind === "describe" || request.kind === "review") &&
+        message.kind === "refusal" && message.requestId === request.requestId &&
+        message.subId === 0
+      ) {
+        if (message.reason === "busy") throw new Error("Directory busy");
+        throw new RowUnavailable("Request refused");
+      }
+      const match = select(message);
       if (match !== undefined) return match;
     }
   }
@@ -338,6 +727,29 @@ export class RowDriver {
   //
   // Static members
   //
+
+  /** Takes ownership of a freshly authenticated directory socket. */
+  static directory(socket: WebSocket, space: string, key: SigningKey) {
+    if (!digest.test(space)) throw new TypeError("Invalid space ID");
+    return new RowDriver(socket, space, key);
+  }
+
+  /** Opens a signed directory session with explicit instance coordinates. */
+  static async connectDirectory(
+    url: string,
+    key: SigningKey,
+    server: string,
+    space: string,
+  ) {
+    const socket = await sessionSocket(url, server);
+    try {
+      await authenticateSocket(socket, { key, identity: server });
+      return RowDriver.directory(socket, space, key);
+    } catch (error) {
+      socket.close();
+      throw error;
+    }
+  }
 
   /** Opens a space URL and signs the challenge for the pinned server DID. */
   static async connect(
@@ -361,7 +773,7 @@ export class RowDriver {
       if (socket.readyState !== WebSocket.OPEN) {
         throw new Error("Row session closed during bootstrap");
       }
-      return new RowDriver(socket, spaceId, root);
+      return new RowDriver(socket, spaceId, key, root);
     } catch (error) {
       socket.close();
       throw error;

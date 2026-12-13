@@ -5,7 +5,14 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { buildFixture } from "../../scripts/native-fixture.ts";
 import { SigningKey } from "../identity/mod.ts";
-import { FrameWriter } from "../protocol/mod.ts";
+import {
+  decodeClientMessage,
+  decodeDescription,
+  decodeResolution,
+  encodeMessage,
+  encodeResolution,
+  FrameWriter,
+} from "../protocol/mod.ts";
 import { RowDriver } from "./mod.ts";
 
 /** Writes the add verb's single integer field in event-record order. */
@@ -98,6 +105,121 @@ describe("RowDriver", () => {
   // The package's read-only test task has no loopback or fixture permissions.
   const ignore =
     Deno.permissions.querySync({ name: "net" }).state !== "granted";
+  it("routes every branch request without narrowing its unsigned ID", {
+    ignore,
+  }, async () => {
+    const branch = 0xfedc_ba98_7654_3210n;
+    const instance = "02".repeat(32);
+    const sent: unknown[] = [];
+    const server = Deno.serve(
+      { hostname: "127.0.0.1", port: 0, onListen() {} },
+      (request) => {
+        const { socket, response } = Deno.upgradeWebSocket(request);
+        socket.binaryType = "arraybuffer";
+        socket.onmessage = ({ data }) => {
+          const bytes = new Uint8Array(data);
+          const m = bytes[5] === 20
+            ? decodeResolution(bytes)
+            : bytes[5] === 22
+            ? decodeDescription(bytes)
+            : decodeClientMessage(bytes);
+          sent.push(m);
+          const seq = BigInt(sent.length);
+          if (m.kind === "resolve") {
+            socket.send(
+              encodeResolution({
+                kind: "resolved",
+                seq,
+                requestId: m.requestId,
+                result: { kind: "notFound" },
+              }),
+            );
+          } else if (m.kind === "event") {
+            socket.send(encodeMessage({
+              kind: "frame",
+              seq,
+              plans: new Uint8Array(),
+              identifiers: new Uint8Array(),
+              labels: new Uint8Array(),
+              deltas: [],
+              outcomes: [{
+                kind: "rejected",
+                clientEventId: m.clientEventId,
+                reason: { class: "not-found" },
+              }],
+            }));
+          } else if (m.kind === "subscribe" || m.kind === "describe") {
+            socket.send(
+              encodeMessage({
+                kind: "refusal",
+                seq,
+                subId: m.kind === "subscribe" ? m.subId : 0,
+                requestId: m.requestId,
+                reason: "refused",
+                code: "not-found",
+              }),
+            );
+          } else if (m.kind === "save") {
+            socket.send(
+              encodeMessage({
+                kind: "saved",
+                seq,
+                requestId: m.requestId,
+                result: { kind: "refused" },
+              }),
+            );
+          }
+        };
+        return response;
+      },
+    );
+    const socket = new WebSocket("ws://127.0.0.1:" + server.addr.port);
+    socket.binaryType = "arraybuffer";
+    await new Promise<void>((resolve) => socket.onopen = () => resolve());
+    const driver = RowDriver.directory(
+      socket,
+      "01".repeat(32),
+      new SigningKey(),
+    );
+    try {
+      await driver.resolve("cf://example.org", { branch });
+      await expect(driver.describe(instance, { branch })).rejects.toThrow(
+        "refused",
+      );
+      await expect(driver.read(4, { instance, branch })).rejects.toThrow(
+        "unavailable",
+      );
+      await driver.subscribe(1, undefined, { instance, branch, view: 4 });
+      const event = driver.event(5, new Uint8Array(), undefined, {
+        instance,
+        branch,
+      });
+      expect(event.branch).toBe(branch);
+      await expect(driver.queryOutcome(event)).rejects.toThrow("branch event");
+      await driver.call(5, new Uint8Array(), { instance, branch });
+      await driver.save(
+        {
+          entry: "main.tsx",
+          modules: new Map([["main.tsx", Uint8Array.of(1)]]),
+        },
+        "init",
+        undefined,
+        { branch },
+      );
+      expect(sent).toMatchObject([
+        { kind: "resolve", branch },
+        { kind: "describe", instance, branch },
+        { kind: "subscribe", once: true, instance, branch, view: 4 },
+        { kind: "subscribe", subId: 1, instance, branch, view: 4 },
+        { kind: "event", handler: 5, instance, branch },
+        { kind: "save", branch },
+      ]);
+    } finally {
+      await driver.close();
+      await server.shutdown();
+    }
+  });
+
   it("returns a minted row, resumes delivery, and replays its receipt", {
     ignore,
   }, async () => {
