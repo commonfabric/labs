@@ -64,7 +64,7 @@ same time.
 | C.9 Identity and delegation | C.8 | Statements, chains, revocation |
 | C.10 Invitations and senders | C.9, M8 for evidence | Invitations, redemption, the `sender` role |
 | C.11 Administration | M7, C.8, and M11.3 for branches | Revisions, conditions, lineages, instances, branches |
-| C.12 The command line | C.5 to C.7, then each later package | `runtime/cli/` |
+| C.12 The command line | C.5 to C.7, then each of C.8 to C.11 for its commands | `runtime/cli/` |
 | C.13 The inspector and the mount | M2 for the inspector, C.6 and C.7 for the mount | `runtime/state-inspector/`, `runtime/fuse/` |
 | C.14 Across servers | M10, C.8, C.9 | The two-server cases |
 | C.15 The shell | M8, C.3, C.9, C.10 | Device keys, the join page, reload |
@@ -288,8 +288,8 @@ same time.
   path until [M12.5](m12-cutover.md) removes that path.
   `deno task check-command-docs` and `deno task check-completion-slots`
   hold after each change. The package starts with resolve, describe,
-  read, and call, and adds a command when the package that serves it
-  lands.
+  read, and call, and adds a command when the package among C.8 to C.11
+  that serves it lands. The test command is C.20's.
 - **Tests.** T-LIFE-11, T-ADDR-2.
 
 ### C.13 The inspector and the mount
