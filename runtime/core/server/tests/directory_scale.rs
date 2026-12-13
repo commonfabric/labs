@@ -605,6 +605,39 @@ async fn pattern_server(
     (Server::start(path, 99).await, plan.header.lineage)
 }
 
+#[tokio::test]
+async fn a_read_wake_preserves_the_ingress_bound_until_the_next_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("spaces");
+    fast_parking(&root);
+    let (server, lineage) = pattern_server(dir.path(), 1).await;
+    let mut client = Client::create(server.connect(1).await, server.addr, 10, lineage).await;
+    client.measure().await;
+    let target = client.root;
+    let plan = client.plan;
+    drop(client);
+    parked(&root, &[target]).await;
+
+    let path = space_dir(&root, target).join("space.sqlite.ingress");
+    let bound = || u64::from_le_bytes(fs::read(&path).unwrap().try_into().unwrap());
+    let before = bound();
+    let mut socket = server.connect(1).await;
+    let first = subscribe(&mut socket, target, fixture::VIEW.0).await;
+    assert_eq!(first.positions.space, 1);
+    assert_eq!(bound(), before);
+    let mut client = Client {
+        socket,
+        root: target,
+        plan,
+        sequence: 1,
+    };
+    client.measure().await;
+    assert!(bound() > before);
+    drop(client);
+    parked(&root, &[target]).await;
+    server.stop().await;
+}
+
 // A single wake from idle must not compete with the 92 neighbor writers.
 #[cfg(not(debug_assertions))]
 static QUALIFICATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

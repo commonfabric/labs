@@ -77,6 +77,7 @@ impl Live {
             return Ok((self, outcome, false));
         }
         let time = (now() / 1000 * 1000) as i64;
+        self = self.with_ingress(settings)?;
         let Some(decision) = self.application.admission.admit(
             actor,
             target,
@@ -991,6 +992,10 @@ impl super::Worker {
             handler: verb,
             owning_row: None,
         };
+        if self.admission.needs_ingress() {
+            self.admission = admission(store)
+                .map_err(|_| binding::Error::Format("Cannot reserve replay ingress"))?;
+        }
         let entry = match self
             .admission
             .admit(actor, target, Some(key.clone()), time, time)?

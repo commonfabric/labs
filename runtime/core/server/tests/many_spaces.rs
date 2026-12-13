@@ -367,7 +367,7 @@ fn one_hundred_parked_sqlite_summaries() {
     let runtime = seeded(&dir, 100);
     let workers: HashSet<_> = runtime.workers().collect();
     assert_eq!(workers.len(), WAKE_WORKERS);
-    let burst = |parallel: bool| {
+    let park = || {
         // The setup checkpoints all stores outside the measured interval.
         thread::scope(|scope| {
             let runtime = &runtime;
@@ -380,6 +380,9 @@ fn one_hundred_parked_sqlite_summaries() {
                 });
             }
         });
+    };
+    let burst = |parallel: bool| {
+        park();
         let before = Instant::now();
         let read = |n| {
             runtime
@@ -414,6 +417,15 @@ fn one_hundred_parked_sqlite_summaries() {
     };
     burst(false);
     burst(true);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let open = descriptors(dir.path());
+        park();
+        let parked = descriptors(dir.path());
+        println!("100 spaces, data descriptors {open} -> {parked}");
+        assert!(open >= 100);
+        assert_eq!(parked, 0);
+    }
     if cfg!(debug_assertions) {
         return;
     }
@@ -995,6 +1007,56 @@ fn restart_recovers_an_interrupted_park_and_the_committed_successor() {
         assert_eq!(read()["open_mark"], false);
         assert_eq!(read()["next_due"], serde_json::json!(successor));
         drop(runtime);
+    }
+}
+
+#[test]
+fn restart_recovers_a_read_wake_after_failed_park_and_keeps_a_changed_schedule() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("0.sqlite.directory");
+    let saved = dir.path().join("saved");
+    let next = SystemTime::now() + Duration::from_secs(3600);
+    for change in [false, true] {
+        let runtime = start(directory(dir.path(), 1), Fixture::default(), 1);
+        assert_eq!(batch(&runtime, 0), 0);
+        runtime.park(id(0)).unwrap();
+        assert_eq!(batch(&runtime, 0), 0);
+        if change {
+            runtime
+                .set_schedule(
+                    id(0),
+                    ParkSchedule {
+                        next_due: Some(next),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(runtime.park(id(0)).is_err());
+        drop(runtime);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&saved, &path).unwrap();
+
+        let (send, recv) = mpsc::channel();
+        let runtime = start(
+            directory(dir.path(), 1),
+            Fixture {
+                on_root: Box::new(move |head| send.send(head).unwrap()),
+                ..Fixture::default()
+            },
+            1,
+        );
+        assert_eq!(recv.try_recv().unwrap(), 0);
+        assert!(!runtime.is_open(id(0)));
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            record["next_due"],
+            serde_json::json!(change.then_some(next))
+        );
+        assert!(!dir.path().join("0.sqlite.directory.open").exists());
     }
 }
 

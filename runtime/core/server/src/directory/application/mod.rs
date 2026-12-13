@@ -5,7 +5,7 @@ mod demand;
 mod event;
 mod read;
 
-use super::{Peer, create::Live, views::InstancePlan};
+use super::{CreationPolicy, Peer, create::Live, views::InstancePlan};
 use crate::queue::journal;
 use crate::{
     HostResult,
@@ -55,12 +55,15 @@ impl Worker {
             .ok_or("Missing receipt reader")?;
         let public =
             LabelStore::open(store)?.write(store, |tx| tx.intern_class(Default::default()))?;
+        // Reconcile both durable bounds before exposing the space. A read
+        // needs no new ingress, and other writers may advance the bound.
+        let (config, _) = reservations(store)?;
         Ok(Self {
             identity: store.space_identity()?,
             receipts,
             pending: false,
             effects: Default::default(),
-            admission: admission(store)?,
+            admission: ReadAdmission::open(store, config, Default::default())?,
             public,
         })
     }
@@ -95,6 +98,20 @@ struct Execution<'a> {
 }
 
 impl Live {
+    /// Reserves the first application ingress under the exclusive space turn.
+    fn with_ingress(mut self, settings: &CreationPolicy) -> HostResult<Self> {
+        if self.application.admission.needs_ingress() {
+            let mut store = self.core.into_store()?;
+            self.application.admission = admission(&mut store)?;
+            self.core = commonfabric_core_exec::space_instance::SpaceInstance::open(
+                store,
+                settings.sender_role,
+            )?;
+            settings.configure(&mut self.core);
+        }
+        Ok(self)
+    }
+
     fn execution(&self) -> Execution<'_> {
         Execution {
             core: Some(&self.core),
@@ -412,14 +429,19 @@ fn bind_inputs(
     (resolved == bindings.len()).then_some(())
 }
 
-fn admission(store: &mut Store) -> HostResult<ReadAdmission> {
+fn reservations(store: &mut Store) -> HostResult<(AdmissionConfig, IngressReservations<'static>)> {
     // Administration and application turns share the durable ingress bound.
     let config = AdmissionConfig {
         block_size: 1.try_into()?,
         ..Default::default()
     };
     let (bound, append) = journal(store)?;
-    let block =
-        IngressReservations::open(store, config.block_size, bound, append)?.take_block(store)?;
+    let reservations = IngressReservations::open(store, config.block_size, bound, append)?;
+    Ok((config, reservations))
+}
+
+fn admission(store: &mut Store) -> HostResult<ReadAdmission> {
+    let (config, mut reservations) = reservations(store)?;
+    let block = reservations.take_block(store)?;
     Ok(ReadAdmission::open(store, config, block)?)
 }

@@ -41,18 +41,65 @@ impl Record {
         name.into()
     }
 
-    pub fn save(&self) -> HostResult<()> {
-        let path = self.file();
-        let parent = path
+    /// An empty directory beside the record marks an open space. The
+    /// schedule can change independently while this mark remains durable.
+    fn marker(&self) -> PathBuf {
+        self.file().with_extension("directory.open")
+    }
+
+    fn marked(&self) -> HostResult<bool> {
+        match self.marker().symlink_metadata() {
+            Ok(metadata) if metadata.is_dir() => Ok(true),
+            Ok(_) => Err("Invalid space wake mark".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn parent(&self) -> &Path {
+        self.path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(&mut temp, self)?;
-        temp.as_file().sync_all()?;
-        temp.persist(&path).map_err(|e| e.error)?;
-        File::open(parent)?.sync_all()?;
+            .unwrap_or(Path::new("."))
+    }
+
+    /// Returns the parent whose sync can cover a group of parked stores.
+    pub(crate) fn wake_directory(&self) -> Option<&Path> {
+        (!self.open_mark && self.generation.is_some() && self.pending.is_none())
+            .then(|| self.parent())
+    }
+
+    /// Installs an open mark. The caller must sync the directory before
+    /// opening any store in the group.
+    pub(crate) fn mark_open(&mut self) -> HostResult<()> {
+        let file = self.file();
+        if fs::read(&file)? != serde_json::to_vec(self)? {
+            self.open_mark = true;
+            return self.save();
+        }
+        // A retry can encounter its own mark after a failed sync or wake.
+        match fs::create_dir(self.marker()) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && self.marked()? => {}
+            Err(error) => return Err(error.into()),
+        }
+        self.open_mark = true;
         Ok(())
+    }
+
+    pub fn save(&self) -> HostResult<()> {
+        let file = self.file();
+        let bytes = serde_json::to_vec(self)?;
+        if !self.open_mark && self.marked()? {
+            // Keep the mark through the durable publication of any changes.
+            if fs::read(&file)? != bytes {
+                create::replace(&file, &bytes)?;
+            }
+            fs::remove_dir(self.marker())?;
+            File::open(self.parent())?.sync_all()?;
+            return Ok(());
+        }
+        create::replace(&file, &bytes)
     }
 }
 
@@ -195,13 +242,14 @@ impl SpaceDirectory {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => configured.save()?,
                 Err(e) => return Err(e.into()),
                 Ok(bytes) => {
-                    let record: Record = serde_json::from_slice(&bytes)?;
+                    let mut record: Record = serde_json::from_slice(&bytes)?;
                     if record.space_id != id
                         || record.path != configured.path
                         || (!record.open_mark && record.pending.is_some())
                     {
                         return Err("Invalid space directory record".into());
                     }
+                    record.open_mark |= record.marked()?;
                     if record.open_mark {
                         recovery.push(id);
                     }
