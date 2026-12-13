@@ -47,3 +47,7 @@ path = "document_control/figures.rs"
 name = "gate-a-parked"
 path = "document_control/parked.rs"
 harness = false
+
+[[test]]
+name = "search-embeddings"
+path = "search/tests.rs"

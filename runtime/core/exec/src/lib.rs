@@ -155,6 +155,7 @@ fn merge_order<C, E>(
     Ok(order)
 }
 
+pub mod effects;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod outbox;
 
