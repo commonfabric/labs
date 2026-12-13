@@ -9,7 +9,8 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-use commonfabric_core_server::auth::PROTOCOL;
+use commonfabric_core_identity::verify_principal_signature;
+use commonfabric_core_server::auth::{Challenge, PROTOCOL};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::{
     Error, HandshakeError, WebSocket, client, client::IntoClientRequest,
@@ -154,18 +155,23 @@ fn both_modes_sign_websocket_challenges_with_preserved_and_rewritten_hosts() {
             let mut socket = server.upgrade(host, Some(origin)).unwrap();
             let message = socket.read().unwrap();
             let challenge = message.to_text().unwrap();
-            let (status, body) = server.sign("/dev/sign", Some(host), Some(origin), challenge);
-            assert_eq!(status, 200, "{host} {origin}");
-            let proof: Value = serde_json::from_str(&body).unwrap();
-            let challenge_json: Value = serde_json::from_str(challenge).unwrap();
-            assert!(proof["proof"].as_str().unwrap().starts_with(&format!(
-                "cf-auth.{}.",
-                challenge_json["nonce"].as_str().unwrap()
-            )));
-            assert_eq!(
-                server.sign("/auth/dev/0", Some(host), Some(origin), challenge),
-                (200, body)
-            );
+            let issued: Challenge = serde_json::from_str(challenge).unwrap();
+            let bytes = issued.signing_bytes(&issued.server).unwrap();
+            let sign = |path| {
+                let (status, body) = server.sign(path, Some(host), Some(origin), challenge);
+                assert_eq!(status, 200, "{host} {origin}");
+                let response: Value = serde_json::from_str(&body).unwrap();
+                let proof = response["proof"].as_str().unwrap();
+                let (signer, signature) = proof
+                    .strip_prefix(&format!("cf-auth.{}.", issued.nonce))
+                    .unwrap()
+                    .split_once('.')
+                    .unwrap();
+                verify_principal_signature(signer, &bytes, &hex::decode(signature).unwrap())
+                    .unwrap();
+                signer.to_owned()
+            };
+            assert_eq!(sign("/dev/sign"), sign("/auth/dev/0"));
         }
     }
 }

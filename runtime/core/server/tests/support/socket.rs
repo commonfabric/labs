@@ -9,13 +9,13 @@ use std::{
 
 use commonfabric_core_abi::Core;
 use commonfabric_core_exec::{Datum, Value, client::Event};
+use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::plan::{HandlerId, PlanHash};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_server::{
-    auth::{Challenge, PROTOCOL, did},
+    auth::{Challenge, PROTOCOL},
     protocol::*,
 };
-use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -34,7 +34,7 @@ pub(super) fn hex(id: &[u8]) -> String {
 }
 
 pub(super) fn key(n: u8) -> SigningKey {
-    SigningKey::from_bytes(&[n; 32])
+    SigningKey::from_seed(&[n; 32])
 }
 
 pub(super) async fn get(addr: SocketAddr, path: &str) -> (u16, Vec<u8>) {
@@ -86,7 +86,7 @@ pub(super) async fn authenticate_url(url: String, signer: u8) -> Socket {
     let challenge: Challenge =
         serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
     let proof = challenge
-        .proof(&key(signer), &did(&key(99).verifying_key()))
+        .proof(&key(signer), key(99).did().as_str())
         .unwrap();
     socket.send(Message::Text(proof.into())).await.unwrap();
     socket

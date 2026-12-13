@@ -5,6 +5,7 @@ import type { Review } from "./review.ts";
 /** The host decides the principal and the confidentiality class of the claim. */
 interface Authority {
   session: string;
+  /** Digest of the session signing key authenticated by the challenge. */
   principal_key: number[];
   claim_class: number;
 }

@@ -13,11 +13,7 @@ use std::fs;
 
 use commonfabric_core_abi::Core;
 use commonfabric_core_ir::plan::{PlanHash, encode_executable, executable_hash};
-use commonfabric_core_server::{
-    auth::{Auth, did},
-    http::serve_multi,
-    protocol::*,
-};
+use commonfabric_core_server::{auth::Auth, http::serve_multi, protocol::*};
 use commonfabric_core_store::binding::Store;
 use futures_util::SinkExt;
 use serde_json::json;
@@ -64,8 +60,8 @@ async fn exercise() {
     )
     .unwrap();
     let auth = Auth::new(
-        key(99).verifying_key(),
-        [key(1).verifying_key(), key(2).verifying_key()],
+        key(99).did().clone(),
+        [key(1).did().clone(), key(2).did().clone()],
         0,
         LIMIT,
         64,
@@ -259,7 +255,7 @@ async fn exercise_bindings() {
         encode_executable(&plan).unwrap(),
     )
     .unwrap();
-    let principal = did(&key(1).verifying_key());
+    let principal = key(1).did().to_string();
     for n in [2, 3] {
         let mut store = Store::open(root.join(format!("{n}.sqlite"))).unwrap();
         store.install_plan(&plan).unwrap();
@@ -317,8 +313,8 @@ async fn exercise_bindings() {
         )
         .unwrap();
         let auth = Auth::new(
-            key(99).verifying_key(),
-            [key(1).verifying_key(), key(2).verifying_key()],
+            key(99).did().clone(),
+            [key(1).did().clone(), key(2).did().clone()],
             0,
             LIMIT,
             64,
@@ -398,7 +394,7 @@ fn private_library() -> commonfabric_core_ir::plan::ExecutablePlan {
                     alternatives: [PolicyAtom {
                         kind: atom_kind::USER,
                         parameters: vec![AtomParameter::Principal {
-                            value: did(&key(1).verifying_key()).as_str().into(),
+                            value: key(1).did().as_str().into(),
                         }],
                         guards: Default::default(),
                         evidence: Default::default(),
@@ -571,8 +567,8 @@ async fn exercise_library(child: commonfabric_core_ir::plan::ExecutablePlan, com
         }))
         .unwrap();
         let auth = Auth::new(
-            key(99).verifying_key(),
-            [key(1).verifying_key(), key(2).verifying_key()],
+            key(99).did().clone(),
+            [key(1).did().clone(), key(2).did().clone()],
             0,
             LIMIT,
             64,
@@ -630,9 +626,9 @@ async fn exercise_library(child: commonfabric_core_ir::plan::ExecutablePlan, com
         for class in [row.labels.existence, row.field_labels[&0]] {
             assert_eq!(
                 labels.class_shape(class).unwrap().confidentiality(),
-                &[vec![commonfabric_core_kernel::Atom::User(did(
-                    &key(1).verifying_key()
-                ))]]
+                &[vec![commonfabric_core_kernel::Atom::User(
+                    key(1).did().to_string()
+                )]]
             );
         }
     }

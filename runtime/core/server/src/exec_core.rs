@@ -145,7 +145,7 @@ pub struct BrowserBindings {
 }
 
 fn subject(principal: PrincipalId) -> String {
-    did(&ed25519_dalek::VerifyingKey::from_bytes(&principal.0).expect("authenticated signer"))
+    did(&principal.0)
 }
 
 fn partition(principal: PrincipalId) -> u32 {

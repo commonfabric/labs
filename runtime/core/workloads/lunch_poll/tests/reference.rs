@@ -75,11 +75,11 @@ fn id_from_bytes(bytes: &[u8; 32]) -> Id {
 }
 
 fn profile_id(viewer: Viewer) -> Id {
-    Id::from_bytes(signing_key(viewer).verifying_key().to_bytes())
+    Id::from_bytes(signing_key(viewer).did().digest())
 }
 
-fn signing_key(viewer: Viewer) -> ed25519_dalek::SigningKey {
-    ed25519_dalek::SigningKey::from_bytes(&[viewer.0; 32])
+fn signing_key(viewer: Viewer) -> commonfabric_core_identity::SigningKey {
+    commonfabric_core_identity::SigningKey::from_seed(&[viewer.0; 32])
 }
 
 fn option_id(option: OptionId) -> Id {

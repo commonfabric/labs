@@ -11,7 +11,7 @@ mod native {
 
     use commonfabric_core_server::{
         HostResult,
-        auth::{Auth, parse_did, random_key},
+        auth::{Auth, hex, parse_did, random_key, space_digest},
         compile::{CompileConfig, CompileMode},
         config::MultiConfig,
         exec_core::{Bootstrap, ExecSpaceCore},
@@ -119,14 +119,14 @@ mod native {
             return Err("Development principals require a loopback listener".into());
         }
         let server = match config.server {
-            Some(server) => parse_did(&server).ok_or("Invalid server did:key")?,
+            Some(server) => parse_did(&server).ok_or("Invalid server ML-DSA-65 DID")?,
             None if dev > 0 => random_key().map_err(std::io::Error::other)?.verifying_key(),
-            None => return Err("A server did:key is required".into()),
+            None => return Err("A server ML-DSA-65 DID is required".into()),
         };
         let principals = config
             .principals
             .iter()
-            .map(|value| parse_did(value).ok_or("Invalid principal did:key"))
+            .map(|value| parse_did(value).ok_or("Invalid principal ML-DSA-65 DID"))
             .collect::<Result<Vec<_>, _>>()?;
         if principals.is_empty() && dev == 0 {
             return Err("Configure at least one authorized principal".into());
@@ -138,7 +138,11 @@ mod native {
         let static_dir = config.static_dir.canonicalize()?;
         let listener = TcpListener::bind(config.listen).await?;
         let config = match config.mode {
-            Mode::Multi(multi) => {
+            Mode::Multi(mut multi) => {
+                for entry in &mut multi.spaces {
+                    entry.space_id =
+                        hex(&space_digest(&entry.space_id).ok_or("Invalid space identifier")?);
+                }
                 eprintln!(
                     "Compiled-row server listening on {}",
                     listener.local_addr()?
@@ -155,21 +159,9 @@ mod native {
             }
             Mode::Single(single) => single,
         };
-        let space_id = config
-            .space
-            .as_bytes()
-            .chunks(2)
-            .map(|pair| {
-                let part = std::str::from_utf8(pair).ok()?;
-                (part.len() == 2
-                    && part
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-                .then(|| u8::from_str_radix(part, 16).ok())
-                .flatten()
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or("The space identifier must be lowercase hex")?;
+        let space_id = space_digest(&config.space)
+            .ok_or("Expected a canonical space DID or a lowercase hex digest")?
+            .to_vec();
         let plans = Arc::new(PlanAssets::with_libraries(
             &config.plans,
             &config.libraries,

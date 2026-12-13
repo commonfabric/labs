@@ -367,8 +367,8 @@ impl Harness {
         }
         let auth = || {
             Auth::new(
-                key(99).verifying_key(),
-                signers.iter().map(|&n| key(n).verifying_key()),
+                key(99).did().clone(),
+                signers.iter().map(|&n| key(n).did().clone()),
                 0,
                 LIMIT,
                 64,
@@ -414,7 +414,7 @@ impl Harness {
     }
 
     pub async fn open_home(&mut self, signer: u8, home: &CompiledPlan) -> usize {
-        let principal = commonfabric_core_server::auth::did(&key(signer).verifying_key());
+        let principal = key(signer).did().to_string();
         let space = commonfabric_core_exec::wish::home_space(principal);
         let socket = authenticate_url(
             format!(
@@ -521,9 +521,7 @@ impl Harness {
         root: Option<&CompiledPlan>,
     ) -> Outcome {
         let viewer = &mut self.viewers[owner];
-        let id = commonfabric_core_exec::wish::home_space(commonfabric_core_server::auth::did(
-            &key(viewer.signer).verifying_key(),
-        ));
+        let id = commonfabric_core_exec::wish::home_space(key(viewer.signer).did().to_string());
         viewer
             .send(ClientMessage::DesignateRoot {
                 client_event_id: vec![event; 32],

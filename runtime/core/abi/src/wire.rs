@@ -12,7 +12,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use super::{Error, MAX_FRAME_BYTES, Result};
 
 pub(super) const HEADER: &[u8] = b"CRAB\x01";
-pub(super) const MAX_POLICY_BYTES: usize = 4_096;
+pub(super) const MAX_POLICY_BYTES: usize = 65_536;
 const BODY_START: usize = HEADER.len() + 1 + 4;
 const MAX_TEXT_UNITS: usize = 32_768;
 #[cfg(feature = "tooling")]

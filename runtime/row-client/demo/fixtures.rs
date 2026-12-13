@@ -7,7 +7,7 @@ use commonfabric_core_ir::{
 };
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_kernel::{Atom, Label};
-use commonfabric_core_server::auth::random_key;
+use commonfabric_core_server::auth::{random_key, space_digest};
 use commonfabric_core_server::{
     HostResult,
     auth::Auth,
@@ -269,13 +269,9 @@ async fn main() -> HostResult<()> {
     let plans = Arc::new(PlanAssets::with_libraries(&paths, &libraries)?);
     let database = PathBuf::from(config["database"].as_str().ok_or("Missing database")?);
     let seed = bootstrap(&mut config, &auth, &database, &paths[0])?;
-    let id = config["space"]
-        .as_str()
-        .ok_or("Missing space")?
-        .as_bytes()
-        .chunks_exact(2)
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16))
-        .collect::<Result<Vec<_>, _>>()?;
+    let id = space_digest(config["space"].as_str().ok_or("Missing space")?)
+        .ok_or("Invalid space identifier")?
+        .to_vec();
     let space = Space::start(
         SpaceConfig {
             id,

@@ -134,8 +134,8 @@ async fn exercise(requires_integrity: bool) {
     });
     let assets = Arc::new(PlanAssets::load(&paths).unwrap());
     let auth = Auth::new(
-        key(99).verifying_key(),
-        [key(1).verifying_key(), key(2).verifying_key()],
+        key(99).did().clone(),
+        [key(1).did().clone(), key(2).did().clone()],
         0,
         LIMIT,
         64,

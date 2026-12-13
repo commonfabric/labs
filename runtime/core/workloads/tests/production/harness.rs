@@ -1,10 +1,11 @@
 use commonfabric_core_abi::Core;
 use commonfabric_core_exec::{Datum, Reference, RowKey, Value, client::Event};
+use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_server::{
     HostResult,
-    auth::{Auth, Challenge, PROTOCOL, did},
+    auth::{Auth, Challenge, PROTOCOL},
     exec_core::{Bootstrap, ExecSpaceCore},
     http::{HttpConfig, PlanAssets, serve},
     protocol::*,
@@ -14,7 +15,6 @@ use commonfabric_core_store::{
     binding::{Row, Store, Work},
     schema::RelationKey,
 };
-use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt};
 use std::{
     collections::BTreeMap,
@@ -38,10 +38,10 @@ use tokio_tungstenite::{
 const LIMIT: Duration = Duration::from_secs(30);
 const SPACE: &[u8] = b"production";
 fn signer(i: u8) -> SigningKey {
-    SigningKey::from_bytes(&[i; 32])
+    SigningKey::from_seed(&[i; 32])
 }
 pub fn subject(i: u8) -> String {
-    did(&signer(i).verifying_key())
+    signer(i).did().to_string()
 }
 pub fn datum(v: Value) -> Datum {
     Datum::new(v, LabelDictionary::new().public())
@@ -172,12 +172,8 @@ impl Module {
         })))
     }
     pub fn session_row(&self, viewer: u8) -> RowKey {
-        let partition = u32::from_le_bytes(
-            signer(viewer).verifying_key().to_bytes()[..4]
-                .try_into()
-                .unwrap(),
-        )
-        .max(1);
+        let partition =
+            u32::from_le_bytes(signer(viewer).did().digest()[..4].try_into().unwrap()).max(1);
         commonfabric_core_exec::client::session_key(
             &self.plan,
             RelationId(self.relation("/PerSession")),
@@ -279,8 +275,8 @@ impl Module {
     }
     pub async fn start_at(&self, database: PathBuf) -> Service {
         let auth = Auth::new(
-            signer(255).verifying_key(),
-            (1..=3).map(|i| signer(i).verifying_key()),
+            signer(255).did().clone(),
+            (1..=3).map(|i| signer(i).did().clone()),
             0,
             LIMIT,
             32,
@@ -535,11 +531,7 @@ impl Module {
         let mut core = ExecSpaceCore::new(
             assets,
             (1..=3)
-                .map(|i| {
-                    commonfabric_core_store::events::PrincipalId(
-                        signer(i).verifying_key().to_bytes(),
-                    )
-                })
+                .map(|i| commonfabric_core_store::events::PrincipalId(signer(i).did().digest()))
                 .collect(),
             seed,
         );

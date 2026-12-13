@@ -351,11 +351,11 @@ fn t_life_14_one_upgrade_decision_site() {
 async fn authenticated_diagnostics_and_quotas_are_private_and_leave_spaces_parked() {
     use std::time::Duration;
 
+    use commonfabric_core_identity::SigningKey;
     use commonfabric_core_server::{
-        auth::{Auth, Challenge, PROTOCOL, did},
+        auth::{Auth, Challenge, PROTOCOL},
         http::serve_multi_with_compiler,
     };
-    use ed25519_dalek::SigningKey;
     use futures_util::{SinkExt, StreamExt};
     use serde_json::json;
     use tokio::{net::TcpListener, sync::oneshot, time::timeout};
@@ -373,12 +373,12 @@ async fn authenticated_diagnostics_and_quotas_are_private_and_leave_spaces_parke
         "plans_dir": dir.path(),
     }))
     .unwrap();
-    let key = |n| SigningKey::from_bytes(&[n; 32]);
-    let server = key(3).verifying_key();
+    let key = |n| SigningKey::from_seed(&[n; 32]);
+    let server = key(3).did().clone();
     let limit = Duration::from_secs(10);
     let auth = Auth::new(
-        server,
-        [key(1).verifying_key(), key(2).verifying_key()],
+        server.clone(),
+        [key(1).did().clone(), key(2).did().clone()],
         0,
         limit,
         8,
@@ -393,6 +393,7 @@ async fn authenticated_diagnostics_and_quotas_are_private_and_leave_spaces_parke
         auth,
         config,
         CompileConfig {
+            max_frame_bytes: 4096,
             per_minute: 1,
             ..local()
         },
@@ -400,6 +401,7 @@ async fn authenticated_diagnostics_and_quotas_are_private_and_leave_spaces_parke
             let _ = done.await;
         },
     ));
+    let expected_server = server.as_str();
     let send = |n: u8, source: &'static str| async move {
         let mut http = format!("ws://{addr}/api/compile")
             .into_client_request()
@@ -409,7 +411,7 @@ async fn authenticated_diagnostics_and_quotas_are_private_and_leave_spaces_parke
         let (mut socket, _) = connect_async(http).await.unwrap();
         let challenge: Challenge =
             serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-        let proof = challenge.proof(&key(n), &did(&server)).unwrap();
+        let proof = challenge.proof(&key(n), expected_server).unwrap();
         socket.send(Message::Text(proof.into())).await.unwrap();
         let bytes = request(source).encode().unwrap();
         let _ = socket.send(Message::Binary(bytes.into())).await;

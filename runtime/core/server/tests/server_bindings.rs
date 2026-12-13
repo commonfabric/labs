@@ -5,6 +5,7 @@
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
 
+use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_server::{
     exec_core::{Bootstrap, ExecSpaceCore},
@@ -20,7 +21,6 @@ use commonfabric_core_store::{
     schema::{RelationKey, Value},
     sequencer::Sequencer,
 };
-use ed25519_dalek::SigningKey;
 use fixture::*;
 use serde_json::json;
 use std::{fs, path::Path, sync::Arc};
@@ -28,7 +28,7 @@ use std::{fs, path::Path, sync::Arc};
 fn actor() -> ActingSession {
     ActingSession {
         id: SessionId(1),
-        principal: PrincipalId(SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes()),
+        principal: PrincipalId(SigningKey::from_seed(&[7; 32]).did().digest()),
     }
 }
 
@@ -410,7 +410,7 @@ fn resolves_typed_principal_and_row_references_per_partition() {
     .unwrap();
     let principals = vec![
         actor().principal,
-        PrincipalId(SigningKey::from_bytes(&[19; 32]).verifying_key().to_bytes()),
+        PrincipalId(SigningKey::from_seed(&[19; 32]).did().digest()),
     ];
     let mut core = ExecSpaceCore::new(plans, principals, seed);
     let mut store = Store::open(dir.path().join("db")).unwrap();
@@ -442,7 +442,6 @@ fn resolves_typed_principal_and_row_references_per_partition() {
 #[test]
 fn initial_projection_withholds_private_component_values_and_keeps_public_text() {
     use commonfabric_core_kernel::{Atom, Label};
-    use commonfabric_core_server::auth::did;
 
     let dir = tempfile::tempdir().unwrap();
     let mut plan = fixture();
@@ -486,7 +485,7 @@ fn initial_projection_withholds_private_component_values_and_keeps_public_text()
         relation: source,
     };
     let indexes = store.indexes(key).unwrap();
-    let owner = did(&SigningKey::from_bytes(&[7; 32]).verifying_key());
+    let owner = SigningKey::from_seed(&[7; 32]).did().to_string();
     let mut labels = LabelStore::open(&store).unwrap();
     labels
         .write(&mut store, |tx| {

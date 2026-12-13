@@ -318,7 +318,7 @@ async fn source_visibility() {
 }
 
 fn principal(n: u8) -> PrincipalId {
-    PrincipalId(key(n).verifying_key().to_bytes())
+    PrincipalId(key(n).did().digest())
 }
 
 fn start(root: &Path) -> Space {
@@ -1319,8 +1319,8 @@ async fn t_client_22_websocket_fetch_is_scoped_to_live_demand_and_shares_view_se
 
 fn auth() -> Auth {
     Auth::new(
-        key(99).verifying_key(),
-        [key(1).verifying_key(), key(2).verifying_key()],
+        key(99).did().clone(),
+        [key(1).did().clone(), key(2).did().clone()],
         0,
         LIMIT,
         64,
@@ -1355,13 +1355,7 @@ async fn websocket_save(executable: Option<std::path::PathBuf>) {
     }))
     .unwrap();
     let auth = auth()
-        .with_pattern_owners(
-            [(
-                hex(&[1; 32]),
-                commonfabric_core_server::auth::did(&key(1).verifying_key()),
-            )]
-            .into(),
-        )
+        .with_pattern_owners([(hex(&[1; 32]), key(1).did().to_string())].into())
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1666,28 +1660,12 @@ async fn fetch_reopened(
 
 #[tokio::test]
 async fn t_life_15_and_t_label_32_signed_recompile_and_upgrade_survive_restart() {
-    use commonfabric_core_kernel::trusted::{Endorsement, Evidence, SessionCrypto, Values};
-    use commonfabric_core_server::source::succession::{History, record};
+    use commonfabric_core_kernel::trusted::Endorsement;
+    use commonfabric_core_server::{
+        plans::ReviewCrypto,
+        source::succession::{History, record},
+    };
     use commonfabric_core_verify::succession::SuccessionError;
-    use ed25519_dalek::{Signature, Signer, VerifyingKey};
-
-    struct Crypto;
-    impl SessionCrypto for Crypto {
-        fn verify_ed25519(&self, key: &[u8; 32], bytes: &[u8], signature: &[u8; 64]) -> bool {
-            VerifyingKey::from_bytes(key).is_ok_and(|key| {
-                key.verify_strict(bytes, &Signature::from_bytes(signature))
-                    .is_ok()
-            })
-        }
-
-        fn decode(&self, _: &str) -> Option<Evidence> {
-            unreachable!()
-        }
-
-        fn disclosure_digest(&self, _: &Values) -> String {
-            unreachable!()
-        }
-    }
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("space.sqlite");
@@ -1722,7 +1700,7 @@ async fn t_life_15_and_t_label_32_signed_recompile_and_upgrade_survive_restart()
     let links = [(first, second, 1), (second, third, 2)].map(|(from, to, seed)| {
         from.succession_to(&to, principal(seed).0)
             .unwrap()
-            .sign(|bytes| key(seed).sign(bytes).to_bytes())
+            .sign(|bytes| key(seed).try_sign(bytes).unwrap())
             .unwrap()
     });
     assert_eq!(links[0].claim.bundle_hash, Some(first.bundle_hash));
@@ -1730,26 +1708,29 @@ async fn t_life_15_and_t_label_32_signed_recompile_and_upgrade_survive_restart()
     let mut store = Store::open(&path).unwrap();
     let mut forged = links[0].clone();
     forged.signature[0] ^= 1;
-    assert!(record(&mut store, &Crypto, &forged).is_err());
-    record(&mut store, &Crypto, &links[1]).unwrap();
+    assert!(record(&mut store, &ReviewCrypto, &forged).is_err());
+    record(&mut store, &ReviewCrypto, &links[1]).unwrap();
     let from = first.plan_hash;
     let to = third.plan_hash;
     assert_eq!(
         History::load(&store, lineage)
             .unwrap()
-            .verify(&Crypto, from, to),
+            .verify(&ReviewCrypto, from, to),
         Err(SuccessionError::MissingLink)
     );
-    record(&mut store, &Crypto, &links[0]).unwrap();
+    record(&mut store, &ReviewCrypto, &links[0]).unwrap();
     store.park().unwrap();
     start(dir.path()).shutdown().await.unwrap();
 
     let store = Store::open(&path).unwrap();
     assert_eq!(store.successions(lineage).unwrap(), links);
     let history = History::load(&store, lineage).unwrap();
-    let signers = history.verify(&Crypto, from, to).unwrap();
+    let signers = history.verify(&ReviewCrypto, from, to).unwrap();
     assert_eq!(
-        history.verify(&Crypto, second.plan_hash, to).unwrap().len(),
+        history
+            .verify(&ReviewCrypto, second.plan_hash, to)
+            .unwrap()
+            .len(),
         1
     );
     assert_eq!(
@@ -1765,14 +1746,14 @@ async fn t_life_15_and_t_label_32_signed_recompile_and_upgrade_survive_restart()
     }];
     let mut trust = history.trust(&endorsements);
     assert!(!trust.successor_trust);
-    assert!(trust.endorses(&Crypto, from.0));
-    assert!(!trust.endorses(&Crypto, to.0));
+    assert!(trust.endorses(&ReviewCrypto, from.0));
+    assert!(!trust.endorses(&ReviewCrypto, to.0));
     trust.successor_trust = true;
-    assert!(trust.endorses(&Crypto, to.0));
+    assert!(trust.endorses(&ReviewCrypto, to.0));
     endorsements[0].revoked = true;
     let mut revoked = history.trust(&endorsements);
     revoked.successor_trust = true;
-    assert!(!revoked.endorses(&Crypto, to.0));
+    assert!(!revoked.endorses(&ReviewCrypto, to.0));
 }
 
 #[path = "../../compiler/tests/fixtures/composites.rs"]
@@ -2391,7 +2372,6 @@ export const Form = pattern((s:PatternState<Fields>,{utcDay})=>({
 #[tokio::test]
 async fn populated_private_view_refuses_a_visitor_without_closing_the_socket() {
     use commonfabric_core_kernel::{Atom, Label};
-    use commonfabric_core_server::auth::did;
     use commonfabric_core_store::{binding::Row, labels::LabelStore};
 
     let dir = tempfile::tempdir().unwrap();
@@ -2418,7 +2398,7 @@ async fn populated_private_view_refuses_a_visitor_without_closing_the_socket() {
         .write(&mut store, |tx| {
             tx.intern_class(Label::default())?;
             let private = tx.intern_class(Label {
-                confidentiality: vec![vec![Atom::User(did(&key(1).verifying_key()))]],
+                confidentiality: vec![vec![Atom::User(key(1).did().to_string())]],
                 ..Default::default()
             })?;
             tx.upsert_row(

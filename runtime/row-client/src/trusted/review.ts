@@ -1,6 +1,9 @@
 /** Creates a session-bound, single-use confirmation surface. */
 
+import { sha256 } from "@commonfabric/content-hash";
 import { utf8Compare } from "@commonfabric/text/utf8";
+
+import { SigningKey } from "../identity/mod.ts";
 
 /** A server-issued challenge with the exact disclosure tree for this row. */
 export interface Review {
@@ -21,26 +24,24 @@ export interface SignedGesture {
   readonly signature: number[];
 }
 
-/** Hashes the ordered, displayed string pairs using the browser's native API. */
-async function digest(bindings: Record<string, string>) {
+/** Hashes the ordered, displayed string pairs. */
+function digest(bindings: Record<string, string>) {
   const pairs = Object.entries(bindings).sort(([a], [b]) => utf8Compare(a, b));
   const bytes = new TextEncoder().encode(JSON.stringify(pairs));
-  return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)).toHex();
+  return sha256(bytes).toHex();
 }
 
 /**
  * Displays the server's review in the shell document's top layer. The caller
- * retains the nonextractable signing key in the shell's authenticated session.
+ * retains the signing key in the shell's authenticated session.
  * The pattern can supply neither markup nor an event to the signing operation.
  */
 export function confirmAction(
   review: Review,
-  key: CryptoKey,
+  key: SigningKey,
 ): Promise<SignedGesture> {
   if (
-    document.defaultView !== globalThis.top || key.extractable ||
-    key.type !== "private" ||
-    key.algorithm.name !== "Ed25519"
+    document.defaultView !== globalThis.top || !(key instanceof SigningKey)
   ) {
     throw new Error("Expected the shell's session key and top-level document");
   }
@@ -101,7 +102,8 @@ export function confirmAction(
     dialog.onclose = null;
     close();
     result.resolve(
-      digest(disclosed_bindings).then(async (disclosed_digest) => {
+      Promise.resolve().then(() => {
+        const disclosed_digest = digest(disclosed_bindings);
         const payload = JSON.stringify({
           plan_hash,
           template_hash,
@@ -115,8 +117,8 @@ export function confirmAction(
           gesture_time,
         });
         const bytes = new TextEncoder().encode("cf-gesture\n" + payload);
-        const signature = await crypto.subtle.sign("Ed25519", key, bytes);
-        return { payload, signature: Array.from(new Uint8Array(signature)) };
+        const signature = key.sign(bytes);
+        return { payload, signature: Array.from(signature) };
       }),
     );
   };

@@ -180,14 +180,7 @@ async fn exercise() {
         "bootstrap": {"inputs": inputs}
     }))
     .unwrap();
-    let auth = Auth::new(
-        key(99).verifying_key(),
-        [key(1).verifying_key()],
-        0,
-        LIMIT,
-        64,
-    )
-    .unwrap();
+    let auth = Auth::new(key(99).did().clone(), [key(1).did().clone()], 0, LIMIT, 64).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, done) = oneshot::channel();
@@ -275,7 +268,7 @@ async fn exercise() {
     // list with the changed session fields after handling the input.
     let relation = lock.relations.active["entry#Topics/PerSession"];
     let fields = &lock.fields[&relation].active;
-    let principal = key(1).verifying_key().to_bytes();
+    let principal = key(1).did().digest();
     let partition = u32::from_le_bytes(principal[..4].try_into().unwrap()).max(1);
     let row = client::session_key(&plan, RelationId(relation), partition);
     let (_, deltas) = submit(&mut reader, hash, client::views::REFRESH, 9000, |event| {

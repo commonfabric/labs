@@ -1,8 +1,11 @@
 //! Exercises the LIFE-62 records and RULING-PENDING(LABEL-97) through
-//! the native review boundary with real Ed25519 signatures.
+//! the native review boundary with ML-DSA-65 principal signatures.
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+use commonfabric_core_identity::{
+    MlDsa65Did, PrincipalSignature, SigningKey, verify_principal_signature,
+};
 use commonfabric_core_ir::plan::{LineageId, PlanHash, SuccessionStatement};
 use commonfabric_core_kernel::trusted::*;
 use commonfabric_core_verify::succession::{PlanSource, SuccessionChain, SuccessionError::*};
@@ -17,48 +20,19 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-// Crypto belongs to the host. Use the repository's Deno runtime as an
-// independent Ed25519 implementation without linking it into the core.
-fn ed25519(key: Key, message: &[u8], signature: Option<&[u8; 64]>) -> Vec<u8> {
-    let output = std::process::Command::new("deno")
-        .args(["eval", "--no-config", r#"
-            import { createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
-            const [key, message, signature] = Deno.args.map(s => Uint8Array.fromHex(s));
-            const der = (prefix) => ({ format: "der", key: Uint8Array.fromHex(prefix + key.toHex()) });
-            if (signature.length) {
-                const pub = createPublicKey({ ...der("302a300506032b6570032100"), type: "spki" });
-                Deno.stdout.writeSync(Uint8Array.of(verify(null, message, pub, signature)));
-            } else {
-                const priv = createPrivateKey({ ...der("302e020100300506032b657004220420"), type: "pkcs8" });
-                Deno.stdout.writeSync(message.length ? sign(null, message, priv)
-                    : createPublicKey(priv).export({format: "der", type: "spki"}).slice(-32));
-            }
-        "#])
-        .arg(hex(&key))
-        .arg(hex(message))
-        .arg(signature.map_or_else(String::new, |s| hex(s)))
-        .output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output.stdout
-}
-
 fn public(seed: u8) -> Key {
-    ed25519([seed; 32], &[], None).try_into().unwrap()
+    SigningKey::from_seed(&[seed; 32]).did().digest()
 }
 
-fn sign(seed: u8, bytes: &[u8]) -> [u8; 64] {
-    ed25519([seed; 32], bytes, None).try_into().unwrap()
+fn sign(seed: u8, bytes: &[u8]) -> PrincipalSignature {
+    SigningKey::from_seed(&[seed; 32]).try_sign(bytes).unwrap()
 }
 
 struct Host;
 
 impl SessionCrypto for Host {
-    fn verify_ed25519(&self, key: &Key, bytes: &[u8], signature: &[u8; 64]) -> bool {
-        ed25519(*key, bytes, Some(signature)) == [1]
+    fn verify_principal(&self, key: &Key, bytes: &[u8], signature: &[u8]) -> bool {
+        verify_principal_signature(MlDsa65Did::from_digest(*key).as_str(), bytes, signature).is_ok()
     }
 
     fn decode(&self, payload: &str) -> Option<Evidence> {
@@ -225,7 +199,7 @@ fn t_label_32_rejects_forgery_tampering_and_a_signature_in_the_gesture_domain() 
     let mut forged = valid.clone();
     forged.signature = sign(2, &valid.claim.signing_bytes().unwrap());
     let mut tampered = valid.clone();
-    tampered.signature[63] ^= 1;
+    tampered.signature[commonfabric_core_identity::PUBLIC_KEY_LEN] ^= 1;
     let mut stripped = valid.clone();
     stripped.claim.bundle_hash = None;
     let mut gesture = valid.clone();
