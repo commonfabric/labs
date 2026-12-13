@@ -11,6 +11,8 @@ pub mod auth;
 pub mod compile;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod config;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod connectors;
 pub mod directory;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod exec_core;

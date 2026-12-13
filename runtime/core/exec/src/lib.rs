@@ -154,6 +154,9 @@ fn merge_order<C, E>(
     Ok(order)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod outbox;
+
 #[cfg(test)]
 extern crate self as commonfabric_core_exec;
 

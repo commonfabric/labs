@@ -611,3 +611,20 @@ fn restore_nested(root: &mut Value, path: &[Member], value: Value) -> Result<(),
     }
     Err("Nested field does not match its root value")
 }
+
+/// Upgrades the sequencer's base queue under the space writer lock.
+/// A row needs a checked binding before it becomes eligible for dispatch.
+pub(crate) fn install_outbox(db: &crate::binding::Database) -> crate::binding::Result<()> {
+    if db
+        .query(
+            "SELECT 1 FROM pragma_table_xinfo('outbox') WHERE name='request_id'",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty()
+    {
+        db.batch(crate::outbox::SCHEMA)?;
+        db.batch(crate::outbox::EXTEND_QUEUE)?;
+    }
+    Ok(())
+}
