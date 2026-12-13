@@ -221,27 +221,6 @@ async fn linked(mut config: Json, auth: Auth) -> HostResult<()> {
         let sqlite_path: PathBuf = serde_json::from_value(settings["database"].take())?;
         let source: PathBuf = serde_json::from_value(settings["plans"][0].take())?;
         let seed = bootstrap(settings, &auth, &sqlite_path, &source)?;
-        // The native directory shares one bootstrap across registrations.
-        // Input IDs are plan-specific, but row seeds must agree on every route.
-        if multi.spaces.is_empty() {
-            multi.bootstrap = seed;
-        } else {
-            if seed.rows != multi.bootstrap.rows || seed.root_owner != multi.bootstrap.root_owner {
-                return Err("Linked routes require the same bootstrap rows and root owner".into());
-            }
-            multi.bootstrap.inputs.extend(seed.inputs);
-            for (id, binding) in seed.members {
-                if multi
-                    .bootstrap
-                    .members
-                    .get(&id)
-                    .is_some_and(|prior| prior != &binding)
-                {
-                    return Err("Conflicting member bindings".into());
-                }
-                multi.bootstrap.members.insert(id, binding);
-            }
-        }
         multi.spaces.push(Registration {
             space_id: serde_json::from_value(settings["space"].take())?,
             plan_hash: serde_json::from_value(entry["root"].take())?,
@@ -249,6 +228,7 @@ async fn linked(mut config: Json, auth: Auth) -> HostResult<()> {
             sqlite_path,
             deadline: None,
             read_only_export: None,
+            bootstrap: Some(seed),
         });
     }
     let addresses: Vec<_> = auth

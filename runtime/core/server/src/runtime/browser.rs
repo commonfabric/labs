@@ -136,6 +136,7 @@ pub(crate) struct Browser {
     pub spaces: Vec<(SpaceId, PlanHash)>,
     pub principals: Vec<PrincipalId>,
     pub bootstrap: Bootstrap,
+    pub bootstraps: BTreeMap<SpaceId, Bootstrap>,
     pub idle: Duration,
 }
 
@@ -242,7 +243,10 @@ impl Backend for Browser {
             if self.homes.contains_key(&id) {
                 self.home_bootstrap.clone()
             } else {
-                self.bootstrap.clone()
+                self.bootstraps
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| self.bootstrap.clone())
             },
         );
         core.route_roots(id, self.owners.get(&id).copied(), self.homes.clone());

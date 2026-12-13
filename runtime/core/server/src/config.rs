@@ -34,6 +34,8 @@ pub struct Registration {
     pub sqlite_path: PathBuf,
     pub deadline: Option<ScheduledRule>,
     pub read_only_export: Option<ExportConfig>,
+    #[serde(default)]
+    pub bootstrap: Option<Bootstrap>,
 }
 
 /// A source-side binding to an existing durable grant and verified export.
@@ -134,6 +136,7 @@ impl MultiConfig {
         let mut paths = BTreeSet::new();
         let mut exports = BTreeMap::new();
         let mut deadlines = BTreeMap::new();
+        let mut bootstraps = BTreeMap::new();
         let mut spaces = Vec::with_capacity(self.spaces.len());
         let mut registrations = self.spaces;
         let mut homes = BTreeMap::new();
@@ -155,6 +158,7 @@ impl MultiConfig {
                     sqlite_path: catalog.dir.join("homes").join(format!("{id}.sqlite")),
                     deadline: None,
                     read_only_export: None,
+                    bootstrap: None,
                 });
             }
         }
@@ -217,6 +221,9 @@ impl MultiConfig {
             {
                 return Err("Inconsistent plan bundle".into());
             }
+            if let Some(bootstrap) = entry.bootstrap {
+                bootstraps.insert(id, bootstrap);
+            }
             catalog.hashes.entry(hash).or_default();
             spaces.push((id, hash));
         }
@@ -251,6 +258,7 @@ impl MultiConfig {
             exports,
             principals,
             bootstrap: self.bootstrap,
+            bootstraps,
             idle: Duration::from_millis(self.idle_ms),
         };
         Ok((
