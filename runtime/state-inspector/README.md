@@ -12,6 +12,20 @@ absolute paths needed). Agents: see the `state-inspector` skill
 (`skills/state-inspector/SKILL.md`) for the debugging map — when to reach for
 each command and what to trust.
 
+## Compiled row backups
+
+From this package, run `deno task inspect summary /path/to/space.sqlite --json`
+on a checkpointed backup with its adjacent journals. The inspector checks the
+input hashes before and after inspection and runs core recovery only on a
+verified private copy. It rejects a nonempty write-ahead log.
+
+Set `CF_ROW_INSPECTOR_DECODER` to a matching native decoder or install Rust and
+cache the locked core dependencies for an offline build. The inspector uses the
+native store for both standalone checkpoints and complete backups. Delegations,
+revocations and acts-for records appear when the backup includes those
+projections. An empty section gives no information about separate deployment
+journals.
+
 ## What it sees (the model you need to read the output)
 
 memory v2 stores each entity as a **document tree**, not a bare value: a `value`

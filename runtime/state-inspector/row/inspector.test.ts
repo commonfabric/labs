@@ -56,69 +56,16 @@ describe("Compiled space inspection", () => {
     expect(Object.keys(hashes(data.dir))).toHaveLength(1);
   });
 
-  it("keeps monotone records and redacts invitation secrets in both CLI formats", () => {
+  it("requires native validation even when a lookalike store lacks its identity", () => {
     using data = backup();
-    const id = "01".repeat(32);
     create(
       data.file,
-      `PRAGMA journal_mode=WAL;
- CREATE TABLE meta(k,v);INSERT INTO meta VALUES('space_id',x'${id}'),('generation',x'0300000000000000'),('history_floor',5),('batch',6);
- CREATE TABLE plans(hash);CREATE TABLE batch_log(batch);
- CREATE TABLE members(subject,role);CREATE TABLE invitations(id,secret_digest);INSERT INTO invitations VALUES(1,'private digest');
- CREATE TABLE acts_for(ingress,issuer,delegation);INSERT INTO acts_for VALUES(4,'issuer','link');
- CREATE TABLE delegations(id);INSERT INTO delegations VALUES('link');
- CREATE TABLE revocations(id);INSERT INTO revocations VALUES('retired');
- CREATE TABLE pattern_versions(lineage,hash,revision);INSERT INTO pattern_versions VALUES(2,'plan',3);`,
-    );
-    create(
-      data.file + ".members",
-      "CREATE TABLE changes(position,subject,role);INSERT INTO changes VALUES(1,'owner',3)",
-    );
-    create(
-      data.file + ".branches",
-      "CREATE TABLE branches(id,base);INSERT INTO branches VALUES('trial',5)",
-    );
-    create(
-      data.file + ".invitations",
-      "CREATE TABLE redemptions(principal,position);INSERT INTO redemptions VALUES('reader',3)",
+      "CREATE TABLE meta(k,v); CREATE TABLE plans(hash); CREATE TABLE batch_log(batch); CREATE TABLE members(subject,role)",
     );
     const before = hashes(data.dir);
     expect(isCompiledRowSpace(data.file)).toBe(true);
-    const result = inspectCompiledRowSpace(data.file);
-    expect(result.spaceMeta).toMatchObject({
-      generation: 3,
-      historyFloor: 5,
-      batchHead: 6,
-    });
-    expect(result.actsFor).toEqual([{
-      ingress: 4,
-      issuer: "issuer",
-      delegation: "link",
-    }]);
-    expect(result.delegations).toEqual([{ id: "link" }]);
-    expect(result.revocations).toEqual([{ id: "retired" }]);
-    expect(result.memberChanges).toEqual([{
-      position: 1,
-      subject: "owner",
-      role: 3,
-    }]);
-    expect(result.invitations).toEqual([{ id: 1 }]);
-    expect(result.redemptions).toEqual([{ principal: "reader", position: 3 }]);
-    expect(result.branches).toEqual([{ id: "trial", base: 5 }]);
-    expect(result.revisions[0].revision).toBe(3);
-    for (const json of [true, false]) {
-      const lines: string[] = [];
-      expect(
-        main(["summary", data.file, ...(json ? ["--json"] : [])], {
-          log: (s) => lines.push(s),
-          error: (s) => {
-            throw new Error(s);
-          },
-        }),
-      ).toBe(0);
-      expect(lines).toEqual([formatInspection(result, json)]);
-      expect(lines[0]).not.toContain("private digest");
-    }
+    expect(() => inspectCompiledRowSpace(data.file, undefined, Deno.execPath()))
+      .toThrow();
     expect(hashes(data.dir)).toEqual(before);
   });
 
@@ -149,10 +96,68 @@ describe("Compiled space inspection", () => {
           new TextDecoder().decode(result.stderr),
         );
       }
+      // Optional host audit projections have no writer in the store fixture.
+      create(
+        data.file,
+        `
+      CREATE TABLE acts_for(ingress,issuer,delegation); INSERT INTO acts_for VALUES(1,'issuer','link');
+      CREATE TABLE delegations(id,secret_token); INSERT INTO delegations VALUES('link','redacted');
+      CREATE TABLE revocations(id); INSERT INTO revocations VALUES('retired');`,
+      );
       const before = hashes(data.dir);
       expect(isCompiledRowSpace(data.file)).toBe(true);
       const decoder = buildDecoder(tools.dir);
+      using invalid = backup();
+      create(
+        invalid.file,
+        "CREATE TABLE meta(k,v); CREATE TABLE plans(hash); CREATE TABLE batch_log(batch); CREATE TABLE members(subject,role)",
+      );
+      const original = hashes(invalid.dir);
+      expect(() => inspectCompiledRowSpace(invalid.file, undefined, decoder))
+        .toThrow("Missing store identity");
+      expect(hashes(invalid.dir)).toEqual(original);
       const inspection = inspectCompiledRowSpace(data.file, undefined, decoder);
+      expect(inspection.actsFor).toEqual([{
+        ingress: 1,
+        issuer: "issuer",
+        delegation: "link",
+      }]);
+      expect(inspection.delegations).toEqual([{ id: "link" }]);
+      expect(inspection.revocations).toEqual([{ id: "retired" }]);
+      expect(inspection.revisions[0]).toMatchObject({
+        lineage: "01".repeat(32),
+        hash: inspection.plans[0].hash,
+        revision: 1,
+      });
+      expect(inspection.sources[0]).toMatchObject({
+        entry: "main.ts",
+        plan: inspection.plans[0].hash,
+      });
+      expect(inspection.modules.map((m) => m.path)).toEqual([
+        "a.ts",
+        "b.ts",
+        "main.ts",
+      ]);
+      const previous = Deno.env.get("CF_ROW_INSPECTOR_DECODER");
+      try {
+        Deno.env.set("CF_ROW_INSPECTOR_DECODER", decoder);
+        for (const json of [true, false]) {
+          const lines: string[] = [];
+          expect(
+            main(["summary", data.file, ...(json ? ["--json"] : [])], {
+              log: (s) => lines.push(s),
+              error: (s) => {
+                throw new Error(s);
+              },
+            }),
+          ).toBe(0);
+          expect(lines).toEqual([formatInspection(inspection, json)]);
+          expect(lines[0]).not.toContain("secret_digest");
+        }
+      } finally {
+        if (previous === undefined) Deno.env.delete("CF_ROW_INSPECTOR_DECODER");
+        else Deno.env.set("CF_ROW_INSPECTOR_DECODER", previous);
+      }
       const { spaceMeta, instances, plans, relations, batchLog } = inspection;
       const owner = "01".repeat(32), reader = "02".repeat(32);
       const root = spaceMeta.rootInstanceId;
@@ -243,6 +248,10 @@ describe("Compiled space inspection", () => {
         attempt: 1,
         reservation: { reserved_at_ms: 111 },
       });
+      expect(inspection.responses[0]).toMatchObject({
+        response: "Unknown",
+        ingress: 2,
+      });
       expect(inspection.egress[0]).toMatchObject({
         attempt: 1,
         outcome: { recorded_at_ms: 112 },
@@ -298,6 +307,7 @@ describe("Compiled space inspection", () => {
       }).outputSync();
       expect(created.success).toBe(true);
       const noSource = inspectCompiledRowSpace(bare.file, undefined, decoder);
+      expect(noSource.revisions[0].revision).toBe(1);
       expect(noSource.plans[0]).toMatchObject({
         hash: plans[0].hash,
         source: null,

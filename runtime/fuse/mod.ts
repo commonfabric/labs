@@ -331,6 +331,8 @@ export async function main(
       "space",
       "identity",
       "read-bound",
+      "row-delegation",
+      "row-journal",
       "exec-cli",
       "log-file",
       "supervisor-status",
@@ -382,7 +384,7 @@ export async function main(
   const mountpoint = args._[0] as string;
   if (!mountpoint) {
     console.error(
-      "Usage: mod.ts <mountpoint> [--api-url URL] [--space NAME ...] [--identity PATH] [--read-bound public|DID,...]",
+      "Usage: mod.ts <mountpoint> [--api-url URL] [--space NAME ...] [--identity PATH] [--read-bound public|DID,...] [--row-delegation FILE] [--row-journal DIR]",
     );
     host.exit(1);
   }
@@ -546,11 +548,17 @@ export async function main(
       args.identity,
       args.space as string[],
       args["read-bound"],
+      args["row-delegation"],
+      args["row-journal"],
     )
       .catch((error) => failStartup(describeFailure(error)))
     : undefined;
-  if (!row && args["read-bound"] !== undefined) {
-    return await failStartup("A read bound requires a row server");
+  if (
+    !row &&
+    (args["read-bound"] !== undefined || args["row-delegation"] !== undefined ||
+      args["row-journal"] !== undefined)
+  ) {
+    return await failStartup("Row options require a row server");
   }
   if (row) {
     cleanup.defer(() => row.close());

@@ -153,6 +153,39 @@ export function encodeToolArguments(
       }
       case "scalar": {
         const name = type.name;
+        // The reserved instantiate verb declares a scalar record. Its keys
+        // are input IDs and each value carries its own literal type.
+        if (
+          name === "record" && value && typeof value === "object" &&
+          !Array.isArray(value)
+        ) {
+          w.u8(9);
+          return w.list(
+            Object.entries(value).sort(([a], [b]) => Number(a) - Number(b)),
+            ([key, literal]) => {
+              if (
+                !/^(0|[1-9]\d*)$/.test(key) || Number(key) > 0xffffffff ||
+                !literal || typeof literal !== "object" ||
+                !("kind" in literal) || typeof literal.kind !== "string"
+              ) throw new TypeError("Invalid binding");
+              w.u32(Number(key));
+              const item = "value" in literal ? literal.value : null;
+              if (
+                literal.kind === "enum" && typeof item === "number" &&
+                Number.isInteger(item) && item >= 0 && item <= 0xffffffff
+              ) {
+                w.u8(7);
+                return w.u32(item);
+              }
+              if (
+                !["int", "bool", "text", "bytes", "number", "unit"].includes(
+                  literal.kind,
+                )
+              ) throw new TypeError("Invalid binding type");
+              write({ kind: "scalar", name: literal.kind }, item);
+            },
+          );
+        }
         if (
           ["string", "text", "principal"].includes(name) &&
           typeof value === "string"

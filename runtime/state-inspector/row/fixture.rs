@@ -4,13 +4,13 @@
 #[path = "../../core/tests/browser/fixture.rs"]
 mod fixture;
 use commonfabric_core_exec::space_instance::{
-    space_review_signing_bytes, Genesis, InvitationSettings, Invite, PrincipalId, Review,
-    ReviewEvidence, ReviewSurface, Role, Session, SpaceInstance, SpaceVerb,
+    Genesis, InvitationSettings, Invite, PrincipalId, Review, ReviewEvidence, ReviewSurface, Role,
+    Session, SpaceInstance, SpaceVerb, space_review_signing_bytes,
 };
 use commonfabric_core_ir::{bundle::content_hash, plan::executable_hash};
 use commonfabric_core_kernel::{
-    trusted::{Evidence, SessionCrypto, Values},
     Label,
+    trusted::{Evidence, SessionCrypto, Values},
 };
 use commonfabric_core_store::{
     binding::{Row, RowLabels, SourceFiles, SourcePlan, Store},
@@ -227,6 +227,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(store);
     let db = rusqlite::Connection::open(file)?;
     db.execute_batch("CREATE TABLE outbox_attempts(request_id BLOB,attempt INTEGER,reservation BLOB); CREATE TABLE outbox_egress(request_id BLOB, attempt INTEGER, outcome BLOB);")?;
+    db.execute_batch("CREATE TABLE outbox_responses(request_id BLOB, ingress INTEGER, response BLOB, label INTEGER)")?;
+    db.execute(
+        "INSERT INTO outbox_responses VALUES(?,2,?,0)",
+        rusqlite::params![
+            [4u8; 32],
+            rmp_serde::to_vec_named(&outbox::OutboxResponse::Unknown)?
+        ],
+    )?;
     let input = Binding {
         source: Source::Value(Labeled {
             value: Value::Int(9),

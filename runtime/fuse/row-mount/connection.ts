@@ -51,7 +51,7 @@ export async function rowServer(base: string, request = fetch) {
 
 /** Adds the protocol's optional scope only to Open. Renewal and signature
  * verification remain owned by the shared row transport. */
-function scoped(socket: WebSocket, scope: Bytes) {
+function scoped(socket: WebSocket, scope: Bytes, chain: readonly Bytes[]) {
   return new Proxy(socket, {
     get(target, key) {
       if (key === "send") {
@@ -59,7 +59,7 @@ function scoped(socket: WebSocket, scope: Bytes) {
           const control = decodeControl(bytes);
           target.send(
             control.kind === "open"
-              ? encodeControl({ ...control, scope })
+              ? encodeControl({ ...control, scope, chain })
               : bytes,
           );
         };
@@ -73,36 +73,69 @@ function scoped(socket: WebSocket, scope: Bytes) {
   });
 }
 
+/** Signed CRAB links and a narrower sandbox scope, checked by the deployment. */
+export interface MountDelegation {
+  /** Canonical encoded links in issuer order, as hex. */
+  chain: string[];
+  /** Maximum requested role, defaulting to reader. */
+  role?: "owner" | "writer" | "reader";
+  /** Allowed lineage and verb pairs, defaulting to no verbs. */
+  verbs?: [string, string][] | "all";
+  /** Spaces named in the mount. */
+  spaces: string[];
+}
+
 /** Opens a row-only session. A refused read ceiling is never retried without it. */
 export async function openRowPeer(
   base: string,
   key: SigningKey,
   identity: string,
   reads?: LabelBound,
+  delegation?: MountDelegation,
 ): Promise<RowPeer> {
   const origin = new URL(base);
-  const scope = reads && encodeScope({ ...fullScope, reads, further: false });
+  const chain = delegation?.chain.map((hex) => Uint8Array.fromHex(hex)) ?? [];
+  if (delegation && (!chain.length || !reads || !delegation.spaces.length)) {
+    throw new MountError("EINVAL");
+  }
+  const scope = reads && encodeScope(
+    delegation
+      ? {
+        spaces: [...delegation.spaces].sort(),
+        role: delegation.role ?? "reader",
+        reads,
+        further: false,
+        verbs: delegation.verbs === "all"
+          ? "all"
+          : (delegation.verbs ?? []).map((
+            [id, name],
+          ) => [Uint8Array.fromHex(id), name]),
+      }
+      : { ...fullScope, reads, further: false },
+  );
   const socket = await sessionSocket(base, identity);
   try {
     const welcome = await authenticateSocket(
-      scope ? scoped(socket, scope) : socket,
+      scope ? scoped(socket, scope, chain) : socket,
       { key, identity },
     );
-    const response = await fetch(new URL("/api/bootstrap", origin), {
-      redirect: "error",
-      credentials: "omit",
-      headers: { Authorization: "Bearer " + welcome.token.toHex() },
-    });
     let bootstrap: RowPeer["bootstrap"];
-    if (response.ok) {
-      const { spaceId, instances } = await response.json();
-      const root = instances?.[0];
-      if (
-        root && /^[a-f0-9]{64}$/.test(spaceId) &&
-        /^[a-f0-9]{64}$/.test(root.instanceId) &&
-        Number.isInteger(root.rootViewId)
-      ) bootstrap = { spaceId, root };
-    } else await response.body?.cancel();
+    if (!delegation) {
+      const response = await fetch(new URL("/api/bootstrap", origin), {
+        redirect: "error",
+        credentials: "omit",
+        headers: { Authorization: "Bearer " + welcome.token.toHex() },
+      });
+      if (response.ok) {
+        const { spaceId, instances } = await response.json();
+        const root = instances?.[0];
+        if (
+          root && /^[a-f0-9]{64}$/.test(spaceId) &&
+          /^[a-f0-9]{64}$/.test(root.instanceId) &&
+          Number.isInteger(root.rootViewId)
+        ) bootstrap = { spaceId, root };
+      } else await response.body?.cancel();
+    }
     if (socket.readyState !== WebSocket.OPEN) throw new MountError("EAGAIN");
     return {
       binding: JSON.stringify([
@@ -110,6 +143,7 @@ export async function openRowPeer(
         key.did,
         identity,
         scope?.toHex(),
+        chain.map((link) => link.toHex()),
       ]),
       bootstrap,
       listen(deliver, lost) {
@@ -139,6 +173,8 @@ export async function selectRowMount(
   seedFile: string,
   names: string[],
   readBound?: string,
+  delegationFile?: string,
+  journalDirectory = seedFile + ".row-writes",
 ) {
   const identity = await rowServer(base);
   if (!identity) return;
@@ -149,6 +185,22 @@ export async function selectRowMount(
   if (spaces.some((did) => !parseDid(did))) throw new MountError("EINVAL");
   const authority = parseAddressLenient("cf://" + new URL(base).host).authority;
   const reads = readBound === "public" ? [] : readBound?.split(",").sort();
-  const reopen = () => openRowPeer(base, key, identity, reads);
-  return new RowMountVfs(await reopen(), { authority, spaces, reopen });
+  const delegation = delegationFile === undefined
+    ? undefined
+    : { ...JSON.parse(await Deno.readTextFile(delegationFile)), spaces };
+  const reopen = () => openRowPeer(base, key, identity, reads, delegation);
+  const peer = await reopen();
+  try {
+    const mount = new RowMountVfs(peer, {
+      authority,
+      spaces,
+      reopen,
+      journalDirectory,
+    });
+    await mount.recover();
+    return mount;
+  } catch (error) {
+    peer.close();
+    throw error;
+  }
 }

@@ -6,16 +6,22 @@ import {
   decodeControl,
   decodeDescription,
   decodeResolution,
-  decodeRows,
   decodeServerMessage,
+  decodeSettled,
   type Described,
   encodeControl,
   encodeDescription,
   encodeMessage,
+  encodeOutcomeQuery,
   encodeResolution,
   type EventMessage,
+  type FirstMessage,
+  type FrameMessage,
   type KnownServerMessage,
   type ResolvedMessage,
+  type SavePattern,
+  SETTLED,
+  type Settled,
   type SubscribeMessage,
   type Welcome,
 } from "@commonfabric/row-client/protocol";
@@ -27,20 +33,8 @@ import {
 } from "../../../row-client/src/identity/mod.ts";
 import type { verifyAgentSession } from "./delegation.ts";
 
-/** The instance selected from the authenticated bootstrap response. */
-interface Root {
-  /** Permanent row identifier in this space. */
-  instanceId: string;
-
-  /** Executable identity to pin across describe, reads and calls. */
-  planHash: string;
-
-  /** Public entry view for acquiring the instance identifier. */
-  rootViewId: number;
-}
-
 /** Resolution, description and row deliveries share one sequence. */
-type Reply = KnownServerMessage | Described | ResolvedMessage;
+type Reply = KnownServerMessage | Described | ResolvedMessage | Settled;
 
 /** Encodes the three CRAB session proof domains. */
 function proof(
@@ -177,7 +171,9 @@ export async function openSession(
       if (state === "challenge" || state === "welcome") {
         throw new Error("Missing welcome");
       }
-      const m = bytes[5] === 21
+      const m = bytes[5] === SETTLED
+        ? decodeSettled(bytes)
+        : bytes[5] === 21
         ? decodeResolution(bytes)
         : bytes[5] === 23
         ? decodeDescription(bytes)
@@ -204,10 +200,15 @@ export async function openSession(
       if (value !== undefined) answer.resolve(value);
     };
     pending.set(receive, answer.reject);
+    const timer = setTimeout(
+      () => answer.reject(new Deno.errors.TimedOut("Row reply timed out")),
+      agent.timeoutMs,
+    );
     try {
       socket.send(bytes);
       return await answer.promise;
     } finally {
+      clearTimeout(timer);
       pending.delete(receive);
     }
   }
@@ -217,79 +218,60 @@ export async function openSession(
     return closed.promise;
   }
 
-  /** Directory sessions resolve the designation on their scoped socket. */
-  async function select(welcome: Welcome) {
-    if (agent.directory) {
-      const { space, entity } = agent.directory;
-      if (
-        (entity !== "~root" && entity !== "~space") ||
-        (agent.scope.spaces !== "all" && !agent.scope.spaces.includes(space))
-      ) {
-        throw new Error("Row directory target unavailable");
-      }
-      const { hostname, port } = new URL(base);
-      const address = formatAddress({
-        authority: { host: hostname, port: port ? Number(port) : null },
-        space,
-        entity: { kind: entity === "~root" ? "root" : "spaceInstance" },
-        tokens: [],
-      });
-      const requestId = ++request;
-      const reply = await exchange(
-        encodeResolution({ kind: "resolve", address, requestId }),
-        (m) =>
-          (m.kind === "resolved" || m.kind === "refusal") &&
-            m.requestId === requestId
-            ? m
-            : undefined,
-      );
-      if (
-        reply.kind !== "resolved" || reply.result.kind !== "found" ||
-        reply.result.target.kind !== "instance" ||
-        didFromDigest(Uint8Array.fromHex(reply.result.space)) !== space ||
-        (planHash !== undefined && planHash !== reply.result.target.plan)
-      ) throw new Error("Row directory target unavailable");
-      return {
-        space: reply.result.space,
-        root: {
-          instanceId: reply.result.entity,
-          planHash: reply.result.target.plan,
-          rootViewId: undefined,
-        },
-      };
+  /** Resolves names once and pins subsequent operations to the permanent target. */
+  async function select() {
+    if (!agent.directory) throw new Error("Missing row directory target");
+    const { space, entity } = agent.directory;
+    if (agent.scope.spaces !== "all" && !agent.scope.spaces.includes(space)) {
+      throw new Error("Row directory target unavailable");
     }
-
-    const response = await fetch(base + "/api/bootstrap", {
-      headers: { Authorization: "Bearer " + welcome.token.toHex() },
-      redirect: "error",
-      cache: "no-store",
+    const { hostname, port } = new URL(base);
+    const address = formatAddress({
+      authority: { host: hostname, port: port ? Number(port) : null },
+      space,
+      entity: entity === "~root"
+        ? { kind: "root" }
+        : entity === "~space"
+        ? { kind: "spaceInstance" }
+        : entity.startsWith("cfrow1:")
+        ? { kind: "row", id: Uint8Array.fromHex(entity.slice(7)) }
+        : { kind: "name", name: entity },
+      tokens: [],
     });
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw new Error("Row bootstrap refused");
-    }
-    const { spaceId: space, instances }: {
-      spaceId: string;
-      instances: Root[];
-    } = await response.json();
-    const root = instances.find((item) =>
-      planHash === undefined || item.planHash === planHash
+    const requestId = ++request;
+    const reply = await exchange(
+      encodeResolution({ kind: "resolve", address, requestId }),
+      (m) =>
+        (m.kind === "resolved" || m.kind === "refusal") &&
+          m.requestId === requestId
+          ? m
+          : undefined,
     );
     if (
-      !root ||
-      ![space, root.planHash, root.instanceId].every((id) =>
-        typeof id === "string" && /^[a-f0-9]{64}$/.test(id)
-      ) ||
-      !Number.isInteger(root.rootViewId)
-    ) {
-      throw new Error("Invalid row bootstrap");
-    }
-    return { space, root };
+      reply.kind !== "resolved" || reply.result.kind !== "found" ||
+      reply.result.target.kind !== "instance" ||
+      didFromDigest(Uint8Array.fromHex(reply.result.space)) !== space ||
+      reply.result.canonical !== formatAddress({
+          authority: { host: hostname, port: port ? Number(port) : null },
+          space,
+          entity: { kind: "row", id: Uint8Array.fromHex(reply.result.entity) },
+          tokens: [],
+        }) ||
+      (planHash !== undefined && planHash !== reply.result.target.plan)
+    ) throw new Error("Row directory target unavailable");
+    return {
+      space: reply.result.space,
+      root: {
+        instanceId: reply.result.entity,
+        planHash: reply.result.target.plan,
+        lineage: reply.result.target.lineage,
+      },
+    };
   }
 
   try {
     const welcome = await ready.promise;
-    const { space, root } = await select(welcome);
+    const { space, root } = await select();
     const spaceDid = didFromDigest(Uint8Array.fromHex(space));
     if (
       agent.scope.spaces !== "all" && !agent.scope.spaces.includes(spaceDid)
@@ -298,7 +280,7 @@ export async function openSession(
     }
     const target = { space, instance: root.instanceId };
 
-    /** Requests one baseline, retaining demand for HTTP bootstrap targets. */
+    /** Requests a baseline on the pinned instance. */
     const subscribe = async function (
       view: number,
       parameters: Bytes,
@@ -329,11 +311,15 @@ export async function openSession(
       return reply;
     };
 
-    const first = root.rootViewId === undefined
+    // Configured single-space deployments release an interface only while
+    // the caller holds demand for its root. The host supplies that view ID.
+    const view = agent.directory?.rootViewId;
+    const demand = view === undefined
       ? undefined
-      : await subscribe(root.rootViewId, new Uint8Array(), {
-        window: { cursor: new Uint8Array(), count: 1 },
+      : await subscribe(view, new Uint8Array(), {
+        once: false,
         projection: [],
+        window: { cursor: new Uint8Array(), count: 1 },
       });
     const requestId = ++request;
     const description = await exchange(
@@ -344,22 +330,15 @@ export async function openSession(
           ? m
           : undefined,
     );
-    if (first) {
-      socket.send(encodeMessage({ kind: "unsubscribe", subId: first.subId }));
+    if (demand) {
+      socket.send(encodeMessage({ kind: "unsubscribe", subId: demand.subId }));
     }
     if (
-      description.kind !== "described" || description.planHash !== root.planHash
+      description.kind !== "described" ||
+      description.planHash !== root.planHash ||
+      description.lineage !== root.lineage
     ) {
       throw new Error("Missing or stale row description");
-    }
-    if (first) {
-      const baseline = decodeRows(first, first.subId, description);
-      if (
-        baseline.instance !== target.instance ||
-        baseline.view !== root.rootViewId
-      ) {
-        throw new Error("Unexpected row instance");
-      }
     }
     live();
     return {
@@ -371,6 +350,117 @@ export async function openSession(
       close,
       subscribe,
       retryWindowMs: welcome.retryWindowMs,
+
+      /** Keeps one subscription until its consumer cancels or loses authority. */
+      follow(
+        view: number,
+        parameters: Bytes,
+        options: Pick<SubscribeMessage, "projection" | "window">,
+      ) {
+        live();
+        const subId = ++request;
+        let receive: (reply: Reply) => void;
+        function release() {
+          if (pending.delete(receive) && !failure) {
+            socket.send(encodeMessage({ kind: "unsubscribe", subId }));
+          }
+        }
+        return new ReadableStream<
+          { message: FirstMessage | FrameMessage; subId: number }
+        >({
+          start(controller) {
+            const fail = (error: unknown) => {
+              release();
+              controller.error(error);
+            };
+            receive = (m) => {
+              if (
+                (m.kind === "refusal" && m.subId === subId) ||
+                (m.kind === "frame" &&
+                  m.refusals?.some((r) => r.subId === subId))
+              ) {
+                fail(new Error("Row subscription refused"));
+              } else if (
+                (m.kind === "first" && m.subId === subId) ||
+                (m.kind === "frame" && m.deltas.some((d) => d.subId === subId))
+              ) {
+                if (!controller.desiredSize) {
+                  fail(new Error("Row subscription fell behind"));
+                } else controller.enqueue({ message: m, subId });
+              }
+            };
+            pending.set(receive, fail);
+            try {
+              socket.send(
+                encodeMessage({
+                  kind: "subscribe",
+                  ...target,
+                  subId,
+                  requestId: subId,
+                  view,
+                  parameters,
+                  heldPlanHashes: [],
+                  includeChanges: false,
+                  ...options,
+                  once: false,
+                }),
+              );
+            } catch (error) {
+              fail(error);
+            }
+          },
+          cancel: release,
+        }, { highWaterMark: 64 });
+      },
+
+      /** Looks up a stable identity without issuing another write. */
+      async outcome(site: string, clientEventId: string) {
+        const requestId = ++request;
+        const reply = await exchange(
+          encodeOutcomeQuery({
+            kind: "outcome",
+            requestId,
+            space,
+            target: site,
+            clientEventId,
+          }),
+          (m) =>
+            (m.kind === "settled" || m.kind === "refusal") &&
+              m.requestId === requestId
+              ? m
+              : undefined,
+        );
+        if (reply.kind !== "settled") throw new Error("Row outcome refused");
+        if (
+          reply.state.kind === "found" &&
+          reply.state.outcome.clientEventId !== clientEventId
+        ) throw new Error("Wrong row receipt");
+        return reply.state;
+      },
+
+      /** Sends the exact source bundle with the caller's installation guard. */
+      async save(
+        input: Pick<
+          SavePattern,
+          "bundle" | "condition" | "clientEventId" | "lockMode"
+        >,
+      ) {
+        const requestId = ++request;
+        const reply = await exchange(
+          encodeMessage({ ...input, kind: "save", space, requestId }),
+          (m) =>
+            (m.kind === "saved" || m.kind === "refusal") &&
+              m.requestId === requestId
+              ? m
+              : undefined,
+        );
+        if (reply.kind !== "saved") throw new Error("Row save refused");
+        if (
+          reply.clientEventId !== undefined &&
+          reply.clientEventId !== input.clientEventId
+        ) throw new Error("Wrong save receipt");
+        return reply;
+      },
 
       /** Sends only the caller's event. Unrelated receipts remain private. */
       invoke(event: EventMessage) {

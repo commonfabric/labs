@@ -17,6 +17,9 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value as Json, json};
 use std::{collections::BTreeMap, error::Error};
 
+mod sections;
+use commonfabric_core_identity::MlDsa65Did;
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 fn hex(bytes: &[u8]) -> String {
@@ -71,12 +74,20 @@ fn row(r: Row, labels: &LabelStore) -> Json {
 fn main() -> Result<()> {
     let path = std::env::args().nth(1).ok_or("Missing scratch file")?;
     let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    sections::prepare(&db, &path)?;
     let store = Store::open(&path)?;
-    let mut space_id = None;
+    let mut space_id = db
+        .prepare("SELECT v FROM meta WHERE k='space_id'")?
+        .query_map([], |r| r.get::<_, [u8; 32]>(0))?
+        .next()
+        .transpose()?;
     let mut changes = Vec::new();
+    let mut versions = Vec::new();
+    let mut creators = BTreeMap::new();
+    let mut active = None;
     let store = if journal_path(&store).exists() {
         let space = SpaceInstance::open(store, true)?;
-        space_id = Some(hex(&space.space_id()));
+        space_id = Some(space.space_id());
         let owner = db.query_row(
             "SELECT subject FROM members WHERE role=3 ORDER BY subject LIMIT 1",
             [],
@@ -90,6 +101,23 @@ fn main() -> Result<()> {
                 "subject":match c.subject {Subject::Everyone=>String::new(),Subject::Principal(id)=>hex(&id.0)},
                 "before":c.before.map(|v|v as u8),"role":c.after.map(|v|v as u8)}));
         }
+        let actor = PrincipalId(owner);
+        for item in space
+            .lineages(actor)
+            .map_err(|_| "Missing lineage history")?
+        {
+            versions.push(json!({"lineage":hex(&item.lineage.0),"hash":hex(&item.plan_hash.0),"revision":item.revision}));
+        }
+        for item in space
+            .instances(actor)
+            .map_err(|_| "Missing instance history")?
+        {
+            creators.insert(
+                hex(item.instance_id.as_bytes()),
+                (hex(&item.created_by.0), item.created_at_position),
+            );
+        }
+        active = space.branches(actor).ok();
         space.into_store()?
     } else {
         store
@@ -103,7 +131,10 @@ fn main() -> Result<()> {
         let id = result?;
         dictionary.insert(id, expanded(&labels, id).ok_or("Unknown label class")?);
     }
-    let mut plans = BTreeMap::new();
+    let mut plans = Vec::new();
+    let mut sources = Vec::new();
+    let mut modules = Vec::new();
+    let mut history = BTreeMap::new();
     for p in store.retained_plans()? {
         let hash = executable_hash(&p)?;
         let source = store.source_bundle(hash)?.map(|source| {
@@ -115,13 +146,26 @@ fn main() -> Result<()> {
                 "compilerVersion":source.compiler_version,"export":source.export,
                 "bytes":source.bytes,"files":files})
         });
-        plans.insert(
-            hex(&hash.0),
-            json!({"lineage":hex(&p.header.lineage.0),"source":source}),
-        );
+        let lineage = hex(&p.header.lineage.0);
+        if !history.contains_key(&lineage) {
+            let versions=store.source_history(hash)?.into_iter().enumerate().map(|(position,(plan,bundle))|
+                json!({"lineage":lineage,"position":position,"plan":hex(&plan.0),"bundle":hex(&bundle)})).collect::<Vec<_>>();
+            history.insert(lineage.clone(), versions);
+        }
+        let key = hex(&hash.0);
+        if let Some(record) = &source {
+            sources.push(json!({"plan":key,"bundle":record["bundleHash"],"entry":record["entry"],"compilerVersion":record["compilerVersion"],"export":record["export"],"bytes":record["bytes"]}));
+            if let Some(files) = record["files"]["modules"].as_object() {
+                for (path, bytes) in files {
+                    modules.push(json!({"plan":key,"path":path,"bytes":bytes}));
+                }
+            }
+        }
+        let bundle = source.as_ref().map(|s| &s["bundleHash"]);
+        plans.push(json!({"hash":key,"bundle_hash":bundle,"lineage":lineage,"source":source}));
     }
     let mut relations = Vec::new();
-    store.reader()?.read(|s| {
+    let (head, floor) = store.reader()?.read(|s| {
         for k in s.relations() {
             let mut rows = s.scan_relation(k)?;
             rows.sort_by_key(|r| r.id);
@@ -132,7 +176,10 @@ fn main() -> Result<()> {
             relations.push(json!({"lineage":hex(&k.lineage.0),"relation":k.relation.0,
                 "count":values.len(),"rows":values}));
         }
-        Ok(())
+        Ok((
+            s.image_positions()?,
+            commonfabric_core_store::log::history_floor(s)?,
+        ))
     })?;
     let mut batches = Vec::new();
     for item in db
@@ -155,37 +202,6 @@ fn main() -> Result<()> {
             .collect::<Vec<_>>();
         batches.push(json!({"batch":id,"header":batch.header,"events":events,
             "priorValueCount":batch.prior_rows.len(),"planeRecords":batch.plane_records,"remoteBasis":batch.remote_basis}));
-    }
-    let mut decoded = BTreeMap::new();
-    for (table, column) in [
-        ("events", "outcome"),
-        ("bindings", "payload"),
-        ("overrides", "payload"),
-        ("outbox_attempts", "reservation"),
-        ("outbox_egress", "outcome"),
-    ] {
-        if !db
-            .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?")?
-            .exists([table])?
-        {
-            continue;
-        }
-        for result in db
-            .prepare(&format!(
-                "SELECT {column} FROM {table} WHERE {column} IS NOT NULL"
-            ))?
-            .query_map([], |r| r.get::<_, Vec<u8>>(0))?
-        {
-            let bytes = result?;
-            let value = match table {
-                "events" => json!(EventOutcome::decode(&bytes)?),
-                "bindings" => json!(rmp_serde::from_slice::<Binding>(&bytes)?),
-                "overrides" => json!(rmp_serde::from_slice::<Link>(&bytes)?),
-                "outbox_attempts" => json!(rmp_serde::from_slice::<Reservation>(&bytes)?),
-                _ => json!(rmp_serde::from_slice::<Egress>(&bytes)?),
-            };
-            decoded.insert(format!("{table}/{}", hex(&bytes)), value);
-        }
     }
     // Branch::open replays the overlay against its retained base. A branch
     // outside retained history still has an identity and a recorded base.
@@ -216,11 +232,39 @@ fn main() -> Result<()> {
                 Err(error) => record["error"] = json!(error.to_string()),
             }
         }
+        if let Some(entries) = &active {
+            record["active"] = json!(entries.iter().any(|b| b.branch_id == id));
+        }
         branches.push(record);
     }
-    println!(
-        "{}",
-        json!({"spaceId":space_id,"changes":changes,"dictionary":dictionary,"plans":plans,"relations":relations,"batches":batches,"decoded":decoded,"branches":branches})
-    );
+    let mut report = json!({"space":space_id.map(|id|MlDsa65Did::from_digest(id).as_str().to_owned()),
+        "memberChanges":changes,"dictionary":dictionary,"plans":plans,"relations":relations,"batchLog":batches,
+        "branches":branches,"sources":sources,"modules":modules,
+        "succession":history.values().flatten().collect::<Vec<_>>()});
+    sections::read(&db, &mut report)?;
+    report["batchHead"] = sections::position(head.batch);
+    report["generation"] = sections::position(head.generation);
+    report["historyFloor"] = sections::position(floor);
+    for instance in report["instances"].as_array_mut().unwrap() {
+        if let Some((by, at)) = instance["id"].as_str().and_then(|id| creators.get(id)) {
+            instance["createdBy"] = json!(by);
+            instance["createdAtPosition"] = json!(at);
+        }
+    }
+    let revisions = report["revisions"].as_array_mut().unwrap();
+    for version in versions {
+        revisions.retain(|v| v["lineage"] != version["lineage"]);
+        revisions.push(version);
+    }
+    for (lineage, versions) in history {
+        if !revisions.iter().any(|v| v["lineage"] == lineage) {
+            for entry in versions {
+                revisions.push(
+                    json!({"lineage":lineage,"revision":entry["position"].as_u64().unwrap()+1,"hash":entry["plan"]}),
+                );
+            }
+        }
+    }
+    println!("{report}");
     Ok(())
 }

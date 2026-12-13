@@ -4,9 +4,13 @@ import {
   decodeClientMessage,
   decodeControl,
   decodeDescription,
+  decodeOutcomeQuery,
+  decodeResolution,
   encodeControl,
   encodeDescription,
   encodeMessage,
+  encodeResolution,
+  encodeSettled,
   type EventMessage,
   FrameReader,
   FrameWriter,
@@ -150,7 +154,7 @@ describe("delegation", () => {
   });
 
   it("presents the signed chain and bound, holds proposals and never repeats hidden results", async () => {
-    const { key, issuer, delegationChain } = grant();
+    const { key, issuer, delegationChain, middle, first } = grant();
     const server = new SigningKey();
     const instanceId = "44".repeat(32), planHash = "55".repeat(32);
     const challenge = crypto.getRandomValues(new Uint8Array(16));
@@ -196,12 +200,6 @@ describe("delegation", () => {
         );
         return Response.json({ ...body, signature: signature.toHex() });
       }
-      if (pathname === "/api/bootstrap") {
-        return Response.json({
-          spaceId: space.toHex(),
-          instances: [{ instanceId, planHash, rootViewId: 1 }],
-        });
-      }
       const { socket, response } = Deno.upgradeWebSocket(request, {
         protocol: "cf-row-v1",
       });
@@ -222,6 +220,7 @@ describe("delegation", () => {
         if (bytes[5] === 14) {
           const open = decodeControl(bytes);
           if (open.kind !== "open") throw new Error("Missing Open");
+          seq = 0n;
           opened = open;
           const principal = open.signingKey;
           const serverSignature = server.sign(
@@ -241,6 +240,51 @@ describe("delegation", () => {
               retryWindowMs: 60000n,
               limits: { message: 65536, window: 50, eventsPerSecond: 10 },
               token: space,
+            }),
+          );
+          return;
+        }
+        if (bytes[5] === 20) {
+          const request = decodeResolution(bytes);
+          if (request.kind !== "resolve") throw new Error();
+          expect(["orders", "~space"]).toContain(
+            request.address.split("/").at(-1),
+          );
+          socket.send(encodeResolution({
+            kind: "resolved",
+            requestId: request.requestId,
+            seq: ++seq,
+            result: {
+              kind: "found",
+              space: space.toHex(),
+              entity: instanceId,
+              canonical: "cf://" + host + "/" + spaceDid + "/cfrow1:" +
+                instanceId,
+              target: {
+                kind: "instance",
+                plan: planHash,
+                lineage: lineage.toHex(),
+              },
+            },
+          }));
+          return;
+        }
+        if (bytes[5] === 24) {
+          const query = decodeOutcomeQuery(bytes);
+          expect(query.clientEventId).toBe(events[2].clientEventId);
+          socket.send(
+            encodeSettled({
+              kind: "settled",
+              requestId: query.requestId,
+              seq: ++seq,
+              state: {
+                kind: "found",
+                outcome: {
+                  kind: "undisclosed",
+                  generation: 1n,
+                  clientEventId: query.clientEventId,
+                },
+              },
             }),
           );
           return;
@@ -280,6 +324,30 @@ describe("delegation", () => {
                 },
                 { ...entry, id: 4, name: "other" },
                 {
+                  ...entry,
+                  id: 5,
+                  name: "name",
+                  event: {
+                    kind: "record",
+                    fields: [
+                      {
+                        id: 1,
+                        name: "name",
+                        optional: false,
+                        label: "public",
+                        type: { kind: "scalar", name: "string" },
+                      },
+                      {
+                        id: 2,
+                        name: "instance",
+                        optional: false,
+                        label: "public",
+                        type: { kind: "scalar", name: "bytes" },
+                      },
+                    ],
+                  },
+                },
+                {
                   id: 1,
                   name: "items",
                   kind: "view",
@@ -295,6 +363,40 @@ describe("delegation", () => {
           return;
         }
         const message = decodeClientMessage(bytes);
+        if (message.kind === "save") {
+          expect(message.condition).toEqual({
+            kind: "expectedRevision",
+            revision: 9n,
+          });
+          expect(message.clientEventId).toBe(
+            deriveToolCallEventId("save", 1).toHex(),
+          );
+          expect(message.bundle.modules.get("main.ts")).toEqual(
+            text.encode("export default 1;"),
+          );
+          socket.send(encodeMessage({
+            kind: "saved",
+            seq: ++seq,
+            requestId: message.requestId,
+            clientEventId: message.clientEventId,
+            result: {
+              kind: "accepted",
+              planHash,
+              subPlanHashes: [],
+              lock: empty,
+              diagnostics: [],
+              outcome: {
+                kind: "committed",
+                requestId: message.requestId,
+                generation: 1n,
+                positions: { space: 4n },
+                minted: [],
+                result: { kind: "value", value: { kind: "unit" } },
+              },
+            },
+          }));
+          return;
+        }
         if (message.kind === "subscribe") {
           const ids = new FrameWriter("payload");
           ids.u32(message.subId);
@@ -326,6 +428,7 @@ describe("delegation", () => {
           );
         } else if (message.kind === "event") {
           events.push(message);
+          if (events.length === 3) return;
           const meta = { generation: 1n, clientEventId: message.clientEventId };
           socket.send(
             encodeMessage({
@@ -351,6 +454,7 @@ describe("delegation", () => {
       return response;
     });
     const host = "127.0.0.1:" + peer.addr.port;
+    const proposalDirectory = await Deno.makeTempDir();
     let revoked = false;
     let restricted = true;
     try {
@@ -361,6 +465,9 @@ describe("delegation", () => {
           delegationChain,
           readBound: [],
           revoked: () => revoked,
+          directory: { space: spaceDid, entity: "orders" },
+          proposalDirectory,
+          timeoutMs: 500,
         },
         server.did,
         {
@@ -450,20 +557,97 @@ describe("delegation", () => {
           rowId,
         ]);
         args.end();
+        const unsettled = await adapter.callTool("edit", {}, "r", 6);
+        expect(unsettled.status).toBe("unsettled");
+        expect((await adapter.outcome("edit", "r", 6)).status).toBe(
+          "undisclosed",
+        );
+        expect((await adapter.callTool("edit", {}, "r", 6)).status).toBe(
+          "undisclosed",
+        );
+        expect(events).toHaveLength(3);
+        expect(Array.from(Deno.readDirSync(adapter.proposalDirectory)))
+          .toHaveLength(1);
         adapter.beginTurn();
         await expect(adapter.callTool("edit", { row }, "r", 5)).rejects.toThrow(
           "Unknown row reference",
         );
+        await expect(
+          adapter.save(
+            { entry: "main.ts", modules: new Map() },
+            { kind: "first" },
+            "save",
+            0,
+          ),
+        ).rejects.toThrow("owner scope");
         revoked = true;
         await expect(adapter.callTool("edit", {}, "r", 5)).rejects.toThrow(
           "authority",
         );
-        expect(events).toHaveLength(2);
+        expect(events).toHaveLength(3);
       } finally {
         await adapter.close();
       }
+      const reopened = await connectRowAdapter(
+        "http://" + host,
+        {
+          key,
+          delegationChain,
+          directory: { space: spaceDid, entity: "orders" },
+          readBound: [],
+          proposalDirectory,
+        },
+        server.did,
+        { ceiling: [issuer.did], label: () => ({}) },
+      );
+      try {
+        expect(reopened.proposals()[0].clientEventId).toBe(
+          deriveToolCallEventId("r", 2).toHex(),
+        );
+        expect((await reopened.outcome("edit", "r", 6)).status).toBe(
+          "undisclosed",
+        );
+        expect(events).toHaveLength(3);
+      } finally {
+        await reopened.close();
+      }
+      const admin = await connectRowAdapter(
+        "http://" + host,
+        {
+          key: middle,
+          delegationChain: [first],
+          directory: { space: spaceDid, entity: "~space" },
+          proposalDirectory,
+        },
+        server.did,
+        { ceiling: [], label: () => ({}) },
+      );
+      try {
+        const result = await admin.save(
+          {
+            entry: "main.ts",
+            modules: new Map([["main.ts", text.encode("export default 1;")]]),
+          },
+          { kind: "expectedRevision", revision: 9n },
+          "save",
+          1,
+        );
+        expect(result.value.result.kind).toBe("accepted");
+        expect(
+          (await admin.callTool(
+            "name",
+            { name: "orders", instance: [...rowId] },
+            "bind",
+            2,
+          )).status,
+        ).toBe("withheld");
+        expect(events.at(-1)?.handler).toBe(5);
+      } finally {
+        await admin.close();
+      }
     } finally {
       await peer.shutdown();
+      await Deno.remove(proposalDirectory, { recursive: true });
     }
   });
 });

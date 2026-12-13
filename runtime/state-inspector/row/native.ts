@@ -21,7 +21,13 @@ export function buildDecoder(
   directory: string,
   source: "decode" | "fixture" = "decode",
 ) {
-  const target = Deno.env.get("CARGO_TARGET_DIR") ?? join(directory, "target");
+  const target = Deno.env.get("CARGO_TARGET_DIR") ??
+    join(
+      Deno.env.get("HOME") ?? directory,
+      ".cache",
+      "cf-row-inspector",
+      "target",
+    );
   const artifacts = run("cargo", [
     "build",
     "--locked",
@@ -31,6 +37,8 @@ export function buildDecoder(
     target,
     "-p",
     "commonfabric-core-exec",
+    "-p",
+    "commonfabric-core-identity",
     "-p",
     "serde_json",
     "-p",
@@ -48,6 +56,7 @@ export function buildDecoder(
   ];
   const crates = new Set([
     "commonfabric_core_exec",
+    "commonfabric_core_identity",
     "commonfabric_core_store",
     "commonfabric_core_oplib",
     "commonfabric_core_verify",

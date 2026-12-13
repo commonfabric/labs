@@ -5,20 +5,26 @@ import {
   decodeDescription,
   decodeResolution,
   decodeServerMessage,
+  decodeSettled,
   type Described,
   encodeDescription,
   encodeMessage,
+  encodeOutcomeQuery,
   encodeResolution,
   type EventMessage,
   type EventOutcome,
   type FirstMessage,
   type FrameMessage,
+  outcomeQuery,
   type RefusalMessage,
   type ResolvedMessage,
+  type SavePattern,
+  type SavePatternResult,
+  SETTLED,
+  type Settled,
+  type SourceReply,
   type SubscribeMessage,
 } from "@commonfabric/row-client/protocol";
-
-import type { RowDriver } from "../../row-client/src/driver/mod.ts";
 
 type Code =
   | "ENOENT"
@@ -54,18 +60,27 @@ export class MountError extends Error {
 /** One authenticated protocol peer. The binding includes the principal and read scope. */
 export interface RowPeer {
   readonly binding: string;
-  readonly bootstrap?: { spaceId: string; root: RowDriver["root"] };
+  readonly bootstrap?: {
+    spaceId: string;
+    root: { instanceId: string; rootViewId: number };
+  };
   send(bytes: Bytes): void;
   listen(deliver: (bytes: Bytes) => void, close: () => void): void;
   close(): void;
 }
 
-type Reply = ResolvedMessage | Described | FirstMessage;
+type Reply =
+  | ResolvedMessage
+  | Described
+  | FirstMessage
+  | Settled
+  | SourceReply
+  | SavePatternResult;
 type Delivery = FirstMessage | FrameMessage | RefusalMessage;
 type Awaiting<T> = PromiseWithResolvers<T>;
 
 /** Multiplexes C.6 and address replies on the same socket as event outcomes. */
-export class MountSession implements Pick<RowDriver, "invoke"> {
+export class MountSession {
   readonly #peer: RowPeer;
   readonly #requests = new Map<number, Awaiting<Reply>>();
   readonly #events = new Map<string, Awaiting<EventOutcome>>();
@@ -126,6 +141,9 @@ export class MountSession implements Pick<RowDriver, "invoke"> {
     target: Pick<SubscribeMessage, "space" | "instance" | "view">,
     receive: (message: Delivery, id: number) => void,
     count = 65536,
+    cursor: Bytes = new Uint8Array(),
+    parameters: Bytes = new Uint8Array(),
+    once = false,
   ) {
     const id = ++this.#id;
     this.#streams.set(id, (m) => receive(m, id));
@@ -137,8 +155,9 @@ export class MountSession implements Pick<RowDriver, "invoke"> {
           requestId: id,
           subId: id,
           ...target,
-          parameters: new Uint8Array(),
-          window: { count, cursor: new Uint8Array() },
+          parameters,
+          once,
+          window: { count, cursor },
           heldPlanHashes: [],
           includeChanges: false,
         }),
@@ -146,11 +165,67 @@ export class MountSession implements Pick<RowDriver, "invoke"> {
       if (reply.kind !== "first" || reply.subId !== id) {
         throw new MountError("EIO");
       }
+      if (once) this.#streams.delete(id);
       return id;
     } catch (error) {
       this.#streams.delete(id);
       throw error;
     }
+  }
+
+  /** Drops a window whose continuation is no longer current. */
+  unsubscribe(subId: number) {
+    if (this.#streams.delete(subId)) {
+      this.#send(encodeMessage({ kind: "unsubscribe", subId }));
+    }
+  }
+
+  /** Reads an exact bundle and the revision used for the replacement guard. */
+  async source(space: string, planHash: string) {
+    const requestId = ++this.#id;
+    const reply = await this.#request(
+      requestId,
+      encodeMessage({ kind: "source", space, planHash, requestId }),
+    );
+    if (reply.kind !== "bundle" || reply.result.planHash !== planHash) {
+      throw new MountError("EIO");
+    }
+    if (reply.result.kind !== "found") {
+      throw new MountError(
+        reply.result.kind === "refused" ? "EACCES" : "ENOENT",
+      );
+    }
+    return { bundle: reply.result, revision: reply.revision };
+  }
+
+  /** Reuses the save identity across sessions and only refreshes request correlation. */
+  async save(input: SavePattern) {
+    const requestId = ++this.#id;
+    const result = await this.#request(
+      requestId,
+      encodeMessage({ ...input, requestId }),
+    );
+    if (
+      result.kind !== "saved" ||
+      result.clientEventId !== undefined &&
+        result.clientEventId !== input.clientEventId
+    ) throw new MountError("EIO");
+    return result;
+  }
+
+  /** Checks a journaled invocation without resubmitting its arguments. */
+  async outcome(event: EventMessage) {
+    const query = await outcomeQuery(++this.#id, event);
+    const reply = await this.#request(
+      query.requestId,
+      encodeOutcomeQuery(query),
+    );
+    if (
+      reply.kind !== "settled" ||
+      reply.state.kind === "found" &&
+        reply.state.outcome.clientEventId !== query.clientEventId
+    ) throw new MountError("EIO");
+    return reply.state;
   }
 
   /** Waits for the matching outcome even when unrelated frames arrive. */
@@ -160,10 +235,15 @@ export class MountSession implements Pick<RowDriver, "invoke"> {
     if (this.#events.has(id)) throw new MountError("EAGAIN");
     const pending = Promise.withResolvers<EventOutcome>();
     this.#events.set(id, pending);
+    const timeout = setTimeout(
+      () => pending.reject(new MountError("EAGAIN")),
+      30000,
+    );
     try {
       this.#send(encodeMessage(event));
       return await pending.promise;
     } finally {
+      clearTimeout(timeout);
       this.#events.delete(id);
     }
   }
@@ -183,10 +263,15 @@ export class MountSession implements Pick<RowDriver, "invoke"> {
     this.check();
     const pending = Promise.withResolvers<Reply>();
     this.#requests.set(id, pending);
+    const timeout = setTimeout(
+      () => pending.reject(new MountError("EAGAIN")),
+      30000,
+    );
     try {
       this.#send(bytes);
       return await pending.promise;
     } finally {
+      clearTimeout(timeout);
       this.#requests.delete(id);
     }
   }
@@ -201,7 +286,9 @@ export class MountSession implements Pick<RowDriver, "invoke"> {
 
   #receive(bytes: Bytes) {
     if (this.#error) return;
-    const m = bytes[5] === 21
+    const m = bytes[5] === SETTLED
+      ? decodeSettled(bytes)
+      : bytes[5] === 21
       ? decodeResolution(bytes)
       : bytes[5] === 23
       ? decodeDescription(bytes)
@@ -233,11 +320,23 @@ export class MountSession implements Pick<RowDriver, "invoke"> {
         this.#requests.get(m.requestId)?.resolve(m);
         return;
       }
+      case "settled":
+      case "bundle":
+      case "saved":
       case "described":
       case "resolved":
         this.#requests.get(m.requestId)?.resolve(m);
         return;
       case "frame":
+        for (const r of m.refusals ?? []) {
+          this.#streams.get(r.subId)?.({
+            ...r,
+            kind: "refusal",
+            seq: m.seq,
+            reason: "refused",
+          });
+          this.#streams.delete(r.subId);
+        }
         for (const d of m.deltas) this.#streams.get(d.subId)?.(m);
         for (const result of m.outcomes) {
           this.#events.get(result.clientEventId)?.resolve(result);

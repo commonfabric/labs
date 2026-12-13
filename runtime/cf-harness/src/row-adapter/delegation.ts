@@ -10,7 +10,7 @@ import {
   encodeScope,
   fullScope,
   type LabelBound,
-  type SigningKey,
+  SigningKey,
   verifyChain,
 } from "../../../row-client/src/identity/mod.ts";
 import { cfcObservationFitsBound } from "../cfc-observation-policy.ts";
@@ -23,8 +23,17 @@ export interface AgentSession {
   /** Directory target selected by the run. The space is a canonical DID. */
   readonly directory?: {
     readonly space: string;
-    readonly entity: "~root" | "~space";
+    readonly entity: string;
+
+    /** A configured single-space root requires live demand during description. */
+    readonly rootViewId?: number;
   };
+
+  /** Maximum wait for a response before reporting an unsettled operation. */
+  readonly timeoutMs?: number;
+
+  /** Private directory shared with the trusted review surface. */
+  readonly proposalDirectory?: string;
 
   /** Signed links from the issuer to this agent. */
   readonly delegationChain?: readonly Delegation[];
@@ -47,7 +56,10 @@ export function verifyAgentSession(
   agent: AgentSession,
   ceiling: readonly CfcConfClause[],
 ) {
-  const { key, revoked, readBound } = agent;
+  const { key, revoked, readBound, timeoutMs = 30000 } = agent;
+  if (
+    !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647
+  ) throw new RangeError("Invalid row timeout");
   const chain = (agent.delegationChain ?? []).map(encodeDelegation);
   const links = chain.map(decodeDelegation);
   const inherited = links.at(-1)?.scope ?? fullScope;
@@ -95,6 +107,7 @@ export function verifyAgentSession(
   return {
     key,
     chain,
+    timeoutMs,
     directory: agent.directory && { ...agent.directory },
     scope,
     reads,
@@ -114,5 +127,15 @@ export function verifyAgentSession(
         throw new Error("Row session lost authority");
       }
     },
+  };
+}
+
+/** Loads the signer's seed and the canonical signed links from trusted configuration. */
+export async function loadAgent(seedFile: string, chain: readonly string[]) {
+  return {
+    key: new SigningKey(await Deno.readFile(seedFile)),
+    delegationChain: chain.map((hex) =>
+      decodeDelegation(Uint8Array.fromHex(hex))
+    ),
   };
 }
