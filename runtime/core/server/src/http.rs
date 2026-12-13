@@ -1322,8 +1322,8 @@ impl Connection {
                 _ = self.session.finished.cancelled() => {
                     output.close();
                     let _ = timeout(WRITE_DEADLINE, async {
-                        while let Some(message) = output.recv().await {
-                            socket.send(Message::Binary(message.bytes.into())).await?;
+                        while let Some(bytes) = self.session.next_write(output.try_recv().ok()) {
+                            socket.send(Message::Binary(bytes.into())).await?;
                         }
                         socket.send(Message::Close(None)).await
                     }).await;
@@ -1334,13 +1334,24 @@ impl Connection {
                     self.state.notify_queue(&self.queue);
                 }
                 Some(result) = saves.join_next() => { if result.is_err() { break; } }
-                Some(outbound) = output.recv() => {
-                    let send = socket.send(Message::Binary(outbound.bytes.into()));
-                    if !matches!(timeout(WRITE_DEADLINE, send).await, Ok(Ok(()))) {
-                        break;
+                Some(wake) = output.recv() => {
+                    if let Some(bytes) = self.session.next_write(Some(wake)) {
+                        let send = socket.send(Message::Binary(bytes.into()));
+                        tokio::pin!(send);
+                        tokio::select! {
+                            _ = self.session.closed.cancelled() => break,
+                            result = &mut send => if result.is_err() { break; },
+                            _ = self.state.stopping.cancelled() => {
+                                if !matches!(timeout(WRITE_DEADLINE, send).await, Ok(Ok(()))) { break; }
+                            }
+                        }
+                    }
+                    if self.session.begin_resync() {
+                        self.queue.resync(self.session.acting.id);
+                        self.notify();
                     }
                 }
-                message = socket.recv() => {
+                message = socket.recv(), if self.session.has_reply_capacity() => {
                     match message {
                         Some(Ok(Message::Binary(bytes))) => {
                             let message = match ClientMessage::decode(&bytes) {
@@ -1352,10 +1363,14 @@ impl Connection {
                                         let _ = timeout(WRITE_DEADLINE, close).await;
                                         break;
                                     };
+                                    self.session.expect_reply();
                                     if !self.source_request(message, &mut saves).await { break; }
                                     continue;
                                 }
                             };
+                            if !matches!(message, ClientMessage::Unsubscribe(_)) {
+                                self.session.expect_reply();
+                            }
                             // Retry delivery can finish in the queue before event preparation.
                             if let ClientMessage::Event(event) = &message
                                 && !crate::exec_core::is_refresh(event)
