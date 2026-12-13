@@ -9,11 +9,11 @@ use std::ops::Deref;
 use commonfabric_core_store::binding::{SourceBundleRecord, SourceFiles, SourcePlan};
 
 use super::*;
-pub use history::Installation;
+pub use history::{AdmittedBy, Installation};
 pub use trust::*;
 
 /// LIFE-59 and LIFE-60. The authenticated space supplies the membership.
-/// Add the proof for a published successor version here once specified.
+/// Direct saves and recompilations require a current owner.
 /// DATA-72 instantiation is admitted by its creating write.
 pub fn can_upgrade_plan(
     members: &Members,
@@ -36,6 +36,7 @@ pub struct Declaration<'a> {
 // The migration engine passes this event to the staging factory and the
 // original event to publication. Both see the same source record.
 struct UpgradeEvent<'a> {
+    actor: engine::Actor<'a>,
     event: super::UpgradeEvent<'a>,
     declaration: Option<Declaration<'a>>,
 }
@@ -48,8 +49,8 @@ impl<'a> Deref for UpgradeEvent<'a> {
     }
 }
 
-#[path = "../migration.rs"]
-mod migration;
+#[path = "../follow/engine.rs"]
+mod engine;
 
 mod cutover {
     use super::super::cutover as generation;
@@ -91,7 +92,9 @@ mod cutover {
 /// A migration with its publication metadata. The engine holds the exclusive
 /// writer from admission through the last live batch and cutover.
 pub struct UpgradeEngine<'a, 's> {
-    engine: migration::UpgradeEngine<'a, 's>,
+    engine: engine::UpgradeEngine<'a, 's>,
+    admitted_by: AdmittedBy,
+    proof: Option<&'a follow::Admission>,
     ingress: u64,
     source: Option<&'a SourceBundleRecord>,
 }
@@ -103,7 +106,7 @@ impl<'a, 's> UpgradeEngine<'a, 's> {
         event: super::UpgradeEvent<'a>,
         budget: MigrationTurnBudget,
     ) -> Result<Self> {
-        Self::stage(space, input, event, None, budget)
+        Self::stage(space, input, event, None, None, budget)
     }
 
     /// Installs a manifest and every file it references before publication.
@@ -114,7 +117,27 @@ impl<'a, 's> UpgradeEngine<'a, 's> {
         declaration: Declaration<'a>,
         budget: MigrationTurnBudget,
     ) -> Result<Self> {
-        Self::stage(space, input, event, Some(declaration), budget)
+        Self::stage(space, input, event, Some(declaration), None, budget)
+    }
+
+    /// Stages an authenticated server event. The host reserves ingress and
+    /// verifies the signed FOLLOW-29 record against this event.
+    pub fn begin_follow(
+        space: &'a mut UpgradeSpace<'s>,
+        input: UpgradeCheckInput<'a>,
+        event: super::UpgradeEvent<'a>,
+        declaration: Option<Declaration<'a>>,
+        record: follow::VerifiedRecord<'a>,
+        budget: MigrationTurnBudget,
+    ) -> Result<Self> {
+        Self::stage(
+            space,
+            input,
+            event,
+            declaration,
+            Some((record.admission, record.digest)),
+            budget,
+        )
     }
 
     fn stage(
@@ -122,18 +145,44 @@ impl<'a, 's> UpgradeEngine<'a, 's> {
         input: UpgradeCheckInput<'a>,
         event: super::UpgradeEvent<'a>,
         declaration: Option<Declaration<'a>>,
+        follow: Option<(&'a follow::Admission, [u8; 32])>,
         budget: MigrationTurnBudget,
     ) -> Result<Self> {
         let ingress = event.ingress;
         let source = event.source;
-        let engine = migration::UpgradeEngine::begin(
+        let proof = follow.map(|(proof, _)| proof);
+        let admitted_by = if let Some((admission, record_digest)) = follow {
+            if admission.prior() != space.hash()
+                || admission.bundle() != source.map(|s| s.bundle_hash)
+                || !space.home().list_follows()?.contains(&admission.follow())
+                || !input.upgraded_consumers.is_empty()
+            {
+                return Err(Error::Unauthorized);
+            }
+            AdmittedBy::Follow {
+                follow_id: admission.follow().follow_id,
+                number: admission.number(),
+                release_digest: admission.digest(),
+                record_digest,
+            }
+        } else {
+            AdmittedBy::Owner(Some(event.actor))
+        };
+        let actor = engine::Actor(event.actor.0, proof);
+        let engine = engine::UpgradeEngine::begin(
             space,
             input,
-            UpgradeEvent { event, declaration },
+            UpgradeEvent {
+                event,
+                declaration,
+                actor,
+            },
             budget,
         )?;
         Ok(Self {
             engine,
+            proof,
+            admitted_by,
             ingress,
             source,
         })
@@ -175,7 +224,13 @@ impl<'a, 's> UpgradeEngine<'a, 's> {
 
     pub fn cutover(self) -> Result<UpgradeReport> {
         if self.engine.ready() {
-            history::prepare(self.engine.space(), self.ingress, self.source)?;
+            let space = self.engine.space();
+            if let Some(proof) = self.proof
+                && !space.home().list_follows()?.contains(&proof.follow())
+            {
+                return Err(Error::Unauthorized);
+            }
+            history::prepare(space, self.ingress, self.source, self.admitted_by)?;
         }
         self.engine.cutover()
     }
