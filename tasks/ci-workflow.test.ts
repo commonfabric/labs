@@ -256,6 +256,50 @@ test("each credentialed workflow runs the library's action from its own checkout
   }
 });
 
+/**
+ * Runs the publisher's build step on a machine whose `/proc/meminfo` holds
+ * `memory`, printing each argument it gives Deno on a line of its own.
+ */
+async function runPublisherBuild(
+  env: Record<string, string>,
+  memory = "MemTotal:       16384000 kB",
+): Promise<StepRun> {
+  const build = namedStep(
+    await parsedAction("test-selection-publish"),
+    "📊 Build the manifest",
+  );
+  assertEquals(build.env?.MEMINFO, "/proc/meminfo");
+  return await runStep(
+    `printf '%s\\n' "$MEMORY" > meminfo\n${build.run}`,
+    { DISPATCHER: "tasks/ci.ts", MEMINFO: "meminfo", MEMORY: memory, ...env },
+    { deno: 'printf "%s\\n" "$@"' },
+  );
+}
+
+test("the test-selection publisher's heap may take three quarters of the machine's memory", async () => {
+  for (
+    const [memory, heap] of [
+      ["MemFree: 1 kB\nMemTotal:       16384000 kB\nCached: 2 kB", 12000],
+      ["MemTotal:        8192000 kB", 6000],
+    ] as const
+  ) {
+    const run = await runPublisherBuild({}, memory);
+    assertStepCode(run, 0, "the build step failed");
+    assertStringIncludes(
+      run.stdout,
+      `The publisher's heap may reach ${heap} MB.\n`,
+    );
+    assertStringIncludes(
+      run.stdout,
+      `\n--v8-flags=--max-old-space-size=${heap}\n`,
+    );
+  }
+  // With no limit worked out, V8's own would stand without a word.
+  const unread = await runPublisherBuild({}, "MemFree: 1 kB");
+  assertStepFailed(unread, "a machine of unknown memory");
+  assertEquals(unread.stdout, "");
+});
+
 test("the test-selection publisher may run git, the programs its caller names, and nothing else", async () => {
   // The build step's run asks git for the checked-out commit, which the
   // manifest names, and lists the repository's tests, which may take programs
@@ -273,10 +317,7 @@ test("the test-selection publisher may run git, the programs its caller names, a
       ["python3 -A", "--allow-run=git,python3 -A"],
     ]
   ) {
-    const run = await runStep(build, {
-      DISPATCHER: "tasks/ci.ts",
-      TOPOLOGY_PROGRAMS: programs!,
-    }, { deno: 'printf "%s\\n" "$@"' });
+    const run = await runPublisherBuild({ TOPOLOGY_PROGRAMS: programs! });
     assertStepCode(run, 0, `the build step refused "${programs}"`);
     assertEquals(
       run.stdout.split("\n").filter((arg) => /^(--allow-run|-A)/.test(arg)),
@@ -304,16 +345,8 @@ test("the test-selection publisher reaches the record store's host and no other"
 });
 
 test("the test-selection publisher reads its window of days as a decimal number", async () => {
-  const build = namedStep(
-    await parsedAction("test-selection-publish"),
-    "📊 Build the manifest",
-  ).run!;
   const asked = (days: string) =>
-    runStep(build, {
-      DISPATCHER: "tasks/ci.ts",
-      PUBLISH_BOOTSTRAP: "false",
-      PUBLISH_DAYS: days,
-    }, { deno: 'printf "%s\\n" "$@"' });
+    runPublisherBuild({ PUBLISH_BOOTSTRAP: "false", PUBLISH_DAYS: days });
 
   for (const days of ["2", "08", "010"]) {
     const run = await asked(days);
