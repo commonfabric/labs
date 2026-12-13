@@ -5,6 +5,7 @@ import {
   type Bytes,
   type Challenge,
   type CoreSupport,
+  genesisSigningBytes,
   type Open,
   type ReviewedVerb,
   type SpaceReply,
@@ -14,8 +15,10 @@ import {
   type Welcome,
 } from "@commonfabric/row-client/protocol";
 
+import { RowDriver } from "../../../row-client/src/driver/mod.ts";
 import {
   decodeDelegation,
+  didFromDigest,
   encodeDelegation,
   encodeRevocation,
   fullScope,
@@ -31,6 +34,40 @@ import {
   type Review,
 } from "../../../row-client/src/trusted/review.ts";
 import { confirmInShell } from "./confirmation.ts";
+
+/** Converts an authenticated space or principal DID to its wire digest. */
+export function spaceDigest(did: string) {
+  const bytes = parseDid(did);
+  if (!bytes) throw new Error("Invalid space DID");
+  return bytes.toHex();
+}
+
+export { didFromDigest, RowDriver };
+
+/** Creates a new key for a space, retaining only its signed genesis. */
+export function newSpace(principal: string) {
+  const key = new SigningKey();
+  const genesis = {
+    space: spaceDigest(key.did),
+    firstOwner: spaceDigest(principal),
+    createdAtMs: BigInt(Date.now()),
+  };
+  return {
+    ...genesis,
+    signature: key.sign(genesisSigningBytes(genesis)).toHex(),
+  };
+}
+
+/** Imports a raw 32-byte identity key file and clears the temporary bytes. */
+export async function readKeyFile(file: File) {
+  if (file.size !== 32) throw new Error("Expected a 32-byte identity file");
+  const seed = new Uint8Array(await file.arrayBuffer());
+  try {
+    return new SigningKey(seed);
+  } finally {
+    seed.fill(0);
+  }
+}
 
 const storageKey = "cf.row.device.v1";
 const actions = {
@@ -98,6 +135,11 @@ export class DeviceIdentity {
   /** Public identifier of the person represented by this device. */
   get principal() {
     return this.#principal;
+  }
+
+  /** Binds an authenticated socket without exposing the device signing key. */
+  driver(socket: WebSocket, did: string) {
+    return RowDriver.directory(socket, spaceDigest(did), this.#key);
   }
 
   /** Issues a fresh engine open and checks the reply against its client nonce. */
@@ -320,11 +362,14 @@ export class DeviceIdentity {
       typeof data.deviceSeed !== "string" || !Array.isArray(data.chain) ||
       data.chain.length !== 1 || typeof data.chain[0] !== "string"
     ) throw new Error("Invalid stored device");
+    const statement = Uint8Array.fromBase64(data.chain[0]);
+    const { expires } = decodeDelegation(statement);
+    if (expires !== undefined && expires <= BigInt(Date.now())) return;
     const seed = Uint8Array.fromHex(data.deviceSeed);
     try {
       return new DeviceIdentity(
         new SigningKey(seed),
-        Uint8Array.fromBase64(data.chain[0]),
+        statement,
         data.principal,
       );
     } finally {

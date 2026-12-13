@@ -30,7 +30,7 @@ export async function connect({ url, identity }: Deployment) {
   const socket = await sessionSocket(url, identity);
   socket.binaryType = "arraybuffer";
   const closed = Promise.withResolvers<void>();
-  socket.onclose = () => closed.resolve();
+  socket.addEventListener("close", () => closed.resolve(), { once: true });
   return {
     socket,
     async [Symbol.asyncDispose]() {
@@ -108,16 +108,18 @@ export async function resolveRoot(
 /** Root subscription and event coordinates. */
 export type Root = Awaited<ReturnType<typeof resolveRoot>>;
 
-/** Redeems a writer link, routing by the instance prefix in its secret. */
+/** Redeems a writer link, routing by the public instance ID. */
 export async function redeem(
   socket: WebSocket,
   space: string,
-  request: Parameters<InvitationClient["redeem"]>[0],
+  request: Parameters<InvitationClient["join"]>[0],
 ) {
+  const clientEventId = crypto.getRandomValues(new Uint8Array(32)).toHex();
   const { invitationId, secret } = request.arguments;
+  assert(request.instance);
   const target = {
     space: parseDid(space)!.toHex(),
-    instance: secret.subarray(0, 32).toHex(),
+    instance: request.instance,
     address: request.address,
   };
   socket.send(
@@ -126,7 +128,7 @@ export async function redeem(
       space: target.space,
       instance: target.instance,
       handler: spaceVerbs.redeem,
-      clientEventId: request.clientEventId,
+      clientEventId,
       createdAtMs: Date.now(),
       dependencies: [],
       sessionValues: new Uint8Array(),
@@ -136,7 +138,7 @@ export async function redeem(
   const outcome = (await receipt(socket)).outcomes[0];
   assert(
     outcome.kind === "committed" &&
-      outcome.clientEventId === request.clientEventId,
+      outcome.clientEventId === clientEventId,
   );
   return target;
 }

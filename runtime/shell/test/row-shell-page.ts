@@ -145,7 +145,7 @@ const boot = bootRowShell({
   preview() {
     throw new Error("Unexpected preview");
   },
-  async redeem(request) {
+  async join(request) {
     const device = await DeviceIdentity.link(
       localStorage,
       async () =>

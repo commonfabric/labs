@@ -2,6 +2,21 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <script>
+    // Keep a join fragment only in this closure until the row entry consumes it.
+    if (/^\/(?:\.embed\/)?row\//.test(location.pathname)) {
+      (() => {
+        const initial = location.href;
+        if (/^\/row\/join(?:\/|$)/.test(location.pathname)) {
+          history.replaceState(null, "", "/row/join");
+        }
+        document.addEventListener("DOMContentLoaded", async () => {
+          const { startRowShell } = await import("/scripts/row.js");
+          await startRowShell(initial);
+        }, { once: true });
+      })();
+    }
+    </script>
     <link rel="icon" type="image/svg+xml" href="/assets/cf.svg" />
     <meta
       name="viewport"
@@ -37,6 +52,10 @@
   </head>
   <body>
     <x-root-view></x-root-view>
-    <script type="module" src="/scripts/index.js"></script>
+    <script type="module">
+    if (!/^\/(?:\.embed\/)?row\//.test(location.pathname)) {
+      await import("/scripts/index.js");
+    }
+    </script>
   </body>
 </html>

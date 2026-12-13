@@ -1,292 +1,174 @@
-/** Leaves a space through two dedicated authenticated CRAB sessions. */
+/** Drives one durable membership intent across two independent spaces. */
 
-import { runLeaveProtocol } from "@commonfabric/pattern-language/home-steps";
+import { deriveProtocolEventId } from "@commonfabric/pattern-language/home-steps";
 import {
   type Bytes,
-  decodeDescription,
-  decodeResolution,
-  decodeRows,
-  decodeServerMessage,
-  encodeDescription,
-  encodeMessage,
-  encodeResolution,
-  FrameWriter,
+  type EventOutcome,
+  invitationKey,
   spaceArguments,
   spaceVerbs,
 } from "@commonfabric/row-client/protocol";
 
-import { didFromDigest } from "../../../row-client/src/identity/mod.ts";
+import type { PersonalDirectory } from "./directory.ts";
 
-/** One instance on a dedicated, authenticated binary socket. */
-export interface LeaveEndpoint {
-  /** Socket reserved for this operation, with no outstanding subscriptions. */
-  readonly socket: WebSocket;
+/** Entry read from the target space, independent of the directory row ID. */
+export interface Membership {
+  /** The principal's own 16-byte member entry, in hex. */
+  membershipId: string;
 
-  /** Authenticated principal from the verified welcome. */
-  readonly principal: string;
-
-  /** Space ID in hexadecimal. */
-  readonly space: string;
-
-  /** Instance ID in hexadecimal. */
-  readonly instance: string;
+  /** Effective role, including a possible grant to everyone. */
+  role: string;
 }
 
-// Permanent declarations from the personal space pattern's checked root.lock.
-const lineage =
-  "96775e180fb5dec76c3871216d272bc025d7cd4247fefdb8a92c7fe7ed8af4ac";
-const spacesRelation = 2661104318;
-const spacesView = 1780424312;
-const spacesField = 674433683;
-const removeHandler = 740435622;
-const meView = 1;
+/** Operations on the target's reserved instance under the same principal. */
+export interface MembershipTarget {
+  /** Principal from the authenticated welcome. */
+  principal: string;
 
-/** Sends one request and releases its listeners even on disconnect. */
-async function exchange(socket: WebSocket, bytes: Bytes) {
-  const reply = Promise.withResolvers<Bytes>();
-  const stop = new AbortController();
-  try {
-    if (socket.readyState !== WebSocket.OPEN) throw new Error("Session closed");
-    socket.addEventListener("message", ({ data }) => {
-      if (data instanceof ArrayBuffer) reply.resolve(new Uint8Array(data));
-      else reply.reject(new Error("Expected binary reply"));
-    }, { signal: stop.signal });
-    socket.addEventListener(
-      "close",
-      () => reply.reject(new Error("Session closed")),
-      { signal: stop.signal },
-    );
-    socket.send(bytes);
-    return await reply.promise;
-  } finally {
-    stop.abort();
-  }
+  /** Space DID. */
+  did: string;
+
+  /** Reserved instance ID. */
+  instance: string;
+
+  /** Returns no entry only for confirmed absence. */
+  me(): Promise<Membership | undefined>;
+
+  /** Sends directly, keeping secret-bearing arguments out of replay storage. */
+  send(handler: number, args: Bytes, eventId: string): Promise<EventOutcome>;
 }
 
-/** Resolves the public identifiers on the current installation. */
-async function describe({ socket, space, instance }: LeaveEndpoint) {
-  const reply = decodeDescription(
-    await exchange(
-      socket,
-      encodeDescription({
-        kind: "describe",
-        requestId: 2,
-        space,
-        instance,
-      }),
-    ),
-  );
-  if (reply.kind !== "described" || reply.requestId !== 2) {
-    throw new Error("Missing instance description");
-  }
-  return reply;
-}
-
-/** Reads a complete singleton and checks the current installation. */
-async function singleton(
-  endpoint: LeaveEndpoint,
-  view: typeof spacesView | typeof meView,
+/** Resumes from fresh reads even when neither server retains any receipts. */
+export function resumeRun(
+  directory: PersonalDirectory,
+  target: MembershipTarget,
+  runId: string,
+  secret?: Bytes,
 ) {
-  const { socket, space, instance } = endpoint;
-  const personal = view === spacesView;
-  const first = decodeServerMessage(
-    await exchange(
-      socket,
-      encodeMessage({
-        kind: "subscribe",
-        requestId: 1,
-        subId: 1,
-        space,
-        instance,
-        view,
-        projection: personal ? [spacesField] : undefined,
-        parameters: new Uint8Array(),
-        window: { count: 2, cursor: new Uint8Array() },
-        includeChanges: false,
-        heldPlanHashes: [],
-      }),
-    ),
-  );
-  if (first.kind !== "first" || first.requestId !== 1 || first.subId !== 1) {
-    throw new Error("Missing membership baseline");
+  return driveRun(directory, target, runId, false, secret);
+}
+
+/** The gesture must redeem even when the principal already has a role. */
+async function driveRun(
+  directory: PersonalDirectory,
+  target: MembershipTarget,
+  runId: string,
+  fresh: boolean,
+  secret?: Bytes,
+) {
+  checkTarget(directory, target);
+  const run = (await directory.pending()).find((row) => row.id === runId);
+  if (!run) return "complete";
+  if (target.did !== run.did || target.instance !== run.instance) {
+    throw new Error("Target instance unconfirmed");
   }
-  // The configured server describes an instance while its view is released.
-  const description = await describe(endpoint).finally(() => {
-    if (socket.readyState === WebSocket.OPEN) {
-      socket.send(encodeMessage({ kind: "unsubscribe", subId: 1 }));
+  const step = (name: string) =>
+    deriveProtocolEventId(Uint8Array.fromHex(run.id), name).toHex();
+  let entry = fresh && run.invitationId ? undefined : await target.me();
+  if (run.kind === "leave") {
+    if (entry?.membershipId === run.membershipId) {
+      const receipt = await target.send(
+        spaceVerbs.leave,
+        spaceArguments(new Map()),
+        step("leave"),
+      );
+      entry = await target.me();
+      if (entry?.membershipId === run.membershipId) {
+        throw new Error("Leave unconfirmed (" + receipt.kind + ")");
+      }
     }
-  });
-  if (personal && description.lineage !== lineage) {
-    throw new Error("Unexpected membership lineage");
+    await directory.remove(run, step("removeMembership"));
+  } else {
+    // Only an entry acquired during this run demonstrates a lost redemption.
+    // An existing member may be redeeming a promotion to a higher role.
+    if (
+      run.invitationId && (!entry || entry.membershipId === run.membershipId)
+    ) {
+      if (!secret && run.needsSecret) return "needs-secret";
+      const receipt = await target.send(
+        spaceVerbs.redeem,
+        invitationKey(Uint8Array.fromHex(run.invitationId), secret),
+        step("redeem"),
+      );
+      if (receipt.kind !== "committed") throw new Error("Redemption refused");
+      entry = await target.me();
+    }
+    if (!entry) throw new Error("Membership unconfirmed");
+    await directory.record(run, entry, step("recordSpace"));
   }
-  const name = personal ? "spaces" : "me";
+  const saved = (await directory.spaces()).find((s) => s.did === run.did);
   if (
-    !description.exports.some((e) =>
-      e.kind !== "verb" && e.id === view && e.name === name
-    )
+    (run.kind === "leave"
+      ? saved?.membershipId === run.membershipId
+      : saved?.membershipId !== entry?.membershipId) ||
+    (await directory.pending()).some((row) => row.id === runId)
   ) {
-    throw new Error("Unexpected membership view");
+    throw new Error("Directory change unconfirmed");
   }
-  const rows = decodeRows(first, 1, description);
-  const placed = rows.edits.filter((e) => e.kind === "place");
-  const updates = rows.edits.filter((e) => e.kind === "update");
-  if (
-    rows.instance !== instance || rows.view !== view || rows.hasMore ||
-    placed.length !== 1 || updates.length !== 1 ||
-    placed[0].id !== updates[0].id
-  ) throw new Error("Incomplete membership baseline");
-  return { fields: updates[0].fields, planHash: description.planHash };
+  return "complete";
 }
 
-/**
- * Checks access to the reserved instance independently of the supplied ID.
- * SPACE-11 hides the entire space once the last grant is gone. A stale
- * instance ID alone can also cause an event rejection while access remains.
- */
-async function canOpenTarget({ socket, space, instance }: LeaveEndpoint) {
-  const did = didFromDigest(Uint8Array.fromHex(space));
-  const reply = decodeResolution(
-    await exchange(
-      socket,
-      encodeResolution({
-        kind: "resolve",
-        requestId: 3,
-        address: `cf://${new URL(socket.url).host}/${did}/~space`,
-      }),
-    ),
-  );
-  if (reply.kind !== "resolved" || reply.requestId !== 3) {
-    throw new Error("Missing target resolution");
-  }
-  const { result } = reply;
-  if (result.kind === "notFound") return false;
+/** Rejects a mixed-principal session before recording any intent. */
+function checkTarget(directory: PersonalDirectory, target: MembershipTarget) {
   if (
-    result.kind !== "found" || result.target.kind !== "instance" ||
-    result.space !== space || result.entity !== instance
-  ) throw new Error("Target instance unconfirmed");
-  return true;
-}
-
-/** Correlates the response with the exact step for this membership. */
-async function sendStep(
-  { socket, space, instance }: LeaveEndpoint,
-  id: Uint8Array,
-  handler: number,
-  args: Bytes,
-  planHash?: string,
-) {
-  const clientEventId = id.toHex();
-  const reply = decodeServerMessage(
-    await exchange(
-      socket,
-      encodeMessage({
-        kind: "event",
-        clientEventId,
-        space,
-        instance,
-        handler,
-        planHash,
-        arguments: args,
-        createdAtMs: Date.now(),
-        dependencies: [],
-        sessionValues: new Uint8Array(),
-      }),
-    ),
-  );
-  if (
-    reply.kind !== "frame" || reply.outcomes.length !== 1 ||
-    reply.outcomes[0].clientEventId !== clientEventId
-  ) throw new Error("Leave step unconfirmed");
-  return reply.outcomes[0];
-}
-
-/**
- * Removes the caller's own entry in the target space instance, then the
- * matching occurrence in the owner's Home instance. Retry with fresh sessions
- * for the same principal after an interruption. Use full-authority sessions
- * on the verified deployments. Loss of all access on the target settles the
- * requested absence even when the original receipt is no longer visible.
- */
-export async function leaveRowSpace(
-  target: LeaveEndpoint,
-  home: LeaveEndpoint,
-) {
-  if (
-    !target.principal || target.principal !== home.principal ||
-    target.space === home.space
+    !target.principal || directory.principal !== target.principal ||
+    target.did === directory.principal
   ) {
     throw new Error("Expected two spaces for the same principal");
   }
-  const spaceId = Uint8Array.fromHex(target.space);
-  const { fields, planHash } = await singleton(home, spacesView);
-  await runLeaveProtocol({
-    async membershipRow(spaceId) {
-      const entries = fields.get(spacesField)?.value;
-      if (fields.size !== 1 || entries?.kind !== "array") {
-        throw new Error("Missing spaces listing");
-      }
-      let match: Uint8Array | undefined;
-      for (const entry of entries.items) {
-        const row = entry?.kind === "record" ? entry.fields.get(0) : undefined;
-        const space = entry?.kind === "record"
-          ? entry.fields.get(1)
-          : undefined;
-        if (
-          row?.kind !== "ref" || space?.kind !== "text" ||
-          !/^[0-9a-f]{64}$/.test(space.value)
-        ) {
-          throw new Error("Incomplete membership");
-        }
-        if (space.value !== spaceId) continue;
-        if (match) throw new Error("Ambiguous membership");
-        match = Uint8Array.fromHex(row.value);
-      }
-      if (!match && await canOpenTarget(target)) {
-        const { fields: me } = await singleton(target, meView);
-        const own = me.get(2)?.value;
-        if (own?.kind !== "bool" || own.value) {
-          throw new Error("Target absence unconfirmed");
-        }
-      }
-      return match;
-    },
-    async leave(_space, id) {
-      const accessible = await canOpenTarget(target);
-      const outcome = await sendStep(
-        target,
-        id,
-        spaceVerbs.leave,
-        spaceArguments(new Map()),
-      );
-      if (outcome.kind === "committed") return;
-      // CALL-21 withholds the receipt after self-removal on a private target.
-      if (
-        !accessible && outcome.kind === "rejected" &&
-        outcome.reason.class === "not-found"
-      ) return;
-      throw new Error("Leave step unconfirmed");
-    },
-    async removeSpace(id, { membershipRowId, spaceId }) {
-      // CRAB event fields in compiler order: membership row reference, space ID.
-      const writer = new FrameWriter("payload");
-      writer.u32(2);
-      writer.u32(0);
-      writer.u8(10);
-      writer.u32(spacesRelation);
-      writer.bytes(Uint8Array.fromHex(membershipRowId));
-      writer.u32(1);
-      writer.u8(4);
-      writer.text(spaceId);
-      const outcome = await sendStep(
-        home,
-        id,
-        removeHandler,
-        writer.finish(),
-        planHash,
-      );
-      if (outcome.kind !== "committed") {
-        throw new Error("Leave step unconfirmed");
-      }
-    },
-  }, spaceId);
+}
+
+/** Begins a new leave for the exact entry visible in the directory. */
+export async function leaveRowSpace(
+  target: MembershipTarget,
+  directory: PersonalDirectory,
+) {
+  checkTarget(directory, target);
+  const saved = (await directory.spaces()).find((s) => s.did === target.did);
+  if (!saved) {
+    if (await target.me()) throw new Error("Target absence unconfirmed");
+    return;
+  }
+  const id = await directory.leave(
+    target.did,
+    target.instance,
+    saved.membershipId,
+  );
+  return resumeRun(directory, target, id);
+}
+
+/** Starts redemption, or records a membership already granted by creation. */
+export async function joinRowSpace(
+  target: MembershipTarget,
+  directory: PersonalDirectory,
+  invitationId = "",
+  secret?: Bytes,
+) {
+  checkTarget(directory, target);
+  if (invitationId) {
+    const pending = (await directory.pending()).find((run) =>
+      run.kind === "join" && run.did === target.did &&
+      run.instance === target.instance && run.invitationId === invitationId &&
+      run.needsSecret === !!secret
+    );
+    if (pending) return resumeRun(directory, target, pending.id, secret);
+  }
+  const id = await directory.join(
+    target.did,
+    target.instance,
+    invitationId,
+    !!secret,
+  );
+  return driveRun(directory, target, id, true, secret);
+}
+
+/** The acceptance gesture itself writes the join run in the personal space. */
+export async function acceptRowOffer(
+  target: MembershipTarget,
+  directory: PersonalDirectory,
+  delivery: string,
+) {
+  checkTarget(directory, target);
+  const id = await directory.accept(delivery);
+  return driveRun(directory, target, id, true);
 }

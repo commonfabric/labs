@@ -1,11 +1,11 @@
 /** A single-use invitation whose fragment never enters the event journal. */
 
-import { deriveProtocolEventId } from "@commonfabric/pattern-language/home-steps";
 import { parseAddressStrict } from "@commonfabric/row-client/address";
 import type { Bytes } from "@commonfabric/row-client/protocol";
 
 type Invitation = {
   address: string;
+  instance?: string;
   arguments: { invitationId: string; secret: Bytes };
 };
 
@@ -32,10 +32,8 @@ export interface InvitationClient {
   /** Reads the terms without spending a use. */
   preview(request: Invitation & { view: "invitation" }): Promise<Preview>;
 
-  /** Resolves after redemption or redelivery of its original outcome. */
-  redeem(
-    request: Invitation & { verb: "redeem"; clientEventId: string },
-  ): Promise<void>;
+  /** Starts a durable run and resolves after the directory records membership. */
+  join(request: Invitation): Promise<void>;
 }
 
 /** Keeps only decoded bytes alive between explicit user actions. */
@@ -44,13 +42,18 @@ function invitation(
   invitationId: string,
   secret: Bytes,
   client: InvitationClient,
+  instance?: string,
 ) {
   let active = true;
   let busy = false;
   function begin() {
     if (!active || busy) throw new Error("Invitation unavailable");
     busy = true;
-    return { address, arguments: { invitationId, secret } };
+    return {
+      address,
+      ...(instance ? { instance } : {}),
+      arguments: { invitationId, secret },
+    };
   }
   function cancel() {
     active = false;
@@ -72,14 +75,7 @@ function invitation(
     async join() {
       const request = begin();
       try {
-        await client.redeem({
-          verb: "redeem",
-          clientEventId: deriveProtocolEventId(
-            Uint8Array.fromHex(invitationId),
-            "redeem",
-          ).toHex(),
-          ...request,
-        });
+        await client.join(request);
       } catch {
         throw new Error("Invitation unavailable");
       } finally {
@@ -91,14 +87,15 @@ function invitation(
 
 /**
  * Consumes a row join URL synchronously before boot. The query contains only
- * the address of `~space` and a lowercase invitation ID. The fragment is the
+ * the address of `~space`, its optional public route and the invitation ID. The fragment is the
  * unpadded base64url secret. A failed history replacement stops startup.
  */
 export function consumeRowJoin(
   client: InvitationClient,
   page: Pick<Window, "location" | "history" | "top" | "self"> = globalThis,
+  initialUrl = page.location.href,
 ) {
-  const url = new URL(page.location.href);
+  const url = new URL(initialUrl);
   if (url.pathname !== "/row/join" && !url.pathname.startsWith("/row/join/")) {
     return;
   }
@@ -106,10 +103,13 @@ export function consumeRowJoin(
   page.history.replaceState(null, "", new URL("/row/join", url).href);
   const address = url.searchParams.get("address");
   const id = url.searchParams.get("invite");
+  const instance = url.searchParams.get("instance");
   if (
     url.pathname !== "/row/join" || page.top !== page.self || !address || !id ||
     !/^[0-9a-f]{32}$/.test(id) ||
-    url.searchParams.size !== 2 || !/^[A-Za-z0-9_-]+$/.test(fragment)
+    (instance !== null && !/^[0-9a-f]{64}$/.test(instance)) ||
+    url.searchParams.size !== (instance ? 3 : 2) ||
+    !/^[A-Za-z0-9_-]+$/.test(fragment)
   ) throw new Error("Invalid invitation");
   const target = parseAddressStrict(address);
   if (target.entity?.kind !== "spaceInstance" || target.tokens.length) {
@@ -123,12 +123,12 @@ export function consumeRowJoin(
     secret.fill(0);
     throw new Error("Invalid invitation");
   }
-  return invitation(address, id, secret, client);
+  return invitation(address, id, secret, client, instance ?? undefined);
 }
 
 /** Opens a join page before any ordinary shell startup or session activity. */
-export function mountJoinPage(client: InvitationClient) {
-  const link = consumeRowJoin(client);
+export function mountJoinPage(client: InvitationClient, initialUrl?: string) {
+  const link = consumeRowJoin(client, globalThis, initialUrl);
   if (!link) return false;
   const heading = document.createElement("h1");
   heading.textContent = "Join a space";

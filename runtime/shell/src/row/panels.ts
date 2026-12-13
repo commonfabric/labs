@@ -1,0 +1,333 @@
+/** Routes canonical locations to the authenticated directory and space views. */
+
+import {
+  type DeviceConnection,
+  type DeviceIdentity,
+  didFromDigest,
+  newSpace,
+  type RowDriver,
+  type RowSession,
+  spaceDigest,
+} from "@commonfabric/lib-shell/row";
+import { parseAddressStrict } from "@commonfabric/row-client/address";
+import {
+  type Described,
+  type EventOutcome,
+  type ResultValue,
+  spaceArguments,
+  spaceVerbs,
+} from "@commonfabric/row-client/protocol";
+
+import { action, element } from "./controls.ts";
+import {
+  HistoryScrubberController,
+  mountHistoryScrubber,
+  projectedHistoryView,
+} from "./history-scrubber.ts";
+import {
+  acceptRowOffer,
+  joinRowSpace,
+  leaveRowSpace,
+  resumeRun,
+} from "./leave.ts";
+import { type RowLocation, rowLocation } from "./location.ts";
+import { committed, membersPanel } from "./members.ts";
+import { membershipTarget, openDirectory } from "./membership.ts";
+import { projectedRows } from "./projected-rows.ts";
+
+/** Connects each space under the same device and deployment. */
+export type Connect = (did: string) => Promise<DeviceConnection>;
+
+/** Rejects cross-deployment addresses before sending anything to this socket. */
+export function localSpace(address: string) {
+  const parsed = parseAddressStrict(address);
+  if (!parsed.space || !address.startsWith("cf://" + location.host + "/")) {
+    throw new Error("Open this address on its own deployment.");
+  }
+  return parsed.space;
+}
+
+/** Resolves the permanent instance without creating a space or a root. */
+export async function directoryFor(
+  connect: Connect,
+  principal: string,
+  did = principal,
+) {
+  const { driver } = await connect(did);
+  const result = await driver.resolve(`cf://${location.host}/${did}/~root`);
+  if (
+    result.kind !== "found" || result.target.kind !== "instance" ||
+    result.space !== spaceDigest(did)
+  ) {
+    throw new Error(
+      result.kind === "unavailable"
+        ? "Directory unavailable"
+        : "Personal directory not installed",
+    );
+  }
+  return openDirectory(driver, principal, result.entity);
+}
+
+/** Displays released exports and upgrades by saving an earlier source against the current head. */
+function inspect(
+  panel: HTMLElement,
+  driver: RowDriver,
+  description: Described,
+) {
+  panel.append(element("h2", "Inspector"), element("p", description.planHash));
+  for (const item of description.exports) {
+    const line = element("details");
+    line.append(
+      element("summary", item.kind + " · " + item.name),
+      element("pre", JSON.stringify(item, null, 2)),
+    );
+    panel.append(line);
+  }
+  action(panel, "Show source history", async () => {
+    const { result } = await driver.source(description.planHash);
+    if (result.kind !== "found") throw new Error("Source unavailable");
+    panel.append(
+      element(
+        "pre",
+        new TextDecoder().decode(result.modules.get(result.entry)),
+      ),
+    );
+    for (const version of result.history ?? []) {
+      if (version.planHash === description.planHash) continue;
+      action(panel, "Restore source " + version.planHash, async () => {
+        const old = (await driver.source(version.planHash)).result;
+        if (old.kind !== "found" || old.bundleHash !== version.bundleHash) {
+          throw new Error("Source unavailable");
+        }
+        const saved = await driver.save(
+          { entry: old.entry, modules: old.modules, lock: result.lock },
+          "update",
+          description.planHash,
+        );
+        if (
+          saved.result.kind !== "accepted" ||
+          saved.result.outcome.kind !== "committed"
+        ) throw new Error("Upgrade refused");
+        location.reload();
+      });
+    }
+  });
+}
+
+/** Offers to instantiate an installed lineage only to owners of an empty space. */
+async function empty(panel: HTMLElement, driver: RowDriver, instance: string) {
+  panel.append(element("h2", "This space is empty"));
+  const api = await driver.describe(instance);
+  if (!api.exports.some((e) => e.name === "lineages")) return;
+  const rows = await driver.read(8, { instance }, api);
+  for (const edit of rows.edits) {
+    if (edit.kind !== "update") continue;
+    const lineage = edit.fields.get(1)?.value;
+    if (lineage?.kind !== "bytes") continue;
+    action(panel, "Set root " + lineage.value.toHex(), async () => {
+      const args = spaceArguments(
+        new Map<number, ResultValue>([
+          [1, lineage],
+          [2, { kind: "record", fields: new Map() }],
+          [3, { kind: "bool", value: true }],
+        ]),
+      );
+      committed(await driver.call(spaceVerbs.instantiate, args, { instance }));
+      location.reload();
+    });
+  }
+}
+
+/** Mounts a fresh subscription, reusing the same event journal across reconnects. */
+export async function displayPanels(
+  state: RowLocation,
+  device: DeviceIdentity,
+  session: RowSession,
+  connect: Connect,
+) {
+  const principal = device.principal;
+  const did = localSpace(state.address);
+  const root = (space: string) => `cf://${location.host}/${space}/~root`;
+  const url = (address: string, panel?: RowLocation["panel"]) =>
+    rowLocation(new URL(location.href), { address, panel, embed: state.embed })
+      .href;
+  const nav = element("nav"), app = element("main"), sidebar = element("aside");
+  const page = element("div");
+  page.style.cssText =
+    "max-width:64rem;margin:auto;padding:2rem;overflow-wrap:anywhere;font:16px/1.6 system-ui";
+  nav.style.cssText = "display:flex;gap:1rem;flex-wrap:wrap";
+  const link = (label: string, href: string) => {
+    const anchor = element("a", label);
+    anchor.href = href;
+    return anchor;
+  };
+  nav.append(link("Space", url(root(did))));
+  for (const panel of ["members", "history", "inspector"] as const) {
+    nav.append(
+      link(panel[0].toUpperCase() + panel.slice(1), url(root(did), panel)),
+    );
+  }
+  page.append(nav, sidebar, app);
+  document.body.replaceChildren(page);
+  const directory = (owner = principal) =>
+    directoryFor(connect, principal, owner);
+  const target = async (space: string, instance: string) =>
+    membershipTarget(
+      (await connect(space)).driver,
+      principal,
+      location.host,
+      space,
+      instance,
+    );
+  const connection = await connect(did);
+  const { driver } = connection;
+  const create = async () => {
+    const genesis = newSpace(principal);
+    const reply = await connection.exchange({
+      kind: "create",
+      requestId: connection.nextRequest(),
+      genesis,
+    });
+    if (reply.kind !== "created" || reply.result.kind !== "created") {
+      throw new Error("Creation refused");
+    }
+    const space = didFromDigest(Uint8Array.fromHex(genesis.space));
+    const href = url(root(space));
+    sidebar.append(link("Open new space", href));
+    await joinRowSpace(
+      await target(space, reply.result.spaceInstance),
+      await directory(),
+    );
+    location.assign(href);
+  };
+  sidebar.append(
+    element("h2", "My Spaces"),
+    link("Personal space", url(root(principal))),
+    " ",
+  );
+  action(sidebar, "Create a space", create);
+  try {
+    const personal = await directory();
+    for (const run of await personal.pending()) {
+      try {
+        const status = await resumeRun(
+          personal,
+          await target(run.did, run.instance),
+          run.id,
+        );
+        if (status === "needs-secret") {
+          sidebar.append(
+            element(
+              "p",
+              "Join pending. Reopen the original invitation link for " +
+                run.did,
+            ),
+          );
+        }
+      } catch (error) {
+        sidebar.append(element("p", run.kind + " pending · " + String(error)));
+      }
+    }
+    for (const space of await personal.spaces()) {
+      const line = element("p");
+      line.append(
+        link(space.name || space.did, url(root(space.did))),
+        " · " + space.role + " ",
+      );
+      action(line, "Leave", async () => {
+        const instance = await (await connect(space.did)).driver
+          .spaceInstance();
+        await leaveRowSpace(await target(space.did, instance), personal);
+        location.assign(url(root(principal)));
+      });
+      sidebar.append(line);
+    }
+    for (const offer of await personal.offers()) {
+      const line = element("p", offer.note + " · " + offer.did + " ");
+      action(line, "Accept invitation", async () => {
+        await acceptRowOffer(
+          await target(offer.did, offer.instance),
+          personal,
+          offer.delivery,
+        );
+        location.assign(url(root(offer.did)));
+      });
+      action(line, "Dismiss", async () => {
+        await personal.dismiss(offer.delivery);
+        line.remove();
+      });
+      sidebar.append(line);
+    }
+  } catch (error) {
+    sidebar.append(element("p", String(error)));
+  }
+
+  if (state.panel === "members") {
+    await membersPanel(app, device, connection, did, directory);
+    return;
+  }
+  const address = parseAddressStrict(state.address).entity
+    ? state.address
+    : root(did);
+  const result = await driver.resolve(address);
+  if (result.kind === "unavailable") throw new Error("Server unavailable");
+  if (result.kind === "notFound") {
+    const reserved = await driver.resolve(
+      root(did).replace(/~root$/, "~space"),
+    );
+    if (reserved.kind === "unavailable") throw new Error("Server unavailable");
+    if (reserved.kind === "found" && address === root(did)) {
+      await empty(app, driver, reserved.entity);
+    } else app.append(element("h2", "Address not found"));
+    return;
+  }
+  const instance = result.entity;
+  const description = await driver.describe(instance);
+  if (state.panel === "inspector") {
+    inspect(app, driver, description);
+    return;
+  }
+  const designation = result.target;
+  const view = description.exports.find((e) =>
+    designation.kind === "export"
+      ? e.id === designation.export && e.kind === designation.what
+      : e.kind === "view"
+  );
+  if (!view || view.kind === "verb") {
+    inspect(app, driver, description);
+    return;
+  }
+  const projection = projectedHistoryView(driver, {
+    instance,
+    view: view.id,
+    subId: 1,
+  }, projectedRows(app));
+  if (state.panel === "history") {
+    const toolbar = element("header");
+    app.before(toolbar);
+    const controller = new HistoryScrubberController(driver, projection);
+    await mountHistoryScrubber(toolbar, controller);
+    return;
+  }
+  await projection.show(undefined, async (handler, args, binding) => {
+    const event = driver.event(handler, args, undefined, binding);
+    const receipt = Promise.withResolvers<EventOutcome>();
+    const stop = driver.onFrame((frame) => {
+      const outcome = frame.outcomes.find((o) =>
+        o.clientEventId === event.clientEventId
+      );
+      if (outcome && outcome.kind !== "busy") receipt.resolve(outcome);
+    });
+    try {
+      session.submit(
+        event,
+        description.exports.find((e) => e.kind === "verb" && e.id === handler)
+          ?.name ?? "Action",
+      );
+      return await receipt.promise;
+    } finally {
+      stop();
+    }
+  }, () => {});
+  globalThis.addEventListener("pagehide", projection.close, { once: true });
+}

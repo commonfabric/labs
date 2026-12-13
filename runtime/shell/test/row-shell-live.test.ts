@@ -19,6 +19,7 @@ import {
   type EventMessage,
   type EventOutcome,
   genesisSigningBytes,
+  inviteArguments,
   outcomeQuery,
   type ResultValue,
   spaceArguments,
@@ -46,12 +47,24 @@ import {
   SigningKey,
 } from "../../row-client/src/identity/mod.ts";
 import {
+  acceptRowOffer,
   bootRowShell,
   type InvitationClient,
+  joinRowSpace,
   leaveRowSpace,
+  membershipTarget,
+  ownEntry,
+  personalDirectory,
+  resumeRun,
+  singleton,
 } from "../src/row/mod.ts";
 import { installGlobals } from "./browser-globals.ts";
-import { invite, publishFiles, withDirectory } from "./row-shell-directory.ts";
+import {
+  checkSender,
+  invite,
+  publishFiles,
+  withDirectory,
+} from "./row-shell-directory.ts";
 import {
   connect,
   type Deployment,
@@ -119,7 +132,7 @@ async function link(disk: ReturnType<typeof storage>, seed: Bytes) {
 async function joinPage(
   url: URL,
   disk: ReturnType<typeof storage>,
-  redeem: InvitationClient["redeem"],
+  redeem: InvitationClient["join"],
 ) {
   type Button = {
     textContent: string;
@@ -172,7 +185,7 @@ async function joinPage(
         requests.push("preview");
         throw new Error("Unexpected preview");
       },
-      async redeem(request) {
+      async join(request) {
         calls++;
         try {
           await redeem(request);
@@ -400,7 +413,11 @@ async function directory(
     configData = {
       space,
       database: join(dir, "store.sqlite"),
-      plans: [plan],
+      plans: [
+        plan,
+        ...JSON.parse(await Deno.readTextFile(join(dir, "manifest.json"))).links
+          .map((link: { plan: string }) => join(dir, link.plan)),
+      ],
       pattern_owners: { [space]: principal },
       bootstrap: {
         inputs: ["input", "state"].map(
@@ -420,7 +437,11 @@ async function directory(
   } else {
     await Deno.writeTextFile(
       join(dir, "creation.json"),
-      JSON.stringify({ creators: { [owner]: 1 } }),
+      JSON.stringify({
+        creators: { [owner]: 1 },
+        invitation_lifetime_ms: 120000,
+        invitation_by_secret: true,
+      }),
     );
     configData = { plans_dir: dir, spaces: [] };
   }
@@ -509,29 +530,41 @@ async function write(
   return outcome;
 }
 
-/** Grants the device principal a personal entry or everyone read access. */
+/** Grants an entry or issues one reviewed invitation for the test room. */
 async function grant(
   socket: WebSocket,
   target: Instance,
   key: SigningKey,
   member?: string,
+  invitationId?: string,
+  secret?: Bytes,
 ) {
   const { space } = target;
-  const verbId = spaceVerbs.grant;
+  const verbId = invitationId ? spaceVerbs.invite : spaceVerbs.grant;
   socket.send(
     encodeSpaceMessage({ kind: "review", space, verbId, requestId: 2 }),
   );
   const challenge = decodeSpaceMessage(await receive(socket));
   if (challenge.kind !== "nonce") throw new Error("Missing grant review");
-  const args = spaceArguments(
-    new Map<number, ResultValue>([
-      [1, {
-        kind: "bytes",
-        value: member ? parseDid(member)! : new Uint8Array(),
-      }],
-      [2, { kind: "enum", value: member ? 2 : 1 }],
-    ]),
-  );
+  const args = invitationId
+    ? inviteArguments({
+      id: Uint8Array.fromHex(invitationId),
+      role: 2,
+      addressee: member ? parseDid(member)!.toHex() : undefined,
+      secret,
+      note: "Invitation",
+      uses: 1,
+      expiresAtMs: BigInt(Date.now() + 100000),
+    })
+    : spaceArguments(
+      new Map<number, ResultValue>([
+        [1, {
+          kind: "bytes",
+          value: member ? parseDid(member)! : new Uint8Array(),
+        }],
+        [2, { kind: "enum", value: member ? 2 : 1 }],
+      ]),
+    );
   const signed = spaceReviewSigningBytes({
     space,
     verbId,
@@ -563,35 +596,6 @@ async function installation(
     instance: info.instances[0].instanceId,
     planHash: info.instances[0].planHash,
   };
-}
-
-/** Records identical metadata for every join to isolate the occurrence ID. */
-async function record(socket: WebSocket, home: Installed, space: string) {
-  socket.send(encodeMessage({
-    kind: "subscribe",
-    requestId: 1,
-    subId: 1,
-    ...home,
-    view: 1780424312,
-    once: true,
-    parameters: new Uint8Array(),
-    window: { count: 1, cursor: new Uint8Array() },
-    includeChanges: false,
-    heldPlanHashes: [],
-  }));
-  expect(decodeServerMessage(await receive(socket)).kind).toBe("first");
-  const args = spaceArguments(
-    new Map<number, ResultValue>(
-      ["writer", "room", space, "Room"].map((
-        value,
-        i,
-      ) => [i, { kind: "text", value }]),
-    ),
-  );
-  const result = await write(socket, home, 15699518, args);
-  expect(result.minted).toHaveLength(1);
-  const subject = Uint8Array.fromHex(space + result.minted[0].id);
-  return deriveProtocolEventId(subject, "leave").toHex();
 }
 
 /** Links a new key and retains only the device and its public identifier. */
@@ -661,44 +665,112 @@ async function checkOutsider(
   expect(await probe(target.space)).toEqual(await probe("00".repeat(32)));
 }
 
-/** Opens independent signed sessions and observes the target reply on the wire. */
-async function attempt(
-  targetServer: Deployment,
-  homeServer: Deployment,
-  target: Instance,
-  home: Instance,
+/** The single-space engine addresses handlers directly. The directory uses verbs. */
+async function openPersonal(
+  d: Deployment,
+  home: Installed,
   device: DeviceIdentity,
-  interrupt = false,
+  lock: {
+    handlers: { active: Record<string, number> };
+    views: { active: Record<string, number> };
+  },
 ) {
-  const principal = device.principal;
-  await using destination = await connect(targetServer);
-  expect(await open(destination.socket, targetServer.identity, device))
-    .toMatchObject({ kind: "welcome", principal });
-  await using directory = await connect(homeServer);
-  expect(await open(directory.socket, homeServer.identity, device))
-    .toMatchObject({ kind: "welcome", principal });
-  const outcomes: EventOutcome[] = [];
-  destination.socket.addEventListener("message", ({ data }) => {
-    const reply = decodeServerMessage(new Uint8Array(data));
-    if (reply.kind === "frame") {
-      for (const outcome of reply.outcomes) outcomes.push(outcome);
-      if (interrupt) directory.socket.close();
-    }
-  });
-  const leave = () =>
-    leaveRowSpace({ ...target, principal, socket: destination.socket }, {
-      ...home,
-      principal,
-      socket: directory.socket,
+  const connection = await connect(d);
+  try {
+    const { socket } = connection;
+    expect(await open(socket, d.identity, device)).toMatchObject({
+      kind: "welcome",
+      principal: device.principal,
     });
-  if (interrupt) await expect(leave()).rejects.toThrow("Session closed");
-  else {
-    await leave();
-    // A completed cleanup must make another leave a no-op.
-    await leave();
+    const driver = device.driver(
+      socket,
+      didFromDigest(Uint8Array.fromHex(home.space)),
+    );
+    const instance = home.instance;
+    const view = lock.views.active["entry#Home.spaces"];
+    const first = await driver.subscribe(1, undefined, { instance, view });
+    expect(first.kind).toBe("first");
+    const description = await driver.describe(instance);
+    driver.unsubscribe(1);
+    const personal = personalDirectory({
+      principal: device.principal,
+      description,
+      read: (view, key) =>
+        driver.read(view, { instance, projection: [key] }, description),
+      invoke(name, args, id) {
+        const handler = lock.handlers.active["model.ts#" + name];
+        return driver.invoke(
+          driver.event(handler, args, id, {
+            instance,
+            planHash: home.planHash,
+          }),
+        );
+      },
+    });
+    return { ...connection, personal };
+  } catch (error) {
+    await connection[Symbol.asyncDispose]();
+    throw error;
   }
-  expect(outcomes).toHaveLength(1);
-  return outcomes[0];
+}
+
+/** Reads the real role and own-entry flag. Supply the SPACE-9 column in the
+ * fixture for deployments whose `me` schema contains only those two fields. */
+async function openTarget(
+  d: Deployment,
+  target: Instance,
+  device: DeviceIdentity,
+  membershipId: string,
+) {
+  const connection = await connect(d);
+  const { socket } = connection;
+  const principal = device.principal;
+  expect(await open(socket, d.identity, device)).toMatchObject({
+    kind: "welcome",
+    principal,
+  });
+  const did = didFromDigest(Uint8Array.fromHex(target.space));
+  const driver = device.driver(socket, did);
+  const authority = new URL(d.url).host;
+  const room = membershipTarget(
+    driver,
+    principal,
+    authority,
+    did,
+    target.instance,
+  );
+  const outcomes: EventOutcome[] = [];
+  return {
+    ...connection,
+    outcomes,
+    room: {
+      ...room,
+      async me() {
+        const found = await driver.resolve(`cf://${authority}/${did}/~space`);
+        if (found.kind === "notFound") return;
+        if (found.kind !== "found" || found.entity !== target.instance) {
+          throw new Error("Target instance unconfirmed");
+        }
+        const fields = new Map(
+          singleton(await driver.read(1, { instance: target.instance })),
+        );
+        const own = fields.get(2);
+        if (own?.value?.kind === "bool" && own.value.value && !fields.has(3)) {
+          expect(() => ownEntry(fields)).toThrow("membership identifier");
+          fields.set(3, {
+            ...own,
+            value: { kind: "bytes", value: Uint8Array.fromHex(membershipId) },
+          });
+        }
+        return ownEntry(fields);
+      },
+      async send(handler: number, args: Bytes, id: string) {
+        const outcome = await room.send(handler, args, id);
+        outcomes.push(outcome);
+        return outcome;
+      },
+    },
+  };
 }
 
 describe("row-shell-live", () => {
@@ -731,15 +803,13 @@ describe("row-shell-live", () => {
         { outsider: outsider.did },
       );
       const entry = new URL(
-        "../../../patterns-row/system/home-protocols/",
+        "../../../patterns-row/system/home/",
         import.meta.url,
       );
       const out = join(dir, "personal");
       await run(join(build, "debug", "commonfabric-compiler"), [
         "--compile",
         fromFileUrl(new URL("main.tsx", entry)),
-        "--check-lock",
-        fromFileUrl(new URL("root.lock", entry)),
         "--out-dir",
         out,
       ]);
@@ -751,10 +821,20 @@ describe("row-shell-live", () => {
       );
       const both = (visit: (a: Deployment, b: Deployment) => Promise<void>) =>
         room(server, (a) => personal(server, (b) => visit(a, b)));
+      const lock = JSON.parse(await Deno.readTextFile(join(out, "root.lock")));
+      expect(await checkSender(out)).toBe(
+        lock.handlers.active["model.ts#offer"],
+      );
+      expect(lock.exports.active["output:entry#Home.verbRoles"])
+        .toBeUndefined();
       let target: Instance;
       let home: Installed;
       let first: EventOutcome;
       let firstDelegate: string;
+      let firstRun: string;
+      const old = "ab".repeat(16);
+      const next = "cd".repeat(16);
+      const token = crypto.getRandomValues(new Uint8Array(32));
       await both(async (a, b) => {
         await using admin = await connect(a);
         await authenticateSocket(admin.socket, {
@@ -770,18 +850,66 @@ describe("row-shell-live", () => {
         if (access === "everyone") await grant(admin.socket, target, owner);
         await grant(admin.socket, target, owner, principal.did);
         home = await installation(b, welcome.token);
-        const expected = await record(user.socket, home, target.space);
         const { device, delegate } = await newDevice(seed);
         firstDelegate = delegate;
-        const wrong = { ...target, instance: "00".repeat(32) };
-        await expect(attempt(a, b, wrong, home, device)).rejects.toThrow(
+        await using session = await openPersonal(b, home, device, lock);
+        const { personal } = session;
+        await using remote = await openTarget(a, target, device, old);
+        const { room } = remote;
+        await joinRowSpace(room, personal);
+        expect(await personal.spaces()).toEqual([{
+          did: room.did,
+          name: "",
+          role: "writer",
+          membershipId: old,
+        }]);
+        await using wrong = await openTarget(
+          a,
+          { ...target, instance: "00".repeat(32) },
+          device,
+          old,
+        );
+        await expect(wrong.room.me()).rejects.toThrow(
           "Target instance unconfirmed",
         );
-        first = await attempt(a, b, target, home, device, true);
-        expect(first).toMatchObject({
-          kind: "committed",
-          clientEventId: expected,
-        });
+        await expect(leaveRowSpace({
+          ...room,
+          async send(handler, args, id) {
+            const receipt = await room.send(handler, args, id);
+            session.socket.close();
+            return receipt;
+          },
+        }, personal)).rejects.toThrow();
+        expect(remote.outcomes).toHaveLength(1);
+        first = remote.outcomes[0];
+        expect(first.kind).toBe("committed");
+        await using inspect = await openPersonal(b, home, device, lock);
+        await grant(
+          admin.socket,
+          target,
+          owner,
+          principal.did,
+          "56".repeat(16),
+        );
+        await grant(
+          admin.socket,
+          target,
+          owner,
+          undefined,
+          "78".repeat(16),
+          token,
+        );
+        await inspect.personal.offer(
+          room.did,
+          room.instance,
+          "56".repeat(16),
+          "Invitation",
+        );
+        const [pending] = await inspect.personal.pending();
+        firstRun = pending.id;
+        expect(first.clientEventId).toBe(
+          deriveProtocolEventId(Uint8Array.fromHex(firstRun), "leave").toHex(),
+        );
       });
       await both(async (a, b) => {
         const { device, delegate } = await newDevice(seed);
@@ -789,38 +917,110 @@ describe("row-shell-live", () => {
         if (access === "private") {
           await checkOutsider(a, outsider, target, first.clientEventId);
         }
-        const retry = await attempt(a, b, target, home, device);
+        await using session = await openPersonal(b, home, device, lock);
+        const { personal } = session;
+        await using remote = await openTarget(a, target, device, next);
+        const { room } = remote;
+        expect(await room.me()).toBeUndefined();
         if (access === "private") {
-          expect(retry).toEqual({
-            kind: "rejected",
-            clientEventId: first.clientEventId,
-            reason: { class: "not-found" },
-          });
-        } else {
-          expect(retry).toEqual(first);
+          await resumeRun(personal, room, firstRun);
+          expect(await personal.spaces()).toEqual([]);
         }
-        await using admin = await connect(a);
-        await authenticateSocket(admin.socket, {
-          key: owner,
-          identity: a.identity,
-        });
-        await using user = await connect(b);
-        await authenticateSocket(user.socket, {
-          key: principal,
-          identity: b.identity,
-        });
-        await grant(admin.socket, target, owner, principal.did);
-        // The prior cleanup left Home empty. The new grant is already live.
-        await expect(attempt(a, b, target, home, device)).rejects.toThrow(
-          "Target absence unconfirmed",
+        const [delivery] = await personal.offers();
+        expect(delivery).toMatchObject({ note: "Invitation", did: room.did });
+        await expect(acceptRowOffer(
+          {
+            ...room,
+            async send(handler, args, id) {
+              expect((await room.send(handler, args, id)).kind).toBe(
+                "committed",
+              );
+              throw new Error("Interrupted after redeem");
+            },
+          },
+          personal,
+          delivery.delivery,
+        )).rejects.toThrow("Interrupted after redeem");
+        const accepted = (await personal.pending()).find((r) =>
+          r.kind === "join"
+        )!;
+        expect(remote.outcomes[0].clientEventId).toBe(
+          deriveProtocolEventId(Uint8Array.fromHex(accepted.id), "redeem")
+            .toHex(),
         );
-        const expected = await record(user.socket, home, target.space);
-        const next = await attempt(a, b, target, home, device);
-        expect(next).toMatchObject({
-          kind: "committed",
-          clientEventId: expected,
-        });
-        expect(next.clientEventId).not.toBe(first.clientEventId);
+        const third = await newDevice(seed);
+        await using secondSession = await openPersonal(
+          b,
+          home,
+          third.device,
+          lock,
+        );
+        await using secondTarget = await openTarget(
+          a,
+          target,
+          third.device,
+          next,
+        );
+        await resumeRun(secondSession.personal, secondTarget.room, accepted.id);
+        expect(secondTarget.outcomes).toEqual([]);
+        expect(await personal.offers()).toEqual([]);
+        // The first leave can arrive after the second membership.
+        await resumeRun(personal, room, firstRun);
+        expect(remote.outcomes).toHaveLength(1);
+        expect((await personal.spaces()).map((r) => r.membershipId)).toEqual([
+          next,
+        ]);
+        await expect(leaveRowSpace({
+          ...room,
+          async send(handler, args, id) {
+            expect((await room.send(handler, args, id)).kind).toBe("committed");
+            throw new Error("Interrupted after leave");
+          },
+        }, personal)).rejects.toThrow("Interrupted after leave");
+        const [last] = await secondSession.personal.pending();
+        expect(last.id).not.toBe(firstRun);
+        await resumeRun(secondSession.personal, secondTarget.room, last.id);
+        await leaveRowSpace(room, personal);
+        expect(remote.outcomes).toHaveLength(2);
+        expect(remote.outcomes[1].clientEventId).not.toBe(first.clientEventId);
+        expect(remote.outcomes[1].clientEventId).toBe(
+          deriveProtocolEventId(Uint8Array.fromHex(last.id), "leave").toHex(),
+        );
+        expect(await room.me()).toBeUndefined();
+        expect(await personal.spaces()).toEqual([]);
+        expect(await personal.pending()).toEqual([]);
+        const open = await personal.join(
+          room.did,
+          room.instance,
+          "78".repeat(16),
+          true,
+        );
+        expect(await resumeRun(secondSession.personal, secondTarget.room, open))
+          .toBe("needs-secret");
+        expect((await personal.pending()).map((r) => r.id)).toEqual([open]);
+        await using fresh = await openTarget(
+          a,
+          target,
+          third.device,
+          "ef".repeat(16),
+        );
+        await joinRowSpace(
+          fresh.room,
+          secondSession.personal,
+          "78".repeat(16),
+          token,
+        );
+        expect(fresh.outcomes).toHaveLength(1);
+        expect(fresh.outcomes[0].clientEventId).toBe(
+          deriveProtocolEventId(Uint8Array.fromHex(open), "redeem").toHex(),
+        );
+        expect(fresh.outcomes[0].clientEventId).not.toBe(
+          remote.outcomes[0].clientEventId,
+        );
+        expect(await personal.pending()).toEqual([]);
+        expect((await personal.spaces()).map((r) => r.membershipId)).toEqual([
+          "ef".repeat(16),
+        ]);
       });
     } finally {
       await Deno.remove(dir, { recursive: true });
@@ -846,7 +1046,7 @@ describe("row-shell-live", () => {
       await joinPage(url, disk, async (request) => {
         const { space } = parseAddressStrict(request.address);
         if (!space) throw new Error("Missing invitation space");
-        expect(request.verb).toBe("redeem");
+
         const { secret } = request.arguments;
         consumed = secret;
         await using guest = await connect(deployment);
@@ -871,7 +1071,7 @@ describe("row-shell-live", () => {
         const root = await resolveRoot(socket, target);
         expect((await baseline(socket, root, 1)).counts).toEqual([]);
       });
-      expect(consumed).toEqual(new Uint8Array(64));
+      expect(consumed).toEqual(new Uint8Array(32));
       if (!target) throw new Error("Missing redeemed target");
       await reload(deployment, disk, target, manifest);
       expect(disk.writes.join("")).not.toContain(url.hash.slice(1));

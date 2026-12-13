@@ -1,0 +1,349 @@
+/** Browser entry for canonical row addresses and fragment-only invitations. */
+
+import {
+  connectDevice,
+  type Deployment,
+  type DeviceConnection,
+  DeviceIdentity,
+  readKeyFile,
+  type RecordStatement,
+  type RowSession,
+  spaceDigest,
+  verifiedBuild,
+} from "@commonfabric/lib-shell/row";
+import {
+  type Bytes,
+  type EndSession,
+  spaceArguments,
+} from "@commonfabric/row-client/protocol";
+
+import { action, element } from "./controls.ts";
+import { embeddingBuild } from "./embed-bridge.ts";
+import { joinRowSpace } from "./leave.ts";
+import { readLocation, rowLocation } from "./location.ts";
+import { committed, previewInvitation } from "./members.ts";
+import { membershipTarget } from "./membership.ts";
+import { directoryFor, displayPanels, localSpace } from "./panels.ts";
+import {
+  bootRowShell,
+  type Runtime,
+  startSession,
+} from "./update-controller.ts";
+
+// Embedding applications can serve the same verified inventory independently.
+export { embeddingBuild };
+
+/** Asks for a root only while issuing a device or host delegation. */
+function promptRoot() {
+  const result = Promise.withResolvers<File>();
+  const dialog = element("dialog");
+  const file = element("input");
+  file.type = "file";
+  file.setAttribute("aria-label", "Identity key file");
+  const cancel = element("button", "Cancel");
+  dialog.append(
+    element("h2", "Sign in on this device"),
+    element(
+      "p",
+      "Choose your identity key file. Only the new device key stays on this device.",
+    ),
+    file,
+    cancel,
+  );
+  document.body.append(dialog);
+  file.onchange = () => {
+    if (file.files?.[0]) result.resolve(file.files[0]);
+  };
+  dialog.oncancel = cancel.onclick = () =>
+    result.reject(new Error("Sign-in canceled"));
+  dialog.showModal();
+  return result.promise.then(readKeyFile).finally(() => dialog.remove());
+}
+
+/** Pins a same-origin deployment before sending a device proof. */
+async function deployment(): Promise<Deployment> {
+  const base = new URL(location.origin);
+  let identity = document.querySelector<HTMLMetaElement>("meta[name=server]")
+    ?.content;
+  if (!identity) {
+    const response = await fetch("/.well-known/cf-server", {
+      credentials: "omit",
+      redirect: "error",
+      cache: "no-store",
+    });
+    if (!response.ok) throw new Error("Server description unavailable");
+    identity = (await response.json()).identity;
+  }
+  if (!identity) throw new Error("Deployment identity unavailable");
+  spaceDigest(identity);
+  return { base, identity };
+}
+
+/** Handles terminal messages from every socket through the tab's one journal. */
+async function browserRuntime(
+  server: Deployment,
+  current?: ReturnType<typeof readLocation>,
+) {
+  let session: RowSession;
+  let primary: DeviceConnection;
+  let stopped = false;
+  let ending = false;
+  const connections = new Map<string, Promise<DeviceConnection>>();
+  const statementKey = "cf.row.delegation." + server.identity;
+  const remember: RecordStatement = (_verb, bytes) => {
+    localStorage.setItem(statementKey, bytes.toBase64());
+    return Promise.resolve();
+  };
+  // The deployment caps both kinds of delegation at its ten-second lease.
+  // Start that clock after the user has selected the file.
+  async function link() {
+    const root = await promptRoot();
+    return DeviceIdentity.link(
+      localStorage,
+      () => Promise.resolve(root),
+      BigInt(Date.now() + 10000),
+      remember,
+    );
+  }
+  const device = DeviceIdentity.restore(localStorage) ?? await link();
+  const principal = device.principal;
+  async function end(message: EndSession) {
+    if (ending || stopped) return;
+    ending = true;
+    try {
+      if (!await session.end(message)) {
+        document.body.replaceChildren(
+          element("p", "Session ended (" + message.reason + ")."),
+        );
+        if (current) {
+          action(document.body, "Reconnect", () => {
+            location.reload();
+            return Promise.resolve();
+          });
+        } else {
+          document.body.append(
+            element("p", "Reopen the invitation link to try again."),
+          );
+        }
+      }
+    } catch {
+      document.body.append(
+        element(
+          "p",
+          "Could not verify the replacement build. Your unconfirmed actions are still on this page.",
+        ),
+      );
+    }
+  }
+  function connect(did: string) {
+    if (stopped || ending) throw new Error("Session closed");
+    const cached = connections.get(did);
+    if (cached) return cached;
+    const pending = connectDevice(server, device, did, end).then(
+      (connection) => {
+        connection.socket.addEventListener(
+          "close",
+          () => connections.delete(did),
+          { once: true },
+        );
+        if (stopped) {
+          connection.socket.close();
+        }
+        return connection;
+      },
+    ).catch((error) => {
+      connections.delete(did);
+      throw error;
+    });
+    connections.set(did, pending);
+    return pending;
+  }
+  async function record(verb: Parameters<RecordStatement>[0], bytes: Bytes) {
+    const { driver } = await connect(principal);
+    const instance = await driver.spaceInstance();
+    const api = await driver.describe(instance);
+    const method = api.exports.find((e) =>
+      e.kind === "verb" && e.name === verb
+    );
+    if (!method) throw new Error("Deployment cannot record delegations");
+    committed(
+      await driver.call(
+        method.id,
+        spaceArguments(new Map([[1, { kind: "bytes", value: bytes }]])),
+        { instance },
+      ),
+    );
+  }
+  const origin = document.querySelector<HTMLMetaElement>(
+    "meta[name=embedding-origin]",
+  )?.content;
+  const runtime: Runtime = {
+    device,
+    deployment: server,
+    host: current?.embed && origin
+      ? {
+        origin,
+        expires: BigInt(Date.now() + 10000),
+        prompt: promptRoot,
+        record,
+      }
+      : undefined,
+    listen(active) {
+      session = active;
+      return () => {
+        stopped = true;
+        for (const connection of connections.values()) {
+          connection.then((c) => c.socket.close(), () => {});
+        }
+      };
+    },
+    peer: {
+      async connect() {
+        primary = await connect(
+          current ? localSpace(current.address) : principal,
+        );
+        primary.driver.onFrame((frame) => {
+          for (const outcome of frame.outcomes) session.settle(outcome);
+        });
+        primary.socket.addEventListener("close", () => {
+          if (!ending && !stopped && current) {
+            document.body.replaceChildren(
+              element("p", "Connection interrupted. Reconnecting…"),
+            );
+            session.boot().catch(report);
+          }
+        }, { once: true });
+      },
+      async subscribeFresh() {
+        if (!current) return;
+        await displayPanels(current, device, session, connect);
+        const statement = localStorage.getItem(statementKey);
+        if (statement) {
+          try {
+            await record("record-delegation", Uint8Array.fromBase64(statement));
+            localStorage.removeItem(statementKey);
+          } catch {
+            document.body.append(
+              element(
+                "p",
+                "Device linked. Recording the delegation is pending.",
+              ),
+            );
+          }
+        }
+      },
+      send(bytes) {
+        if (primary.socket.readyState !== WebSocket.OPEN) return false;
+        primary.socket.send(bytes);
+        return true;
+      },
+      discard() {
+        document.body.replaceChildren();
+      },
+      replace(build) {
+        const resume = current
+          ? location.href
+          : rowLocation(new URL(location.href), {
+            address: `cf://${location.host}/${principal}/~root`,
+            embed: false,
+          }).href;
+        history.replaceState(
+          {
+            ...history.state,
+            cfUpdate: build.manifest.identifier,
+          },
+          "",
+          resume,
+        );
+        location.reload();
+      },
+    },
+    display(state) {
+      if (state.address !== current?.address) location.reload();
+      else document.title = state.address;
+    },
+  };
+  return { runtime, connect, principal };
+}
+
+/** Preserves a pending-action dialog on a refused handshake. */
+function report(error: unknown) {
+  document.body.append(
+    element("p", error instanceof Error ? error.message : "Shell unavailable"),
+  );
+}
+
+/** Opens invitations lazily so the fragment is gone before any network request. */
+export async function startRowShell(initialUrl = location.href) {
+  let joining: ReturnType<typeof browserRuntime> | undefined;
+  async function invitation(address: string, route?: string) {
+    const did = localSpace(address);
+
+    joining ??= deployment().then((server) => browserRuntime(server)).then(
+      async (app) => {
+        await startSession(app.runtime);
+        return app;
+      },
+    );
+    const app = await joining;
+    const remote = await app.connect(did);
+    return {
+      ...app,
+      did,
+      instance: route ?? await remote.driver.spaceInstance(),
+      remote,
+    };
+  }
+  try {
+    if (history.state?.cfUpdate && !location.pathname.startsWith("/row/join")) {
+      const build = await verifiedBuild(await deployment());
+      history.replaceState({ cfTab: history.state.cfTab }, "");
+      const url = URL.createObjectURL(await build.file("main.js").blob());
+      try {
+        const module = await import(url);
+        if (typeof module.startRowShell === "function") {
+          await module.startRowShell(initialUrl);
+        }
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+      return;
+    }
+    return await bootRowShell({
+      async preview(
+        { address, instance: route, arguments: { secret, invitationId } },
+      ) {
+        const { remote, instance } = await invitation(address, route);
+        return previewInvitation(remote, instance, invitationId, secret);
+      },
+      async join(
+        { address, instance: route, arguments: { secret, invitationId } },
+      ) {
+        const { connect, principal, did, instance, remote } = await invitation(
+          address,
+          route,
+        );
+        const personal = await directoryFor(connect, principal);
+        const target = membershipTarget(
+          remote.driver,
+          principal,
+          location.host,
+          did,
+          instance,
+        );
+        await joinRowSpace(target, personal, invitationId, secret);
+        location.replace(rowLocation(new URL(location.href), {
+          address: address.replace(/~space$/, "~root"),
+          embed: false,
+        }));
+      },
+    }, async () => {
+      const state = readLocation(new URL(location.href));
+      const server = await deployment();
+      if (state.embed) await embeddingBuild(server);
+      return (await browserRuntime(server, state)).runtime;
+    }, initialUrl);
+  } catch (error) {
+    report(error);
+  }
+}

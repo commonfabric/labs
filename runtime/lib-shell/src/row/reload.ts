@@ -1,5 +1,6 @@
 /** Recovery of one tab's authenticated row session across build changes. */
 
+import { newestBuild, reloadForUpdate } from "@commonfabric/row-client";
 import type {
   Bytes,
   EndSession,
@@ -11,15 +12,16 @@ import type {
 } from "@commonfabric/row-client/protocol";
 
 import {
-  newestBuild,
-  reloadForUpdate,
-} from "../../../row-client/src/boot/reload.ts";
-import {
   PendingEvents,
   PendingEventsStore,
   type UnconfirmedAction,
 } from "../../../row-client/src/host/pending-events.ts";
-import { discontinuity } from "../../../row-client/src/host/transport.ts";
+import {
+  discontinuity,
+  sessionSocket,
+} from "../../../row-client/src/host/transport.ts";
+
+export { sessionSocket };
 
 /** Distinguishes inaccessible storage from a malformed saved event. */
 class StorageUnavailable extends Error {}
