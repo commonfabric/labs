@@ -281,14 +281,16 @@ M11.1's parity harness and M11.6's skill exist.
   records a follow (FOLLOW-10), a follow whose issuer left (FOLLOW-12),
   the acting principal (FOLLOW-27), whole installation (FOLLOW-32), the
   installer of a rule (FOLLOW-34), the standing follow (FOLLOW-55), and
-  the replacement map (FOLLOW-56 to FOLLOW-58). Each open row is built
-  as proposed, and each site is marked with its requirement, as
-  `RULING-PENDING(FOLLOW-28)` is for what a follow conveys. The follow
-  relaxes nothing and has no setting. The parts of FOLLOW-37 and
-  FOLLOW-58 that let a statement by hash hold for another plan are
-  LABEL-97 and stay behind `successor_trust` until that row is ruled.
-  With the setting off, a follow still installs releases and a
-  replacement map still passes sink bindings. No occasion compiles,
+  the replacement map (FOLLOW-56 to FOLLOW-58), except the one part of
+  FOLLOW-58 named below. Each open row is built as proposed, and each
+  site is marked with its requirement, as `RULING-PENDING(FOLLOW-28)` is
+  for what a follow conveys. The follow relaxes nothing and has no
+  setting. The parts of FOLLOW-37 and FOLLOW-58 that let a statement by
+  hash hold for another plan are LABEL-97. Their sites are marked
+  `RULING-PENDING(LABEL-97)` and stay behind `successor_trust` until
+  that row is ruled. With the setting off, a follow still installs
+  releases, and a replacement map still passes sink bindings and the
+  verbs in a delegation's scope. No occasion compiles,
   fetches, verifies, or migrates on the path that opens a space
   (FOLLOW-18). The event holds the statements and the material it
   installs, so a replay of the log sends no message (FOLLOW-21). The
