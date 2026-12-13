@@ -571,9 +571,12 @@ ends.
   expression gives one in three ways: a handler applied to its state, as
   `rate({ ratings })`; a verb read from an instance or a member through
   its interface (LANG-85); and an input typed `Verb<Event>`. The record a
-  handler is applied to has each field of the handler's `State`. A field
-  given as a field, a row, or a collection is bound by reference
-  (LANG-59), and a field given as any other value is bound as that value.
+  handler is applied to has each field of the handler's `State`. It is
+  the pattern's state, or an object literal each of whose properties is
+  a field, a collection, or an input of the pattern, a row of a list the
+  application sits in (LANG-93), or a spread of the pattern's state.
+  Each is bound by reference (LANG-59). In a handler, a property may
+  also be any value of the field's type, and it is bound as that value.
   A verb reference is used in four ways. A handler calls it with an
   event, which sends the event (LANG-41). An event attribute is bound to
   it (LANG-56). The pattern function returns it as a property of its
@@ -584,12 +587,13 @@ ends.
 - **LANG-112.** A verb reference passed as an input keeps the state it was
   bound to, and no event sent through it changes that state. A host can
   therefore hand a kind an operation that acts on one message for one
-  participant, and the kind can act on no other. A handler applied inside
-  a view to a row of a list or to a value the view computes is different:
-  that state is computed where the view is shown and reaches the handler
-  as an event's arguments do, so it proves nothing (LANG-32). A handler
-  that the pattern function returns is applied to fields, collections,
-  and inputs of the pattern, and to nothing a view computes.
+  participant, and the kind can act on no other. A view binds no value
+  it computes into a handler's state. Such a value is an argument of the
+  event, written in the arrow form of LANG-56, so everything a client
+  chooses is in the event's type. A row of a list that a view binds is
+  named by the client as a row in an event is, and proves nothing
+  (LANG-32, DATA-61). A handler that the pattern function returns is
+  applied to fields, collections, and inputs of the pattern alone.
 
 - **LANG-113.** `Wish<T, From, Name>` on a field of a pattern's `Input`
   declares a wish (DATA-91). `T` is any type an input has, `From` is
@@ -999,6 +1003,7 @@ Each exclusion has a replacement in the language or outside it.
 | Two interfaces for the rows of one collection, one with the policy types and one without, or an inherited field declared again with a policy type | A relation's policy is declared once (LANG-104) | One interface that holds the policy types, and the written type of the handler's `const` where TypeScript asks for it (LANG-102) |
 | `satisfies` on a pattern's result, with a type that lists the view | The view is not an output | `pattern<Input, Output>(fn)`, which checks the result against `Output` (LANG-58) |
 | Verbs returned in a nested record, or only on one path | A pattern's exports are one record | Verbs returned as properties of the result on every path, each making its own check of who acts |
+| A value a view computes, bound into a handler's state | Everything a client chooses is in the event's type | An argument of the event, in the arrow form (LANG-56) |
 | A handler exported for tests or repair only | Every verb is callable by a client | Seeding through the pattern's verbs; a migration |
 | Code that holds a credential or waits on a network | A pattern does not wait | A connector, reached through a sink |
 | Unrestricted browser code | The language is closed | A guest frame |
@@ -1224,8 +1229,8 @@ implementation plan sets out.
   attribute bound to an arrow function that calls a verb reference sends
   the arguments the arrow computes. A verb reference as a field of a row
   type, as part of an event's type, and called in a derived value each
-  fail to compile, as does a returned handler applied to a value its view
-  computes.
+  fail to compile, as do a handler applied in a view to a value the view
+  computes and one applied to a spread of a local record.
 - **T-LANG-23. Wishes.** The tasting sheet compiles, and its plan states
   two wishes with their sources and names. These fail to compile: a wish
   on a field of a row type, a wish whose name is not a string literal, a
