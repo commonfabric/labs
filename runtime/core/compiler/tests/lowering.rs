@@ -1638,6 +1638,8 @@ fn distinct_implementations_export_the_same_mount_and_dispatch_contract() {
         2
     );
     let id = *plan.interface.requires.keys().next().unwrap();
+    let adapter = child_plan(&app, "Adapter");
+    let reader = verify_plan(&adapter).unwrap();
     let mut providers = 0;
     for link in &app.links {
         let p = decode_hashed_executable(&link.plan_bytes).unwrap().0;
@@ -1647,10 +1649,19 @@ fn distinct_implementations_export_the_same_mount_and_dispatch_contract() {
             assert!(p.interface.outputs.contains_key(&view));
             assert_eq!(p.templates[&p.views[&view].template.unwrap()].view, view);
             assert_eq!(def.verbs.len(), 2);
-            for (verb, contract) in &def.verbs {
-                assert_eq!(p.interface.verbs[verb].name, contract.name);
+            let provider = verify_plan(&p).unwrap();
+            assert_eq!(reader.member_view(id, view, &provider).unwrap(), Some(view));
+            for (&verb, contract) in &def.verbs {
+                let handler = reader.member_verb(id, verb, &provider).unwrap();
+                let local = p.handlers[&handler].exported_verb.unwrap();
+                let name = String::from_utf16(&contract.name.current.to_utf16()).unwrap();
                 assert_eq!(
-                    p.interface.verbs[verb].argument_row_type,
+                    local.0,
+                    app.updated_lock.exports.active[&format!("verb:{}.{}", link.root, name)]
+                );
+                assert_eq!(p.interface.verbs[&local].name, contract.name);
+                assert_eq!(
+                    p.interface.verbs[&local].argument_row_type,
                     contract.argument_row_type
                 );
             }
@@ -1801,4 +1812,195 @@ fn a_predicate_can_capture_state_before_an_optional_reference_write() {
     export const App=pattern((s:PatternState<State>)=>({select:select(s),[UI]:<div>{s.items.slice(-s.count).map(i=><span>{i.key}</span>)}</div>}));
     "#,
     ));
+}
+
+#[test]
+fn raw_textarea_accepts_only_numeric_rows() {
+    use commonfabric_core_ir::plan::{Attribute, SinkClass, TemplateNode, Text, TypeDef};
+    let source = r#"
+        import {pattern, UI, type PatternState} from "@commonfabric/pattern-language";
+        export const Editor = pattern((s:PatternState<{height:number}>) => ({
+            [UI]:<div><textarea rows={3}/><textarea rows={s.height}/><cf-textarea rows={3}/></div>
+        }));
+    "#;
+    let (_, plan) = accepted(&request(source));
+    let template = plan.templates.values().next().unwrap();
+    let TemplateNode::Element { children, .. } = &template.root else {
+        panic!()
+    };
+    for node in &children[..2] {
+        let TemplateNode::Element { attributes, .. } = node else {
+            panic!()
+        };
+        let Attribute::Hole { hole } = attributes[&Text::from("rows")] else {
+            panic!()
+        };
+        let field = &template.holes[&hole];
+        assert_eq!(field.sink, SinkClass::Attribute);
+        assert_eq!(plan.types[field.ty.0 as usize], TypeDef::Number);
+    }
+    for invalid in [
+        "<textarea rows={true}/>",
+        "<textarea rows=\"three\"/>",
+        "<input rows={3}/>",
+    ] {
+        refused(
+            &request(&source.replace("<textarea rows={3}/>", invalid)),
+            "Type error",
+        );
+    }
+}
+
+fn child_plan(app: &CompiledPlan, name: &str) -> ExecutablePlan {
+    let root = format!("entry#{name}");
+    let link = app.links.iter().find(|l| l.root == root).unwrap();
+    decode_hashed_executable(&link.plan_bytes).unwrap().0
+}
+
+#[test]
+fn fabrichat_adapters_resolve_every_provider_view_and_verb() {
+    use commonfabric_core_ir::plan::ViewId;
+    let open = include_str!("../../../../base/pattern-language/fidelity/fabrichat/open.tsx");
+    let pieces = include_str!("../../../../base/pattern-language/fidelity/fabrichat/pieces.tsx");
+    for (source, providers) in [
+        (open, &["Note", "Poll"][..]),
+        (pieces, &["Note", "Poll", "LinkCard"][..]),
+    ] {
+        let (app, _) = linked(&request(source));
+        let adapter = child_plan(&app, "Adapter");
+        let reader = verify_plan(&adapter).unwrap();
+        let (&id, contract) = adapter.interface.requires.first_key_value().unwrap();
+        assert_eq!(contract.verbs.len(), 1);
+        let verb = *contract.verbs.keys().next().unwrap();
+        for name in providers {
+            let plan = child_plan(&app, name);
+            let provider = verify_plan(&plan).unwrap();
+            let view = reader
+                .member_view(id, ViewId(id.0), &provider)
+                .unwrap()
+                .unwrap();
+            assert!(plan.views[&view].template.is_some());
+            let handler = reader.member_verb(id, verb, &provider).unwrap();
+            assert_eq!(plan.interface.verbs.len(), 1);
+            assert_eq!(
+                plan.interface.verbs.values().next().unwrap().handler,
+                handler
+            );
+        }
+    }
+}
+
+#[test]
+fn catalog_and_dispatch_resolve_sends_to_the_same_provider() {
+    use commonfabric_core_ir::plan::ViewId;
+    let mut req = request(
+        r#"
+        import {pattern, handler, UI, type PatternState, type InstanceRef, type Verb} from "@commonfabric/pattern-language";
+        import "./catalog.tsx";
+        import "./dispatch.tsx";
+        interface Room {label:string; join:Verb<void>}
+        interface Card {open:Verb<{expanded:boolean}>}
+        const join = handler<void, {}>(() => {});
+        const open = handler<{expanded:boolean}, {}>(() => {});
+        export const Provider = pattern((s: PatternState<{}>) => ({
+            label: "Office", join: join(s), open: open(s), [UI]: <div>Office</div>
+        }));
+        export const Reader = pattern((s: PatternState<{room: InstanceRef<Room>; card: InstanceRef<Card>}>) => ({
+            [UI]: <div>{s.room}{s.card}</div>
+        }));
+        export const App = pattern((s: PatternState<{}>) => {
+            const room = Provider({});
+            const card = Provider({});
+            return {[UI]: <Reader room={room} card={card}/>};
+        });
+        export default App;
+    "#,
+    );
+    req.modules.insert(
+        "catalog.tsx".into(),
+        include_str!("../../../../base/pattern-language/fidelity/fabrichat/catalog.tsx").into(),
+    );
+    req.modules.insert(
+        "dispatch.tsx".into(),
+        include_str!("../../../../base/pattern-language/fidelity/fabrichat/probes/dispatch.tsx")
+            .into(),
+    );
+    let (app, _) = linked(&req);
+    let plan = child_plan(&app, "Provider");
+    let provider = verify_plan(&plan).unwrap();
+    for (module, name) in [
+        ("catalog.tsx#Catalog", "join"),
+        ("dispatch.tsx#Dispatch", "open"),
+    ] {
+        let link = app.links.iter().find(|l| l.root == module).unwrap();
+        let reader = decode_hashed_executable(&link.plan_bytes).unwrap().0;
+        let (id, verb) = reader
+            .functions
+            .iter()
+            .flat_map(|f| &f.body.instructions)
+            .find_map(|i| match i.operation {
+                Operation::SendMember {
+                    interface, verb, ..
+                } => Some((interface, verb)),
+                _ => None,
+            })
+            .unwrap();
+        let reader = verify_plan(&reader).unwrap();
+        assert!(
+            reader
+                .member_view(id, ViewId(id.0), &provider)
+                .unwrap()
+                .is_some()
+        );
+        let handler = reader.member_verb(id, verb, &provider).unwrap();
+        assert_eq!(
+            handler.0,
+            app.updated_lock.handlers.active[&format!("entry#{name}")]
+        );
+    }
+}
+
+#[test]
+fn writer_tuples_resolve_to_one_clause_of_locked_handler_alternatives() {
+    use commonfabric_core_ir::plan::{AtomParameter, atom_kind};
+    let source = r#"
+        import {pattern, handler, type PatternState, type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+        const edit = handler<string, {body: string}>((body,s) => {s.body = body});
+        const erase = handler<void, {body: string}>((_,s) => {s.body = ""});
+        type Reviewed<W> = WriteAuthorizedBy<string,W>;
+        interface State {body: Reviewed<readonly [typeof edit, typeof erase]>}
+        export const App = pattern((s: PatternState<State>) => ({edit: edit(s), erase: erase(s)}));
+    "#;
+    let mut req = request(source);
+    let (compiled, plan) = accepted(&req);
+    let policy = plan
+        .policies
+        .values()
+        .find_map(|p| p.authorized_writers.as_ref())
+        .unwrap();
+    assert_eq!(policy.clauses.len(), 1);
+    let atoms = &policy.clauses.first().unwrap().alternatives;
+    assert_eq!(atoms.len(), 2);
+    for name in ["edit", "erase"] {
+        let value = i64::from(compiled.updated_lock.handlers.active[&format!("entry#{name}")]);
+        assert!(atoms.iter().any(
+            |a| a.kind == atom_kind::HANDLER && a.parameters == [AtomParameter::Int { value }]
+        ));
+    }
+    req.lock = Some(compiled.updated_lock.clone());
+    req.lock_mode = LockMode::Check;
+    req.modules.insert(
+        req.entry.clone(),
+        source.replace(
+            "typeof edit, typeof erase",
+            "typeof erase, typeof edit, typeof edit",
+        ),
+    );
+    assert_eq!(accepted(&req).0.plan_bytes, compiled.plan_bytes);
+    for invalid in ["", "typeof edit, string"] {
+        refused(
+            &request(&source.replace("typeof edit, typeof erase", invalid)),
+            "PLAN-50",
+        );
+    }
 }

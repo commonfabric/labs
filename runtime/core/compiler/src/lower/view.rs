@@ -289,6 +289,87 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
+    /// Mounts one provider projection behind a parameterless interface row.
+    /// The nested view owns the typed holes, captures and region selectors,
+    /// which can differ even between providers of the same interface.
+    pub(super) fn member_view(
+        &mut self,
+        local: ViewId,
+        alias: ViewId,
+        row_type: TypeId,
+    ) -> Result<()> {
+        let query = QueryId(alias.0);
+        let template = TemplateId(alias.0);
+        let mut frame = self.frame(&self.graph.request.entry, true);
+        let rows = self.literal(
+            &mut frame,
+            TypeDef::Array { element: row_type },
+            Literal::Array {
+                elements: vec![Literal::Record { fields: vec![] }],
+            },
+        );
+        frame.block.exit = Exit::Return {
+            value: Some(rows.id),
+        };
+        let function = self.finish(frame, rows.ty, false)?;
+        let node = NodeId(0);
+        self.plan.queries.insert(
+            query,
+            QueryDef {
+                parameters: vec![],
+                nodes: vec![QueryNode {
+                    row_type,
+                    operator: Operator::Apply {
+                        sources: vec![],
+                        function,
+                    },
+                }],
+                output: QueryEdge { node, row_type },
+                viewer_dependent: false,
+                inputs: Set::new(),
+                identity: ElementIdentity::Untraced,
+                row_set_mode: RowSetMode::Strict,
+                evaluation: Evaluation::Recompute,
+                guards: vec![],
+            },
+        );
+        for target in [
+            LabelTarget::ElementOrder { query, node },
+            LabelTarget::ElementExistence { query, node },
+        ] {
+            self.plan.labels.insert(target, LabelExpr::Dynamic);
+        }
+        let view = &self.plan.views[&local];
+        let item = view
+            .template
+            .ok_or_else(|| Error::error("", "PLAN-14", "missing provider template"))?;
+        let key = ElementIdentity::Input {
+            from: self.plan.queries[&view.query].output.node,
+        };
+        self.plan.views.insert(
+            alias,
+            ViewDef {
+                query,
+                row_type,
+                demand: Demand::Maintained,
+                inputs: Set::new(),
+                kept: None,
+                template: Some(template),
+                label: view.label.clone(),
+            },
+        );
+        let root = TemplateNode::List {
+            view: local,
+            window: self.window(None, None),
+            item,
+            key,
+        };
+        let mut projection = Projection::new(alias);
+        projection.nodes = 1;
+        self.install_template(template, root, &mut projection);
+        Ok(())
+    }
+
     fn template_root(
         &mut self,
         f: &mut Frame,

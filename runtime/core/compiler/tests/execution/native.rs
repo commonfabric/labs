@@ -4,7 +4,7 @@ use commonfabric_core_exec::{
     Datum, Refusal, Row, RowKey, Value, World,
     cfc::Session,
     client::{BrowserSession, BrowserSubscription, First, PlanBytes, views},
-    eval::{EvalCounters, Evaluator},
+    eval::{EvalCounters, Evaluator, OutputRow, QueryBindings, QueryOutput},
     render,
     runtime::{Change, Destination, RunFault, WritePolicy},
 };
@@ -890,8 +890,36 @@ fn topics_dispatches_tagged_actions_and_projects_activity() {
 }
 
 struct Snapshot<'a> {
+    plan: &'a ExecutablePlan,
     library: &'a [(InstalledPlan, ViewId)],
     world: &'a World,
+}
+
+// The test host binds one provider per singleton application site.
+impl QueryBindings for Snapshot<'_> {
+    fn input(&self, _: InputId, _: &PlanTable<ParameterId, Datum>) -> Result<QueryOutput, Refusal> {
+        Err(Refusal::Missing)
+    }
+
+    fn collection_point(&self, _: &FieldUse, _: &Datum) -> Result<QueryOutput, Refusal> {
+        Err(Refusal::Missing)
+    }
+
+    fn project(&self, operator: &Operator, rows: &[OutputRow]) -> Result<QueryOutput, Refusal> {
+        let (Operator::PerRow { sub_plan, .. }, [row]) = (operator, rows) else {
+            return Err(Refusal::InvalidInput);
+        };
+        let instance = Id::from_bytes(self.plan.sub_plans[sub_plan].site.0);
+        let label = row.record.label.clone();
+        Ok(QueryOutput {
+            rows: vec![OutputRow {
+                record: Datum::new(Value::Reference(Reference::Handle(instance)), label.clone()),
+                ..row.clone()
+            }],
+            existence: label,
+            cursors: Default::default(),
+        })
+    }
 }
 
 impl render::Snapshot for Snapshot<'_> {
@@ -900,13 +928,30 @@ impl render::Snapshot for Snapshot<'_> {
         key: &render::ChildKey,
         _: &PlanTable<InputId, Datum>,
     ) -> Result<render::ChildSnapshot<'_>, Refusal> {
-        let render::ChildKey::Application {
-            target: SubPlanTarget::Plan { hash },
-            site,
-            owner,
-            ..
-        } = key
-        else {
+        let (target, instance) = match key {
+            render::ChildKey::Member { instance, .. } => {
+                let site = self
+                    .plan
+                    .sub_plans
+                    .values()
+                    .find(|sub| sub.site.0 == *instance.as_bytes())
+                    .ok_or(Refusal::Missing)?;
+                (&site.target, instance.as_bytes().to_vec())
+            }
+            render::ChildKey::Application {
+                target,
+                site,
+                owner,
+                ..
+            } => {
+                let mut instance = site.0.to_vec();
+                if let Some(row) = owner {
+                    instance.extend(row.as_bytes());
+                }
+                (target, instance)
+            }
+        };
+        let SubPlanTarget::Plan { hash } = target else {
             return Err(Refusal::Missing);
         };
         let (installed, view) = self
@@ -914,10 +959,6 @@ impl render::Snapshot for Snapshot<'_> {
             .iter()
             .find(|(p, _)| p.verified().hash() == *hash)
             .ok_or(Refusal::Missing)?;
-        let mut instance = site.0.to_vec();
-        if let Some(row) = owner {
-            instance.extend(row.as_bytes());
-        }
         Ok(render::ChildSnapshot {
             installed,
             view: *view,
@@ -975,7 +1016,7 @@ impl Survey {
         let identity = SpaceIdentity::new(&[8; 32]);
         let bindings = Default::default();
         let authority = Default::default();
-        let eval = Evaluator::new(
+        let mut eval = Evaluator::new(
             &plan,
             &self.world,
             &session,
@@ -984,9 +1025,11 @@ impl Survey {
             &authority,
         );
         let snapshot = Snapshot {
+            plan: &self.plan,
             library: &self.library,
             world: &self.world,
         };
+        eval.query_bindings = Some(&snapshot);
         tree.refresh(
             &eval,
             &request,
@@ -1768,5 +1811,292 @@ fn scalar_library_calls_run_with_javascript_rounding_and_replacement() {
         ("trim", "aa"),
     ] {
         assert_eq!(app.output(name), Value::Text(expected.into()), "{name}");
+    }
+}
+
+impl Survey {
+    /// Supplies the host snapshot with the inputs captured by each provider site.
+    fn bind_providers(&mut self) {
+        for site in self.plan.sub_plans.values() {
+            for (input, binding) in &site.bindings {
+                let datum = match binding {
+                    Binding::Constant { constant } => {
+                        let Constant::Value { value, .. } =
+                            &self.plan.constants[constant.0 as usize]
+                        else {
+                            panic!()
+                        };
+                        commonfabric_core_exec::eval::constant_datum(value, &self.labels.public())
+                    }
+                    Binding::Input { input } => {
+                        let (key, field) = &self.world.inputs[input];
+                        self.world.rows[key].fields[field].clone()
+                    }
+                    _ => panic!("unexpected binding {binding:?}"),
+                };
+                let (key, field) = &self.world.inputs[input];
+                self.world
+                    .rows
+                    .get_mut(key)
+                    .unwrap()
+                    .fields
+                    .insert(*field, datum);
+            }
+        }
+    }
+}
+
+#[test]
+fn home_mounts_a_piece_with_constant_inputs_and_no_authored_state() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern, type PatternState, type InstanceRef, UI} from "@commonfabric/pattern-language";
+        interface Piece {title: string; summary: string}
+        export const Note = pattern((s: PatternState<{title: string}>) => ({
+            title: s.title, summary: s.title, [UI]: <span>{s.title}</span>
+        }));
+        export const Adapter = pattern((s: PatternState<{item: InstanceRef<Piece>}>) => ({
+            [UI]: <section>{s.item}</section>
+        }));
+        export const Home = pattern((s: PatternState<{}>) => {
+            const note = Note({title: "Today"});
+            return {[UI]: <Adapter item={note}/>};
+        });
+        export default Home;
+    "#,
+    );
+    // Only singletons with bound inputs are seeded on first subscription.
+    app.world
+        .rows
+        .retain(|key, _| app.world.inputs.values().any(|(row, _)| row == key));
+    app.bind_providers();
+    rendered(
+        &app.paint(&mut render::Composition::default()),
+        text("Today"),
+    );
+}
+
+#[test]
+fn open_member_sends_reveal_the_note_text_and_poll_votes() {
+    use commonfabric_core_exec::members::Member;
+    let source = include_str!("../../../../../base/pattern-language/fidelity/fabrichat/open.tsx");
+    let mut app = Survey::source(source);
+    app.set_input("title", text("Heading"));
+    app.bind_providers();
+    let mut tree = render::Composition::default();
+    let before = app.paint(&mut tree);
+    rendered(&before, text("Heading"));
+    rendered(&before, text("Which entrance?"));
+    let members = before
+        .iter()
+        .filter_map(|command| match command {
+            render::Command::MountSlot {
+                plan,
+                key: render::ChildKey::Member { instance, .. },
+                ..
+            } => Some(Member {
+                instance: *instance,
+                plan: *plan,
+            }),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(members.len(), 2);
+    for (name, expected) in [("Note", text("North entrance")), ("Poll", number(4.))] {
+        assert!(!before.iter().any(|c| matches!(c,
+            render::Command::Render(render::Change::SetHole{value,..}) if *value.value==expected
+        )));
+        let child = |name: &str| {
+            let id = ViewId(app.lock.views.active[&format!("entry#{name}.[UI]")]);
+            app.library
+                .iter()
+                .find(|(_, v)| *v == id)
+                .unwrap()
+                .0
+                .verified()
+        };
+        let reader = child("Adapter");
+        let provider = child(name);
+        let member = members.iter().find(|m| m.plan == provider.hash()).unwrap();
+        let handle = app.value(Value::Reference(Reference::Handle(member.instance)));
+        let (&id, contract) = reader
+            .executable()
+            .interface
+            .requires
+            .first_key_value()
+            .unwrap();
+        let verb = *contract.verbs.keys().next().unwrap();
+        app.world.destinations.insert(
+            Destination::Member(id, verb),
+            WritePolicy {
+                ceiling: app.labels.public(),
+                integrity: None,
+            },
+        );
+        let sender = HandlerId(app.lock.handlers.active["entry#reveal"]);
+        let args = vec![app.value(app.record(vec![])), handle];
+        let staged = Evaluator::new(
+            &reader,
+            &app.world,
+            &app.session(),
+            &SpaceIdentity::new(&[8; 32]),
+            &Default::default(),
+            &Default::default(),
+        )
+        .handler(sender, args, 1, &mut app.labels, 1_000_000)
+        .unwrap();
+        let (handler, argument) = member
+            .resolve_send(&reader, &provider, &staged[0], &mut app.labels)
+            .unwrap();
+        app.dispatch(
+            Some(member.plan),
+            handler,
+            (*argument.value).clone(),
+            argument.label,
+        )
+        .unwrap();
+        rendered(&app.paint(&mut tree), expected);
+    }
+}
+
+#[test]
+fn only_reviewed_writers_can_post_edit_and_obliterate_the_same_body() {
+    use commonfabric_core_exec::client::{BrowserPolicy, materialize};
+    let mut app = Survey::source(
+        r#"
+        import {
+            pattern, handler, type PatternState, type AuthoredByCurrentUser,
+            type WriteAuthorizedBy
+        } from "@commonfabric/pattern-language";
+        interface Message {
+            body: AuthoredByCurrentUser<WriteAuthorizedBy<
+                string, readonly [typeof post, typeof edit, typeof obliterate]
+            >>;
+        }
+        interface State { messages: Message[] }
+        const post = handler<string, State>((body, s) => { s.messages.push({body}) });
+        const edit = handler<string, State>((body, s) => {
+            const m = s.messages.at(0);
+            if (m !== undefined) m.body = body;
+        });
+        const unlisted = handler<string, State>((body, s) => {
+            const m = s.messages.at(0);
+            if (m !== undefined) m.body = body;
+        });
+        const obliterate = handler<void, State>((_, s) => {
+            const m = s.messages.at(0);
+            if (m !== undefined) m.body = "";
+        });
+        export const Room = pattern((s: PatternState<State>) => ({
+            post: post(s), edit: edit(s), unlisted: unlisted(s), obliterate: obliterate(s)
+        }));
+    "#,
+    );
+    let plan = verify_plan(&app.plan).unwrap();
+    let relation = app.relation("messages");
+    let field = app.field(relation, "body");
+    let column = &app.plan.relations[&relation].fields[&field];
+    let ceiling = column.write_ceiling.unwrap();
+    let policy = &app.plan.policies[&ceiling];
+    assert_eq!(
+        policy.integrity,
+        IntegrityExpr::Atom {
+            atom: app.plan.policies[&column.floor.unwrap()]
+                .authorship
+                .clone()
+                .unwrap()
+        }
+    );
+    let identity = SpaceIdentity::new(&[8; 32]);
+    let mut stored = Default::default();
+    for (name, actor, value, allowed) in [
+        ("post", "author", "first", true),
+        ("edit", "other", "invalid", false),
+        ("edit", "author", "revision", true),
+        ("unlisted", "author", "invalid", false),
+        ("obliterate", "other", "", false),
+        ("obliterate", "owner", "", true),
+    ] {
+        // The host authenticates the actor and resolves the role for this
+        // event. The compiled field policy independently checks the handler.
+        let writer = if name == "obliterate" {
+            "owner"
+        } else {
+            "author"
+        };
+        let authority = [(
+            relation,
+            app.labels
+                .intern(Label {
+                    confidentiality: vec![vec![Atom::User(writer.into())]],
+                    ..Default::default()
+                })
+                .unwrap(),
+        )]
+        .into();
+        let policy = BrowserPolicy {
+            bindings: app.plan.policies.keys().map(|id| (*id, 0)).collect(),
+            floors: [(
+                ceiling,
+                vec![IntegrityPattern::AuthoredBy {
+                    sender: Some(actor.into()),
+                    message_id: None,
+                }],
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let mut world =
+            materialize(&policy, &app.plan, [], &mut app.labels, &Default::default()).unwrap();
+        world.rows = stored;
+        let session = Session::authenticated(
+            actor.into(),
+            app.labels.public(),
+            Clearance::new(
+                &make_principal(0, &[Atom::User(actor.into())]),
+                &[],
+                MemoPosition::default(),
+            ),
+            vec![1],
+            vec![],
+            172800,
+        );
+        let handler = HandlerId(app.lock.handlers.active[&format!("entry#{name}")]);
+        let args = if name == "obliterate" {
+            vec![]
+        } else {
+            vec![text(value)]
+        };
+        let result = Evaluator::new(
+            &plan,
+            &world,
+            &session,
+            &identity,
+            &Default::default(),
+            &authority,
+        )
+        .handler(
+            handler,
+            vec![app.value(app.record(args))],
+            1,
+            &mut app.labels,
+            1_000_000,
+        );
+        if allowed {
+            apply_rows(&mut world, &result.unwrap(), &[]);
+            assert_eq!(world.rows.len(), 1);
+            let body = &world.rows.values().next().unwrap().fields[&field];
+            assert_eq!(*body.value, text(value));
+            assert_eq!(
+                app.labels.resolve(&body.label).unwrap().integrity(),
+                &[IntegrityAtom::AuthoredBy {
+                    sender: actor.into(),
+                    message_id: None
+                }]
+            );
+        } else {
+            assert_eq!(result, Err(Refusal::Refused));
+        }
+        stored = world.rows;
     }
 }
