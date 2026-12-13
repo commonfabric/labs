@@ -52,6 +52,11 @@ export async function build(dir: string) {
   for (const line of lines) {
     const item = JSON.parse(line);
     if (item.reason !== "compiler-artifact") continue;
+    // Cargo also emits a build-script copy with a different serde_core.
+    // Only the server graph enables raw_value. Artifact order varies.
+    if (
+      item.target.name === "serde_json" && !item.features.includes("raw_value")
+    ) continue;
     if (item.target.name === "gesture_delivery") {
       deps = dirname(item.executable);
     }
@@ -102,6 +107,24 @@ export async function build(dir: string) {
     },
   );
   await Deno.writeTextFile(join(support, "renderer.ts"), staged);
-  await run("rustc", args, undefined, { CARGO_MANIFEST_DIR: dir });
+  // Include the browser fixture in a module so the harness can install
+  // ordered rows with the same type checks and occurrence IDs as the demo.
+  const rows = await Deno.readTextFile(
+    new URL("../row-client/demo/fixtures.rs", core),
+  );
+  await Deno.writeTextFile(join(dir, "rows.rs"), rows.replace(/^\/\/!/, "//"));
+  const members = fromFileUrl(
+    new URL("../../fidelity/fabrichat/members.rs", import.meta.url),
+  );
+  await Promise.all([
+    run("rustc", args, undefined, { CARGO_MANIFEST_DIR: dir }),
+    run("rustc", [
+      "--edition=2024",
+      "-o",
+      join(dir, "members"),
+      members,
+      ...args.slice(4),
+    ]),
+  ]);
   return bin;
 }

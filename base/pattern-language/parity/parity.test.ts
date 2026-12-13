@@ -8,7 +8,12 @@ import { expect } from "@std/expect";
 import { fromFileUrl } from "@std/path";
 
 import * as chat from "./fabrichat.ts";
-import { type ParityMap, runParity, validateParityMap } from "./harness.ts";
+import {
+  type Counterpart,
+  type ParityMap,
+  runParity,
+  validateParityMap,
+} from "./harness.ts";
 import * as home from "./home.ts";
 import * as poll from "./lunch-poll.ts";
 import { build } from "./test/native.ts";
@@ -77,7 +82,13 @@ describe("parity", () => {
   });
   describe("installed rewrites", () => {
     let dir: string;
-    let bin: string;
+    const suites = Object.entries({
+      "system/fabrichat": chat,
+      "apps/topics": topics,
+      "system/home": home,
+      "apps/lunch-poll": poll,
+    });
+    let results: PromiseSettledResult<Map<string, Counterpart>>[];
     beforeAll(async () => {
       if (!native) return;
       const target = fromFileUrl(
@@ -85,33 +96,32 @@ describe("parity", () => {
       );
       await Deno.mkdir(target, { recursive: true });
       dir = await Deno.makeTempDir({ dir: target, prefix: "parity-" });
-      bin = await build(dir);
+      const bin = await build(dir);
+      // Each trace has its own server and database. Wait for every server
+      // to shut down before cleaning up the shared native executable.
+      // deno-lint-ignore cf-imports/no-inline-module-import -- The compiler needs environment access in the native lane.
+      const { counterparts } = await import("./test/scenarios.ts");
+      results = await Promise.allSettled(
+        suites.map(([path]) => counterparts(path, bin)),
+      );
     });
     afterAll(async () => {
       if (dir) await Deno.remove(dir, { recursive: true });
     });
-    for (
-      const [path, { scenario, decisions }] of Object.entries({
-        "apps/lunch-poll": poll,
-        "apps/topics": topics,
-        "system/fabrichat": chat,
-        "system/home": home,
-      })
-    ) {
+    for (const [index, [path, { decisions }]] of suites.entries()) {
       it("checks " + path + " through evaluation and delivered gestures", {
         ignore: !native,
       }, async () => {
         // deno-lint-ignore cf-imports/no-inline-module-import -- Only the native lane can load TypeScript and the original suites.
         const { originals } = await import("./test/inventory.ts");
-        // deno-lint-ignore cf-imports/no-inline-module-import -- The compiler needs environment access in the native lane.
-        const { counterpart } = await import("./test/scenarios.ts");
-        const ids = originals(path);
-        expect(decisions.some((d) => d.status === "covered")).toBe(true);
-        await runParity(
-          ids,
-          decisions,
-          new Map([[scenario, counterpart(path, bin)]]),
+        const result = results[index];
+        if (result.status === "rejected") throw result.reason;
+        const names = decisions.flatMap((d) =>
+          d.status === "covered" ? [d.counterpart] : []
         );
+        expect(names.length).toBeGreaterThan(0);
+        expect(names.sort()).toEqual([...result.value.keys()].sort());
+        await runParity(originals(path), decisions, result.value);
       });
     }
   });

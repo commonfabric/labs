@@ -1,25 +1,46 @@
 /** LIFE-39 decisions for lunch-poll. Parameterized cases use their registration template. */
 import type { ParityMap } from "./harness.ts";
 
-export const scenario = "shared ballot and host transfer";
-
+// Each fixture maps to the shared ballot behavior it exercises. Both
+// voters have the same display name. Art and profile setup are separate
+// from the roster.
 export const decisions: ParityMap = [
   {
     originalTest: "apps/lunch-poll/multi-user.test.tsx",
     status: "covered",
-    counterpart: scenario,
+    counterpart: "transfer",
   },
   {
     originalTest:
       "integration/lunch-poll-keyed-votes.test.ts#shows one session's vote to another after it settles",
     status: "covered",
-    counterpart: scenario,
+    counterpart: "propagation",
   },
   {
     originalTest:
       "integration/lunch-poll-vote.test.ts#both users' votes on the same option survive, and a second option tallies independently",
     status: "covered",
-    counterpart: scenario,
+    counterpart: "independent",
+  },
+  {
+    originalTest: "apps/lunch-poll/host-controls.test.tsx",
+    status: "covered",
+    counterpart: "host",
+  },
+  {
+    originalTest: "apps/lunch-poll/main.test.tsx",
+    status: "covered",
+    counterpart: "ballot",
+  },
+  {
+    originalTest: "apps/lunch-poll/participant-identity-card.test.tsx",
+    status: "covered",
+    counterpart: "roster",
+  },
+  {
+    originalTest: "apps/lunch-poll/poll-option-card.test.tsx",
+    status: "covered",
+    counterpart: "option",
   },
   ...[
     "apps/lunch-poll/art-sync.test.tsx",
@@ -37,17 +58,6 @@ export const decisions: ParityMap = [
     status: "dropped" as const,
     reason:
       "The row poll groups votes by UTC day. Local rollover and historical lunch statistics are separate behaviors.",
-  })),
-  ...[
-    "apps/lunch-poll/host-controls.test.tsx",
-    "apps/lunch-poll/main.test.tsx",
-    "apps/lunch-poll/participant-identity-card.test.tsx",
-    "apps/lunch-poll/poll-option-card.test.tsx",
-  ].map((originalTest) => ({
-    originalTest,
-    status: "dropped" as const,
-    reason:
-      "The shared ballot omits the original card components, image editor and profile override controls.",
   })),
   ...[
     "apps/lunch-poll/read-cost.test.tsx",

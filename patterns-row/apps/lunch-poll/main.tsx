@@ -79,8 +79,8 @@ interface Poll {
   options: PerSpace<Default<Option[], []>>;
   votes: PerSpace<Default<Vote[], []>>;
   visits: PerSpace<Default<Visit[], []>>;
+  editing?: PerUser<Option>;
   optionDraft: PerSession<Private<Default<string, "">>>;
-  removeTarget?: PerSession<Private<Option>>;
   confirmReset: PerSession<Private<Default<boolean, false>>>;
 }
 
@@ -173,15 +173,50 @@ const clear = handler<{ option: Option }, Pick<Poll, "profile" | "votes">>(
 
 const addOption = handler<
   { detail: { value: string } },
-  Administration & Pick<Poll, "options">
+  Administration & Pick<Poll, "options" | "optionDraft">
 >(
   ({ detail: { value } }, state, { issuer }) => {
     requireHost(state, issuer);
     const name = value.trim();
-    if (name === "") return;
+    if (name === "") throw new Error("Enter an option title.");
+    if (state.options.some((row) => row.title === name)) {
+      throw new Error("Option already listed.");
+    }
     state.options.push({ title: name, addedBy: issuer });
+    state.optionDraft = "";
   },
 );
+
+type Editor = Administration & Pick<Poll, "options" | "editing">;
+
+const selectOption = handler<{ option: Option }, Editor>(
+  ({ option }, state, { issuer }) => {
+    requireHost(state, issuer);
+    if (!state.options.includes(option)) throw new Error("Option unavailable.");
+    state.editing = option;
+  },
+);
+
+const cancelEdit = handler<void, Pick<Poll, "editing">>((_, state) => {
+  state.editing = undefined;
+});
+
+const renameOption = handler<
+  { detail: { value: string } },
+  Editor
+>(({ detail }, state, { issuer }) => {
+  requireHost(state, issuer);
+  const name = detail.value.trim();
+  const option = state.editing;
+  if (name === "" || option === undefined || !state.options.includes(option)) {
+    throw new Error("Choose an option and enter a title.");
+  }
+  if (state.options.some((row) => row !== option && row.title === name)) {
+    throw new Error("Option already listed.");
+  }
+  option.title = name;
+  state.editing = undefined;
+});
 
 const setOptionDraft = handler<
   { detail: { value: string } },
@@ -206,27 +241,16 @@ const saveImage = handler<
   option.imageUrl = candidate;
 });
 
-type RemovalState =
-  & Administration
-  & Pick<Poll, "options" | "removeTarget">;
-
-const chooseRemoval = handler<{ option?: Option }, RemovalState>(
-  ({ option }, state, { issuer }) => {
-    requireHost(state, issuer);
-    if (option !== undefined && !state.options.includes(option)) return;
-    state.removeTarget = option;
-  },
-);
-
 const removeOption = handler<
   { option: Option },
-  Administration & Pick<Poll, "options" | "votes">
+  Administration & Pick<Poll, "options" | "votes" | "editing">
 >(({ option }, state, { issuer }) => {
   requireHost(state, issuer);
   if (!state.options.includes(option)) return;
   for (const vote of state.votes.filter((vote) => vote.option === option)) {
     state.votes.remove(vote);
   }
+  if (state.editing === option) state.editing = undefined;
   state.options.remove(option);
 });
 
@@ -235,23 +259,27 @@ function resetBallot(state: PatternState<Pick<Poll, "votes">>): void {
   for (const vote of state.votes.slice()) state.votes.remove(vote);
 }
 
-const reset = handler<void, Administration & Pick<Poll, "votes">>(
+const reset = handler<
+  void,
+  Administration & Pick<Poll, "votes" | "confirmReset">
+>(
   (_, state, { issuer }) => {
     requireHost(state, issuer);
     resetBallot(state);
+    state.confirmReset = false;
   },
 );
 
-const logVisit = handler<
-  { option?: Option; title?: string },
-  Administration & Pick<Poll, "people" | "options" | "votes" | "visits">
->(({ option, title }, state, { issuer, time, utcDay }) => {
-  requireHost(state, issuer);
-  const name = (title ?? "").trim();
-  const listed = state.options.find((row) => row === option);
-  const place = name || listed?.title || "";
-  if (place === "") throw new Error("Name a place for this visit.");
-  const votes = state.votes.filter((vote) =>
+type History =
+  & Administration
+  & Pick<Poll, "people" | "options" | "votes" | "visits">;
+
+/** Freezes the ballot and names as they stood at the visit. */
+function snapshot(
+  state: PatternState<History>,
+  utcDay: number,
+): Visit["votes"] {
+  return state.votes.filter((vote) =>
     vote.mark.day === utcDay && state.options.includes(vote.option)
   ).map((vote) => {
     const participant = state.people.find((row) => row.profile === vote.voter);
@@ -262,12 +290,10 @@ const logVisit = handler<
       color: vote.mark.color,
     };
   });
-  state.visits.push({
-    title: place,
-    loggedBy: issuer,
-    loggedAt: time,
-    votes,
-  });
+}
+
+/** Keeps the most recent two hundred visits. */
+function trimHistory(state: PatternState<History>) {
   if (state.visits.length > 200) {
     const byDate = state.visits.toSorted((a, b) => b.loggedAt - a.loggedAt);
     for (const visit of byDate.slice(200)) state.visits.remove(visit);
@@ -277,6 +303,38 @@ const logVisit = handler<
       previous = visit;
     }
   }
+}
+
+const logOption = handler<{ option: Option }, History>(
+  ({ option }, state, { issuer, time, utcDay }) => {
+    requireHost(state, issuer);
+    if (!state.options.includes(option)) throw new Error("Option unavailable.");
+    state.visits.push({
+      title: option.title,
+      loggedBy: issuer,
+      loggedAt: time,
+      votes: snapshot(state, utcDay),
+    });
+    trimHistory(state);
+  },
+);
+
+const logVisit = handler<
+  { option?: Option; title?: string },
+  History
+>(({ option, title }, state, { issuer, time, utcDay }) => {
+  requireHost(state, issuer);
+  const name = (title ?? "").trim();
+  const listed = state.options.find((row) => row === option);
+  const place = name || listed?.title || "";
+  if (place === "") throw new Error("Name a place for this visit.");
+  state.visits.push({
+    title: place,
+    loggedBy: issuer,
+    loggedAt: time,
+    votes: snapshot(state, utcDay),
+  });
+  trimHistory(state);
 });
 
 const removeVisit = handler<
@@ -326,10 +384,12 @@ export const LunchPoll = pattern(
     const claimHere = claimHost(state);
     const clearHere = clear(state);
     const addHere = addOption(state);
-    const chooseRemovalHere = chooseRemoval(state);
     const removeHere = removeOption(state);
-    const logHere = logVisit(state);
+    const logHere = logOption(state);
     const resetHere = reset(state);
+    const edit = selectOption(state);
+    const editing = state.editing;
+    const forget = removeVisit(state);
     const colors: Color[] = ["green", "yellow", "red"];
 
     return {
@@ -351,7 +411,7 @@ export const LunchPoll = pattern(
       saveImage: saveImage(state),
       removeOption: removeHere,
       reset: resetHere,
-      logVisit: logHere,
+      logVisit: logVisit(state),
       removeVisit: removeVisit(state),
       clearVisits: clearVisits(state),
       [UI]: (
@@ -366,6 +426,24 @@ export const LunchPoll = pattern(
                 oncf-input={setOptionDraft(state)}
                 oncf-submit={addHere}
               />
+            </div>
+          )}
+          {isHost && editing !== undefined && (
+            <div>
+              <cf-input
+                aria-label="Edit option title"
+                value={editing.title}
+                oncf-submit={renameOption(state)}
+              />
+              <button type="button" onClick={cancelEdit(state)}>
+                Cancel edit
+              </button>
+              <button
+                type="button"
+                onClick={() => removeHere({ option: editing })}
+              >
+                Confirm removal · {editing.title}
+              </button>
             </div>
           )}
           {joined
@@ -412,27 +490,16 @@ export const LunchPoll = pattern(
                 <div>
                   <button
                     type="button"
+                    onClick={() => edit({ option })}
+                  >
+                    Manage option
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => logHere({ option })}
                   >
                     Log visit
                   </button>
-                  {state.removeTarget === option
-                    ? (
-                      <button
-                        type="button"
-                        onClick={() => removeHere({ option })}
-                      >
-                        Confirm removal
-                      </button>
-                    )
-                    : (
-                      <button
-                        type="button"
-                        onClick={() => chooseRemovalHere({ option })}
-                      >
-                        Remove option
-                      </button>
-                    )}
                 </div>
               )}
             </article>
@@ -442,6 +509,19 @@ export const LunchPoll = pattern(
               {state.confirmReset ? "Cancel reset" : "Reset votes"}
             </button>
           )}
+          {visits.map((visit) => (
+            <div>
+              <strong>Visited {visit.title}</strong>
+              {isHost && (
+                <button
+                  type="button"
+                  onClick={() => forget({ visit })}
+                >
+                  Remove visit
+                </button>
+              )}
+            </div>
+          ))}
           {isHost && state.confirmReset && (
             <button type="button" onClick={resetHere}>
               Confirm reset

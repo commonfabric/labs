@@ -44,6 +44,8 @@ interface TopicRow {
   body: string;
   continuation: string[];
   filed: AuthoredAudit<typeof file>;
+  bodyEdit?: AuthoredAudit<typeof revise>;
+  titleEdit?: AuthoredAudit<typeof revise>;
   commentCount: number;
   lastActivityAt: number;
 }
@@ -54,7 +56,7 @@ interface Comment {
   continuation: string[];
   posted: AuthoredAudit<typeof comment>;
   editedAt?: WriteAuthorizedBy<number, typeof comment>;
-  retracted?: AuthoredAudit<typeof comment>;
+  retracted?: AuthoredAudit<readonly [typeof comment, typeof retractComment]>;
 }
 
 interface LinkItem {
@@ -63,7 +65,7 @@ interface LinkItem {
   kind: string;
   caption: string;
   posted: AuthoredAudit<typeof link>;
-  retracted?: AuthoredAudit<typeof link>;
+  retracted?: AuthoredAudit<readonly [typeof link, typeof retractLink]>;
 }
 
 interface Mention {
@@ -89,6 +91,7 @@ interface Board extends Filing {
   title: PerSession<Private<Default<string, "">>>;
   body: PerSession<Private<Default<string, "">>>;
   authorName: PerSession<Private<Default<string, "Guest">>>;
+  url: PerSession<Private<Default<string, "">>>;
   commentDraft: PerSession<Private<Default<string, "">>>;
 }
 
@@ -140,6 +143,34 @@ const file: (state: Filing) => Verb<Filings> = handler<Filings, Filing>(
   },
 );
 
+type Revision = {
+  topic: TopicRow;
+  text: string;
+  body: boolean;
+  author: string;
+};
+type BoardTopics = Pick<Board, "topics">;
+const revise: (state: BoardTopics) => Verb<Revision> = handler<
+  Revision,
+  BoardTopics
+>(
+  ({ topic, text, body, author }, state, { issuer, time }) => {
+    const row = requireTopic(state.topics, topic);
+    const stamp = audit(author, issuer, time);
+    if (body) {
+      row.body = text;
+      row.continuation = [];
+      row.bodyEdit = stamp;
+    } else {
+      const title = text.trim();
+      if (title === "") throw new Error("A topic needs a title.");
+      row.title = title;
+      row.titleEdit = stamp;
+    }
+    row.lastActivityAt = time;
+  },
+);
+
 type Replies = {
   rows: {
     author: string;
@@ -150,6 +181,22 @@ type Replies = {
   }[];
 };
 type Discussion = Pick<Board, "topics" | "comments">;
+type RemoveComment = { item: Comment; author: string };
+const retractComment: (state: Discussion) => Verb<RemoveComment> = handler<
+  RemoveComment,
+  Discussion
+>(
+  ({ item, author }, state, { issuer, time }) => {
+    if (!state.comments.includes(item) || item.retracted !== undefined) {
+      throw new Error("Choose a live comment.");
+    }
+    const topic = requireTopic(state.topics, item.topic);
+    item.retracted = audit(author, issuer, time);
+    topic.commentCount -= 1;
+    topic.lastActivityAt = time;
+  },
+);
+
 const comment: (state: Discussion) => Verb<Replies> = handler<
   Replies,
   Discussion
@@ -184,6 +231,21 @@ type Links = {
   }[];
 };
 type Resources = Pick<Board, "topics" | "links">;
+type RemoveLink = { item: LinkItem; author: string };
+const retractLink: (state: Resources) => Verb<RemoveLink> = handler<
+  RemoveLink,
+  Resources
+>(
+  ({ item, author }, state, { issuer, time }) => {
+    if (!state.links.includes(item) || item.retracted !== undefined) {
+      throw new Error("Choose a live link.");
+    }
+    const topic = requireTopic(state.topics, item.topic);
+    item.retracted = audit(author, issuer, time);
+    topic.lastActivityAt = time;
+  },
+);
+
 const link: (state: Resources) => Verb<Links> = handler<Links, Resources>(
   ({ rows }, state, { issuer, time }) => {
     for (const row of rows) {
@@ -206,6 +268,23 @@ const link: (state: Resources) => Verb<Links> = handler<Links, Resources>(
   },
 );
 
+type References = Pick<Board, "topics" | "mentions">;
+
+const citeTopic = handler<{ number: number; target: TopicRow }, References>(
+  ({ number, target }, state) => {
+    const source = state.topics.find((row) => row.number === number);
+    if (source === undefined) throw new Error("Topic unavailable.");
+    requireTopic(state.topics, target);
+    if (
+      !state.mentions.some((edge) =>
+        edge.source === source && edge.target === target
+      )
+    ) {
+      state.mentions.push({ source, target });
+    }
+  },
+);
+
 const mention = handler<
   { rows: { source: TopicRow; target: TopicRow }[] },
   Pick<Board, "topics" | "mentions">
@@ -214,12 +293,21 @@ const mention = handler<
     for (const row of rows) {
       const source = requireTopic(state.topics, row.source);
       const target = requireTopic(state.topics, row.target);
-      if (source !== target) state.mentions.push({ source, target });
+      state.mentions.push({ source, target });
     }
   },
 );
 
+const unmention = handler<{ edge: Mention }, Pick<Board, "mentions">>(
+  ({ edge }, state) => {
+    if (state.mentions.includes(edge)) state.mentions.remove(edge);
+  },
+);
+
 type Input = { detail: { value: string } };
+const setUrl = handler<Input, Pick<Board, "url">>(({ detail }, state) => {
+  state.url = detail.value;
+});
 const setQuery = handler<Input, Pick<Board, "query" | "needle">>(
   ({ detail }, state) => {
     state.query = detail.value;
@@ -249,10 +337,11 @@ const setMode = handler<{ mode: Board["mode"] }, Pick<Board, "mode">>(
 );
 const selectTopic = handler<
   { number: number },
-  Pick<Board, "selectedNumber" | "commentDraft">
+  Pick<Board, "selectedNumber" | "commentDraft" | "url">
 >(({ number }, state) => {
   state.selectedNumber = number;
   state.commentDraft = "";
+  state.url = "";
 });
 const changeWindow = handler<{ more: boolean }, Pick<Board, "shown">>(
   ({ more }, state) => {
@@ -294,8 +383,17 @@ export const Topics = pattern((state: PatternState<Board>) => {
     row.topic.number === selectedNumber && row.retracted === undefined
   ).slice(0, 4096);
   const mentionedBy = state.mentions.filter((row) =>
-    row.target.number === selectedNumber
+    row.target.number === selectedNumber && row.source !== row.target
   ).slice(0, 200);
+  const outgoing = state.mentions.filter((edge) =>
+    edge.source.number === selectedNumber
+  ).slice(0, 200);
+  const cite = citeTopic(state);
+  const undo = unmention(state);
+  const addLink = link(state);
+  const update = revise(state);
+  const dropComment = retractComment(state);
+  const dropLink = retractLink(state);
   const choose = selectTopic(state);
   const switchMode = setMode(state);
   const resize = changeWindow(state);
@@ -304,7 +402,7 @@ export const Topics = pattern((state: PatternState<Board>) => {
   return {
     file: submit,
     comment: post,
-    link: link(state),
+    link: addLink,
     mention: mention(state),
     changeWindow: resize,
     selectTopic: choose,
@@ -372,12 +470,22 @@ export const Topics = pattern((state: PatternState<Board>) => {
         </details>
         <div style="display:flex;gap:24px;margin-top:16px">
           <aside style="width:40%;max-height:75vh;overflow:auto">
-            <button type="button" onClick={() => resize({ more: true })}>
-              Show More (+50)
-            </button>
-            <button type="button" onClick={() => resize({ more: false })}>
-              Show Fewer (-50)
-            </button>
+            {state.filedCount > shown && (
+              <button
+                type="button"
+                onClick={() => resize({ more: true })}
+              >
+                Show More (+50)
+              </button>
+            )}
+            {shown > 50 && (
+              <button
+                type="button"
+                onClick={() => resize({ more: false })}
+              >
+                Show Fewer (-50)
+              </button>
+            )}
             <ul style="padding:0">
               {activity.map(({ topic }) => (
                 <li>
@@ -418,6 +526,42 @@ export const Topics = pattern((state: PatternState<Board>) => {
                   {topic.body.slice(0, 32768)}
                   {topic.continuation.join("")}
                 </p>
+                {topic.bodyEdit !== undefined && (
+                  <small>
+                    Body edited by {topic.bodyEdit.by.name} at{" "}
+                    {topic.bodyEdit.at}
+                  </small>
+                )}
+                {topic.titleEdit !== undefined && (
+                  <small>Title edited by {topic.titleEdit.by.name}</small>
+                )}
+                <details>
+                  <summary>Edit from the title and body fields above</summary>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      update({
+                        topic,
+                        author: authorName,
+                        text: state.title,
+                        body: false,
+                      })}
+                  >
+                    Update title
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      update({
+                        topic,
+                        author: authorName,
+                        text: state.body,
+                        body: true,
+                      })}
+                  >
+                    Update body
+                  </button>
+                </details>
                 <cf-input
                   aria-label="Comment"
                   placeholder="Add a comment"
@@ -439,17 +583,65 @@ export const Topics = pattern((state: PatternState<Board>) => {
                 >
                   Post Comment
                 </button>
+                <cf-input
+                  aria-label="Link URL"
+                  value={state.url}
+                  oncf-input={setUrl(state)}
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    addLink({
+                      rows: [{
+                        topic,
+                        author: authorName,
+                        url: state.url,
+                        kind: "web",
+                        caption: "",
+                        removed: false,
+                      }],
+                    })}
+                >
+                  Add link
+                </button>
               </div>
             ))}
+            {selectedNumber !== 0 && (
+              <details>
+                <summary>Mention a topic</summary>
+                {topics.slice(0, shown).map((target) => (
+                  <button
+                    type="button"
+                    onClick={() => cite({ number: selectedNumber, target })}
+                  >
+                    Mention #{target.number} {target.title}
+                  </button>
+                ))}
+              </details>
+            )}
             {selectedNumber !== 0 && <h3>Links</h3>}
             <ul>
               {links.map((item) => (
                 <li>
                   <strong>{item.caption || item.kind}</strong>{" "}
                   <code>{item.url}</code>
+                  <button
+                    type="button"
+                    onClick={() => dropLink({ item: item, author: authorName })}
+                  >
+                    Retract link
+                  </button>
                 </li>
               ))}
             </ul>
+            {outgoing.map((edge) => (
+              <button
+                type="button"
+                onClick={() => undo({ edge })}
+              >
+                Unmention #{edge.target.number}
+              </button>
+            ))}
             {selectedNumber !== 0 && <h3>Mentioned By</h3>}
             <ul>
               {mentionedBy.map((edge) => (
@@ -463,6 +655,22 @@ export const Topics = pattern((state: PatternState<Board>) => {
                 </li>
               ))}
             </ul>
+            {state.links.filter((row) =>
+              row.topic.number === selectedNumber && row.retracted !== undefined
+            ).slice(0, 200).map((row) => (
+              <small>
+                Link retracted by{" "}
+                {row.retracted === undefined ? "" : row.retracted.by.name}
+              </small>
+            ))}
+            {state.comments.filter((row) =>
+              row.topic.number === selectedNumber && row.retracted !== undefined
+            ).slice(0, 200).map((row) => (
+              <small>
+                Comment retracted by{" "}
+                {row.retracted === undefined ? "" : row.retracted.by.name}
+              </small>
+            ))}
             {selectedNumber !== 0 && <h3>Comments</h3>}
             <ol>
               {comments.map((row) => (
@@ -472,6 +680,13 @@ export const Topics = pattern((state: PatternState<Board>) => {
                     {row.text}
                     {row.continuation.join("")}
                   </p>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      dropComment({ item: row, author: authorName })}
+                  >
+                    Retract comment
+                  </button>
                 </li>
               ))}
             </ol>

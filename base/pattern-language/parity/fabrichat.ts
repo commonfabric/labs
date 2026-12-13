@@ -1,20 +1,242 @@
 /** LIFE-39 decisions for fabrichat. Parameterized cases use their registration template. */
 import type { ParityMap } from "./harness.ts";
 
-export const scenario = "room authors, drafts and reactions";
-
+// The room and invitation checks use one readable catalog. They cover user
+// actions, with separate principals and home profiles. They make no claim
+// about cross-space grants, label variants or manager storage.
 export const decisions: ParityMap = [
   {
     originalTest:
       "integration/fabrichat-composer-drafts.test.ts#retains refused text for an Enter retry and clears only the successful composer's draft",
     status: "covered",
-    counterpart: scenario,
+    counterpart: "retry",
   },
   {
     originalTest:
       "integration/fabrichat.test.ts#lets each person join with their own profile, send, and react",
     status: "covered",
-    counterpart: scenario,
+    counterpart: "participants",
+  },
+  {
+    originalTest:
+      'integration/fabrichat-created-room-multi-runtime.test.ts#`with server execution ${serverExecution ? "on" : "off"}` / reports a new group as the room `rooms` lists',
+    status: "covered",
+    counterpart: "created",
+  },
+  {
+    originalTest:
+      "integration/fabrichat-labeled-catalog-multi-runtime.test.ts#lists two groups created in a row",
+    status: "covered",
+    counterpart: "consecutive",
+  },
+  {
+    originalTest:
+      "integration/fabrichat-labeled-own-profile-multi-runtime.test.ts#creates a group with no other members",
+    status: "covered",
+    counterpart: "alone",
+  },
+  {
+    originalTest:
+      "integration/fabrichat-manager.test.ts#lists this user among the participants of each room it creates",
+    status: "covered",
+    counterpart: "creator",
+  },
+  {
+    originalTest:
+      "integration/fabrichat-repeated-creates-multi-runtime.test.ts#creates groups after a start the manager refuses",
+    status: "covered",
+    counterpart: "afterRefusal",
+  },
+  {
+    originalTest:
+      "integration/fabrichat-repeated-creates-multi-runtime.test.ts#creates groups one after another",
+    status: "covered",
+    counterpart: "repeated",
+  },
+  {
+    originalTest:
+      "integration/fabrichat-room-list-kept-rooms.test.ts#a fresh client listing the rooms / lists every room with the kind and title its manager recorded",
+    status: "covered",
+    counterpart: "catalog",
+  },
+  {
+    originalTest:
+      'integration/fabrichat-room-profile-wish-multi-runtime.test.ts#`with server execution ${serverExecution ? "on" : "off"}` / gives the sender of a message the rights to edit, delete and obliterate it',
+    status: "covered",
+    counterpart: "sender",
+  },
+  {
+    originalTest:
+      "integration/fabrichat-spaces-multi-runtime.test.ts#lets an invited member send through the manager-created root room",
+    status: "covered",
+    counterpart: "invitedSend",
+  },
+  {
+    originalTest: "system/fabrichat/add-member.test.tsx",
+    status: "covered",
+    counterpart: "invite",
+  },
+  {
+    originalTest: "system/fabrichat/creation.test.tsx",
+    status: "covered",
+    counterpart: "creation",
+  },
+  {
+    originalTest: "system/fabrichat/direct.test.tsx",
+    status: "covered",
+    counterpart: "direct",
+  },
+  {
+    originalTest: "system/fabrichat/join.test.tsx",
+    status: "covered",
+    counterpart: "join",
+  },
+  {
+    originalTest: "system/fabrichat/members.test.tsx",
+    status: "covered",
+    counterpart: "members",
+  },
+  {
+    originalTest: "system/fabrichat/shared-room.test.tsx",
+    status: "covered",
+    counterpart: "sharedRoom",
+  },
+  {
+    originalTest:
+      "system/fabrichat/message-row-malformed-reactions.test.ts#tallies / counts each well-formed reaction",
+    status: "covered",
+    counterpart: "tally",
+  },
+  {
+    originalTest:
+      "system/fabrichat/logic.test.ts#views / counts each thread's replies",
+    status: "covered",
+    counterpart: "counts",
+  },
+  {
+    originalTest:
+      "system/fabrichat/logic.test.ts#views / returns `false` from `isInMain()` for a thread-only reply",
+    status: "covered",
+    counterpart: "mainOnly",
+  },
+  {
+    originalTest:
+      "system/fabrichat/logic.test.ts#windowSlice() / returns an empty window over an empty view",
+    status: "covered",
+    counterpart: "emptyWindow",
+  },
+  {
+    originalTest:
+      "system/fabrichat/logic.test.ts#windowSlice() / returns the newest messages of a view for a window at its end",
+    status: "covered",
+    counterpart: "newest",
+  },
+  {
+    originalTest:
+      "system/fabrichat/logic.test.ts#windowSlice() / returns the whole view, with nothing beyond it, for a window as large as it or larger",
+    status: "covered",
+    counterpart: "whole",
+  },
+  {
+    originalTest: "system/fabrichat/join-on-write.test.tsx",
+    status: "covered",
+    counterpart: "joinOnWrite",
+  },
+  {
+    originalTest: "system/fabrichat/multi-user.test.tsx",
+    status: "covered",
+    counterpart: "multiUser",
+  },
+  {
+    originalTest: "system/fabrichat/reactions.test.tsx",
+    status: "covered",
+    counterpart: "toggles",
+  },
+  {
+    originalTest: "system/fabrichat/reply-ownership.test.tsx",
+    status: "covered",
+    counterpart: "replyAuthor",
+  },
+  {
+    originalTest: "system/fabrichat/viewer.test.tsx",
+    status: "covered",
+    counterpart: "viewer",
+  },
+  {
+    originalTest:
+      "integration/fabrichat-row-first-act.test.ts#records a watching member's first reaction and first thread reply as that member's",
+    status: "covered",
+    counterpart: "firstAct",
+  },
+  {
+    originalTest: "system/fabrichat/attachments.test.tsx",
+    status: "covered",
+    counterpart: "pin",
+  },
+  {
+    originalTest: "system/fabrichat/composer-attach.test.tsx",
+    status: "covered",
+    counterpart: "attachment",
+  },
+  {
+    originalTest: "system/fabrichat/composer-replies.test.tsx",
+    status: "covered",
+    counterpart: "staleQuote",
+  },
+  {
+    originalTest: "system/fabrichat/composer.test.tsx",
+    status: "covered",
+    counterpart: "composer",
+  },
+  {
+    originalTest: "system/fabrichat/reader-state.test.tsx",
+    status: "covered",
+    counterpart: "reader",
+  },
+  {
+    originalTest: "system/fabrichat/refusals.test.tsx",
+    status: "covered",
+    counterpart: "refusals",
+  },
+  {
+    originalTest: "system/fabrichat/reply-counts.test.tsx",
+    status: "covered",
+    counterpart: "replyCounts",
+  },
+  {
+    originalTest: "system/fabrichat/reply-rules.test.tsx",
+    status: "covered",
+    counterpart: "quoteRules",
+  },
+  {
+    originalTest: "system/fabrichat/room.test.tsx",
+    status: "covered",
+    counterpart: "room",
+  },
+  {
+    originalTest: "system/fabrichat/row-editor.test.tsx",
+    status: "covered",
+    counterpart: "editor",
+  },
+  {
+    originalTest: "system/fabrichat/thread-sessions.test.tsx",
+    status: "covered",
+    counterpart: "sessions",
+  },
+  {
+    originalTest: "system/fabrichat/threads.test.tsx",
+    status: "covered",
+    counterpart: "threads",
+  },
+  {
+    originalTest: "system/fabrichat/window-sessions.test.tsx",
+    status: "covered",
+    counterpart: "windowSessions",
+  },
+  {
+    originalTest: "system/fabrichat/windows.test.tsx",
+    status: "covered",
+    counterpart: "windows",
   },
   ...[
     "integration/fabrichat-add-offer-multi-runtime.test.ts#offers a room through a profile whose pointer document holds a copy of the inbox's label beneath its slot",
@@ -24,7 +246,6 @@ export const decisions: ParityMap = [
     "integration/fabrichat-container-index.test.ts#lists a declared chat reached through a document holding only a link while the list carries a label",
     "integration/fabrichat-container-index.test.ts#lists a room once through standalone and container entries and keeps forgetting it independent of its container",
     'integration/fabrichat-created-room-multi-runtime.test.ts#`with server execution ${serverExecution ? "on" : "off"}` / reports a new direct room as the room `rooms` lists, with its counterpart',
-    'integration/fabrichat-created-room-multi-runtime.test.ts#`with server execution ${serverExecution ? "on" : "off"}` / reports a new group as the room `rooms` lists',
     "integration/fabrichat-deleted-room.test.ts#takes a deleted room's notice off the page, and leaves a live room's",
     'integration/fabrichat-file-store-multi-runtime.test.ts#`with server execution ${serverExecution ? "on" : "off"}` / offers each member a removal exactly where the store then admits it',
     'integration/fabrichat-file-store-multi-runtime.test.ts#`with server execution ${serverExecution ? "on" : "off"}` / refuses the first add of a member whose home lists no profile, as having no profile',
@@ -46,7 +267,6 @@ export const decisions: ParityMap = [
     "integration/fabrichat-join.test.ts#offers a group to someone its owner adds from the room, through the owner's manager",
     "integration/fabrichat-join.test.ts#starts a direct chat from a participant's chip in a group room",
     "integration/fabrichat-labeled-catalog-multi-runtime.test.ts#lists each group created after a retitle carries the label onto an entry's title",
-    "integration/fabrichat-labeled-catalog-multi-runtime.test.ts#lists two groups created in a row",
     "integration/fabrichat-labeled-catalog-multi-runtime.test.ts#offers a direct room found again to its counterpart, through their profile's inbox",
     "integration/fabrichat-labeled-catalog-multi-runtime.test.ts#offers a group to a member added to it, through their profile's inbox",
     "integration/fabrichat-labeled-inbox-multi-runtime.test.ts#offers a direct room found again to its counterpart, and stops listing their notice",
@@ -55,7 +275,6 @@ export const decisions: ParityMap = [
     "integration/fabrichat-labeled-manager-multi-runtime.test.ts#records a send and an add in a room whose viewer's manager carries a label the room's space doesn't admit",
     "integration/fabrichat-labeled-own-profile-multi-runtime.test.ts#creates a direct room with someone named by principal",
     "integration/fabrichat-labeled-own-profile-multi-runtime.test.ts#creates a group naming one of her own profiles",
-    "integration/fabrichat-labeled-own-profile-multi-runtime.test.ts#creates a group with no other members",
     'integration/fabrichat-manager-profile-wish-multi-runtime.test.ts#`with server execution ${serverExecution ? "on" : "off"}` / keeps the start controls enabled, and the address, in the documents a session that found the profile reads, after a session whose wish failed runs the manager',
     "integration/fabrichat-manager-quiet-multi-runtime.test.ts#commits nothing more once every runtime has caught up with a room a stranger can't read",
     "integration/fabrichat-manager-sessions-multi-runtime.test.ts#writes as many documents in a later session's scope whether the manager lists one room or three",
@@ -63,7 +282,6 @@ export const decisions: ParityMap = [
     "integration/fabrichat-manager.test.ts#creates each room in a space of its own that grants its members alone",
     "integration/fabrichat-manager.test.ts#declares each room's space a `fabrichat-room`",
     "integration/fabrichat-manager.test.ts#grants everyone WRITE on a group room made joinable by its link",
-    "integration/fabrichat-manager.test.ts#lists this user among the participants of each room it creates",
     "integration/fabrichat-manager.test.ts#reads a chip's `target.name`, arriving as the link to a profile, as that profile's cell",
     "integration/fabrichat-offer-no-stream-multi-runtime.test.ts#a member whose inbox is in a deleted space / lists them on a group's roster, and offers the room to its other member",
     "integration/fabrichat-offer-no-stream-multi-runtime.test.ts#a member whose inbox is in a deleted space / reads `offered` for an add, and lists them on the roster with no notice",
@@ -81,9 +299,7 @@ export const decisions: ParityMap = [
     "integration/fabrichat-placed-room.test.ts#stores a message in a social space while the viewer's manager has a confidential catalog in Home",
     "integration/fabrichat-placement-deleted.test.ts#reads `deleted` for a room whose space the memory server refuses as deleted",
     "integration/fabrichat-refused-room.test.ts#draws a room's notice after the person, removed from the room, starts the chat again",
-    "integration/fabrichat-repeated-creates-multi-runtime.test.ts#creates groups after a start the manager refuses",
     "integration/fabrichat-repeated-creates-multi-runtime.test.ts#creates groups after finding a direct room again",
-    "integration/fabrichat-repeated-creates-multi-runtime.test.ts#creates groups one after another",
     "integration/fabrichat-room-list-adoption.test.ts#adopting a room that a client opens while it adopts / leaves the opened room's piece running, and stops the other's",
     "integration/fabrichat-room-list-adoption.test.ts#adopting rooms the catalog lists with no membership / a client booting after the adoption / adopts nothing, and receives no document from any room's space",
     "integration/fabrichat-room-list-adoption.test.ts#adopting rooms the catalog lists with no membership / leaves no intent outstanding and no speculative entry in a room's space",
@@ -111,7 +327,6 @@ export const decisions: ParityMap = [
     "integration/fabrichat-room-list-kept-rooms.test.ts#a fresh client listing a direct room started with a profile / receives no document from the profile's space until it reads the profile",
     "integration/fabrichat-room-list-kept-rooms.test.ts#a fresh client listing the rooms / is refused no room's space while it lists them",
     "integration/fabrichat-room-list-kept-rooms.test.ts#a fresh client listing the rooms / lists each room with the message count its manager last heard",
-    "integration/fabrichat-room-list-kept-rooms.test.ts#a fresh client listing the rooms / lists every room with the kind and title its manager recorded",
     "integration/fabrichat-room-list-kept-rooms.test.ts#a fresh client listing the rooms / opens no session to any room's space, from bring-up on",
     "integration/fabrichat-room-list-kept-rooms.test.ts#a fresh client listing the rooms / receives no document from another room's space when it creates a group",
     "integration/fabrichat-room-list-kept-rooms.test.ts#a fresh client listing the rooms / receives no document from another room's space when it opens a direct room",
@@ -132,7 +347,6 @@ export const decisions: ParityMap = [
     "integration/fabrichat-room-list-offered.test.ts#two people adopting one room at once / leaves both on the room's roster",
     "integration/fabrichat-room-list-offered.test.ts#two people adopting one room at once / records each one's adoption",
     "integration/fabrichat-room-members-multi-runtime.test.ts#gives each session the members it can read, with the profiles it can read as theirs, and commits nothing more once every runtime has caught up",
-    'integration/fabrichat-room-profile-wish-multi-runtime.test.ts#`with server execution ${serverExecution ? "on" : "off"}` / gives the sender of a message the rights to edit, delete and obliterate it',
     'integration/fabrichat-room-profile-wish-multi-runtime.test.ts#`with server execution ${serverExecution ? "on" : "off"}` / keeps the profile in the room documents a session that found it reads, after a session whose wish failed runs the room',
     'integration/fabrichat-room-sessions-multi-runtime.test.ts#`with server execution ${serverExecution ? "on" : "off"}` / writes as many documents in a later session\'s scope whether the room holds one message or four',
     'integration/fabrichat-rooms-unservable-entry-multi-runtime.test.ts#`with server execution ${serverExecution ? "on" : "off"}` / `lists each new group, and the people of the rooms listed, beside a ${kind} membership in a room this replica can\'t serve`',
@@ -142,7 +356,6 @@ export const decisions: ParityMap = [
     "integration/fabrichat-spaces-multi-runtime.test.ts#lets a direct room's counterpart read it, and refuses a stranger",
     "integration/fabrichat-spaces-multi-runtime.test.ts#lets a group room's member add a stranger from the room's add control",
     "integration/fabrichat-spaces-multi-runtime.test.ts#lets a group room's member read it, and refuses a stranger",
-    "integration/fabrichat-spaces-multi-runtime.test.ts#lets an invited member send through the manager-created root room",
     "integration/fabrichat-spaces-multi-runtime.test.ts#lets anyone read a group room made joinable by its link",
     "integration/fabrichat-spaces-multi-runtime.test.ts#reads a group room's message count through the manager's link, and starts a room after it",
     "integration/fabrichat-spaces-multi-runtime.test.ts#refuses an add to a direct room, even from its counterpart's own control",
@@ -155,23 +368,18 @@ export const decisions: ParityMap = [
     "integration/fabrichat-stamped-title-offers-multi-runtime.test.ts#offers a group to a member added to it, through their profile's inbox",
     "system/fabrichat/accept.test.tsx",
     "system/fabrichat/add-member-offers.test.tsx",
-    "system/fabrichat/add-member.test.tsx",
     "system/fabrichat/catalog-validation.test.tsx",
     "system/fabrichat/container-archive.test.tsx",
     "system/fabrichat/counterpart-profile.test.tsx",
-    "system/fabrichat/creation.test.tsx",
     "system/fabrichat/deleted-rooms.test.tsx",
     "system/fabrichat/direct-label.test.tsx",
     "system/fabrichat/direct-reoffer.test.tsx",
-    "system/fabrichat/direct.test.tsx",
     "system/fabrichat/file-store.test.tsx",
-    "system/fabrichat/join.test.tsx",
     "system/fabrichat/labeled-manager-join.test.tsx",
     "system/fabrichat/labeled-manager.test.tsx",
     "system/fabrichat/labels.test.tsx",
     "system/fabrichat/manager-refusals.test.tsx",
     "system/fabrichat/manager.test.tsx",
-    "system/fabrichat/members.test.tsx",
     "system/fabrichat/offers.test.tsx",
     "system/fabrichat/people.test.tsx",
     "system/fabrichat/placement.test.tsx",
@@ -183,7 +391,6 @@ export const decisions: ParityMap = [
     "system/fabrichat/room-files.test.tsx",
     "system/fabrichat/room-link.test.tsx",
     "system/fabrichat/room-members.test.tsx",
-    "system/fabrichat/shared-room.test.tsx",
     "system/fabrichat/start.test.tsx",
   ].map((originalTest) => ({
     originalTest,
@@ -225,7 +432,6 @@ export const decisions: ParityMap = [
     "system/fabrichat/message-row-malformed-reactions.test.ts#tallies / a stored reaction its schema doesn't accept / is left out when its `emoji` isn't text",
     "system/fabrichat/message-row-malformed-reactions.test.ts#tallies / a stored reaction its schema doesn't accept / is left out when its `reactorProfile` isn't a link",
     "system/fabrichat/message-row-malformed-reactions.test.ts#tallies / a stored reaction its schema doesn't accept / is left out when its `sentAt` is a bare bigint",
-    "system/fabrichat/message-row-malformed-reactions.test.ts#tallies / counts each well-formed reaction",
     "system/fabrichat/room-malformed-messages.test.ts#a stored message its schema doesn't accept / is left out when it lacks a `sentAt`",
     "system/fabrichat/room-malformed-messages.test.ts#a stored message its schema doesn't accept / is left out when its `body` is neither text nor the deleted marker",
     "system/fabrichat/room-malformed-messages.test.ts#a stored message its schema doesn't accept / is left out when its `sentAt` is a bare bigint",
@@ -261,16 +467,11 @@ export const decisions: ParityMap = [
     "system/fabrichat/logic.test.ts#threadExcerpt() / returns longer text cut before a word the cut falls within",
     "system/fabrichat/logic.test.ts#threadExcerpt() / returns no code point split by the cut",
     "system/fabrichat/logic.test.ts#threadExcerpt() / returns text within the length as it stands",
-    "system/fabrichat/logic.test.ts#views / counts each thread's replies",
     "system/fabrichat/logic.test.ts#views / gives each thread's newest reply time, whatever the list's order",
     "system/fabrichat/logic.test.ts#views / places each message in the main conversation, in a thread, or both",
-    "system/fabrichat/logic.test.ts#views / returns `false` from `isInMain()` for a thread-only reply",
     "system/fabrichat/logic.test.ts#windowCount() / returns 0 for a count that is negative, not finite, or not a number",
     "system/fabrichat/logic.test.ts#windowCount() / returns the count requested, rounded down, up to the most",
-    "system/fabrichat/logic.test.ts#windowSlice() / returns an empty window over an empty view",
-    "system/fabrichat/logic.test.ts#windowSlice() / returns the newest messages of a view for a window at its end",
     "system/fabrichat/logic.test.ts#windowSlice() / returns the oldest messages of a view for a window at its start",
-    "system/fabrichat/logic.test.ts#windowSlice() / returns the whole view, with nothing beyond it, for a window as large as it or larger",
   ].map((originalTest) => ({
     originalTest,
     status: "dropped" as const,
@@ -279,8 +480,6 @@ export const decisions: ParityMap = [
   })),
   ...[
     "system/fabrichat/actor-ownership.test.tsx",
-    "system/fabrichat/join-on-write.test.tsx",
-    "system/fabrichat/multi-user.test.tsx",
     "system/fabrichat/own-messages.test.tsx",
     "system/fabrichat/owner-obliteration.test.tsx",
     "system/fabrichat/participant-chat.test.tsx",
@@ -289,39 +488,21 @@ export const decisions: ParityMap = [
     "system/fabrichat/profile-unavailable.test.tsx",
     "system/fabrichat/reaction-controls.test.tsx",
     "system/fabrichat/reaction-ownership.test.tsx",
-    "system/fabrichat/reactions.test.tsx",
-    "system/fabrichat/reply-ownership.test.tsx",
     "system/fabrichat/same-name.test.tsx",
-    "system/fabrichat/viewer.test.tsx",
   ].map((originalTest) => ({
     originalTest,
     status: "dropped" as const,
     reason:
-      "The room trace uses one profile per principal. It does not exercise profile switching, multiple actors sharing a profile or owner moderation.",
+      "The room uses one home profile per principal and fixed moderation by room kind. It lacks profile switching, shared profiles, participant chips and cross-space message references.",
   })),
   ...[
-    "integration/fabrichat-row-first-act.test.ts#records a watching member's first reaction and first thread reply as that member's",
     "system/fabrichat/activity.test.tsx",
-    "system/fabrichat/attachments.test.tsx",
-    "system/fabrichat/composer-attach.test.tsx",
-    "system/fabrichat/composer-replies.test.tsx",
-    "system/fabrichat/composer.test.tsx",
     "system/fabrichat/display.test.tsx",
     "system/fabrichat/message-links.test.tsx",
-    "system/fabrichat/reader-state.test.tsx",
-    "system/fabrichat/refusals.test.tsx",
-    "system/fabrichat/reply-counts.test.tsx",
-    "system/fabrichat/reply-rules.test.tsx",
-    "system/fabrichat/room.test.tsx",
-    "system/fabrichat/row-editor.test.tsx",
-    "system/fabrichat/thread-sessions.test.tsx",
-    "system/fabrichat/threads.test.tsx",
-    "system/fabrichat/window-sessions.test.tsx",
-    "system/fabrichat/windows.test.tsx",
   ].map((originalTest) => ({
     originalTest,
     status: "dropped" as const,
     reason:
-      "The row composer uses piece previews and inline threads. The original attachment store, reply rules, reader windows and separate row components have no complete counterpart.",
+      "The room has no activity feed or message deep links. Its renderer mounts conditional elements directly, without the original static hidden properties.",
   })),
 ];

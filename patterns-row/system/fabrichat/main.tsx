@@ -32,6 +32,28 @@ interface Conversation extends Chat {
   attachments: Members<Attachment>;
 }
 
+/** Starts a group in this catalog and joins its creator once. */
+const createGroup = handler<
+  Change,
+  Pick<Chat, "rooms" | "members" | "profile">
+>(
+  ({ detail }, s, { issuer }) => {
+    const name = displayName(s.profile, issuer);
+    if (name === "") throw new Error("Set a profile first.");
+    const key = detail.value.trim();
+    if (
+      key === "" || s.rooms.some((room) =>
+        room.key === key ||
+        (room.place.kind === "group" && room.place.title === key)
+      )
+    ) {
+      throw new Error("Enter a new group name.");
+    }
+    s.rooms.push({ key, place: { kind: "group", title: key }, owner: issuer });
+    s.members.push({ room: key, actor: issuer, name });
+  },
+);
+
 // The catalog is a single readable space. An offer records intent within it.
 const invite = handler<
   { person: Member },
@@ -309,6 +331,13 @@ export const FabriChat = pattern(
               FabriChat
             </h2>
             <h4>Conversations</h4>
+            {!unavailable && (
+              <cf-input
+                aria-label="New group"
+                placeholder="New group · Enter to create"
+                oncf-submit={createGroup(s)}
+              />
+            )}
             {s.rooms.map((room) => (
               <button
                 type="button"
@@ -599,6 +628,23 @@ export const FabriChat = pattern(
               {all.filter((m) => m === root || m.root === root).map((m) => (
                 <div>
                   <MessageRow content={bubble(m, viewer)} />
+                  {m.root !== undefined && m.status === "live" &&
+                    m.body?.author === viewer && (
+                    <div>
+                      <button
+                        type="button"
+                        onClick={() => act({ mode: "edit", target: m })}
+                      >
+                        Edit reply
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => act({ mode: "delete", target: m })}
+                      >
+                        Delete reply
+                      </button>
+                    </div>
+                  )}
                   {m.status === "live" && m.card !== undefined && (
                     <div style="margin-left:48px;margin-top:8px">
                       {m.card.item !== undefined && <span>{m.card.item}</span>}
