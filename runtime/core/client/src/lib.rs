@@ -1,6 +1,7 @@
 //! An authenticated, sequential row client. Only the server executes patterns.
 
 #![forbid(unsafe_code)]
+#![cfg(not(target_arch = "wasm32"))]
 
 mod bundle;
 mod calls;

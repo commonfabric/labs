@@ -2,10 +2,17 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(target_arch = "wasm32")]
+fn main() {}
+
+#[cfg(not(target_arch = "wasm32"))]
 mod args;
+#[cfg(not(target_arch = "wasm32"))]
 mod keys;
+#[cfg(not(target_arch = "wasm32"))]
 mod space;
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::{
     fs,
     io::{self, IsTerminal, Write},
@@ -13,15 +20,20 @@ use std::{
     process::ExitCode,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
 use clap::Parser;
+#[cfg(not(target_arch = "wasm32"))]
 use commonfabric_core_client::{
     Address, Client, Condition, Failure, Id, Read, Result, bundle, fixed, parse_lenient, random,
     usage,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use serde_json::{Value, json};
 
+#[cfg(not(target_arch = "wasm32"))]
 use args::{Cli, Command, View};
 
+#[cfg(not(target_arch = "wasm32"))]
 fn code(reply: &Value) -> u8 {
     match reply["status"].as_str() {
         Some(
@@ -54,10 +66,12 @@ fn code(reply: &Value) -> u8 {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn address(text: &str) -> Result<Address> {
     Ok(parse_lenient(text, None).map_err(|_| usage("Invalid address"))?)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn view(v: &View) -> Result<Read> {
     Ok(Read {
         count: v.count,
@@ -73,6 +87,7 @@ fn view(v: &View) -> Result<Read> {
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn confirm(terms: &Value, scripted: bool) -> Result<bool> {
     if !scripted && (!io::stdin().is_terminal() || !io::stderr().is_terminal()) {
         return Ok(false);
@@ -88,10 +103,12 @@ fn confirm(terms: &Value, scripted: bool) -> Result<bool> {
     Ok(line.trim_end() == "yes")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn event_id(cli: &Cli) -> Result<Id> {
     cli.event_id.as_deref().map_or_else(random, fixed)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn run(cli: Cli) -> Result<Value> {
     use Command::*;
     match &cli.command {
@@ -220,6 +237,7 @@ async fn run(cli: Cli) -> Result<Value> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let result = run(Cli::parse())
@@ -232,7 +250,7 @@ async fn main() -> ExitCode {
     ExitCode::from(code(&result))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 

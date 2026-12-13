@@ -1,5 +1,7 @@
 //! Drives both unmodified executables through the signed directory listener.
 
+#![cfg(not(target_arch = "wasm32"))]
+
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
