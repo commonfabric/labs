@@ -367,8 +367,9 @@ pattern that is rewritten is held to what the original passed.
   rewritten one, or a recorded decision that the behavior is dropped. A
   _parity map_ committed with the rewritten pattern lists each original test
   and its counterpart, and a check fails when an original test has neither.
-- **LIFE-40.** A counterpart is run twice: against the plan with no browser,
-  and through the rendered control in a browser.
+- **LIFE-40.** A counterpart is a pattern test (LIFE-78) that reaches the
+  behavior both ways: by a send to the verb, and by an activation of the
+  rendered control (LIFE-81). Neither starts a browser.
 - **LIFE-41.** Parity covers who may act. A person the original keeps from
   an action is kept from it in the handler and is shown no control for it.
 - **LIFE-42.** A view of the rewritten pattern returns the same rows as the
@@ -419,64 +420,75 @@ and a case that shows it:
 
 ### Pattern tests
 
-- **LIFE-78.** A _pattern test_ is a TypeScript module whose name ends in
-  `.test.ts` or `.test.tsx`, kept beside the pattern it tests. It is an
-  ordinary program and not a pattern. The compiler compiles it into no
-  plan, no bundle holds it, and the limits of the pattern language do not
-  apply to it. It imports a pattern's modules for their types, so the name
-  of a verb, the type of its event, and the type of a view's rows are
-  checked when the test is type-checked.
-- **LIFE-79.** A pattern test is a client (LIFE-49) and reaches nothing that
-  a client does not. It makes principals, creates a space, saves the
-  pattern's bundle, makes instances, calls verbs, reads and follows exported
-  views and queries, and states what each outcome and each read has to be.
-  It reads a row only through an export and changes one only through a verb
-  (LIFE-73). The server has no message, route, or configuration key that
-  exists for a test. What a test has to observe, the pattern exports. A test
-  holds sessions of several principals at once, and several sessions of one
-  principal, and their acts run in the order the test states. The functions
-  a test calls are the row client's
-  ([CONN-1](17-connection-and-compatibility.md)), with one module beside
-  them that starts the deployment of LIFE-80 and makes principals. There is
-  no second client for tests.
-- **LIFE-80.** The command that runs pattern tests starts the server's
-  shipped binary ([VERIFY-23](14-verification.md)) on a directory that it
-  makes, with the configuration a deployment has by default and the settings
-  the test file states. Each test has a space of its own. Each principal a
-  test names is a key the runner makes. It opens its sessions by the
-  handshake, is an owner only of a space it created, and has any other role
-  only through `grant` or a redeemed invitation. For a reviewed verb, of the
-  space instance or of a pattern, the runner signs the evidence with the
-  test principal's key. This is the one case in which a client this
-  repository ships produces evidence where no person acted, and the runner
-  does it only with a key it made and only toward the server it started. The
-  command removes the directory when the run ends. An option keeps it and
-  prints its path, and the inspector opens the files there (LIFE-50).
-- **LIFE-81.** One test file runs in two ways, and the command makes the
-  plain run alone unless the rendered run is asked for. In the _plain run_
-  each session is a row client, and an act is an event the test sends. In
-  the _rendered run_ each session is the engine client in a browser, and an
-  act is made on the page. A test states an act once: the verb, its event,
-  and, for the rendered run, the controls a person would fill and the
-  control that sends the verb, each named by its role and its accessible
-  name. The plain run sends the event. The rendered run fills and activates
-  the controls, and fails where the event the page sent differs from the
-  event the test stated. A read of an exported view is the same in both
-  runs, and a test may also state what the page has to show. A test that
-  names no control has a plain run only. A counterpart of LIFE-39 is a
-  pattern test that has both runs.
+- **LIFE-78.** A _pattern test_ is a module whose name ends in `.test.ts`
+  or `.test.tsx`, kept beside the pattern it tests and written in the
+  pattern language. It applies the pattern with its inputs bound
+  ([LANG-113](02-pattern-language.md)), names the principals that act and
+  the role each holds, and gives a list of steps. The pattern compiler
+  compiles it under the typing rules of every pattern, so a misspelled
+  verb and an event of the wrong type are compile errors. What it
+  compiles to is a _test plan_, which no space holds and no `save`
+  carries. A test file imports patterns and the test functions of the
+  authoring package and nothing else, and it has no input or output of
+  its own, as no pattern has.
+- **LIFE-79.** A step names the principal that makes it and is one of
+  these:
+
+  | Step | What it does |
+  | --- | --- |
+  | Send | Sends an event to a verb and states the outcome: committed, with a predicate over the result, or refused, with the class |
+  | Expect | Reads an exported view or query and states a predicate over its rows |
+  | Activate | Finds a control in the rendered view, sets the fields the step names, and activates it (LIFE-81) |
+  | Wait | Moves the clock forward by a stated time |
+
+  The event of a send, the values of an activation, and each predicate
+  are pure functions in the pattern language over what the step's
+  principal reads from exports at that step, so a step can send the row
+  an earlier step made. Steps run in the order listed, and a test has as
+  many principals as it names. A step does nothing that a session of its
+  principal could not do: it reads a row only through an export and
+  changes one only through a verb (LIFE-73). What a test has to observe,
+  the pattern exports.
+- **LIFE-80.** The command that runs pattern tests runs them in its own
+  process, with no server process, no socket, no browser, and no
+  JavaScript engine. It links the crates the server's binary links, and
+  each step passes the code that a session's message passes: admission
+  by role, the handler, the commit path, and the labels on every read.
+  The server has no message, route, or configuration key that exists for
+  a test. Each test has a space of its own in a store in memory. Each
+  principal is a key the runner makes. The first one is the owner by the
+  space's genesis, and each other has its role through `grant`. For a
+  reviewed verb, of the space instance or of a pattern, the runner signs
+  the evidence with the test principal's key. This is the one case in
+  which a tool this repository ships produces evidence where no person
+  acted, and the runner does it only with a key it made and only for a
+  store it made. The runner owns the clock: a test starts at a fixed
+  time, and the time moves only by a wait step. A pattern test is an
+  author's test of a pattern and not a test of a requirement of this
+  specification, so [VERIFY-23](14-verification.md) does not apply to it.
+- **LIFE-81.** For an activation, the runner evaluates the view's
+  template for the step's principal with the core, as the engine client
+  does, and gets the tree of view nodes with their bindings. It finds a
+  node by its role and its accessible name and sends the event that the
+  node's binding yields from the values the step set. A control that the
+  principal is not shown is not found, which is how a test states
+  LIFE-41. The runner has no layout, no styles, no focus, and none of a
+  host element's own behavior. No pattern test starts a browser. Tests in
+  a browser are this repository's tests of the engine client and of the
+  shell ([Client and rendering](09-client-and-rendering.md#tests)), and a
+  pattern's author writes none: what a pattern test cannot find is a
+  defect of the engine client or of layout.
 - **LIFE-82.** The command prints, for each test, whether it passed. For
-  a test that failed it prints the step, what the test stated, and what
-  the session was sent: the outcome with its class, or the rows. The
-  runner started the server and is that deployment's operator, so it
-  also prints what the operator's log holds for the failed test's events,
-  which is where the cause of a `fault` is
-  ([SERVER-37](11-server-host.md)). The command has a form of output that
-  a program reads. Its exit status tells a failed test from a test file
-  that did not type-check and from a server that did not start. A run
-  takes a seed and prints it. The seed decides the order of the tests in
-  a file and the keys of the principals, and two runs with one seed send
-  the same events in the same order.
+  a test that failed it prints the step, what the step stated, and what
+  its principal was sent: the outcome with its class, or the rows. For a
+  `fault` it prints the cause, which the runner holds because it ran the
+  handler. The command has a form of output that a program reads, and
+  its exit status tells a failed test from a test file that did not
+  compile. A run takes a seed and prints it. The seed decides the keys
+  of the principals and every random value, and two runs with one seed
+  write the same batch log. An option writes each test's store to a
+  directory and prints the path, and the inspector opens the files there
+  (LIFE-50).
 
 ### Administration
 
@@ -686,10 +698,11 @@ an outcome, a retry key, and a place in the batch log
   in place, leaves out expired rows, and is refused whole when a row fails
   a raised floor.
 - **T-LIFE-9. Parity.** For each workload pattern the parity map is
-  complete, and each counterpart passes with no browser and through the
-  rendered control. The cases include a person who has not joined, two
-  parents of one view, a window with more rows than it holds, each handler
-  input, an empty value, and each text-matching rule of the original.
+  complete, and each counterpart passes, by a send and by an activation of
+  the rendered control, with no browser. The cases include a person who has
+  not joined, two parents of one view, a window with more rows than it
+  holds, each handler input, an empty value, and each text-matching rule of
+  the original.
 - **T-LIFE-10. Migration cases.** Each case in the migration table passes.
 - **T-LIFE-11. Tools.** A tool's session reads only what its principal may
   read. A write by a tool has an ingress identifier and an outcome. The
@@ -797,22 +810,21 @@ an outcome, a retry key, and a place in the batch log
   `grant` with evidence for each carried member, and the transition
   principal holds a role only in the space of LIFE-77's last sentence. A
   run of the tool with its input closed makes no grant.
-- **T-LIFE-24. Pattern tests.** A pattern with one verb a `writer` may call
-  and one reviewed verb has a test file with two principals. The plain run
-  passes: it creates a space, saves the bundle, makes an instance, grants
-  the second principal a role, calls both verbs, and reads a view. The
-  server it started is the shipped binary, each reviewed event carried
-  evidence the runner signed, and the directory is gone afterward. With the
-  option that keeps it, the directory remains, its path is printed, and the
-  inspector opens its files. A test in which the second principal follows a
-  view is sent the change the first principal's event made. With the pattern
-  changed so that the second principal's call is refused, the run fails and
-  prints the step and the class of the refusal. With a handler changed to
-  fault, the run prints the cause from the operator's log. The rendered run
-  passes, and with the template changed so that the control sends another
-  value in the event, it fails and prints both events. A test file with a
-  verb's name misspelled fails the type check, and nothing runs. Two runs
-  with one seed send the same events in the same order.
+- **T-LIFE-24. Pattern tests.** A pattern with one verb a `writer` may call,
+  one reviewed verb, an invitation that expires, and a control shown only to
+  its owner has a test file with two principals. The run passes, and it
+  starts no server process, opens no socket, and starts no browser. With the
+  pattern changed so that the second principal's send is refused, the run
+  fails and prints the step and the class of the refusal. With a handler
+  changed to fault, the run prints the cause. A step that sends the row an
+  earlier expectation read removes that row. An activation of the owner's
+  control by the second principal finds no control. With the template
+  changed so that the control's binding yields another value, the
+  expectation after the activation fails. A wait past the expiry makes the
+  next send refused, and no real time passes. A test file with a verb's name
+  misspelled does not compile, and nothing runs. Two runs with one seed
+  write the same batch log. With the option that keeps the store, the
+  inspector opens it.
 
 ## Interfaces to other modules
 
@@ -856,12 +868,10 @@ first two are parked until the milestone on lifecycle.
 - **The carry list and the list of rewritten patterns** are the owner's to
   choose, and neither is chosen. The transition tool and the rewrite are
   sized by them.
-- **Time in a pattern test.** A test cannot set the server's clock,
-  because no configuration key or message exists for a test (LIFE-79). A
-  pattern whose behavior depends on an expiry is tested with an expiry
-  short enough to wait for. Whether the runner may start the server with
-  a clock it controls is open. It would be a configuration key that a
-  deployment with real spaces refuses.
+- **The test functions.** LIFE-78 to LIFE-81 fix what a pattern test
+  states and what each kind of step does. The functions a test file
+  calls to state them are part of the pattern language and are not yet
+  in [Pattern language](02-pattern-language.md).
 - **Data written with no label.** LIFE-34 carries no document that has no
   label. A deployment whose data was written before labels existed
   carries nothing unless the data is labeled before the stop of LIFE-36,

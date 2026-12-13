@@ -64,7 +64,7 @@ same time.
 | C.9 Identity and delegation | C.8 | Statements, chains, revocation |
 | C.10 Invitations and senders | C.9, M8 for evidence | Invitations, redemption, the `sender` role |
 | C.11 Administration | M7, C.8, and M11.3 for branches | Revisions, conditions, lineages, instances, branches |
-| C.12 The command line | C.5 to C.7, then each of C.8 to C.11 for its commands | `runtime/cli/` |
+| C.12 The command line | C.5 to C.7, then each of C.8 to C.11 for its commands | A client library and the `cf-row` binary, both in Rust |
 | C.13 The inspector and the mount | M2 for the inspector, C.6 and C.7 for the mount | `runtime/state-inspector/`, `runtime/fuse/` |
 | C.14 Across servers | M10, C.8, C.9 | The two-server cases |
 | C.15 The shell | M8, C.3, C.9, C.10 | Device keys, the join page, reload |
@@ -72,7 +72,7 @@ same time.
 | C.17 The home pattern and the shipped protocols | M7, C.10 | The patterns that list a person's spaces and offers |
 | C.18 The conformance kit | C.2 to C.11 | A scripted run for clients outside this repository |
 | C.19 The deployed path | C.2 to C.18, C.20 | The server's one form, each surface's shipped entry point, and the removal of what only tests reach |
-| C.20 Pattern tests | C.8, C.11 apart from its branches, C.12, and C.15 for the rendered run | The module that starts a test's deployment, and the command that runs test files |
+| C.20 Pattern tests | The pattern compiler of the language lane, C.8, C.11 apart from its branches, C.12 | The test functions, their lowering to a test plan, and the runner |
 
 ### C.0 What the other packages are built on
 
@@ -143,8 +143,8 @@ same time.
 - **Rules.** Every message gains its kind, its length, and a list of
   tagged fields before any other package adds a message. No code path
   that decides compatibility reads a build identifier.
-- **Tests.** T-CONN-2 to T-CONN-7, T-CONN-11, T-CONN-12. T-CONN-13 with
-  C.19.
+- **Tests.** T-CONN-2 to T-CONN-7, T-CONN-11, T-CONN-12, T-CONN-14. T-CONN-13
+  with C.19.
 
 ### C.3 Builds and assets
 
@@ -277,19 +277,27 @@ same time.
 
 ### C.12 The command line
 
-- [ ] **Goal.** `cf` is a row client. It has the commands of LIFE-53 and
-      LIFE-75, prints canonical addresses, journals an event before it
-      sends it, and exits with a status per outcome.
+- [ ] **Goal.** `cf-row` is a binary in Rust and a row client. It has the
+      commands of LIFE-53 and LIFE-75, prints canonical addresses,
+      journals an event before it sends it, and exits with a status per
+      outcome. It is built on a client library in Rust that holds what
+      every command needs: the session and its handshake, a chain of
+      delegations, resolve, describe, read, follow, call, the journal and
+      the outcome query, `save`, and evidence from a terminal.
 - **Read first.** Surfaces: "The command line". Invocation and outcomes:
   "Four callers".
-- **Files owned.** `runtime/cli/`.
-- **Rules.** A command is selected by the kind of server the tool
-  connects to, so a tool pointed at today's runtime takes its existing
-  path until [M12.5](m12-cutover.md) removes that path.
-  `deno task check-command-docs` and `deno task check-completion-slots`
-  hold after each change. The package starts with resolve, describe,
-  read, and call, and adds a command when the package among C.8 to C.11
-  that serves it lands. The test command is C.20's.
+- **Files owned.** `runtime/core/client/` for the library and
+  `runtime/core/cf-row/` for the binary.
+- **Rules.** The library uses the codec, the address reader, and the
+  identity library of C.0 and C.4 and holds no second copy of any of
+  them. The binary shares no code with `runtime/cli/`, which serves
+  today's runtime until [M12.5](m12-cutover.md) removes it. From then
+  `cf-row` is installed as `cf`. The agent harness, the mount, and the
+  shell keep the TypeScript row client, and the vectors of C.1 and the
+  kit of C.18 hold the two clients to one behavior. The package starts
+  with resolve, describe, read, and call, and adds a command when the
+  package among C.8 to C.11 that serves it lands. The test command is
+  C.20's. A live document describes each command.
 - **Tests.** T-LIFE-11, T-ADDR-2.
 
 ### C.13 The inspector and the mount
@@ -403,22 +411,24 @@ same time.
 ### C.20 Pattern tests
 
 - [ ] **Goal.** A pattern's author writes a test file beside the pattern
-      and runs it with one command, plain and rendered (LIFE-78 to
-      LIFE-82).
+      in the pattern language and runs it with one command, with no
+      server process and no browser (LIFE-78 to LIFE-82).
 - **Read first.** Lifecycle and migration: "Pattern tests", "Rewritten
   patterns". Spaces and membership: SPACE-25.
-- **Files owned.** One module of the row client that starts a deployment
-  and makes principals, and the command line's test command.
-- **Rules.** The module adds nothing to the server: no message, route,
-  or configuration key. It uses `save` and `instantiate` of C.11 and no
-  branch, so it does not wait for M11.3. The rendered run drives the shell that C.15
-  ships. The parity harness of
+- **Files owned.** The test functions in the authoring package, their
+  lowering to a test plan in the pattern compiler, and the runner, which
+  is a crate that `cf-row` links.
+- **Rules.** The runner adds nothing to the server: no message, route,
+  or configuration key. It links the server's crates and no JavaScript
+  engine. It uses `save` and `instantiate` of C.11 and no branch, so it
+  does not wait for M11.3. The parity harness of
   [M11.1](m11-lifecycle-and-rewrite.md) runs counterparts through this
-  command and holds no second runner.
+  command and holds no second runner. The test functions are added to
+  [Pattern language](../../specs/compiled-row-runtime/02-pattern-language.md)
+  before they are built.
 - **Tests.** T-LIFE-24.
 - **Done when.** Each rewritten pattern's counterparts are test files
-  that this command runs both ways, and a live document says how to
-  write one.
+  that this command runs, and a live document says how to write one.
 
 ## Gate
 

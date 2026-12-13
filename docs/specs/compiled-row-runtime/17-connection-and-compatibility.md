@@ -128,6 +128,7 @@ after `open`, and the server reads them only after it has sent `welcome`.
 | `renew` | Client to server | A signature over the nonce of the last `welcome` or `renewed` |
 | `renewed` | Server to client | The session's new expiry and a new nonce |
 | `closing` | Server to client | A reason (CONN-17) and a time to wait before a new connection |
+| `further` | Client to server | A request for a `challenge` for one more session on this connection (CONN-24) |
 
 - **CONN-8.** `open` carries the client's kind, the features it
   understands and requires, a nonce of its own, the signing key, the
@@ -152,8 +153,8 @@ after `open`, and the server reads them only after it has sent `welcome`.
 - **CONN-10.** A nonce is used once. An `open` that names a nonce the
   server did not send on this connection, or that arrives after the time
   the deployment's configuration allows, is refused.
-- **CONN-11.** A `refused` has one of these reasons, and the connection
-  ends after it:
+- **CONN-11.** A `refused` has one of these reasons, and the connection ends
+  after it, unless it answers a further `open` (CONN-24):
 
   | Reason | Meaning | What a client does |
   | --- | --- | --- |
@@ -225,6 +226,22 @@ struct Welcome {
   outcomes are found because a retry key is scoped to the principal and
   not to the session
   ([CALL-20](20-invocation-and-outcomes.md#finding-an-outcome-again)).
+- **CONN-24.** A connection carries one session or several. After a
+  `welcome`, a client sends `further`, the server sends a `challenge` with a
+  new nonce, and the client sends `open` with the chain of the session it
+  adds. A `welcome` carries a number for its session, and every later
+  message of either side states the number of the session it belongs to. A
+  message with no number belongs to the connection's first session, and a
+  message with a number of no open session is refused. The number names a
+  session that its own proof opened. It names no principal, and SERVER-14
+  holds for each session. Sessions on one connection are as separate as
+  sessions on two: each has its own principal, scope, expiry, limits,
+  subscriptions, and sequence, nothing sent on one depends on another, and
+  the server records nothing that relates them. A `refused` for a further
+  `open` ends neither the connection nor a session that is open, and a
+  `closing` names the session it ends or the connection. A deployment's
+  configuration bounds the sessions of a connection, and `welcome` states
+  the bound.
 - **CONN-16.** A `first` and a `frame` state the space's generation
   ([STORE-70](06-store-and-commit.md#positions)). A client that holds rows
   of an earlier generation discards them and what it derived from them,
@@ -384,6 +401,17 @@ struct Welcome {
   configuration keys holds none that names an owner, a member, a space, a
   plan, or a root instance, and no route of the operator's changes a member
   relation, a delegation, a revocation, or a row.
+- **T-CONN-14. Several sessions on one connection.** On one connection a
+  client opens a session as a person and a second as a profile of that
+  person. Each gets its own `welcome` and number. A subscription on one is
+  sent nothing that only the other's principal may read, an event with the
+  second number runs as the profile, and an event with no number runs as the
+  person. A further `open` with a chain that does not verify is refused, and
+  both sessions continue. A message with a number of no session is refused.
+  One session expires and the other still renews. A session over the
+  configured bound is refused. In two worlds that differ only in whether the
+  two sessions share a connection, every frame, row, and outcome sent to any
+  other principal is equal bytes.
 
 ## Interfaces to other modules
 

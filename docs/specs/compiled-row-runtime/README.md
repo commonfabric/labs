@@ -50,7 +50,7 @@ proposed and marked, and the owner rules on it after the build.
 | `runtime/shell`, `runtime/lib-shell`, `runtime/navigation` | Kept as the application around the engine. The shell loads the WebAssembly build, signs gesture evidence, and draws confirmation surfaces ([09](09-client-and-rendering.md)). Its views import the replaced packages today and are moved onto the browser host. |
 | `base/identity`: principals, keys, signatures | Kept as the one identity library, for ML-DSA-65 principals alone. The core verifies with it from Rust, and delegations are specified in [22](22-identity-and-delegation.md). |
 | Language-model, blob, and connector services | Kept, and reached as connectors ([10](10-effects-and-agents.md)) |
-| `runtime/cli`, `runtime/fuse`, `runtime/state-inspector` | Kept as surfaces, and pointed at the new protocol ([13](13-lifecycle-and-migration.md), [17](17-connection-and-compatibility.md) to [20](20-invocation-and-outcomes.md)). [24](24-surfaces.md) lists what each needs. |
+| `runtime/cli`, `runtime/fuse`, `runtime/state-inspector` | Kept as surfaces, and pointed at the new protocol. The command line is a binary of its own (D35) ([13](13-lifecycle-and-migration.md), [17](17-connection-and-compatibility.md) to [20](20-invocation-and-outcomes.md)). [24](24-surfaces.md) lists what each needs. |
 | `runtime/cf-harness`: the agent harness | Kept as a surface: a client with its own key that acts for a person ([10](10-effects-and-agents.md), [22](22-identity-and-delegation.md)) |
 | Access-control lists, invitations, and the routes that serve them | Replaced by the member relation and the space instance ([21](21-spaces-and-membership.md), [23](23-sharing-and-invitations.md)) |
 
@@ -162,7 +162,9 @@ open to review.
 | D31 | The transition carries a principal as the identifier of its bound ML-DSA-65 key and gives a carried profile a new key. It makes carried spaces as an ordinary client, and a home space is created by its person. | Proposed |
 | D32 | A pattern declares that a verb admits senders by wrapping its handler's event type in `AdmitsSender`. The compiler writes the requirement into the plan's interface, and the server reserves no name among a pattern's exports. | Ruled |
 | D33 | A session that acts for a principal runs its events as that principal, with that principal's integrity, and records the delegate with each event. An agent as the acting principal of its own events is a later step. | Ruled |
-| D34 | A pattern test is a client. The test command starts the shipped server, runs a test file through the row client with principals it makes, and runs it again through the rendered controls. The server has nothing that exists for a test. | Proposed |
+| D34 | A pattern test is a module in the pattern language that the pattern compiler compiles and the command line runs in its own process: steps that send to verbs, read exports, and activate rendered controls, with no server process, no browser, and no JavaScript engine. Tests in a browser are the repository's tests of the engine client and the shell. | Ruled |
+| D35 | The command line is a binary in Rust on a client library in Rust, separate from the command line of the runtime this engine replaces, and takes its name at the cutover. The agent harness, the mount, and the shell keep the TypeScript row client. | Proposed |
+| D36 | One connection carries several sessions, each opened by its own proof and each one principal, so a client acts as a person and as the person's profiles on one connection. | Proposed |
 
 ## Conventions
 

@@ -152,11 +152,14 @@ enum Covered<T> { All, Only(Vec<T>) }
 - **IDENT-11.** A profile is a principal with a _control statement_: a
   `represents` delegation, issued by the profile's key to a person, with
   every space and verb in scope, the `owner` role, further delegation
-  permitted, and no expiry. The profile's key signs it and is then
-  discarded. The person, and each device that represents the person, opens a
-  session as the profile by presenting the control statement at the head of
-  the chain. A control statement has this one form. A profile of the runtime
-  this engine replaces is carried with a new key and a new statement
+  permitted, and no expiry. The profile's key signs it and the genesis of
+  the profile's home space
+  ([SPACE-1](21-spaces-and-membership.md#what-a-space-is)), which names the
+  profile as first owner, and is then discarded. The person, and each device
+  that represents the person, opens a session as the profile by presenting
+  the control statement at the head of the chain. A control statement has
+  this one form. A profile of the runtime this engine replaces is carried
+  with a new key and a new statement
   ([LIFE-76](13-lifecycle-and-migration.md#the-transition)). A verifier does
   not tell a profile from another principal. Any principal's statement of
   this form is a control statement, and whoever issues one has given its
@@ -166,11 +169,13 @@ enum Covered<T> { All, Only(Vec<T>) }
   (IDENT-10).
 - **IDENT-12.** A session is one principal and has no other principal's
   access. A session open as a profile does not read what its person may
-  read, and a session open as the person does not read what the profile
-  may read. A client that acts as a person and as two of the person's
-  profiles holds three sessions. The chain is shown to the server and to
-  nobody else: no row, frame, outcome, or record that another principal
-  can read says which person controls a profile.
+  read, and a session open as the person does not read what the profile may
+  read. A client that acts as a person and as two of the person's profiles
+  holds three sessions, which one connection may carry
+  ([CONN-24](17-connection-and-compatibility.md#keeping-a-session)). The
+  chain is shown to the server and to nobody else: no row, frame, outcome,
+  or record that another principal can read says which person controls a
+  profile.
 
 ### Acting for a principal
 
@@ -434,6 +439,14 @@ proposed behind a marker that names the requirement.
   policy can tell from the person's is still needed, so that a field can
   require that a person wrote it and not an agent. It needs a ruling on
   an acting principal that reads with another principal's access.
+- **A profile's reads of its person's home space.** A session open as a
+  profile reads nothing of its person's (IDENT-12), and a wish from `home`
+  in a view the profile looks at reads the profile's home space
+  ([DATA-91](05-data-model.md)). A client holds both sessions and passes a
+  value from one to the other only by the person's act. A view or a
+  handler that runs as the profile and reads what only the person may
+  read needs the ruling the question above needs: an acting principal
+  that reads with another principal's access.
 - **A later key for a principal.** The hybrid identity specification
   leaves unspecified the statement by which a principal hands its
   authority to a later ML-DSA-65 key. Replacing a root key waits for
