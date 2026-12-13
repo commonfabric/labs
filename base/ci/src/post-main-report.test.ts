@@ -34,7 +34,7 @@ import {
   runPartitions,
   type StoredRun,
 } from "./post-main-report.ts";
-import { platform } from "./ci-capabilities.ts";
+import { type FullRun, platform } from "./ci-capabilities.ts";
 import {
   TEST_DIALS,
   TEST_PLATFORM,
@@ -781,6 +781,22 @@ describe("post-main-report", () => {
       expect(view(true).selected.has(testIdentityKey(kneads))).toBe(true);
       expect(view(true).withheld.size).toBe(0);
       expect(view(false).selected.has(testIdentityKey(kneads))).toBe(false);
+    });
+
+    it("plans no test chosen by score on a platform run whole only nightly", () => {
+      const chosen = (fullRun: FullRun) => {
+        const kiln = platform("kiln", "the kiln's runners", fullRun);
+        return manifestView(
+          manifest,
+          suites.map((suite) => ({ ...suite, needs: ["deno", kiln.id] })),
+          new Set(),
+          new Set(),
+          [],
+          { ...DEFAULT_RUN, capabilities: new Map([[kiln.id, kiln]]) },
+        ).selected.has(testIdentityKey(proves));
+      };
+      expect(chosen("nightly")).toBe(false);
+      expect(chosen("every-push")).toBe(true);
     });
 
     it("reports what the packing reached and what was held back", () => {

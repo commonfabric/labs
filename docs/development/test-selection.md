@@ -232,33 +232,38 @@ called run and a pull request labelled `ci: full` are counted with, runs every
 platform whole. A push to the default branch is counted with `--push --base
 <before>`, naming the commit before the push: it runs whole each platform whose
 policy is `every-push`, and plans one whose policy is `nightly` as a pull
-request would plan the change the push brought, at the default scale, adding
-`--partial`. Only a lane told `--partial` records that it ran part of its
-platform's share, marks the coverage it measured as not comparable with a whole
-run's, and publishes no baseline for a set it ran in part. Where `<before>` is
-not an ancestor of the pushed commit (a first or forced push, or a checkout too
-shallow to hold it), the count runs a `nightly` platform whole as well. The
-count hands each platform's lanes those decided words, `--full` or a base and a
-scale, so a lane never decides its platform's policy itself. Labs' suites all
-run on `every-push` Linux, so its push's lanes are all `--full`.
+request would plan the change the push brought, adding `--partial`. Only a lane
+told `--partial` records that it ran part of its platform's share, marks the
+coverage it measured as not comparable with a whole run's, and publishes no
+baseline for a set it ran in part. Where `<before>` is not an ancestor of the
+pushed commit (a first or forced push, or a checkout too shallow to hold it),
+the count runs a `nightly` platform whole as well. The count hands each
+platform's lanes those decided words, `--full` or a base and a scale, so a lane
+never decides whether its platform runs whole. Labs' suites all run on
+`every-push` Linux, so its push's lanes are all `--full`.
 
-A change's tests have two parts: the work its change makes mandatory, and
-`DISCRETIONARY_SECONDS` of tests chosen by score, which the value, density
-and exploration passes share. The count is the fewest lanes at which a
-bisection, described below, finds that the plan holds both. A plan holds
-the mandatory work where nothing mandatory overflows: an identity overflows
-when no lane can hold even one run of it and no lane is empty to run it
-alone. It holds the tests chosen by score where the room the mandatory pass
+Where a `nightly` platform does not run whole, its plan holds only the tests the
+change makes mandatory. It chooses no test by score and no coverage gate, so a
+change that makes nothing mandatory there starts none of its lanes, and a
+`ci: <n>x` label changes nothing on it. The gates over its suites are judged
+where it runs whole.
+
+On an `every-push` platform, a change's tests have two parts: the work the
+change makes mandatory, and `DISCRETIONARY_SECONDS` of tests chosen by score,
+which the value, density and exploration passes share. The count is the fewest
+lanes at which a bisection, described below, finds that the plan holds both. A
+plan holds the mandatory work where nothing mandatory overflows: an identity
+overflows when no lane can hold even one run of it and no lane is empty to run
+it alone. It holds the tests chosen by score where the room the mandatory pass
 leaves below the lanes' budgets, added up over the lanes, is at least
-`DISCRETIONARY_SECONDS`. A target larger than what one lane holding every
-test the passes could choose would be charged needs no more room than that,
-so a large scale opens no lanes that nothing could fill.
-So a change that forces a great deal of work in takes more lanes, and still
-runs the tests chosen by score. A change with nothing mandatory takes the
-fewest lanes that hold `DISCRETIONARY_SECONDS`, which is eight wherever
-there are that many seconds of tests to choose from. The passes
-spend the target and no more however many lanes there are, and less where
-`LANES_MAX` leaves them less room.
+`DISCRETIONARY_SECONDS`. A target larger than what one lane holding every test
+the passes could choose would be charged needs no more room than that, so a
+large scale opens no lanes that nothing could fill. So a change that forces a
+great deal of work in takes more lanes, and still runs the tests chosen by
+score. A change with nothing mandatory takes the fewest lanes that hold
+`DISCRETIONARY_SECONDS`, which is eight wherever there are that many seconds of
+tests to choose from. The passes spend the target and no more however many lanes
+there are, and less where `LANES_MAX` leaves them less room.
 
 The run on the default branch has no tests chosen by score, since it runs
 everything, so its count is the fewest lanes at which nothing overflows.
@@ -422,7 +427,9 @@ editing a test. The declarations cover the board, topic, and listed
 measurement inputs; changes to their other imports remain subject to
 selection by score.
 
-A pull request's labels say how much it runs:
+A pull request's labels say how much it runs. Only `ci: full` changes what runs
+on a platform whose policy is `nightly`, which otherwise runs the mandatory work
+and nothing chosen by score. On an `every-push` platform:
 
 - No label beginning `ci:` runs the work the change makes mandatory and
   `DISCRETIONARY_SECONDS` of tests chosen by score.
@@ -1731,9 +1738,8 @@ whole only nightly, records `ci-lane partial` (`PARTIAL_MEASUREMENT_NAME`), and
 the publisher reads a run of the default branch whose lane recorded it as a pull
 request's. A pull request's lanes record nothing of the kind, since their run is
 not the default branch's. So such a platform's flakes, where its tests run, and
-what it last recorded come from the runs that ran it whole. Its push lanes run
-whole only the sets whose gates their plan chose, so only those figures become
-baselines.
+what it last recorded come from the runs that ran it whole. Its push lanes choose
+no gate, so the baselines of its sets come from those runs as well.
 
 A unit's hooks are charged at the ninetieth percentile of what they took each
 time a pass opened the unit in the window, which is the percentile a test is

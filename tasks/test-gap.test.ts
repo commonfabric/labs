@@ -13,7 +13,9 @@ import {
 import { CAPABILITIES, type LabsCapability } from "./ci-capabilities.ts";
 import {
   type Capability,
+  type FullRun,
   openCapabilities,
+  platform,
 } from "@commonfabric/ci/capabilities";
 import { LaneStop } from "@commonfabric/ci/lane";
 import { pricedForRun } from "@commonfabric/ci/selection/census";
@@ -1293,7 +1295,7 @@ describe("test-gap", () => {
           }),
         repository: {
           ...LABS,
-          topology: () => Promise.resolve([bakery(units, outcomes, [])]),
+          topology: () => Promise.resolve([bakery(units, outcomes, ["linux"])]),
         },
         recording: () => Promise.resolve({ mode: "join", dir: spool }),
         stop: () => new LaneStop(),
@@ -1335,6 +1337,38 @@ describe("test-gap", () => {
       expect(printed.join("\n")).toContain("reached.test.ts");
       expect(printed.join("\n")).not.toContain("apart.test.ts");
       expect([...Deno.readDirSync(spool)]).toEqual([]);
+    });
+
+    it("chooses a test the change reaches that a pull request leaves to the nightly run", async () => {
+      // The test is cheap enough for the pull request's lanes to choose by
+      // score, which they do only on a platform run whole on every push.
+      const choosing = async (fullRun: FullRun) => {
+        printed = [];
+        const kiln = platform("kiln", "the kiln's runners", fullRun);
+        await main(["--dry-run", "--base", "base"], root, {
+          manifest: () =>
+            Promise.resolve({
+              manifest: sampleManifestForTestingOnly({
+                entries: [entry("reached > runs", "reached.test.ts")],
+              }),
+            }),
+          repository: {
+            ...LABS,
+            capabilities: new Map([...LABS.capabilities, [kiln.id, kiln]]),
+            topology: () =>
+              Promise.resolve([
+                bakery({ "reached.test.ts": ["reached > runs"] }, {}, [
+                  kiln.id,
+                ]),
+              ]),
+          },
+          recording: () => Promise.resolve({ mode: "off" }),
+          stop: () => new LaneStop(),
+        });
+        return printed.join("\n").includes("reached.test.ts");
+      };
+      expect(await choosing("nightly")).toBe(true);
+      expect(await choosing("every-push")).toBe(false);
     });
 
     it("returns 0 where the tests it ran passed, and 1 where one failed", async () => {
@@ -1381,7 +1415,9 @@ describe("test-gap", () => {
         repository: {
           ...LABS,
           topology: () =>
-            Promise.resolve([bakery(units, { "reached > runs": "fail" }, [])]),
+            Promise.resolve([
+              bakery(units, { "reached > runs": "fail" }, ["linux"]),
+            ]),
         },
         recording: () => Promise.resolve({ mode: "join", dir: spool }),
         stop: () => new LaneStop(),

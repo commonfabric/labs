@@ -44,13 +44,13 @@ import {
   describeCapabilityLogs,
   describeConflicts,
   gitOutput,
+  joinedPlan,
   judgeBatch,
   landedFiles,
   type LaneDeps,
   type LaneOptions,
   LaneStop,
   pathsOf,
-  planOver,
   rerunCommands,
   resolveManifest,
   runBatch,
@@ -64,6 +64,7 @@ import {
   startRunRecording,
 } from "@commonfabric/ci/records-local";
 import {
+  census,
   pricedForRun,
   type PricedManifest,
 } from "@commonfabric/ci/selection/census";
@@ -978,15 +979,24 @@ export async function main(
     );
   }
   const landed = await landedFiles(root, base, fetched.manifest?.commit);
-  const { read, laid } = planOver({
-    suites,
+  const dials = deriveDials(repository.dials);
+  const { excluded } = repository.coverage;
+  const ci = joinedPlan(suites, repository.capabilities, {
     manifest: fetched.manifest,
     changed,
     landed,
     full: false,
-    dials: deriveDials(repository.dials),
-    excluded: repository.coverage.excluded,
+    dials,
+    excluded,
   });
+  const read = census(
+    suites,
+    fetched.manifest,
+    changed,
+    landed,
+    dials,
+    excluded,
+  );
   // A pull request prices the suites of the coverage gates it chose as run
   // with coverage on. This run measures nothing, so it prices none so.
   const manifest = pricedForRun(read, suites, () => false).manifest;
@@ -995,7 +1005,7 @@ export async function main(
   const gap = gapOf({
     manifest,
     suites,
-    ci: laid,
+    ci,
     reached: unitsReached(changed, reach(changed), sources),
     budgetSeconds: options.seconds,
     registry: repository.capabilities,

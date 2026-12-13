@@ -46,11 +46,13 @@ export type SelectionReason =
  * is the four passes below. `everything` runs the corpus it was given,
  * once each. Under `everything` every identity is required, so the
  * exclusions and the three discretionary passes have nothing to act on
- * and the rest of this file behaves the same way for both. Keeping the
- * difference to one value is what stops the two runs drifting into
- * packing the same tests differently.
+ * and the rest of this file behaves the same way for both. `mandatory`
+ * is `budgeted` without those three passes: it runs what the change makes
+ * mandatory, and chooses no test and no gate by score. Keeping the
+ * difference to one value is what stops the runs drifting into packing the
+ * same tests differently.
  */
-export type Policy = "budgeted" | "everything";
+export type Policy = "budgeted" | "everything" | "mandatory";
 
 /** One identity the plan runs, and what put it there. */
 export interface Selection {
@@ -130,8 +132,8 @@ export interface Plan {
   /**
    * Seconds of room the value, density and exploration passes want: the
    * run's discretionary target, or what one lane holding every identity
-   * they could choose would be charged where that is less. Zero for a full
-   * run, which leaves nothing to choose.
+   * they could choose would be charged where that is less. Zero under any
+   * policy but `budgeted`.
    */
   discretionaryTargetSeconds: number;
 
@@ -298,8 +300,8 @@ export interface PlanInput {
   /**
    * Seconds the value, density and exploration passes may fill between
    * them, or fewer where the lanes have less room left. Defaults to
-   * `dials.DISCRETIONARY_SECONDS`. Under `everything` it is zero whatever
-   * this says, since that leaves nothing to choose.
+   * `dials.DISCRETIONARY_SECONDS`. Under any policy but `budgeted` it is
+   * zero whatever this says, since those choose nothing by score.
    */
   discretionarySeconds?: number;
 
@@ -1221,7 +1223,7 @@ function inKeyOrder(
  * the change does not reach is never chosen.
  */
 export function plan(input: PlanInput): Plan {
-  return packed(input, true);
+  return packed(input, input.policy !== "mandatory");
 }
 
 /**
@@ -1689,7 +1691,8 @@ const DISCRETIONARY: ReadonlySet<SelectionReason> = new Set([
 /**
  * Whether a budgeted plan placed nothing beyond its mandatory identities,
  * which is what a plan does once the mandatory work leaves no room in any
- * lane for anything else. A gate chosen over identities the mandatory pass
+ * lane for anything else, or where it has nothing to spend on tests chosen
+ * by score. A gate chosen over identities the mandatory pass
  * had placed already placed nothing, so it is not counted.
  */
 export function placedOnlyMandatory(laid: Pick<Plan, "lanes">): boolean {
@@ -1785,9 +1788,9 @@ export interface LaneCount {
  * between them, before the lanes' room is considered.
  */
 function discretionaryTarget(input: PlanInput): number {
-  return input.policy === "everything"
-    ? 0
-    : input.discretionarySeconds ?? input.dials.DISCRETIONARY_SECONDS;
+  return (input.policy ?? "budgeted") === "budgeted"
+    ? input.discretionarySeconds ?? input.dials.DISCRETIONARY_SECONDS
+    : 0;
 }
 
 /**

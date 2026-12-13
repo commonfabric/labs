@@ -61,6 +61,8 @@ import {
 import { maxOf } from "@commonfabric/collections/math";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import {
+  type Capability,
+  type FullRun,
   logTail,
   openCapabilities,
   resolveCapabilities,
@@ -68,6 +70,7 @@ import {
 } from "./ci-capabilities.ts";
 import {
   capabilitiesBySuite,
+  type PlatformShare,
   platformShares,
   wholeUnits,
 } from "./test-topology.ts";
@@ -87,6 +90,8 @@ import {
   crowdingLine,
   type CrowdingSuite,
   type GateChoice,
+  type JoinedPlan,
+  joinPlans,
   type LaneCount,
   laneCount,
   lanesMaxOf,
@@ -2514,6 +2519,12 @@ interface RunInput {
   suites: readonly Suite[];
   full: boolean;
 
+  /**
+   * When the suites' platform runs whole. A run of a `nightly` platform
+   * that is not the full one chooses nothing by score, whatever `scale` is.
+   */
+  fullRun: FullRun;
+
   /** What multiplies `dials.DISCRETIONARY_SECONDS`. One where not given. */
   scale?: number | undefined;
 
@@ -2621,11 +2632,32 @@ function packingOf(
     capabilities: capabilitiesBySuite(input.suites),
     wholeUnits: wholeUnits(input.suites),
     gates,
-    ...(input.full ? { policy: "everything" as const } : {
-      discretionarySeconds: (input.scale ?? 1) *
-        input.dials.DISCRETIONARY_SECONDS,
-    }),
+    ...(input.full
+      ? { policy: "everything" as const }
+      : input.fullRun === "nightly"
+      ? { policy: "mandatory" as const }
+      : {
+        discretionarySeconds: (input.scale ?? 1) *
+          input.dials.DISCRETIONARY_SECONDS,
+      }),
   };
+}
+
+/**
+ * What the lanes of every platform `suites` name run together, each
+ * platform's share planned apart as `asked` says, into as many lanes as it
+ * would take.
+ */
+export function joinedPlan(
+  suites: readonly Suite[],
+  capabilities: ReadonlyMap<string, Capability>,
+  asked: Omit<RunInput, keyof PlatformShare>,
+): JoinedPlan {
+  return joinPlans(
+    [...platformShares(suites, capabilities).values()].map((share) =>
+      planOver({ ...share, ...asked }).laid
+    ),
+  );
 }
 
 /** What every lane of a run works out before taking its own share. */
@@ -2734,7 +2766,7 @@ export async function platformPlan(
     );
   }
   return planOver({
-    suites: share.suites,
+    ...share,
     manifest,
     // A full run reads the manifest for what things cost and nothing
     // else, and a run with no diff has touched nothing.

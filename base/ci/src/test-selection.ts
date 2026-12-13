@@ -353,8 +353,8 @@ export function explainLines(
   } else if (!verdict.unschedulable && held === undefined) {
     lines.push(
       verdict.crowded
-        ? "  this commit's manifest does not reach it: the tests that must " +
-          "run leave no room in the lanes for anything else"
+        ? "  this commit's manifest does not reach it: the lanes hold only " +
+          "the tests that must run"
         : "  this commit's manifest does not reach it: the lanes fill what " +
           "the tests that must run leave of their budget with other tests",
     );

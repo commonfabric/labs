@@ -2046,13 +2046,51 @@ describe("a run over two platforms", () => {
     const push = { ...run, full: false, push: true, base: "HEAD" };
     expect(await quietly(() => runLanes(push, deps))).toEqual({
       [TEST_PLATFORM.id]: { of: 1, args: ["--full"] },
-      kiln: { of: 1, args: ["--base", "HEAD", "--scale", "1", "--partial"] },
+      kiln: { of: 0, args: ["--base", "HEAD", "--scale", "1", "--partial"] },
     });
-    // A push's lane of the kiln runs what a pull request would, which
-    // leaves out the unit no such lane can hold.
+  });
+
+  it("starts no lane for a change that makes nothing mandatory on one run whole only nightly, whatever its scale", async () => {
+    // The hearth's units cost what the kiln's quick one does, and are
+    // chosen by score in the same run.
+    for (const scale of [1, 5]) {
+      const change = { ...run, full: false, base: "HEAD", scale };
+      const counted = await quietly(() => runLanes(change, deps));
+      expect([counted[TEST_PLATFORM.id]?.of, counted["kiln"]?.of]).toEqual([
+        1,
+        0,
+      ]);
+      expect(await placed({ ...change, platform: TEST_PLATFORM.id })).toEqual(
+        bakeryUnits,
+      );
+      expect(await placed({ ...change, platform: "kiln" })).toEqual([]);
+    }
+  });
+
+  it("runs every unit of each platform where there is no manifest", async () => {
+    const without = {
+      ...deps,
+      manifest: () => Promise.resolve({ absent: "none was published" }),
+    };
+    const change = { ...run, full: false, base: "HEAD" };
+    const counted = await quietly(() => runLanes(change, without));
+    expect([counted[TEST_PLATFORM.id]?.of, counted["kiln"]?.of]).toEqual([
+      1,
+      1,
+    ]);
+    const { laid } = await quietly(() =>
+      lanePlan(
+        { ...change, laneCount: false, platform: "kiln" },
+        suites,
+        without,
+        TEST_DIALS,
+      )
+    );
     expect(
-      await placed({ ...run, platform: "kiln", full: false, base: "HEAD" }),
-    ).toEqual([quick]);
+      laid.lanes.flatMap((lane) =>
+        lane.selections.map(({ entry, reason }) => [entry.unit, reason])
+      ).sort(),
+    ).toEqual([[quick, "unknown"], [slow, "unknown"]]);
   });
 
   it("plans one run whole only nightly whole on a push whose before commit it cannot measure against", async () => {
@@ -8767,8 +8805,74 @@ describe("planOver()", () => {
       changed: new Set(),
       landed: new Set(),
       full,
+      fullRun: "every-push",
       lanes,
     });
+
+  it("runs of a platform run whole only nightly what the change makes mandatory, and no test or gate chosen by score", () => {
+    // The gate's set is both units, and the change reaches it. The second
+    // unit costs nothing, so it fits whatever there is to spend.
+    const [glaze, proof] = [
+      "runtime/bakery/glaze.test.ts",
+      "runtime/bakery/proof.test.ts",
+    ];
+    const measured = suite({
+      id: "workspace-unit",
+      units: [glaze, proof],
+      measured: [{
+        member: "runtime/bakery",
+        reachedBy: ["runtime/bakery/"],
+        units: [glaze, proof],
+      }],
+    });
+    const chosen = (
+      fullRun: "every-push" | "nightly",
+      changed: readonly string[],
+      full = false,
+    ) => {
+      const { laid, coverage } = planOver({
+        dials: TEST_DIALS,
+        excluded: new Map(),
+        suites: [
+          measured,
+          coverageGateSuite([measured], [{
+            name: "runtime/bakery",
+            scope: "bakery",
+            sources: ["runtime/bakery"],
+          }]),
+        ],
+        manifest: manifestOf([
+          { test: { k: "unit", s: "bakery", n: "glaze" }, unit: glaze },
+          {
+            test: { k: "unit", s: "bakery", n: "proof" },
+            unit: proof,
+            cost: 0,
+          },
+        ]),
+        changed: new Set(changed),
+        landed: new Set(),
+        full,
+        fullRun,
+      });
+      return {
+        units: laid.lanes.flatMap((lane) =>
+          lane.selections.map((selection) => selection.entry.unit)
+        ).sort(),
+        gates: coverage.sets.length,
+      };
+    };
+    const everything = { units: [glaze, proof], gates: 1 };
+    expect(chosen("nightly", [glaze])).toEqual({ units: [glaze], gates: 0 });
+    expect(chosen("nightly", ["runtime/bakery/oven.ts"])).toEqual({
+      units: [],
+      gates: 0,
+    });
+    expect(chosen("nightly", [], true)).toEqual(everything);
+    expect(chosen("every-push", [glaze])).toEqual(everything);
+    expect(chosen("every-push", ["runtime/bakery/oven.ts"])).toEqual(
+      everything,
+    );
+  });
 
   it("packs into as many lanes as it is given", () => {
     expect(over(false, 3).laid.lanes.length).toBe(3);
@@ -8792,6 +8896,7 @@ describe("planOver()", () => {
         changed: new Set([glaze]),
         landed,
         full: false,
+        fullRun: "every-push",
         lanes: 1,
       }).laid.lanes.flatMap((lane) =>
         lane.selections

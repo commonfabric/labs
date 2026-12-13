@@ -34,11 +34,13 @@ comments:
 - A platform is a capability `platform(id, description, fullRun)`
   (`./capabilities`) builds, naming the kind of runner a lane runs on and when
   its suites run whole: on every push to the default branch (`every-push`), or
-  only in the nightly run (`nightly`), a push then running of them what a pull
-  request would. Every suite a lane runs names exactly one platform among its
-  `needs`, and the lanes of each are counted, packed, and run apart; the
-  coverage gates over a platform's suites belong to it. Nothing names a default
-  platform, so a repository whose suites all run on one names it on each.
+  only in the nightly run and under `ci: full` (`nightly`). A pull request or a
+  push runs of a `nightly` platform only the tests the change makes mandatory,
+  and starts no lane on it where there are none. Every suite a lane runs names
+  exactly one platform among its `needs`, and the lanes of each are counted,
+  packed, and run apart; the coverage gates over a platform's suites belong to
+  it. Nothing names a default platform, so a repository whose suites all run on
+  one names it on each.
 - `COMMON_CAPABILITIES` (`./capabilities`) are the capabilities any repository
   can register: `deno`, `jq`, `browser`, `git-history`, and `github-api`. A
   repository spreads them into its registry and adds its own, such as a server
@@ -70,11 +72,12 @@ comments:
 
 A pull request's labels say how much its run runs, in one vocabulary every
 repository uses: `ci: full` runs everything, and `ci: <n>x` multiplies the tests
-chosen by score by n. The `ci:` namespace holds these run-size labels alone. A
-repository adds no other `ci:` label, and the lane-count job refuses any label
-beginning `ci:` in another form. A need such as "run this lane when that file
-changes" or "always run this suite" is expressed in the topology, as a suite, a
-variant, or a `reachedBy` declaration, not as a label.
+chosen by score by n, which are none on a `nightly` platform. The `ci:`
+namespace holds these run-size labels alone. A repository adds no other `ci:`
+label, and the lane-count job refuses any label beginning `ci:` in another form.
+A need such as "run this lane when that file changes" or "always run this suite"
+is expressed in the topology, as a suite, a variant, or a `reachedBy`
+declaration, not as a label.
 
 ## Declaring suites
 

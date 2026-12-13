@@ -215,9 +215,13 @@ export interface Capability {
 }
 
 /**
- * When a platform's suites run whole. Under `every-push`, every push to the
- * default branch runs them whole. Under `nightly`, the nightly run does, and
- * a push runs what a pull request of the same change would; a push whose base
+ * When a platform's suites run whole, besides in a run of everything, such as
+ * the nightly run or a pull request labelled `ci: full`. Under `every-push`,
+ * every push to the default branch runs them whole, and a pull request runs
+ * the tests its change makes mandatory and others chosen by score. Under
+ * `nightly`, a pull request runs only the tests its change makes mandatory,
+ * whatever scale its labels name, and starts no lane where there are none. A
+ * push runs what a pull request of the same change would; a push whose base
  * is not an ancestor of it, such as a first or forced push, has no change to
  * go by and runs them whole.
  */

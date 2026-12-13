@@ -826,9 +826,11 @@ The count names each platform's lanes and words, and a platform whose plan
 holds nothing takes none. A push is counted with the commit before it: a
 platform run whole on every push runs whole, and one run whole only nightly is
 planned as a pull request whose change is the push's own would plan it. Every
-other full run runs every platform whole. A lane that does not run its share
-whole records that it ran part, and a run of the default branch whose lane did
-is read as a pull request's.
+other full run runs every platform whole. On a platform run whole only nightly,
+a plan that is not the full run's holds its mandatory work and nothing else: it
+chooses no identity and no gate by score, at any scale. A lane that does not
+run its share whole records that it ran part, and a run of the default branch
+whose lane did is read as a pull request's.
 A later attempt of the lanes alone is handed what the count of the
 attempt it repeats decided. A later attempt of the whole run counts again
 from the same commit, change, labels and manifest, and so comes to the
@@ -836,9 +838,10 @@ same answer.
 
 A pull request's plan has a discretionary target: `DISCRETIONARY_SECONDS`
 times the run's scale, which is the seconds the value, density and
-exploration passes are to fill between them. The full run's target is zero,
-since it chooses nothing. A run takes the fewest lanes, up to `LANES_MAX`, or
-`FULL_LANES_MAX` for the full run, whose plan holds it. A plan holds a run where:
+exploration passes are to fill between them. The target is zero for the full
+run, and for a platform run whole only nightly, since neither chooses by
+score. A run takes the fewest lanes, up to `LANES_MAX`, or `FULL_LANES_MAX`
+for the full run, whose plan holds it. A plan holds a run where:
 
 - no mandatory identity overflows, which is to say each one either fits
   inside a lane's budget or runs alone in a lane of its own; and

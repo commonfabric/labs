@@ -877,9 +877,9 @@ describe("verdictFor()", () => {
     expect(passedOver.join("\n")).toContain(
       "leave of their budget with other tests",
     );
-    expect(passedOver.join("\n")).not.toContain("no room");
+    expect(passedOver.join("\n")).not.toContain("only the tests");
     expect(explainLines(manifest, test, crowded).join("\n")).toContain(
-      "leave no room in the lanes for anything else",
+      "the lanes hold only the tests that must run",
     );
   });
 

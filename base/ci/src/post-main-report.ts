@@ -82,12 +82,12 @@ import {
   WORKFLOW_AUTHOR,
   type WorkflowRun,
 } from "./ci-check-lib.ts";
-import { claimsFor, platformShares } from "./test-topology.ts";
+import { claimsFor } from "./test-topology.ts";
 import type { LocatableRecord, Suite } from "./test-topology/suite.ts";
 import {
   gainedSince,
   gitOutput,
-  planOver,
+  joinedPlan,
   requestedRun,
   resolveManifest,
 } from "./ci-lane.ts";
@@ -98,7 +98,7 @@ import {
   measuredSetName,
   reachedSets,
 } from "./test-topology/coverage-gates.ts";
-import { joinPlans, placedOnlyMandatory } from "./test-selection/plan.ts";
+import { placedOnlyMandatory } from "./test-selection/plan.ts";
 import { fetchManifest, type ManifestFetch } from "./test-selection/store.ts";
 import type { Manifest, WithheldReason } from "./test-selection/manifest.ts";
 import { deriveDials } from "./test-selection/policy.ts";
@@ -677,20 +677,18 @@ export function manifestView(
   recorded: Iterable<LocatableRecord>,
   run:
     & Pick<
-      Parameters<typeof planOver>[0],
+      Parameters<typeof joinedPlan>[2],
       "full" | "scale" | "dials" | "excluded"
     >
     & { capabilities: ReadonlyMap<string, Capability> },
 ): Omit<PullRequestView, "ran"> {
-  // A pull request's run, each platform's share packed into as many lanes
-  // as it would take.
   const { capabilities, ...asked } = run;
-  const packed = joinPlans(
-    [...platformShares(suites, capabilities).values()].map((share) =>
-      planOver({ suites: share.suites, manifest, changed, landed, ...asked })
-        .laid
-    ),
-  );
+  const packed = joinedPlan(suites, capabilities, {
+    manifest,
+    changed,
+    landed,
+    ...asked,
+  });
   const selected = new Set<string>();
   const placed = new Set<string>();
   for (const lane of packed.lanes) {
