@@ -75,8 +75,9 @@ milestones 0 to 6.
 - [ ] [M10 Two servers](m10-two-servers.md). Mirrors and leases, remote
       stages, the freshness fence, and revocation.
 - [ ] [M11 Lifecycle and the rewrite of the patterns](m11-lifecycle-and-rewrite.md).
-      Evolution, upgrades, undo, branches, the transition tool, and the
-      patterns the owner chooses rewritten against their originals' tests.
+      Evolution, upgrades, undo, branches, releases and following, the
+      transition tool, and the patterns the owner chooses rewritten
+      against their originals' tests.
 - [ ] [M12 Cutover](m12-cutover.md). The deployment moves to the new engine
       once, with every space, and the replaced packages are removed.
 

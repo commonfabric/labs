@@ -471,11 +471,14 @@ name.
   plan (D20), the version that space holds. A pattern reference whose hash
   names a later version than the space holds makes no instance there until
   the space is upgraded
-  ([Lifecycle and migration](13-lifecycle-and-migration.md)), and one that
-  names an earlier version makes an instance of the version the space
-  holds. An upgrade that removes or changes the type of an input some
-  stored pattern reference binds is refused, as LIFE-12 refuses any
-  upgrade that would break stored state.
+  ([Lifecycle and migration](13-lifecycle-and-migration.md)). Where the
+  lineage has a follow, the attempt is an occasion to look for that
+  release
+  ([FOLLOW-16](25-releases-and-following.md#learning-of-a-release)). A
+  reference that names an earlier version makes an instance of the
+  version the space holds. An upgrade that removes or changes the type of
+  an input some stored pattern reference binds is refused, as LIFE-12
+  refuses any upgrade that would break stored state.
 
 - **DATA-79.** A verb reference names a verb of an instance, or a handler
   with its state bound. It holds the instance, the handler, and a

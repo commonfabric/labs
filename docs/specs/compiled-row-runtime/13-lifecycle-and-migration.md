@@ -117,30 +117,38 @@ source with the plan.
   (DATA-72). Such a plan has no source record, and a `source` request for
   it says so. Nothing else about the plan, its instances, or what it may
   do differs, in any space.
-- **LIFE-59.** A save, and any other event that upgrades the plan of a
-  lineage a space holds, is admitted when its acting principal is the
-  space's owner. From any other principal it is refused and changes
-  nothing, whatever that principal may write in the space. The core
-  decides this when the event runs, as it decides any write. The compile
+- **LIFE-59.** A save is admitted when its acting principal is the
+  space's owner. Any other event that upgrades the plan of a lineage a
+  space holds is admitted in two cases: its acting principal is the
+  space's owner, or it installs a release under a follow that an owner
+  recorded, as
+  [FOLLOW-27](25-releases-and-following.md#which-principal-an-upgrade-under-a-follow-acts-as)
+  says. Otherwise it is refused and changes nothing, whatever its
+  principal may write in the space. The core decides this when the event
+  runs, as it decides any write. The compile
   that came before it is bounded per principal (SERVER-53). A plan that a
   space installs because an instance is made from a pattern reference
   (DATA-72) is not a save, and what admits it is the write that makes the
   instance.
-- **LIFE-60.** An upgrade is also to be admitted from a principal who is
-  not the owner where a _successor version_ of the plan the space runs is
-  available: a later plan of the same lineage. How a successor version is
-  published, how a space learns that one is available, and what such an
-  upgrade has to show are not specified. Until they are, a server admits
-  an upgrade from the owner only. The decision of LIFE-59 is made in one
-  place, from the acting principal, the space, the lineage, and the plan
-  offered, so that the rule for successor versions is added there and
-  nowhere else, and no other requirement relies on the owner being the
-  only principal who upgrades a plan.
+- **LIFE-60.** A _successor version_ of the plan a space runs is a later
+  plan of the same lineage that the lineage's publisher has published as a
+  release. [Releases and following](25-releases-and-following.md) says
+  how a release is published, how a space learns of one, and what an
+  upgrade to it has to show. No session of a principal who is not the
+  owner upgrades a plan: the server submits the upgrade under a follow,
+  and it acts as the owner who recorded the follow. The decision of
+  LIFE-59 is made in one place, from the acting principal, the space, the
+  lineage, the plan offered, and the follow where there is one, and no
+  other requirement relies on the owner being the only principal whose
+  authority upgrades a plan.
 - **LIFE-61.** A plan may be compiled again from the bundle a space holds
   for it, by a later version of the compiler, or for a later format or
   execution profile (PLAN-13). The result is installed as a plan upgrade
   (LIFE-10), by an event that LIFE-59 admits. It is never installed
   because a space was opened, a server started, or a compiler changed.
+  A lineage that has a follow is not recompiled in the following space:
+  its publisher releases the plan compiled again
+  ([FOLLOW-13](25-releases-and-following.md#following)).
   The upgrade keeps the stored bundle, so the source records of the two
   plans name one bundle and differ in the compiler's version.
 - **LIFE-62.** A space records, for each plan that an upgrade installed,
@@ -149,7 +157,10 @@ source with the plan.
   of the lineage the space ran to the plan it runs. The upgrade's event
   writes it, the space keeps it as long as it keeps the lineage, and a
   `bundle` message and the inspector return it with a plan's source
-  record. It is a record of what the space did. It is not a statement of
+  record. Each link also records what admitted the upgrade: an owner, or
+  a follow with the release it installed and the upgrade record of
+  [FOLLOW-29](25-releases-and-following.md#which-principal-an-upgrade-under-a-follow-acts-as).
+  It is a record of what the space did. It is not a statement of
   trust, and what carries trust from a plan to its successor is LABEL-97.
 
 ### Plan upgrades
@@ -195,6 +206,10 @@ that space's queue.
 - **LIFE-16.** An upgrade of a space that holds real data is first run on a
   branch or on a writable copy, following
   [the rehearsal procedure](../../development/space-clone-rehearsal.md).
+  A release is rehearsed by an `apply` that names a branch
+  ([FOLLOW-25](25-releases-and-following.md#installing-a-release)). A
+  follow in the mode `auto` installs releases with no rehearsal, which its
+  owner chose with the mode.
 - **LIFE-17.** There is no downgrade. An earlier state is reached by
   recovery.
 
@@ -636,9 +651,12 @@ an outcome, a retry key, and a place in the batch log
   tool that upgrades one lineage in many spaces sends one `save` to each,
   each with its condition, and reports each outcome. No operation
   upgrades two spaces together, and a refused upgrade in one space
-  changes no other. A fork is the copy of LIFE-57: it starts a lineage,
-  runs beside the original where both are in one space, and no instance
-  moves from one lineage to the other.
+  changes no other. A follow is per space as well: each following space
+  installs a release by its own event, on its own occasion
+  ([FOLLOW-21](25-releases-and-following.md#installing-a-release)). A fork
+  is the copy of LIFE-57: it starts a lineage, runs beside the original
+  where both are in one space, and no instance moves from one lineage to
+  the other.
 - **LIFE-72.** A space may hold a lineage with no instance: a pattern that
   was saved and not yet used. An owner reads its bundle with `source`,
   whether or not any subscription carries the plan. This adds the owner
@@ -679,6 +697,7 @@ an outcome, a retry key, and a place in the batch log
 | Membership, order, and item identity of a collection, and field-level labels of nested values, are lost | The migration cases; module 05 | T-LIFE-10 | B-133 |
 | Scope is not carried from the type through storage and rendering | The migration cases | T-LIFE-10 | B-134 |
 | A populated piece has no path through a code change | LIFE-1 to LIFE-17 | T-LIFE-1 to T-LIFE-4 | B-135, A-193, A-194 |
+| Only an owner's own session can bring a space to a pattern's later version, so a space whose owner is away keeps old code | LIFE-59, LIFE-60, and [Releases and following](25-releases-and-following.md) | T-LIFE-14, T-FOLLOW-5 | F-021 |
 | Readiness is counted per accepted callback and not per whole pattern | LIFE-44 | T-LIFE-9 | B-136 |
 | An importer and the live handlers produce different rows from the same events | LIFE-28: there is no importer, and the tool calls the handlers | T-LIFE-7 | B-137 |
 | An import leaves a sequence where the next value collides with an imported one | LIFE-28, LIFE-31, and system-minted identity (D5) | T-LIFE-7 | B-138, A-023 |
@@ -800,7 +819,9 @@ an outcome, a retry key, and a place in the batch log
 - **T-LIFE-14. Who may save.** A save by the space's owner is admitted. A
   save and an upgrade by a principal who may write every relation of the
   pattern, and who is not the owner, are refused, and the space's plans,
-  bundles, and rows are unchanged. A principal who is not the owner makes
+  bundles, and rows are unchanged. With no follow of the lineage, a
+  release its publisher signed, offered by any session or by the server,
+  installs nothing. A principal who is not the owner makes
   an instance from a pattern reference where the pattern's rules allow it,
   and the space installs the plan. The check that decides who may upgrade
   is called from one site, and a build that calls it from a second fails
@@ -918,6 +939,9 @@ an outcome, a retry key, and a place in the batch log
   instance and the `owner` role that LIFE-59 names.
 - [Identity and delegation](22-identity-and-delegation.md) says what a
   session that acts for an owner may do here.
+- [Releases and following](25-releases-and-following.md) admits an
+  upgrade under a follow, and adds publications, follows, and the record
+  of what each release adds.
 
 ## Rulings needed
 
@@ -945,10 +969,6 @@ first two are parked until the milestone on lifecycle.
   ruling and is not designed.
 - **Who writes the parity map,** and how an original test written against
   today's interfaces is shown to have a faithful counterpart.
-- **Successor versions.** The owner has ruled that an upgrade is also
-  allowed where a successor version is available (LIFE-60). How a
-  successor version is published and found, who may apply it, and how it
-  relates to a succession statement (LABEL-97) are not designed.
 - **The retention of the batch log** sets how far undo and recovery reach,
   and is a product decision.
 - **State of a removed site.** LIFE-11 keeps it for the retention period.
@@ -960,9 +980,11 @@ first two are parked until the milestone on lifecycle.
   field that no verb writes. A developer who wants one exports a verb,
   or works on a branch. Whether a space may be put in a mode that admits
   such writes is the owner's to decide.
-- **Publishing a pattern.** A bundle is fetched from one space and saved
-  to another by a tool. A place where patterns are published and found,
-  and how it relates to successor versions, is not designed.
+- **Finding a pattern.** A space publishes a lineage's releases, and
+  another space follows them by naming the source and the publisher
+  ([Releases and following](25-releases-and-following.md)). A place where
+  a person finds publications, and learns which principal a publisher
+  is, is not designed.
 - **The size of the rewrite.** How much of each chosen pattern changes is
   not known until the census runs. Every rewritten pattern needs the tests
   of its original as its acceptance, and a pattern without tests needs them

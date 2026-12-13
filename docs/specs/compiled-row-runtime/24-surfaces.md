@@ -239,9 +239,12 @@ engine holds no relation, verb, or route for it (SHARE-2).
 | Give every guest of one meeting the same room | SHARE-2 | A pattern's verb records the first space registered for a key and returns it, as the product protocols table states. |
 | Keep a standing share of a person's connector data | SPACE-10, SHARE-2 | The rows carry a label that names the space, which every `reader` or higher satisfies when it reads, and the record of consent is the product's. |
 | Retry any step after a lost response | CALL-10, CALL-18, CALL-20, CALL-23 | Every step is an event with a client event identifier, and its recorded outcome is its receipt. |
-| Move an instance to a newer version of its pattern | LIFE-64, LIFE-15, LIFE-71 | An owner sends a `save` with a condition on the revision it read, and every instance of the lineage in the space moves in that one event. |
+| Move an instance to a newer version of its pattern | LIFE-64, LIFE-15, LIFE-71, FOLLOW-25 | An owner sends a `save` with a condition on the revision it read, or an `apply` of a release, and every instance of the lineage in the space moves in that one event. |
 | Give a space a kind | Not served | SPACE-3 gives a space no kind beside its root lineage. |
-| Have a root follow a newer version with no save by an owner | Not served | LIFE-60 leaves successor versions unspecified, and LIFE-61 installs nothing because a space was opened. |
+| Have a root follow a newer version with no save by an owner | FOLLOW-9, FOLLOW-10, FOLLOW-21, FOLLOW-27 | An owner records a follow of the root's lineage once, from any session of theirs or through an agent, and the server installs each later release of its publisher as that owner. |
+| Know that a pattern has a newer version, and what it adds | FOLLOW-19, FOLLOW-33, FOLLOW-35, FOLLOW-51 | The `follows` view shows owners the staged release, its changes, and its difference in reach, and the difference of each release installed. |
+| Bring a fix to the spaces that nobody opens | FOLLOW-54 | An operator's command wakes each space on its server that follows a publication, and each installs the release under its own follow. |
+| Replace a pattern by another and keep what was granted to it | FOLLOW-56 to FOLLOW-58 | The publisher deprecates the pattern with a replacement map, and a following space installs the replacement with the sink bindings, the verbs in delegations, and the owners' statements of the first. No instance moves. |
 | Learn a deployment's invitation limits before issuing | Not served | The server description states features and no limits (CONN-3), so an `invite` over a bound is refused when it is sent. |
 | Carry a suggested profile and picture in an invitation | Not served | SHARE-3 gives an invitation a note of text and no other field for display. |
 | Ask the person whose data is shared again when the audience grows | Not served | SPACE-18 reviews a grant with the owner who makes it, and whether adding a member is a new release is a ruling module 21 lists. |
@@ -352,11 +355,10 @@ is undecided.
 | Tell a deleted space from one the principal may not open | The shell, CFS and Loom | SPACE-23, ADDR-15. A ruling module 21 lists. |
 | Produce evidence of a gesture in a host's native control | Weaver | CLIENT-65, CLIENT-73, SPACE-25. Whether a host's own control is a reviewed surface belongs with the ruling "Evidence for a verb with no template" in module 21. |
 | Print a rendered view from a row client | The command line | READ-12. |
-| Keep and publish versions of a pattern outside a space | The command line | Open in module 13, "Publishing a pattern". |
+| Keep and publish versions of a pattern outside a space | The command line | FOLLOW-1 publishes from a space. A place outside one is open in module 13, "Finding a pattern". |
 | Read the cause of a fault as the pattern's owner | The command line | SERVER-37. The cause is in the operator's log and in the file the inspector reads. |
 | Let a pattern move the page, set its title, or open an outside location | The shell, Web Weaver | No module covers it. |
 | Show the engine's counts, timings, and traces in the page | The shell | SERVER-40, LABEL-34. |
-| Have a root follow a newer version with no save by an owner | CFS and Loom | LIFE-60, and open in module 13 as successor versions. |
 | Learn a deployment's invitation limits before issuing | CFS and Loom | CONN-3 lists no limits. The limits are configuration with no default (module 23). |
 | Carry a suggested profile and picture in an invitation | CFS and Loom | SHARE-3. |
 | Ask the person whose data is shared again when the audience grows | CFS and Loom | SPACE-18, and the ruling "Adding a member as a release" in module 21. |

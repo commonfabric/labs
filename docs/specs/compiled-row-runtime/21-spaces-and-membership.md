@@ -209,7 +209,10 @@ struct MembershipChange {
   [Sharing and invitations](23-sharing-and-invitations.md) adds
   `invitations` and `redemptions`, and
   [Lifecycle and migration](13-lifecycle-and-migration.md#administration)
-  adds `lineages` and `instances`.
+  adds `lineages` and `instances`, and
+  [Releases and following](25-releases-and-following.md#views-verbs-and-commands)
+  adds `publications`, `releases`, and `follows`, with the verbs that
+  change them. None of those verbs is a reviewed action.
 - **SPACE-17.** The space instance exports these verbs. Each is admitted
   only from an owner, except `leave`:
 
@@ -226,7 +229,10 @@ struct MembershipChange {
   on a surface that showed the subject and the role, or for `delete` the
   space. For a `grant` that adds an entry or raises one, the surface also
   showed that the subject will be able to read what the space's members
-  can read. A session that acts for another principal
+  can read. For a `revoke` that removes or demotes an owner, the surface
+  also showed the follows that owner recorded, which go on
+  ([FOLLOW-12](25-releases-and-following.md#following)). A session that
+  acts for another principal
   ([IDENT-13](22-identity-and-delegation.md#acting-for-a-principal)) never
   carries such evidence, so an agent or a service changes no membership.
   An invitation's redemption
@@ -407,6 +413,9 @@ struct MembershipChange {
 - [Lifecycle and migration](13-lifecycle-and-migration.md) uses the
   `owner` role for saves, upgrades, and recoveries, and adds views to the
   space instance.
+- [Releases and following](25-releases-and-following.md) uses the `owner`
+  role for publishing and following, tests a follow's issuer with the
+  function of SPACE-15, and adds views and verbs to the space instance.
 - [Connection and compatibility](17-connection-and-compatibility.md)
   opens the session that `create` is sent on.
 - [Identity and delegation](22-identity-and-delegation.md) defines

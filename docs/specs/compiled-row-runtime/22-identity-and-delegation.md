@@ -225,11 +225,13 @@ enum Covered<T> { All, Only(Vec<T>) }
   it changes no membership
   ([SPACE-18](21-spaces-and-membership.md#the-space-instance)), issues no
   invitation that a gesture must review
-  ([SHARE-5](23-sharing-and-invitations.md#an-invitation)), and deletes no
-  space. It issues no delegation for its issuer and records no revocation
-  for it. Within its scope it may do everything else, which with the
-  `owner` role includes a save
-  ([LIFE-59](13-lifecycle-and-migration.md)).
+  ([SHARE-5](23-sharing-and-invitations.md#an-invitation)), deletes no
+  space, and publishes no release
+  ([FOLLOW-4](25-releases-and-following.md#publishing)). It issues no
+  delegation for its issuer and records no revocation for it. Within its
+  scope it may do everything else, which with the `owner` role includes a
+  save ([LIFE-59](13-lifecycle-and-migration.md)) and a follow
+  ([FOLLOW-10](25-releases-and-following.md#following)).
 - **IDENT-16.** Every event of a session with an `acts-for` link records,
   with the event, the delegate of the last such link and the identifier of
   each delegation in the chain. The record is readable where the event's
@@ -276,6 +278,23 @@ enum Covered<T> { All, Only(Vec<T>) }
   that receives messages from a client's worker acts through the requests
   that worker accepts and holds no session of its own unless it has a
   delegation.
+
+- **IDENT-25.** A follow
+  ([FOLLOW-9](25-releases-and-following.md#following)) is not a delegation
+  of IDENT-5 and stands in no chain. It gives no key a session, and no
+  session a principal, a role, or a read. What it has in common with an
+  `acts-for` link is the rule of IDENT-13: an upgrade it admits runs as
+  the principal whose authority is used, which is the follow's issuer,
+  and the event's record names who chose what was done, which is the
+  publisher. It differs in that the event writes nothing with the
+  issuer's integrity
+  ([FOLLOW-28](25-releases-and-following.md#which-principal-an-upgrade-under-a-follow-acts-as)),
+  so the open question of an agent that acts as itself does not arise for
+  it. A release statement is signed as a session's key signs evidence
+  (IDENT-9): by the signing key, with a chain of `represents` links whose
+  first issuer is the publisher. A session with an `acts-for` link
+  publishes no release (IDENT-15), and records a follow where its scope
+  holds the verb (FOLLOW-10).
 
 ### Which principal acts
 
@@ -412,6 +431,12 @@ social space, and a profile exists so that it does not.
   read is refused. An `open` that presents a `reads-for` delegation whose
   delegate is another principal than the session's is refused, and so is one
   that no key of the person signed.
+- **T-IDENT-15. A follow is no delegation.** A follow is presented in
+  `open` as a link of a chain, and as a `reads-for` delegation: each is
+  refused. The publisher's own key opens a session and names the
+  following space: it has no role there. A session with an `acts-for`
+  link and the `owner` role in scope sends `publish`, which is refused,
+  while its `follow` and its `save` commit.
 - **T-IDENT-12. Races.** A revocation and an event from the revoked
   session are admitted to one batch in each order: the event commits only
   when it precedes the revocation in the batch, and the outcome is the
@@ -434,6 +459,8 @@ social space, and a profile exists so that it does not.
   another.
 - [Lifecycle and migration](13-lifecycle-and-migration.md#the-transition)
   carries principals into this engine unchanged.
+- [Releases and following](25-releases-and-following.md) runs an upgrade
+  as the owner who recorded a follow, under IDENT-25.
 
 ## Rulings needed
 
@@ -455,6 +482,7 @@ them: the owner has ruled on it (D37), and it is a row of
 | Evidence of a gesture signed by a device's key | IDENT-9 counts it as the person's | Only a root key's signature counts |
 | When a revocation takes effect | IDENT-20: at the next use. IDENT-21: within the lease on another server | At acknowledgment by every server |
 | A session's stated bound on reads | IDENT-17: enforced by the server | A client-side filter |
+| The acting principal of an upgrade under a follow | IDENT-25, FOLLOW-27: the follow's issuer, with the publisher in the event's record. The owner ruled this, and it holds after the issuer leaves the space (FOLLOW-12) | The principal whose session was the occasion. A principal that stands for the space. The publisher |
 
 ## Open questions
 
