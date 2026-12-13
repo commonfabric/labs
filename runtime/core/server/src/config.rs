@@ -1,11 +1,13 @@
 //! Operator-supplied bindings for a parked directory and its shared pools.
 
+use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_ir::plan::PlanHash;
 use commonfabric_core_store::events::PrincipalId;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -275,5 +277,79 @@ impl MultiConfig {
             )?,
             plans,
         ))
+    }
+}
+
+/// Native peer transport and its private operator endpoint. Each pin needs
+/// its own raw 32-byte pair secret outside the static asset tree.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct PeerConfig {
+    pub peer_listen: Option<SocketAddr>,
+    #[serde(deserialize_with = "pins")]
+    pub known_peers: BTreeMap<MlDsa65Did, SocketAddr>,
+    #[serde(deserialize_with = "pins")]
+    pub peer_secrets: BTreeMap<MlDsa65Did, PathBuf>,
+    pub peer_exports: Vec<PeerExport>,
+    pub peer_homes: Vec<PeerHome>,
+    pub peer_socket: bool,
+}
+
+/// A dedicated SQLite source. The server binds one installed export to
+/// one consumer server and one durable viewer grant.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerExport {
+    pub space_id: String,
+    pub sqlite_path: PathBuf,
+    pub plan_hash: String,
+    pub peer: String,
+    pub resource: String,
+    pub grant: String,
+    pub view: u32,
+    pub index: u32,
+    #[serde(default)]
+    pub parameters: Vec<u32>,
+}
+
+/// A home publishes its permanent revocations to one configured reader.
+/// Only the authority has a pre-provisioned private journal.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerHome {
+    pub issuer: String,
+    pub peer: String,
+    pub generation: u64,
+    pub journal: Option<PathBuf>,
+}
+
+fn pins<'de, D, T>(d: D) -> Result<BTreeMap<MlDsa65Did, T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    BTreeMap::<String, T>::deserialize(d)?
+        .into_iter()
+        .map(|(id, value)| Ok((id.parse().map_err(serde::de::Error::custom)?, value)))
+        .collect()
+}
+
+impl PeerConfig {
+    /// Rejects conflicting operator bindings before opening any connections.
+    pub fn with_peer(mut self, did: MlDsa65Did, address: SocketAddr) -> HostResult<Self> {
+        if self.known_peers.insert(did, address).is_some() {
+            return Err("Duplicate peer DID".into());
+        }
+        Ok(self)
+    }
+
+    /// Keeps HTTP-only deployments independent of peer key provisioning.
+    pub fn enabled(&self) -> bool {
+        self.peer_listen.is_some()
+            || !self.known_peers.is_empty()
+            || !self.peer_secrets.is_empty()
+            || !self.peer_exports.is_empty()
+            || !self.peer_homes.is_empty()
+            || self.peer_socket
     }
 }

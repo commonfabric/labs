@@ -13,15 +13,16 @@ mod native {
         HostResult,
         auth::{Auth, hex, parse_did, random_key, space_digest},
         compile::{CompileConfig, CompileMode},
-        config::MultiConfig,
+        config::{MultiConfig, PeerConfig},
         exec_core::{Bootstrap, ExecSpaceCore},
         http::{HttpConfig, PlanAssets, serve_multi_with_compiler, serve_with_compiler},
+        peers::host::Node,
         queue::{Limits, Space, SpaceConfig},
     };
     use serde::Deserialize;
     use tokio::{net::TcpListener, signal};
 
-    const USAGE: &str = "Usage: commonfabric-row-server [--compile-mode isolated|in-process] [--dev-principals COUNT] [--dev-origin ORIGIN]... CONFIG.json";
+    const USAGE: &str = "Usage: commonfabric-row-server [--compile-mode isolated|in-process] [--dev-principals COUNT] [--dev-origin ORIGIN]... [--peer-listen ADDR] [--peer DID=ADDR]... CONFIG.json";
 
     #[derive(Deserialize)]
     struct Config {
@@ -37,6 +38,8 @@ mod native {
         compile: CompileConfig,
         #[serde(default)]
         pattern_owners: std::collections::BTreeMap<String, String>,
+        #[serde(flatten)]
+        peers: PeerConfig,
         #[serde(flatten)]
         mode: Mode,
     }
@@ -73,6 +76,8 @@ mod native {
         let mut dev = None;
         let mut compile_mode = None;
         let mut dev_origins = Vec::new();
+        let mut peer_listen = None;
+        let mut peers = Vec::new();
         while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("--help" | "-h") => {
@@ -94,6 +99,21 @@ mod native {
                         .filter(|count| (1..=64).contains(count))
                         .ok_or("--dev-principals requires a count from 1 to 64")?;
                     dev = Some(count);
+                }
+                Some("--peer-listen") if peer_listen.is_none() => {
+                    let value = args
+                        .next()
+                        .and_then(|v| v.into_string().ok())
+                        .ok_or(USAGE)?;
+                    peer_listen = Some(value.parse()?);
+                }
+                Some("--peer") => {
+                    let value = args
+                        .next()
+                        .and_then(|v| v.into_string().ok())
+                        .ok_or(USAGE)?;
+                    let (did, addr) = value.split_once('=').ok_or(USAGE)?;
+                    peers.push((parse_did(did).ok_or("Invalid peer DID")?, addr.parse()?));
                 }
                 Some("--dev-origin") => {
                     let origin = args
@@ -137,62 +157,90 @@ mod native {
             .with_pattern_owners(config.pattern_owners)?;
         let static_dir = config.static_dir.canonicalize()?;
         let listener = TcpListener::bind(config.listen).await?;
-        let config = match config.mode {
-            Mode::Multi(mut multi) => {
-                for entry in &mut multi.spaces {
-                    entry.space_id =
-                        hex(&space_digest(&entry.space_id).ok_or("Invalid space identifier")?);
-                }
-                eprintln!(
-                    "Compiled-row server listening on {}",
-                    listener.local_addr()?
-                );
-                return serve_multi_with_compiler(
-                    listener,
-                    static_dir,
-                    auth,
-                    multi,
-                    compile,
-                    shutdown(),
-                )
-                .await;
-            }
-            Mode::Single(single) => single,
-        };
-        let space_id = space_digest(&config.space)
-            .ok_or("Expected a canonical space DID or a lowercase hex digest")?
-            .to_vec();
-        let plans = Arc::new(PlanAssets::with_libraries(
-            &config.plans,
-            &config.libraries,
-        )?);
-        let space = Space::start(
-            SpaceConfig {
-                id: space_id,
-                database: config.database,
-                limits: config.limits,
-            },
-            ExecSpaceCore::new(plans.clone(), auth.principals(), config.bootstrap),
-        )?;
-        eprintln!(
-            "Compiled-row server listening on {}",
-            listener.local_addr()?
-        );
-        if dev > 0 {
-            eprintln!("Local development signing enabled for {dev} principals");
+        if let Some(address) = peer_listen {
+            config.peers.peer_listen = Some(address);
         }
-        serve_with_compiler(
-            listener,
-            HttpConfig {
-                static_dir,
-                plans,
-                auth,
-            },
-            space,
-            compile,
-            shutdown(),
-        )
-        .await
+        for (did, addr) in peers {
+            config.peers = config.peers.with_peer(did, addr)?;
+        }
+        let (node, auth) = if config.peers.enabled() {
+            let (node, auth) = Node::start(config.peers, &static_dir, auth).await?;
+            if let Some(address) = node.address {
+                eprintln!("Compiled-row peer listening on {address}");
+            }
+            (Some(node), auth)
+        } else {
+            (None, auth)
+        };
+        let result = async {
+            let config = match config.mode {
+                Mode::Multi(mut multi) => {
+                    for entry in &mut multi.spaces {
+                        entry.space_id =
+                            hex(&space_digest(&entry.space_id).ok_or("Invalid space identifier")?);
+                    }
+                    eprintln!(
+                        "Compiled-row server listening on {}",
+                        listener.local_addr()?
+                    );
+                    if let Some(node) = &node {
+                        node.multi(&mut multi)?;
+                    }
+                    return serve_multi_with_compiler(
+                        listener,
+                        static_dir,
+                        auth,
+                        multi,
+                        compile,
+                        shutdown(),
+                    )
+                    .await;
+                }
+                Mode::Single(single) => single,
+            };
+            let space_id = space_digest(&config.space)
+                .ok_or("Expected a canonical space DID or a lowercase hex digest")?
+                .to_vec();
+            let plans = Arc::new(PlanAssets::with_libraries(
+                &config.plans,
+                &config.libraries,
+            )?);
+            let space = Space::start(
+                SpaceConfig {
+                    id: space_id,
+                    database: config.database,
+                    limits: config.limits,
+                },
+                ExecSpaceCore::new(plans.clone(), auth.principals(), config.bootstrap),
+            )?;
+            eprintln!(
+                "Compiled-row server listening on {}",
+                listener.local_addr()?
+            );
+            if let Some(node) = &node {
+                node.single(&auth, &space).await?;
+            }
+            if dev > 0 {
+                eprintln!("Local development signing enabled for {dev} principals");
+            }
+            serve_with_compiler(
+                listener,
+                HttpConfig {
+                    static_dir,
+                    plans,
+                    auth,
+                },
+                space,
+                compile,
+                shutdown(),
+            )
+            .await
+        }
+        .await;
+        if let Some(node) = node {
+            node.shutdown().await?;
+        }
+        result
     }
 
     #[cfg(unix)]
