@@ -40,7 +40,6 @@ import {
   RoomListServer,
   ROW,
   type Row,
-  serving,
 } from "./fabrichat-room-list-fixture.ts";
 import { once } from "./multi-runtime-harness.ts";
 

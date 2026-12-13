@@ -79,6 +79,7 @@ import {
 import {
   ensurePrivateInboxOf,
   inboxPieceLinkSchema,
+  offerSocialSpace,
   requestPrivateInboxOf,
   type ShareIntake,
   startShareIntakeOf,
@@ -1172,6 +1173,49 @@ const handlers: Record<
     await controller().runtime.retrySpaceAccess(space as MemorySpace);
     await idle();
     return {};
+  },
+
+  /**
+   * Offers `space` to `principal` through the profile at `profile`, an
+   * address as `link` returns one, as an OWNER of it, by the space-level offer
+   * the shell's people panel and a service's share verbs make
+   * (`offerSocialSpace()`): grants them OWNER, lists the profile on the root's
+   * roster and delivers an offer to the person, keyed `id` and titled
+   * `title`, to the inbox the profile points at. Returns the outcome, without
+   * the inbox it names.
+   */
+  async offerSpace({ space, principal, profile, id, title }) {
+    const address = profile as
+      | { id?: unknown; space?: unknown; path?: unknown }
+      | undefined;
+    if (
+      typeof space !== "string" || typeof principal !== "string" ||
+      typeof address?.id !== "string" || typeof address.space !== "string" ||
+      !Array.isArray(address.path) || typeof id !== "string" ||
+      typeof title !== "string"
+    ) {
+      throw new TypeError(
+        "offerSpace takes a space DID, a principal, a profile's address, an id and a title.",
+      );
+    }
+    const { runtime } = controller();
+    const cell = runtime.getCellFromLink({
+      id: address.id as `${string}:${string}`,
+      space: address.space as MemorySpace,
+      path: address.path as string[],
+      type: "application/json",
+    } as never);
+    const { inbox: _inbox, ...outcome } = await offerSocialSpace(
+      runtime,
+      space as DID,
+      { access: "OWNER", id, title },
+      // An offer to the person, naming none of their profiles, as a sender
+      // who knows them by principal makes: a Home stand-in's catalog records
+      // no offer that names a profile.
+      { principal: principal as DID, profile: cell, toProfile: null },
+    );
+    await idle();
+    return outcome;
   },
 
   /** Grants `user` OWNER of `space`, as an OWNER of it. */

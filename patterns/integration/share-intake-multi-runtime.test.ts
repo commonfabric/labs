@@ -8,8 +8,9 @@
  * refuses an offer of a space declaring another kind or none, or whose root is
  * not where the space's genesis reserves it, and a forged row a third identity
  * appends directly. It registers an offer of a room the real FabriChat manager
- * created, whose space declares its kind and is rooted at the room, and of a
- * direct room that manager offers through the owner's inbox itself, which the
+ * created, whose space declares its kind and is rooted at the room, offered
+ * through the owner's profile as the shell's people panel offers a space, and
+ * of a direct room that manager offers through the owner's inbox itself, which the
  * intake has the owner's manager accept, and which a start of the owner's with
  * its sender then finds. It registers a `loom` offer of a space created the way a
  * loom daemon's sidecar creates a Loom's, declaring `loom` or no kind, with no
@@ -246,9 +247,7 @@ describe("share intake across runtimes", () => {
     await harness.settle();
     expect(await sender.read(["chatRequests", "chat", "status"])).toBe("done");
     const room = await sender.link(["chatRequests", "chat", "entry", "room"]);
-    // The group's space grants its creator alone, who grants the owner, as
-    // offering someone the space does.
-    await sender.grantOwner(room.space, owner.identity.did());
+
     // The manager joins the sender to the room it creates, from an event that
     // follows the creation, and the room holds no one else yet.
     await harness.settleUntil(async () => {
@@ -261,11 +260,19 @@ describe("share intake across runtimes", () => {
       .toBe(1);
     expect(await sender.read(["participants", 0, "name"], { piece: room }))
       .toBe("Sender");
-    await sender.send("offerAgain", {
-      id: "real room",
-      space: room.space,
-      title: "Real room",
-    });
+    // The group's space admits its creator alone, who offers it to the owner
+    // through the owner's profile, as the shell's people panel does, which
+    // grants them the space and delivers the offer to their profile's inbox.
+    const profile = await owner.link(["profiles", 0]);
+    expect(
+      await sender.offerSpace(
+        room.space,
+        owner.identity.did(),
+        profile,
+        "real room",
+        "Real room",
+      ),
+    ).toMatchObject({ granted: true, delivered: true });
     await harness.settleUntil(async () => await delivered(sender, "real room"));
 
     // The intake decides an inbox's offers in order, so this offer was
