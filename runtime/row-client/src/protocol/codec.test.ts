@@ -30,6 +30,7 @@ import {
   decodeSpaceMessage,
   encodeSpaceMessage,
   genesisSigningBytes,
+  inviteArguments,
   spaceReviewEvidence,
   spaceReviewSigningBytes,
 } from "./space.ts";
@@ -56,6 +57,52 @@ function withFields(frame: Bytes, count: number, fields: number[]): Bytes {
 }
 
 describe("codec", () => {
+  it("preserves conditional saves, checks, receipts and invitation records", () => {
+    const v = corpus.administration;
+    const frames = v.frames.map((hex) => {
+      const message = decodeMessage(Uint8Array.fromHex(hex));
+      if (message.kind === "unknown") throw new Error("Missing decoder");
+      expect(encodeMessage(message).toHex()).toBe(hex);
+      return message;
+    });
+    expect(frames[0]).toMatchObject({ condition: { kind: "first" } });
+    expect(frames[1]).toMatchObject({
+      branch: 42n,
+      check: true,
+      condition: { kind: "expectedRevision", revision: 9n },
+    });
+    expect(frames[2]).toMatchObject({
+      condition: { kind: "expectedPlan", planHash: "08".repeat(32) },
+    });
+    expect(frames[3]).toMatchObject({ revision: 10n });
+    expect(frames[4]).toMatchObject({
+      report: { refusal: "guard", changes: ["field π"] },
+    });
+    for (const hex of v.invalid) {
+      expect(() => decodeMessage(Uint8Array.fromHex(hex))).toThrow();
+    }
+    expect(
+      inviteArguments({
+        id: new Uint8Array(16).fill(7),
+        role: 1,
+        addressee: "02".repeat(32),
+        uses: 1,
+        expiresAtMs: 45000n,
+        note: "Join π",
+      }).toHex(),
+    ).toBe(v.invite);
+    const signed = spaceReviewSigningBytes({
+      space: "09".repeat(32),
+      verbId: 5,
+      arguments: Uint8Array.fromHex(v.invite),
+      nonce: "08".repeat(32),
+      gestureTimeMs: 101n,
+      surface: "terminal",
+    });
+    const offset = new TextEncoder().encode("cf-space-review/v1\0").length +
+      32 + 4;
+    expect(signed.subarray(offset, offset + 32).toHex()).toBe(v.inviteDigest);
+  });
   describe("space messages", () => {
     it("preserves the signed facts and canonical tags across Rust and TypeScript", () => {
       for (const v of [...corpus.spaces.accepted, ...corpus.spaces.skipped]) {
@@ -260,6 +307,10 @@ describe("codec", () => {
           frame.length - 10,
         );
         expect(encodeMessage(message)).toEqual(frame);
+        if (message.kind === "subscribe" || message.kind === "event") {
+          const scoped = { ...message, branch: 1n << 63n };
+          expect(decodeClientMessage(encodeMessage(scoped))).toEqual(scoped);
+        }
         const decode = "seq" in message
           ? decodeServerMessage
           : decodeClientMessage;

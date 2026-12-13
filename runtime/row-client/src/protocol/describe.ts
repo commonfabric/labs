@@ -6,11 +6,12 @@ import {
   FrameWriter,
   readEnvelope,
 } from "./binary.ts";
-import { writeHash } from "./source.ts";
+import { branchField, readBranch, writeHash } from "./source.ts";
 
 /** Requests the interface of an instance known to the session. */
 export interface Describe {
   readonly kind: "describe";
+  readonly branch?: bigint;
   readonly requestId: number;
   readonly space: string;
   readonly instance: string;
@@ -218,6 +219,7 @@ export function encodeDescription(m: Describe | Described): Bytes {
     w.messageKind(22);
     hash(2, m.space);
     hash(3, m.instance);
+    if (m.branch !== undefined) fields.push(branchField(m.branch));
   } else {
     w.messageKind(23);
     if (!m.seq) throw new RangeError("Missing sequence number");
@@ -261,7 +263,9 @@ export function decodeDescription(bytes: Bytes): Describe | Described {
   const r = new FrameReader(body, "payload");
   const seq = kind === 23 ? r.u64() : undefined;
   const fields = new Map<number, Bytes>();
+  let branch: bigint | undefined;
   r.endMessage((tag, b) => {
+    if (kind === 22 && tag === 6) branch = readBranch(b, branch);
     if (tag < 1 || tag > (kind === 23 ? 4 : 3)) return;
     if (fields.has(tag)) throw new TypeError("Duplicate interface field");
     fields.set(tag, b);
@@ -277,6 +281,7 @@ export function decodeDescription(bytes: Bytes): Describe | Described {
   if (seq === undefined) {
     return {
       kind: "describe",
+      ...(branch !== undefined && { branch }),
       requestId,
       space: a.toHex(),
       instance: b.toHex(),

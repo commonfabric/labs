@@ -48,317 +48,7 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest},
 };
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
-}
-fn id(n: u8) -> [u8; 32] {
-    key(n).did().digest()
-}
-fn person(n: u8) -> Subject {
-    Subject::Principal(PrincipalId(id(n)))
-}
-
-struct Unrevoked;
-impl Revocations for Unrevoked {
-    fn revoked(&self, _: &MlDsa65Did, _: DelegationId, _: &MlDsa65Did) -> Option<bool> {
-        Some(false)
-    }
-    fn record(&self, _: &MlDsa65Did, _: &Target) -> HostResult<()> {
-        unreachable!()
-    }
-}
-
-fn policy() -> CreationPolicy {
-    CreationPolicy {
-        creators: [(did(&id(1)), 2)].into(),
-        sender_role: true,
-        plans: vec![],
-    }
-}
-
-struct Server {
-    addr: SocketAddr,
-    stop: oneshot::Sender<()>,
-    task: JoinHandle<HostResult<()>>,
-}
-
-impl Server {
-    async fn start(dir: &Path, server: u8) -> Self {
-        let public = dir.join("public");
-        fs::create_dir_all(&public).unwrap();
-        let auth = Auth::new(
-            key(server).did().clone(),
-            (1..=5).map(|n| key(n).did().clone()),
-            0,
-            LIMIT,
-            32,
-        )
-        .unwrap()
-        .with_sessions(
-            key(server),
-            SessionConfig {
-                delegations: Some(Policy {
-                    represents_ms: 120000,
-                    acts_for_ms: 60000,
-                    revocations: Arc::new(Unrevoked),
-                }),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (stop, done) = oneshot::channel();
-        let shutdown = async {
-            let _ = done.await;
-        };
-        let task = if dir.join("creation.json").is_file() {
-            let config = serde_json::from_value(serde_json::json!({
-                "spaces": [], "plans_dir": dir
-            }))
-            .unwrap();
-            tokio::spawn(serve_multi(listener, public, auth, config, shutdown))
-        } else {
-            tokio::spawn(serve_directory(
-                listener,
-                public,
-                auth,
-                dir.join("directory"),
-                policy(),
-                Default::default(),
-                shutdown,
-            ))
-        };
-        Self { addr, stop, task }
-    }
-    async fn stop(self) {
-        self.stop.send(()).unwrap();
-        timeout(LIMIT, self.task).await.unwrap().unwrap().unwrap();
-    }
-    async fn open(&self, n: u8, chain: Vec<Vec<u8>>) -> (Socket, Control) {
-        let mut request = format!("ws://{}/ws", self.addr)
-            .into_client_request()
-            .unwrap();
-        request
-            .headers_mut()
-            .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
-        let (inner, _) = connect_async(request).await.unwrap();
-        let mut socket = Socket {
-            inner,
-            instance: [0; 32],
-        };
-        let Control::Challenge {
-            nonce, identity, ..
-        } = Control::decode(&receive(&mut socket).await).unwrap()
-        else {
-            panic!()
-        };
-        let open = Control::Open(Open {
-            kind: ClientKind::Row,
-            understands: vec!["base".into()],
-            requires: vec![],
-            client_nonce: [8; 16],
-            signing_key: did(&id(n)),
-            signature: key(n)
-                .try_sign(&open_bytes(&nonce, &identity, &self.addr.to_string()))
-                .unwrap()
-                .to_vec(),
-            chain,
-            scope: None,
-            client: None,
-        });
-        let reply = exchange(&mut socket, open.encode().unwrap()).await;
-        (socket, Control::decode(&reply).unwrap())
-    }
-    async fn connect(&self, n: u8) -> Socket {
-        let (socket, control) = self.open(n, vec![]).await;
-        assert!(matches!(control, Control::Welcome { .. }));
-        socket
-    }
-}
-
-async fn receive(s: &mut Socket) -> Vec<u8> {
-    timeout(LIMIT, s.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap()
-        .into_data()
-        .to_vec()
-}
-async fn exchange(s: &mut Socket, bytes: Vec<u8>) -> Vec<u8> {
-    s.send(Message::Binary(bytes.into())).await.unwrap();
-    receive(s).await
-}
-
-fn genesis(n: u8, owner: u8, time: u64) -> Create {
-    let mut g = Genesis {
-        space_id: id(n),
-        first_owner: id(owner),
-        created_at_ms: time,
-        root: None,
-        signature: vec![],
-    };
-    g.signature = key(n).try_sign(&g.signing_bytes()).unwrap().to_vec();
-    Create {
-        request_id: 1,
-        genesis: g,
-    }
-}
-
-async fn create(s: &mut Socket, m: &Create) -> [u8; 32] {
-    let bytes = exchange(s, m.encode().unwrap()).await;
-    let Created {
-        request_id: 1,
-        result:
-            CreateResult::Created {
-                space_id,
-                space_instance,
-                ..
-            },
-        ..
-    } = Created::decode(&bytes).unwrap()
-    else {
-        panic!("Create refused")
-    };
-    assert_eq!(space_id, m.genesis.space_id);
-    space_instance
-}
-
-fn subscription(space: [u8; 32], instance: [u8; 32], view: u32) -> Vec<u8> {
-    ClientMessage::Subscribe(SubscribeMessage {
-        sub_id: view,
-        request_id: 9,
-        space: space.to_vec(),
-        instance: instance.to_vec(),
-        view,
-        parameters: vec![],
-        window: ViewWindow {
-            cursor: vec![],
-            count: 20,
-        },
-        held_plan_hashes: vec![],
-        positions: None,
-        include_changes: false,
-    })
-    .encode()
-    .unwrap()
-}
-
-type Space = ([u8; 32], [u8; 32]);
-
-async fn subscribe(s: &mut Socket, (space, instance): Space, view: u32) -> FirstMessage {
-    let result = exchange(s, subscription(space, instance, view)).await;
-    let ServerMessage::First(m) = ServerMessage::decode(&result).unwrap() else {
-        panic!("Subscription refused")
-    };
-    assert_eq!(&m.dictionaries.identifiers[4..36], &instance);
-    assert_eq!(m.sub_id, view);
-    m
-}
-
-async fn setup(server: &Server) -> (Socket, Space) {
-    let mut s = server.connect(1).await;
-    let instance = create(&mut s, &genesis(10, 1, 7)).await;
-    (s, (id(10), instance))
-}
-
-fn review(space: [u8; 32], verb: SpaceVerbId) -> Vec<u8> {
-    Review {
-        space_id: space,
-        request_id: 5,
-        verb_id: verb as u32,
-    }
-    .encode()
-    .unwrap()
-}
-async fn nonce(s: &mut Socket, space: [u8; 32], verb: SpaceVerbId) -> [u8; 32] {
-    let n = Nonce::decode(&exchange(s, review(space, verb)).await).unwrap();
-    assert!(n.expires_at_ms >= now());
-    n.nonce
-}
-
-fn evidence(
-    signer: u8,
-    space: [u8; 32],
-    verb: SpaceVerbId,
-    args: &[u8],
-    nonce: [u8; 32],
-) -> Vec<u8> {
-    let mut bytes = space_review_signing_bytes(&core::Review {
-        space_id: space,
-        verb_id: verb,
-        args_digest: content_hash(args),
-        nonce,
-        gesture_time_ms: now() as i64,
-        surface: ReviewSurface::Terminal,
-    });
-    bytes.extend(key(signer).try_sign(&bytes).unwrap());
-    bytes
-}
-
-fn event(
-    (space, instance): Space,
-    n: u8,
-    verb: SpaceVerbId,
-    arguments: Vec<u8>,
-    evidence: Option<Vec<u8>>,
-) -> EventMessage {
-    EventMessage {
-        space: space.to_vec(),
-        instance: instance.to_vec(),
-        handler: verb as u32,
-        client_event_id: vec![n; 32],
-        plan: None,
-        created_at_ms: now() as f64,
-        arguments,
-        evidence,
-        session_values: vec![],
-        owning_row: None,
-        dependencies: vec![],
-    }
-}
-
-async fn signed(
-    s: &mut Socket,
-    target: Space,
-    n: u8,
-    verb: SpaceVerb<'_>,
-    signer: u8,
-) -> EventMessage {
-    let proof = if verb == SpaceVerb::Leave {
-        None
-    } else {
-        let challenge = nonce(s, target.0, verb.id()).await;
-        Some(evidence(
-            signer,
-            target.0,
-            verb.id(),
-            &verb.arguments(),
-            challenge,
-        ))
-    };
-    event(target, n, verb.id(), verb.arguments(), proof)
-}
-
-async fn invoke(s: &mut Socket, m: EventMessage) -> FrameMessage {
-    let bytes = exchange(s, ClientMessage::Event(m.clone()).encode().unwrap()).await;
-    let (frame, _) = FrameMessage::decode_batch(&bytes).unwrap();
-    assert_eq!(frame.outcomes[0].client_event_id, m.client_event_id);
-    frame
-}
-async fn commit(s: &mut Socket, target: Space, n: u8, verb: SpaceVerb<'_>) -> FrameMessage {
-    let m = signed(s, target, n, verb, 1).await;
-    let f = invoke(s, m).await;
-    assert!(
-        matches!(f.outcomes[0].kind, Outcome::Committed { .. }),
-        "{f:?}"
-    );
-    f
-}
+include!("support/directory.rs");
 
 #[tokio::test]
 async fn t_space_1_signed_creation_is_serialized_and_survives_restart() {
@@ -825,7 +515,10 @@ async fn t_space_10_only_the_requested_space_is_disclosed() {
     )
     .await;
     let described = Described::decode(&desc).unwrap();
-    assert_eq!(described.exports.len(), 8);
+    assert_eq!(
+        described.exports.len(),
+        core::SPACE_VIEWS.len() + core::SPACE_VERBS.len()
+    );
     check(&desc);
     for view in 1..=4 {
         check(&exchange(&mut owner, subscription(target.0, target.1, view)).await);
@@ -874,7 +567,12 @@ async fn t_space_12_only_the_authenticated_signing_device_can_confirm_a_review()
         .unwrap();
         let (mut device, control) = server.open(2, vec![link.encode().unwrap()]).await;
         if kind == Kind::ActsFor {
-            assert!(matches!(control, Control::Refused { .. }));
+            assert!(matches!(control, Control::Welcome { .. }));
+            let denied = exchange(&mut device, review(target.0, SpaceVerbId::Grant)).await;
+            assert!(matches!(
+                ServerMessage::decode(&denied),
+                Ok(ServerMessage::Refusal(_))
+            ));
             continue;
         }
         assert!(matches!(control, Control::Welcome { .. }));
@@ -965,7 +663,23 @@ async fn t_space_12_every_reviewed_verb_rejects_mismatched_evidence_across_resta
             SpaceVerbId::Grant => grant().arguments(),
             SpaceVerbId::Revoke => SpaceVerb::Revoke(person(2)).arguments(),
             SpaceVerbId::Delete => SpaceVerb::Delete(target.0).arguments(),
-            _ => vec![0; 4],
+            SpaceVerbId::Recover => commonfabric_core_abi::space::arguments(
+                &[(1, call::Value::Bytes(0u64.to_le_bytes().to_vec()))].into(),
+            )
+            .unwrap(),
+            SpaceVerbId::Invite => commonfabric_core_abi::space::invitation_arguments(
+                SpaceVerb::Invite(core::Invite {
+                    id: [8; 16],
+                    role: Role::Reader,
+                    addressee: Some(PrincipalId(id(3))),
+                    max_uses: 1,
+                    expires_at_ms: now() as i64 + 30000,
+                    note: "join",
+                    secret: None,
+                }),
+            )
+            .unwrap(),
+            _ => unreachable!(),
         };
         let own = nonce(&mut owner, target.0, verb).await;
         let foreign = nonce(&mut other, target.0, verb).await;
@@ -974,21 +688,6 @@ async fn t_space_12_every_reviewed_verb_rejects_mismatched_evidence_across_resta
         } else {
             SpaceVerbId::Grant
         };
-        if handler >= 5 {
-            let proof = evidence(1, target.0, verb, &args, own);
-            let m = event(target, n, verb, args.clone(), Some(proof));
-            let log = dir
-                .path()
-                .join("directory/data")
-                .join(hex(&target.0))
-                .join("space.sqlite.space");
-            let before = fs::metadata(&log).unwrap().len();
-            assert!(
-                matches!(&invoke(&mut owner, m).await.outcomes[0].kind, Outcome::Refused { reason } if reason.class() == ReasonClass::Handler)
-            );
-            assert_eq!(before, fs::metadata(log).unwrap().len());
-            n += 1;
-        }
         for proof in [
             None,
             Some(evidence(1, target.0, verb, b"other", own)),

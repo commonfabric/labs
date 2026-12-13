@@ -114,7 +114,7 @@ fn tables(
     blob_out(write, &label_table.finish())
 }
 
-pub(super) fn values(write: &mut Writer, value: &Value, depth: usize) -> Result<()> {
+pub(crate) fn values(write: &mut Writer, value: &Value, depth: usize) -> Result<()> {
     if depth >= 32 {
         return Err(Error::Limit);
     }

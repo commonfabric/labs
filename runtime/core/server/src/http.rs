@@ -1163,7 +1163,8 @@ async fn bootstrap(
     headers: HeaderMap,
 ) -> Response {
     let principal = if let Some(deployment) = &state.auth.deployment {
-        let Some(actor) = socket::token(&headers).and_then(|t| deployment.sessions.principal(&t))
+        let Some(actor) =
+            socket::token(&headers).and_then(|t| deployment.sessions.unrestricted_principal(&t))
         else {
             return StatusCode::UNAUTHORIZED.into_response();
         };
@@ -1210,7 +1211,8 @@ async fn bootstrap(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     if let Some(deployment) = &state.auth.deployment
-        && socket::token(&headers).and_then(|t| deployment.sessions.principal(&t)) != principal
+        && socket::token(&headers).and_then(|t| deployment.sessions.unrestricted_principal(&t))
+            != principal
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -1830,11 +1832,12 @@ impl Connection {
                 message = socket.recv(), if self.session.has_reply_capacity() => {
                     match message {
                         Some(Ok(Message::Binary(bytes))) => {
-                            let message = match ClientMessage::decode(&bytes) {
-                                Ok(message) => message,
+                            let message = match ClientMessage::decode_scoped(&bytes) {
+                                Ok((message,_,None)) => message,
+                                Ok((_,_,Some(_)))=>break,
                                 Err(DecodeError::Unknown { .. }) => continue,
                                 Err(DecodeError::Invalid(_)) => {
-                                    let Some(message) = SourceMessage::decode(&bytes) else {
+                                    let Some((message,_)) = SourceMessage::decode_with(&bytes).filter(|(_,o)|*o==Default::default()) else {
                                         let close = socket.send(Message::Close(None));
                                         let _ = timeout(WRITE_DEADLINE, close).await;
                                         break;
@@ -1929,7 +1932,7 @@ async fn source(State(state): State<Arc<HttpState>>, path: Route, headers: Heade
         return StatusCode::UNAUTHORIZED.into_response();
     };
     if let Some(deployment) = &state.auth.deployment
-        && deployment.sessions.principal(&token).is_none()
+        && deployment.sessions.unrestricted_principal(&token).is_none()
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -1973,7 +1976,7 @@ async fn source(State(state): State<Arc<HttpState>>, path: Route, headers: Heade
         _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     if let Some(deployment) = &state.auth.deployment
-        && deployment.sessions.principal(&token).is_none()
+        && deployment.sessions.unrestricted_principal(&token).is_none()
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }

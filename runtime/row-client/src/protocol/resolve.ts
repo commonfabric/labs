@@ -7,11 +7,12 @@ import {
   FrameWriter,
   readEnvelope,
 } from "./binary.ts";
-import { writeHash } from "./source.ts";
+import { branchField, readBranch, writeHash } from "./source.ts";
 
 /** A canonical designation at the session's deployment. */
 export interface Resolve {
   readonly kind: "resolve";
+  readonly branch?: bigint;
   readonly requestId: number;
   readonly address: string;
 }
@@ -150,7 +151,11 @@ export function encodeResolution(message: Resolve | ResolvedMessage): Bytes {
         throw new TypeError("Invalid resolution");
     }
   }
-  return w.finishMessage([[1, request.finish()], [2, body.finish()]]);
+  const fields: [number, Bytes][] = [[1, request.finish()], [2, body.finish()]];
+  if (message.kind === "resolve" && message.branch !== undefined) {
+    fields.push(branchField(message.branch));
+  }
+  return w.finishMessage(fields);
 }
 
 /** Reads known fields once each and skips bounded extensions in any order. */
@@ -160,7 +165,9 @@ function readResolution(
 ): Resolve | ResolvedMessage {
   const seq = tag === 21 ? r.u64() : undefined;
   const fields = new Map<number, Bytes>();
+  let branch: bigint | undefined;
   r.endMessage((key, value) => {
+    if (tag === 20 && key === 6) branch = readBranch(value, branch);
     if (key !== 1 && key !== 2) return;
     if (fields.has(key)) throw new TypeError("Duplicate resolution field");
     fields.set(key, value);
@@ -175,7 +182,12 @@ function readResolution(
     throw new RangeError("Invalid resolution number");
   }
   if (seq === undefined) {
-    return { kind: "resolve", requestId, address: address(payload) };
+    return {
+      kind: "resolve",
+      ...(branch !== undefined && { branch }),
+      requestId,
+      address: address(payload),
+    };
   }
   const body = new FrameReader(payload, "payload");
   let result: ResolvedMessage["result"];

@@ -688,7 +688,7 @@ fn row(read: &mut Reader<'_>) -> Result<ConfirmedRow> {
     })
 }
 
-fn stored(read: &mut Reader<'_>, depth: usize) -> Result<schema::Value> {
+pub(crate) fn stored(read: &mut Reader<'_>, depth: usize) -> Result<schema::Value> {
     if depth >= 32 {
         return Err(Error::Limit);
     }

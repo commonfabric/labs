@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use super::outcome::{Outcome, Response};
 use super::{blob, blob_out, count, identifier, list, optional, optional_blob, server};
+use crate::administration::Options;
 use crate::{
     Error, Result,
     wire::{self, Reader, Writer},
@@ -156,6 +157,10 @@ pub enum SourceMessage {
 impl SourceMessage {
     /// Returns a complete CRAB message, or None for invalid or oversized input.
     pub fn encode(&self) -> Option<Vec<u8>> {
+        self.encode_with(&Options::default())
+    }
+
+    pub fn encode_with(&self, options: &Options) -> Option<Vec<u8>> {
         let kind = match self {
             Self::SavePattern { .. } => 8,
             Self::FetchSource { .. } => 9,
@@ -164,15 +169,18 @@ impl SourceMessage {
         };
         let mut w = Writer::message(kind);
         self.write(&mut w).ok()?;
-        w.finish_message().ok()
+        options.write(kind, w)
     }
 
     /// Accepts exactly one complete, canonical source protocol message.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
+        Self::decode_with(bytes).map(|(message, _)| message)
+    }
+
+    pub fn decode_with(bytes: &[u8]) -> Option<(Self, Options)> {
         let (kind, mut r) = Reader::message(bytes).ok()?;
         let message = Self::read(kind, &mut r).ok()?;
-        r.finish_message().ok()?;
-        Some(message)
+        Some((message, Options::read(kind, r)?))
     }
 
     fn write(&self, w: &mut Writer) -> Result<()> {

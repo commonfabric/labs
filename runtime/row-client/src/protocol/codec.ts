@@ -29,10 +29,14 @@ import type {
 } from "./messages.ts";
 import { readResponse, writeResponse } from "./outcome.ts";
 import {
+  branchField,
   lockModes,
+  readAdministration,
+  readBranch,
   readBundle,
   readSaveResult,
   readSourceResult,
+  writeAdministration,
   writeBundle,
   writeHash,
   writeSaveResult,
@@ -244,14 +248,15 @@ export function encodeMessage(message: RowMessage): Bytes {
     default:
       throw new TypeError("Invalid message tag");
   }
+  const extensions: [number, Bytes][] = [];
   if (message.kind === "event" && message.planHash !== undefined) {
     if (!/^[0-9a-f]{64}$/.test(message.planHash)) {
       throw new TypeError("Invalid event plan hash");
     }
-    return writer.finishMessage([[
+    extensions.push([
       eventPlanTag,
       Uint8Array.fromHex(message.planHash),
-    ]]);
+    ]);
   }
   const generation = message.kind === "frame"
     ? message.deltas[0]?.positions.generation ?? message.generation
@@ -264,7 +269,6 @@ export function encodeMessage(message: RowMessage): Bytes {
   ) {
     throw new TypeError("Mixed space generations");
   }
-  const extensions: [number, Bytes][] = [];
   if (generation !== undefined) {
     const field = new FrameWriter("payload");
     field.u64(generation);
@@ -292,6 +296,14 @@ export function encodeMessage(message: RowMessage): Bytes {
     distinct(ids);
     extensions.push([5, field.finish()]);
   }
+  if (
+    (message.kind === "event" || message.kind === "subscribe") &&
+    message.branch !== undefined
+  ) extensions.push(branchField(message.branch));
+  if (
+    message.kind === "save" || message.kind === "saved" ||
+    message.kind === "bundle"
+  ) writeAdministration(message, extensions);
   return writer.finishMessage(extensions);
 }
 
@@ -300,16 +312,26 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
   const { kind, body } = readEnvelope(bytes);
   const reader = new FrameReader(body, "payload");
   const message = readMessage(reader, kind);
+  if (
+    message.kind === "save" || message.kind === "saved" ||
+    message.kind === "bundle"
+  ) return readAdministration(message, reader);
+  let branch: bigint | undefined;
   if (message.kind === "event") {
     let planHash: string | undefined;
     reader.endMessage((tag, value) => {
+      if (tag === 6) branch = readBranch(value, branch);
       if (tag !== eventPlanTag) return;
       if (planHash !== undefined || value.length !== 32) {
         throw new TypeError("Invalid event plan hash");
       }
       planHash = value.toHex();
     });
-    if (planHash !== undefined) return { ...message, planHash };
+    return {
+      ...message,
+      ...(planHash !== undefined && { planHash }),
+      ...(branch !== undefined && { branch }),
+    };
   } else if (
     message.kind === "first" || message.kind === "frame" ||
     message.kind === "subscribe"
@@ -320,6 +342,9 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
     let once: boolean | undefined;
     let projection: number[] | undefined;
     reader.endMessage((tag, value) => {
+      if (message.kind === "subscribe" && tag === 6) {
+        branch = readBranch(value, branch);
+      }
       if (message.kind === "subscribe" && (tag === 3 || tag === 4)) {
         const field = new FrameReader(value, "payload");
         if (tag === 3) {
@@ -364,6 +389,7 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
         ...(generation !== undefined && message.positions
           ? { positions: { ...message.positions, generation } }
           : {}),
+        ...(branch !== undefined && { branch }),
         ...(once ? { once } : {}),
         ...(projection ? { projection } : {}),
       };

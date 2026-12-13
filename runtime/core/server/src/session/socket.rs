@@ -3,6 +3,7 @@
 use super::*;
 use crate::directory::{DeliveryQueue, Peer};
 use crate::exec_core::{ReceiptHandle, Retry};
+use crate::lifecycle::chain::Verified;
 use crate::protocol::{Disposition, Outcome, Shown, call};
 use crate::resolve::SessionIds;
 use crate::{
@@ -16,6 +17,7 @@ use crate::{
         with_generation,
     },
 };
+use commonfabric_core_abi::administration::{self, Options};
 use commonfabric_core_abi::describe::{DESCRIBE, DESCRIBED, Describe};
 use commonfabric_core_abi::outcome_query::{OUTCOME, OutcomeQuery, SETTLED, Settled, SettledState};
 use commonfabric_core_abi::resolve::{RESOLVE, RESOLVED, Resolve, Resolved, ResolvedMessage};
@@ -82,7 +84,7 @@ pub(super) fn upgrade(
             let _tracked = tracked;
             let result = tokio::select! {
                 _ = state.stopping.cancelled() => return,
-                result = handshake(&state.auth, &authority, &mut socket) => result,
+                result = handshake(&state.auth, &authority, &mut socket,matches!(state.routes,Routes::Directory(_))) => result,
             };
             let terminal = match result {
                 Ok((mut lease, session)) => {
@@ -113,7 +115,8 @@ async fn handshake(
     auth: &Auth,
     authority: &str,
     socket: &mut WebSocket,
-) -> Result<(Lease, SpaceSession), Box<Control>> {
+    directory: bool,
+) -> Result<(Lease, (SpaceSession, Verified)), Box<Control>> {
     let unavailable = || Box::new(refuse(Refused::Unavailable, vec![]));
     let invalid = || Box::new(refuse(Refused::Authentication, vec![]));
     let deployment = auth.deployment.as_ref().ok_or_else(unavailable)?;
@@ -150,23 +153,23 @@ async fn handshake(
     let session_signing_key = crate::auth::parse_did(&open.signing_key)
         .ok_or_else(invalid)?
         .digest();
-    let mut acts_for = false;
-    for bytes in &open.chain {
-        let link = commonfabric_core_identity::Delegation::decode(bytes).map_err(|_| invalid())?;
-        acts_for |= link.kind == commonfabric_core_identity::Kind::ActsFor;
-    }
     let (lease, welcome) = deployment.open(auth, &nonce, authority, open)?;
+    let verified = lease.verified().ok_or_else(invalid)?;
+    if !directory && !verified.unrestricted() {
+        return Err(invalid());
+    }
+    let acts_for = verified.acts_for();
     timeout(WRITE_DEADLINE, send(socket, welcome))
         .await
         .ok()
         .flatten()
         .ok_or_else(unavailable)?;
     let session = SpaceSession {
-        principal: lease.principal,
+        principal: verified.access_principal(),
         session_signing_key,
         acts_for,
     };
-    Ok((lease, session))
+    Ok((lease, (session, verified)))
 }
 
 struct SentEvent {
@@ -409,6 +412,8 @@ struct Routing {
     directory: Option<(Arc<Peer>, DeliveryQueue)>,
     ids: SessionIds,
     reads: BTreeMap<u32, Delivery>,
+    // A client detecting a generation change may repeat the baseline once.
+    resets: std::collections::BTreeSet<u32>,
     // A successful first or resume passed the writer's existence check.
     released: BTreeMap<u32, SpaceId>,
     targets: BTreeMap<u32, (u32, SpaceId)>,
@@ -620,6 +625,7 @@ impl Routing {
         state: &Arc<HttpState>,
         lease: &Lease,
         mut request: Request,
+        extensions: Options,
         size: usize,
     ) -> Result<Option<Vec<u8>>, Closing> {
         if let Routes::Directory(directory) = &state.routes {
@@ -627,19 +633,27 @@ impl Routing {
             let peer = self.directory.as_ref().ok_or(Closing::Restart)?.0.clone();
             let sessions = state.auth.sessions().ok_or(Closing::Restart)?;
             let token = lease.token;
+            let compiler = state.compiler.clone();
             state
                 .lookup(move || {
                     let mut directory = directory.lock().map_err(|_| Closing::Restart)?;
-                    if sessions.principal(&token) != Some(peer.session.principal) {
+                    if sessions.principal(&token)
+                        != Some(commonfabric_core_store::events::PrincipalId(
+                            peer.verified.principal().digest(),
+                        ))
+                    {
                         return Err(Closing::Authority);
                     }
                     directory
-                        .dispatch(&peer, request)
+                        .dispatch(&peer, request, extensions, &compiler)
                         .map_err(|_| Closing::Restart)
                 })
                 .await
                 .map_err(|_| Closing::Restart)??;
             return Ok(None);
+        }
+        if extensions != Options::default() {
+            return Ok(request.refused());
         }
         let Some(id) = request.space(&self.subs) else {
             return Ok(request.refused());
@@ -762,6 +776,7 @@ impl Routing {
             }
             Request::View(view, options) => {
                 let mut release = None;
+                let mut replace = None;
                 match view {
                     ClientMessage::Subscribe(m) => {
                         if m.window.count > 65536
@@ -770,6 +785,12 @@ impl Routing {
                         {
                             return Ok(request.refused());
                         }
+                        let stale = !options.once
+                            && m.positions.is_some()
+                            && options.generation.is_some_and(|g| g != lane.generation);
+                        let restart = !options.once
+                            && m.positions.is_none()
+                            && self.resets.contains(&m.sub_id);
                         if options.generation != Some(lane.generation) || options.once {
                             m.positions = None;
                         }
@@ -777,6 +798,7 @@ impl Routing {
                             return Ok(request.refused());
                         }
                         if self.subs.contains_key(&m.sub_id)
+                            && !restart
                             && (options.once || self.reads.contains_key(&m.sub_id))
                         {
                             return Ok(request.refused());
@@ -806,6 +828,13 @@ impl Routing {
                             m.held_plan_hashes = lane.assets.entries.keys().map(|h| h.0).collect();
                             self.reads.insert(m.sub_id, read);
                         }
+                        self.resets.remove(&m.sub_id);
+                        if stale {
+                            self.resets.insert(m.sub_id);
+                        } else if restart {
+                            self.released.remove(&m.sub_id);
+                            replace = Some(m.sub_id);
+                        }
                         if options.once {
                             release = Some(m.sub_id);
                         }
@@ -823,6 +852,7 @@ impl Routing {
                         }
                     }
                     ClientMessage::Unsubscribe(m) => {
+                        self.resets.remove(&m.sub_id);
                         self.released.remove(&m.sub_id);
                         self.reads.remove(&m.sub_id);
                         self.subs.remove(&m.sub_id);
@@ -924,6 +954,13 @@ impl Routing {
                 };
                 state
                     .lookup(move || {
+                        if let Some(sub_id) = replace {
+                            queue.request(
+                                session.clone(),
+                                ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id }),
+                                0,
+                            )?;
+                        }
                         queue.request(session.clone(), message, size)?;
                         // A rate or capacity refusal follows argument preparation.
                         // Clear it even if this socket closes before draining Busy.
@@ -1200,8 +1237,12 @@ async fn exchange(
                 }
                 _ => {}
             }
-            let request = match ClientMessage::decode_read(&bytes) {
-                Ok((m, options)) => Request::View(m, options),
+            let mut extensions = Options::default();
+            let request = match ClientMessage::decode_scoped(&bytes) {
+                Ok((m, options, branch)) => {
+                    extensions.branch = branch;
+                    Request::View(m, options)
+                }
                 Err(DecodeError::Unknown { kind: CREATE }) => {
                     Request::Create(Create::decode(&bytes).ok_or(Closing::Authority)?)
                 }
@@ -1212,9 +1253,11 @@ async fn exchange(
                     Request::Outcome(OutcomeQuery::decode(&bytes).ok_or(Closing::Authority)?)
                 }
                 Err(DecodeError::Unknown { kind: DESCRIBE }) => {
+                    extensions.branch = administration::branch(&bytes).ok_or(Closing::Authority)?;
                     Request::Describe(Describe::decode(&bytes).ok_or(Closing::Authority)?)
                 }
                 Err(DecodeError::Unknown { kind: RESOLVE }) => {
+                    extensions.branch = administration::branch(&bytes).ok_or(Closing::Authority)?;
                     let m = Resolve::decode(&bytes).ok_or(Closing::Authority)?;
                     let config = &state.auth.deployment.as_ref().unwrap().config;
                     let expected = config
@@ -1230,9 +1273,17 @@ async fn exchange(
                     kind: RESOLVED | DESCRIBED | SETTLED | CREATED | NONCE,
                 }) => return Err(Closing::Authority),
                 Err(DecodeError::Unknown { kind }) if kind > NONCE => return Ok(true),
-                Err(_) => Request::Source(SourceMessage::decode(&bytes).ok_or(Closing::Authority)?),
+                Err(_) => {
+                    let (message, o) =
+                        SourceMessage::decode_with(&bytes).ok_or(Closing::Authority)?;
+                    extensions = o;
+                    Request::Source(message)
+                }
             };
-            let Some(reply) = routing.dispatch(state, lease, request, bytes.len()).await? else {
+            let Some(reply) = routing
+                .dispatch(state, lease, request, extensions, bytes.len())
+                .await?
+            else {
                 return Ok(true);
             };
             reply
@@ -1248,11 +1299,17 @@ async fn serve_session(
     state: &Arc<HttpState>,
     socket: &mut WebSocket,
     lease: &mut Lease,
-    session: SpaceSession,
+    session: (SpaceSession, Verified),
 ) -> Option<Closing> {
     let mut routing = Routing::default();
     if matches!(state.routes, Routes::Directory(_)) {
-        routing.directory = Some(Peer::channel(lease.public_id, session));
+        routing.directory = Some(Peer::channel(
+            lease.public_id,
+            session.0,
+            session.1,
+            state.auth.sessions()?,
+            lease.token,
+        ));
     }
     let mut seq = 0;
     let mut ended = lease.ended.clone();
