@@ -9,6 +9,13 @@ const identities = [new SigningKey(), new SigningKey()];
 const viewers = identities.map((identity) => identity.did);
 const path = Deno.args.at(-1)!;
 const config = JSON.parse(await Deno.readTextFile(path));
+// Bootstrap subjects can name a viewer before its signer exists.
+for (const row of config.bootstrap?.rows ?? []) {
+  if (typeof row.subject !== "number") continue;
+  const subject = viewers[row.subject];
+  if (!subject) throw new Error("Unknown bootstrap viewer.");
+  row.subject = subject;
+}
 await Deno.writeTextFile(
   path,
   JSON.stringify({
