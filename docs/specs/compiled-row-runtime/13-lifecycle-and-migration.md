@@ -940,8 +940,8 @@ an outcome, a retry key, and a place in the batch log
 - [Identity and delegation](22-identity-and-delegation.md) says what a
   session that acts for an owner may do here.
 - [Releases and following](25-releases-and-following.md) admits an
-  upgrade under a follow, and adds publications, follows, and the reach
-  an owner accepts.
+  upgrade under a follow, and adds publications, follows, and the record
+  of what each release adds.
 
 ## Rulings needed
 

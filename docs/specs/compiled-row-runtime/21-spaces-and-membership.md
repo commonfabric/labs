@@ -229,7 +229,10 @@ struct MembershipChange {
   on a surface that showed the subject and the role, or for `delete` the
   space. For a `grant` that adds an entry or raises one, the surface also
   showed that the subject will be able to read what the space's members
-  can read. A session that acts for another principal
+  can read. For a `revoke` that removes or demotes an owner, the surface
+  also showed the follows that owner recorded, which go on
+  ([FOLLOW-12](25-releases-and-following.md#following)). A session that
+  acts for another principal
   ([IDENT-13](22-identity-and-delegation.md#acting-for-a-principal)) never
   carries such evidence, so an agent or a service changes no membership.
   An invitation's redemption

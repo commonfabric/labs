@@ -239,7 +239,10 @@ CREATE INDEX spaces_due ON spaces (next_due) WHERE next_due IS NOT NULL;
   subscription.
 - **SERVER-31.** Parking writes the space's `next_due`: the earliest of its
   due rules, its expiries that fire rules, and its lease renewals. The timer
-  loads the due times at start and wakes a space when its time comes.
+  loads the due times at start and wakes a space when its time comes. Parking
+  also writes the source and the lineage of each follow of the space, which
+  an operator's command reads to wake the spaces that follow a publication
+  ([FOLLOW-54](25-releases-and-following.md#learning-of-a-release)).
 - **SERVER-32.** A park and a wake are each all or nothing. A wake that
   fails leaves the space parked, and a retry sees no partial state.
 - **SERVER-33.** `open_mark` is set before a space is opened and cleared

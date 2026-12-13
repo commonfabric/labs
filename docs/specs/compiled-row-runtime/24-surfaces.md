@@ -242,7 +242,9 @@ engine holds no relation, verb, or route for it (SHARE-2).
 | Move an instance to a newer version of its pattern | LIFE-64, LIFE-15, LIFE-71, FOLLOW-25 | An owner sends a `save` with a condition on the revision it read, or an `apply` of a release, and every instance of the lineage in the space moves in that one event. |
 | Give a space a kind | Not served | SPACE-3 gives a space no kind beside its root lineage. |
 | Have a root follow a newer version with no save by an owner | FOLLOW-9, FOLLOW-10, FOLLOW-21, FOLLOW-27 | An owner records a follow of the root's lineage once, with a gesture, and the server installs each later release of its publisher as that owner. |
-| Know that a pattern has a newer version, and what it adds | FOLLOW-19, FOLLOW-35, FOLLOW-51 | The `follows` view shows owners the staged release, its changes, and its difference in reach. |
+| Know that a pattern has a newer version, and what it adds | FOLLOW-19, FOLLOW-33, FOLLOW-35, FOLLOW-51 | The `follows` view shows owners the staged release, its changes, and its difference in reach, and the difference of each release installed. |
+| Bring a fix to the spaces that nobody opens | FOLLOW-54 | An operator's command wakes each space on its server that follows a publication, and each installs the release under its own follow. |
+| Replace a pattern by another and keep what was granted to it | FOLLOW-56 to FOLLOW-58 | The publisher deprecates the pattern with a replacement map, and a following space installs the replacement with the sink bindings, the verbs in delegations, and the owners' statements of the first. No instance moves. |
 | Learn a deployment's invitation limits before issuing | Not served | The server description states features and no limits (CONN-3), so an `invite` over a bound is refused when it is sent. |
 | Carry a suggested profile and picture in an invitation | Not served | SHARE-3 gives an invitation a note of text and no other field for display. |
 | Ask the person whose data is shared again when the audience grows | Not served | SPACE-18 reviews a grant with the owner who makes it, and whether adding a member is a new release is a ruling module 21 lists. |

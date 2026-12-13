@@ -61,7 +61,8 @@ defined once, here or in the module that owns it, and the module is named.
   it, and an upgrade it admits acts as the issuer.
 - **Reach.** What a plan declares that goes past its own rows: its sinks,
   its verbs that admit senders, the references it writes through, and its
-  rules. The _accepted reach_ is what an owner has accepted for a lineage.
+  rules. A release under a follow is installed with its whole reach, and
+  the difference from the release before is recorded.
 
 ## Programs
 

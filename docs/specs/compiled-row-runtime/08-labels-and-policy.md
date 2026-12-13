@@ -278,9 +278,11 @@ Checks run in four places:
   follow admits has the follow's issuer
   ([FOLLOW-27](25-releases-and-following.md#which-principal-an-upgrade-under-a-follow-acts-as)).
   The server chooses no acting principal for any event, and it tests the
-  record against current state at each such event (VIEW-67, FOLLOW-12).
-  Such an event carries no evidence of a gesture. For an upgrade under a
-  follow this requirement is proposed, and it is a row of
+  record against current state at each such event: a rule's principal and
+  its installer for access (VIEW-67), and a follow for whether it holds,
+  which does not depend on the role its issuer has now (FOLLOW-12). Such
+  an event carries no evidence of a gesture. For an upgrade under a
+  follow the owner ruled this, and it is a row of
   [Rulings needed](#rulings-needed).
 - **LABEL-26.** The context a boundary check receives carries what §8.10 of
   the specification gives it, including the purpose and the identifier of a
@@ -378,7 +380,8 @@ timing the engine reports, and an audit record.
   signed by the issuer of the statement that names the plan, or by a
   principal that statement names as allowed to state successions for it.
   A chain with a link that is missing, that anyone else signed, or that
-  joins plans of two lineages links nothing. Revoking the statement that
+  joins plans of two lineages by anything but a replacement map links
+  nothing. Revoking the statement that
   names the plan ends it for every successor. Nothing that a server or a
   compiler records is a succession statement: the succession of LIFE-62
   says which plan replaced which, and a principal signs a statement from
@@ -390,8 +393,14 @@ timing the engine reports, and an audit record.
   following space issued in that space, for the releases installed while
   that follow holds
   ([FOLLOW-37](25-releases-and-following.md#what-carries-to-a-successor)).
-  It states them for no other principal's statements. This requirement is
-  proposed, and it is a relaxation behind the setting `successor_trust`.
+  It states them for no other principal's statements. A deprecation that
+  holds a replacement map
+  ([FOLLOW-56](25-releases-and-following.md#a-pattern-replaced-by-another))
+  is a succession statement from the plan of the deprecated lineage's
+  newest release to the plan of the replacement's release that it names,
+  with the same limits, and it is the one statement that joins two
+  lineages. This requirement is proposed, and it is a relaxation behind
+  the setting `successor_trust`.
 - **LABEL-89.** A verdict given at compile time is the kernel's answer over
   declared labels (CORE-99). A site whose decision depends on a row's
   label, a grant, the acting principal, the label of an argument, a time
@@ -795,9 +804,11 @@ requirements are changed to say so when this engine implements D13.
   upgrade under a follow each run as the principal their record names.
   With the record's principal changed in a copy of the store, the event's
   acting principal changes with it, and no field of any message a client
-  can send changes it. After the rule's principal loses access, and after
-  the follow's issuer loses the `owner` role, the event is not admitted.
-  An event of either kind that is given evidence of a gesture is refused.
+  can send changes it. After the rule's principal loses access, the
+  firing is not admitted. After the follow's issuer loses the `owner`
+  role, the upgrade is admitted with that issuer as its acting principal,
+  and after the follow is withdrawn it is not. An event of either kind
+  that is given evidence of a gesture is refused.
 - **T-LABEL-33. Wishes.** A home offers, under the name a plan wishes
   for, a profile that represents another principal. The wisher's input,
   which requires a profile that represents the acting principal, is
@@ -919,7 +930,11 @@ correspondence procedure, which is where its text and its proof belong.
 | What a value read through a wish carries | The label of the export and of the root's field behind it. The root instance is the supplier of the reference, and a wish adds no integrity and no confidentiality (LABEL-98). A thing a home offers, such as a profile, is data in a space of its own, and each reader of a reference to it is given what that reader may read, which may be nothing (DATA-95). |
 | Writing a reference taken from a person's home into shared state | No wish and no gesture releases the reference's label. The write is checked as any flow, and commits against a declared confidentiality only where the act that writes it is itself a release under the declared policies, as sending a message releases its author's profile to the conversation (LABEL-98). |
 | Data written with no label, when it is carried | It is governed by its space. The source adds no confidentiality and no integrity, so a principal's role in the space decides who reads it and who writes it, and a policy the destination declares applies to it as to any event's argument (D38, LIFE-34). |
-| Who may save a pattern to a space or upgrade a plan it holds | The space's owner saves. An upgrade is also allowed where a successor version is available: an owner lets a pattern's publisher provide later versions, and the upgrade acts with that owner's authority and no key of theirs (LIFE-59, LIFE-60). [Releases and following](25-releases-and-following.md) proposes the mechanism, and each rule of it is an open row below. |
+| Who may save a pattern to a space or upgrade a plan it holds | The space's owner saves. An upgrade is also allowed where a successor version is available: an owner lets a pattern's publisher provide later versions, and the upgrade acts with that owner's authority and no key of theirs (LIFE-59, LIFE-60). [Releases and following](25-releases-and-following.md) specifies the mechanism. The next four rows are ruled, and its other rules are open rows below. |
+| The acting principal of an upgrade under a follow | The owner who recorded the follow, with the publisher and the release in the event's record (LABEL-99, [FOLLOW-27](25-releases-and-following.md#which-principal-an-upgrade-under-a-follow-acts-as)). §4.9.1 requires one authenticated acting principal, and the principal here is authenticated by a record of an earlier gesture and not by a session, which is what is filed. |
+| A follow whose issuer is no longer an owner | It goes on, and its issuer stays the acting principal of the upgrades it admits. Any owner withdraws or replaces it (FOLLOW-12). |
+| What a release under a follow may add | It is installed whole: every sink, verb that admits senders, reference written through, and rule it declares is in force at the cutover, as after an owner's own upgrade. The follow is the owner's consent, and the difference is recorded and shown (FOLLOW-32, FOLLOW-33). A lineage that arrives by a pattern reference follows the publisher its home names where an owner recorded a standing follow (FOLLOW-55). |
+| A statement that passes grants to a pattern that replaces another | It is wanted: a deprecation may hold a replacement map (FOLLOW-56). How it takes effect and what it passes are an open row below. |
 | A profile that reads with its person's access | A person's key may delegate the person's reads to a profile of the person. A read on the profile's session is admitted where the person may make it within the delegation's scope, what is read keeps the person's label, and nothing is written as the person ([IDENT-24](22-identity-and-delegation.md#representing-a-principal)). It holds with no setting. A scope finer than IDENT-6 states is left open. |
 
 ### Parked
@@ -982,13 +997,13 @@ proposed.
 | What a preview of an invitation shows | SHARE-11 shows the issuer's note, the role, the expiry, the issuer, and the root lineage to a principal with no role. Not stated. |
 | An owner reads the bundle of a lineage with no instance | [LIFE-72](13-lifecycle-and-migration.md#administration) adds the owner to those LABEL-96 admits. |
 | An owner reads the times of a space's positions | The `history` view of LIFE-68 shows when a space changed, which says when others acted. §14.3.7 leaves counters and cursors open. |
-| The acting principal of an upgrade under a follow | LABEL-99 and [FOLLOW-27](25-releases-and-following.md#which-principal-an-upgrade-under-a-follow-acts-as) run an upgrade that no session sent as the owner who recorded the follow, with the publisher and the release in the event's record. §4.9.1 requires one authenticated acting principal, and the principal here is authenticated by a record of an earlier gesture and not by a session. |
 | What a follow conveys | FOLLOW-28 has it convey the admission of one upgrade event and no integrity: the event writes only through migration functions and defaults (LIFE-6, LIFE-7). §8.15.4 gives initialization a narrow authority of the runtime's own record, and says nothing of a standing permission to install code. |
-| A follow whose issuer is no longer an owner | FOLLOW-12 suspends it, as VIEW-67 stops a rule whose principal lost access. The alternative lets it go on, as a member's entry outlives the owner who granted it. |
 | A release statement as a succession statement | FOLLOW-37 makes a publisher's release statement link a statement by hash to the next plan, for the statements of the following space's owners while their follow holds. §4.8.3 has a user delegate trust to a verifier for a concept, and §4.4.4 says that a change of module source never retargets an old label. This joins the row on LABEL-97. |
 | Who reads a publication | FOLLOW-7 gives the statements and the material of a release to the audience its publisher declared, which may be every principal. LABEL-96 gives a plan's source to whoever may receive the plan. |
 | What a follower's read tells the source | FOLLOW-43 sends the source the reading server and, for a restricted audience, the follow's issuer, and names no following space. The ruling that a subscription across spaces is a flow to the source covers it, and what the `follow` gesture has to show for that flow is not stated. |
-| Reach that only an owner accepts | FOLLOW-32 to FOLLOW-34 install what a release adds inactive, and block what widens an accepted item, until an owner accepts. Nothing in the specification says what consent a change of code needs where it changes what a pattern can send or admit. |
+| The installer of a rule that a release adds | FOLLOW-34 checks such a rule against the follow in the place of whoever installed it, and makes the owner who withdraws the follow its installer. VIEW-67 as written would stop the rule when the follow's issuer leaves, while the follow goes on. |
+| How a replacement map takes effect, and what it passes | FOLLOW-57 and FOLLOW-58 let the followed publisher's own map take effect as a release does, and pass sink bindings, verbs in a delegation's scope, and statements by hash to the paired identifiers of another lineage. §4.4.4 says that a change of module source never retargets an old label, and nothing in the specification joins two lineages. |
+| Whether recording a follow needs a gesture | FOLLOW-10 makes `follow` a reviewed action, so no session that acts for an owner records one. Since a release is installed whole, a follow gives a publisher what an owner's own `save` gives. |
 
 ## Open questions
 

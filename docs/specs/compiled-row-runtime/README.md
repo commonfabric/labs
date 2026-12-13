@@ -174,9 +174,9 @@ open to review.
 | D36 | One connection carries several sessions, each opened by its own proof and each one principal, so a client acts as a person and as the person's profiles on one connection. | Proposed |
 | D37 | A person may let a profile read as the person, by a delegation from the person to the profile. What is read keeps the person's label, and nothing is written as the person. It holds in every deployment, and a scope finer than a delegation's scope states is left open. | Ruled |
 | D38 | Data that the runtime this engine replaces wrote with no label is governed by its space when it is carried. Whoever may read the space reads it, and whoever may write the space writes it. The transition adds no label to it. | Ruled |
-| D39 | A pattern's later versions reach a space as releases that the pattern's publisher signs and a space's owner follows, per lineage and per space. The server installs a release on an occasion, with no session sending it, and the upgrade acts as the owner who recorded the follow, with the publisher and the release in its record. | Proposed |
-| D40 | An upgrade under a follow never puts in force more than an owner accepted: what a release adds past its own rows is installed inactive, and what widens something accepted waits for an owner. | Proposed |
-| D41 | A grant carries to a successor by the identifier it names or by a succession statement. A release statement is a succession statement, a follow names the publisher for its owners' statements, and nothing carries across two lineages. | Proposed |
+| D39 | A pattern's later versions reach a space as releases that the pattern's publisher signs and a space's owner follows, per lineage and per space. The server installs a release on an occasion, with no session sending it. The upgrade acts as the owner who recorded the follow, with the publisher and the release in its record, and the follow goes on when that owner leaves. | Ruled |
+| D40 | A release under a follow is installed whole, whatever it adds: a publisher that an owner follows is trusted for the lineage's code as an owner is. What each release adds is recorded and shown to owners. | Ruled |
+| D41 | A grant carries to a successor by the identifier it names or by a succession statement. A release statement is a succession statement, and a follow names the publisher for its owners' statements. A replacement map carries sink bindings, verbs in delegations, and statements by hash to the pattern that replaces another, and moves no instance. | Proposed |
 
 ## Conventions
 

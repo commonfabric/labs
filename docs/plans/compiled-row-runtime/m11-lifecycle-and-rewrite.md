@@ -241,10 +241,11 @@ M11.1's parity harness and M11.6's skill exist.
 
 - [ ] **Goal.** A pattern's owner publishes a lineage and its releases. A
       space whose owner follows the lineage installs each later release
-      as one upgrade event that no session sends, with a reach no larger
-      than the one an owner accepted, and every grant that
+      whole, as one upgrade event that no session sends, with what it
+      adds recorded, and every grant that
       [the table of FOLLOW-36](../../specs/compiled-row-runtime/25-releases-and-following.md#what-carries-to-a-successor)
-      lists holds for the successor.
+      lists holds for the successor. A replacement map passes grants to
+      the pattern that replaces another.
 - **Needs.** M11.8, [C.11](contracts-lane.md), and the statement vectors
   of [C.1](contracts-lane.md). The cases on two servers need
   [M10.4](m10-two-servers.md).
@@ -258,8 +259,10 @@ M11.1's parity harness and M11.6's skill exist.
 - **Files owned.** `runtime/core/server/src/follow/` for occasions,
   staging, the material request, and the upgrade event the server
   submits. `runtime/core/exec/src/upgrade/follow/` for the admission of
-  that event, the reach of a plan, and the accepted reach. The relations
-  for publications, releases, and follows in the monotone plane. The one
+  that event, the reach of a plan, and the difference between two. The
+  relations for publications, releases, and follows in the monotone
+  plane, and the directory's rows for the follows of a parked space. The
+  one
   site of M11.8 that decides who may install a successor gains the follow
   case and stays one site.
 - **Rules.** The package is built in this order, and each step lands with
@@ -267,18 +270,23 @@ M11.1's parity harness and M11.6's skill exist.
   The follow record and its states (FOLLOW-9 to FOLLOW-15). Occasions and
   staging on one server (FOLLOW-16 to FOLLOW-20). The upgrade event, its
   acting principal, and the upgrade record (FOLLOW-21 to FOLLOW-30). Reach
-  and the accepted reach (FOLLOW-31 to FOLLOW-35). What carries
-  (FOLLOW-36 to FOLLOW-38). Two servers (FOLLOW-39 to FOLLOW-44).
-  Recovery, deprecation, and the views and verbs (FOLLOW-45 to
-  FOLLOW-52). No row of
+  and its record (FOLLOW-31 to FOLLOW-35). What carries (FOLLOW-36 to
+  FOLLOW-38). Two servers (FOLLOW-39 to FOLLOW-44). Recovery,
+  deprecation, and the views and verbs (FOLLOW-45 to FOLLOW-52). The
+  standing follow and the operator's command (FOLLOW-54, FOLLOW-55). The
+  replacement map (FOLLOW-56 to FOLLOW-58). The rows of
   [Rulings needed](../../specs/compiled-row-runtime/25-releases-and-following.md#rulings-needed)
-  has a ruling. Each is built as proposed, and each site is marked with
-  its requirement, as `RULING-PENDING(FOLLOW-27)` is for the acting
-  principal. The follow relaxes nothing and has no setting. The part of
-  FOLLOW-37 that lets a statement by hash hold for a release is LABEL-97
-  and stays behind `successor_trust`. With the setting off, a follow
-  still installs releases. No occasion compiles, fetches, verifies, or
-  migrates on the path that opens a space (FOLLOW-18). The event holds
+  that the owner ruled are built as ruled: a release is installed whole
+  (FOLLOW-32), and a follow goes on after its issuer leaves (FOLLOW-12).
+  Each open row is built as proposed, and each site is marked with its
+  requirement, as `RULING-PENDING(FOLLOW-34)` is for the installer of a
+  rule that a release adds. The follow relaxes nothing and has no
+  setting. The parts of FOLLOW-37 and FOLLOW-58 that let a statement by
+  hash hold for another plan are LABEL-97 and stay behind
+  `successor_trust`. With the setting off, a follow still installs
+  releases and a replacement map still passes sink bindings. No occasion
+  compiles, fetches, verifies, or migrates on the path that opens a space
+  (FOLLOW-18). The event holds
   the statements and the material it installs, so a replay of the log
   sends no message (FOLLOW-21). The server signs the upgrade record with
   its own key and holds no key of the issuer (FOLLOW-29). A `save` and a
@@ -300,9 +308,9 @@ M11.1's parity harness and M11.6's skill exist.
 - A release its publisher signed reaches a following space on a second
   server and installs as one upgrade event that no session sent, acting
   as the follow's issuer (T-FOLLOW-6, T-FOLLOW-7, T-FOLLOW-11). A release
-  that widens what an owner accepted installs nothing until an owner
-  applies it (T-FOLLOW-9). With no follow, a release installs nothing
-  (T-LIFE-14).
+  that adds to what its pattern sends and admits is installed whole, with
+  the difference in its record (T-FOLLOW-9). With no follow, a release
+  installs nothing (T-LIFE-14).
 - Every pattern on the owner's list is rewritten and passes its original's
   tests.
 - The transition has run on a copy of each of the team's real spaces, with

@@ -480,7 +480,7 @@ them: the owner has ruled on it (D37), and it is a row of
 | Evidence of a gesture signed by a device's key | IDENT-9 counts it as the person's | Only a root key's signature counts |
 | When a revocation takes effect | IDENT-20: at the next use. IDENT-21: within the lease on another server | At acknowledgment by every server |
 | A session's stated bound on reads | IDENT-17: enforced by the server | A client-side filter |
-| The acting principal of an upgrade under a follow | IDENT-25, FOLLOW-27: the follow's issuer, with the publisher in the event's record | The principal whose session was the occasion. A principal that stands for the space. The publisher |
+| The acting principal of an upgrade under a follow | IDENT-25, FOLLOW-27: the follow's issuer, with the publisher in the event's record. The owner ruled this, and it holds after the issuer leaves the space (FOLLOW-12) | The principal whose session was the occasion. A principal that stands for the space. The publisher |
 
 ## Open questions
 
