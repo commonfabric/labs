@@ -255,3 +255,10 @@ export function firstTransport(
   };
 }
 export * from "./budget.ts";
+export { browserSupport, type BuildManifest, loadBuild } from "./manifest.ts";
+export { newestBuild, reloadForUpdate } from "./reload.ts";
+export {
+  PendingEventsStore,
+  type UnconfirmedAction,
+} from "../host/pending-events.ts";
+export { SessionRetention } from "./retention.ts";

@@ -1,11 +1,12 @@
 /** Builds a standalone browser directory and a private instance descriptor. */
 
 import { parseArgs } from "@std/cli/parse-args";
-import { fromFileUrl, resolve } from "@std/path";
+import { dirname, fromFileUrl, resolve } from "@std/path";
 
 import { sha256 } from "@commonfabric/content-hash";
 
 import { buildShell, scriptData } from "../src/boot/assets.ts";
+import { assetPath, buildManifest } from "../src/boot/manifest.ts";
 import type { BrowserArtifact, BrowserLock } from "./browser-artifact.ts";
 import { compileRust } from "./rust-compiler.ts";
 
@@ -267,7 +268,22 @@ export async function build(
     "-p",
     "commonfabric-core-server",
   );
-  const { js, worker } = await buildShell();
+  const { js: bundle, worker } = await buildShell();
+  const binary = await Deno.readFile(resolve(assets, wasm));
+  // The static entry uses the page bundle as its worker. Bind both worker
+  // inputs to this build before hashing the page, avoiding a self-reference.
+  let source = new TextDecoder().decode(bundle);
+  for (
+    const [alias, path] of [
+      ["/" + wasm, assetPath(wasm, sha256(binary).toHex())],
+      ["/main.js", assetPath("worker.js", sha256(worker).toHex())],
+    ]
+  ) {
+    const literal = JSON.stringify(alias);
+    if (!source.includes(literal)) throw new Error("Missing static asset URL");
+    source = source.replaceAll(literal, JSON.stringify(path));
+  }
+  const js = new TextEncoder().encode(source);
   await Deno.writeFile(resolve(assets, "main.js"), js);
   await Deno.writeFile(resolve(assets, "worker.js"), worker);
   // A static page can subscribe to a different installed executable by index.
@@ -279,12 +295,37 @@ export async function build(
       ? rootPlan.localEditors
       : undefined,
   });
-  await Deno.writeTextFile(
-    resolve(assets, "index.html"),
-    '<!doctype html><meta charset=utf-8><meta name="viewport" content="width=device-width,initial-scale=1"><title>Row client</title><link rel="icon" href="data:,"><main id="app"></main>' +
-      `<script id="editors" type="application/json">${editors}</script>` +
-      '<script type=module src="/main.js"></script>',
+  const html = (main: string) =>
+    new TextEncoder().encode(
+      '<!doctype html><meta charset=utf-8><meta name="viewport" content="width=device-width,initial-scale=1"><title>Row client</title><link rel="icon" href="data:,"><main id="app"></main>' +
+        `<script id="editors" type="application/json">${editors}</script>` +
+        '<script type=module src="' + main + '"></script>',
+    );
+  await Deno.writeFile(resolve(assets, "index.html"), html("/main.js"));
+  const resources = {
+    [wasm]: binary,
+    "main.js": js,
+    "worker.js": worker,
+    "index.html": html(assetPath("main.js", sha256(js).toHex())),
+  };
+  const manifest = buildManifest(resources);
+  const publish = async (path: string, bytes: Uint8Array) => {
+    const target = resolve(assets, "." + path);
+    await Deno.mkdir(dirname(target), { recursive: true });
+    const temp = await Deno.makeTempFile({ dir: dirname(target) });
+    await Deno.writeFile(temp, bytes);
+    await Deno.chmod(temp, 0o644);
+    await Deno.rename(temp, target);
+  };
+  for (const file of manifest.files) {
+    await publish(file.path, resources[file.name]);
+  }
+  const inventory = new TextEncoder().encode(JSON.stringify(manifest));
+  await publish(
+    assetPath("build-manifest.json", sha256(inventory).toHex()),
+    inventory,
   );
+  await publish("/build-manifest.json", inventory);
   // A development build starts with empty member collections unless the
   // installer supplies bindings. Keep their identities stable across builds.
   if (

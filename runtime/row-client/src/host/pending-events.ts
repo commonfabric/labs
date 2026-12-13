@@ -2,6 +2,7 @@
 
 import {
   type Bytes,
+  decodeClientMessage,
   encodeMessage,
   type EventMessage,
   type EventOutcome,
@@ -14,6 +15,9 @@ interface Pending {
 
   /** Space where the server evaluates the event. */
   readonly space: string;
+
+  /** Display metadata kept only by queues that survive a build change. */
+  readonly action?: UnconfirmedAction;
 
   /** Earlier events this event depends on. */
   readonly dependencies: readonly string[];
@@ -48,21 +52,32 @@ export class PendingEvents {
   }
 
   /** Retains the canonical copy of an event the core has produced. */
-  add(subId: number, event: EventMessage): void {
-    const id = event.clientEventId;
-    if (this.#events.has(id) || event.dependencies.includes(id)) {
-      throw new TypeError("Invalid pending event identity");
+  add(subId: number, event: EventMessage, label?: string): void {
+    this.#add(subId, event, encodeMessage(event), label);
+  }
+
+  /** Imports an exact wire image, including fields unknown to this build. */
+  restore(action: UnconfirmedAction, bytes: Bytes): void {
+    const event = decodeClientMessage(bytes);
+    if (
+      event.kind !== "event" || event.clientEventId !== action.clientEventId ||
+      event.space !== action.space || event.instance !== action.instance ||
+      typeof action.label !== "string" || !action.label.trim()
+    ) {
+      throw new TypeError("Invalid stored event");
     }
-    this.#events.set(id, {
-      subId,
-      space: event.space,
-      dependencies: [...event.dependencies],
-      outstandingSends: 0,
-      transmission: {
-        bytes: encodeMessage(event),
-        sent: false,
-      },
-    });
+    this.#add(0, event, bytes, action.label);
+  }
+
+  /** Projects only unsettled wire images and their action labels. */
+  snapshot() {
+    const records = [];
+    for (const { action, transmission } of this.#events.values()) {
+      if (action && transmission) {
+        records.push({ ...action, bytes: transmission.bytes.slice() });
+      }
+    }
+    return records;
   }
 
   /** Applies outcomes and returns the spaces and views that need new plans. */
@@ -190,6 +205,29 @@ export class PendingEvents {
     this.#events.clear();
   }
 
+  #add(subId: number, event: EventMessage, bytes: Bytes, label?: string): void {
+    const id = event.clientEventId;
+    if (this.#events.has(id) || event.dependencies.includes(id)) {
+      throw new TypeError("Invalid pending event identity");
+    }
+    this.#events.set(id, {
+      subId,
+      space: event.space,
+      dependencies: [...event.dependencies],
+      action: label === undefined ? undefined : {
+        clientEventId: id,
+        space: event.space,
+        instance: event.instance,
+        label,
+      },
+      outstandingSends: 0,
+      transmission: {
+        bytes,
+        sent: false,
+      },
+    });
+  }
+
   /** Stops a gesture and every later gesture that depends on it. */
   #cancel(matches: (id: string, pending: Pending) => boolean): void {
     const retired = new Set<string>();
@@ -203,6 +241,142 @@ export class PendingEvents {
       if (!transmission) continue;
       if (pending.outstandingSends > 0) pending.transmission = undefined;
       else this.#events.delete(id);
+    }
+  }
+}
+
+/** A user-visible action still awaiting its final outcome. */
+export interface UnconfirmedAction {
+  /** Original retry identifier. */
+  readonly clientEventId: string;
+  /** Destination of the event. */
+  readonly space: string;
+  /** Instance within the space. */
+  readonly instance: string;
+  /** Label captured at the gesture. */
+  readonly label: string;
+}
+
+/** Storage operations needed for an atomic replacement of one tab's queue. */
+type EventStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+
+/** Retains the original event bytes across a change of engine build. */
+export class PendingEventsStore {
+  readonly #key: string;
+  readonly #storage?: EventStorage;
+  readonly #live = new PendingEvents();
+  #restored = new PendingEvents();
+  #loaded = false;
+  #saved = false;
+
+  /** Constructs an instance scoped to one deployment, principal and tab. */
+  constructor(
+    deployment: string,
+    principal: string,
+    tab: string,
+    storage?: EventStorage,
+  ) {
+    if (!deployment || !principal || !tab) {
+      throw new TypeError("Missing event scope");
+    }
+    this.#key = "cf.pending." + JSON.stringify([deployment, principal, tab]);
+    this.#storage = storage;
+  }
+
+  /** Returns the exact ordered list for a storage failure prompt. */
+  get actions(): UnconfirmedAction[] {
+    return [...this.#restored.snapshot(), ...this.#live.snapshot()].map(
+      ({ clientEventId, space, instance, label }) => ({
+        clientEventId,
+        space,
+        instance,
+        label,
+      }),
+    );
+  }
+
+  /** Records a gesture before transport, including events paused for a plan. */
+  track(event: EventMessage, label: string): void {
+    if (
+      !label.trim() ||
+      this.#restored.spaceFor(event.clientEventId) !== undefined
+    ) {
+      throw new TypeError("Invalid pending action");
+    }
+    this.#live.add(0, event, label);
+  }
+
+  /** Validates the entire saved queue before making any event replayable. */
+  load(): void {
+    if (this.#loaded) return;
+    const text = (this.#storage ?? globalThis.localStorage).getItem(this.#key);
+    const queue = new PendingEvents();
+    if (text !== null) {
+      const records = JSON.parse(text);
+      if (!Array.isArray(records)) throw new TypeError("Invalid event queue");
+      for (const record of records) {
+        if (this.#live.spaceFor(record.clientEventId) !== undefined) {
+          throw new TypeError("Duplicate stored event");
+        }
+        queue.restore(record, Uint8Array.fromBase64(record.bytes));
+      }
+    }
+    this.#restored = queue;
+    this.#loaded = true;
+  }
+
+  /** Writes an ordered snapshot or returns every action requiring a decision. */
+  persist() {
+    try {
+      this.load();
+      this.#write([...this.#restored.snapshot(), ...this.#live.snapshot()]);
+      this.#saved = true;
+      return { saved: true } as const;
+    } catch (error) {
+      return { saved: false, actions: this.actions, error } as const;
+    }
+  }
+
+  /** Sends saved events once per connection and returns the next retry time. */
+  replay(send: (bytes: Bytes) => boolean, now = Date.now()) {
+    this.load();
+    return this.#restored.flush(now, new Map(), send);
+  }
+
+  /** Makes unsettled retries ready on the next authenticated connection. */
+  reconnect(): void {
+    this.#restored.resend();
+  }
+
+  /** Removes terminal receipts and rejected dependencies, retaining busy events. */
+  settle(outcome: EventOutcome, now = Date.now()): void {
+    const id = outcome.clientEventId;
+    const restored = this.#restored.spaceFor(id) !== undefined;
+    if (!restored && this.#live.spaceFor(id) === undefined) return;
+    this.#live.settle([outcome], now);
+    this.#restored.settle([outcome], now);
+    if (outcome.kind !== "busy" && (restored || this.#saved)) {
+      this.#write([
+        ...this.#restored.snapshot(),
+        ...(this.#saved ? this.#live.snapshot() : []),
+      ]);
+    }
+  }
+
+  #write(records: ReturnType<PendingEvents["snapshot"]>) {
+    const storage = this.#storage ?? globalThis.localStorage;
+    const text = records.length
+      ? JSON.stringify(
+        records.map(({ bytes, ...action }) => ({
+          ...action,
+          bytes: bytes.toBase64(),
+        })),
+      )
+      : null;
+    if (text === null) storage.removeItem(this.#key);
+    else storage.setItem(this.#key, text);
+    if (storage.getItem(this.#key) !== text) {
+      throw new Error("Event storage failed");
     }
   }
 }

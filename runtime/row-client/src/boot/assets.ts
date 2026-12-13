@@ -45,7 +45,7 @@ async function bundle(entry: string): Promise<Bytes> {
 }
 
 /** Builds the page and worker as independent module graphs. */
-export async function buildShell(entry = "demo/main.ts") {
+export async function buildShell(entry = "src/boot/main.ts") {
   const [js, worker] = await Promise.all([
     bundle(entry),
     bundle("src/worker/core-worker.ts"),
@@ -60,6 +60,8 @@ interface Screen {
 }
 
 interface Navigation {
+  /** Pinned deployment identity for signed update discovery. */
+  identity?: string;
   generation: string;
   live: string;
   viewer: number;
