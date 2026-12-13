@@ -282,10 +282,10 @@ archive.
   and reported.
 - **LIFE-76.** A principal is carried as an ML-DSA-65 principal
   ([IDENT-23](22-identity-and-delegation.md#principals)) or not at all.
-  The tool reads, from the record that decides it in today's runtime, the
-  binding of each Ed25519 principal, and writes the identifier of the
-  bound ML-DSA-65 key wherever a carried member entry, label, or
-  user-scope value named that principal. A principal with no binding is
+  The tool reads, from the record that decides it in the runtime this
+  engine replaces, the binding of each Ed25519 principal, and writes the
+  identifier of the bound ML-DSA-65 key wherever a carried member entry,
+  label, or user-scope value named that principal. A principal with no binding is
   not carried: what names it is left out and reported. A profile, whose
   key no one holds, is carried with a key the tool makes for it: the tool
   verifies the profile's earlier root statement, signs a control

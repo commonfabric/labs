@@ -863,7 +863,7 @@ correspondence procedure, which is where its text and its proof belong.
 | Release on a frame tick to cleared viewers | Deltas to cleared viewers are released on a frame tick (LABEL-54). |
 | A request issued by a derived value | Permitted where the sink's binding allows requests that demand triggers. A response is keyed by the instance, the call site, the digest, the label class of the request, and the freshness bucket, within the budget of EFFECT-29 and charged to the payer of EFFECT-53 (D14). |
 | Verifying a trusted action by recomputing its disclosure set | The disclosure set is recomputed. |
-| Gesture evidence signed by the session principal's key | Accepted as evidence at the assurance of the client shell and the session's key. It is recorded as that, and the server never mints it. |
+| Gesture evidence signed by the session's signing key | Accepted as evidence at the assurance of the client shell and the session's key. It is recorded as that, and the server never mints it. |
 | A label check performed by the kernel in the browser | Accepted for a value derived from session-scope rows, from redacted label entries. |
 | Guest frames as opaque functions | A guest frame's output carries the join of everything delivered to it. |
 | Ending a branch's contribution to the branch label | There is no narrowing for now: the branch label only grows (D12, LABEL-31). |

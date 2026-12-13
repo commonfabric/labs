@@ -724,8 +724,9 @@ process, with the registered `cf-*` components.
   view is open. The rows leave the screen, the core's memory, and the host's
   caches.
 - **T-CLIENT-12. Trusted actions.** Each of these is refused: evidence built
-  by hand, evidence signed by another principal's key, no evidence, evidence
-  whose arguments are bound to a row other than the one disclosed, positions
+  by hand, evidence signed by a key that is not the session's signing key,
+  no evidence, evidence whose arguments are bound to a row other than the
+  one disclosed, positions
   later than the current ones, a nonce used a second time after a server
   restart, and a required further proof with no verifier. A request that
   carries values for bound arguments does not change what the handler
@@ -822,8 +823,8 @@ owner has ruled: verifying a trusted action by recomputing its disclosure
 set, release on a frame tick to cleared viewers, delivering a person's
 gestures without a cap per pattern, guest frames as opaque functions, a
 label check performed by the kernel in the browser on a value computed from
-session-scope rows, and gesture evidence signed with the session
-principal's key by the shell. The last is evidence at the assurance of the
+session-scope rows, and gesture evidence signed with the session's
+signing key by the shell. The last is evidence at the assurance of the
 client shell and the session's key, and the server never mints it.
 
 One further item is open. It is also in that table:
