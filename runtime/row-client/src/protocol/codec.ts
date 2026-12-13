@@ -304,7 +304,7 @@ export function encodeMessage(message: RowMessage): Bytes {
     message.kind === "save" || message.kind === "saved" ||
     message.kind === "bundle"
   ) writeAdministration(message, extensions);
-  return writer.finishMessage(extensions);
+  return writer.finishMessage(extensions, message.session);
 }
 
 /** Decodes one complete envelope, skipping unsupported kinds and fields. */
@@ -319,7 +319,7 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
   let branch: bigint | undefined;
   if (message.kind === "event") {
     let planHash: string | undefined;
-    reader.endMessage((tag, value) => {
+    const route = reader.endMessage((tag, value) => {
       if (tag === 6) branch = readBranch(value, branch);
       if (tag !== eventPlanTag) return;
       if (planHash !== undefined || value.length !== 32) {
@@ -329,6 +329,7 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
     });
     return {
       ...message,
+      ...route,
       ...(planHash !== undefined && { planHash }),
       ...(branch !== undefined && { branch }),
     };
@@ -341,7 +342,7 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
     let generation: bigint | undefined;
     let once: boolean | undefined;
     let projection: number[] | undefined;
-    reader.endMessage((tag, value) => {
+    const route = reader.endMessage((tag, value) => {
       if (message.kind === "subscribe" && tag === 6) {
         branch = readBranch(value, branch);
       }
@@ -386,6 +387,7 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
       }
       return {
         ...message,
+        ...route,
         ...(generation !== undefined && message.positions
           ? { positions: { ...message.positions, generation } }
           : {}),
@@ -397,12 +399,13 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
     if (
       message.kind === "frame" && refusals.length && generation === undefined
     ) {
-      return { ...message, refusals };
+      return { ...message, ...route, refusals };
     }
     if (generation !== undefined) {
       if (message.kind === "frame") {
         return {
           ...message,
+          ...route,
           ...(refusals.length ? { refusals } : {}),
           ...(message.deltas.length ? {} : { generation }),
           deltas: message.deltas.map((d) => ({
@@ -414,9 +417,16 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
       if (!message.positions) {
         throw new TypeError("Missing generation positions");
       }
-      return { ...message, positions: { ...message.positions, generation } };
+      return {
+        ...message,
+        ...route,
+        positions: { ...message.positions, generation },
+      };
     }
-  } else if (message.kind !== "unknown") reader.endMessage();
+    return { ...message, ...route };
+  } else if (message.kind !== "unknown") {
+    return { ...message, ...reader.endMessage() };
+  }
   return message;
 }
 
@@ -744,6 +754,7 @@ export async function outcomeQuery(
   }
   return {
     kind: "outcome",
+    ...(event.session && { session: event.session }),
     requestId,
     space: event.space,
     target: id.length === 32
@@ -756,18 +767,21 @@ export async function outcomeQuery(
 /** Writes the correlation ID followed by the required fields in tag order. */
 export function queryFields(
   w: FrameWriter,
-  requestId: number,
+  { requestId, session }: { requestId: number; session?: number },
   fields: Bytes[],
 ) {
   const id = new FrameWriter("payload");
   id.u32(positive(requestId));
-  return w.finishMessage([id.finish(), ...fields].map((b, i) => [i + 1, b]));
+  return w.finishMessage(
+    [id.finish(), ...fields].map((b, i) => [i + 1, b]),
+    session,
+  );
 }
 
 /** Checks every known field once, including fields after unknown extensions. */
 export function readQueryFields(r: FrameReader, count: number) {
   const fields = new Map<number, Bytes>();
-  r.endMessage((tag, bytes) => {
+  const route = r.endMessage((tag, bytes) => {
     if (tag < 1 || tag > count) return;
     if (fields.has(tag)) throw new TypeError("Duplicate required field");
     fields.set(tag, bytes);
@@ -776,7 +790,7 @@ export function readQueryFields(r: FrameReader, count: number) {
     throw new TypeError("Invalid required fields");
   }
   const requestId = positive(new FrameReader(fields.get(1)!, "payload").u32());
-  return { requestId, fields };
+  return { requestId, fields, route };
 }
 
 /** Encodes a read that cannot admit or run an event. */
@@ -788,14 +802,14 @@ export function encodeOutcomeQuery(query: OutcomeQuery): Bytes {
     writeHash(field, id);
     return field.finish();
   });
-  return queryFields(w, query.requestId, fields);
+  return queryFields(w, query, fields);
 }
 
 /** Decodes the three fixed-width identifiers of an outcome query. */
 export function decodeOutcomeQuery(bytes: Bytes): OutcomeQuery {
   const { kind, body } = readEnvelope(bytes);
   if (kind !== OUTCOME) throw new TypeError("Expected outcome query");
-  const { requestId, fields } = readQueryFields(
+  const { requestId, fields, route } = readQueryFields(
     new FrameReader(body, "payload"),
     4,
   );
@@ -805,6 +819,7 @@ export function decodeOutcomeQuery(bytes: Bytes): OutcomeQuery {
     return value.toHex();
   };
   return {
+    ...route,
     kind: "outcome",
     requestId,
     space: id(2),
@@ -837,7 +852,7 @@ export function encodeSettled(message: Settled): Bytes {
       state.u64(BigInt.asUintN(64, reply.trimmedBeforeMs));
       break;
   }
-  return queryFields(w, message.requestId, [state.finish()]);
+  return queryFields(w, message, [state.finish()]);
 }
 
 /** Decodes a settlement, rejecting admission responses inside a receipt. */
@@ -846,7 +861,7 @@ export function decodeSettled(bytes: Bytes): Settled {
   if (kind !== SETTLED) throw new TypeError("Expected settled reply");
   const r = new FrameReader(body, "payload");
   const seq = positive(r.u64());
-  const { requestId, fields } = readQueryFields(r, 2);
+  const { requestId, fields, route } = readQueryFields(r, 2);
   const payload = new FrameReader(fields.get(2)!, "payload");
   let state: SettledState;
   switch (payload.u8()) {
@@ -872,5 +887,5 @@ export function decodeSettled(bytes: Bytes): Settled {
       throw new TypeError("Invalid settlement state");
   }
   payload.end();
-  return { kind: "settled", seq, requestId, state };
+  return { ...route, kind: "settled", seq, requestId, state };
 }

@@ -35,6 +35,8 @@ function roundTrip(hex: string) {
     };
   }
   const m = decodeDescription(bytes);
+  const tagged = { ...m, session: 42 };
+  expect(decodeDescription(encodeDescription(tagged))).toEqual(tagged);
   return {
     value: m.kind === "describe" ? m : { ...m, seq: String(m.seq) },
     hex: encodeDescription(m).toHex(),

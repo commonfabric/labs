@@ -3,7 +3,7 @@
  * identifiers and plan hashes are lowercase hex keys for raw bytes.
  */
 
-import type { Bytes } from "./binary.ts";
+import type { Bytes, Session } from "./binary.ts";
 import type { Outcome, Response } from "./outcome.ts";
 
 /** Confirmed positions in the space and the viewer's optional user partition. */
@@ -20,7 +20,7 @@ export interface ViewWindow {
 }
 
 /** Requests a view and supplies the state available for a resumed delivery. */
-export interface SubscribeMessage {
+export interface SubscribeMessage extends Session {
   readonly branch?: bigint;
   readonly kind: "subscribe";
   readonly subId: number;
@@ -40,7 +40,7 @@ export interface SubscribeMessage {
 }
 
 /** Moves a subscription's window. */
-export interface WindowMessage {
+export interface WindowMessage extends Session {
   readonly kind: "window";
   readonly subId: number;
   readonly requestId: number;
@@ -48,13 +48,13 @@ export interface WindowMessage {
 }
 
 /** Releases one subscription on the server. */
-export interface UnsubscribeMessage {
+export interface UnsubscribeMessage extends Session {
   readonly kind: "unsubscribe";
   readonly subId: number;
 }
 
 /** One core-produced event and its stable retry identity. */
-export interface EventMessage {
+export interface EventMessage extends Session {
   readonly branch?: bigint;
   readonly kind: "event";
   readonly clientEventId: string;
@@ -86,7 +86,7 @@ export interface SubscriptionDelta {
   readonly delta: Bytes;
 }
 
-interface DeliveryDictionaries {
+interface DeliveryDictionaries extends Session {
   readonly plans: Bytes;
   readonly identifiers: Bytes;
   readonly labels: Bytes;
@@ -124,6 +124,7 @@ export interface FrameMessage extends DeliveryDictionaries {
 
 /** A uniform refusal or a request to retry the subscription operation. */
 export type RefusalMessage =
+  & Session
   & {
     readonly kind: "refusal";
     readonly seq: bigint;
@@ -136,7 +137,7 @@ export type RefusalMessage =
   );
 
 /** A display-only text update addressed to an opaque core hole reference. */
-export interface StreamMessage {
+export interface StreamMessage extends Session {
   readonly kind: "stream";
   readonly seq: bigint;
   readonly subId: number;
@@ -168,7 +169,7 @@ export interface SaveReport {
 }
 
 /** A request to compile and install a bundle in one space. */
-export interface SavePattern {
+export interface SavePattern extends Session {
   readonly branch?: bigint;
   readonly condition?: SaveCondition;
   readonly check?: boolean;
@@ -182,7 +183,7 @@ export interface SavePattern {
 }
 
 /** A request for the source of one plan in one space. */
-export interface FetchSource {
+export interface FetchSource extends Session {
   readonly kind: "source";
   readonly requestId: number;
   readonly space: string;
@@ -224,7 +225,7 @@ export type SaveResult =
   | { readonly kind: "fault" };
 
 /** A sequenced response to a save. */
-export interface SavePatternResult {
+export interface SavePatternResult extends Session {
   readonly revision?: bigint;
   readonly bundleId?: string;
   readonly check?: boolean;
@@ -270,7 +271,7 @@ export type SourceResult =
   );
 
 /** A sequenced response to a source request. */
-export interface SourceReply {
+export interface SourceReply extends Session {
   readonly revision?: bigint;
   readonly kind: "bundle";
   readonly seq: bigint;
@@ -280,12 +281,12 @@ export interface SourceReply {
 
 /** Messages carried from the client to its authenticated server. */
 export type KnownClientMessage =
-  | {
+  | (Session & {
     readonly kind: "designateRoot";
     readonly clientEventId: string;
     readonly space: string;
     readonly instance?: string;
-  }
+  })
   | SubscribeMessage
   | WindowMessage
   | UnsubscribeMessage
@@ -322,7 +323,7 @@ export type ServerMessage = KnownServerMessage | UnknownMessage;
 export type RowMessage = KnownClientMessage | KnownServerMessage;
 
 /** Read-only lookup scoped to the acting principal and invocation target. */
-export interface OutcomeQuery {
+export interface OutcomeQuery extends Session {
   readonly kind: "outcome";
   readonly requestId: number;
   readonly space: string;
@@ -343,7 +344,7 @@ export type SettledState =
   | { readonly kind: "not-recorded"; readonly trimmedBeforeMs: bigint };
 
 /** Query reply in the session's shared delivery sequence. */
-export interface Settled {
+export interface Settled extends Session {
   readonly kind: "settled";
   readonly seq: bigint;
   readonly requestId: number;

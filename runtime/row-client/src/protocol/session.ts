@@ -5,6 +5,7 @@ import {
   FrameReader,
   FrameWriter,
   readEnvelope,
+  type Session,
 } from "./binary.ts";
 
 /** Formats and execution profiles accepted by an engine. */
@@ -14,7 +15,7 @@ export interface CoreSupport {
 }
 
 /** The server's one-use challenge and clock in Unix milliseconds. */
-export interface Challenge {
+export interface Challenge extends Session {
   kind: "challenge";
   nonce: Bytes;
   identity: string;
@@ -24,7 +25,7 @@ export interface Challenge {
 }
 
 /** A principal proof and the capabilities of the connecting client. */
-export type Open = {
+export type Open = Session & {
   kind: "open";
   understands: readonly string[];
   requires: readonly string[];
@@ -33,16 +34,18 @@ export type Open = {
   signature: Bytes;
   chain: readonly Bytes[];
   scope?: Bytes;
+  readsFor?: Bytes;
   client?: { name: string; build: string };
 } & ({ clientKind: "row" } | { clientKind: "engine"; core: CoreSupport });
 
 /** The authenticated session and its out-of-band request credential. */
-export interface Welcome {
+export interface Welcome extends Session {
   kind: "welcome";
   principal: string;
   expires: bigint;
   renewalNonce: Bytes;
   retryWindowMs: bigint;
+  maxSessions?: number;
   limits: { message: number; window: number; eventsPerSecond: number };
   token: Bytes;
   serverSignature: Bytes;
@@ -58,19 +61,29 @@ const endings = ["restart", "expired", "authority", "features"] as const;
 
 /** Terminal responses carry no space information. */
 export type EndSession =
-  | {
-    kind: "refused";
-    reason: typeof refusals[number];
-    features: readonly string[];
-    retryAfterMs?: number;
-  }
-  | { kind: "closing"; reason: typeof endings[number]; retryAfterMs?: number };
+  & Session
+  & (
+    | {
+      kind: "refused";
+      reason: typeof refusals[number];
+      features: readonly string[];
+      retryAfterMs?: number;
+    }
+    | { kind: "closing"; reason: typeof endings[number]; retryAfterMs?: number }
+  );
 
 /** Complete set of handshake and session maintenance messages. */
-export type Control = Challenge | Open | Welcome | EndSession | {
-  kind: "renew";
-  signature: Bytes;
-} | { kind: "renewed"; expires: bigint; renewalNonce: Bytes };
+export type Control =
+  | Challenge
+  | Open
+  | Welcome
+  | EndSession
+  | { kind: "further"; session?: never }
+  | Session
+    & ({
+      kind: "renew";
+      signature: Bytes;
+    } | { kind: "renewed"; expires: bigint; renewalNonce: Bytes });
 
 const tags = {
   challenge: 13,
@@ -80,6 +93,7 @@ const tags = {
   renew: 17,
   renewed: 18,
   closing: 19,
+  further: 30,
 };
 const proofBytes = 1952 + 3309;
 const encoder = new TextEncoder();
@@ -105,6 +119,8 @@ export function encodeControl(m: Control): Bytes {
     if (ms !== undefined) put(tag, payload((w) => w.u32(ms)));
   };
   switch (m.kind) {
+    case "further":
+      break;
     case "challenge":
       put(1, m.nonce);
       put(2, encoder.encode(m.identity));
@@ -145,6 +161,7 @@ export function encodeControl(m: Control): Bytes {
           }),
         );
       }
+      if (m.readsFor) put(11, m.readsFor);
       break;
     case "welcome":
       put(1, encoder.encode(m.principal));
@@ -161,6 +178,7 @@ export function encodeControl(m: Control): Bytes {
       );
       put(6, m.token);
       put(7, m.serverSignature);
+      wait(8, m.maxSessions);
       break;
     case "refused":
       put(1, Uint8Array.of(refusals.indexOf(m.reason)));
@@ -179,7 +197,7 @@ export function encodeControl(m: Control): Bytes {
       wait(2, m.retryAfterMs);
       break;
   }
-  const bytes = w.finishMessage(fields);
+  const bytes = w.finishMessage(fields, m.session);
   decodeControl(bytes);
   return bytes;
 }
@@ -187,10 +205,10 @@ export function encodeControl(m: Control): Bytes {
 /** Decodes exactly one control, skipping unknown extensions. */
 export function decodeControl(bytes: Bytes): Control {
   const { kind, body } = readEnvelope(bytes);
-  const lastTag = [5, 10, 7, 3, 1, 2, 2][kind - 13];
-  if (!lastTag) throw new TypeError("Unknown session control");
+  const lastTag = kind === tags.further ? 0 : [5, 11, 8, 3, 1, 2, 2][kind - 13];
+  if (lastTag === undefined) throw new TypeError("Unknown session control");
   const fields = new Map<number, Bytes>();
-  new FrameReader(body, "payload").endMessage((tag, b) => {
+  const route = new FrameReader(body, "payload").endMessage((tag, b) => {
     if (tag < 1 || tag > lastTag) return;
     if (fields.has(tag)) throw new TypeError("Duplicate session field");
     fields.set(tag, b);
@@ -229,8 +247,14 @@ export function decodeControl(bytes: Bytes): Control {
   const wait = (tag: number) =>
     fields.has(tag) ? { retryAfterMs: read(tag, (r) => r.u32()) } : {};
   switch (kind) {
+    case tags.further:
+      if (route.session !== undefined) {
+        throw new TypeError("Unexpected session");
+      }
+      return { kind: "further" };
     case 13:
       return {
+        ...route,
         kind: "challenge",
         nonce: field(1, 16),
         identity: did(2),
@@ -239,11 +263,15 @@ export function decodeControl(bytes: Bytes): Control {
         requires: list(5),
       };
     case 14: {
+      if (fields.get(11)?.length === 0) {
+        throw new TypeError("Empty read delegation");
+      }
       const type = field(1, 1)[0];
       if (type > 1 || fields.has(9) !== (type === 1)) {
         throw new TypeError("Invalid client kind");
       }
       return {
+        ...route,
         kind: "open",
         understands: list(2),
         requires: list(3),
@@ -252,6 +280,7 @@ export function decodeControl(bytes: Bytes): Control {
         signature: field(6, proofBytes),
         chain: read(7, (r) => r.list(() => r.blob(), 4)),
         ...(fields.has(8) ? { scope: field(8) } : {}),
+        ...(fields.has(11) && { readsFor: field(11) }),
         ...(type === 0 ? { clientKind: "row" as const } : {
           clientKind: "engine" as const,
           core: read(
@@ -267,9 +296,13 @@ export function decodeControl(bytes: Bytes): Control {
           : {}),
       };
     }
-    case 15:
+    case 15: {
+      const maxSessions = fields.has(8) ? read(8, (r) => r.u32()) : undefined;
+      if (maxSessions === 0) throw new TypeError("Invalid session limit");
       return {
+        ...route,
         kind: "welcome",
+        ...(maxSessions && { maxSessions }),
         principal: did(1),
         expires: time(2),
         renewalNonce: field(3, 16),
@@ -285,19 +318,31 @@ export function decodeControl(bytes: Bytes): Control {
         token: field(6, 32),
         serverSignature: field(7, proofBytes),
       };
+    }
     case 16: {
       const reason = refusals[field(1, 1)[0]];
       if (!reason) throw new TypeError("Invalid refusal reason");
-      return { kind: "refused", reason, features: list(2), ...wait(3) };
+      return {
+        ...route,
+        kind: "refused",
+        reason,
+        features: list(2),
+        ...wait(3),
+      };
     }
     case 17:
-      return { kind: "renew", signature: field(1, proofBytes) };
+      return { ...route, kind: "renew", signature: field(1, proofBytes) };
     case 18:
-      return { kind: "renewed", expires: time(1), renewalNonce: field(2, 16) };
+      return {
+        ...route,
+        kind: "renewed",
+        expires: time(1),
+        renewalNonce: field(2, 16),
+      };
     case 19: {
       const reason = endings[field(1, 1)[0]];
       if (!reason) throw new TypeError("Invalid closing reason");
-      return { kind: "closing", reason, ...wait(2) };
+      return { ...route, kind: "closing", reason, ...wait(2) };
     }
     default:
       throw new TypeError("Expected session control");

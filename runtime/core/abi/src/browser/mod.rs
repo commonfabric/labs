@@ -385,9 +385,13 @@ impl Core {
             }
             6 => {
                 let (sub, request) = subscription_request(&mut read)?;
-                let busy = boolean(&mut read)?;
+                let reason = read.byte()?;
+                // Not-found has distinct codes for directory and subscription requests.
+                let busy = reason == 1;
                 if busy {
                     read.u32()?;
+                } else if reason != 0 && reason != 2 + u8::from(sub != 0) {
+                    return Err(Error::Encoding);
                 }
                 read.finish_message()?;
                 self.browser

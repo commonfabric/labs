@@ -14,6 +14,8 @@ describe("Address resolution", () => {
     const name = "canonical" in v ? "skips extensions in " : "round trips ";
     it(name + v.name, () => {
       const message = decodeResolution(Uint8Array.fromHex(v.hex));
+      const tagged = { ...message, session: 42 };
+      expect(decodeResolution(encodeResolution(tagged))).toEqual(tagged);
       const value = message.kind === "resolve"
         ? message
         : { ...message, seq: String(message.seq) };

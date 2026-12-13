@@ -3,6 +3,7 @@ export {
   FrameReader,
   FrameWriter,
   MAX_FRAME_BYTES,
+  type Session,
 } from "./binary.ts";
 export {
   decodeClientMessage,

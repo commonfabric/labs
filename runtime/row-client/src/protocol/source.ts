@@ -383,7 +383,7 @@ export function readAdministration(
   let check = false,
     clientEventId: string | undefined,
     bundleId: string | undefined;
-  r.endMessage((tag, b) => {
+  const route = r.endMessage((tag, b) => {
     if (
       m.kind === "bundle"
         ? tag !== 10
@@ -443,6 +443,7 @@ export function readAdministration(
   });
   return {
     ...m,
+    ...route,
     ...(branch !== undefined && { branch }),
     ...(revision !== undefined && { revision }),
     ...(condition && { condition }),

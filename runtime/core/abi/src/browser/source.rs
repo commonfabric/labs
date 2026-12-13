@@ -296,7 +296,7 @@ impl SourceMessage {
         Ok(())
     }
 
-    fn read(kind: u8, r: &mut Reader) -> Result<Self> {
+    pub(crate) fn read(kind: u8, r: &mut Reader) -> Result<Self> {
         Ok(match kind {
             8 => Self::SavePattern {
                 request_id: positive(r.u32()?)?,
