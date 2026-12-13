@@ -1,7 +1,8 @@
 use commonfabric_core_server::protocol::{
-    ClientMessage, Dictionaries, EventMessage, EventOutcome, FirstMessage, FrameMessage, Outcome,
-    Positions, Refusal, RefusalMessage, RowMessage, ServerMessage, StreamMessage, SubscribeMessage,
-    SubscriptionDelta, UnsubscribeMessage, ViewWindow, WindowMessage,
+    ClientMessage, DecodeError, Dictionaries, EventMessage, EventOutcome, FirstMessage,
+    FrameMessage, MAX_FRAME_BYTES, Outcome, Positions, Refusal, RefusalMessage, RowMessage,
+    ServerMessage, StreamMessage, SubscribeMessage, SubscriptionDelta, UnsubscribeMessage,
+    ViewWindow, WindowMessage,
 };
 
 fn hex(bytes: &str) -> Vec<u8> {
@@ -119,12 +120,17 @@ fn vectors() -> Vec<RowMessage> {
             hole: bytes,
             text,
         })),
+        RowMessage::Client(ClientMessage::DesignateRoot {
+            client_event_id: hex("00d8"),
+            space: hex("0100"),
+            instance: Some(hex("0080")),
+        }),
     ]
 }
 
 #[test]
-fn matches_every_browser_codec_vector_in_both_directions() {
-    // The fixture is the TypeScript codec's output for row-client/test/protocol.test.ts.
+fn t_conn_1_matches_every_browser_codec_vector_in_both_directions() {
+    // T-CONN-1 uses the same bytes in the TypeScript session codec tests.
     let rendered: Vec<_> = include_str!("protocol-vectors.hex")
         .lines()
         .map(hex)
@@ -133,7 +139,7 @@ fn matches_every_browser_codec_vector_in_both_directions() {
     assert_eq!(rendered.len(), vectors.len());
     for (bytes, message) in rendered.into_iter().zip(vectors) {
         assert_eq!(message.encode().unwrap(), bytes);
-        assert_eq!(RowMessage::decode(&bytes).unwrap(), message);
+        assert_eq!(RowMessage::decode(&bytes).unwrap().as_ref(), Some(&message));
         match message {
             RowMessage::Client(client) => {
                 assert_eq!(ClientMessage::decode(&bytes).unwrap(), client);
@@ -190,10 +196,10 @@ fn rejects_noncanonical_values_and_unsupported_envelopes() {
     .encode()
     .unwrap();
     assert_eq!(
-        stream[stream.len() - 8..],
+        stream[stream.len() - 12..stream.len() - 4],
         [0xff, 0xfe, 0, 0xd8, 0xfd, 0xff, 0, 0xdc]
     );
-    for (offset, value) in [(0, 0), (4, 2), (5, 255), (6, 0), (18, 255), (23, 255)] {
+    for (offset, value) in [(0, 0), (4, 2), (6, 0), (10, 0), (22, 255), (27, 255)] {
         let mut corrupt = stream.clone();
         corrupt[offset] = value;
         assert!(RowMessage::decode(&corrupt).is_err());
@@ -208,4 +214,91 @@ fn rejects_noncanonical_values_and_unsupported_envelopes() {
     event.created_at_ms = 0.0;
     event.dependencies.extend(event.dependencies.clone());
     assert!(ClientMessage::Event(event).encode().is_err());
+}
+
+fn with_fields(mut frame: Vec<u8>, count: u32, fields: &[u8]) -> Vec<u8> {
+    frame.truncate(frame.len() - 4);
+    frame.extend(count.to_le_bytes());
+    frame.extend(fields);
+    let length = (frame.len() - 10) as u32;
+    frame[6..10].copy_from_slice(&length.to_le_bytes());
+    frame
+}
+
+#[test]
+fn t_conn_1_skips_unknown_fields_and_checks_the_message_boundary() {
+    for message in vectors() {
+        let bytes = message.encode().unwrap();
+        assert_eq!(
+            u32::from_le_bytes(bytes[6..10].try_into().unwrap()) as usize,
+            bytes.len() - 10
+        );
+        let extended = with_fields(
+            bytes.clone(),
+            2,
+            &[87, 0, 0, 0, 0, 255, 3, 0, 0, 0, 1, 0, 2],
+        );
+        assert_eq!(RowMessage::decode(&extended).unwrap(), Some(message));
+        for fields in [
+            &[][..],
+            &[87, 0],
+            &[87, 1, 0, 0, 0],
+            &[87, 255, 255, 255, 255, 0],
+        ] {
+            assert!(RowMessage::decode(&with_fields(bytes.clone(), 1, fields)).is_err());
+        }
+        assert!(RowMessage::decode(&with_fields(bytes.clone(), u32::MAX, &[])).is_err());
+        assert!(RowMessage::decode(&with_fields(bytes, 0, &[1])).is_err());
+    }
+}
+
+#[test]
+fn t_conn_1_skips_exactly_one_unknown_frame() {
+    let unknown = b"CRAB\x01\xfe\x03\0\0\0\x01\xff\x02";
+    let next = ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: 7 });
+    let frames = [unknown.as_slice(), &next.encode().unwrap()];
+    let decoded = frames
+        .into_iter()
+        .filter_map(|frame| RowMessage::decode(frame).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(decoded, [RowMessage::Client(next)]);
+    assert_eq!(
+        ClientMessage::decode(unknown),
+        Err(DecodeError::Unknown { kind: 254 })
+    );
+    assert_eq!(
+        ServerMessage::decode(unknown),
+        Err(DecodeError::Unknown { kind: 254 })
+    );
+    for length in [0, 2, 4, u32::MAX] {
+        let mut invalid = *unknown;
+        invalid[6..10].copy_from_slice(&length.to_le_bytes());
+        assert!(RowMessage::decode(&invalid).is_err());
+        assert!(matches!(
+            ClientMessage::decode(&invalid),
+            Err(DecodeError::Invalid(_))
+        ));
+    }
+}
+
+#[test]
+fn t_conn_1_counts_the_entire_envelope_against_the_frame_limit() {
+    let stream = |size| {
+        ServerMessage::Stream(StreamMessage {
+            seq: 1,
+            sub_id: 7,
+            hole: vec![0; size],
+            text: vec![],
+        })
+    };
+    let capacity = MAX_FRAME_BYTES - stream(0).encode().unwrap().len();
+    let mut bytes = stream(capacity).encode().unwrap();
+    assert_eq!(bytes.len(), MAX_FRAME_BYTES);
+    assert_eq!(ServerMessage::decode(&bytes).unwrap(), stream(capacity));
+    assert!(stream(capacity + 1).encode().is_err());
+    bytes[5] = 254;
+    bytes.push(0);
+    let len = (bytes.len() - 10) as u32;
+    bytes[6..10].copy_from_slice(&len.to_le_bytes());
+    assert!(RowMessage::decode(&bytes).is_err());
 }

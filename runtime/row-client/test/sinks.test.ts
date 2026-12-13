@@ -614,10 +614,10 @@ describe("sinks", () => {
     } as const;
     const reply = { kind: "bundle", seq: 1n, requestId: 2, result } as const;
     const bytes = encodeMessage(reply);
-    expect(bytes[5 + 1 + 8 + 4 + 32]).toBe(3);
+    expect(bytes[5 + 1 + 4 + 8 + 4 + 32]).toBe(3);
     expect(decodeServerMessage(bytes)).toEqual(reply);
     expect(() => decodeServerMessage(bytes.slice(0, -1))).toThrow();
-    bytes[bytes.length - 1] = 0;
+    bytes[bytes.length - 5] = 0;
     expect(() => decodeServerMessage(bytes)).toThrow(
       "Invalid installation history",
     );

@@ -99,6 +99,17 @@ export class FrameReader {
     return values;
   }
 
+  /** Consumes the bounded list of tagged fields at the end of a message. */
+  endMessage(): void {
+    const count = this.u32();
+    if (count > maxCollection) throw new RangeError("Oversized field list");
+    for (let i = 0; i < count; i++) {
+      this.u8();
+      this.#take(this.u32());
+    }
+    this.end();
+  }
+
   /** Returns the rest of the frame. */
   rest(): Bytes {
     return this.bytes(this.#bytes.length - this.#offset);
@@ -213,6 +224,20 @@ export class FrameWriter {
     for (const value of values) write(value);
   }
 
+  /** Writes the message kind and reserves its body length. */
+  messageKind(kind: number): void {
+    this.u8(kind);
+    this.u32(0);
+  }
+
+  /** Appends an empty extension list and records the complete body length. */
+  finishMessage(): Bytes {
+    this.u32(0);
+    const lengthOffset = header.length + 1;
+    this.#view.setUint32(lengthOffset, this.#offset - lengthOffset - 4, true);
+    return this.finish();
+  }
+
   /** Returns an owned buffer with exactly the frame bytes. */
   finish(): Bytes {
     return this.#bytes.slice(0, this.#offset);
@@ -239,6 +264,35 @@ function checkUnsigned(value: number, max: number): void {
   if (!Number.isInteger(value) || value < 0 || value > max) {
     throw new RangeError("Invalid unsigned integer");
   }
+}
+
+/** Returns a single session message with its body bounded by the frame. */
+export function readEnvelope(bytes: Bytes) {
+  const frame = new FrameReader(bytes);
+  const kind = frame.u8();
+  const body = frame.blob();
+  frame.end();
+  return { kind, body };
+}
+
+/** Copies a validated view message with the core's local mode and ordinal. */
+export function deliveryFragment(
+  bytes: Bytes,
+  mode: number,
+  ordinal: bigint,
+): Bytes {
+  const { kind, body } = readEnvelope(bytes);
+  if (kind < 4 || kind > 7 || body.length < 8) {
+    throw new TypeError("Expected a view delivery");
+  }
+  const fragment = new Uint8Array(bytes);
+  fragment[header.length] = kind | mode;
+  new DataView(fragment.buffer).setBigUint64(
+    body.byteOffset - bytes.byteOffset,
+    ordinal,
+    true,
+  );
+  return fragment;
 }
 
 /** Returns a CRAB success payload, or throws on an ABI error. */

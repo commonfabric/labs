@@ -4,13 +4,19 @@
  * separate delivery number to each fragment passed to the core.
  */
 
-import { type Bytes, FrameReader, FrameWriter } from "./binary.ts";
+import {
+  type Bytes,
+  FrameReader,
+  FrameWriter,
+  readEnvelope,
+} from "./binary.ts";
 import type {
   ClientMessage,
   EventOutcome,
   Positions,
   RowMessage,
   ServerMessage,
+  UnknownMessage,
   ViewWindow,
 } from "./messages.ts";
 import {
@@ -124,12 +130,12 @@ function dictionaries(read: FrameReader) {
   return { plans: read.blob(), identifiers: read.blob(), labels: read.blob() };
 }
 
-/** Encodes one message, with one tag after the CRAB header. */
+/** Encodes a session message with an empty list of tagged fields. */
 export function encodeMessage(message: RowMessage): Bytes {
   const writer = new FrameWriter();
   switch (message.kind) {
     case "subscribe":
-      writer.u8(0);
+      writer.messageKind(0);
       writer.u32(message.subId);
       writer.u32(positive(message.requestId));
       writer.identifier(message.space);
@@ -148,23 +154,23 @@ export function encodeMessage(message: RowMessage): Bytes {
       writer.bool(message.includeChanges);
       break;
     case "window":
-      writer.u8(1);
+      writer.messageKind(1);
       writer.u32(message.subId);
       writer.u32(positive(message.requestId));
       writeWindow(writer, message.window);
       break;
     case "unsubscribe":
-      writer.u8(2);
+      writer.messageKind(2);
       writer.u32(message.subId);
       break;
     case "designateRoot":
-      writer.u8(12);
+      writer.messageKind(12);
       writer.identifier(message.clientEventId);
       writer.identifier(message.space);
       writeOptional(writer, message.instance, (id) => writer.identifier(id));
       break;
     case "event":
-      writer.u8(3);
+      writer.messageKind(3);
       writer.identifier(message.clientEventId);
       writer.identifier(message.space);
       writer.identifier(message.instance);
@@ -180,7 +186,7 @@ export function encodeMessage(message: RowMessage): Bytes {
       writeOptional(writer, message.evidence, (value) => writer.blob(value));
       break;
     case "save":
-      writer.u8(8);
+      writer.messageKind(8);
       writer.u32(positive(message.requestId));
       writer.identifier(message.space);
       writeBundle(writer, message.bundle);
@@ -192,21 +198,21 @@ export function encodeMessage(message: RowMessage): Bytes {
       );
       break;
     case "source":
-      writer.u8(9);
+      writer.messageKind(9);
       writer.u32(positive(message.requestId));
       writer.identifier(message.space);
       writeHash(writer, message.planHash);
       break;
     case "saved":
     case "bundle":
-      writer.u8(message.kind === "saved" ? 10 : 11);
+      writer.messageKind(message.kind === "saved" ? 10 : 11);
       writer.u64(positive(message.seq));
       writer.u32(positive(message.requestId));
       if (message.kind === "saved") writeSaveResult(writer, message.result);
       else writeSourceResult(writer, message.result);
       break;
     case "first":
-      writer.u8(4);
+      writer.messageKind(4);
       writer.u64(positive(message.seq));
       writer.u32(message.subId);
       writer.u32(positive(message.requestId));
@@ -219,7 +225,7 @@ export function encodeMessage(message: RowMessage): Bytes {
       writeOptional(writer, message.changes, (value) => writer.blob(value));
       break;
     case "frame":
-      writer.u8(5);
+      writer.messageKind(5);
       writer.u64(positive(message.seq));
       writer.blob(message.plans);
       writer.blob(message.identifiers);
@@ -237,7 +243,7 @@ export function encodeMessage(message: RowMessage): Bytes {
       writer.list(message.outcomes, (outcome) => writeOutcome(writer, outcome));
       break;
     case "refusal":
-      writer.u8(6);
+      writer.messageKind(6);
       writer.u64(positive(message.seq));
       writer.u32(message.subId);
       writer.u32(positive(message.requestId));
@@ -248,7 +254,7 @@ export function encodeMessage(message: RowMessage): Bytes {
       if (message.reason === "busy") writer.u32(message.retryAfterMs);
       break;
     case "stream":
-      writer.u8(7);
+      writer.messageKind(7);
       writer.u64(positive(message.seq));
       writer.u32(message.subId);
       writer.blob(message.hole);
@@ -257,33 +263,44 @@ export function encodeMessage(message: RowMessage): Bytes {
     default:
       throw new TypeError("Invalid message tag");
   }
-  return writer.finish();
+  return writer.finishMessage();
 }
 
-/** Decodes one complete message and rejects malformed or trailing fields. */
-export function decodeMessage(bytes: Bytes): RowMessage {
-  const reader = new FrameReader(bytes);
-  const message = readMessage(reader);
-  reader.end();
+/** Decodes one complete envelope, skipping unsupported kinds and fields. */
+export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
+  const { kind, body } = readEnvelope(bytes);
+  const reader = new FrameReader(body, "payload");
+  const message = readMessage(reader, kind);
+  if (message.kind !== "unknown") reader.endMessage();
   return message;
 }
 
 /** Decodes a message from the client direction. */
-export function decodeClientMessage(bytes: Bytes): ClientMessage {
+export function decodeClientMessage(
+  bytes: Bytes,
+): ClientMessage {
   const message = decodeMessage(bytes);
   if ("seq" in message) throw new TypeError("Expected a client message");
   return message;
 }
 
 /** Decodes a message from the server direction. */
-export function decodeServerMessage(bytes: Bytes): ServerMessage {
+export function decodeServerMessage(
+  bytes: Bytes,
+): ServerMessage {
   const message = decodeMessage(bytes);
-  if (!("seq" in message)) throw new TypeError("Expected a server message");
+  if (message.kind !== "unknown" && !("seq" in message)) {
+    throw new TypeError("Expected a server message");
+  }
   return message;
 }
 
-function readMessage(read: FrameReader): RowMessage {
-  switch (read.u8()) {
+/** Reads the required fields of a recognized kind from its bounded body. */
+function readMessage(
+  read: FrameReader,
+  kind: number,
+): RowMessage | UnknownMessage {
+  switch (kind) {
     case 0: {
       const subId = read.u32();
       const requestId = positive(read.u32());
@@ -453,6 +470,6 @@ function readMessage(read: FrameReader): RowMessage {
         result: readSourceResult(read),
       };
     default:
-      throw new TypeError("Invalid message tag");
+      return { kind: "unknown", tag: kind };
   }
 }

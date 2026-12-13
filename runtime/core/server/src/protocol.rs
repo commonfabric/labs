@@ -27,6 +27,72 @@ impl fmt::Display for CodecError {
 
 impl Error for CodecError {}
 
+/// A directional decoder can skip an unknown kind only after checking its length.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DecodeError {
+    Unknown { kind: u8 },
+    Invalid(CodecError),
+}
+
+impl From<CodecError> for DecodeError {
+    fn from(error: CodecError) -> Self {
+        Self::Invalid(error)
+    }
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown { kind } => write!(formatter, "Unknown message kind {kind}"),
+            Self::Invalid(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl Error for DecodeError {}
+
+const BODY_START: usize = b"CRAB\x01".len() + 1 + 4;
+
+impl Writer {
+    fn kind(&mut self, kind: u8) -> Result<()> {
+        self.u8(kind)?;
+        self.u32(0)
+    }
+
+    fn finish_message(mut self) -> Result<Vec<u8>> {
+        self.u32(0)?; // Empty list of tagged fields.
+        let mut bytes = self.finish();
+        let length = (bytes.len() - BODY_START) as u32;
+        bytes[BODY_START - 4..BODY_START].copy_from_slice(&length.to_le_bytes());
+        Ok(bytes)
+    }
+}
+
+/// The transport supplies exactly one envelope per frame. A kind we do not
+/// understand has an opaque body, including its extension list.
+fn decode<T>(
+    bytes: &[u8],
+    read: impl FnOnce(&mut Reader<'_>, u8) -> Result<T>,
+) -> std::result::Result<T, DecodeError> {
+    let mut r = Reader::new(bytes)?;
+    let kind = r.u8()?;
+    let len = r.u32()? as usize;
+    if len != bytes.len() - BODY_START {
+        return Err(CodecError("Invalid message length").into());
+    }
+    if kind > 12 {
+        return Err(DecodeError::Unknown { kind });
+    }
+    let message = read(&mut r, kind)?;
+    r.list(|r| {
+        let _tag = r.u8()?;
+        r.blob()?;
+        Ok(())
+    })?;
+    r.end()?;
+    Ok(message)
+}
+
 /// Durable positions for a space and the viewer's optional user partition.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Positions {
@@ -208,13 +274,13 @@ impl ClientMessage {
                 space,
                 instance,
             } => {
-                w.u8(12)?;
+                w.kind(12)?;
                 w.identifier(client_event_id)?;
                 w.identifier(space)?;
                 w.optional(instance.as_deref(), Writer::identifier)?;
             }
             Self::Subscribe(m) => {
-                w.u8(0)?;
+                w.kind(0)?;
                 w.u32(m.sub_id)?;
                 w.u32(positive(m.request_id)?)?;
                 w.identifier(&m.space)?;
@@ -234,17 +300,17 @@ impl ClientMessage {
                 w.bool(m.include_changes)?;
             }
             Self::Window(m) => {
-                w.u8(1)?;
+                w.kind(1)?;
                 w.u32(m.sub_id)?;
                 w.u32(positive(m.request_id)?)?;
                 write_window(&mut w, &m.window)?;
             }
             Self::Unsubscribe(m) => {
-                w.u8(2)?;
+                w.kind(2)?;
                 w.u32(m.sub_id)?;
             }
             Self::Event(m) => {
-                w.u8(3)?;
+                w.kind(3)?;
                 w.identifier(&m.client_event_id)?;
                 w.identifier(&m.space)?;
                 w.identifier(&m.instance)?;
@@ -258,16 +324,12 @@ impl ClientMessage {
                 w.optional(m.evidence.as_deref(), Writer::blob)?;
             }
         }
-        Ok(w.finish())
+        w.finish_message()
     }
 
-    /// Decodes a complete message in the client direction.
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(bytes)?;
-        let tag = r.u8()?;
-        let message = read_client(&mut r, tag)?;
-        r.end()?;
-        Ok(message)
+    /// Decodes one client message or signals an opaque kind to skip.
+    pub fn decode(bytes: &[u8]) -> std::result::Result<Self, DecodeError> {
+        decode(bytes, read_client)
     }
 }
 
@@ -277,7 +339,7 @@ impl ServerMessage {
         let mut w = Writer::new();
         match self {
             Self::First(m) => {
-                w.u8(4)?;
+                w.kind(4)?;
                 w.u64(positive(m.seq)?)?;
                 w.u32(m.sub_id)?;
                 w.u32(positive(m.request_id)?)?;
@@ -288,7 +350,7 @@ impl ServerMessage {
                 w.optional(m.changes.as_deref(), Writer::blob)?;
             }
             Self::Frame(m) => {
-                w.u8(5)?;
+                w.kind(5)?;
                 w.u64(positive(m.seq)?)?;
                 write_dictionaries(&mut w, &m.dictionaries)?;
                 distinct(m.deltas.iter().map(|delta| delta.sub_id))?;
@@ -302,7 +364,7 @@ impl ServerMessage {
                 w.list(&m.outcomes, write_outcome)?;
             }
             Self::Refusal(m) => {
-                w.u8(6)?;
+                w.kind(6)?;
                 w.u64(positive(m.seq)?)?;
                 w.u32(m.sub_id)?;
                 w.u32(positive(m.request_id)?)?;
@@ -312,23 +374,19 @@ impl ServerMessage {
                 }
             }
             Self::Stream(m) => {
-                w.u8(7)?;
+                w.kind(7)?;
                 w.u64(positive(m.seq)?)?;
                 w.u32(m.sub_id)?;
                 w.blob(&m.hole)?;
                 w.text(&m.text)?;
             }
         }
-        Ok(w.finish())
+        w.finish_message()
     }
 
-    /// Decodes a complete message in the server direction.
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(bytes)?;
-        let tag = r.u8()?;
-        let message = read_server(&mut r, tag)?;
-        r.end()?;
-        Ok(message)
+    /// Decodes one server message or signals an opaque kind to skip.
+    pub fn decode(bytes: &[u8]) -> std::result::Result<Self, DecodeError> {
+        decode(bytes, read_server)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -343,17 +401,16 @@ impl ServerMessage {
 }
 
 impl RowMessage {
-    /// Decodes a complete message in either direction.
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(bytes)?;
-        let tag = r.u8()?;
-        let message = if tag < 4 || tag == 12 {
-            Self::Client(read_client(&mut r, tag)?)
-        } else {
-            Self::Server(read_server(&mut r, tag)?)
-        };
-        r.end()?;
-        Ok(message)
+    /// Decodes a complete message in either direction, skipping unknown kinds.
+    pub fn decode(bytes: &[u8]) -> Result<Option<Self>> {
+        match decode(bytes, |r, kind| match kind {
+            0..=3 | 12 => read_client(r, kind).map(Self::Client),
+            _ => read_server(r, kind).map(Self::Server),
+        }) {
+            Ok(message) => Ok(Some(message)),
+            Err(DecodeError::Unknown { .. }) => Ok(None),
+            Err(DecodeError::Invalid(error)) => Err(error),
+        }
     }
 
     /// Encodes a complete message in either direction.
@@ -406,8 +463,8 @@ fn read_client(r: &mut Reader<'_>, tag: u8) -> Result<ClientMessage> {
             distinct(event.dependencies.iter())?;
             ClientMessage::Event(event)
         }
-        4..=7 => return Err(CodecError("Expected a client message")),
-        _ => return Err(CodecError("Invalid message tag")),
+        4..=7 | 10..=11 => return Err(CodecError("Expected a client message")),
+        _ => return Err(CodecError("Expected a view message")),
     })
 }
 
@@ -466,8 +523,8 @@ fn read_server(r: &mut Reader<'_>, tag: u8) -> Result<ServerMessage> {
             hole: r.blob()?,
             text: r.text()?,
         }),
-        0..=3 => return Err(CodecError("Expected a server message")),
-        _ => return Err(CodecError("Invalid message tag")),
+        0..=3 | 8..=9 | 12 => return Err(CodecError("Expected a server message")),
+        _ => return Err(CodecError("Expected a view message")),
     })
 }
 

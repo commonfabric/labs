@@ -2,17 +2,17 @@
 
 import {
   type Bytes,
-  type ClientMessage,
   decodeServerMessage,
   encodeMessage,
   type EventOutcome,
   type FrameMessage,
+  type KnownClientMessage,
+  type KnownServerMessage,
   type LockMode,
   type Positions,
   type RefusalMessage,
   type SavePatternResult,
   type SaveResult,
-  type ServerMessage,
   type SourceBundle,
   type SourceReply,
   type SourceResult,
@@ -112,7 +112,10 @@ type PendingSource =
   );
 
 type Request = SubscribeMessage | WindowMessage;
-type SubscriptionReply = Extract<ServerMessage, { kind: "first" | "refusal" }>;
+type SubscriptionReply = Extract<
+  KnownServerMessage,
+  { kind: "first" | "refusal" }
+>;
 
 interface Subscription {
   readonly view: ViewSubscription;
@@ -483,9 +486,11 @@ export class RowClientHost {
 
   #receive(bytes: Bytes): void {
     if (this.#closing || !this.#connected) return;
-    let message: ServerMessage;
+    let message: KnownServerMessage;
     try {
-      message = decodeServerMessage(bytes);
+      const decoded = decodeServerMessage(bytes);
+      if (decoded.kind === "unknown") return;
+      message = decoded;
     } catch (error) {
       this.#fail(error);
       return;
@@ -765,7 +770,7 @@ export class RowClientHost {
     return false;
   }
 
-  #recover(gap: ServerMessage, deliveryBytes: number): void {
+  #recover(gap: KnownServerMessage, deliveryBytes: number): void {
     this.#cancelSources("Row session sequence gap");
     if (this.#subscriptions.size === 0) {
       this.#fail(
@@ -1098,7 +1103,7 @@ export class RowClientHost {
     this.#options.onLoadingChange?.(sub.view.subId, loading);
   }
 
-  #send(message: ClientMessage): void {
+  #send(message: KnownClientMessage): void {
     if (!this.#connected || this.#closing) return;
     this.#options.transport.send(encodeMessage(message));
   }

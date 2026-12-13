@@ -128,12 +128,13 @@ impl Core {
     }
 
     fn deliver_message(&mut self, bytes: &[u8]) -> Result<Writer> {
-        let mut read = Reader::new(bytes)?;
-        let fragment = read.byte()?;
-        let tag = fragment & 15;
-        if !matches!((fragment >> 4, tag), (0, _) | (1, 4) | (2, 5) | (3, 6)) {
-            return Err(Error::Encoding);
-        }
+        let (fragment, mut read) = Reader::message(bytes)?;
+        let tag = match fragment {
+            4..=7 | 0x14 | 0x25 | 0x36 => fragment & 15,
+            0..=3 | 8..=12 => return Err(Error::Encoding),
+            // An opaque kind consumes neither a delivery ordinal nor an acknowledgment.
+            _ => return Ok(Writer::success()),
+        };
         let sequence = read.u64()?;
         if sequence == 0 {
             return Err(Error::Arguments);
@@ -163,7 +164,7 @@ impl Core {
                 };
                 let support = payload_list(blob(&mut read)?, row)?;
                 let changes = optional_blob(&mut read)?;
-                read.finish()?;
+                read.finish_message()?;
                 let session = BrowserSession {
                     id: identifier(&mut metadata)?.to_vec(),
                     principal: evidence::Binary::read(&mut metadata)?,
@@ -338,7 +339,7 @@ impl Core {
                         allocations,
                     })
                 })?;
-                read.finish()?;
+                read.finish_message()?;
                 self.browser
                     .frame_with_views(
                         Frame {
@@ -358,7 +359,7 @@ impl Core {
                 if busy {
                     read.u32()?;
                 }
-                read.finish()?;
+                read.finish_message()?;
                 self.browser
                     .refusal(sequence, sub, request, busy, fragment >> 4 == 3)
                     .map_err(refusal)?;
@@ -370,7 +371,7 @@ impl Core {
                 let id = HoleId(hole.u32()?);
                 hole.finish()?;
                 let text = read_text(&mut read)?;
-                read.finish()?;
+                read.finish_message()?;
                 self.browser
                     .stream(sequence, sub, instance, id, text)
                     .map_err(refusal)?;
@@ -794,8 +795,7 @@ fn row_target(
 }
 
 fn event_message(event: &Event) -> Result<Vec<u8>> {
-    let mut output = Writer::frame();
-    output.byte(3)?;
+    let mut output = Writer::message(3);
     blob_out(&mut output, &event.id)?;
     blob_out(&mut output, &event.space)?;
     blob_out(&mut output, &event.instance)?;
@@ -857,7 +857,7 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
         blob_out(&mut output, dependency)?;
     }
     output.byte(0)?; // Evidence.
-    Ok(output.finish())
+    output.finish_message()
 }
 
 fn output_record(
@@ -1263,9 +1263,9 @@ mod tests {
         })
         .unwrap();
         let expected = [
-            0x43, 0x52, 0x41, 0x42, 1, 3, 1, 0, 0, 0, 0xaa, 1, 0, 0, 0, 0xbb, 1, 0, 0, 0, 0xcc, 9,
-            0, 0, 0, 0, 0, 0, 0, 0, 0xe0, 0x5e, 0x40, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0,
-            0, 0, 1, 0, 0, 0, 0xdd, 0,
+            0x43, 0x52, 0x41, 0x42, 1, 3, 54, 0, 0, 0, 1, 0, 0, 0, 0xaa, 1, 0, 0, 0, 0xbb, 1, 0, 0,
+            0, 0xcc, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0xe0, 0x5e, 0x40, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0xdd, 0, 0, 0, 0, 0,
         ];
         assert_eq!(bytes, expected);
     }
@@ -1320,10 +1320,35 @@ mod tests {
     }
 
     #[test]
+    fn t_conn_1_checks_the_envelope_before_advancing_delivery() {
+        let mut core = Core::default();
+        let mut unknown = *b"CRAB\x01\xfe\x03\0\0\0\x01\xff\x02";
+        assert_eq!(core.deliver(&unknown), b"CRAB\x01\0");
+        unknown[6..10].fill(255);
+        assert_eq!(core.deliver(&unknown)[5], 1);
+
+        // A valid refusal with an extension, delivered at ordinal one.
+        let mut request = *b"CRAB\x01\x06\x1c\0\0\0\x01\0\0\0\0\0\0\0\x07\0\0\0\x01\0\0\0\0\x01\0\0\0\x99\x02\0\0\0ab";
+        for offset in [6, 27, 32] {
+            let mut bad = request;
+            bad[offset..offset + 4].fill(255);
+            assert_eq!(core.deliver(&bad)[5], 1);
+        }
+        request[32] = 3;
+        assert_eq!(core.deliver(&request)[5], 1);
+        request[32] = 2;
+        assert_eq!(
+            core.deliver(&request),
+            b"CRAB\x01\0\x01\0\0\0\0\0\0\0\0\0\0\0"
+        );
+    }
+
+    #[test]
     fn accepts_a_row_client_refusal_and_releases_once() {
         let mut core = Core::default();
         let request = [
-            0x43, 0x52, 0x41, 0x42, 1, 6, 1, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, 0,
+            0x43, 0x52, 0x41, 0x42, 1, 6, 21, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 1, 0, 0,
+            0, 0, 0, 0, 0, 0,
         ];
         assert_eq!(
             core.deliver(&request),

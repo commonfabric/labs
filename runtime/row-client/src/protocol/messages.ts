@@ -241,7 +241,7 @@ export interface SourceReply {
 }
 
 /** Messages carried from the client to its authenticated server. */
-export type ClientMessage =
+export type KnownClientMessage =
   | {
     readonly kind: "designateRoot";
     readonly clientEventId: string;
@@ -263,7 +263,22 @@ export type ViewMessage =
   | StreamMessage;
 
 /** Messages carried from the server to its authenticated client. */
-export type ServerMessage = ViewMessage | SavePatternResult | SourceReply;
+export type KnownServerMessage = ViewMessage | SavePatternResult | SourceReply;
 
-/** The two directions of the compiled-row session protocol. */
-export type RowMessage = ClientMessage | ServerMessage;
+/** A length-checked envelope whose body the receiver skips. */
+export interface UnknownMessage {
+  /** Local decode result for an unrecognized wire kind. */
+  readonly kind: "unknown";
+
+  /** The original kind byte. */
+  readonly tag: number;
+}
+
+/** Result of decoding a client frame, including a kind to skip. */
+export type ClientMessage = KnownClientMessage | UnknownMessage;
+
+/** Result of decoding a server frame, including a kind to skip. */
+export type ServerMessage = KnownServerMessage | UnknownMessage;
+
+/** Messages the session encoder can send in either direction. */
+export type RowMessage = KnownClientMessage | KnownServerMessage;

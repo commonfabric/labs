@@ -154,16 +154,22 @@ pub enum SourceMessage {
 impl SourceMessage {
     /// Returns a complete CRAB message, or None for invalid or oversized input.
     pub fn encode(&self) -> Option<Vec<u8>> {
-        let mut w = Writer::frame();
+        let kind = match self {
+            Self::SavePattern { .. } => 8,
+            Self::FetchSource { .. } => 9,
+            Self::SavePatternResult { .. } => 10,
+            Self::SourceReply { .. } => 11,
+        };
+        let mut w = Writer::message(kind);
         self.write(&mut w).ok()?;
-        Some(w.finish())
+        w.finish_message().ok()
     }
 
     /// Accepts exactly one complete, canonical source protocol message.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader::new(bytes).ok()?;
-        let message = Self::read(&mut r).ok()?;
-        r.finish().ok()?;
+        let (kind, mut r) = Reader::message(bytes).ok()?;
+        let message = Self::read(kind, &mut r).ok()?;
+        r.finish_message().ok()?;
         Some(message)
     }
 
@@ -176,7 +182,6 @@ impl SourceMessage {
                 lock_mode,
                 expected_plan_hash,
             } => {
-                w.byte(8)?;
                 w.u32(positive(*request_id)?)?;
                 server::identifier(w, space)?;
                 bundle.write(w)?;
@@ -195,7 +200,6 @@ impl SourceMessage {
                 space,
                 plan_hash,
             } => {
-                w.byte(9)?;
                 w.u32(positive(*request_id)?)?;
                 server::identifier(w, space)?;
                 w.bytes(plan_hash)?;
@@ -205,7 +209,6 @@ impl SourceMessage {
                 request_id,
                 result,
             } => {
-                w.byte(10)?;
                 w.u64(positive(*seq)?)?;
                 w.u32(positive(*request_id)?)?;
                 result.write(w)?;
@@ -216,7 +219,6 @@ impl SourceMessage {
                 plan_hash,
                 result,
             } => {
-                w.byte(11)?;
                 w.u64(positive(*seq)?)?;
                 w.u32(positive(*request_id)?)?;
                 w.bytes(plan_hash)?;
@@ -269,8 +271,8 @@ impl SourceMessage {
         Ok(())
     }
 
-    fn read(r: &mut Reader) -> Result<Self> {
-        Ok(match r.byte()? {
+    fn read(kind: u8, r: &mut Reader) -> Result<Self> {
+        Ok(match kind {
             8 => Self::SavePattern {
                 request_id: positive(r.u32()?)?,
                 space: identifier(r)?.to_vec(),
