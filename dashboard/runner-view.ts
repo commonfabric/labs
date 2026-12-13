@@ -661,6 +661,23 @@ export class RunnersView {
       context.lineWidth = 0.5;
       context.stroke();
     }
+    // A machine whose runners are all out of service is striped across.
+    for (const box of layout.outOfService) {
+      context.save();
+      context.beginPath();
+      context.roundRect(box.x, box.y, box.width, box.height, 7);
+      context.clip();
+      context.beginPath();
+      for (let x = box.x - box.height; x < box.x + box.width; x += 42) {
+        context.moveTo(x, box.y + box.height);
+        context.lineTo(x + box.height, box.y);
+      }
+      context.globalAlpha = 0.06;
+      context.strokeStyle = text;
+      context.lineWidth = 15;
+      context.stroke();
+      context.restore();
+    }
     context.globalAlpha = 1;
     // A place is outlined only while empty, to show the hole.
     for (const { slot, rect } of layout.slots) {
@@ -668,9 +685,14 @@ export class RunnersView {
       context.beginPath();
       context.arc(rect.x + rect.width / 2, rect.y + rect.height / 2, rect.width / 2 - 0.5, 0, 2 * Math.PI);
       context.lineWidth = 1;
-      context.strokeStyle = slot.online ? color("text-faint") : OUTCOME_COLORS.failed;
+      // A runner out of service is dashed, and an offline one in service red
+      // and crossed out.
+      const offline = !slot.online && !slot.outOfService;
+      context.strokeStyle = offline ? OUTCOME_COLORS.failed : color("text-faint");
+      context.setLineDash(slot.outOfService ? [2, 2] : []);
       context.stroke();
-      if (!slot.online) {
+      context.setLineDash([]);
+      if (offline) {
         context.beginPath();
         context.moveTo(rect.x + 4, rect.y + 4);
         context.lineTo(rect.x + rect.width - 4, rect.y + rect.height - 4);
@@ -879,6 +901,10 @@ export class RunnersView {
 
   /** Helper for `#words()`, which returns what a slot's runner is doing. */
   static #doing(slot: Slot): string {
+    if (slot.outOfService) {
+      return ["out of service", slot.online ? "" : "offline", slot.job === null ? "" : "finishing a job"]
+        .filter((part) => part !== "").join(", ");
+    }
     if (!slot.online) return "offline";
     if (slot.job !== null) return "running a job";
     return slot.place ? "free" : "idle";

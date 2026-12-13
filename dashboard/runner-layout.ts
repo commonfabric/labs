@@ -14,6 +14,7 @@ import {
   type Board,
   type Box,
   boxOffline,
+  boxOutOfService,
   boxRunning,
   type Pool,
   type Slot,
@@ -53,6 +54,8 @@ export interface BoardLayout {
   tokens: Map<number, Rect>;
   slots: { slot: Slot; rect: Rect }[];
   boxes: Rect[];
+  /** The boxes of machines whose runners are all out of service. */
+  outOfService: Rect[];
   /** Each pool's rounded box, with its ID. */
   pools: { id: string; rect: Rect }[];
   heaps: HeapArea[];
@@ -83,7 +86,12 @@ export function boxCount(box: Box): string {
     return `${running}`;
   }
   const offline = boxOffline(box);
-  return offline > 0 ? `${running}/${slots.length}, ${offline} offline` : `${running}/${slots.length}`;
+  const outOfService = boxOutOfService(box);
+  return [
+    `${running}/${slots.length}`,
+    offline > 0 ? `${offline} offline` : "",
+    outOfService > 0 ? `${outOfService} out of service` : "",
+  ].filter((part) => part !== "").join(", ");
 }
 
 /**
@@ -126,6 +134,7 @@ export function layoutBoard(
     tokens: new Map(),
     slots: [],
     boxes: [],
+    outOfService: [],
     pools: [],
     heaps: [],
     texts: [],
@@ -138,13 +147,15 @@ export function layoutBoard(
   let slots = 0;
   let idle = 0;
   let offline = 0;
+  let outOfService = 0;
   for (const pool of board.pools) {
     queued += pool.queue.length;
     for (const box of pool.boxes) {
       running += boxRunning(box);
       offline += boxOffline(box);
+      outOfService += boxOutOfService(box);
       for (const slot of box.slots ?? []) {
-        if (slot.place) continue;
+        if (slot.place || slot.outOfService) continue;
         slots++;
         if (slot.online && slot.job === null) idle++;
       }
@@ -152,6 +163,7 @@ export function layoutBoard(
   }
   let summary = `${running} running · ${queued} queued`;
   if (slots > 0) summary += ` · ${idle} of ${counted(slots, "machine runner")} idle`;
+  if (outOfService > 0) summary += ` · ${outOfService} out of service`;
   base.texts.push({ text: summary, rect: rect(INSET, top, width - 2 * INSET, 16), style: "heading" });
   if (offline > 0) {
     base.texts.push({
@@ -293,6 +305,9 @@ export function layoutBoard(
           lineHeight = Math.max(lineHeight, boxHeight);
         }
         layout.boxes.push(frame);
+        if (box.slots !== null && box.slots.length > 0 && boxOutOfService(box) === box.slots.length) {
+          layout.outOfService.push(frame);
+        }
         if (box.title !== "") {
           const countWidth = measured(count, "count");
           layout.texts.push({

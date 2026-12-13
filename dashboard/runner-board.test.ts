@@ -6,8 +6,10 @@ import {
   type Box,
   boxOffline,
   boxRunning,
+  boxOutOfService,
   buildBoard,
   compareTuples,
+  isSystemLabel,
   type LargerRunner,
   MOST_PLACES,
   newSteadiness,
@@ -80,7 +82,7 @@ function hosted(id: number, labels: string[], fields: Partial<ActiveJob> = {}): 
 }
 
 function runner(name: string, labels: readonly string[], online = true, owner = "acme"): Runner {
-  return { owner, name, labels, online };
+  return { owner, name, labels, online, outOfService: false };
 }
 
 /** The runners `ci-mac-01-1` to `ci-mac-01-3` of the machine `ci-mac-01`. */
@@ -248,6 +250,7 @@ describe("runner-board", () => {
               name: `ci-mac-01-${n}`,
               label: `${n}`,
               online: true,
+              outOfService: false,
               job: null,
               place: false,
             })),
@@ -273,6 +276,28 @@ describe("runner-board", () => {
 
         expect(boxOf(built, MAC_POOL, "ci-mac-01").slots?.map((slot) => slot.online))
           .toEqual([false, true]);
+      });
+
+      it("keeps a machine whose runners are out of service in its pool, its slots marked, and counts none offline", () => {
+        const second = ["self-hosted", "macOS", "ci-mac-02", "cf-mac"];
+        const out = (name: string, online: boolean) => ({ ...runner(name, second, online), outOfService: true });
+        const built = board([running(7, "ci-mac-02-1", { labels: ["self-hosted", "cf-mac"] })], [
+          ...macRunners(),
+          out("ci-mac-02-1", true),
+          out("ci-mac-02-2", false),
+          runner("ci-mac-02-3", second, false),
+        ]);
+
+        const box = boxOf(built, "machines ci-mac-01, ci-mac-02", "ci-mac-02");
+        expect(box.slots?.map((slot) => [slot.label, slot.online, slot.outOfService])).toEqual([
+          ["1", true, true],
+          ["2", false, true],
+          ["3", false, false],
+        ]);
+        expect(slotJobs(box)).toEqual([7, null, null]);
+        expect([boxOutOfService(box), boxOffline(box)]).toEqual([2, 1]);
+        const first = boxOf(built, "machines ci-mac-01, ci-mac-02", "ci-mac-01");
+        expect([boxOutOfService(first), boxOffline(first)]).toEqual([0, 0]);
       });
 
       it("puts a running job in its runner's slot", () => {
@@ -390,6 +415,15 @@ describe("runner-board", () => {
         expect(box.slots).toBeNull();
         expect(box.jobs.map((token) => token.id)).toEqual([7]);
         expect(box.idle).toBe(1);
+      });
+
+      it("counts no runner out of service idle", () => {
+        const built = board([], [
+          runner("linux-autoscale-x7k2-9f3a", AUTOSCALED),
+          { ...runner("linux-autoscale-p4m8-2c1d", AUTOSCALED), outOfService: true },
+        ]);
+
+        expect(boxOf(built, AUTOSCALED_POOL, "cf-build, linux-autoscale").idle).toBe(1);
       });
 
       it("counts every online runner of a pool with no jobs idle", () => {
@@ -604,6 +638,21 @@ describe("runner-board", () => {
         expect(queueIds(poolOf(online, "labelled cf-mac, ephemeral"))).toEqual([1]);
         expect(queueIds(poolOf(online, MAC_POOL))).toEqual([]);
         expect(queueIds(poolOf(offline, MAC_POOL))).toEqual([1]);
+      });
+
+      it("queues a job for a runner in service before one out of service, or for one out of service when none is in service", () => {
+        const vm = (outOfService: boolean) => ({
+          ...runner("mac-vm-ab12-cd34", ["self-hosted", "macOS", "cf-mac", "ephemeral"]),
+          outOfService,
+        });
+        const out = macRunners().map((mac) => ({ ...mac, outOfService: true }));
+        const queued = [job(1, { labels: ["self-hosted", "cf-mac"] })];
+        const serving = board(queued, [...out, vm(false)]);
+        const outOfService = board(queued, [...out, vm(true)]);
+
+        expect(queueIds(poolOf(serving, "labelled cf-mac, ephemeral"))).toEqual([1]);
+        expect(queueIds(poolOf(serving, MAC_POOL))).toEqual([]);
+        expect(queueIds(poolOf(outOfService, MAC_POOL))).toEqual([1]);
       });
 
       it("queues a job naming a larger runner in that runner's pool", () => {
@@ -902,6 +951,14 @@ describe("runner-board", () => {
     });
   });
 
+  describe("isSystemLabel()", () => {
+    it("picks out the labels GitHub gives a self-hosted runner for its system, however written", () => {
+      expect(["self-hosted", "macOS", "ARM64", "Linux", "X64", "windows", "arm"].filter(isSystemLabel))
+        .toHaveLength(7);
+      expect(["cf-mac", "ci-mac-02", "linux-autoscale", "macos-latest"].filter(isSystemLabel)).toEqual([]);
+    });
+  });
+
   describe("boxRunning()", () => {
     it("returns how many jobs run in slots and beside them", () => {
       const built = board(
@@ -967,6 +1024,7 @@ describe("runner-board", () => {
         name: `${BOX} place ${place + 1}`,
         label: "",
         online: true,
+        outOfService: false,
         job: expect.objectContaining({ id }),
         place: true,
       })));
