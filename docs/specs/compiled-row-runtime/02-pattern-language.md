@@ -145,11 +145,21 @@ placeholders that [the language survey](#the-language-survey) settles.
 
 State is declared by TypeScript types, and by nothing else.
 
-- **LANG-8.** An interface declares a row type. The compiler derives the
-  relation, its fields, and their permanent identifiers from the interface.
-  A handler declares its event and its state as type arguments,
-  `handler<Event, State>(fn)`, and the function's parameters are not
-  described a second time.
+- **LANG-8.** An interface declares a row type: a type whose values have
+  an identity and are held by reference. An object type, written in place
+  or named by a type alias, declares a record type: a value with no
+  identity, held inside whatever holds it (DATA-68). Where a collection
+  of a row type is declared, the compiler derives the relation, its
+  fields, and their permanent identifiers from the interface. A row is
+  made by adding a record to a collection (LANG-19). An object literal
+  given where a row type is expected in any other position is a compile
+  error that offers a type alias, so the type of an event, of a nested
+  value, and of a helper's record parameter is an object type and not an
+  interface. An interface also types an instance by what the instance
+  exports (LANG-62), and a pattern's `Input` may be an interface or an
+  object type (LANG-58). A handler declares its event and its state as
+  type arguments, `handler<Event, State>(fn)`, and the function's
+  parameters are not described a second time.
 - **LANG-9.** A field's type is one of: `boolean`, `number`, `bigint`,
   `string`, a decimal, bytes, `Principal`, a `Vector` (SEARCH-6), a
   reference to an instance typed by an interface it exports (LANG-62), a
@@ -674,12 +684,12 @@ a checker of its own, by the rules of this section.
   | `boolean`, `number`, `bigint`, `string` | `Bool`, `Number`, `Int`, `String` |
   | A union of string literals | `Enum` |
   | The decimal type, bytes, `Principal`, and the context's time and date | `Decimal`, `Bytes`, `Principal`, `Time`, `Date` |
-  | An object type or an interface that declares no row | `Record` |
+  | An object type, written in place or named by a type alias (LANG-8) | `Record` |
   | A tuple of fixed length | `Record`, with its positions as fields |
   | `T[]`, `readonly T[]`, and `Array<T>` over a value type | `Array` |
   | `T \| undefined`, and an optional property | `Optional` |
   | A union of records that share one property, typed in each record as a different string literal | `Union`, tagged by that property |
-  | An interface that declares a row (LANG-8), as the type of a value | `Row` |
+  | An interface (LANG-8), as the type of a value | `Row` |
   | An array of a row type, in declared state or as an input | `Collection` |
   | `Writable<T>` | `FieldRef` |
   | `Verb<Event>` | `VerbRef` (LANG-111) |
@@ -737,7 +747,12 @@ a checker of its own, by the rules of this section.
   `T | undefined`, and a member of a tagged union to the union. A record
   or a row is assignable to a record type when it has each of that type's
   fields with an assignable type, and an object literal written where a
-  record type is expected has no field the type lacks. A tuple is
+  record type is expected has no field the type lacks. A row type is
+  assignable to no other row type, whatever fields the two declare, and a
+  record is assignable to no row type. A collection of one interface is
+  therefore not a collection of another, and the fields and policies of a
+  relation are declared on one interface. An instance is assignable to
+  an interface whose fields and verbs it exports (LANG-62). A tuple is
   assignable to a tuple of the same length, position by position. An
   array is assignable to an array type with the same element type, or
   with an assignable element type where the target is `readonly`. A
@@ -1077,16 +1092,18 @@ implementation plan sets out.
   type" or "Type error" at the stated location. The rejected fixtures
   include each excluded form of type; an intersection of a string with a
   record, one of a record with a union, and one of two records that give
-  one field two types; a call of `pattern` with one type argument, and one
-  whose function's first parameter has no written type; a parameter with
-  no written type; an empty array literal that no expected type reaches;
-  a function that calls itself with no written result; a generic call
-  whose matching leaves a type parameter open, which compiles once the
-  argument is written; an object literal with a field its expected type
-  lacks; an array assigned to a mutable array of a wider element type; a
-  read after a narrowing was ended by an assignment, by a write, and by a
-  call of a helper that writes; an overload declaration; and `enum`. The
-  accepted
+  one field two types; an object literal assigned to a field of a row
+  type; a collection of one interface given where a collection of another
+  with the same fields is expected; a call of `pattern` with one type
+  argument, and one whose function's first parameter has no written
+  type; a parameter with no written type; an empty array literal that no
+  expected type reaches; a function that calls itself with no written
+  result; a generic call whose matching leaves a type parameter open,
+  which compiles once the argument is written; an object literal with a
+  field its expected type lacks; an array assigned to a mutable array of
+  a wider element type; a read after a narrowing was ended by an
+  assignment, by a write, and by a call of a helper that writes; an
+  overload declaration; and `enum`. The accepted
   fixtures include an intersection of two records, which has the plan
   type of the interface that extends both, and a pattern declared by its
   function's parameter, whose outputs have the type of the function's
