@@ -546,27 +546,83 @@ impl PeerPool {
     }
 
     fn serve(self: &Arc<Self>, live: Arc<Connection>, incoming: mpsc::Receiver<Incoming>) {
+        let closed = self.stop.child_token();
+        let slots = Arc::new(Semaphore::new(8));
+        // Bound queued work to one full peer batch, including calls waiting
+        // for another request on the same source.
+        let pending = Arc::new(Semaphore::new(64));
+        let mut tails = BTreeMap::<Key, CancellationToken>::new();
         for call in incoming {
-            if self.stop.is_cancelled() {
+            if closed.is_cancelled() {
                 break;
             }
-            // Preserve wire order for notices. Independent sources can read in
-            // parallel, with inline dispatch providing backpressure at capacity.
-            if matches!(call.request, Request::Stage(_) | Request::Subscribe(_))
-                && let Ok(permit) = self.workers.clone().try_acquire_owned()
-            {
-                let pool = self.clone();
-                self.tasks.spawn_blocking_on(
-                    move || {
-                        let _permit = permit;
-                        let _ = call.handle(|peer, req| pool.dispatch(peer, req));
-                    },
-                    &self.runtime,
-                );
-            } else if call.handle(|peer, req| self.dispatch(peer, req)).is_err() {
+            let space = match &call.request {
+                Request::Stage(q) | Request::Subscribe(q) => q.stage.source_space,
+                Request::Fence(d) => d.space_id,
+                Request::Release { space, .. } => *space,
+                Request::Repair(gap) => gap.after.source_space,
+                // Apply notices and authority changes in wire order.
+                Request::Notice(_) | Request::Record(..) | Request::Spend(_) => {
+                    if call.handle(|peer, req| self.notice(peer, req)).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            let Ok(queued) = pending.clone().try_acquire_owned() else {
                 break;
-            }
+            };
+            // Each source waits for its predecessor before taking either
+            // worker permit. Only the connection reader appends to a chain.
+            tails.retain(|_, done| !done.is_cancelled());
+            let done = CancellationToken::new();
+            let previous = tails.insert(space, done.clone());
+            let pool = self.clone();
+            let slots = slots.clone();
+            let closed = closed.clone();
+            let live = live.clone();
+            self.tasks.spawn_on(
+                async move {
+                    let _done = done.drop_guard();
+                    let ready = async {
+                        if let Some(previous) = previous {
+                            previous.cancelled().await;
+                        }
+                        let local = slots.acquire_owned().await.expect("connection slots");
+                        let global = pool
+                            .workers
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .expect("peer workers");
+                        (local, global)
+                    };
+                    let permits = tokio::select! {
+                        biased;
+                        _ = closed.cancelled() => return,
+                        permits = ready => permits,
+                    };
+                    // Peer::respond assigns the frame sequence under the
+                    // writer lock, so independent replies can finish first.
+                    drop(queued);
+                    let stop = closed.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        let _permits = permits;
+                        if stop.is_cancelled() {
+                            return Ok(());
+                        }
+                        call.handle(|peer, req| pool.dispatch(space, peer, req))
+                    })
+                    .await;
+                    if !matches!(result, Ok(Ok(()))) {
+                        closed.cancel();
+                        let _ = live.socket.shutdown(Shutdown::Both);
+                    }
+                },
+                &self.runtime,
+            );
         }
+        closed.cancel();
         self.forget(&live);
     }
 
@@ -771,15 +827,7 @@ impl PeerPool {
         Ok(proof)
     }
 
-    fn dispatch(self: &Arc<Self>, peer: &Peer, request: Request) -> Outcome<Reply> {
-        let space = match &request {
-            Request::Stage(q) | Request::Subscribe(q) => q.stage.source_space,
-            Request::Fence(d) => d.space_id,
-            Request::Release { space, .. } => *space,
-            Request::Repair(gap) => gap.after.source_space,
-            Request::Notice(_) | Request::Record(..) => return self.notice(peer, request),
-            Request::Spend(_) => return Err(Refusal),
-        };
+    fn dispatch(self: &Arc<Self>, space: Key, peer: &Peer, request: Request) -> Outcome<Reply> {
         if let Some(source) = self.live.get(&space) {
             return source.dispatch(self, peer, request);
         }
