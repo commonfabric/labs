@@ -202,8 +202,8 @@ async function seed(origin: string, dir: string, topics: SnapshotTopic[]) {
       const verb = lock.exports.active["verb:entry#Topics." + name];
       const handler = plan.interface.verbs.get(verb)?.handler;
       if (handler === undefined) throw new Error(`Missing verb ${name}`);
-      // Keep URL validation and duplicate edge lookups in small batches.
-      const limit = name === "file" ? 16 : name === "comment" ? 32 : 4;
+      // Keep URL validation, duplicate checks, and WAL frame counts bounded.
+      const limit = name === "file" ? 16 : name === "comment" ? 8 : 4;
       const ids: Bytes[] = [];
       for (let i = 0; i < rows.length;) {
         let end = i;
@@ -216,7 +216,7 @@ async function seed(origin: string, dir: string, topics: SnapshotTopic[]) {
               for (const chunk of field) size += chunk.length;
             }
           }
-          if (end > i && units + size > (name === "file" ? 40000 : 55000)) {
+          if (end > i && units + size > (name === "file" ? 32000 : 24000)) {
             break;
           }
           units += size;

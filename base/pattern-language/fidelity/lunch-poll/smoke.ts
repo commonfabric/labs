@@ -125,10 +125,12 @@ try {
   await title.fill("Noodles");
   await title.press("Enter");
   await noodles(bob).waitFor();
+  expect(await title.inputValue()).toBe("");
   expect(await button(bob, "Love it").count()).toBe(0);
   await title.fill("Sushi");
   await button(alice, "Add").click();
   await alice.locator('article[title="Sushi"]').getByText("#2").waitFor();
+  expect(await title.inputValue()).toBe("");
   await checkBar(alice, [0, 0, 0]);
   const transitions = await bob.evaluateHandle(() => {
     const widths: string[] = [];

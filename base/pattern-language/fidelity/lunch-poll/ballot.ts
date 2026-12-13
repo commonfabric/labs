@@ -236,10 +236,10 @@ export const clear = handler<
   },
 );
 
-/** Appends a host suggestion with its stable tie order. */
+/** Appends a host suggestion with its stable tie order and clears the draft. */
 export const addOption = handler<
   { detail: { value: string } },
-  Administration & Pick<Poll, "options">
+  Administration & Pick<Poll, "options" | "optionDraft">
 >(
   ({ detail: { value } }, state, { issuer }) => {
     requireHost(state, issuer);
@@ -252,6 +252,7 @@ export const addOption = handler<
       addedByName: state.profile === undefined ? "" : state.profile.name ?? "",
       position: last === undefined ? 1 : last.position + 1,
     });
+    state.optionDraft = "";
   },
 );
 
@@ -325,7 +326,11 @@ export const setVisitDate = handler<
 /** Snapshots today’s marks and retains the latest two hundred visits by date. */
 export const logVisit = handler<
   { title: string; date: string },
-  Administration & Pick<Poll, "people" | "options" | "votes" | "visits">
+  & Administration
+  & Pick<
+    Poll,
+    "people" | "options" | "votes" | "visits" | "visitTitle" | "visitDate"
+  >
 >(({ title, date }, state, { issuer, time, utcDay }) => {
   requireHost(state, issuer);
   if (date !== "" && !/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
@@ -349,6 +354,8 @@ export const logVisit = handler<
     date: date === "" ? calendar(utcDay) : date,
     votes,
   });
+  state.visitTitle = "";
+  state.visitDate = "";
   if (state.visits.length > 200) {
     const byDate = state.visits.toSorted((a, b) =>
       a.date === b.date ? b.loggedAt - a.loggedAt : a.date < b.date ? 1 : -1
