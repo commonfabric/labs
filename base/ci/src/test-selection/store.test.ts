@@ -10,11 +10,7 @@ import {
   stateObjectName,
   statePrefix,
 } from "./store.ts";
-import {
-  MANIFEST_SCHEMA_VERSION,
-  SELECTION_AREA,
-  serializeManifest,
-} from "./manifest.ts";
+import { MANIFEST_SCHEMA_VERSION, SELECTION_AREA } from "./manifest.ts";
 import { sampleManifest } from "./testing.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 import { commonfabricStore } from "../record-store.ts";
@@ -223,7 +219,7 @@ describe("store", () => {
       const found = await fetchManifest({
         at,
         store: STORE,
-        fetch: storeOf({ [name]: serializeManifest(manifest) }),
+        fetch: storeOf({ [name]: JSON.stringify(manifest) }),
       });
       expect(found.objectName).toBe(name);
       expect(found.manifest).toEqual(manifest);
@@ -237,7 +233,7 @@ describe("store", () => {
       const found = await fetchManifest({
         at,
         store: other,
-        fetch: storeOf({ [elsewhere]: serializeManifest(manifest) }),
+        fetch: storeOf({ [elsewhere]: JSON.stringify(manifest) }),
       });
       expect(found.objectName).toBe(elsewhere);
       expect(found.manifest).toEqual(manifest);
@@ -245,7 +241,7 @@ describe("store", () => {
       const missed = await fetchManifest({
         at,
         store: other,
-        fetch: storeOf({ [name]: serializeManifest(manifest) }),
+        fetch: storeOf({ [name]: JSON.stringify(manifest) }),
       });
       expect(missed.manifest).toBeUndefined();
       expect(missed.absent).toContain("no manifest");
@@ -270,13 +266,13 @@ describe("store", () => {
       // make the whole corpus mandatory, where the one before it costs
       // a figure some hours old.
       const older = `${AREA}/manifest-2026-08-20T03:00:00.000Z-a.json.gz`;
-      const ahead = JSON.parse(serializeManifest(sampleManifest()));
+      const ahead = JSON.parse(JSON.stringify(sampleManifest()));
       ahead.schema = MANIFEST_SCHEMA_VERSION + 1;
       const found = await fetchManifest({
         at,
         store: STORE,
         fetch: storeOf({
-          [older]: serializeManifest(sampleManifest()),
+          [older]: JSON.stringify(sampleManifest()),
           [name]: JSON.stringify(ahead),
         }),
       });
@@ -285,7 +281,7 @@ describe("store", () => {
     });
 
     it("reports nothing when every manifest it reads is ahead of it", async () => {
-      const ahead = JSON.parse(serializeManifest(sampleManifest()));
+      const ahead = JSON.parse(JSON.stringify(sampleManifest()));
       ahead.schema = MANIFEST_SCHEMA_VERSION + 1;
       const found = await fetchManifest({
         at,
@@ -306,12 +302,33 @@ describe("store", () => {
         at,
         store: STORE,
         fetch: storeOf({
-          [older]: serializeManifest(sampleManifest()),
+          [older]: JSON.stringify(sampleManifest()),
           [name]: "{not a manifest",
         }),
       });
       expect(found.manifest).toBeUndefined();
       expect(found.objectName).toBe(name);
+    });
+
+    it("says the store cannot be read where a manifest's body fails part way", async () => {
+      const listed = storeOf({ [name]: "" });
+      const found = await fetchManifest({
+        at,
+        store: STORE,
+        fetch: async (input, init) => {
+          const response = await listed(input, init);
+          const listing = String(input).includes("prefix=");
+          return listing ? response : new Response(ReadableStream.from(
+            (function* () {
+              yield new TextEncoder().encode('{"schema":');
+              throw new TypeError("the connection was lost");
+            })(),
+          ));
+        },
+      });
+      expect(found.manifest).toBeUndefined();
+      expect(found.absent).toContain("the connection was lost");
+      expect(found.unreachable).toBe(true);
     });
 
     it("treats a malformed manifest as absent", async () => {
@@ -335,8 +352,8 @@ describe("store", () => {
         at,
         store: STORE,
         fetch: storeOf({
-          [name]: serializeManifest(manifest),
-          [building]: serializeManifest(manifest),
+          [name]: JSON.stringify(manifest),
+          [building]: JSON.stringify(manifest),
         }, { [building]: "2026-08-20T06:00:00.000Z" }),
       });
       expect(found.objectName).toBe(name);
@@ -358,7 +375,7 @@ describe("store", () => {
           at,
           store: STORE,
           fetch: storeOf(
-            { [name]: serializeManifest(sampleManifest()) },
+            { [name]: JSON.stringify(sampleManifest()) },
             { [name]: timeCreated },
           ),
         });

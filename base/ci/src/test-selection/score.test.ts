@@ -3333,3 +3333,36 @@ describe("the disagreements a state keeps", () => {
       .toEqual([["pass", undefined], ["fail", undefined]]);
   });
 });
+
+describe("whether a failure off `main` is one `main` already had", () => {
+  /** Which of the pull requests' failures `observations` mark as `main`'s. */
+  function marked(observations: readonly Observation[]) {
+    const context = emptyContext();
+    foldObservations(observations, {
+      dials: TEST_DIALS,
+      prior: holding(),
+      context,
+    });
+    return context.failures.get(KEY)!
+      .filter(({ source }) => source !== "main")
+      .map(({ brokenOnMain }) => brokenOnMain === true);
+  }
+  const onChange = saw("fail", { source: "fix", place: "pr" });
+
+  it("says so where `main` failed at the commit, whether or not it passed there too", () => {
+    expect(marked([saw("fail"), saw("pass"), onChange])).toEqual([true]);
+    expect(marked([saw("pass"), saw("fail"), onChange])).toEqual([true]);
+    expect(marked([saw("pass"), onChange])).toEqual([false]);
+  });
+
+  it("asks what `main` said at the commit before what it last said", () => {
+    const broken = saw("fail", { commit: "c2" });
+    const fixed = saw("pass", { commit: "c2" });
+    expect(marked([saw("pass"), broken, onChange])).toEqual([false]);
+    expect(marked([saw("fail"), fixed, onChange])).toEqual([true]);
+    // It said nothing at this one.
+    const elsewhere = { ...onChange, commit: "c3" };
+    expect(marked([saw("pass"), broken, elsewhere])).toEqual([true]);
+    expect(marked([saw("fail"), fixed, elsewhere])).toEqual([false]);
+  });
+});

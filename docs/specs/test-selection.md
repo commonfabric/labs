@@ -1149,6 +1149,13 @@ fetch. A reader that reaches the end of that bound says so rather than reporting
 the store as holding none: it holds several, and this reader can read none of
 the ones it looked at.
 
+The publisher's own rolling aggregate is another gzipped JSON object, created
+beside each manifest. Both are laid out so that no reader or writer has to hold
+one whole as text. An array or object with fewer than three others around it has
+each of its members on lines of their own, between the line that opens it and
+the line that closes it. Any other value is on one line, as is an empty array or
+object. A reader of the whole text needs to know nothing of that.
+
 A manifest declaring an earlier shape is read forward field by field. So
 is the publisher's own rolling aggregate, and for a stronger reason: the
 aggregate is where every new real test failure a test has been credited

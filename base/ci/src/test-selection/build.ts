@@ -15,6 +15,7 @@ import {
   isDay,
   isLaneMeasurement,
   isMainRun,
+  jsonChunks,
   parseCiJob,
   type RunContext,
   type StoredReport,
@@ -56,7 +57,6 @@ import {
   scoreInputs,
   sealDay,
   serializeContext,
-  type StoredFoldContext,
   trimContext,
   trimWindows,
   value,
@@ -87,7 +87,7 @@ import type { CoverageExclusion, Dials } from "./policy.ts";
 import { ObservationSpool } from "./observation-spool.ts";
 import { COMPACTION_LAG_DAYS } from "../test-records-compact.ts";
 
-/** The publisher's rolling aggregate, as one stored object. */
+/** The publisher's rolling aggregate, which `aggregateChunks()` writes. */
 export interface AggregateState {
   schema: typeof MANIFEST_SCHEMA_VERSION;
 
@@ -115,7 +115,7 @@ export interface AggregateState {
    * runs can arrive in two different publisher runs, so the context has
    * to survive between them or those rules silently stop reaching.
    */
-  context?: StoredFoldContext;
+  context?: FoldContext;
 
   /**
    * The source-and-date pairs folded from a rollup rather than from their
@@ -191,7 +191,7 @@ export function emptyAggregate(day: string): AggregateState {
     day,
     catchRule: NEW_REAL_TEST_FAILURE_RULE,
     folded: [],
-    context: serializeContext(emptyContext()),
+    context: emptyContext(),
     compacted: [],
     states: {},
     files: {},
@@ -443,7 +443,7 @@ export function parseAggregate(
       ? { catchRule: state.catchRule }
       : {}),
     folded: state.folded,
-    context: serializeContext(parseContext(state.context, dials)),
+    context: parseContext(state.context, dials),
     compacted,
     ...(closed === undefined ? {} : { closed }),
     states,
@@ -451,6 +451,15 @@ export function parseAggregate(
     ...(lanes === undefined ? {} : { lanes }),
     ...(isObjectNotArray(state.hooks) ? { hooks: readHooks(state.hooks) } : {}),
   };
+}
+
+/** The JSON text an aggregate is stored as, in chunks. */
+export function aggregateChunks(aggregate: AggregateState): Iterable<string> {
+  const { context } = aggregate;
+  return jsonChunks({
+    ...aggregate,
+    context: context && serializeContext(context),
+  });
 }
 
 /**
@@ -1239,6 +1248,8 @@ export class Fold {
   #intact = true;
 
   /**
+   * The fold takes over `aggregate`, and changes what it holds.
+   *
    * `defaultBranch` is the branch a report's run is of for it to count as a
    * run of the default branch (`provenance()`), and `spool` gives the
    * spool each batch `addUnordered()` folds is read aside into.
@@ -1288,7 +1299,7 @@ export class Fold {
       if (test === undefined) continue;
       this.#held.surfaces.set(key, recordSurface(test, files[key]));
     }
-    this.#context = parseContext(aggregate.context, dials);
+    this.#context = aggregate.context ?? emptyContext();
     if (!resolver.empty) {
       renameInContext(this.#context, (key, day) => {
         const test = testIdentityOfKey(key);
@@ -1545,7 +1556,7 @@ export class Fold {
         folded: [...this.#held.objects].filter((name) =>
           kept(partitionOf(name))
         ),
-        context: serializeContext(this.#context),
+        context: this.#context,
         compacted: [...this.#compacted].filter((pair) =>
           kept(pair.slice(pair.indexOf("\t") + 1))
         ),

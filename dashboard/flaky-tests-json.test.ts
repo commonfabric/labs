@@ -12,7 +12,6 @@ import {
   parseManifest,
   sampleEntry,
   sampleManifest,
-  serializeManifest,
 } from "@commonfabric/test-support/records";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -67,7 +66,7 @@ function heldBack(fields: Partial<Manifest> = {}): Manifest {
     flakeEvidence: { flakes: 1, runs: 900 },
     disagreements: [OLDER],
   });
-  const manifest = parseManifest(serializeManifest(sampleManifest({
+  const manifest = parseManifest(JSON.stringify(sampleManifest({
     commit: "head",
     generatedAt: "2026-08-20T03:00:00.000Z",
     entries: [flaky, steady],

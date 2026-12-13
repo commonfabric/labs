@@ -6,7 +6,6 @@ import {
   type Manifest,
   MANIFEST_SCHEMA_VERSION,
   parseManifest,
-  serializeManifest,
   writtenAhead,
 } from "./selection.ts";
 import { sampleManifest } from "./selection-testing.ts";
@@ -23,14 +22,14 @@ describe("selection", () => {
   describe("parseManifest()", () => {
     it("round-trips a manifest through its serialization", () => {
       const manifest = sampleManifest();
-      expect(parseManifest(serializeManifest(manifest))).toEqual(manifest);
+      expect(parseManifest(JSON.stringify(manifest))).toEqual(manifest);
     });
 
     it("drops a field it does not know rather than refusing the object", () => {
       // Manifests already in the store carry fields this reader has
       // since stopped keeping. Refusing those would leave every lane
       // running the whole corpus for as long as one is the newest.
-      const object = JSON.parse(serializeManifest(sampleManifest()));
+      const object = JSON.parse(JSON.stringify(sampleManifest()));
       for (const entry of object.entries) entry.inputs.mainCatches = 3;
       const parsed = parseManifest(JSON.stringify(object));
       expect(parsed).toBeDefined();
@@ -43,7 +42,7 @@ describe("selection", () => {
       // Manifests already in the store hold tests back for reasons this
       // reader has since stopped acting on. Refusing one of those would
       // withhold nothing and make the whole corpus mandatory instead.
-      const object = JSON.parse(serializeManifest(sampleManifest()));
+      const object = JSON.parse(JSON.stringify(sampleManifest()));
       object.withheld = [
         { test: TEST, suite: "workspace-unit", reason: "main-red" },
         { test: TEST, suite: "workspace-unit", reason: "flaky" },
@@ -82,11 +81,11 @@ describe("selection", () => {
           alarms: ["pattern-unit: a lane pays 5m50s before it runs any of it"],
         },
       };
-      expect(parseManifest(serializeManifest(manifest))).toEqual(manifest);
+      expect(parseManifest(JSON.stringify(manifest))).toEqual(manifest);
     });
 
     it("reads a manifest carrying no health as having none", () => {
-      const parsed = parseManifest(serializeManifest(sampleManifest()));
+      const parsed = parseManifest(JSON.stringify(sampleManifest()));
       expect(parsed).toBeDefined();
       expect(Object.hasOwn(parsed!, "health")).toBe(false);
     });
@@ -166,7 +165,7 @@ describe("selection", () => {
           { ...healthy, alarms: undefined },
         ]
       ) {
-        const object = JSON.parse(serializeManifest(sampleManifest()));
+        const object = JSON.parse(JSON.stringify(sampleManifest()));
         object.health = health;
         const parsed = parseManifest(JSON.stringify(object));
         expect(parsed).toBeDefined();
@@ -175,7 +174,7 @@ describe("selection", () => {
     });
 
     it("drops a health figure it does not know, keeping the rest", () => {
-      const object = JSON.parse(serializeManifest(sampleManifest()));
+      const object = JSON.parse(JSON.stringify(sampleManifest()));
       object.health = {
         suites: { unit: { fixed: 3, tooLong: 0, batches: 2, drift: 9 } },
         lanes: { observed: 1, pastBound: 0, projectedInside: 1, overran: 0 },
@@ -202,7 +201,7 @@ describe("selection", () => {
       // none is one no reader can say it understands. Reading it as the
       // current shape would obey a body nobody claimed was current.
       for (const schema of [undefined, "1", 1.5, 0, -1, null]) {
-        const object = JSON.parse(serializeManifest(sampleManifest()));
+        const object = JSON.parse(JSON.stringify(sampleManifest()));
         if (schema === undefined) delete object.schema;
         else object.schema = schema;
         expect(parseManifest(JSON.stringify(object))).toBeUndefined();
@@ -214,11 +213,11 @@ describe("selection", () => {
       manifest.calibration.suitesWithCoverage = {
         unit: { overhead: 9, correction: 2, unitOverhead: 1 },
       };
-      expect(parseManifest(serializeManifest(manifest))).toEqual(manifest);
+      expect(parseManifest(JSON.stringify(manifest))).toEqual(manifest);
     });
 
     it("reads a manifest carrying no coverage fits as having none", () => {
-      const parsed = parseManifest(serializeManifest(sampleManifest()));
+      const parsed = parseManifest(JSON.stringify(sampleManifest()));
       expect(parsed).toBeDefined();
       expect(Object.hasOwn(parsed!.calibration, "suitesWithCoverage"))
         .toBe(false);
@@ -235,7 +234,7 @@ describe("selection", () => {
           { unit: { overhead: 3, correction: 1 } },
         ]
       ) {
-        const object = JSON.parse(serializeManifest(sampleManifest()));
+        const object = JSON.parse(JSON.stringify(sampleManifest()));
         object.calibration.suitesWithCoverage = suitesWithCoverage;
         expect(parseManifest(JSON.stringify(object))).toBeUndefined();
       }
@@ -245,7 +244,7 @@ describe("selection", () => {
       // Absent from the shape that introduced it is a body this reader
       // cannot read. Reading it as charging nothing would hide the
       // fault while the packer under-charged every unit a lane opens.
-      const object = JSON.parse(serializeManifest(sampleManifest()));
+      const object = JSON.parse(JSON.stringify(sampleManifest()));
       object.calibration.suites = { unit: { overhead: 3, correction: 1 } };
       expect(parseManifest(JSON.stringify(object))).toBeUndefined();
     });
@@ -255,7 +254,7 @@ describe("selection", () => {
       // day. Refusing the ones behind this reader would leave it with
       // none the moment a shape changed, and a consumer with no manifest
       // runs the whole corpus.
-      const older = JSON.parse(serializeManifest(sampleManifest()));
+      const older = JSON.parse(JSON.stringify(sampleManifest()));
       older.schema = MANIFEST_SCHEMA_VERSION - 1;
       older.calibration.suites = { unit: { overhead: 3, correction: 1 } };
       const parsed = parseManifest(JSON.stringify(older));
@@ -264,7 +263,7 @@ describe("selection", () => {
     });
 
     it("reads a suite's fit carrying a figure it does not know as its three figures", () => {
-      const object = JSON.parse(serializeManifest(sampleManifest()));
+      const object = JSON.parse(JSON.stringify(sampleManifest()));
       object.calibration.suites = {
         unit: {
           overhead: 3,
@@ -287,11 +286,11 @@ describe("selection", () => {
           unitHooks: { "packages/bakery/oven.test.ts": 8.5 },
         },
       };
-      expect(parseManifest(serializeManifest(manifest))).toEqual(manifest);
+      expect(parseManifest(JSON.stringify(manifest))).toEqual(manifest);
     });
 
     it("reads a unit's hooks whatever the unit is named", () => {
-      const object = JSON.parse(serializeManifest(sampleManifest()));
+      const object = JSON.parse(JSON.stringify(sampleManifest()));
       object.calibration.suites = {
         unit: { overhead: 3, correction: 1, unitOverhead: 2, unitHooks: {} },
       };
@@ -311,7 +310,7 @@ describe("selection", () => {
       // The packer charges them each time a pass opens the unit, so one
       // that will not read is a body this reader cannot read.
       for (const unitHooks of [[], 7, { oven: "slow" }, { oven: -1 }]) {
-        const object = JSON.parse(serializeManifest(sampleManifest()));
+        const object = JSON.parse(JSON.stringify(sampleManifest()));
         object.calibration.suites = {
           unit: { overhead: 3, correction: 1, unitOverhead: 2, unitHooks },
         };
@@ -326,7 +325,7 @@ describe("selection", () => {
       // will not read as one is a body this reader cannot read, and
       // charging nothing for that would hide it.
       for (const unitOverhead of ["free", null, -1]) {
-        const older = JSON.parse(serializeManifest(sampleManifest()));
+        const older = JSON.parse(JSON.stringify(sampleManifest()));
         older.schema = MANIFEST_SCHEMA_VERSION - 1;
         older.calibration.suites = {
           unit: { overhead: 3, correction: 1, unitOverhead },
@@ -960,7 +959,7 @@ describe("selection", () => {
       manifest.entries[0]!.lastRun = "2026-08-20";
       manifest.entries[0]!.lastFailure = "2026-08-19";
       manifest.entries[0]!.inputs.lastCatch = "2026-08-20";
-      expect(parseManifest(serializeManifest(manifest))).toEqual(manifest);
+      expect(parseManifest(JSON.stringify(manifest))).toEqual(manifest);
     });
   });
 
@@ -1023,7 +1022,7 @@ describe("selection", () => {
   describe("the sample fixture", () => {
     it("is a manifest the validator accepts", () => {
       const manifest: Manifest = sampleManifest();
-      expect(parseManifest(serializeManifest(manifest))).toBeDefined();
+      expect(parseManifest(JSON.stringify(manifest))).toBeDefined();
     });
   });
 });

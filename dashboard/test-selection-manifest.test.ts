@@ -6,10 +6,10 @@ import {
   assertThrows,
 } from "@std/assert";
 import {
+  type Manifest,
   MANIFEST_SCHEMA_VERSION,
   sampleEntry,
   sampleManifest,
-  serializeManifest,
 } from "@commonfabric/test-support/records";
 import { test } from "@commonfabric/test-support/test";
 
@@ -65,9 +65,9 @@ test("newestManifest takes the newest object under the prefix", async () => {
   const newer = sampleManifest({ generatedAt: "2026-08-20T04:00:00.000Z" });
   const found = await newestManifest(LABS_DATASET, storeOf({
       [`${PREFIX}/manifest-2026-08-20T00:00:00.000Z-a.json.gz`]:
-        serializeManifest(older),
+        JSON.stringify(older),
       [`${PREFIX}/manifest-2026-08-20T04:00:00.000Z-b.json.gz`]:
-        serializeManifest(newer),
+        JSON.stringify(newer),
     }));
   assertEquals(found?.generatedAt, "2026-08-20T04:00:00.000Z");
 });
@@ -84,6 +84,27 @@ test("newestManifest reports a body that is not a manifest", async () => {
   );
 });
 
+test("newestManifest reports a body that fails part way as what stopped it", async () => {
+  const listed = storeOf({
+    [`${PREFIX}/manifest-2026-08-20T04:00:00.000Z-b.json.gz`]: "",
+  });
+  await assertRejects(
+    () =>
+      newestManifest(LABS_DATASET, async (input, init) => {
+        const response = await listed(input, init);
+        const listing = String(input).includes("prefix=");
+        return listing ? response : new Response(ReadableStream.from(
+          (function* () {
+            yield new TextEncoder().encode('{"schema":');
+            throw new TypeError("the connection was lost");
+          })(),
+        ));
+      }),
+    TypeError,
+    "the connection was lost",
+  );
+});
+
 test("newestManifest reports a manifest whose lane names a test outside its corpus", async () => {
   const stray = JSON.stringify({ k: "unit", s: "x", n: "y" });
   const manifest = sampleManifest({
@@ -96,7 +117,7 @@ test("newestManifest reports a manifest whose lane names a test outside its corp
   const name = `${PREFIX}/manifest-2026-08-20T04:00:00.000Z-b.json.gz`;
   await assertRejects(
     () =>
-      newestManifest(LABS_DATASET, storeOf({ [name]: serializeManifest(manifest) })),
+      newestManifest(LABS_DATASET, storeOf({ [name]: JSON.stringify(manifest) })),
     Error,
     `manifest ${name}: lane 1 names ${stray}, which the corpus lacks`,
   );
@@ -317,11 +338,11 @@ const CTX: Ctx = {
 
 /** A reader over a store holding one manifest under a fixed name. */
 function reading(
-  manifest: Parameters<typeof serializeManifest>[0],
+  manifest: Manifest,
 ): TestSelectionSource {
   const fetchImpl = storeOf({
     [`${PREFIX}/manifest-2026-08-20T04:00:00.000Z-a.json.gz`]:
-      serializeManifest(manifest),
+      JSON.stringify(manifest),
   });
   return {
     latest: () => newestManifest(LABS_DATASET, fetchImpl),

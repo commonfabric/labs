@@ -4,6 +4,7 @@ import { join } from "@std/path";
 import {
   checkoutCommit,
   CHUNK,
+  create,
   dayPartitions,
   inputChoice,
   livePrevious,
@@ -21,6 +22,7 @@ import {
   coverageRecords,
   gunzipToText,
   objectUrl,
+  parseJsonStream,
   parseManifest,
   RECORD_SCHEMA_VERSION,
   type RunContext,
@@ -435,7 +437,8 @@ describe("test-selection-publish", () => {
         new Response('{"complete":true}')
       );
 
-      expect(await store.readText("state.json.gz")).toBe('{"complete":true}');
+      expect(await parseJsonStream(await store.readBytes("state.json.gz")))
+        .toEqual({ complete: true });
       expect(requests.length).toBe(1);
       expect(requests[0]!.headers.get("accept-encoding")).toBe("identity");
     });
@@ -457,11 +460,11 @@ describe("test-selection-publish", () => {
       expect(requests[0]!.url).toBe(objectUrl("bucket", "a/1"));
     });
 
-    it("throws where the store will not give the text of an object", async () => {
+    it("throws where the store will not give the bytes of an object", async () => {
       const { store } = answering(() =>
         new Response("missing", { status: 404 })
       );
-      await expect(store.readText("state.json.gz")).rejects.toThrow(
+      await expect(store.readBytes("state.json.gz")).rejects.toThrow(
         "HTTP 404",
       );
     });
@@ -538,12 +541,13 @@ function fakeStore(
       if (text === undefined) throw new Error(`no such object ${objectName}`);
       return Promise.resolve(reportFromText(objectName, text));
     },
-    readText: (objectName) => {
+    readBytes: async (objectName) => {
       const stored = created.get(objectName);
-      if (stored !== undefined) return gunzipToText(stored);
-      const text = objects[objectName];
+      const text = stored === undefined
+        ? objects[objectName]
+        : await gunzipToText(stored);
       if (text === undefined) throw new Error(`no such object ${objectName}`);
-      return Promise.resolve(text);
+      return new Blob([text]).stream();
     },
     create: (name, body) => {
       created.set(name, body);
@@ -1892,6 +1896,51 @@ describe("publish()", () => {
       expect(await gunzipToText(created.get(names[1]!)!)).toBe(state);
     });
 
+    it("has read all of the aggregate before it creates anything", async () => {
+      const { dir, state } = await staged();
+      const { store, created } = fakeStore({});
+      const path = join(dir, "state.json");
+      // Longer than one read of the file takes.
+      const long = state.replace(
+        /\}$/,
+        `,"extra":"${"x".repeat(1 << 20)}"}`,
+      );
+      await Deno.writeTextFile(path, long);
+      const losing: StoreAccess = {
+        ...store,
+        create: async (name, body) => {
+          await Deno.truncate(path, 0);
+          await store.create(name, body);
+        },
+      };
+      try {
+        expect(
+          await publish(["--create", dir], {
+            repository: BAKERY,
+            store: losing,
+          }),
+        ).toBe(0);
+      } finally {
+        await Deno.remove(dir, { recursive: true });
+      }
+      const stored = [...created.keys()].find((name) =>
+        name.includes("/state/")
+      );
+      expect(await gunzipToText(created.get(stored!)!)).toBe(long);
+    });
+
+    it("creates nothing where the aggregate stops arriving", async () => {
+      const { store, created } = fakeStore({});
+      const failing = ReadableStream.from((function* () {
+        yield new TextEncoder().encode('{"schema":');
+        throw new TypeError("the disk was lost");
+      })());
+      await expect(create(store, sampleManifest(), failing)).rejects.toThrow(
+        "the disk was lost",
+      );
+      expect(created.size).toBe(0);
+    });
+
     it("creates nothing from a directory it did not write", async () => {
       const { dir } = await staged();
       const { store, created } = fakeStore({});
@@ -1909,11 +1958,18 @@ describe("publish()", () => {
     it("creates nothing from an aggregate it cannot read", async () => {
       const { dir } = await staged();
       const { store, created } = fakeStore({});
+      const state = join(dir, "state.json");
       try {
-        await Deno.writeTextFile(join(dir, "state.json"), "[]");
-        expect(
-          await publish(["--create", dir], { repository: BAKERY, store }),
-        ).toBe(1);
+        for (const text of ["[]", '{"schema":', ""]) {
+          await Deno.writeTextFile(state, text);
+          expect(
+            await publish(["--create", dir], { repository: BAKERY, store }),
+          ).toBe(1);
+        }
+        await Deno.remove(state);
+        await expect(
+          publish(["--create", dir], { repository: BAKERY, store }),
+        ).rejects.toThrow(Deno.errors.NotFound);
       } finally {
         await Deno.remove(dir, { recursive: true });
       }
@@ -2879,10 +2935,10 @@ describe("publish() over an aggregate it cannot make sense of", () => {
     const after = created.size;
     const broken: StoreAccess = {
       ...store,
-      readText: (name) =>
+      readBytes: (name) =>
         name === state
-          ? Promise.resolve('{"schema":1,"nonsense":true}')
-          : store.readText(name),
+          ? Promise.resolve(new Blob(['{"schema":1,"nonsense":true}']).stream())
+          : store.readBytes(name),
     };
     expect(
       await publish(["--days", "1"], {
@@ -3053,28 +3109,37 @@ describe("publish() over a state written further ahead than it reads", () => {
       ),
       [missing]: carrying(MANIFEST_SCHEMA_VERSION, "2026-08-20"),
     });
-    const refusing: StoreAccess = {
-      ...store,
-      readText: (name) =>
-        name === missing
-          ? Promise.reject(new Error("HTTP 503"))
-          : store.readText(name),
-    };
-    const said = await saying(
+    const failures = [
+      () => Promise.reject(new Error("HTTP 503")),
+      // A body that stops arriving says nothing about the object either.
       () =>
-        publish(["--days", "1"], {
-          store: refusing,
-          now: NOW,
-          repository: {
-            ...BAKERY,
-            topology: suites,
-          },
-          previousManifest: noPrevious,
-        }),
-      "warn",
-    );
-    expect(said).toContain(`reading ${missing} failed`);
-    expect(created.size).toBe(0);
+        Promise.resolve(ReadableStream.from((function* () {
+          yield new TextEncoder().encode('{"schema":');
+          throw new TypeError("the connection was lost");
+        })())),
+    ];
+    for (const failing of failures) {
+      const refusing: StoreAccess = {
+        ...store,
+        readBytes: (name) =>
+          name === missing ? failing() : store.readBytes(name),
+      };
+      const said = await saying(
+        () =>
+          publish(["--days", "1"], {
+            store: refusing,
+            now: NOW,
+            repository: {
+              ...BAKERY,
+              topology: suites,
+            },
+            previousManifest: noPrevious,
+          }),
+        "warn",
+      );
+      expect(said).toContain(`reading ${missing} failed`);
+      expect(created.size).toBe(0);
+    }
   });
 
   it("reads an area holding no state object as a first run", async () => {
@@ -3354,7 +3419,7 @@ describe("publish() --bootstrap over a store that holds a state", () => {
     });
     const refusing: StoreAccess = {
       ...store,
-      readText: () => Promise.reject(new Error("HTTP 503")),
+      readBytes: () => Promise.reject(new Error("HTTP 503")),
     };
     expect(
       await publish(["--bootstrap", "--days", "1"], {
@@ -3734,7 +3799,7 @@ describe("publish() over a store that answers badly", () => {
     const after = created.size;
     const broken: StoreAccess = {
       ...store,
-      readText: () => Promise.reject(new Error("that object is gone")),
+      readBytes: () => Promise.reject(new Error("that object is gone")),
     };
     expect(
       await publish(["--days", "1"], {
