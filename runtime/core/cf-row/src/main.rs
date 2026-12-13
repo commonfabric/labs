@@ -1,0 +1,274 @@
+//! Prints JSON replies and translates protocol outcomes into process statuses.
+
+#![forbid(unsafe_code)]
+
+mod args;
+mod keys;
+mod space;
+
+use std::{
+    fs,
+    io::{self, IsTerminal, Write},
+    path::PathBuf,
+    process::ExitCode,
+};
+
+use clap::Parser;
+use commonfabric_core_client::{
+    Address, Client, Condition, Failure, Id, Read, Result, bundle, fixed, parse_lenient, random,
+    usage,
+};
+use serde_json::{Value, json};
+
+use args::{Cli, Command, View};
+
+fn code(reply: &Value) -> u8 {
+    match reply["status"].as_str() {
+        Some(
+            "committed" | "checked" | "found" | "described" | "first" | "journal" | "identity",
+        ) => 0,
+        Some("usage") => 2,
+        Some("refused") => match reply["class"].as_str() {
+            Some("invalid") => 20,
+            Some("not-found") => 21,
+            Some("expired") => 22,
+            Some("dependency") => 23,
+            Some("handler") => 24,
+            Some("policy") => 25,
+            Some("guard") => 26,
+            Some("evidence") => 27,
+            Some("budget") => 28,
+            Some("unavailable") => 29,
+            _ => 3,
+        },
+        Some("rejected") => 4,
+        Some("undisclosed") => 5,
+        Some("withheld") => 6,
+        Some("busy") => 7,
+        Some("admitted" | "not-recorded") => 8,
+        Some("fault") => 9,
+        Some("plan-changed") => 10,
+        Some("not-found") => 11,
+        Some("no-source") => 12,
+        _ => 1,
+    }
+}
+
+fn address(text: &str) -> Result<Address> {
+    Ok(parse_lenient(text, None).map_err(|_| usage("Invalid address"))?)
+}
+
+fn view(v: &View) -> Result<Read> {
+    Ok(Read {
+        count: v.count,
+        after: v.after.as_deref().map(fixed).transpose()?,
+        projection: v.projection.clone(),
+        parameters: v
+            .parameters
+            .as_deref()
+            .map(hex::decode)
+            .transpose()
+            .map_err(|_| usage("Expected hex parameters"))?
+            .unwrap_or_default(),
+    })
+}
+
+fn confirm(terms: &Value, scripted: bool) -> Result<bool> {
+    if !scripted && (!io::stdin().is_terminal() || !io::stderr().is_terminal()) {
+        return Ok(false);
+    }
+    eprintln!("Review the following action\n{terms:#}");
+    if matches!(terms["verb"].as_str(), Some("grant" | "invite")) {
+        eprintln!("The recipient may read everything available to space members.");
+    }
+    eprint!("Type yes to confirm > ");
+    io::stderr().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    Ok(line.trim_end() == "yes")
+}
+
+fn event_id(cli: &Cli) -> Result<Id> {
+    cli.event_id.as_deref().map_or_else(random, fixed)
+}
+
+async fn run(cli: Cli) -> Result<Value> {
+    use Command::*;
+    match &cli.command {
+        Keygen { path } => return Ok(json!({"status":"identity","did":keys::generate(path)?})),
+        Identity => {
+            return Ok(
+                json!({"status":"identity","did":keys::signer(cli.key.as_deref())?.did().as_str()}),
+            );
+        }
+        _ => (),
+    }
+    let path = cli
+        .journal_dir
+        .clone()
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cf-row/journal")))
+        .ok_or_else(|| usage("Specify --journal-dir"))?;
+    let journal = commonfabric_core_client::Journal(path);
+    if let Journal { pending } = cli.command {
+        return Ok(json!({"status":"journal","entries":journal.list(pending)?}));
+    }
+    if cli.branch.is_some()
+        && matches!(
+            cli.command,
+            Create { .. }
+                | Source { .. }
+                | Outcome { .. }
+                | Replay { .. }
+                | Preview(_)
+                | Redeem(_)
+                | Delegation(_)
+        )
+    {
+        return Err(usage("This command does not accept --branch").into());
+    }
+    for pending in journal.list(true)? {
+        eprintln!("Pending event {}", pending["client_event_id"])
+    }
+    let endpoint = cli
+        .server
+        .as_deref()
+        .ok_or_else(|| usage("Set --server or CF_ROW_SERVER"))?;
+    let mut client =
+        Client::connect(endpoint, keys::credentials(&cli)?, journal, cli.branch).await?;
+    let mut review = |terms: &Value| confirm(terms, cli.confirm_stdin);
+    match &cli.command {
+        Keygen { .. } | Identity | Journal { .. } => unreachable!(),
+        Create { home, root } => {
+            client
+                .create(
+                    *home,
+                    root.as_deref().map(fixed).transpose()?,
+                    event_id(&cli)?,
+                )
+                .await
+        }
+        Save(s) | Check(s) => {
+            let bundle = bundle(
+                &s.entry,
+                s.root.as_deref(),
+                s.lock.as_ref().map(fs::read).transpose()?,
+            )?;
+            let condition = s
+                .revision
+                .map(Condition::Revision)
+                .unwrap_or(Condition::First);
+            client
+                .save(
+                    &address(&s.space)?,
+                    commonfabric_core_client::Save {
+                        bundle,
+                        condition,
+                        check: matches!(cli.command, Check(_)),
+                        update_lock: s.update_lock,
+                        event_id: event_id(&cli)?,
+                    },
+                )
+                .await
+        }
+        Source { space, plan_hash } => client.source(&address(space)?, fixed(plan_hash)?).await,
+        Resolve { address: a } => client.resolve(&address(a)?).await,
+        Describe { address: a } => client.describe(&address(a)?).await,
+        Read(v) => client.read(&address(&v.address)?, view(v)?).await,
+        Follow(v) => {
+            client
+                .follow(&address(&v.address)?, view(v)?, |value| {
+                    writeln!(io::stdout(), "{value}")?;
+                    io::stdout().flush()?;
+                    Ok(())
+                })
+                .await?;
+            Ok(Value::Null)
+        }
+        Call { address: a, args } => {
+            client
+                .call(&address(a)?, args.clone(), event_id(&cli)?, &mut review)
+                .await
+        }
+        Outcome {
+            id,
+            space: Some(space),
+            target: Some(target),
+        } => {
+            client
+                .query(&address(space)?, fixed(target)?, fixed(id)?)
+                .await
+        }
+        Outcome { id, .. } => client.outcome(fixed(id)?).await,
+        Replay { id } => client.replay(fixed(id)?).await,
+        Preview(i) | Redeem(i) => {
+            let instance = address(&i.space_instance)?;
+            let secret = i
+                .secret
+                .as_ref()
+                .map(hex::decode)
+                .transpose()
+                .map_err(|_| usage("Expected hex secret"))?;
+            if matches!(cli.command, Preview(_)) {
+                client.preview(&instance, fixed(&i.id)?, secret).await
+            } else {
+                client
+                    .redeem(&instance, fixed(&i.id)?, secret, event_id(&cli)?)
+                    .await
+            }
+        }
+        _ => space::run(&mut client, &cli, &mut review).await,
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let result = run(Cli::parse())
+        .await
+        .unwrap_or_else(|e| match e.downcast::<Failure>() {
+            Ok(f) => f.0,
+            Err(e) => json!({"status":"error","message":e.to_string()}),
+        });
+    println!("{result}");
+    ExitCode::from(code(&result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_codes_distinguish_outcomes_and_all_refusal_classes() {
+        let mut codes = std::collections::BTreeSet::new();
+        for status in [
+            "committed",
+            "error",
+            "usage",
+            "refused",
+            "rejected",
+            "undisclosed",
+            "withheld",
+            "busy",
+            "admitted",
+            "fault",
+            "plan-changed",
+            "not-found",
+            "no-source",
+        ] {
+            assert!(codes.insert(code(&json!({"status":status}))));
+        }
+        for class in [
+            "invalid",
+            "not-found",
+            "expired",
+            "dependency",
+            "handler",
+            "policy",
+            "guard",
+            "evidence",
+            "budget",
+            "unavailable",
+        ] {
+            assert!(codes.insert(code(&json!({"status":"refused","class":class}))));
+        }
+    }
+}

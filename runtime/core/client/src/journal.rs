@@ -1,0 +1,344 @@
+//! Each immutable request is published before transmission. A separate receipt
+//! replaces pending state without risking the original bytes during a crash.
+
+use std::{
+    fs::{self, File},
+    path::PathBuf,
+};
+
+use commonfabric_core_abi::{
+    outcome_query::{OutcomeQuery, Settled, SettledState},
+    source::SourceMessage,
+    space::Create,
+};
+use commonfabric_core_ir::bundle::content_hash;
+use commonfabric_core_server::protocol::{ClientMessage, EventMessage, FrameMessage};
+use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
+
+use crate::{
+    Address, Client, Entity, Id, Json, Result, at, fixed, json, now, parse_lenient, space, usage,
+    values,
+};
+
+#[derive(Clone)]
+pub struct Journal(pub PathBuf);
+
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    client_event_id: String,
+    deployment: String,
+    principal: String,
+    timestamp: u64,
+    target: String,
+    verb: String,
+    reserved: bool,
+    args: Json,
+    branch: Option<u64>,
+    request: String,
+}
+
+impl Journal {
+    fn publish(&self, name: &str, value: &impl Serialize, replace: bool) -> Result<()> {
+        let mut dir = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dir.mode(0o700);
+        }
+        dir.recursive(true).create(&self.0)?;
+        let mut file = NamedTempFile::new_in(&self.0)?;
+        serde_json::to_writer(&mut file, value)?;
+        file.as_file().sync_all()?;
+        let path = self.0.join(name);
+        if replace {
+            file.persist(path)?;
+        } else {
+            file.persist_noclobber(path).map_err(|e| {
+                if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+                    std::io::Error::new(
+                        e.error.kind(),
+                        "Event ID already journaled. Use outcome or replay.",
+                    )
+                } else {
+                    e.error
+                }
+            })?;
+        }
+        #[cfg(unix)]
+        File::open(&self.0)?.sync_all()?;
+        Ok(())
+    }
+
+    fn load(&self, id: Id) -> Result<Entry> {
+        let name = hex::encode(id);
+        let entry: Entry =
+            serde_json::from_reader(File::open(self.0.join(format!("{name}.json")))?)?;
+        if entry.client_event_id != name {
+            return Err("Journal identifier mismatch".into());
+        }
+        Ok(entry)
+    }
+
+    /// Lists receipts and pending requests without exposing arguments or proofs.
+    pub fn list(&self, pending_only: bool) -> Result<Vec<Json>> {
+        if !self.0.try_exists()? {
+            return Ok(vec![]);
+        }
+        let mut entries = Vec::new();
+        for file in fs::read_dir(&self.0)? {
+            let path = file?.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let Some(id) = path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .and_then(|s| fixed::<32>(s).ok())
+            else {
+                continue;
+            };
+            let receipt = self.0.join(format!("{}.receipt", hex::encode(id)));
+            if pending_only && receipt.try_exists()? {
+                continue;
+            }
+            let entry = self.load(id)?;
+            let outcome: Json = if receipt.try_exists()? {
+                serde_json::from_reader(File::open(receipt)?)?
+            } else {
+                Json::Null
+            };
+            entries.push(json!({
+                "client_event_id": entry.client_event_id, "timestamp": entry.timestamp,
+                "target": entry.target, "verb": entry.verb, "principal": entry.principal,
+                "branch": entry.branch, "outcome": outcome
+            }));
+        }
+        entries.sort_by_key(|v| v["timestamp"].as_u64());
+        Ok(entries)
+    }
+}
+
+fn query_target(event: &EventMessage, branch: Option<u64>) -> Result<Id> {
+    let target = event.outcome_target().ok_or("Invalid event target")?;
+    Ok(branch.map_or(target, |id| {
+        content_hash(&[target.as_slice(), &id.to_le_bytes()].concat())
+    }))
+}
+
+impl Client {
+    pub(crate) async fn submit(
+        &mut self,
+        id: Id,
+        address: &Address,
+        verb: &str,
+        args: Json,
+        bytes: Vec<u8>,
+        reserved: bool,
+    ) -> Result<Json> {
+        let entry = Entry {
+            client_event_id: hex::encode(id),
+            deployment: self.deployment.to_string(),
+            principal: self.principal.to_string(),
+            timestamp: now(),
+            target: address.to_string(),
+            verb: verb.into(),
+            reserved,
+            args,
+            branch: self.branch,
+            request: hex::encode(&bytes),
+        };
+        self.journal
+            .publish(&format!("{}.json", entry.client_event_id), &entry, false)?;
+        self.transmit(&entry, bytes).await
+    }
+
+    fn entry(&self, id: Id) -> Result<Entry> {
+        let entry = self.journal.load(id)?;
+        let address = parse_lenient(&entry.target, None)?;
+        if entry.principal != self.principal.as_str()
+            || entry.deployment != self.deployment.as_str()
+            || address.authority() != &self.authority
+        {
+            return Err(usage("Journal entry belongs to another principal or deployment").into());
+        }
+        Ok(entry)
+    }
+
+    /// Resends the original request, including its timestamp, branch and evidence.
+    pub async fn replay(&mut self, id: Id) -> Result<Json> {
+        let entry = self.entry(id)?;
+        if now().saturating_sub(entry.timestamp) >= self.retry_window_ms {
+            return Err(usage("Retry window elapsed").into());
+        }
+        let bytes = hex::decode(&entry.request)?;
+        self.transmit(&entry, bytes).await
+    }
+
+    /// Queries a call from any session of its original principal.
+    pub async fn outcome(&mut self, id: Id) -> Result<Json> {
+        let entry = self.entry(id)?;
+        let Ok((ClientMessage::Event(event), _, branch)) =
+            ClientMessage::decode_scoped(&hex::decode(&entry.request)?)
+        else {
+            return Err(
+                usage("Only verb calls support outcome. Use replay for save or create.").into(),
+            );
+        };
+        let address = parse_lenient(&entry.target, None)?;
+        let mut result = self
+            .query(&address, query_target(&event, branch)?, id)
+            .await?;
+        self.record(&entry, &mut result)?;
+        Ok(result)
+    }
+
+    pub async fn query(&mut self, address: &Address, target: Id, id: Id) -> Result<Json> {
+        self.check_authority(address)?;
+        let request = OutcomeQuery {
+            request_id: 1,
+            space_id: space(address)?,
+            target,
+            client_event_id: id,
+        };
+        let bytes = self
+            .exchange(request.encode().ok_or("Invalid outcome request")?)
+            .await?;
+        let Some(Settled {
+            seq,
+            request_id: 1,
+            state,
+        }) = Settled::decode(&bytes)
+        else {
+            return Err("Expected settled".into());
+        };
+        self.sequence(seq)?;
+        let mut reply = match state {
+            SettledState::Found(receipt) if receipt.event.as_deref() == Some(id.as_slice()) => {
+                values::receipt(&receipt, address)?
+            }
+            SettledState::Found(_) => return Err("Unexpected receipt ID".into()),
+            SettledState::Admitted => json!({"status":"admitted"}),
+            SettledState::NotRecorded { trimmed_before_ms } => {
+                json!({"status":"not-recorded","trimmed_before_ms":trimmed_before_ms})
+            }
+        };
+        reply["client_event_id"] = json!(hex::encode(id));
+        reply["outcome_target"] = json!(hex::encode(target));
+        reply["address"] = json!(address.to_string());
+        Ok(reply)
+    }
+
+    fn record(&self, entry: &Entry, result: &mut Json) -> Result<()> {
+        result["client_event_id"] = json!(entry.client_event_id);
+        result["address"] = json!(entry.target);
+        if entry.reserved && result["status"] == "committed" {
+            let address = parse_lenient(&entry.target, None)?;
+            let bytes = || result["result"].as_str().ok_or("Missing reserved result");
+            match entry.verb.as_str() {
+                "instantiate" => {
+                    result["instance"] =
+                        json!(at(&address, Entity::Row(fixed(bytes()?)?), vec![])?.to_string())
+                }
+                "branch" => result["branch"] = json!(u64::from_le_bytes(fixed(bytes()?)?)),
+                "invite" => {
+                    result["invitation"] = entry.args.get("id").unwrap_or(&entry.args["1"]).clone()
+                }
+                _ => (),
+            }
+        }
+        if !matches!(
+            result["status"].as_str(),
+            Some("busy" | "admitted" | "not-recorded")
+        ) {
+            let name = format!("{}.receipt", entry.client_event_id);
+            let previous = self.journal.0.join(&name);
+            if previous.try_exists()? {
+                let old: Json = serde_json::from_reader(File::open(previous)?)?;
+                if old["status"] != "rejected" {
+                    return Ok(());
+                }
+            }
+            self.journal.publish(&name, result, true)?;
+        }
+        Ok(())
+    }
+
+    async fn transmit(&mut self, entry: &Entry, bytes: Vec<u8>) -> Result<Json> {
+        let address = parse_lenient(&entry.target, None)?;
+        let id = fixed::<32>(&entry.client_event_id)?;
+        let event = match ClientMessage::decode_scoped(&bytes) {
+            Ok((ClientMessage::Event(m), _, branch))
+                if m.client_event_id == id
+                    && m.space == space(&address)?
+                    && matches!(address.entity(), Some(Entity::Row(row)) if m.instance == *row)
+                    && branch == entry.branch =>
+            {
+                Some(m)
+            }
+            _ => None,
+        };
+        let space_id = space(&address)?;
+        let create = Create::decode(&bytes).is_some_and(|c| {
+            c.genesis.space_id == space_id && c.genesis.first_owner == self.principal.digest()
+        });
+        if event.is_none() && !create {
+            let Some((SourceMessage::SavePattern { space, .. }, options)) =
+                SourceMessage::decode_with(&bytes)
+            else {
+                return Err("Invalid journal request".into());
+            };
+            if options.client_event_id.as_deref() != Some(&id)
+                || space != space_id
+                || options.branch != entry.branch
+                || options.check
+            {
+                return Err("Invalid journal save".into());
+            }
+        }
+        let reply = match self.exchange(bytes.clone()).await {
+            Ok(reply) => reply,
+            Err(e)
+                if e.is::<std::io::Error>()
+                    || e.is::<tokio_tungstenite::tungstenite::Error>()
+                    || e.is::<tokio::time::error::Elapsed>() =>
+            {
+                let mut next = Self::connect(
+                    &self.endpoint,
+                    self.credentials.clone(),
+                    self.journal.clone(),
+                    self.branch,
+                )
+                .await?;
+                if next.deployment != self.deployment
+                    || next.principal != self.principal
+                    || now().saturating_sub(entry.timestamp) >= next.retry_window_ms
+                {
+                    return Err(e);
+                }
+                let reply = next.exchange(bytes).await?;
+                *self = next;
+                reply
+            }
+            Err(e) => return Err(e),
+        };
+        let mut result = if let Some(event) = event {
+            let (frame, _) = FrameMessage::decode_batch(&reply)?;
+            self.sequence(frame.seq)?;
+            let item = frame
+                .replies
+                .iter()
+                .find(|m| m.client_event_id == id)
+                .ok_or("Missing event reply")?;
+            let mut result = values::outcome(&item.kind, &address)?;
+            result["outcome_target"] = json!(hex::encode(query_target(&event, entry.branch)?));
+            result
+        } else if create {
+            self.created(&reply, &address)?
+        } else {
+            self.saved(&reply, id, false, &address)?
+        };
+        self.record(entry, &mut result)?;
+        Ok(result)
+    }
+}

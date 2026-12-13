@@ -1,0 +1,193 @@
+# Using cf-row
+
+`cf-row` is a Rust command-line client for a signed row server. It uses
+[the row client library](../../runtime/core/client/) and the server's public
+protocol. Run `cargo build --locked --bin cf-row` in `runtime/core` and put
+`target/debug` on `PATH`. Use `cf-row --help` or `cf-row COMMAND --help`
+for syntax. A command writes one JSON result to stdout. `follow` writes one
+JSON object per line. Prompts, pending event notices and argument errors go
+to stderr.
+
+## Connect and save a pattern
+
+Use a key that the deployment authorizes to create spaces. Generate a new
+one with `cf-row keygen FILE` and register its printed DID with the operator
+if needed. `cf-row identity` prints the selected key's DID. Neither command
+connects to a server.
+
+This example uses `jq`, a local server and a pattern with a `count` view and
+an `add` verb. Run it from the directory containing the entry module.
+
+```sh
+set -e
+export CF_ROW_SERVER=ws://127.0.0.1:8080
+export CF_ROW_KEY_FILE="$HOME/.cf-row/owner.key"
+cf-row identity
+space=$(cf-row create | jq -er .address)
+cf-row check "$space" main.tsx --first
+cf-row save "$space" main.tsx --first > saved.json
+jq -j .lock saved.json > pattern.lock
+lineage=$(jq -r .lineage saved.json)
+cf-row source "$space" "$(jq -r .plan_hash saved.json)"
+app=$(cf-row instantiate "$space" "$lineage" | jq -er .instance)
+cf-row describe "$app"
+cf-row read "$app/count"
+```
+
+- `--server ORIGIN` or `CF_ROW_SERVER` selects a `ws://` or `wss://`
+  deployment. Use `wss://` for remote connections. The client verifies
+  the signed `/.well-known/cf-server` description and the session welcome.
+  `--deployment DID` or `CF_ROW_DEPLOYMENT` pins the expected server identity.
+  Plain WebSocket traffic is unencrypted even with a pin.
+- `--key FILE` or `CF_ROW_KEY_FILE` selects a raw 32-byte signing seed or
+  64 hex digits. With no file, `CF_ROW_SEED` supplies 64 hex digits.
+  Keep the file private. `keygen` creates a new file and refuses to overwrite it.
+- Repeat `--delegation FILE` in order from issuer to signer for a delegated
+  session. `--scope JSON` narrows a session. The optional keys are `role`,
+  `spaces` (space DIDs), `verbs` (pairs of hex lineage and verb name),
+  `reads` (read bound as a list of DIDs) and `further` (boolean). For
+  example, `--scope '{"role":"reader","further":false}'` caps the role.
+- `--branch N` selects a numeric branch for resolution, description, views,
+  calls and source installs or checks. Omit it for the main line.
+- Addresses use `cf://`. The client accepts lenient input and prints
+  canonical addresses. `SPACE` means the space address, `INSTANCE` an
+  instance address or its hex row ID, and `HOME` the principal's own space.
+  A view or verb address includes the export name. Use `describe` to get
+  these addresses without having to escape names yourself.
+
+## Spaces and source
+
+- `create [--home] [--root LINEAGE]` signs a genesis naming the current
+  principal as first owner. The reply includes `address` and `space_instance`.
+  A regular space gets a fresh key. `--home` uses the principal's own key.
+- `save SPACE ENTRY (--first | --revision N) [--root DIR] [--lock FILE]
+  [--update-lock]` walks local TypeScript and TSX imports under the entry
+  directory or the specified root. `--first` requires a new lineage. Keep
+  the returned lock, including its exact line endings. `--revision N`
+  requires that lock and guards the current lineage revision. A source edit
+  can advance the revision even when the plan hash stays the same.
+  `--update-lock` allows the compiler to update the supplied lock. Save the
+  returned lock yourself.
+- `check` takes the same arguments as `save` and requests a compile without
+  installation. Inspect `diagnostics` for each compile error and `changes`
+  for the proposed changes. For example,
+  `cf-row check "$space" main.tsx --revision 1 --lock pattern.lock`.
+- `source SPACE PLAN_HASH` fetches an owner's saved entry, module texts,
+  lock and compiler information directly. It needs no running instance or
+  subscription. A plan without source returns `no-source`.
+- `lineages SPACE` and `instances SPACE` read the two catalogs.
+  `instantiate SPACE LINEAGE [--bindings JSON] [--root]` creates an instance
+  with optional input bindings keyed by decimal input ID. `--root` makes it
+  the root. `bind SPACE INSTANCE INPUT VALUE` sets one input to a JSON
+  scalar. Use `{"int":7}` for an integer binding. `remove SPACE INSTANCE`
+  removes an instance. `forget SPACE LINEAGE` forgets an unused lineage.
+- `delete SPACE` requests reviewed deletion of the space.
+
+## Read and call
+
+- `resolve ADDRESS` prints the canonical target and kind.
+  `describe ADDRESS` lists visible exports, types and requirements for an
+  instance.
+- `read VIEW` requests one window. `follow VIEW` keeps the session open,
+  renews its lease and prints the first window and subsequent deltas until
+  interrupted or disconnected. Both accept `--count N` (default 100 or the
+  server limit if smaller), `--after HEX_ROW_ID`, `--projection ID,ID`
+  for numeric field IDs and `--parameters HEX` for encoded view parameters.
+  View replies, including catalog reads and invitation previews, carry the
+  position, released row and reference addresses in `rows`, and hex ABI
+  bytes in `projection`, `identifiers` and `labels`. The shared Rust API
+  exposes identifiers but keeps the projected field decoder private.
+  `rows` therefore lists identifiers and does not display field values.
+- `call VERB [JSON]` sends an argument record, defaulting to `{}`. Match
+  the field names or numeric IDs from `describe`. For example, for a verb
+  whose text field has ID 1, use `cf-row call "$app/add" '{"1":"milk"}'`.
+  Bytes use hex, decimals use `{"coefficient":125,"scale":2}`, and a row
+  reference takes an object with a numeric `relation` and a same-space
+  `address`. The response includes `client_event_id` and `outcome_target`.
+
+## Recover a lost reply
+
+`--event-id HEX` selects a fresh 32-byte ID for a write. By default the
+client generates one. Before sending a mutation the client saves its ID,
+target, verb, arguments, timestamp and exact request under `--journal-dir DIR`,
+`CF_ROW_JOURNAL` or `$HOME/.cf-row/journal`. Protect this directory. It can
+contain source, results, invitation secrets and signed evidence in plaintext.
+A receipt is stored separately. On a transport error the client can reconnect
+and retry once within the server's retry window.
+
+- `journal [--pending]` lists local events and any receipts. Network commands
+  warn about entries without receipts.
+- `outcome ID` queries a journaled verb as the same principal. Without a local
+  entry use `outcome ID --space SPACE --target HEX` with the original
+  `outcome_target`. An admitted event can still settle. `not-recorded` may
+  mean the server trimmed the record.
+- `replay ID` resends the journaled request to the same deployment within
+  its retry window. Use this for a lost `save` or `create` reply too.
+  A new event ID would request a separate action.
+
+## History
+
+`history SPACE` reads space history. `branches SPACE` lists branches.
+`branch SPACE POSITION` creates one at a numeric history position and
+returns its `branch` number. `merge SPACE N` merges it and `discard SPACE N`
+drops it. `undo SPACE EVENT_ID [--sender DID]` targets an event.
+`recover SPACE POSITION` requests reviewed recovery at a history position.
+
+## Membership and sharing
+
+For reviewed actions the client requests a nonce, displays the principal,
+target, exact action terms and expiry, and signs terminal evidence after
+you type `yes`. The server supplies the nonce and expiry. The client derives
+the displayed terms from the same canonical arguments it signs. Scripted
+review requires `--confirm-stdin` and a line containing `yes`. A missing,
+declined or expired confirmation prevents submission.
+
+- `members SPACE` lists members. `grant SPACE SUBJECT ROLE` and
+  `revoke SPACE SUBJECT` require review. A subject is a principal DID or
+  `everyone`. Roles are `sender`, `reader`, `writer` and `owner`, subject to
+  server policy. `leave SPACE` ends the caller's membership.
+- `invite SPACE ROLE --expires MS [--uses N] [--note TEXT] [--addressee DID]
+  [--secret HEX]` requests a reviewed invitation. Use an absolute Unix time
+  in milliseconds and a reader or writer role. The default is one use.
+  Prefer an addressee where possible. Command-line secrets can appear in
+  shell history. `withdraw SPACE ID` withdraws the invitation.
+- `preview SPACE_INSTANCE ID [--secret HEX]` reads an invitation.
+  `redeem SPACE_INSTANCE ID [--secret HEX]` accepts it. Supply the issuer's
+  canonical `space_instance` from `create` and `invitation` from `invite`.
+  A recipient may lack permission to resolve `~space`.
+- `name SPACE NAME ENTITY` assigns a name to a row address or hex ID.
+  `unname SPACE NAME` removes it. `names SPACE` lists names.
+
+## Delegation
+
+`delegation issue HOME DID --expires MS --out FILE [--acts-for]
+[--grant-scope JSON]` signs a link with the principal key and creates a
+private binary file before asking the home space to record it. Expiry is
+Unix time in milliseconds. The default kind is `represents` and the default
+scope permits all. `--grant-scope` uses the same syntax as `--scope`.
+`delegation list HOME` reads recorded links. `delegation revoke HOME ID_OR_DID`
+signs a revocation for a link or delegate.
+
+The signed directory server does not expose `name`, `unname`, `names`,
+`record-delegation`, `delegations` or `revoke-delegation`. Commands that
+request these exports report `not-found`. An issued file can still authorize
+a session even if recording failed. Treat it as an active delegation.
+
+## Exit status
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Committed, checked or successful read or local command |
+| 1 | Transport, protocol, closing or local error |
+| 2 | Usage error |
+| 3 | Refused without a recognized class |
+| 4 | Rejected, including compile errors |
+| 5 | Undisclosed |
+| 6 | Committed with result withheld |
+| 7 | Busy, see `retry_after_ms` |
+| 8 | Admitted or not recorded |
+| 9 | Fault |
+| 10 | Plan changed |
+| 11 | Target or export not found |
+| 12 | No source |
+| 20–29 | Classified refusal, in order from 20 through 29, `invalid`, `not-found`, `expired`, `dependency`, `handler`, `policy`, `guard`, `evidence`, `budget`, `unavailable` |
