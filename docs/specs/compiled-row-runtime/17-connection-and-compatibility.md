@@ -1,0 +1,387 @@
+# Connection and compatibility
+
+Module 17 of [the compiled row runtime](README.md). It specifies how a
+client finds out what a deployment is and what it supports, how a session
+opens, is kept, and ends, how a client and a server that were built at
+different times decide whether they can work together, and what a client
+may keep between sessions. Review it with knowledge of protocol evolution,
+of how browsers cache and load a build, and of operating a deployment
+through an upgrade.
+
+## Scope
+
+[Server host](11-server-host.md#transport) fixes the transport, one byte
+encoding per message, and authentication by a signature over a challenge.
+[Client and rendering](09-client-and-rendering.md#the-protocol) fixes the
+messages of an open session. Neither says what a client and a server
+exchange before the first of those messages, what happens when one side
+is older than the other, or how an open tab survives an upgrade of the
+server. This module says those things with one document and four
+messages.
+
+It introduces no version number that the two sides compare. A plan
+already states its format and its execution profile
+([PLAN-13](03-compiler-and-plan.md)), and everything else is decided by
+named features.
+
+## Design
+
+### Kinds of client
+
+- **CONN-1.** A client is one of two kinds. An _engine client_ holds a
+  build of the core, applies deltas to rows, and predicts
+  ([Client and rendering](09-client-and-rendering.md#the-browser-host)). A
+  _row client_ holds no core: it decodes the rows, labels, and outcomes it
+  is sent and predicts nothing. The `cf` command, the file-system mount,
+  the agent harness, a background service, and a native application that
+  shows rows are row clients. The server accepts the same messages from
+  both and runs them the same way.
+- **CONN-2.** Everything a row client is sent is in the one byte encoding
+  of [SERVER-9](11-server-host.md#transport), which is published with a
+  file of vectors. A decoder in each language a shipped client is written
+  in (Rust, TypeScript, and Swift) reads every vector to the stated
+  value. No client decodes a message with code that is not tested against
+  that file.
+
+### The server description
+
+- **CONN-3.** A deployment serves one _server description_ at the fixed
+  location below, over TLS, to a request with no credential.
+
+  ```text
+  https://<authority>/.well-known/cf-server
+  ```
+
+  It holds these parts and no others:
+
+  | Part | Meaning |
+  | --- | --- |
+  | Identity | The principal identifier of the deployment's key |
+  | Socket | The location of the session socket |
+  | Offers | The features the server supports (CONN-5) |
+  | Requires | The features a client must list to be served |
+  | Plans | The plan formats and execution profiles the server installs and sends ([PLAN-13](03-compiler-and-plan.md)) |
+  | Compiler | The compiler's version and the language versions it accepts |
+  | Builds | For each engine-client build the server serves: its identifier, the formats and profiles its core runs, and its manifest (CONN-20) |
+  | Valid for | How long a client may keep the description |
+  | Signature | By the deployment's key, over the other parts and the authority |
+
+- **CONN-4.** The description says nothing that depends on a space or a
+  principal: no count, no name, no position, and no time other than its
+  own lifetime. Two deployments with the same build and configuration
+  serve equal descriptions apart from the identity, the authority, and
+  the signature. A check that a deployment is alive is a separate
+  location that returns the same body for every caller.
+
+### Features
+
+- **CONN-5.** A _feature_ is a name that stands for message kinds, fields
+  of messages, or behaviors that this specification defines together.
+  The first release defines one feature, `base`, which is every message
+  and field in this specification. A later change to the protocol adds a
+  feature with a new name, and this specification lists it. No message
+  carries a number that the two sides compare to decide compatibility.
+- **CONN-6.** Every message is preceded by its kind and its length, and
+  ends with a list of fields that each carry a tag and a length. A
+  decoder skips a kind and a field it does not know. A sender does not
+  rely on that: the server sends a kind or a field of a feature only to a
+  session that listed the feature, and a client sends one only when the
+  server offers it.
+- **CONN-7.** A client lists the features it understands and the features
+  it requires. The server refuses a session that requires a feature the
+  server does not offer, and a session that does not list a feature the
+  server requires, and the refusal names the features. A deployment
+  retires clients by adding to what it requires, and withdraws a feature
+  by removing it from what it offers.
+
+### Opening a session
+
+A client connects to the socket. The server sends `challenge` at once.
+The client answers with `open`, and the server with `welcome` or
+`refused`. A client may send its first subscriptions and events directly
+after `open`, and the server reads them only after it has sent `welcome`.
+
+| Message | Direction | Carries |
+| --- | --- | --- |
+| `challenge` | Server to client | A nonce, the server's identity, the server's time, and what it offers and requires |
+| `open` | Client to server | See CONN-8 |
+| `welcome` | Server to client | See CONN-9 |
+| `refused` | Server to client | A reason (CONN-11), the features it concerns, and a time to wait where one applies |
+| `renew` | Client to server | A signature over the nonce of the last `welcome` or `renewed` |
+| `renewed` | Server to client | The session's new expiry and a new nonce |
+| `closing` | Server to client | A reason (CONN-17) and a time to wait before a new connection |
+
+- **CONN-8.** `open` carries the client's kind, the features it
+  understands and requires, a nonce of its own, the signing key, the
+  signature of [SERVER-13](11-server-host.md#sessions) over the server's
+  nonce and identity and the authority, the chain of delegations where
+  there is one ([IDENT-7](22-identity-and-delegation.md#a-delegation)), a
+  scope where the client narrows the session
+  ([IDENT-17](22-identity-and-delegation.md#acting-for-a-principal)), and,
+  from an engine client, the plan formats and execution profiles its
+  core runs. It may carry a name and a build of the client, which the
+  server records for diagnosis and which decide nothing.
+- **CONN-9.** `welcome` carries the session's principal, the session's
+  expiry, a nonce for renewal, the retry window
+  ([CALL-22](20-invocation-and-outcomes.md#finding-an-outcome-again)), the
+  limits the server applies to the session (the largest message, the
+  largest window, and the rates of
+  [SERVER-24](11-server-host.md#the-sequencers-queue)), a keyed token for
+  requests outside the socket (CONN-13), and a signature by the
+  deployment's key over the client's nonce and the session's principal.
+  A client that holds the deployment's identity verifies the signature
+  and ends the connection where it fails.
+- **CONN-10.** A nonce is used once. An `open` that answers a nonce the
+  server did not send on this connection, or that arrives after the time
+  the deployment's configuration allows, is refused.
+- **CONN-11.** A `refused` has one of these reasons, and the connection
+  ends after it:
+
+  | Reason | Meaning | What a client does |
+  | --- | --- | --- |
+  | `features` | The client requires a feature the server lacks | Reports the features. A new build of the server is needed |
+  | `update-required` | The client lacks a feature the server requires, or its core runs none of the server's plan formats and profiles | Loads a newer build (CONN-21) or reports that the tool has to be updated |
+  | `authentication` | The signature, the chain, or the stated scope does not hold | Does not retry with the same credentials |
+  | `unavailable` | The server cannot open a session now | Waits the stated time and connects again |
+
+  A principal the deployment's configuration does not admit gets
+  `authentication`. Nothing in a `refused` depends on a space.
+- **CONN-12.** A session is with a deployment and names no space. Every
+  later message names its space, and the principal's role there is
+  checked for each message
+  ([SPACE-15](21-spaces-and-membership.md#members-and-roles)). A
+  deployment that runs several processes presents one socket, one
+  session, and one sequence of messages
+  ([CLIENT-14](09-client-and-rendering.md#the-protocol)) to a client. How
+  it routes a message to the process that holds a space is not visible to
+  a client.
+- **CONN-13.** A request outside the socket that needs a principal, such
+  as the request for a first screen
+  ([CLIENT-79](09-client-and-rendering.md#the-first-screen)), carries the
+  session's keyed token in a header and never in a location. The token is
+  verified where it is used, holds for that session only, and ends when
+  the session does ([CLIENT-64](09-client-and-rendering.md)). The server
+  serves nothing that depends on a space or a principal to a request
+  without one.
+
+```rust
+// Shown for illustration only.
+struct Open {
+    kind: ClientKind, // Engine or Row
+    understands: Vec<Feature>,
+    requires: Vec<Feature>,
+    client_nonce: [u8; 16],
+    signing_key: PrincipalId,
+    signature: Signature,
+    chain: Vec<Delegation>,
+    scope: Option<Scope>,
+    core: Option<CoreSupport>, // plan formats and execution profiles
+    client: Option<ClientInfo>, // name and build, for diagnosis
+}
+
+struct Welcome {
+    principal: PrincipalId,
+    expires: u64,
+    renewal_nonce: [u8; 16],
+    retry_window_ms: u64,
+    limits: Limits,
+    token: Vec<u8>,
+    server_signature: Signature,
+}
+```
+
+### Keeping a session
+
+- **CONN-14.** A session expires at the time `welcome` states, which is no
+  later than the expiry of any delegation in its chain. Before then the
+  client sends `renew`, and the server answers `renewed`. Subscriptions,
+  the session's sequence, and its set of sent identifiers continue across
+  a renewal. A session that is not renewed receives `closing` with the
+  reason `expired`.
+- **CONN-15.** A new connection is a new session with a new challenge.
+  Nothing of an earlier session is restored by the server. The client
+  subscribes again with the generation and the positions it last applied
+  ([SERVER-18](11-server-host.md#sessions)) and sends its unsettled
+  events again with the same identifiers
+  ([CLIENT-17](09-client-and-rendering.md#the-protocol)). The recorded
+  outcomes are found because a retry key is scoped to the principal and
+  not to the session
+  ([CALL-20](20-invocation-and-outcomes.md#finding-an-outcome-again)).
+- **CONN-16.** A `first` and a `frame` state the space's generation
+  ([STORE-70](06-store-and-commit.md#positions)). A client that holds rows
+  of an earlier generation discards them and what it derived from them,
+  subscribes without positions, and sends again every event that had not
+  settled. A client that holds rows at a later position than the server
+  offers within one generation treats the server as a different
+  generation and reports it, because a store has been replaced without
+  its generation being raised.
+
+### Ending a session
+
+- **CONN-17.** Before the server ends a session it sends `closing` with
+  one of these reasons:
+
+  | Reason | Meaning | What a client does |
+  | --- | --- | --- |
+  | `restart` | The process is stopping or the deployment is being upgraded | Waits the stated time, reads the server description again, and connects |
+  | `expired` | The session was not renewed | Connects again |
+  | `authority` | A delegation in the chain no longer holds ([IDENT-20](22-identity-and-delegation.md#ending-a-delegation)) | Does not connect with the same chain |
+  | `features` | The server now requires a feature the session did not list, or no longer offers one it requires | As for `refused` with the matching reason |
+
+  After `closing` the server admits no event from the session. An event
+  the session sent that was not admitted gets no outcome, and the client
+  sends it again on its next session.
+- **CONN-18.** A session that does not read its messages is not ended for
+  that. The server drops its queued deltas and marks its subscriptions
+  for resynchronization
+  ([SERVER-12](11-server-host.md#transport)), and the next message the
+  session reads for each such subscription is a `first`.
+
+### Builds and assets
+
+- **CONN-19.** An engine client's core runs a plan only when the core
+  supports the plan's format and execution profile, because a prediction
+  made under another profile differs from the server's result. A server
+  does not send a plan to a session whose `open` did not list the plan's
+  format and profile. Where a subscription needs such a plan, the server
+  sends `closing` with the reason `features`.
+- **CONN-20.** The files of an engine-client build are served at
+  locations that contain the digest of their content and are never
+  changed. A build's _manifest_ lists every file of the build with its
+  digest and its length, and the core among them. The server serves every
+  file of a build for as long as the description lists the build, and it
+  lists a build for at least the session lifetime after a newer build
+  replaces it, so a tab that began on a build can load the rest of it. A
+  host that embeds the shell can fetch a manifest, verify each file, and
+  serve the build itself.
+- **CONN-21.** An engine client told `update-required`, or `closing` with
+  `features`, loads the newest build the description lists. Before it
+  replaces itself it writes its unsettled events to storage that the new
+  build reads, or, where it cannot, it tells the person which actions
+  were not confirmed and waits for the person. It never discards an
+  unsettled event without one of the two.
+- **CONN-22.** What a client keeps between sessions, and when it stops
+  being usable, is this and nothing more:
+
+  | Kept | Usable until |
+  | --- | --- |
+  | A plan, a bundle, an interface, by plan hash | Always. A hash names one content |
+  | A file of a build, by digest | Always |
+  | The server description | The lifetime it states |
+  | Rows and positions of a subscription | The space's generation changes, or the principal changes |
+  | A resolved identifier | Always, as a designation ([ADDR-14](18-addresses.md#resolution)). What a name resolved to is not kept |
+  | The principal's role, and what a refusal said | Never. Each is asked again |
+  | An unsettled event and its bytes | It settles or is rejected ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) |
+
+## Failure modes this design rules out
+
+| Failure | Prevented by | Found by | Evidence |
+| --- | --- | --- | --- |
+| A client and a server match only because one script built both, and nothing is exchanged that would tell them apart | CONN-3, CONN-7, CONN-19 | T-CONN-2, T-CONN-8 | E-001 |
+| A deployment cannot retire a client: old tabs and old tools keep sending what the server no longer checks correctly | CONN-7, CONN-17 | T-CONN-3 | E-001 |
+| A build identifier or a version string decides compatibility, so a build that would work is refused and one that would not is accepted | CONN-5, CONN-8 | T-CONN-2 | E-001 |
+| An open tab cannot load a file of its own build after the server is upgraded | CONN-20 | T-CONN-9 | E-002 |
+| An upgrade reloads a page and the person's unconfirmed actions are lost without notice | CONN-21 | T-CONN-10 | E-002 |
+| A store restored from a backup serves a client that holds later rows, and the client merges two histories | CONN-16 | T-CONN-6 | E-003 |
+| A server restart is taken for a resume, and the client's position is accepted without the rows that back it | CONN-15, CONN-16 | T-CONN-5 | E-003 |
+| A client cannot tell that the server it reached holds the deployment's key | CONN-3, CONN-9 | T-CONN-4 | E-004 |
+| A request outside the socket carries no principal, or a signature with no protection against replay | CONN-13 | T-CONN-7 | E-005 |
+| A session that reads slowly is closed, and its pending events are resent as a storm | CONN-18 | T-CONN-11 | E-008 |
+| A client written in another language decodes rows with its own reading of the format | CONN-2 | T-CONN-1 | E-009 |
+| The description or a refusal tells a caller with no role which spaces a server holds | CONN-4, CONN-11 | T-CONN-12 | E-043 |
+
+## Tests
+
+- **T-CONN-1. Vectors.** The file of message vectors is decoded and
+  encoded again by the Rust, TypeScript, and Swift decoders with equal
+  bytes. A message with an unknown kind and a message with an unknown
+  field at its end are skipped by each, and the messages after them are
+  read.
+- **T-CONN-2. Features.** A client that requires a feature the server
+  lacks is refused with `features` and the name. A client that does not
+  list a feature the server requires is refused with `update-required`. A
+  client and a server built from different commits that share the
+  required features open a session. No comparison of a build identifier
+  or a version string is reachable on the path that decides, shown by a
+  session whose `open` carries an arbitrary name and build.
+- **T-CONN-3. Retirement.** With sessions open, the deployment adds a
+  required feature. Each session that does not list it receives `closing`
+  with `features`, admits no later event, and is refused on a new
+  connection. A session that lists it is not affected. An event sent
+  after `closing` runs once when the client returns with a build that
+  lists the feature.
+- **T-CONN-4. Authentication.** A session opens with a signature over the
+  nonce, the server's identity, and the authority. An `open` with a nonce
+  from another connection, with a signature made for another server's
+  identity, with a second use of a nonce, and after the allowed time is
+  each refused with `authentication`. A client that holds the
+  deployment's identity ends a connection whose `welcome` carries a
+  signature by another key.
+- **T-CONN-5. Reconnection.** The connection is cut with subscriptions
+  open and events unsettled, with and without a restart of the server.
+  On the new session the client receives the changes since its positions
+  or the window again, each event settles once, and the server holds no
+  state of the earlier session, counted in its tables.
+- **T-CONN-6. A changed generation.** A space is restored from a backup
+  while a client is connected and holds rows from after the backup. On
+  its next session the client discards them, receives the restored rows,
+  and sends its unsettled events once. A store file replaced by an older
+  copy without a raised generation is reported by the client and not
+  merged.
+- **T-CONN-7. Renewal and the token.** A session renewed before its
+  expiry keeps its subscriptions and its sequence. One that is not
+  renewed receives `closing` with `expired`. A session's expiry is never
+  later than the expiry of a delegation in its chain. A first-screen
+  request with a token of an ended session, of another session, in the
+  location and not in the header, and with none, is each refused, and a
+  refused request returns the same body whatever space it names.
+- **T-CONN-8. Plans and cores.** An engine client whose core lacks the
+  execution profile of a space's plan is sent no plan of it and receives
+  `closing` with `features`. A row client subscribes to the same view and
+  receives rows.
+- **T-CONN-9. An upgrade under an open tab.** A tab loads part of a
+  build. The deployment is upgraded to a new build. The tab loads every
+  remaining file of its own build, each with the digest its manifest
+  states. A second host serves the build from the manifest with no file
+  from the deployment.
+- **T-CONN-10. Unsettled events across a reload.** A client with three
+  unsettled events is told `update-required`. After it loads the new
+  build, the three events are sent with their identifiers and settle
+  once. With storage unavailable, the client shows the three actions and
+  does not reload until the person answers.
+- **T-CONN-11. A slow session.** A session stops reading while a space
+  commits past the session's buffer. The session stays open, commits and
+  other sessions are not delayed, and when it reads again it receives a
+  `first` for each subscription and the outcomes of its own events.
+- **T-CONN-12. Nothing about spaces.** The description, the liveness
+  check, `challenge`, `welcome`, and every `refused` are compared between
+  two deployments that differ only in the spaces they hold: they are
+  equal apart from nonces, times, and signatures.
+
+## Interfaces to other modules
+
+- [Compiler and plan](03-compiler-and-plan.md) states a plan's format and
+  execution profile.
+- [Store and commit](06-store-and-commit.md) gives a space its generation
+  and keeps outcomes for the retry window.
+- [Client and rendering](09-client-and-rendering.md) defines the messages
+  of an open session and the first screen.
+- [Server host](11-server-host.md) defines the transport, the encoding,
+  and authentication.
+- [Addresses](18-addresses.md) names a deployment by its authority.
+- [Invocation and outcomes](20-invocation-and-outcomes.md) depends on the
+  retry window `welcome` states.
+- [Identity and delegation](22-identity-and-delegation.md) defines the
+  chain and the scope `open` carries.
+
+## Open questions
+
+- **A deployment with several origins.** CONN-12 gives a deployment one
+  authority. A deployment that places spaces on servers a client must
+  reach directly needs a rule from a space's identifier to an authority
+  that says nothing about whether the space exists.
+- **The lifetime of a session, of a build, and of the description** are
+  configuration with no default.
+- **A client with no network at start.** An engine client that starts
+  from stored assets and rows shows them without a session. What it may
+  show before the server confirms the generation is not specified.
