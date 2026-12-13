@@ -1,11 +1,15 @@
 //! A length-prefixed frame contains a version, operation, direction,
-//! correlation number and ordered length-delimited fields. The principal
-//! signature covers all of them and both connection challenges.
+//! correlation number and ordered length-delimited fields. Both principals
+//! sign the handshake. Each direction authenticates the exact frame bytes
+//! and the implicit sequence number of the next frame on the TCP stream.
 
 use std::{
     io::{Read, Write},
     net::TcpStream,
+    time::Duration,
 };
+
+use sha2::{Digest, Sha256};
 
 use super::{disconnected, invalid};
 use commonfabric_core_exec::remote::{
@@ -25,7 +29,7 @@ use commonfabric_core_store::{
 };
 
 pub const MAX: usize = 2 * commonfabric_core_abi::MAX_FRAME_BYTES;
-const MAGIC: &[u8; 5] = b"CRPW\x01";
+const MAGIC: &[u8; 5] = b"CRPW\x02";
 const HEADER: usize = 15;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -104,42 +108,133 @@ pub struct Frame {
     pub body: Vec<u8>,
 }
 
+const TAG: usize = 32;
+
+// RFC 2104 with fixed 32-byte keys and SHA-256's 64-byte block.
+fn hmac(key: &Key, parts: &[&[u8]]) -> Key {
+    let pad = |byte| {
+        let mut block = [byte; 64];
+        for (v, k) in block.iter_mut().zip(key) {
+            *v ^= k;
+        }
+        Sha256::new().chain_update(block)
+    };
+    let mut inner = pad(0x36);
+    for part in parts {
+        inner.update(part);
+    }
+    pad(0x5c).chain_update(inner.finalize()).finalize().into()
+}
+
+fn check_tag(expected: &Key, supplied: &[u8]) -> Outcome<()> {
+    let supplied: &Key = supplied.try_into().map_err(invalid)?;
+    let mut difference = 0;
+    for (a, b) in expected.iter().zip(supplied) {
+        difference |= std::hint::black_box(a ^ b);
+    }
+    if difference != 0 {
+        return Err(Refusal);
+    }
+    Ok(())
+}
+
+/// One half of a connection. Only the socket writer or reader owns its counter.
+pub struct Traffic {
+    key: Key,
+    sequence: u64,
+}
+
+impl Traffic {
+    fn new(secret: &Key, sender: &Key) -> Self {
+        Self {
+            key: hmac(secret, &[b"cf-row-peer/traffic/v2\0", sender, &[1]]),
+            sequence: 0,
+        }
+    }
+
+    // Reject the entire batch before consuming its first sequence number.
+    pub fn check_batch(&self, bodies: &[Vec<u8>]) -> Outcome<()> {
+        self.sequence
+            .checked_add(bodies.len() as u64)
+            .ok_or(Refusal)?;
+        if bodies.iter().any(|b| b.len() > MAX - HEADER - TAG) {
+            return Err(Refusal);
+        }
+        Ok(())
+    }
+
+    pub fn next(&self) -> Outcome<u64> {
+        self.sequence.checked_add(1).ok_or(Refusal)
+    }
+
+    fn tag(&mut self, bytes: &[u8]) -> Outcome<Key> {
+        self.sequence = self.next()?;
+        Ok(hmac(&self.key, &[&self.sequence.to_le_bytes(), bytes]))
+    }
+
+    pub fn seal(&mut self, frame: &Frame, output: &mut Vec<u8>) -> Outcome<()> {
+        let start = output.len();
+        frame.encode(output, TAG)?;
+        output.extend(self.tag(&output[start..])?);
+        Ok(())
+    }
+
+    pub fn receive(&mut self, stream: &mut TcpStream, timeout: Duration) -> Outcome<Frame> {
+        // A quiet session can stay open indefinitely. A partial frame has
+        // the same read timeout as the handshake.
+        let mut prefix = [0; 4];
+        stream.read_exact(&mut prefix[..1]).map_err(disconnected)?;
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(disconnected)?;
+        stream.read_exact(&mut prefix[1..]).map_err(disconnected)?;
+        let data = read(stream, prefix, TAG, MAX)?;
+        stream.set_read_timeout(None).map_err(disconnected)?;
+        self.verify(&data)
+    }
+
+    fn verify(&mut self, data: &[u8]) -> Outcome<Frame> {
+        let (bytes, proof) = data.split_at(data.len() - TAG);
+        check_tag(&self.tag(bytes)?, proof)?;
+        let frame = Frame::decode(bytes)?;
+        if matches!(frame.kind, Kind::Hello | Kind::Proof)
+            || frame.id == 0
+            || (!frame.reply && frame.id != self.sequence)
+        {
+            return Err(Refusal);
+        }
+        Ok(frame)
+    }
+}
+
+fn read(stream: &mut TcpStream, prefix: [u8; 4], proof: usize, limit: usize) -> Outcome<Vec<u8>> {
+    let n = u32::from_le_bytes(prefix) as usize;
+    if !(HEADER + proof..=limit).contains(&n) {
+        return Err(Refusal);
+    }
+    let mut data = vec![0; n + 4];
+    data[..4].copy_from_slice(&prefix);
+    stream.read_exact(&mut data[4..]).map_err(disconnected)?;
+    Ok(data)
+}
+
 impl Frame {
-    pub fn sign(&self, key: &SigningKey, session: &Key) -> Outcome<Vec<u8>> {
-        let n = HEADER + self.body.len() + PRINCIPAL_SIGNATURE_LEN;
+    fn encode(&self, bytes: &mut Vec<u8>, proof: usize) -> Outcome<()> {
+        let n = HEADER + self.body.len() + proof;
         if n > MAX {
             return Err(Refusal);
         }
-        let mut bytes = Vec::with_capacity(n + 4);
+        bytes.reserve(n + 4);
         bytes.extend((n as u32).to_le_bytes());
         bytes.extend(MAGIC);
         bytes.extend([self.kind as u8, self.reply as u8]);
         bytes.extend(self.id.to_le_bytes());
         bytes.extend(&self.body);
-        let proof = key.try_sign(&statement(session, &bytes)).map_err(invalid)?;
-        bytes.extend(proof);
-        Ok(bytes)
+        Ok(())
     }
 
-    pub fn receive(
-        stream: &mut TcpStream,
-        peer: &MlDsa65Did,
-        session: &Key,
-        limit: usize,
-    ) -> Outcome<Self> {
-        let mut prefix = [0; 4];
-        stream.read_exact(&mut prefix).map_err(disconnected)?;
-        let n = u32::from_le_bytes(prefix) as usize;
-        if !(HEADER + PRINCIPAL_SIGNATURE_LEN..=limit).contains(&n) {
-            return Err(Refusal);
-        }
-        let mut data = vec![0; n + 4];
-        data[..4].copy_from_slice(&prefix);
-        stream.read_exact(&mut data[4..]).map_err(disconnected)?;
-        let (bytes, proof) = data.split_at(data.len() - PRINCIPAL_SIGNATURE_LEN);
+    fn decode(bytes: &[u8]) -> Outcome<Self> {
         let msg = bytes[4..].strip_prefix(MAGIC).ok_or(Refusal)?;
-        verify_principal_signature(peer.as_str(), &statement(session, bytes), proof)
-            .map_err(invalid)?;
         let reply = match msg[1] {
             0 => false,
             1 => true,
@@ -155,11 +250,16 @@ impl Frame {
 }
 
 fn statement(session: &Key, bytes: &[u8]) -> Vec<u8> {
-    [b"cf-row-peer/frame/v1\0".as_slice(), session, bytes].concat()
+    [b"cf-row-peer/handshake/v2\0".as_slice(), session, bytes].concat()
 }
 
 /// Both ends prove possession over the same transcript in canonical DID order.
-pub fn authenticate(stream: &mut TcpStream, key: &SigningKey, peer: &MlDsa65Did) -> Outcome<Key> {
+pub fn authenticate(
+    stream: &mut TcpStream,
+    key: &SigningKey,
+    peer: &MlDsa65Did,
+    shared_secret: &Key,
+) -> Outcome<(Traffic, Traffic)> {
     let local = key.did().digest();
     let remote = peer.digest();
     if local == remote {
@@ -174,10 +274,17 @@ pub fn authenticate(stream: &mut TcpStream, key: &SigningKey, peer: &MlDsa65Did)
             id: 0,
             body,
         };
-        stream
-            .write_all(&frame.sign(key, session)?)
-            .map_err(disconnected)?;
-        let received = Frame::receive(stream, peer, session, 8192)?;
+        let mut bytes = Vec::new();
+        frame.encode(&mut bytes, PRINCIPAL_SIGNATURE_LEN)?;
+        bytes.extend(key.try_sign(&statement(session, &bytes)).map_err(invalid)?);
+        stream.write_all(&bytes).map_err(disconnected)?;
+        let mut prefix = [0; 4];
+        stream.read_exact(&mut prefix).map_err(disconnected)?;
+        let data = read(stream, prefix, PRINCIPAL_SIGNATURE_LEN, 8192)?;
+        let (bytes, signature) = data.split_at(data.len() - PRINCIPAL_SIGNATURE_LEN);
+        verify_principal_signature(peer.as_str(), &statement(session, bytes), signature)
+            .map_err(invalid)?;
+        let received = Frame::decode(bytes)?;
         if received.reply || received.kind != kind || received.id != 0 {
             return Err(Refusal);
         }
@@ -194,11 +301,20 @@ pub fn authenticate(stream: &mut TcpStream, key: &SigningKey, peer: &MlDsa65Did)
         pack(&[&remote, other, &local, &nonce])?
     };
     let session = commonfabric_core_ir::bundle::content_hash(&transcript);
-    let proof = exchange(Kind::Proof, pack(&[&remote])?, &session)?;
-    if fields::<1>(&proof)? != [local.as_slice()] {
+    // HKDF extract with the public transcript as salt. Bind key confirmation
+    // to the sender and keep it separate from both traffic keys.
+    let secret = hmac(&session, &[shared_secret]);
+    let confirm = |sender: &Key| hmac(&secret, &[b"cf-row-peer/confirm/v2\0", sender, &[1]]);
+    let proof = exchange(Kind::Proof, pack(&[&remote, &confirm(&local)])?, &session)?;
+    let [target, tag] = fields(&proof)?;
+    if target != local {
         return Err(Refusal);
     }
-    Ok(session)
+    check_tag(&confirm(&remote), tag)?;
+    Ok((
+        Traffic::new(&secret, &local),
+        Traffic::new(&secret, &remote),
+    ))
 }
 
 pub fn response(result: Outcome<Vec<u8>>) -> Outcome<Vec<u8>> {
@@ -372,4 +488,49 @@ pub fn parse_receipt(data: &[u8]) -> Outcome<SpendReceipt> {
         request_id: s.request_id,
         signature: sig.into(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hmac_matches_rfc_4231_case_one() {
+        let mut key = [0; 32];
+        key[..20].fill(0x0b);
+        assert_eq!(
+            hex::encode(hmac(&key, &[b"Hi ", b"There"])),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+    }
+
+    #[test]
+    fn a_reply_authenticates_every_byte_its_direction_and_its_place_in_the_stream() {
+        let traffic = || Traffic::new(&[1; 32], &[2; 32]);
+        let mut tx = traffic();
+        let reply = Frame {
+            kind: Kind::Stage,
+            reply: true,
+            id: 42,
+            body: vec![10],
+        };
+        let mut first = vec![];
+        let mut second = vec![];
+        tx.seal(&reply, &mut first).unwrap();
+        tx.seal(&reply, &mut second).unwrap();
+        for i in 0..first.len() {
+            let mut changed = first.clone();
+            changed[i] ^= 1;
+            assert!(traffic().verify(&changed).is_err());
+        }
+        assert!(Traffic::new(&[1; 32], &[3; 32]).verify(&first).is_err());
+        assert!(Traffic::new(&[3; 32], &[2; 32]).verify(&first).is_err());
+        assert!(traffic().verify(&second).is_err());
+        let mut rx = traffic();
+        assert_eq!(rx.verify(&first).unwrap().id, 42);
+        assert_eq!(rx.verify(&second).unwrap().id, 42);
+        assert!(rx.verify(&first).is_err());
+        tx.sequence = u64::MAX;
+        assert!(tx.seal(&reply, &mut vec![]).is_err());
+    }
 }

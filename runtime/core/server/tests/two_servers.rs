@@ -1,6 +1,6 @@
 //! The parent controls the clock and relay. Every server has its own keys,
-//! file-backed stores and executor. Only public provisioning and test commands
-//! travel over the child process control pipes.
+//! file-backed stores and executor. Private control pipes provision the pins
+//! and a fresh pair secret. Only the TCP connections carry peer traffic.
 
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
@@ -39,6 +39,7 @@ use commonfabric_core_identity::{
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::{FactoredLabel, IntegrityAtom, IntegrityPattern, Label};
 use commonfabric_core_server::{
+    auth::random_key,
     lifecycle::chain::{self, Policy},
     peers::*,
 };
@@ -308,6 +309,7 @@ fn admitted(space: &mut Space<'_>, n: u32) -> QueuedEvent {
 }
 
 struct Provider {
+    plan: commonfabric_core_verify::InstalledPlan,
     path: PathBuf,
     space: Option<Space<'static>>,
     reader: Key,
@@ -319,7 +321,10 @@ struct Provider {
 impl Provider {
     fn new(path: PathBuf, space: Key, count: u32, reader: Key, viewers: &[MlDsa65Did; 2]) -> Self {
         let mut store = Store::open(&path).unwrap();
-        store.install_plan(&plan()).unwrap();
+        let plan = plan();
+        store.install_plan(&plan).unwrap();
+        let hash = executable_hash(&plan).unwrap();
+        let plan = commonfabric_core_verify::InstalledPlan::from_executable(plan, hash).unwrap();
         store
             .set_member(Subject::Principal(PrincipalId([99; 32])), Some(Role::Owner))
             .unwrap();
@@ -364,6 +369,7 @@ impl Provider {
                 .unwrap();
         }
         Self {
+            plan,
             path,
             space: Some(Space::open(space, store, 0, |_| Ok(())).unwrap()),
             reader,
@@ -384,8 +390,7 @@ impl Provider {
         policy: &LeasePolicy,
         run: impl FnOnce(Publication<'_>) -> Outcome<T>,
     ) -> Outcome<T> {
-        let plan = plan();
-        let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+        let verified = self.plan.verified();
         let mut shape = Shape::default();
         shape.parameters.insert(PARAM, Column::Int);
         for (id, s) in [(SCORE, "points"), (GROUP, "group")] {
@@ -656,9 +661,11 @@ fn source_node(root: &Path, key: Arc<SigningKey>) {
     report("ready");
     for line in input {
         let args = line.split_whitespace().collect::<Vec<_>>();
-        if let ["accept", did] = args.as_slice() {
+        if let ["accept", did, secret] = args.as_slice() {
+            let secret = decode_secret(secret);
             let stream = listener.accept().unwrap().0;
-            let Ok((peer, rx)) = Peer::open(stream, key.clone(), did.parse().unwrap(), TIMEOUT)
+            let Ok((peer, rx)) =
+                Peer::open(stream, key.clone(), did.parse().unwrap(), &secret, TIMEOUT)
             else {
                 report("rejected");
                 continue;
@@ -666,20 +673,19 @@ fn source_node(root: &Path, key: Arc<SigningKey>) {
             peers.push(peer);
             let authority = authority.clone();
             handlers.push(thread::spawn(move || {
-                let mut dispatched = 0;
-                for incoming in rx {
-                    dispatched += 1;
-                    let authority = authority.clone();
-                    thread::spawn(move || {
-                        let _ = incoming.handle(|p, r| authority.process(p, r));
-                    });
-                }
-                dispatched
+                Incoming::serve(rx, |p, r| authority.process(p, r))
             }));
             report("connected");
             continue;
         }
-        let peer = &peers[0];
+        // An independent session for the same principal lets a notification
+        // overtake an in-flight message without reordering a TCP stream.
+        let peer = if args.last() == Some(&"alternate") {
+            assert_eq!(peers[1].remote(), peers[0].remote());
+            &peers[1]
+        } else {
+            &peers[0]
+        };
         let source = || authority.sources.lock().unwrap()[&SOURCE].clone();
         match args.as_slice() {
             ["dispatched"] => report(handlers.pop().unwrap().join().unwrap()),
@@ -700,12 +706,12 @@ fn source_node(root: &Path, key: Arc<SigningKey>) {
                 }
                 report("ready");
             }
-            ["push", n] => {
+            ["push", n] | ["push", n, "alternate"] => {
                 pending = Some(source().lock().unwrap().update(peer, n.parse().unwrap()));
                 report("sent")
             }
             ["ack"] => report(format!("{:?}", pending.take().unwrap().acknowledged())),
-            ["revoke", what] => {
+            ["revoke", what] | ["revoke", what, "alternate"] => {
                 let (pos, ack) = source().lock().unwrap().revoke(peer, *what == "member");
                 if *what != "drop" {
                     ack.acknowledged().unwrap();
@@ -969,6 +975,12 @@ impl Consumer {
     }
 }
 
+fn decode_secret(secret: &str) -> Key {
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(secret, &mut bytes).unwrap();
+    bytes
+}
+
 fn client_node(root: &Path, key: Arc<SigningKey>) {
     let viewers = [
         SigningKey::generate().unwrap(),
@@ -982,9 +994,22 @@ fn client_node(root: &Path, key: Arc<SigningKey>) {
     ));
     let mut input = commands();
     let Some(connect) = input.next() else { return };
-    let (endpoint, remote) = connect.split_once(' ').unwrap();
-    let stream = TcpStream::connect(endpoint).unwrap();
-    let Ok((peer, rx)) = Peer::open(stream, key, remote.parse().unwrap(), TIMEOUT) else {
+    let open = |line: &str| {
+        let [_, endpoint, remote, secret]: [&str; 4] = line
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let stream = TcpStream::connect(endpoint).unwrap();
+        Peer::open(
+            stream,
+            key.clone(),
+            remote.parse().unwrap(),
+            &decode_secret(secret),
+            TIMEOUT,
+        )
+    };
+    let Ok((peer, rx)) = open(&connect) else {
         report("rejected");
         return;
     };
@@ -1010,12 +1035,16 @@ fn client_node(root: &Path, key: Arc<SigningKey>) {
         epoch: AtomicU64::new(0),
         viewers,
     });
-    let receiver = client.clone();
-    thread::spawn(move || {
-        for call in rx {
-            let _ = call.handle(|peer, r| receiver.receive(peer, r));
-        }
-    });
+    let listen = |rx: std::sync::mpsc::Receiver<Incoming>| {
+        let receiver = client.clone();
+        thread::spawn(move || {
+            for call in rx {
+                let _ = call.handle(|peer, r| receiver.receive(peer, r));
+            }
+        });
+    };
+    listen(rx);
+    let mut links = vec![];
     let path = root.join("local");
     let peer = &client.peer;
     let mut session = None;
@@ -1026,6 +1055,13 @@ fn client_node(root: &Path, key: Arc<SigningKey>) {
     for line in input {
         let args = line.split_whitespace().collect::<Vec<_>>();
         match args.as_slice() {
+            ["connect", ..] => {
+                let (link, incoming) = open(&line).unwrap();
+                assert_eq!(link.remote(), peer.remote());
+                links.push(link);
+                listen(incoming);
+                report("connected");
+            }
             ["read", mode] => {
                 let space = if *mode == "missing" { [88; 32] } else { SOURCE };
                 let q = client.query(mode, space);
@@ -1146,6 +1182,12 @@ fn client_node(root: &Path, key: Arc<SigningKey>) {
                 batch = (1..=20).map(|i| client.query("ok", [i; 32])).collect();
                 report("ready")
             }
+            ["read-prepared"] => {
+                report(format!(
+                    "{:?}",
+                    peer.read(query.as_ref().unwrap()).map(|i| i.rows.len())
+                ));
+            }
             ["measure"] => {
                 let start = Instant::now();
                 let image = peer.read(query.as_ref().unwrap()).unwrap();
@@ -1264,8 +1306,12 @@ fn connect(source: &mut Node, reader: &mut Node, authorized: bool) -> Proxy {
     } else {
         &reader.info[1]
     };
-    source.send(&format!("accept {expected}"));
-    reader.send(&format!("{} {}", proxy.address, source.info[0]));
+    let secret = hex::encode(random_key().unwrap().to_bytes());
+    source.send(&format!("accept {expected} {secret}"));
+    reader.send(&format!(
+        "connect {} {} {secret}",
+        proxy.address, source.info[0]
+    ));
     let status = if authorized { "connected" } else { "rejected" };
     assert_eq!(source.recv(), status);
     assert_eq!(reader.recv(), status);
@@ -1320,10 +1366,11 @@ fn a_lost_delta_suspends_reads_until_change_index_repair() {
     let Pair {
         mut source,
         mut reader,
-        proxy,
+        ..
     } = Pair::subscribed();
-    let lost = proxy.next(Kind::Push, false, Action::Drop);
-    source.expect("push 22", "sent");
+    let second = connect(&mut source, &mut reader, true);
+    let lost = second.next(Kind::Push, false, Action::Drop);
+    source.expect("push 22 alternate", "sent");
     lost.reached();
     source.expect("push 23", "sent");
     source.expect("ack", "Err(Unavailable(Gap))");
@@ -1345,7 +1392,9 @@ fn an_acknowledged_revocation_discards_the_in_flight_push_and_parked_read() {
     source.expect("push 22", "sent");
     held.reached();
     reader.expect("resume", "Ok(22) 2");
-    source.call("revoke grant");
+    let second = connect(&mut source, &mut reader, true);
+    second.reset(50);
+    source.call("revoke grant alternate");
     reader.expect("read", "Err(Unavailable(Lease)) 0");
     held.release();
     source.expect("ack", "Err(Unavailable(Lease))");
@@ -1362,9 +1411,11 @@ fn a_delayed_lease_reply_cannot_reinstall_rows_after_revocation() {
     } = Pair::subscribed();
     proxy.reset(50);
     let held = proxy.next(Kind::Subscribe, true, Action::Hold);
+    let second = connect(&mut source, &mut reader, true);
+    second.reset(50);
     reader.send("subscribe ok");
     held.reached();
-    source.call("revoke grant");
+    source.call("revoke grant alternate");
     held.release();
     assert_eq!(reader.recv(), "Err(Unavailable(Obsolete))");
     reader.expect("read", "Err(Unavailable(Lease)) 0");
@@ -1415,9 +1466,11 @@ fn t_xspace_9_revoke_before_confirmation_leaves_no_local_batch() {
     } = Pair::subscribed();
     proxy.reset(20);
     let held = proxy.next(Kind::Fence, false, Action::Hold);
+    let second = connect(&mut source, &mut reader, true);
+    second.reset(20);
     reader.send("commit");
     held.reached();
-    source.call("revoke grant");
+    source.call("revoke grant alternate");
     held.release();
     assert_eq!(reader.recv(), "refused");
     reader.expect("basis", "none");
@@ -1432,9 +1485,11 @@ fn t_xspace_9_confirm_before_revocation_records_the_earlier_basis() {
     } = Pair::subscribed();
     proxy.reset(20);
     let held = proxy.next(Kind::Fence, true, Action::Hold);
+    let second = connect(&mut source, &mut reader, true);
+    second.reset(20);
     reader.send("commit");
     held.reached();
-    let revocation: u64 = source.call("revoke grant").parse().unwrap();
+    let revocation: u64 = source.call("revoke grant alternate").parse().unwrap();
     held.release();
     assert_eq!(reader.recv(), "committed");
     let position: u64 = reader.call("basis").parse().unwrap();
@@ -1561,8 +1616,62 @@ fn four_processes_reject_an_unpinned_server_a_foreign_grantee_and_wrong_resource
 }
 
 #[test]
+fn a_verified_viewer_proof_does_not_outlive_membership() {
+    let Pair {
+        mut source,
+        mut reader,
+        ..
+    } = Pair::subscribed();
+    reader.expect("prepare", "ready");
+    reader.expect("read-prepared", "Ok(2)");
+    source.call("revoke member");
+    reader.expect("read-prepared", "Err(Refusal)");
+}
+
+#[test]
+fn a_missing_frame_closes_the_stream_before_the_next_push() {
+    let Pair {
+        mut source,
+        mut reader,
+        proxy,
+    } = Pair::subscribed();
+    let lost = proxy.next(Kind::Push, false, Action::Drop);
+    source.expect("push 22", "sent");
+    lost.reached();
+    source.expect("push 23", "sent");
+    source.expect("ack", "Err(Unavailable(Unreachable))");
+    reader.expect("read", "Ok(22) 2");
+}
+
+#[test]
+fn pinned_peers_reject_mismatched_secrets_before_dispatch() {
+    let mut source = Node::spawn("source");
+    let mut reader = Node::spawn("consumer");
+    source.expect(&reader.info[1..].join(" "), "ready");
+    let proxy = Proxy::new(source.info[1].parse().unwrap());
+    source.send(&format!(
+        "accept {} {}",
+        reader.info[0],
+        hex::encode(random_key().unwrap().to_bytes())
+    ));
+    reader.send(&format!(
+        "connect {} {} {}",
+        proxy.address,
+        source.info[0],
+        hex::encode(random_key().unwrap().to_bytes())
+    ));
+    assert_eq!(source.recv(), "rejected");
+    assert_eq!(reader.recv(), "rejected");
+    assert_eq!(proxy.stats().bytes, 0);
+}
+
+#[test]
 fn tampering_and_replaying_signed_frames_close_the_connection() {
-    for (action, dispatched) in [(Action::Tamper, "1"), (Action::Replay, "2")] {
+    for (action, dispatched) in [
+        (Action::Tamper, "1"),
+        (Action::Truncate, "1"),
+        (Action::Replay, "2"),
+    ] {
         let Pair {
             mut source,
             mut reader,
@@ -1629,7 +1738,9 @@ fn m10_6_measures_pushdown_and_one_wave_of_twenty_remote_spaces() {
         let mut peak = 0;
         for _ in 0..repetitions {
             proxy.reset(rtt);
-            elapsed.push(reader.call("fanout").parse().unwrap());
+            let us = reader.call("fanout").parse::<u64>().unwrap();
+            assert!(us >= rtt * 1000);
+            elapsed.push(us);
             let stats = proxy.stats();
             assert_eq!((stats.requests, stats.replies, stats.waves), (20, 20, 1));
             assert_eq!(stats.bytes, 20 * bytes.unwrap());
