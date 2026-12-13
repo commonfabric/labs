@@ -156,8 +156,8 @@ export interface BrowsingStarterOptions {
 
   /**
    * Whether the job's agent was given anything beyond those words and text
-   * fixed by the harness: instructions, context, attachments, inputs, or the
-   * transcript of an earlier run.
+   * fixed by the harness: instructions, context, attachments, inputs, a
+   * result schema, a preloaded skill, or the transcript of an earlier run.
    */
   givenMore: boolean;
 }

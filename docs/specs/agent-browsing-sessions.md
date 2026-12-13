@@ -1290,8 +1290,8 @@ policy admit that label.
     consent covers, and text fixed by the harness, R-prompt covers the task
     text, whether the person wrote it or the starter reworded it. The starter
     has then called no tool, and was given no `instructions`, `context`,
-    attachment, image, input, result schema, earlier transcript, or message
-    without an intent.
+    attachment, image, input, result schema, preloaded skill, earlier
+    transcript, or message without an intent.
   - Otherwise the start is also a need to the task, which the starter states
     and supplies, and R-need releases it with a basis: what the starter holds
     has no caveat, or the consent checker judged the task text and the needs

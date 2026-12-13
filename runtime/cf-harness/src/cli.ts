@@ -3918,11 +3918,11 @@ export const runCfHarnessCli = async (
       : new BrowsingStarter({
         sessions: access.sessions,
         words: words.prompt,
-        // A result schema is the caller's text, and a continued run holds
-        // what it was given and read.
+        // A result schema is the caller's text, a preloaded skill its
+        // author's, and a continued run holds what it was given and read.
         givenMore: parsed.systemPrompt !== undefined ||
           quotedContext !== undefined || parsed.imageAttachments.length > 0 ||
-          parsed.inputCells.length > 0 ||
+          parsed.inputCells.length > 0 || parsed.skillNames.length > 0 ||
           parsed.structuredResult !== undefined ||
           parsed.continueRun !== undefined,
       });
