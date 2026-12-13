@@ -66,7 +66,7 @@ use crate::{
 };
 
 #[path = "session/socket.rs"]
-mod socket;
+pub(crate) mod socket;
 
 const WRITE_DEADLINE: Duration = Duration::from_secs(10);
 const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -465,6 +465,7 @@ pub struct HttpConfig {
 }
 
 enum Routes {
+    Directory(Arc<Mutex<crate::directory::Directory>>),
     Single(Endpoint),
     Multi {
         pool: Arc<SpaceRuntime<Browser>>,
@@ -812,6 +813,25 @@ pub async fn serve_multi_with_compiler(
     if !static_dir.is_dir() {
         return Err("The static asset root must be a directory".into());
     }
+    // An empty registration set selects the signed directory deployment.
+    // The operator file contains creator limits and plan files only.
+    if config.spaces.is_empty() && config.home_plan_hash.is_none() {
+        let mut policy: crate::directory::CreationPolicy =
+            serde_json::from_slice(&fs::read(config.plans_dir.join("creation.json"))?)?;
+        for path in &mut policy.plans {
+            *path = config.plans_dir.join(&*path);
+        }
+        return serve_directory(
+            listener,
+            static_dir,
+            auth,
+            config.plans_dir.join("spaces"),
+            policy,
+            compile,
+            shutdown,
+        )
+        .await;
+    }
     use crate::config::{Link, RootLink};
     let mut config = config;
     let (publisher, remote) = match config.home_link.take() {
@@ -827,6 +847,38 @@ pub async fn serve_multi_with_compiler(
     }
     let routes = Routes::Multi { pool, plans };
     listen(listener, static_dir, auth, routes, None, compile, shutdown).await
+}
+
+/// Serves a deployment whose only space publication path is signed create.
+pub async fn serve_directory(
+    listener: TcpListener,
+    static_dir: PathBuf,
+    auth: Auth,
+    data: PathBuf,
+    policy: crate::directory::CreationPolicy,
+    compile: CompileConfig,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> HostResult<()> {
+    let public = static_dir.canonicalize()?;
+    if !public.is_dir()
+        || (auth.development_enabled() && !listener.local_addr()?.ip().is_loopback())
+    {
+        return Err("Invalid directory deployment".into());
+    }
+    let auth = auth.provision(&public)?;
+    if auth.deployment.is_none() {
+        return Err("Signed deployment sessions required".into());
+    }
+    fs::create_dir_all(&data)?;
+    let data = data.canonicalize()?;
+    if data.starts_with(&public) || public.starts_with(&data) {
+        return Err("Space files must be private".into());
+    }
+    let directory =
+        tokio::task::spawn_blocking(move || crate::directory::Directory::open(&data, policy))
+            .await??;
+    let routes = Routes::Directory(Arc::new(Mutex::new(directory)));
+    listen(listener, public, auth, routes, None, compile, shutdown).await
 }
 
 async fn listen(
@@ -871,6 +923,9 @@ async fn listen(
         .route("/ws", get(websocket));
     let router = match routes {
         Routes::Single(_) => scoped,
+        Routes::Directory(_) => Router::new()
+            .route("/ws", get(websocket))
+            .route("/health", get(socket::alive)),
         Routes::Multi { .. } => Router::new()
             .nest("/spaces/{space}", scoped)
             .route("/ws", get(websocket))
@@ -1001,6 +1056,14 @@ impl HttpState {
     ) -> HostResult<T> {
         match &self.routes {
             Routes::Single(_) => Ok(tokio::task::spawn_blocking(run).await?),
+            Routes::Directory(_) => {
+                let permit = self.lookups.clone().acquire_owned().await?;
+                Ok(tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    run()
+                })
+                .await?)
+            }
             Routes::Multi { pool, .. } => {
                 let permit = self.lookups.clone().acquire_owned().await?;
                 pool.lookup(move || {
@@ -1015,6 +1078,7 @@ impl HttpState {
     fn target(&self, path: &Route) -> Result<Option<SpaceId>, StatusCode> {
         match &self.routes {
             Routes::Single(_) => Ok(None),
+            Routes::Directory(_) => Err(StatusCode::NOT_FOUND),
             Routes::Multi { pool, .. } => path
                 .get("space")
                 .and_then(|s| crate::auth::decode_hex(s))
@@ -1981,6 +2045,7 @@ async fn plan(State(state): State<Arc<HttpState>>, Path(file): Path<String>) -> 
     };
     let plans = match &state.routes {
         Routes::Single(endpoint) => endpoint.plans.clone(),
+        Routes::Directory(_) => return StatusCode::NOT_FOUND.into_response(),
         Routes::Multi { plans, .. } => {
             if !plans.hashes.contains_key(&hash)
                 && !plans.imports.lock().is_ok_and(|m| m.contains_key(&hash))

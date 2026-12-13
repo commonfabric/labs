@@ -225,10 +225,7 @@ export function encodeMessage(message: RowMessage): Bytes {
       writer.u32(message.subId);
       writer.u32(positive(message.requestId));
       if (message.reason === "refused" && message.code === "not-found") {
-        if (message.subId !== 0) {
-          throw new TypeError("Invalid subscription refusal");
-        }
-        writer.u8(2);
+        writer.u8(message.subId === 0 ? 2 : 3);
         break;
       }
       if (message.reason !== "busy" && message.reason !== "refused") {
@@ -257,7 +254,7 @@ export function encodeMessage(message: RowMessage): Bytes {
     ]]);
   }
   const generation = message.kind === "frame"
-    ? message.deltas[0]?.positions.generation
+    ? message.deltas[0]?.positions.generation ?? message.generation
     : message.kind === "first" || message.kind === "subscribe"
     ? message.positions?.generation
     : undefined;
@@ -281,6 +278,20 @@ export function encodeMessage(message: RowMessage): Bytes {
       extensions.push([4, field.finish()]);
     }
   }
+  if (message.kind === "frame" && message.refusals?.length) {
+    const field = new FrameWriter("payload");
+    const ids = message.deltas.map((d) => d.subId);
+    if (message.refusals.length > 65536) {
+      throw new TypeError("Too many refusals");
+    }
+    for (const denial of message.refusals) {
+      ids.push(denial.subId);
+      field.u32(denial.subId);
+      field.u32(positive(denial.requestId));
+    }
+    distinct(ids);
+    extensions.push([5, field.finish()]);
+  }
   return writer.finishMessage(extensions);
 }
 
@@ -303,6 +314,8 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
     message.kind === "first" || message.kind === "frame" ||
     message.kind === "subscribe"
   ) {
+    const refusals: { subId: number; requestId: number; code: "not-found" }[] =
+      [];
     let generation: bigint | undefined;
     let once: boolean | undefined;
     let projection: number[] | undefined;
@@ -319,6 +332,22 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
           projection = distinct(field.list(() => field.u32()));
         }
         return field.end();
+      }
+      if (message.kind === "frame" && tag === 5) {
+        if (
+          refusals.length || !value.length || value.length % 8 ||
+          value.length > 65536 * 8
+        ) throw new TypeError("Invalid subscription refusals");
+        const field = new FrameReader(value, "payload");
+        for (let i = 0; i < value.length; i += 8) {
+          refusals.push({
+            subId: field.u32(),
+            requestId: positive(field.u32()),
+            code: "not-found",
+          });
+        }
+        distinct([...message.deltas, ...refusals].map((d) => d.subId));
+        return;
       }
       if (tag !== 2) return;
       if (generation !== undefined || value.length !== 8) {
@@ -339,10 +368,17 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
         ...(projection ? { projection } : {}),
       };
     }
+    if (
+      message.kind === "frame" && refusals.length && generation === undefined
+    ) {
+      return { ...message, refusals };
+    }
     if (generation !== undefined) {
       if (message.kind === "frame") {
         return {
           ...message,
+          ...(refusals.length ? { refusals } : {}),
+          ...(message.deltas.length ? {} : { generation }),
           deltas: message.deltas.map((d) => ({
             ...d,
             positions: { ...d.positions, generation },
@@ -534,7 +570,7 @@ function readMessage(
       const subId = read.u32();
       const requestId = positive(read.u32());
       const reason = read.u8();
-      if (reason === 2 && subId === 0) {
+      if ((reason === 2 && subId === 0) || (reason === 3 && subId !== 0)) {
         return {
           kind: "refusal",
           seq,
@@ -692,22 +728,26 @@ export async function outcomeQuery(
 }
 
 /** Writes the correlation ID followed by the required fields in tag order. */
-function queryFields(w: FrameWriter, requestId: number, fields: Bytes[]) {
+export function queryFields(
+  w: FrameWriter,
+  requestId: number,
+  fields: Bytes[],
+) {
   const id = new FrameWriter("payload");
   id.u32(positive(requestId));
   return w.finishMessage([id.finish(), ...fields].map((b, i) => [i + 1, b]));
 }
 
 /** Checks every known field once, including fields after unknown extensions. */
-function readQueryFields(r: FrameReader, count: number) {
+export function readQueryFields(r: FrameReader, count: number) {
   const fields = new Map<number, Bytes>();
   r.endMessage((tag, bytes) => {
     if (tag < 1 || tag > count) return;
-    if (fields.has(tag)) throw new TypeError("Duplicate outcome field");
+    if (fields.has(tag)) throw new TypeError("Duplicate required field");
     fields.set(tag, bytes);
   });
   if (fields.size !== count || fields.get(1)?.length !== 4) {
-    throw new TypeError("Invalid outcome fields");
+    throw new TypeError("Invalid required fields");
   }
   const requestId = positive(new FrameReader(fields.get(1)!, "payload").u32());
   return { requestId, fields };

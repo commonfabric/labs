@@ -29,6 +29,8 @@ mod plan;
 pub mod resolve;
 #[cfg(feature = "tooling")]
 pub mod session;
+#[cfg(feature = "tooling")]
+pub mod space;
 mod wire;
 
 pub use browser::outcome;

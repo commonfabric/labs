@@ -1,0 +1,189 @@
+//! The space journal owns retry decisions. A write-ahead cursor lets the
+//! read-only CALL-18 index catch up if the writer stops after settlement.
+
+use super::create::{Live, replace};
+use crate::{
+    HostResult,
+    auth::hex,
+    exec_core::Retry,
+    lifecycle::now,
+    plans::ReviewCrypto,
+    protocol::{Disposition, EventMessage, Outcome, ReasonClass, SettledState, call},
+    queue::rejected,
+};
+use commonfabric_core_abi::space::{decode_evidence, space_verb};
+use commonfabric_core_exec::space_instance::{PrincipalId, Session};
+use commonfabric_core_ir::bundle::content_hash;
+use serde::{Deserialize, Serialize};
+use std::{fs, path::Path};
+
+#[derive(Serialize, Deserialize)]
+struct Pending {
+    journal_len: u64,
+    principal: [u8; 32],
+    event: Vec<u8>,
+    handler: u32,
+    arguments: Vec<u8>,
+    target: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+struct Cursor {
+    position: u64,
+    pending: Option<Pending>,
+}
+
+fn name(key: Retry) -> String {
+    format!(
+        "receipt-{}",
+        hex(&content_hash(
+            &[key.principal, key.target, key.event].concat()
+        ))
+    )
+}
+
+fn save(path: &Path, position: u64, pending: Option<Pending>) -> HostResult<()> {
+    replace(
+        &path.join("cursor"),
+        &serde_json::to_vec(&Cursor { position, pending })?,
+    )
+}
+
+fn index(path: &Path, key: Retry, receipt: &call::Outcome) -> HostResult<()> {
+    let bytes = call::Response::Settled(receipt.clone())
+        .encode()
+        .ok_or("Invalid space receipt")?;
+    replace(&path.join(name(key)), &bytes)
+}
+
+impl Live {
+    pub(super) fn recover(&mut self, path: &Path) -> HostResult<()> {
+        let cursor: Cursor = match fs::read(path.join("cursor")) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        self.position = cursor.position;
+        let Some(p) = cursor.pending else {
+            return Ok(());
+        };
+        // SpaceInstance::open truncates torn appends. The single writer
+        // cannot have appended anything else after this cursor.
+        let length = fs::metadata(&self.journal)?.len();
+        if length < p.journal_len {
+            return Err("Space journal regressed".into());
+        }
+        if length > p.journal_len {
+            let key = Retry::new(p.principal, p.target, &p.event);
+            if self.core.role(PrincipalId(p.principal)).is_none() {
+                // A successful leave or self-revocation removed the actor.
+                // Only the actor can read the receipt after a later grant.
+                self.position += 1;
+                replace(
+                    &path.join(format!("deferred-{}", name(key))),
+                    &serde_json::to_vec(&p)?,
+                )?;
+            } else {
+                let receipt = self.replay(&p)?;
+                self.advance(&receipt);
+                index(path, key, &receipt)?;
+            }
+        }
+        save(path, self.position, None)
+    }
+
+    /// A completed append guarantees an existing core receipt. Redelivery
+    /// checks the live role and returns that receipt before checking evidence.
+    fn replay(&mut self, p: &Pending) -> HostResult<call::Outcome> {
+        let verb = space_verb(p.handler, &p.arguments).ok_or("Invalid pending verb")?;
+        let session = Session {
+            principal: PrincipalId(p.principal),
+            session_signing_key: [0; 32],
+            acts_for: true,
+        };
+        Ok(self
+            .core
+            .invoke(&ReviewCrypto, session, &p.event, verb, None, 0)?)
+    }
+
+    fn advance(&mut self, receipt: &call::Outcome) {
+        if let Disposition::Committed { positions, .. } = receipt.disposition {
+            self.position = self.position.max(positions.space);
+        }
+    }
+
+    pub(super) fn settle(
+        &mut self,
+        path: &Path,
+        session: Session,
+        m: &EventMessage,
+    ) -> HostResult<Outcome> {
+        if m.plan.is_some_and(|hash| hash != super::views::plan().0)
+            || m.owning_row.is_some()
+            || !m.dependencies.is_empty()
+            || m.client_event_id.len() < 16
+            || !matches!(m.session_values.as_slice(), [] | [0, 0, 0, 0])
+        {
+            return Ok(rejected(ReasonClass::Invalid));
+        }
+        let Some(target) = m.outcome_target() else {
+            return Ok(rejected(ReasonClass::Invalid));
+        };
+        let evidence = m.evidence.as_deref().and_then(decode_evidence);
+        let Some(verb) = space_verb(m.handler, &m.arguments) else {
+            return super::review::unavailable(path, &self.core, session, m, evidence.as_ref());
+        };
+        let pending = Pending {
+            journal_len: fs::metadata(&self.journal)?.len(),
+            principal: session.principal.0,
+            event: m.client_event_id.clone(),
+            handler: m.handler,
+            arguments: m.arguments.clone(),
+            target,
+        };
+        save(path, self.position, Some(pending))?;
+        let receipt = self.core.invoke(
+            &ReviewCrypto,
+            session,
+            &m.client_event_id,
+            verb,
+            evidence.as_ref(),
+            now() as i64,
+        )?;
+        self.advance(&receipt);
+        if !self.core.deleted() {
+            let key = Retry::new(session.principal.0, target, &m.client_event_id);
+            index(path, key, &receipt)?;
+        }
+        save(path, self.position, None)?;
+        Ok(Outcome::Receipt(Box::new(receipt)))
+    }
+
+    pub(super) fn lookup(&mut self, path: &Path, key: Retry) -> HostResult<SettledState> {
+        let receipt = match fs::read(path.join(name(key))) {
+            Ok(bytes) => {
+                let Some(call::Response::Settled(receipt)) =
+                    call::Response::decode(Some(key.event.to_vec()), &bytes)
+                else {
+                    return Err("Invalid saved receipt".into());
+                };
+                receipt
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let file = path.join(format!("deferred-{}", name(key)));
+                if !file.try_exists()? {
+                    return Ok(SettledState::NotRecorded {
+                        trimmed_before_ms: 0,
+                    });
+                }
+                let p: Pending = serde_json::from_slice(&fs::read(&file)?)?;
+                let receipt = self.replay(&p)?;
+                index(path, key, &receipt)?;
+                fs::remove_file(file)?;
+                receipt
+            }
+            Err(e) => return Err(e.into()),
+        };
+        Ok(SettledState::Found(receipt))
+    }
+}
