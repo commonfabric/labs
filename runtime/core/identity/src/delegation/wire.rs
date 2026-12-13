@@ -26,7 +26,7 @@ fn list<T>(out: &mut Vec<u8>, values: Option<&[T]>, write: impl Fn(&mut Vec<u8>,
 }
 
 impl<T> Covered<T> {
-    fn items(&self) -> Option<&[T]> {
+    pub(super) fn items(&self) -> Option<&[T]> {
         match self {
             Self::All => None,
             Self::Only(items) => Some(items),
@@ -106,19 +106,53 @@ fn signed(mut bytes: Vec<u8>, proof: &[u8]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-impl Delegation {
-    pub fn signing_bytes(&self) -> Result<Vec<u8>> {
-        if self
-            .expires
-            .map_or_else(|| !self.is_control(), |end| end <= self.not_before)
+/// Distinct decoders keep a read grant out of the acting chain.
+pub trait WireKind: Copy {
+    fn tag(self) -> u8;
+    fn decode_tag(tag: u8) -> Result<Self>;
+}
+
+impl WireKind for Kind {
+    fn tag(self) -> u8 {
+        self as u8
+    }
+
+    fn decode_tag(tag: u8) -> Result<Self> {
+        match tag {
+            0 => Ok(Self::Represents),
+            1 => Ok(Self::ActsFor),
+            _ => Err(Invalid),
+        }
+    }
+}
+
+impl WireKind for ReadsFor {
+    fn tag(self) -> u8 {
+        2
+    }
+
+    fn decode_tag(tag: u8) -> Result<Self> {
+        (tag == Self.tag()).then_some(Self).ok_or(Invalid)
+    }
+}
+
+impl<K: WireKind> SignedDelegation<K> {
+    fn validate(&self) -> Result<()> {
+        if !self.holds_at(self.not_before)
+            || (self.kind.tag() == ReadsFor.tag() && self.scope.role != Role::Reader)
         {
             return Err(Invalid);
         }
+        Ok(())
+    }
+
+    pub fn signing_bytes(&self) -> Result<Vec<u8>> {
+        self.validate()?;
         let mut out = DELEGATION.to_vec();
         out.extend(self.id);
         out.extend(self.issuer.as_str().as_bytes());
         out.extend(self.delegate.as_str().as_bytes());
-        out.push(self.kind as u8);
+        out.push(self.kind.tag());
         let scope = self.scope.encode()?;
         out.extend((scope.len() as u32).to_le_bytes());
         out.extend(scope);
@@ -143,11 +177,7 @@ impl Delegation {
             id: r.fixed()?,
             issuer: r.did()?,
             delegate: r.did()?,
-            kind: if r.flag()? {
-                Kind::ActsFor
-            } else {
-                Kind::Represents
-            },
+            kind: K::decode_tag(r.byte()?)?,
             scope: {
                 let n = u32::from_le_bytes(r.fixed()?) as usize;
                 Scope::decode(r.take(n)?)?
@@ -160,9 +190,7 @@ impl Delegation {
             },
             signature: r.proof()?,
         };
-        if !link.holds_at(link.not_before) {
-            return Err(Invalid);
-        }
+        link.validate()?;
         Ok(link)
     }
 }

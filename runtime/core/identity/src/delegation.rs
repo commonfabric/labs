@@ -25,6 +25,10 @@ pub enum Kind {
     ActsFor = 1,
 }
 
+/// A single read grant presented beside the session chain (IDENT-24).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReadsFor;
+
 /// Wire codes in SPACE-10 order.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 #[repr(u8)]
@@ -93,23 +97,31 @@ pub fn scope_within(child: &Scope, parent: &Scope) -> bool {
         })
 }
 
-/// RULING-PENDING(IDENT-5) The proof covers every field above it.
+/// A link in the chain that establishes the session principal.
+pub type Delegation = SignedDelegation<Kind>;
+
+/// A person's grant to the profile that acts on the session.
+pub type ReadDelegation = SignedDelegation<ReadsFor>;
+
+/// RULING-PENDING(IDENT-5) The issuer signs every field preceding the proof.
 #[derive(Clone, Eq, PartialEq)]
-pub struct Delegation {
+pub struct SignedDelegation<K> {
     pub id: DelegationId,
     pub issuer: MlDsa65Did,
     pub delegate: MlDsa65Did,
-    pub kind: Kind,
+    pub kind: K,
     pub scope: Scope,
     pub not_before: u64,
     pub expires: Option<u64>,
     pub signature: Vec<u8>,
 }
 
-impl Delegation {
+impl<K: wire::WireKind> SignedDelegation<K> {
     /// RULING-PENDING(IDENT-11) Only this exact shape is perpetual.
     pub fn is_control(&self) -> bool {
-        self.kind == Kind::Represents && self.scope == Scope::ALL && self.expires.is_none()
+        self.kind.tag() == Kind::Represents as u8
+            && self.scope == Scope::ALL
+            && self.expires.is_none()
     }
 
     /// Checks the expected profile as well as the signed statement.
@@ -133,7 +145,7 @@ impl Delegation {
     pub fn issue(
         key: &SigningKey,
         delegate: MlDsa65Did,
-        kind: Kind,
+        kind: K,
         scope: Scope,
         not_before: u64,
         expires: Option<u64>,
@@ -182,9 +194,12 @@ pub struct Revocation {
 }
 
 impl Revocation {
-    /// A representative supplies its chain separately when recording the proof.
+    /// Signs the record with the issuer's key (IDENT-7).
     #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
     pub fn sign(key: &SigningKey, issuer: MlDsa65Did, target: Target) -> Result<Self> {
+        if key.did() != &issuer {
+            return Err(Invalid);
+        }
         let mut statement = Self {
             issuer,
             target,
@@ -207,11 +222,11 @@ impl Revocation {
         if authority.acts_for || authority.principal != self.issuer {
             return Err(Invalid);
         }
-        verify_principal_signature(signer.as_str(), &self.signing_bytes(), &self.signature)?;
+        verify_principal_signature(self.issuer.as_str(), &self.signing_bytes(), &self.signature)?;
         Ok(())
     }
 
-    pub fn revokes(&self, link: &Delegation) -> bool {
+    pub fn revokes<K>(&self, link: &SignedDelegation<K>) -> bool {
         self.issuer == link.issuer
             && match &self.target {
                 Target::Id(id) => *id == link.id,
@@ -228,6 +243,63 @@ pub struct Authority {
     pub acts_for: bool,
     pub scope: Scope,
     pub expires: Option<u64>,
+}
+
+/// Additional access for reads only. Rows keep the person's label (IDENT-24).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReadAuthority {
+    pub reads_for_principal: MlDsa65Did,
+    /// Read limits shared by the session and the grant.
+    pub scope: Scope,
+    /// Exclusive end of the shorter lifetime, in Unix milliseconds.
+    pub expires: u64,
+}
+
+impl Authority {
+    /// Verifies the one-link grant against the live session principal.
+    /// The caller checks the person's own access and retains the row label.
+    pub fn verify_reads_for(
+        &self,
+        grant: &ReadDelegation,
+        time: u64,
+        revoked: impl FnOnce(&ReadDelegation) -> bool,
+    ) -> Result<ReadAuthority> {
+        if grant.delegate != self.principal || self.expires.is_some_and(|end| time >= end) {
+            return Err(Invalid);
+        }
+        grant.verify(time)?;
+        if revoked(grant) {
+            return Err(Invalid);
+        }
+        let expires = grant.expires.ok_or(Invalid)?;
+        Ok(ReadAuthority {
+            reads_for_principal: grant.issuer.clone(),
+            scope: Scope {
+                spaces: match intersect(self.scope.spaces.items(), grant.scope.spaces.items()) {
+                    Some(spaces) => Covered::Only(spaces),
+                    None => Covered::All,
+                },
+                role: self.scope.role.min(Role::Reader),
+                reads: intersect(self.scope.reads.as_deref(), grant.scope.reads.as_deref()),
+                verbs: Covered::Only(vec![]),
+                further: false,
+            },
+            expires: self.expires.map_or(expires, |end| end.min(expires)),
+        })
+    }
+}
+
+/// Intersects canonical sets, where an absent list covers every value.
+fn intersect<T: Ord + Clone>(a: Option<&[T]>, b: Option<&[T]>) -> Option<Vec<T>> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(
+            a.iter()
+                .filter(|x| b.binary_search(x).is_ok())
+                .cloned()
+                .collect(),
+        ),
+        (set, None) | (None, set) => set.map(<[T]>::to_vec),
+    }
 }
 
 /// RULING-PENDING(IDENT-4) RULING-PENDING(IDENT-7) RULING-PENDING(IDENT-20)
@@ -250,8 +322,9 @@ pub fn verify_chain(
     let mut scope = &Scope::ALL;
     let mut expires = None;
     let mut expected = issuer;
-    for link in links {
-        if &link.issuer != expected
+    for (index, link) in links.iter().enumerate() {
+        if (index != 0 && link.is_control())
+            || &link.issuer != expected
             || !scope.further
             || !scope_within(&link.scope, scope)
             || expires.is_some_and(|end| link.expires.is_none_or(|e| e > end))

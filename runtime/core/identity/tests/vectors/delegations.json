@@ -452,7 +452,7 @@
         "device"
       ],
       "signer": 1,
-      "actor": 0,
+      "actor": null,
       "record": "represented"
     },
     {

@@ -7,6 +7,9 @@ import { describe, it } from "@commonfabric/test-support/test";
 import vectors from "../../../core/identity/tests/vectors/delegations.json" with {
   type: "json",
 };
+import extra from "../../../core/identity/tests/vectors/reads-for.json" with {
+  type: "json",
+};
 import {
   createProfile,
   decodeDelegation,
@@ -20,17 +23,30 @@ import {
   issueDelegation,
   PRINCIPAL_SIGNATURE_LENGTH,
   revokes,
+  type Role,
+  scopeWithin,
   SigningKey,
   signRevocation,
   verifyChain,
   verifyControl,
   verifyDelegation,
+  verifyReadsFor,
   verifyRevocation,
 } from "./mod.ts";
+
+const links = {
+  ...vectors.links,
+  ...Object.fromEntries(
+    Object.entries(extra.links).map(([name, link]) => [name, link.bytes]),
+  ),
+};
+const records = { ...vectors.records, ...extra.records };
+const cases = [...vectors.cases, ...extra.cases];
 
 /** Selects one fixture by name and changes at most one field. */
 function bytes(table: Record<string, string>, name: string, change?: string) {
   const original = table[name];
+  if (!original) throw new Error("Missing statement fixture");
   const data = Uint8Array.fromHex(original);
   switch (change) {
     case undefined:
@@ -55,10 +71,11 @@ function bytes(table: Record<string, string>, name: string, change?: string) {
 }
 
 /** Returns the verified principal, or no principal on refusal. */
-function verify(test: typeof vectors.cases[number]) {
+function verify(test: typeof cases[number]) {
+  const change = "change" in test ? test.change : undefined;
   const time = BigInt(test.time ?? 200);
   const chain = test.chain.map((n) =>
-    decodeDelegation(bytes(vectors.links, n, test.change))
+    decodeDelegation(bytes(links, n, change))
   );
   const signer = vectors.keys[test.signer];
   const scope = test.scope === undefined
@@ -66,17 +83,17 @@ function verify(test: typeof vectors.cases[number]) {
     : decodeScope(Uint8Array.fromHex(test.scope));
   if (test.record) {
     const record = decodeRevocation(
-      bytes(vectors.records, test.record, test.change),
+      bytes(records, test.record, change),
     );
     return verifyRevocation(record, chain, time, () => false)
       ? record.issuer
       : null;
   }
   const record = test.revoked &&
-    decodeRevocation(bytes(vectors.records, test.revoked));
+    decodeRevocation(bytes(records, test.revoked));
   if (record && !verifyRevocation(record, [], time, () => false)) return null;
   if (
-    test.profile !== undefined &&
+    "profile" in test && test.profile !== undefined &&
     !verifyControl(chain[0], vectors.keys[test.profile], time)
   ) return null;
   const authority = verifyChain(
@@ -86,6 +103,23 @@ function verify(test: typeof vectors.cases[number]) {
     time,
     (link) => !!record && revokes(record, link),
   );
+  if ("grant" in test && test.grant) {
+    const grant = decodeDelegation(bytes(links, test.grant));
+    const read = verifyReadsFor(
+      authority,
+      grant,
+      time,
+      (link) => !!record && revokes(record, link),
+    );
+    if (!test.read) throw new Error("Unexpected read grant");
+    expect(read.readsForPrincipal).toBe(vectors.keys[test.read.principal]);
+    expect(read.expires).toBe(BigInt(test.read.expires));
+    expect(encodeScope(read.scope).toHex()).toBe(test.read.scope);
+    if (test.request) {
+      const requested = decodeScope(Uint8Array.fromHex(test.request));
+      expect(scopeWithin(requested, read.scope)).toBe(test.allowed);
+    }
+  }
   expect(authority.issuer).toBe(vectors.keys[0]);
   expect(authority.scope).toEqual(scope ?? chain.at(-1)?.scope ?? fullScope);
   expect(authority.actsFor).toBe(
@@ -96,7 +130,7 @@ function verify(test: typeof vectors.cases[number]) {
 }
 
 describe("delegation", () => {
-  for (const test of vectors.cases) {
+  for (const test of cases) {
     it("returns the shared verdict for " + test.name, () => {
       let actual;
       try {
@@ -122,12 +156,64 @@ describe("delegation", () => {
       expect(encodeDelegation(link).toHex()).toBe(hex);
       expect(key.sign(delegationBytes(link), true)).toEqual(link.signature);
     }
-    for (const hex of Object.values(vectors.records)) {
+    for (const hex of Object.values(records)) {
       expect(
         encodeRevocation(decodeRevocation(Uint8Array.fromHex(hex))).toHex(),
       ).toBe(hex);
     }
   });
+  it("reproduces the signed bytes for read grants and chain checks", () => {
+    for (const hex of Object.values(extra.records)) {
+      const record = decodeRevocation(Uint8Array.fromHex(hex));
+      expect(verifyRevocation(record, [], 200n, () => false)).toBe(true);
+    }
+    for (const { bytes, signedBy } of Object.values(extra.links)) {
+      const wire = Uint8Array.fromHex(bytes);
+      const link = decodeDelegation(wire);
+      const key = new SigningKey(new Uint8Array(32).fill(signedBy + 1));
+      expect(encodeDelegation(link)).toEqual(wire);
+      expect(delegationBytes(link)).toEqual(
+        wire.slice(0, -PRINCIPAL_SIGNATURE_LENGTH),
+      );
+      expect(key.sign(delegationBytes(link), true)).toEqual(link.signature);
+    }
+  });
+
+  it("requires a reader scope and expiry for `reads-for`", () => {
+    const key = new SigningKey();
+    const profile = vectors.keys[0];
+    const issue = (role: Role, expires?: bigint) =>
+      issueDelegation(key, {
+        delegate: profile,
+        kind: "reads-for",
+        scope: { ...fullScope, role },
+        notBefore: 0n,
+        expires,
+      });
+    for (const role of ["owner", "writer", "sender"] as const) {
+      expect(() => issue(role, 100n)).toThrow();
+    }
+    expect(() => issue("reader")).toThrow();
+    const grant = issue("reader", 100n);
+    const session = verifyChain([], profile, undefined, 0n, () => false);
+    const read = verifyReadsFor(session, grant, 0n, () => false);
+    expect(read.readsForPrincipal).toBe(key.did);
+
+    const wire = encodeDelegation(grant);
+    const kind = "cf-row/delegation\0".length + grant.id.length +
+      grant.issuer.length + grant.delegate.length;
+    expect(wire[kind]).toBe(2);
+    wire[kind] = 3;
+    expect(() => decodeDelegation(wire)).toThrow();
+    wire[kind] = 0;
+    expect(verifyDelegation(decodeDelegation(wire), 0n)).toBe(false);
+
+    wire[kind] = 2;
+    const scope = kind + 1 + Uint32Array.BYTES_PER_ELEMENT;
+    wire.set(encodeScope(fullScope), scope);
+    expect(() => decodeDelegation(wire)).toThrow();
+  });
+
   it("issues distinct IDs and checks a representative's revocation", () => {
     const key = new SigningKey();
     const device = new SigningKey();
@@ -142,7 +228,8 @@ describe("delegation", () => {
     const link = issue();
     expect(verifyDelegation(link, 1n)).toBe(true);
     expect(issue().id).not.toEqual(link.id);
-    const record = signRevocation(device, key.did, link.id);
+    expect(() => signRevocation(device, key.did, link.id)).toThrow();
+    const record = signRevocation(key, key.did, link.id);
     expect(verifyRevocation(record, [link], 1n, () => false)).toBe(true);
     expect(() => verifyRevocation(record, [link], 1n, () => true)).toThrow();
     expect(revokes(record, link)).toBe(true);
