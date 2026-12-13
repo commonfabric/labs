@@ -4,14 +4,18 @@ import { runLeaveProtocol } from "@commonfabric/pattern-language/home-steps";
 import {
   type Bytes,
   decodeDescription,
+  decodeResolution,
   decodeRows,
   decodeServerMessage,
   encodeDescription,
   encodeMessage,
+  encodeResolution,
   FrameWriter,
   spaceArguments,
   spaceVerbs,
 } from "@commonfabric/row-client/protocol";
+
+import { didFromDigest } from "../../../row-client/src/identity/mod.ts";
 
 /** One instance on a dedicated, authenticated binary socket. */
 export interface LeaveEndpoint {
@@ -134,8 +138,37 @@ async function singleton(
   return { fields: updates[0].fields, planHash: description.planHash };
 }
 
-/** Rejects refusals and unrelated receipts before the next step can run. */
-async function commit(
+/**
+ * Checks access to the reserved instance independently of the supplied ID.
+ * SPACE-11 hides the entire space once the last grant is gone. A stale
+ * instance ID alone can also cause an event rejection while access remains.
+ */
+async function canOpenTarget({ socket, space, instance }: LeaveEndpoint) {
+  const did = didFromDigest(Uint8Array.fromHex(space));
+  const reply = decodeResolution(
+    await exchange(
+      socket,
+      encodeResolution({
+        kind: "resolve",
+        requestId: 3,
+        address: `cf://${new URL(socket.url).host}/${did}/~space`,
+      }),
+    ),
+  );
+  if (reply.kind !== "resolved" || reply.requestId !== 3) {
+    throw new Error("Missing target resolution");
+  }
+  const { result } = reply;
+  if (result.kind === "notFound") return false;
+  if (
+    result.kind !== "found" || result.target.kind !== "instance" ||
+    result.space !== space || result.entity !== instance
+  ) throw new Error("Target instance unconfirmed");
+  return true;
+}
+
+/** Correlates the response with the exact step for this membership. */
+async function sendStep(
   { socket, space, instance }: LeaveEndpoint,
   id: Uint8Array,
   handler: number,
@@ -162,17 +195,17 @@ async function commit(
   );
   if (
     reply.kind !== "frame" || reply.outcomes.length !== 1 ||
-    reply.outcomes[0].clientEventId !== clientEventId ||
-    reply.outcomes[0].kind !== "committed"
-  ) {
-    throw new Error("Leave step unconfirmed");
-  }
+    reply.outcomes[0].clientEventId !== clientEventId
+  ) throw new Error("Leave step unconfirmed");
+  return reply.outcomes[0];
 }
 
 /**
  * Removes the caller's own entry in the target space instance, then the
  * matching occurrence in the owner's Home instance. Retry with fresh sessions
- * for the same principal after an interruption.
+ * for the same principal after an interruption. Use full-authority sessions
+ * on the verified deployments. Loss of all access on the target settles the
+ * requested absence even when the original receipt is no longer visible.
  */
 export async function leaveRowSpace(
   target: LeaveEndpoint,
@@ -208,7 +241,7 @@ export async function leaveRowSpace(
         if (match) throw new Error("Ambiguous membership");
         match = Uint8Array.fromHex(row.value);
       }
-      if (!match) {
+      if (!match && await canOpenTarget(target)) {
         const { fields: me } = await singleton(target, meView);
         const own = me.get(2)?.value;
         if (own?.kind !== "bool" || own.value) {
@@ -217,10 +250,23 @@ export async function leaveRowSpace(
       }
       return match;
     },
-    leave(_space, id) {
-      return commit(target, id, spaceVerbs.leave, spaceArguments(new Map()));
+    async leave(_space, id) {
+      const accessible = await canOpenTarget(target);
+      const outcome = await sendStep(
+        target,
+        id,
+        spaceVerbs.leave,
+        spaceArguments(new Map()),
+      );
+      if (outcome.kind === "committed") return;
+      // CALL-21 withholds the receipt after self-removal on a private target.
+      if (
+        !accessible && outcome.kind === "rejected" &&
+        outcome.reason.class === "not-found"
+      ) return;
+      throw new Error("Leave step unconfirmed");
     },
-    removeSpace(id, { membershipRowId, spaceId }) {
+    async removeSpace(id, { membershipRowId, spaceId }) {
       // CRAB event fields in compiler order: membership row reference, space ID.
       const writer = new FrameWriter("payload");
       writer.u32(2);
@@ -231,7 +277,16 @@ export async function leaveRowSpace(
       writer.u32(1);
       writer.u8(4);
       writer.text(spaceId);
-      return commit(home, id, removeHandler, writer.finish(), planHash);
+      const outcome = await sendStep(
+        home,
+        id,
+        removeHandler,
+        writer.finish(),
+        planHash,
+      );
+      if (outcome.kind !== "committed") {
+        throw new Error("Leave step unconfirmed");
+      }
     },
   }, spaceId);
 }

@@ -13,11 +13,13 @@ import {
   decodeServerMessage,
   decodeSpaceMessage,
   encodeMessage,
+  encodeOutcomeQuery,
   encodeResolution,
   encodeSpaceMessage,
   type EventMessage,
   type EventOutcome,
   genesisSigningBytes,
+  outcomeQuery,
   type ResultValue,
   spaceArguments,
   spaceReviewEvidence,
@@ -39,6 +41,7 @@ import {
 import { authenticateSocket } from "../../row-client/src/host/transport.ts";
 import {
   decodeDelegation,
+  didFromDigest,
   parseDid,
   SigningKey,
 } from "../../row-client/src/identity/mod.ts";
@@ -367,7 +370,7 @@ async function directory(
   dir: string,
   owner: string,
   principal: string,
-  plan?: string,
+  { plan, outsider }: { plan?: string; outsider?: string },
 ) {
   await Deno.mkdir(dir, { recursive: true });
   const seed = crypto.getRandomValues(new Uint8Array(32));
@@ -426,7 +429,9 @@ async function directory(
     JSON.stringify({
       listen: "127.0.0.1:0",
       server: identity,
-      principals: [...new Set([owner, principal])],
+      principals: [
+        ...new Set([owner, principal, ...(outsider ? [outsider] : [])]),
+      ],
       static_dir: assets,
       ...configData,
       known_peers: { [peer]: "127.0.0.1:0" },
@@ -597,7 +602,66 @@ async function newDevice(seed: Bytes) {
   return { device, delegate: decodeDelegation(statement).delegate };
 }
 
-/** Opens independent signed sessions and observes the target receipt on the wire. */
+/** Compares the wire replies for a private target and a missing space. */
+async function checkOutsider(
+  server: Deployment,
+  key: SigningKey,
+  target: Instance,
+  clientEventId: string,
+) {
+  /** Opens a fresh session so both replies carry the same sequence numbers. */
+  async function probe(space: string) {
+    await using session = await connect(server);
+    const { socket } = session;
+    await authenticateSocket(socket, { key, identity: server.identity });
+    const did = didFromDigest(Uint8Array.fromHex(space));
+    socket.send(encodeResolution({
+      kind: "resolve",
+      requestId: 3,
+      address: `cf://${new URL(server.url).host}/${did}/~space`,
+    }));
+    const resolution = await receive(socket);
+    expect(decodeResolution(resolution)).toMatchObject({
+      kind: "resolved",
+      requestId: 3,
+      result: { kind: "notFound" },
+    });
+    const event: EventMessage = {
+      kind: "event",
+      space,
+      instance: target.instance,
+      handler: spaceVerbs.leave,
+      clientEventId,
+      arguments: spaceArguments(new Map()),
+      createdAtMs: Date.now(),
+      dependencies: [],
+      sessionValues: new Uint8Array(),
+    };
+    socket.send(encodeOutcomeQuery(await outcomeQuery(1, event)));
+    const query = await receive(socket);
+    expect(decodeServerMessage(query)).toMatchObject({
+      kind: "refusal",
+      requestId: 1,
+      subId: 0,
+      reason: "refused",
+      code: "not-found",
+    });
+    socket.send(encodeMessage(event));
+    const reply = await receive(socket);
+    expect(decodeServerMessage(reply)).toMatchObject({
+      kind: "frame",
+      outcomes: [{
+        clientEventId,
+        kind: "rejected",
+        reason: { class: "not-found" },
+      }],
+    });
+    return [resolution, query, reply];
+  }
+  expect(await probe(target.space)).toEqual(await probe("00".repeat(32)));
+}
+
+/** Opens independent signed sessions and observes the target reply on the wire. */
 async function attempt(
   targetServer: Deployment,
   homeServer: Deployment,
@@ -630,16 +694,16 @@ async function attempt(
   if (interrupt) await expect(leave()).rejects.toThrow("Session closed");
   else {
     await leave();
-    // An empty Home listing also requires the target's own-entry check.
+    // A completed cleanup must make another leave a no-op.
     await leave();
   }
   expect(outcomes).toHaveLength(1);
-  expect(outcomes[0].kind).toBe("committed");
   return outcomes[0];
 }
 
 describe("row-shell-live", () => {
-  it("recovers a leave on another device after both native servers restart", async () => {
+  /** Repeats an interrupted leave with only the durable state on the two servers. */
+  async function recoverLeave(access: "private" | "everyone") {
     const dir = await Deno.makeTempDir();
     try {
       const build = resolve(
@@ -659,7 +723,13 @@ describe("row-shell-live", () => {
       const seed = crypto.getRandomValues(new Uint8Array(32));
       const principal = new SigningKey(seed.slice());
       const owner = new SigningKey();
-      const room = await directory(join(dir, "room"), owner.did, principal.did);
+      const outsider = new SigningKey();
+      const room = await directory(
+        join(dir, "room"),
+        owner.did,
+        principal.did,
+        { outsider: outsider.did },
+      );
       const entry = new URL(
         "../../../patterns-row/system/home-protocols/",
         import.meta.url,
@@ -677,7 +747,7 @@ describe("row-shell-live", () => {
         out,
         principal.did,
         principal.did,
-        join(out, "root.plan"),
+        { plan: join(out, "root.plan") },
       );
       const both = (visit: (a: Deployment, b: Deployment) => Promise<void>) =>
         room(server, (a) => personal(server, (b) => visit(a, b)));
@@ -697,21 +767,38 @@ describe("row-shell-live", () => {
           identity: b.identity,
         });
         target = await createSpace(admin.socket, owner);
-        // Retain read access to the original receipt after leaving.
-        await grant(admin.socket, target, owner);
+        if (access === "everyone") await grant(admin.socket, target, owner);
         await grant(admin.socket, target, owner, principal.did);
         home = await installation(b, welcome.token);
         const expected = await record(user.socket, home, target.space);
         const { device, delegate } = await newDevice(seed);
         firstDelegate = delegate;
+        const wrong = { ...target, instance: "00".repeat(32) };
+        await expect(attempt(a, b, wrong, home, device)).rejects.toThrow(
+          "Target instance unconfirmed",
+        );
         first = await attempt(a, b, target, home, device, true);
-        expect(first.clientEventId).toBe(expected);
+        expect(first).toMatchObject({
+          kind: "committed",
+          clientEventId: expected,
+        });
       });
       await both(async (a, b) => {
         const { device, delegate } = await newDevice(seed);
         expect(delegate).not.toBe(firstDelegate);
+        if (access === "private") {
+          await checkOutsider(a, outsider, target, first.clientEventId);
+        }
         const retry = await attempt(a, b, target, home, device);
-        expect(retry).toEqual(first);
+        if (access === "private") {
+          expect(retry).toEqual({
+            kind: "rejected",
+            clientEventId: first.clientEventId,
+            reason: { class: "not-found" },
+          });
+        } else {
+          expect(retry).toEqual(first);
+        }
         await using admin = await connect(a);
         await authenticateSocket(admin.socket, {
           key: owner,
@@ -729,13 +816,22 @@ describe("row-shell-live", () => {
         );
         const expected = await record(user.socket, home, target.space);
         const next = await attempt(a, b, target, home, device);
-        expect(next.clientEventId).toBe(expected);
+        expect(next).toMatchObject({
+          kind: "committed",
+          clientEventId: expected,
+        });
         expect(next.clientEventId).not.toBe(first.clientEventId);
       });
     } finally {
       await Deno.remove(dir, { recursive: true });
     }
-  });
+  }
+
+  it("recovers a private space leave on another device after both servers restart", () =>
+    recoverLeave("private"));
+
+  it("recovers a leave on another device after both native servers restart", () =>
+    recoverLeave("everyone"));
 
   it("joins by fragment with a linked device and recovers three gestures across a required update", async () => {
     const owner = new SigningKey();

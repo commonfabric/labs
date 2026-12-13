@@ -1171,19 +1171,22 @@ async fn branch_application_replays_in_order_against_the_current_owner() {
     server.stop().await;
 }
 
-#[tokio::test]
-async fn shipped_home_releases_offline_offers_and_spaces_only_to_the_bound_owner() {
-    use commonfabric_core_compiler::{
-        CompileRequest, CompileResponse, LockMode, compile_in_process,
+#[test]
+fn a_template_query_requires_its_view_template_and_export_reservations() {
+    use commonfabric_core_compiler::{CompileRequest, CompileResponse, compile_in_process};
+    use commonfabric_core_verify::upgrade::{
+        LockUpgradeInput, UpgradeCheckInput, UpgradeRejection, verify_upgrade,
     };
-    use commonfabric_core_store::binding::{SourceFiles, SourcePlan, Store};
-    let source = include_str!("../../../../patterns-row/system/home-protocols/main.tsx");
-    let lock = include_str!("../../../../patterns-row/system/home-protocols/root.lock");
+
+    let source = r#"
+import {pattern, type PatternState, UI} from '@commonfabric/pattern-language';
+export const Page = pattern((s: PatternState<{}>) => ({[UI]: <p>Hello</p>}));
+"#;
     let compiled = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
-        lock: Some(commonfabric_core_compiler::PlanLock::parse(lock).unwrap()),
-        lock_mode: LockMode::Check,
+        lock: None,
+        lock_mode: commonfabric_core_compiler::LockMode::Init,
         limits: Default::default(),
     });
     let CompileResponse::Analyzed {
@@ -1193,44 +1196,62 @@ async fn shipped_home_releases_offline_offers_and_spaces_only_to_the_bound_owner
     else {
         panic!("{compiled:?}")
     };
+    let executable = commonfabric_core_ir::plan::decode_executable(&plan.plan_bytes).unwrap();
+    let verified = commonfabric_core_verify::verify_plan(&executable).unwrap();
+    let check = |lock: &commonfabric_core_compiler::PlanLock| {
+        let snapshot = lock.upgrade_snapshot().unwrap();
+        verify_upgrade(&UpgradeCheckInput::new(
+            &verified,
+            &verified,
+            LockUpgradeInput {
+                current: &snapshot,
+                candidate: &snapshot,
+            },
+        ))
+    };
+    check(&plan.updated_lock).unwrap();
+    for scope in ["views", "templates", "exports"] {
+        let mut lock = plan.updated_lock.clone();
+        let namespace = match scope {
+            "views" => &mut lock.views,
+            "templates" => &mut lock.templates,
+            _ => &mut lock.exports,
+        };
+        let id = namespace.active.values_mut().next().unwrap();
+        *id = id.wrapping_add(1);
+        assert_eq!(check(&lock), Err(UpgradeRejection::InvalidLock), "{scope}");
+    }
+}
+
+#[tokio::test]
+async fn shipped_home_releases_offline_offers_and_spaces_only_to_the_bound_owner() {
+    use commonfabric_core_compiler::PlanLock;
+    use commonfabric_core_store::binding::Store;
+
+    let source = include_str!("../../../../patterns-row/system/home-protocols/main.tsx");
+    let shipped = include_bytes!("../../../../patterns-row/system/home-protocols/root.lock");
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let (owner, target) = setup(&server).await;
-    drop(owner);
-    server.stop().await;
-    let data = dir
-        .path()
-        .join("directory/data")
-        .join(hex::encode(target.0));
-    let mut store = Store::open(data.join("space.sqlite")).unwrap();
-    let executable = commonfabric_core_ir::plan::decode_plan(&plan.with_debug())
-        .unwrap()
-        .executable;
-    // Provision the checked source and lock before the directory opens
-    // its writer. The signed owner instantiates Home and binds its input.
-    let files = SourceFiles {
-        entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), source.as_bytes().to_vec())].into(),
-        lock: lock.as_bytes().to_vec(),
+    let (mut owner, target) = setup(&server).await;
+    let (saved, options) = save(
+        &mut owner,
+        target,
+        source,
+        Some(shipped.to_vec()),
+        options(1, Condition::First),
+    )
+    .await;
+    let SaveResult::Accepted {
+        lock, plan_hash, ..
+    } = saved
+    else {
+        panic!("{saved:?} {options:?}")
     };
-    store
-        .install_plans_with_source(
-            &[SourcePlan {
-                plan: &executable,
-                entry: &files.entry,
-                export: "Home",
-                debug: Some(&plan.debug_frame),
-            }],
-            &files.record("test").unwrap(),
-            Some(&files),
-        )
-        .unwrap();
-    store.park().unwrap();
-
-    let server = Server::start(dir.path(), 99).await;
-    let mut owner = server.connect(1).await;
-    let home = Inbox::bind(&mut owner, target, &plan.updated_lock).await;
-    assert_eq!(home.description.plan_hash.0, plan.plan_hash);
+    assert_eq!(options.revision, Some(1));
+    assert_eq!(lock, shipped);
+    let lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let home = Inbox::bind(&mut owner, target, &lock).await;
+    assert_eq!(home.description.plan_hash.0, plan_hash);
     commit(
         &mut owner,
         target,
@@ -1306,11 +1327,15 @@ async fn shipped_home_releases_offline_offers_and_spaces_only_to_the_bound_owner
 
     // Both collection exports carry row references. Match each released
     // identity to its persisted record, including the authenticated issuer.
+    let data = dir
+        .path()
+        .join("directory/data")
+        .join(hex::encode(target.0));
     let store = Store::open(data.join("space.sqlite")).unwrap();
     let check = |name: &str, released: &[u8], expected: &[(&str, Value)]| {
-        let number = plan.updated_lock.relations.active[name];
+        let number = lock.relations.active[name];
         let key = commonfabric_core_store::schema::RelationKey {
-            lineage: executable.header.lineage,
+            lineage: home.description.lineage,
             relation: commonfabric_core_ir::plan::RelationId(number),
         };
         let rows = store
@@ -1321,7 +1346,7 @@ async fn shipped_home_releases_offline_offers_and_spaces_only_to_the_bound_owner
         assert_eq!(rows.len(), 1);
         assert!(released.windows(32).any(|id| id == rows[0].id));
         for (name, value) in expected {
-            let field = plan.updated_lock.fields[&number].active[*name];
+            let field = lock.fields[&number].active[*name];
             assert_eq!(&rows[0].fields[&field], value);
         }
     };
