@@ -259,7 +259,10 @@ counting serves both readers:
   and rolls the counts up into `coverage-debt: <group> uncovered lines` metrics,
   for example `coverage-debt: patterns uncovered lines`, and a
   `workspace` total. `Status` measures it on a push with
-  `tasks/ci.ts coverage-report`, and it is a trend: nothing fails on it.
+  `tasks/ci.ts coverage-report`, and it is a trend: nothing fails on it. It
+  leaves out what only a platform run whole nightly measures, since a push's
+  lanes of such a platform measure nothing. The exception is a push that runs
+  the platform whole, having no commit before it to measure its change against.
 - **A measured set's figure** reads only the reports that set's suite wrote for
   its member, and counts only that member's own source files. That is what the
   [measured-set gate](#the-measured-set-gate-and-accepting-debt) compares.
@@ -1115,11 +1118,7 @@ run that found it as most runs do (`OpenCapability` in
 and `writeIncomparable()` in `base/ci/src/ci-lane.ts` writes one
 `<capability>: <why>` line for each to `coverage-incomparable.txt` at the top of
 the lane's report directory, where the lane's coverage artifact carries it. A
-lane told `--partial`, a push's lane of a platform run whole only nightly,
-measures nothing. It writes a line naming the platform too, since the
-repository-wide figure then lacks the coverage that platform has where it runs
-whole. A lane that ran its share whole and none of whose capabilities said
-anything writes no such file.
+lane none of whose capabilities said anything writes no such file.
 
 `tasks/ci.ts coverage-report` marks the run's coverage measurements `cold` when any
 lane's artifact holds that file, and not otherwise. The dashboard's

@@ -5037,12 +5037,8 @@ describe("the lane's own housekeeping", () => {
     expect(partial.records).toContain(marker);
     expect(change.records).not.toContain(marker);
     expect(whole.records).not.toContain(marker);
-    // It measures nothing of its platform, so the coverage report reads the
-    // repository-wide figure as incomparable.
-    expect(partial.incomparable).toBe(
-      `${TEST_PLATFORM.id}: the lane ran part of the platform's share, as ` +
-        "a pull request would\n",
-    );
+    // Only a capability says coverage is incomparable, and none did.
+    expect(partial.incomparable).toBeUndefined();
     expect(change.incomparable).toBeUndefined();
     expect(whole.incomparable).toBeUndefined();
   });

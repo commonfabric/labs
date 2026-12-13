@@ -1040,7 +1040,9 @@ Five rules hold of every measurement.
   figure come from it.
 - **The default branch measures every set.** That is where the baselines
   come from, and its run merges every report it produced into the one
-  repository-wide figure, which is a trend rather than a gate.
+  repository-wide figure, which is a trend rather than a gate. A push that
+  does not run a platform whole measures nothing there, so its figures leave
+  out what only that platform measures.
 
 ### The verdict
 

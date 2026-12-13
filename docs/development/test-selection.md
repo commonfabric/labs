@@ -233,14 +233,13 @@ platform whole. A push to the default branch is counted with `--push --base
 <before>`, naming the commit before the push: it runs whole each platform whose
 policy is `every-push`, and plans one whose policy is `nightly` as a pull
 request would plan the change the push brought, adding `--partial`. Only a lane
-told `--partial` records that it ran part of its platform's share. It measures
-nothing, and marks the run's coverage as not comparable with a whole run's.
-Where `<before>` is not an ancestor of the pushed commit (a first or forced
-push, or a checkout too shallow to hold it), the count runs a `nightly` platform
-whole as well. The count hands each platform's lanes those decided words,
-`--full` or a base and a scale, so a lane never decides whether its platform
-runs whole. Labs' suites all run on `every-push` Linux, so its push's lanes are
-all `--full`.
+told `--partial` records that it ran part of its platform's share, and it
+measures no coverage. Where `<before>` is not an ancestor of the pushed commit
+(a first or forced push, or a checkout too shallow to hold it), the count runs a
+`nightly` platform whole as well. The count hands each platform's lanes those
+decided words, `--full` or a base and a scale, so a lane never decides whether
+its platform runs whole. Labs' suites all run on `every-push` Linux, so its
+push's lanes are all `--full`.
 
 Where a `nightly` platform does not run whole, its plan holds only the tests the
 change makes mandatory. It chooses no test by score and no coverage gate, so a
@@ -797,7 +796,9 @@ rises it has seen; it reads the description of the pull request the push
 merged, so a rise that pull request accepted is not recorded as a failure. It
 measures every set, which is where the baselines come from, and merges every
 report into the repository-wide figure the dashboard tile shows. That figure is
-a trend and fails nothing. `Status` measures both on a push with
+a trend and fails nothing. A push's lanes of a `nightly` platform that does not
+run whole measure nothing, so both leave out what only that platform measures.
+`Status` measures both on a push with
 `tasks/ci.ts coverage-report`, over a directory holding the lanes' uploaded
 coverage:
 
@@ -820,8 +821,7 @@ says how each reader finds them.
 The measurements also carry a `cold` mark where any lane left a
 `coverage-incomparable.txt` beside its coverage, which a lane does where a
 capability it opened reported that the coverage measured under it cannot be
-compared with that of a run that found it as most runs do, and where a lane
-told `--partial` ran part of its platform's share. The dashboard leaves
+compared with that of a run that found it as most runs do. The dashboard leaves
 such a run out of its trend. [Incomparable coverage and cold
 runs](COVERAGE.md#incomparable-coverage-and-cold-runs) says which capability
 reports it here, and why its run's figure differs.

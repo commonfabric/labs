@@ -2660,9 +2660,6 @@ export function joinedPlan(
 export interface LanePlan extends PlanOver {
   /** The manifest as the store gave it, or why there is none. */
   fetched: ManifestFetch;
-
-  /** The platform whose share it is. */
-  platform: string;
 }
 
 /**
@@ -2698,7 +2695,6 @@ export async function lanePlan(
   const fetched = await laneManifest(options, deps);
   return {
     fetched,
-    platform,
     ...await platformPlan(
       { ...options, platform },
       suites,
@@ -3016,7 +3012,7 @@ export async function runLane(
     : deps.stop?.() ?? new LaneStop();
   const dials = deriveDials(deps.repository.dials);
   const suites = await deps.repository.topology(options.root);
-  const { seen, fetched, platform, laid, coverage } = await lanePlan(
+  const { seen, fetched, laid, coverage } = await lanePlan(
     options,
     suites,
     deps,
@@ -3433,18 +3429,7 @@ export async function runLane(
   // otherwise not reach.
   if (kept && temp !== undefined) setStepOutput("kept", "true");
   const marked = await markMeasuredFailures(options, suites, failedUnits);
-  // A partial lane measures nothing, so the repository-wide figure lacks
-  // the coverage its platform has where it runs whole.
-  await writeIncomparable(options, [
-    ...opened.incomparable,
-    ...(options.partial
-      ? [{
-        capability: platform,
-        why:
-          "the lane ran part of the platform's share, as a pull request would",
-      }]
-      : []),
-  ]);
+  await writeIncomparable(options, opened.incomparable);
   // What the lane's work came to against what it was projected to come
   // to and the most it could come to inside the lane's bound, which is the
   // bound less the prologue the budget was derived with. Read last, so that
