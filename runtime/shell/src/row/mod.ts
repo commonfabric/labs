@@ -1,0 +1,6 @@
+/** Browser entry points for compiled-row shells and their isolated hosts. */
+
+export * from "./embed-bridge.ts";
+export * from "./join-link.ts";
+export * from "./location.ts";
+export * from "./update-controller.ts";

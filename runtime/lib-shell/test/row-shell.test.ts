@@ -1,0 +1,536 @@
+import { expect } from "@std/expect";
+
+import { sha256 } from "@commonfabric/content-hash";
+import {
+  type Bytes,
+  decodeClientMessage,
+  decodeControl,
+  encodeControl,
+  encodeMessage,
+  type EventMessage,
+  type EventOutcome,
+  type FirstMessage,
+} from "@commonfabric/row-client/protocol";
+import { describe, it } from "@commonfabric/test-support/test";
+
+import {
+  assetPath,
+  browserSupport,
+  buildManifest,
+} from "../../row-client/src/boot/manifest.ts";
+import {
+  decodeDelegation,
+  decodeRevocation,
+  SigningKey,
+  verifyChain,
+  verifyPrincipalSignature,
+  verifyRevocation,
+} from "../../row-client/src/identity/mod.ts";
+import {
+  DeviceIdentity,
+  guestChannel,
+  type RecoveryPeer,
+  RowSession,
+  type UnconfirmedAction,
+} from "../src/row/mod.ts";
+
+const origin = new URL("https://server.invalid/");
+const encoder = new TextEncoder();
+
+/** Records every byte written, including overwritten entries. */
+function disk() {
+  const data = new Map<string, string>();
+  const writes: string[] = [];
+  return {
+    data,
+    writes,
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem(key: string, value: string) {
+      writes.push(key, value);
+      data.set(key, value);
+    },
+    removeItem: (key: string) => data.delete(key),
+  };
+}
+
+/** Serves a signed two-build description and the newest build's exact assets. */
+function deployment(tamper = false) {
+  const key = new SigningKey();
+  const files = {
+    "index.html": encoder.encode("<main></main>"),
+    "main.js": encoder.encode("export {}"),
+    "worker.js": encoder.encode("postMessage(1)"),
+    "commonfabric_core_wasm.wasm": Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0),
+  };
+  const manifest = buildManifest(files);
+  const bytes = encoder.encode(JSON.stringify(manifest));
+  const path = assetPath("build-manifest.json", sha256(bytes).toHex());
+  const body = {
+    builds: [{ manifest: path }, { manifest: "old" }],
+    identity: key.did,
+  };
+  const signature = key.sign(
+    encoder.encode(
+      "cf-row/description\0" + origin.host + "\0" + JSON.stringify(body),
+    ),
+  ).toHex();
+  const data = new Map<string, Bytes>([[path, bytes], [
+    "/.well-known/cf-server",
+    encoder.encode(JSON.stringify({ ...body, signature })),
+  ]]);
+  for (const file of manifest.files) data.set(file.path, files[file.name]);
+  if (tamper) files["worker.js"][0] ^= 1;
+  const request: typeof fetch = (input) => {
+    const url = new URL(
+      input instanceof Request ? input.url : input.toString(),
+    );
+    const bytes = data.get(url.pathname);
+    return Promise.resolve(new Response(bytes, { status: bytes ? 200 : 404 }));
+  };
+  return { base: origin, identity: key.did, request, manifest };
+}
+
+const updates = [
+  { kind: "refused", reason: "update-required", features: ["next"] },
+  { kind: "closing", reason: "features" },
+] as const;
+
+/** Models a peer that commits before the acknowledgement reaches the client. */
+function run(storage: ReturnType<typeof disk>, tamper = false) {
+  const server = deployment(tamper);
+  const order: string[] = [];
+  const sent: Bytes[] = [];
+  const receipts = new Map<string, EventOutcome>();
+  const commits: string[] = [];
+  const prompts: {
+    actions: readonly UnconfirmedAction[];
+    proceed: () => void;
+  }[] = [];
+  const snapshots: string[][] = [];
+  const peer: RecoveryPeer = {
+    connect(principal) {
+      order.push("connect " + principal);
+      return Promise.resolve();
+    },
+    subscribeFresh(space) {
+      order.push("fresh " + (space ?? "all"));
+      return Promise.resolve();
+    },
+    discard(space, reason) {
+      order.push(reason + " " + space);
+    },
+    send(bytes) {
+      const event = decodeClientMessage(bytes);
+      if (event.kind !== "event") throw new Error("Expected event");
+      const { clientEventId } = event;
+      order.push(clientEventId);
+      sent.push(bytes.slice());
+      const key = JSON.stringify([
+        "actor",
+        event.space,
+        event.instance,
+        event.handler,
+        clientEventId,
+      ]);
+      if (!receipts.has(key)) {
+        commits.push(clientEventId);
+        receipts.set(key, {
+          kind: "committed",
+          clientEventId,
+          generation: 1n,
+          positions: { space: BigInt(commits.length) },
+          result: { kind: "withheld" },
+          minted: [],
+        });
+      }
+      return true;
+    },
+    replace(build) {
+      expect(build.manifest).toEqual(server.manifest);
+      snapshots.push([...storage.data.values()]);
+    },
+    warn(actions, proceed) {
+      prompts.push({ actions, proceed });
+    },
+  };
+  const open = () => new RowSession(server, "actor", "tab", peer, storage);
+  const events: EventMessage[] = ["e1", "e2", "e3"].map((clientEventId, i) => ({
+    kind: "event",
+    clientEventId,
+    space: "aa",
+    instance: "bb",
+    handler: i + 1,
+    createdAtMs: 100 + i,
+    planHash: "10".repeat(32),
+    arguments: Uint8Array.of(42, i),
+    sessionValues: Uint8Array.of(7),
+    dependencies: i === 1 ? ["e1"] : [],
+  }));
+  const original = open();
+  const submit = () =>
+    events.forEach((event, i) => original.submit(event, "Action " + i));
+  return {
+    open,
+    original,
+    submit,
+    events,
+    sent,
+    commits,
+    receipts,
+    order,
+    prompts,
+    snapshots,
+  };
+}
+
+/** Supplies one subscription with a baseline from the specified store. */
+function first(generation: bigint, subId = 1): FirstMessage {
+  const empty = new Uint8Array();
+  return {
+    kind: "first",
+    seq: 1n,
+    subId,
+    requestId: 1,
+    positions: { generation, space: 2n },
+    rows: Uint8Array.of(77),
+    supportRows: empty,
+    plans: empty,
+    identifiers: empty,
+    labels: empty,
+  };
+}
+
+describe("Compiled-row shell", () => {
+  it("stores only a device seed and verified public identity after linking (T-IDENT-9)", async () => {
+    const storage = disk();
+    const seed = new Uint8Array(32).fill(0x98);
+    const root = new SigningKey(seed);
+    let prompts = 0;
+    const prompt = () => {
+      prompts++;
+      return Promise.resolve(new SigningKey(seed));
+    };
+    const records: Bytes[] = [];
+    await DeviceIdentity.link(
+      storage,
+      prompt,
+      BigInt(Date.now() + 60000),
+      (verb, bytes) => {
+        expect(verb).toBe("record-delegation");
+        records.push(bytes);
+        return Promise.resolve();
+      },
+    );
+    expect(storage.data.size).toBe(1);
+    expect(storage.writes.length).toBe(2);
+    const [key, text] = storage.writes;
+    const data = JSON.parse(text);
+    expect(Object.keys(data).sort()).toEqual([
+      "chain",
+      "deviceSeed",
+      "principal",
+    ]);
+    expect(data.chain).toEqual([records[0].toBase64()]);
+    expect(data.principal).toBe(root.did);
+    for (const value of storage.writes) {
+      for (
+        const bytes of [
+          encoder.encode(value),
+          Uint8Array.fromHex(data.deviceSeed),
+          ...records,
+        ]
+      ) {
+        expect(bytes.toHex().includes(seed.toHex())).toBe(false);
+      }
+      expect(value.includes(seed.toHex()) || value.includes(seed.toBase64()))
+        .toBe(false);
+    }
+    const device = new SigningKey(Uint8Array.fromHex(data.deviceSeed));
+    const link = decodeDelegation(records[0]);
+    expect(link.kind).toBe("represents");
+    expect(
+      verifyChain(
+        [link],
+        device.did,
+        undefined,
+        BigInt(Date.now()),
+        () => false,
+      ).principal,
+    ).toBe(root.did);
+    const restored = DeviceIdentity.restore(storage)!;
+    const server = new SigningKey();
+    const nonce = new Uint8Array(16);
+    const handshake = restored.open(origin, server.did, {
+      kind: "challenge",
+      identity: server.did,
+      nonce,
+      time: 1n,
+      offers: ["base"],
+      requires: [],
+    }, browserSupport);
+    const open = decodeControl(encodeControl(handshake.message));
+    if (open.kind !== "open") throw new Error("Expected open");
+    expect(open.chain).toEqual(records);
+    expect(open.signingKey).toBe(device.did);
+    expect(
+      verifyPrincipalSignature(
+        device.did,
+        Uint8Array.of(
+          ...encoder.encode("cf-row/open\0"),
+          ...nonce,
+          ...encoder.encode(server.did + origin.host),
+        ),
+        open.signature,
+      ),
+    ).toBe(true);
+    const welcome = {
+      kind: "welcome" as const,
+      principal: root.did,
+      expires: 99n,
+      renewalNonce: nonce,
+      retryWindowMs: 1n,
+      limits: { message: 1, window: 1, eventsPerSecond: 1 },
+      token: new Uint8Array(32),
+      serverSignature: server.sign(
+        Uint8Array.of(
+          ...encoder.encode("cf-row/welcome\0"),
+          ...open.clientNonce,
+          ...encoder.encode(root.did),
+        ),
+      ),
+    };
+    expect(() => handshake.accept({ ...welcome, principal: device.did }))
+      .toThrow();
+    handshake.accept(welcome);
+    expect(() => handshake.accept(welcome)).toThrow();
+    expect(
+      verifyPrincipalSignature(
+        device.did,
+        Uint8Array.of(...encoder.encode("cf-row/renew\0"), ...nonce),
+        restored.renew(nonce).signature,
+      ),
+    ).toBe(true);
+    expect(prompts).toBe(1);
+    await restored.revoke(link.id, prompt, (verb, bytes) => {
+      expect(verb).toBe("revoke-delegation");
+      expect(
+        verifyRevocation(
+          decodeRevocation(bytes),
+          [],
+          BigInt(Date.now()),
+          () => false,
+        ),
+      ).toBe(true);
+      return Promise.resolve();
+    });
+    expect(prompts).toBe(2);
+    storage.data.set(
+      key,
+      JSON.stringify({ ...data, deviceSeed: seed.toHex() }),
+    );
+    expect(() => DeviceIdentity.restore(storage)).toThrow();
+  });
+
+  it("projects only declared guest data and sends only unreviewed guest events (T-IDENT-9)", () => {
+    const sent: unknown[] = [];
+    const target = {
+      reviewed: false,
+      requires: ["actor"],
+      send: (event: unknown) => sent.push(event),
+    };
+    const receive = guestChannel({
+      fields: new Map([["title", { text: "Visible", requires: ["actor"] }]]),
+      verbs: new Map([
+        ["edit", target],
+        ["publish", { ...target, requires: [] }],
+        ["grant", { ...target, reviewed: true }],
+        ["fail", {
+          ...target,
+          send() {
+            throw new Error("sensitive diagnostics");
+          },
+        }],
+      ]),
+    });
+    expect(receive({ kind: "read", field: "title" })).toEqual({
+      kind: "field",
+      value: "Visible",
+    });
+    const event = { kind: "event", verb: "edit", value: "new" };
+    expect(receive(event)).toEqual({ kind: "accepted" });
+    for (
+      const message of [
+        null,
+        [],
+        { kind: "read", field: "token" },
+        { kind: "read", field: "deviceSeed" },
+        { ...event, evidence: "fake" },
+        { ...event, value: { evidence: "fake" } },
+        { ...event, verb: "publish" },
+        { ...event, verb: "fail" },
+        { ...event, verb: "grant" },
+        { ...event, verb: "constructor" },
+        ...[
+          "delegate",
+          "sign",
+          "confirm",
+          "review",
+          "credentials",
+          "root",
+          "device",
+          "session",
+        ].map((kind) => ({ kind })),
+      ]
+    ) expect(receive(message)).toEqual({ kind: "refused" });
+    expect(sent).toEqual([{
+      integrity: "guest",
+      label: ["actor"],
+      value: "new",
+    }]);
+  });
+
+  for (const update of updates) {
+    it(
+      "replays exact bytes and settles three actions once after `" +
+        update.reason + "` (T-CONN-10)",
+      async () => {
+        const storage = disk();
+        const test = run(storage);
+        await test.original.boot();
+        test.submit();
+        const wire = test.events.map(encodeMessage);
+        expect(test.sent).toEqual(wire);
+        await test.original.end(update);
+        expect(test.snapshots).toHaveLength(1);
+        expect(
+          JSON.parse(test.snapshots[0][0]).map((r: { bytes: string }) =>
+            Uint8Array.fromBase64(r.bytes)
+          ),
+        ).toEqual(wire);
+        expect(() => test.submit()).toThrow("paused");
+        const replacement = test.open();
+        await replacement.boot();
+        expect(test.order.slice(5)).toEqual([
+          "connect actor",
+          "fresh all",
+          "e1",
+          "e2",
+          "e3",
+        ]);
+        expect(test.sent.slice(3)).toEqual(wire);
+        expect(test.commits).toEqual(["e1", "e2", "e3"]);
+        for (const receipt of test.receipts.values()) {
+          replacement.settle(receipt);
+          replacement.settle(receipt);
+        }
+        expect(replacement.pending).toEqual([]);
+        expect(storage.data.size).toBe(0);
+        await test.open().boot();
+        expect(test.sent).toHaveLength(6);
+      },
+    );
+
+    it(
+      "shows all three actions before allowing a reload on `" + update.reason +
+        "` (T-CONN-10)",
+      async () => {
+        const storage = disk();
+        storage.setItem = () => {
+          throw new Error("quota");
+        };
+        const test = run(storage);
+        await test.original.boot();
+        test.submit();
+        await test.original.end(update);
+        expect(test.snapshots).toEqual([]);
+        expect(test.prompts[0].actions).toEqual(
+          test.events.map(({ clientEventId, space, instance }, i) => ({
+            clientEventId,
+            space,
+            instance,
+            label: "Action " + i,
+          })),
+        );
+        test.prompts[0].proceed();
+        test.prompts[0].proceed();
+        expect(test.snapshots).toHaveLength(1);
+      },
+    );
+  }
+
+  it("leaves the session intact when the verified manifest names a tampered file (CONN-20)", async () => {
+    const test = run(disk(), true);
+    test.submit();
+    expect(await test.original.end({ kind: "closing", reason: "authority" }))
+      .toBe(false);
+    await expect(test.original.end(updates[0])).rejects.toThrow(
+      "digest mismatch",
+    );
+    expect(test.original.pending).toHaveLength(3);
+    expect(test.snapshots).toEqual([]);
+  });
+
+  it("retains new actions in memory when private storage throws on read", async () => {
+    const storage = disk();
+    storage.getItem = () => {
+      throw new TypeError("Storage disabled");
+    };
+    const test = run(storage);
+    await test.original.boot();
+    test.submit();
+    await test.original.end(updates[0]);
+    expect(test.snapshots).toEqual([]);
+    expect(test.prompts[0].actions.map((action) => action.clientEventId))
+      .toEqual(["e1", "e2", "e3"]);
+  });
+
+  it("reports a position regression and resubscribes without the stale image", async () => {
+    const { original, order } = run(disk());
+    await original.receive("aa", first(1n));
+    const moved = await original.receive("aa", {
+      ...first(1n),
+      positions: { generation: 1n, space: 1n },
+    });
+    expect(moved).toBe(false);
+    expect(order).toEqual(["regression aa", "fresh aa"]);
+    expect(original.baseline("aa", 1)).toBeUndefined();
+  });
+
+  for (const kind of ["first", "frame"]) {
+    it(
+      "discards all old baselines on a new `" + kind + "` generation (CONN-16)",
+      async () => {
+        const { original, submit, order } = run(disk());
+        await original.receive("aa", first(1n));
+        await original.receive("aa", first(1n, 2));
+        await original.receive("bb", first(1n));
+        submit();
+        expect(original.baseline("aa", 1)).toEqual(Uint8Array.of(77));
+        const changed = await original.receive(
+          "aa",
+          kind === "first" ? first(2n) : {
+            ...first(2n),
+            kind: "frame",
+            deltas: [{
+              subId: 1,
+              positions: { generation: 2n, space: 1n },
+              delta: Uint8Array.of(5),
+            }],
+            outcomes: [],
+          },
+        );
+        expect(changed).toBe(false);
+        expect(original.baseline("aa", 1)).toBeUndefined();
+        expect(original.baseline("aa", 2)).toBeUndefined();
+        expect(original.baseline("bb", 1)).toEqual(Uint8Array.of(77));
+        expect(order.slice(-5)).toEqual([
+          "generation aa",
+          "fresh aa",
+          "e1",
+          "e2",
+          "e3",
+        ]);
+      },
+    );
+  }
+});
