@@ -1,0 +1,334 @@
+/** Device credentials and the signing operations available to a row shell. */
+
+import { isPlainObject } from "@commonfabric/js-values/types";
+import {
+  type Bytes,
+  type Challenge,
+  type CoreSupport,
+  type Open,
+  type ReviewedVerb,
+  type SpaceReply,
+  type SpaceRequest,
+  spaceReviewEvidence,
+  spaceReviewSigningBytes,
+  type Welcome,
+} from "@commonfabric/row-client/protocol";
+
+import {
+  decodeDelegation,
+  encodeDelegation,
+  encodeRevocation,
+  fullScope,
+  issueDelegation,
+  parseDid,
+  SigningKey,
+  signRevocation,
+  verifyChain,
+  verifyPrincipalSignature,
+} from "../../../row-client/src/identity/mod.ts";
+import {
+  confirmAction,
+  type Review,
+} from "../../../row-client/src/trusted/review.ts";
+import { confirmInShell } from "./confirmation.ts";
+
+const storageKey = "cf.row.device.v1";
+const actions = {
+  1: "Grant",
+  2: "Revoke",
+  4: "Delete",
+  5: "Invite",
+  6: "Recover",
+} as const;
+const utf8 = new TextEncoder();
+type StoragePort = Pick<Storage, "getItem" | "setItem">;
+
+/** Authenticator prompt scoped to a single issuance or revocation. */
+export type RootPrompt = () => Promise<SigningKey>;
+
+/** Public statements submitted to the issuer's home space. */
+export type RecordStatement = (
+  verb: "record-delegation" | "revoke-delegation",
+  bytes: Bytes,
+) => Promise<void>;
+
+/** Encodes the fixed-width nonce and the domain of a deployment handshake. */
+function challengeBytes(
+  kind: "open" | "welcome" | "renew",
+  nonce: Bytes,
+  suffix = "",
+) {
+  if (nonce.length !== 16) throw new Error("Invalid session nonce");
+  return Uint8Array.of(
+    ...utf8.encode("cf-row/" + kind + "\0"),
+    ...nonce,
+    ...utf8.encode(suffix),
+  );
+}
+
+/** Returns a host's proof payload bound to one shell, origin and space. */
+export function hostProofBytes(
+  challenge: string,
+  origin: string,
+  space: string,
+) {
+  return utf8.encode(
+    "cf-row/host\0" + JSON.stringify([challenge, origin, space]),
+  );
+}
+
+/** Loads and verifies a single device link before using its key. */
+export class DeviceIdentity {
+  readonly #key: SigningKey;
+  readonly #statement: Bytes;
+  readonly #principal: string;
+
+  private constructor(key: SigningKey, statement: Bytes, principal: string) {
+    const link = decodeDelegation(statement);
+    if (
+      link.kind !== "represents" || link.expires === undefined ||
+      link.issuer !== principal || principal === key.did
+    ) throw new Error("Invalid device identity");
+    verifyChain([link], key.did, undefined, BigInt(Date.now()), () => false);
+    this.#key = key;
+    this.#statement = statement;
+    this.#principal = principal;
+  }
+
+  /** Public identifier of the person represented by this device. */
+  get principal() {
+    return this.#principal;
+  }
+
+  /** Issues a fresh engine open and checks the reply against its client nonce. */
+  open(
+    server: URL,
+    identity: string,
+    challenge: Challenge,
+    core: CoreSupport,
+    understands: readonly string[] = ["base"],
+  ) {
+    if (identity !== challenge.identity || !parseDid(identity)) {
+      throw new Error("Unexpected deployment");
+    }
+    const clientNonce = crypto.getRandomValues(new Uint8Array(16));
+    const message: Open = {
+      kind: "open",
+      clientKind: "engine",
+      core,
+      understands,
+      requires: ["base"],
+      clientNonce: clientNonce.slice(),
+      signingKey: this.#key.did,
+      signature: this.#key.sign(
+        challengeBytes("open", challenge.nonce, identity + server.host),
+      ),
+      chain: [this.#statement.slice()],
+    };
+    let used = false;
+    return {
+      message,
+      accept: (welcome: Welcome) => {
+        if (
+          used || welcome.principal !== this.#principal ||
+          !verifyPrincipalSignature(
+            identity,
+            challengeBytes("welcome", clientNonce, this.#principal),
+            welcome.serverSignature,
+          )
+        ) {
+          throw new Error("Invalid device session");
+        }
+        used = true;
+      },
+    };
+  }
+
+  /** Signs a deployment's single-use renewal challenge. */
+  renew(nonce: Bytes) {
+    return {
+      kind: "renew" as const,
+      signature: this.#key.sign(challengeBytes("renew", nonce)),
+    };
+  }
+
+  /** Prompts for the issuer only while authorizing a home-space revocation. */
+  async revoke(
+    target: string | Bytes,
+    prompt: RootPrompt,
+    record: RecordStatement,
+  ) {
+    const copy = typeof target === "string" ? target : target.slice();
+    const statement = await this.#withRoot(
+      prompt,
+      (key) => encodeRevocation(signRevocation(key, this.#principal, copy)),
+    );
+    await record("revoke-delegation", statement);
+  }
+
+  /** Grants a proven external key read access to exactly one space. */
+  async delegate(
+    request: {
+      origin: string;
+      challenge: string;
+      delegate: string;
+      space: string;
+      proof: Bytes;
+      expires: bigint;
+    },
+    prompt: RootPrompt,
+    record: RecordStatement,
+  ) {
+    const { origin, challenge, delegate, space, proof, expires } = request;
+    if (
+      !parseDid(space) || delegate === this.#key.did ||
+      delegate === this.#principal ||
+      !verifyPrincipalSignature(
+        delegate,
+        hostProofBytes(challenge, origin, space),
+        proof,
+      ) ||
+      expires <= BigInt(Date.now())
+    ) throw new Error("Invalid delegation request");
+    await confirmInShell(
+      "Allow read access?",
+      [
+        origin,
+        "Key " + delegate,
+        "Space " + space,
+        "Until " + new Date(Number(expires)).toISOString(),
+        "Read only. No further delegation.",
+      ].join("\n"),
+    );
+    const statement = await this.#withRoot(
+      prompt,
+      (key) =>
+        encodeDelegation(issueDelegation(key, {
+          kind: "acts-for",
+          delegate,
+          notBefore: BigInt(Date.now()),
+          expires,
+          scope: { spaces: [space], role: "reader", verbs: [], further: false },
+        })),
+    );
+    await record("record-delegation", statement.slice());
+    return statement;
+  }
+
+  /** Obtains a template challenge through the authenticated session. */
+  async reviewPattern(fetchReview: () => Promise<Review>) {
+    return await confirmAction(await fetchReview(), this.#key);
+  }
+
+  /** Binds the trusted disclosure to the frozen argument bytes and server nonce. */
+  async reviewSpace(
+    action: {
+      space: string;
+      verbId: ReviewedVerb;
+      arguments: Bytes;
+      requestId: number;
+    },
+    describe: (verb: ReviewedVerb, args: Bytes) => string,
+    exchange: (
+      request: Extract<SpaceRequest, { kind: "review" }>,
+    ) => Promise<SpaceReply>,
+  ) {
+    const { space, verbId, requestId } = action;
+    const args = action.arguments.slice();
+    const description = describe(verbId, args.slice());
+    if (!description.trim()) throw new Error("Missing review details");
+    const reply = await exchange({ kind: "review", space, verbId, requestId });
+    if (
+      reply.kind !== "nonce" || reply.requestId !== requestId ||
+      reply.expiresAtMs <= BigInt(Date.now())
+    ) {
+      throw new Error("Invalid review challenge");
+    }
+    const { nonce, expiresAtMs } = reply;
+    const gestureTimeMs = await confirmInShell(
+      "Confirm space action — " + actions[verbId],
+      space + "\n" + description,
+    );
+    if (gestureTimeMs >= expiresAtMs) throw new Error("Review expired");
+    const signed = spaceReviewSigningBytes({
+      space,
+      verbId,
+      arguments: args,
+      nonce,
+      gestureTimeMs,
+      surface: "shell",
+    });
+    return {
+      space,
+      handler: verbId,
+      arguments: args,
+      evidence: spaceReviewEvidence(signed, this.#key.sign(signed)),
+    };
+  }
+
+  /** Releases the transient signer before any public statement is recorded. */
+  async #withRoot(prompt: RootPrompt, sign: (key: SigningKey) => Bytes) {
+    const key = await prompt();
+    if (key.did !== this.#principal) {
+      throw new Error("Unexpected root identity");
+    }
+    return sign(key);
+  }
+
+  /** Stores the device's private seed and one public, signed link. */
+  static async link(
+    storage: StoragePort,
+    prompt: RootPrompt,
+    expires: bigint,
+    record: RecordStatement,
+  ) {
+    const seed = crypto.getRandomValues(new Uint8Array(32));
+    try {
+      const key = new SigningKey(seed);
+      const link = issueDelegation(await prompt(), {
+        delegate: key.did,
+        kind: "represents",
+        scope: fullScope,
+        notBefore: BigInt(Date.now()),
+        expires,
+      });
+      const statement = encodeDelegation(link);
+      const device = new DeviceIdentity(key, statement, link.issuer);
+      await record("record-delegation", statement.slice());
+      const text = JSON.stringify({
+        principal: link.issuer,
+        deviceSeed: seed.toHex(),
+        chain: [statement.toBase64()],
+      });
+      storage.setItem(storageKey, text);
+      if (storage.getItem(storageKey) !== text) {
+        throw new Error("Device storage unavailable");
+      }
+      return device;
+    } finally {
+      seed.fill(0);
+    }
+  }
+
+  /** Restores a device without opening an authenticator prompt. */
+  static restore(storage: StoragePort) {
+    const text = storage.getItem(storageKey);
+    if (text === null) return;
+    const data: unknown = JSON.parse(text);
+    if (
+      !isPlainObject(data) || typeof data.principal !== "string" ||
+      typeof data.deviceSeed !== "string" || !Array.isArray(data.chain) ||
+      data.chain.length !== 1 || typeof data.chain[0] !== "string"
+    ) throw new Error("Invalid stored device");
+    const seed = Uint8Array.fromHex(data.deviceSeed);
+    try {
+      return new DeviceIdentity(
+        new SigningKey(seed),
+        Uint8Array.fromBase64(data.chain[0]),
+        data.principal,
+      );
+    } finally {
+      seed.fill(0);
+    }
+  }
+}

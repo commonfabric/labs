@@ -8,6 +8,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./credentials": "./src/credentials.ts",
+    "./row": "./src/row/mod.ts",
     "./runtime": "./src/runtime.ts"
   }
 }

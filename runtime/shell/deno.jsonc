@@ -12,7 +12,8 @@
     "deno-test": "deno test --shuffle=$(deno task -q test-seed) --no-check --allow-net=127.0.0.1 --allow-read --allow-write --allow-run --allow-env --allow-ffi test/*.test.ts"
   },
   "exports": {
-    "./app-state": "./src/lib/app-state.ts"
+    "./app-state": "./src/lib/app-state.ts",
+    "./row": "./src/row/mod.ts"
   },
   "imports": {
     // Dependency guide: ../../docs/development/DEPENDENCIES.md
