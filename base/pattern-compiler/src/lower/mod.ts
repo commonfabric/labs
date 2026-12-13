@@ -396,6 +396,7 @@ function lower(
   const outputs = new Map<number, ExportOutput>();
   const queries = new Map<number, ExportQuery>();
   const verbs = new Map<number, ExportVerb>();
+  const senderHandlers = new Set<number>();
   const exportName = (name: string): ExportName => ({
     current: name,
     former: new Set(),
@@ -404,6 +405,10 @@ function lower(
     [...declarations.symbols.verbByPath].map(([path, id]) => [id, path]),
   );
   for (const [handlerId, handler] of handlers) {
+    const call = declarations.symbols.handlerCalls.get(handlerId)!;
+    if (declarations.symbols.authoring.admitsSender(call.typeArguments?.[0])) {
+      senderHandlers.add(handlerId);
+    }
     const id = handler.exportedVerb;
     if (id === undefined) continue;
     const path = verbNames.get(id)!;
@@ -714,6 +719,7 @@ function lower(
       outputs,
       queries,
       verbs,
+      ...(senderHandlers.size ? { senderHandlers } : {}),
       collectionReadSites: new Map(
         [...state.reads.values()].map(({ site, read }) => [site, read]),
       ),

@@ -1825,11 +1825,15 @@ const interfaceExports = record({
 
 const collectionReadSites = map(digest, collectionRead);
 const relationWorkSites = map(digest, workCounts);
+const senderHandlers = set(u32);
 
 /** Interface definition, including work at authored expression sites. */
 export interface InterfaceDef extends Value<typeof interfaceExports> {
   readonly collectionReadSites?: Value<typeof collectionReadSites>;
   readonly relationWorkSites?: Value<typeof relationWorkSites>;
+
+  /** Handlers that admit the `sender` role. Other handlers require `writer`. */
+  readonly senderHandlers?: ReadonlySet<HandlerId>;
 }
 
 const interfaceDef: Codec<InterfaceDef> = {
@@ -1840,18 +1844,36 @@ const interfaceDef: Codec<InterfaceDef> = {
       collectionReadSites.write(writer, value.collectionReadSites ?? new Map());
       relationWorkSites.write(writer, value.relationWorkSites ?? new Map());
     }
+    if (value.senderHandlers?.size) {
+      writer.tag(0xfd);
+      senderHandlers.write(writer, value.senderHandlers);
+    }
   },
   read(reader) {
-    const exports = interfaceExports.read(reader);
+    let exports: InterfaceDef = interfaceExports.read(reader);
     // A complete plan's debug suffix starts with 0 or 1.
-    if (reader.peekTag() !== 0xfe) return exports;
-    reader.tag();
-    const reads = collectionReadSites.read(reader);
-    const work = relationWorkSites.read(reader);
-    if (!reads.size && !work.size) {
-      reader.fail("InvalidInteger", "empty interface extension");
+    if (reader.peekTag() === 0xfe) {
+      reader.tag();
+      const reads = collectionReadSites.read(reader);
+      const work = relationWorkSites.read(reader);
+      if (!reads.size && !work.size) {
+        reader.fail("InvalidInteger", "empty interface extension");
+      }
+      exports = {
+        ...exports,
+        collectionReadSites: reads,
+        relationWorkSites: work,
+      };
     }
-    return { ...exports, collectionReadSites: reads, relationWorkSites: work };
+    if (reader.peekTag() === 0xfd) {
+      reader.tag();
+      const handlers = senderHandlers.read(reader);
+      if (!handlers.size) {
+        reader.fail("InvalidInteger", "empty sender handler set");
+      }
+      return { ...exports, senderHandlers: handlers };
+    }
+    return exports;
   },
 };
 

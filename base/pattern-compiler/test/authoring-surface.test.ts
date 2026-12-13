@@ -26,6 +26,59 @@ async function verified(source: string, modules?: Record<string, string>) {
 }
 
 describe("authoring-surface", () => {
+  it("admits senders through outer event aliases and keeps local names writer-only", async () => {
+    const plan = await verified(`
+      import type { AdmitsSender as Open } from "@commonfabric/pattern-language";
+      type AdmitsSender<T> = T;
+      type Public<T> = Open<T>;
+      type Event = (Public<{ amount: number }>);
+      interface State { count: number }
+      const add = handler<Event, State>(({ amount }, s) => {
+        s.count = s.count + amount;
+      });
+      const reset = handler<AdmitsSender<void>, State>((_, s) => {
+        s.count = 0;
+      });
+      export const App = pattern((s: PatternState<State>) => ({
+        add: add(s), reset: reset(s)
+      }));
+    `);
+    const verbs = [...plan.interface.verbs.values()];
+    expect(verbs).toHaveLength(2);
+    const add = verbs.find((verb) => verb.name.current === "add")!;
+    expect(plan.interface.senderHandlers).toEqual(new Set([add.handler]));
+  });
+
+  it("reports `SHARE-22` for nested events, state, and verb payloads", () => {
+    const source = imports + `
+      import type { AdmitsSender } from "@commonfabric/pattern-language";
+      type Open<T> = AdmitsSender<T>;
+      type Event = Open<{ value: number }>;
+      interface Row extends Event {}
+      type Output = { send: Verb<Event> };
+      handler<void, Open<{}>>(() => {});
+      handler<AdmitsSender<Event>, {}>(() => {});
+      handler<{ nested: Event }, {}>(() => {});
+      handler<Event[], {}>(() => {});
+      handler<Event | undefined, {}>(() => {});
+    `;
+    const result = compilePatternSource({ "/main.tsx": source }, "/main.tsx");
+    expect(result.accepted).toBe(false);
+    expect(
+      result.diagnostics.filter((d) => d.rule === "SHARE-22").map(
+        (d) => source.slice(d.start.offset, d.end.offset),
+      ),
+    ).toEqual([
+      "Event",
+      "Event",
+      "Open<{}>",
+      "Event",
+      "Event",
+      "Event",
+      "Event",
+    ]);
+  });
+
   it("mounts an instance and dispatches an event through its declared verb", async () => {
     const plan = await verified(`
       interface Item { list: () => string[]; clear: Verb<void>; update: Verb<{count: number; selected: boolean}> }

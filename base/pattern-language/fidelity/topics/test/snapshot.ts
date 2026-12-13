@@ -1,9 +1,15 @@
 /**
- * Replays a public snapshot through the native fidelity plan's development
- * verbs. The survey importer builds a different entry.
+ * Replays a public snapshot into a fresh native Topics browser build.
+ * Run with `BUILD_DIR SNAPSHOT [LIMIT]` to provision its signed directory.
  */
 
-import { decodeExecutablePlan } from "../../../../pattern-compiler/src/mod.ts";
+import { resolve } from "@std/path";
+
+import { sha256 } from "@commonfabric/content-hash";
+import {
+  decodeExecutablePlan,
+  parsePlanLock,
+} from "@commonfabric/pattern-compiler";
 import {
   type Bytes,
   decodeServerMessage,
@@ -12,8 +18,14 @@ import {
   FrameWriter,
 } from "@commonfabric/row-client/protocol";
 
+import { provision } from "../../../../../runtime/row-client/demo/serve.ts";
+import {
+  connectDirectory,
+  type SessionSigners,
+} from "../../../../../runtime/row-client/demo/session.ts";
+
 /** Public fields of a board export needed by the four creation verbs. */
-interface SnapshotTopic {
+export interface SnapshotTopic {
   id: string;
   numericId: number;
   title: string;
@@ -32,15 +44,18 @@ interface SnapshotTopic {
 }
 
 /** Reads a contiguous filing prefix so generated topic numbers remain stable. */
-async function readTopics(
+export async function readTopics(
   path: string,
-  limit: number,
+  limit?: number,
 ): Promise<SnapshotTopic[]> {
   const { topics }: { topics: SnapshotTopic[] } = JSON.parse(
     await Deno.readTextFile(path),
   );
-  if (topics.length < limit) {
-    throw new Error("Expected at least " + limit + " topics.");
+  if (
+    limit !== undefined &&
+    (!Number.isSafeInteger(limit) || limit < 1 || limit > topics.length)
+  ) {
+    throw new Error("Choose a positive limit within the snapshot.");
   }
   const selected = topics.sort((a, b) => a.numericId - b.numericId).slice(
     0,
@@ -52,7 +67,8 @@ async function readTopics(
       topic.confidentiality !== "public"
     ) throw new Error(`Expected public topic top/${i + 1}`);
   }
-  const keys = new Set(selected.map((t) => t.id));
+  const keys = new Set(topics.map((t) => t.id));
+  const selectedKeys = new Set(selected.map((t) => t.id));
   for (const topic of selected) {
     topic.title = topic.title.trim() || "Untitled #" + topic.numericId;
     if (topic.comments.some((c) => !c.body.trim())) {
@@ -69,6 +85,10 @@ async function readTopics(
       topic.mentions.some((key) => !keys.has(key) || key === topic.id)
     ) {
       throw new Error("Invalid reference on " + topic.id);
+    }
+    // A prefix can only link rows minted in that prefix.
+    if (selected.length < topics.length) {
+      topic.mentions = topic.mentions.filter((key) => selectedKeys.has(key));
     }
   }
   return selected;
@@ -119,7 +139,7 @@ function argument(rows: Field[][], relation: number) {
   return new FrameReader(writer.finish()).rest();
 }
 
-/** Waits for one challenge or receipt on the unsubscribed import socket. */
+/** Waits for one receipt on the unsubscribed import socket. */
 function receive(socket: WebSocket) {
   return new Promise<string | ArrayBuffer>((resolve, reject) => {
     const controller = new AbortController();
@@ -159,45 +179,33 @@ async function sendBatch(
 }
 
 /** Submits ordered batches and uses only committed row IDs for later edges. */
-async function seed(origin: string, dir: string, topics: SnapshotTopic[]) {
-  const lock = JSON.parse(await Deno.readTextFile(dir + "/instance.lock"));
-  const plan = decodeExecutablePlan(
-    await Deno.readFile(dir + "/instance.plan"),
+export async function seed(
+  origin: string,
+  dir: string,
+  topics: SnapshotTopic[],
+  signers: SessionSigners,
+) {
+  const lock = parsePlanLock(
+    await Deno.readTextFile(resolve(dir, "instance.lock")),
   );
-  const manifest = JSON.parse(await Deno.readTextFile(dir + "/manifest.json"));
+  const bytes = await Deno.readFile(resolve(dir, "instance.plan"));
+  const plan = decodeExecutablePlan(bytes);
+  const planHash = sha256(bytes).toHex();
   const relation = lock.relations.active["entry#Topics.topics"];
-  const metadata = await (await fetch(origin + "/api/bootstrap")).json();
-  const instance = metadata.instances.find((item: { planHash: string }) =>
-    item.planHash === manifest.root
-  );
-  if (
-    !instance || instance.rootViewId !== lock.views.active["entry#Topics.[UI]"]
-  ) {
-    throw new Error("Expected the native Topics root view.");
+  const root = lock.views.active["entry#Topics.[UI]"];
+  if (relation === undefined || root === undefined) {
+    throw new Error("Expected the native Topics lock.");
   }
-  const headers = { Origin: origin };
-  // The workspace DOM library omits Deno's handshake options.
-  const LocalSocket = WebSocket as typeof WebSocket & {
-    new (
-      url: string,
-      options: { headers: HeadersInit; protocols: string[] },
-    ): WebSocket;
-  };
-  const socket = new LocalSocket(origin.replace("http:", "ws:") + "/ws", {
-    headers,
-    protocols: ["cf-row-v1"],
-  });
-  socket.binaryType = "arraybuffer";
+  // The directory transport renews the lease and consumes control frames
+  // independently of the batch receipts on this socket.
+  const { socket, metadata } = await connectDirectory(origin, 0, signers);
   try {
-    const challenge = await receive(socket);
-    if (typeof challenge !== "string") throw new Error("Missing challenge");
-    const proof = await fetch(origin + "/auth/dev/0", {
-      method: "POST",
-      headers: { ...headers, "Content-Type": "application/json" },
-      body: challenge,
-    });
-    if (!proof.ok) throw new Error("Development signer refused the challenge");
-    socket.send((await proof.json()).proof);
+    const instance = metadata.instances.find((item: { planHash: string }) =>
+      item.planHash === planHash
+    );
+    if (instance?.rootViewId !== root) {
+      throw new Error("Expected the native Topics root view.");
+    }
     const submit = async (name: Verb, rows: Field[][]) => {
       const verb = lock.exports.active["verb:entry#Topics." + name];
       const handler = plan.interface.verbs.get(verb)?.handler;
@@ -229,7 +237,7 @@ async function seed(origin: string, dir: string, topics: SnapshotTopic[]) {
           clientEventId,
           handler,
           instance: instance.instanceId,
-          planHash: manifest.root,
+          planHash,
           space: metadata.spaceId,
           createdAtMs: Date.now(),
           arguments: argument(batch, relation),
@@ -241,7 +249,7 @@ async function seed(origin: string, dir: string, topics: SnapshotTopic[]) {
           outcome?.clientEventId !== clientEventId ||
           outcome.kind !== "committed"
         ) {
-          throw new Error(`${name} batch at ${i}: ${JSON.stringify(outcome)}`);
+          throw new Error(`${name} batch at ${i}: ${Deno.inspect(outcome)}`);
         }
         if (outcome.minted.length !== batch.length) {
           throw new Error(
@@ -305,11 +313,22 @@ async function seed(origin: string, dir: string, topics: SnapshotTopic[]) {
   }
 }
 
-const [origin, dir, path] = Deno.args;
-if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(origin) || !dir || !path) {
-  throw new Error(
-    "Expected loopback origin, build directory and public snapshot.",
+if (import.meta.main) {
+  const [directory, path, limit] = Deno.args;
+  if (!directory || !path || Deno.args.length > 3) {
+    throw new Error("Expected `BUILD_DIR SNAPSHOT [LIMIT]`.");
+  }
+  const dir = resolve(directory);
+  for await (const entry of Deno.readDir(dir)) {
+    if (entry.name === "demo-spaces.json") {
+      throw new Error("Choose a fresh Topics build directory.");
+    }
+  }
+  const topics = await readTopics(
+    path,
+    limit === undefined ? undefined : Number(limit),
   );
+  await using resources = new AsyncDisposableStack();
+  const { child, ids, signers } = await provision(resources, [{ dir }], dir);
+  await seed(child.native + "/spaces/" + ids[0], dir, topics, signers);
 }
-const topics = await readTopics(path, 4222);
-await seed(origin, dir, topics);
