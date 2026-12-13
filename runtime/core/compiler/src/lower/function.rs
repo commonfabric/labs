@@ -43,6 +43,8 @@ pub(super) struct Frame {
     pub branch: Trace,
     pub pure: bool,
     pub returns: Option<TypeId>,
+    pub inline_callback: bool,
+    pub assigned: Set<LocalId>,
 }
 
 impl Frame {
@@ -59,6 +61,8 @@ impl Frame {
             block,
             pure,
             returns: None,
+            inline_callback: false,
+            assigned: Set::new(),
             env: Map::new(),
             slots: Map::new(),
             snapshots: Map::new(),
@@ -96,6 +100,7 @@ impl Frame {
     // Branches and loops pass captured slots in order. Merge influences
     // from writes to those slots without leaking child-local value IDs.
     pub(super) fn merge_bindings(&mut self, inner: &Frame) {
+        self.assigned.extend(inner.assigned.iter().copied());
         for (key, binding) in &mut self.env {
             match (binding, inner.env.get(key)) {
                 (Binding::Mutable(id, target), Some(Binding::Mutable(other, value)))
@@ -820,8 +825,37 @@ impl<'a> Lower<'a, '_> {
                 };
                 self.binary(f, left, b.operator.as_str(), right)
             }
+            Expression::ComputedMemberExpression(m)
+                if matches!(
+                    self.graph
+                        .checked(&f.file, m.object.get_inner_expression().span())?,
+                    Ty::Tuple(_)
+                ) =>
+            {
+                let Expression::NumericLiteral(index) = m.expression.get_inner_expression() else {
+                    return Err(f.fail("use a constant tuple index"));
+                };
+                let v = self.expr(f, &m.object)?;
+                self.tuple_field(f, &v, index.value as u32)
+            }
             Expression::StaticMemberExpression(m) if m.property.name == "length" => {
                 let v = self.expr(f, &m.object)?;
+                if matches!(self.plan.types[v.ty.0 as usize], TypeDef::Record { .. })
+                    && let Ty::Tuple(items) = self
+                        .graph
+                        .checked(&f.file, m.object.get_inner_expression().span())?
+                {
+                    let len = items.len();
+                    let mut result = self.literal(
+                        f,
+                        TypeDef::Number,
+                        Literal::Number {
+                            value: Number::new(len as f64),
+                        },
+                    );
+                    result.trace = v.trace;
+                    return Ok(result);
+                }
                 if self.plan.types[v.ty.0 as usize] == TypeDef::String {
                     return Ok(self.library(f, Op::StringLength, TypeDef::Number, vec![v]));
                 }
@@ -981,6 +1015,8 @@ impl<'a> Lower<'a, '_> {
             branch: f.branch.clone(),
             pure: f.pure,
             returns: f.returns,
+            inline_callback: f.inline_callback,
+            assigned: Set::new(),
         };
         inner
             .path
@@ -1301,20 +1337,7 @@ impl<'a> Lower<'a, '_> {
         };
         let key = self.graph.target(&f.file, id).ok_or_else(fail)?;
         let body = self.graph.helper(&key).ok_or_else(fail)?;
-        if self.active.len() >= 48 || !self.active.insert(key.clone()) {
-            return Err(self.graph.error(
-                &f.file,
-                c.span,
-                "PLAN-35",
-                "use a bounded, acyclic helper graph",
-            ));
-        }
-        let loc = flow::location(&self.graph.error(&f.file, c.span, "PLAN-35", "call"));
-        let mut inner = self.frame(&key.0, f.pure);
-        inner.branch = f.branch.clone();
-        inner.calls = f.calls.clone();
-        inner.calls.push(loc);
-        let mut arguments = vec![];
+        let inner = self.helper_frame(f, &key, c.span)?;
         let mut values = vec![];
         for arg in &c.arguments {
             let arg = arg
@@ -1335,6 +1358,37 @@ impl<'a> Lower<'a, '_> {
                 _ => values.push(Binding::Local(self.expr(f, arg)?)),
             }
         }
+        let ret = self.graph.operation(&f.file, c)?.clone();
+        self.invoke_helper(f, inner, key, body, values, &ret)
+    }
+
+    pub(super) fn helper_frame(&mut self, f: &Frame, key: &Key, span: Span) -> Result<Frame> {
+        if self.active.len() >= 48 || !self.active.insert(key.clone()) {
+            return Err(self.graph.error(
+                &f.file,
+                span,
+                "PLAN-35",
+                "use a bounded, acyclic helper graph",
+            ));
+        }
+        let loc = flow::location(&self.graph.error(&f.file, span, "PLAN-35", "call"));
+        let mut inner = self.frame(&key.0, f.pure);
+        inner.branch = f.branch.clone();
+        inner.calls = f.calls.clone();
+        inner.calls.push(loc);
+        Ok(inner)
+    }
+
+    pub(super) fn invoke_helper(
+        &mut self,
+        f: &mut Frame,
+        mut inner: Frame,
+        key: Key,
+        body: Body<'a>,
+        values: Vec<Binding>,
+        signature: &Ty,
+    ) -> Result<Option<Value>> {
+        let mut arguments = vec![];
         let captures = self.graph.captures(&key, body)?;
         let mut capture = |inner: &mut Frame, v: &Value| {
             let mut param = inner.param(v.ty);
@@ -1406,10 +1460,10 @@ impl<'a> Lower<'a, '_> {
             &f.file,
             64 * (arguments.len() + inner.env.len() + inner.branch.len() + 1),
         )?;
-        if let Ty::Function(_, ret, _) = self.graph.operation(&f.file, c)?.clone()
+        if let Ty::Function(_, ret, _) = signature
             && !matches!(ret.as_ref(), Ty::Void | Ty::Undefined)
         {
-            inner.returns = Some(self.scalar(&ret)?);
+            inner.returns = Some(self.scalar(ret)?);
         }
         let result = self.body(&mut inner, body)?;
         f.branch.extend(inner.branch.clone());
@@ -1479,6 +1533,9 @@ impl<'a> Lower<'a, '_> {
             Statement::FunctionDeclaration(_) => Ok(()),
             Statement::SwitchStatement(sw) => self.dispatch(f, sw, None).map(|_| ()),
             Statement::ForOfStatement(st) => self.for_of(f, st),
+            Statement::ReturnStatement(_) if f.inline_callback => {
+                Err(f.fail("use a conditional expression or a final callback return"))
+            }
             Statement::ReturnStatement(r) if r.argument.is_some() && f.returns.is_some() => {
                 let v = self.expected(f, r.argument.as_ref().unwrap(), f.returns.unwrap())?;
                 f.branch.extend(v.trace);
@@ -1679,28 +1736,53 @@ impl<'a> Lower<'a, '_> {
         Ok(())
     }
 
+    fn local_assignment(
+        &mut self,
+        f: &mut Frame,
+        id: &IdentifierReference,
+        op: &str,
+        rhs: Option<&'a Expression<'a>>,
+    ) -> Result<()> {
+        let key = self
+            .graph
+            .symbol(&f.file, id)
+            .ok_or_else(|| f.fail("unresolved assignment"))?;
+        let Some(Binding::Mutable(local, old)) = f.env.get(&key).cloned() else {
+            return Err(f.fail("assign a mutable binding"));
+        };
+        let mut v = if let ("=", Some(e)) = (op, rhs) {
+            self.expected(f, e, old.ty)?
+        } else {
+            let lhs = f.push(old.ty, Operation::LocalGet { local }, old.trace);
+            let rhs = match rhs {
+                Some(e) => self.expr(f, e)?,
+                None => self.literal(
+                    f,
+                    TypeDef::Number,
+                    Literal::Number {
+                        value: Number::new(1.),
+                    },
+                ),
+            };
+            let op = match op {
+                "++" => "+",
+                "--" => "-",
+                _ => op.trim_end_matches('='),
+            };
+            self.binary(f, lhs, op, rhs)?
+        };
+        v.trace.extend(f.branch.iter().cloned());
+        f.assigned.insert(local);
+        f.effect(Operation::LocalSet { local, value: v.id });
+        f.env.insert(key, Binding::Mutable(local, v));
+        Ok(())
+    }
+
     fn action(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<()> {
         match e.get_inner_expression() {
             Expression::AssignmentExpression(a) => {
                 if let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left {
-                    let key = self
-                        .graph
-                        .symbol(&f.file, id)
-                        .ok_or_else(|| f.fail("unresolved assignment"))?;
-                    let Some(Binding::Mutable(local, old)) = f.env.get(&key).cloned() else {
-                        return Err(f.fail("assign a mutable binding"));
-                    };
-                    let mut v = if a.operator.as_str() == "=" {
-                        self.expected(f, &a.right, old.ty)?
-                    } else {
-                        let lhs = f.push(old.ty, Operation::LocalGet { local }, old.trace);
-                        let rhs = self.expr(f, &a.right)?;
-                        self.binary(f, lhs, a.operator.as_str().trim_end_matches('='), rhs)?
-                    };
-                    v.trace.extend(f.branch.iter().cloned());
-                    f.effect(Operation::LocalSet { local, value: v.id });
-                    f.env.insert(key, Binding::Mutable(local, v));
-                    return Ok(());
+                    return self.local_assignment(f, id, a.operator.as_str(), Some(&a.right));
                 }
                 let m = a
                     .left
@@ -1730,6 +1812,9 @@ impl<'a> Lower<'a, '_> {
                 self.write(f, name, a.span, v)
             }
             Expression::UpdateExpression(u) => {
+                if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument {
+                    return self.local_assignment(f, id, u.operator.as_str(), None);
+                }
                 let m = u
                     .argument
                     .as_member_expression()
@@ -1855,7 +1940,7 @@ impl<'a> Lower<'a, '_> {
                 }
             }
             Expression::CallExpression(c) => {
-                if matches!(self.graph.operation(&f.file,c)?,Ty::Method(t,n) if n=="set" && matches!(t.as_ref(),Ty::Map(..)))
+                if matches!(self.graph.operation(&f.file,c)?,Ty::Method(t,n) if (n=="set" && matches!(t.as_ref(),Ty::Map(..))) || (n=="forEach" && matches!(t.as_ref(),Ty::Array(..))))
                 {
                     self.intrinsic(f, c)?;
                 } else {

@@ -152,7 +152,7 @@ impl<'a> Checker<'a, '_> {
         if matches!(t, T::Function(..)) && v.type_annotation.is_some() {
             return Err(self.bad(v.span, "use a function declaration or a query input"));
         }
-        if self.body_depth == 0 && matches!(t, T::Set(_) | T::Map(..)) {
+        if self.bodies.is_empty() && matches!(t, T::Set(_) | T::Map(..)) {
             return Err(self.error(v.span, "Map and Set are local to a function"));
         }
         self.bind(&v.id, t.clone())?;
@@ -268,7 +268,7 @@ impl<'a> Checker<'a, '_> {
         expected: Option<Ty>,
         expression: bool,
     ) -> Result<Ty> {
-        self.body_depth += 1;
+        self.bodies.push(body.span);
         let prior = std::mem::take(&mut self.flow);
         for ((key, path), ty) in &prior.facts {
             if path.is_empty() && self.sources[key.0.as_str()].stable.contains(&key.1) {
@@ -284,7 +284,7 @@ impl<'a> Checker<'a, '_> {
         } else {
             self.block(&body.statements, expected.as_ref(), &mut results)?
         };
-        self.body_depth -= 1;
+        self.bodies.pop();
         let writes = std::mem::replace(&mut self.flow, prior).writes;
         if !ends {
             results.push(T::Undefined)

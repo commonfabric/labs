@@ -125,13 +125,29 @@ impl<'a> Lower<'a, '_> {
         let Some(Binding::Field(collection)) = self.binding(frame, source) else {
             return Ok(false);
         };
+        let Some(slot) = self.state.get(&collection).filter(|s| s.field.is_none()) else {
+            return Ok(false);
+        };
+        for (kind, c) in &stages {
+            if matches!(*kind, "map" | "filter" | "every" | "some")
+                && self
+                    .graph
+                    .resolved_callback(&frame.file, c)
+                    .is_ok_and(|(_, b)| b.params.items.len() > 1)
+            {
+                if reduction {
+                    return Ok(false);
+                }
+                return Err(self.graph.error(
+                    &frame.file,
+                    c.span,
+                    "PLAN-61",
+                    "a keyed query has no index. Use Array.from(rows) before the indexed map or filter",
+                ));
+            }
+        }
         let mut frame = frame.clone();
-        let relation = self
-            .state
-            .get(&collection)
-            .filter(|s| s.field.is_none())
-            .ok_or_else(|| frame.fail("expected a collection"))?
-            .relation;
+        let relation = slot.relation;
         let rel = &self.plan.relations[&relation];
         let row_type = rel.row_type;
         let query = QueryId(id);
@@ -167,6 +183,7 @@ impl<'a> Lower<'a, '_> {
                     let expr = arg
                         .as_expression()
                         .ok_or_else(|| frame.fail("expected a slice bound"))?;
+                    let bound = expr;
                     let (expr, negative) = Self::bound_operand(expr);
                     if let Some(Binding::Field(name)) = self.binding(&frame, expr) {
                         let slot = self
@@ -200,10 +217,7 @@ impl<'a> Lower<'a, '_> {
                             QueryArgument::Parameter { id }
                         });
                         labels.push(LabelExpr::Param { parameter: id });
-                    } else {
-                        let Expression::NumericLiteral(n) = expr else {
-                            return Err(frame.fail("use a constant or input slice bound"));
-                        };
+                    } else if let Expression::NumericLiteral(n) = expr {
                         let number = if negative { -n.value } else { n.value };
                         let ty = self.ty(TypeDef::Number);
                         args.push(QueryArgument::Constant {
@@ -214,6 +228,19 @@ impl<'a> Lower<'a, '_> {
                                 },
                             ),
                         });
+                    } else {
+                        let id = ParameterId(parameters.len() as u32);
+                        let (arg, param, trace) =
+                            self.computed_bound(frame.clone(), bound, Some(id))?;
+                        if let Some(p) = param {
+                            if let ParameterSource::Input { input } = p.source {
+                                inputs.insert(ViewInput::Binding { input });
+                            }
+                            labels.push(LabelExpr::Param { parameter: id });
+                            parameters.push(p);
+                        }
+                        membership.extend(trace);
+                        args.push(arg);
                     }
                 }
                 let mut args = args.into_iter();

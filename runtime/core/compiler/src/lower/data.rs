@@ -329,8 +329,28 @@ impl<'a> Lower<'a, '_> {
         ))
     }
 
+    pub(super) fn tuple_field(&self, f: &mut Frame, value: &Value, index: u32) -> Result<Value> {
+        let TypeDef::Record { fields } = &self.plan.types[value.ty.0 as usize] else {
+            return Err(f.fail("expected a tuple"));
+        };
+        let field = fields
+            .get(&index)
+            .ok_or_else(|| f.fail("invalid tuple index"))?;
+        Ok(f.column(value, index, field.ty))
+    }
+
     pub(super) fn bind_value(&mut self, f: &mut Frame, p: &BindingPattern, v: Value) -> Result<()> {
-        if let BindingPattern::ObjectPattern(o) = p
+        if let BindingPattern::ArrayPattern(a) = p
+            && a.rest.is_none()
+        {
+            for (i, pat) in a.elements.iter().enumerate() {
+                if let Some(pat) = pat {
+                    let value = self.tuple_field(f, &v, i as u32)?;
+                    self.bind_value(f, pat, value)?;
+                }
+            }
+            Ok(())
+        } else if let BindingPattern::ObjectPattern(o) = p
             && o.rest.is_none()
         {
             for prop in &o.properties {
@@ -429,6 +449,24 @@ impl<'a> Lower<'a, '_> {
                 }
                 return Ok(f.push(ty, Operation::RecordNew { fields: entries }, trace));
             }
+        }
+        if let Expression::ArrayExpression(a) = e
+            && let TypeDef::Record { fields } = &self.plan.types[ty.0 as usize]
+            && matches!(self.graph.checked(&f.file, e.span())?, Ty::Tuple(_))
+        {
+            let fields = fields.clone();
+            let mut values = vec![];
+            for (el, field) in a.elements.iter().zip(fields.values()) {
+                values.push(
+                    self.expected(
+                        f,
+                        el.as_expression()
+                            .ok_or_else(|| f.fail("use a tuple element"))?,
+                        field.ty,
+                    )?,
+                );
+            }
+            return Ok(self.value_record(f, ty, &values));
         }
         if let Expression::ArrayExpression(a) = e
             && let TypeDef::Array { element } = self.plan.types[ty.0 as usize]

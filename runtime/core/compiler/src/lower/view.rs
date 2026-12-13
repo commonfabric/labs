@@ -849,6 +849,59 @@ impl<'a> Lower<'a, '_> {
         self.plan.functions[f.id.0 as usize].locals = locals;
     }
 
+    // A window expression is evaluated once for the query. Compact the
+    // enclosing projection so only its actual input reaches the window.
+    pub(super) fn computed_bound(
+        &mut self,
+        mut f: Frame,
+        e: &'a Expression<'a>,
+        next: Option<ParameterId>,
+    ) -> Result<(QueryArgument, Option<Parameter>, Trace)> {
+        self.graph.budget.charge(
+            &f.file,
+            64 * (1 + f.types.len() + f.env.len() + f.block.instructions.len()),
+        )?;
+        self.fork_projection(&mut f);
+        let value = self.expr(&mut f, e)?;
+        if self.plan.types[value.ty.0 as usize] != TypeDef::Number {
+            return Err(f.fail("use a numeric slice bound"));
+        }
+        f.block.exit = Exit::Return {
+            value: Some(value.id),
+        };
+        let live = compact_block(&mut f.block, None)?;
+        let parameter =
+            match f.block.parameters.len() {
+                0 => None,
+                1 => {
+                    let (name, slot) = f
+                        .slots
+                        .iter()
+                        .find(|(_, v)| live.contains_key(&v.id))
+                        .ok_or_else(|| f.fail("use a scalar input for the slice bound"))?;
+                    let state = self
+                        .state
+                        .get(name)
+                        .filter(|s| s.field.is_some())
+                        .ok_or_else(|| f.fail("use a scalar input for the slice bound"))?;
+                    Some(Parameter {
+                        id: next.unwrap_or(ParameterId(slot.id.0)),
+                        ty: slot.ty,
+                        source: ParameterSource::Input { input: state.input },
+                    })
+                }
+                _ => return Err(f.fail(
+                    "use at most one scalar input per list slice bound, or slice an array snapshot",
+                )),
+            };
+        let function = self.finish(f, value.ty, false)?;
+        let argument = match &parameter {
+            Some(p) => QueryArgument::ComputeWithParameter { id: p.id, function },
+            None => QueryArgument::Compute { function },
+        };
+        Ok((argument, parameter, value.trace))
+    }
+
     pub(super) fn outputs(
         &mut self,
         file: &str,
@@ -1473,6 +1526,7 @@ fn needs_iteration(block: &Block, live: &Set<ValueId>) -> bool {
     }
     block.instructions.iter().any(|i| match &i.operation {
         Operation::MapSet { map, .. } => live.contains(map),
+        Operation::ArrayPush { .. } => true,
         Operation::LocalSet { .. } | Operation::Switch { .. } | Operation::Loop { .. } => true,
         Operation::If { yes, no, .. } => {
             needs_iteration(&yes.body, live) || needs_iteration(&no.body, live)

@@ -572,6 +572,16 @@ impl Survey {
     }
 
     fn query_output(&mut self, id: QueryId, counts: &mut EvalCounters) -> QueryOutput {
+        self.query_with_budget(id, counts, 1_000_000)
+            .unwrap_or_else(|e| panic!("{id:?} {e:?}"))
+    }
+
+    fn query_with_budget(
+        &mut self,
+        id: QueryId,
+        counts: &mut EvalCounters,
+        budget: u64,
+    ) -> Result<QueryOutput, Refusal> {
         let imports = self.library.iter().map(|(p, _)| p).collect::<Vec<_>>();
         let verified = verify_plan_with_imports(&self.plan, &imports).unwrap();
         let session = self.session();
@@ -586,8 +596,7 @@ impl Survey {
             &bindings,
             &authority,
         );
-        eval.query(id, &[], &mut self.labels, 1_000_000, counts)
-            .unwrap_or_else(|e| panic!("{id:?} {e:?}"))
+        eval.query(id, &[], &mut self.labels, budget, counts)
     }
 
     fn output(&mut self, name: &str) -> Value {
@@ -2526,4 +2535,402 @@ fn template_helpers_print_stored_unions_and_nested_alternatives() {
         app.set_input("n", number(n as f64));
         assert_eq!(app.output("label"), text(label));
     }
+}
+
+#[test]
+fn flattening_entries_and_copying_keep_positions_and_duplicates() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,type PatternState} from '@commonfabric/pattern-language';
+        export const Read=pattern((s:PatternState<{count:number}>)=>{
+            const xs=[4,5,4].slice(0,s.count);
+            return {
+                pairs:xs.entries().map(([i,x])=>i*10+x).join("|"),
+                indexed:xs.entries().map(pair=>pair[0]+pair[1]).join(),
+                nested:[[xs],[xs]].flat(2).join(),
+                mapped:xs.flatMap((x,i)=>[x,i]).join(),
+                shallow:xs.flatMap(x=>[[x,x]]).map(pair=>pair.join("")).join(),
+                original:Array.from(xs).join(),
+                copied:Array.from(xs,(x,i)=>x-i).join(),
+                filtered:xs.filter((x,i)=>i!==1).map((x,i)=>x+i).join()
+            };
+        });
+    "#,
+    );
+    for (n, expected) in [
+        (0., [""; 8]),
+        (1., ["4", "4", "4,4", "4,0", "44", "4", "4", "4"]),
+        (
+            3.,
+            [
+                "4|15|24",
+                "4,6,6",
+                "4,5,4,4,5,4",
+                "4,0,5,1,4,2",
+                "44,55,44",
+                "4,5,4",
+                "4,4,2",
+                "4,5",
+            ],
+        ),
+    ] {
+        app.set_input("count", number(n));
+        for (name, want) in [
+            "pairs", "indexed", "nested", "mapped", "shallow", "original", "copied", "filtered",
+        ]
+        .into_iter()
+        .zip(expected)
+        {
+            assert_eq!(app.output(name), text(want), "{name}, {n}");
+        }
+    }
+}
+
+#[test]
+fn local_search_and_folds_use_original_indices_in_both_directions() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,type PatternState} from '@commonfabric/pattern-language';
+        export const Read=pattern((s:PatternState<{count:number}>)=>{
+            const xs=[4,5,4].slice(0,s.count);
+            return {
+                first:xs.findIndex(x=>x===4),last:xs.findLastIndex(x=>x===4),
+                none:xs.findLastIndex(x=>x===9),original:xs.findLastIndex((x,i)=>x===4&&i<2),
+                sum:xs.reduce((a,x)=>a+x,10),reverse:xs.reduceRight((a,x,i)=>a*10+x+i,0),
+                start:xs.indexOf(4),end:xs.lastIndexOf(4)
+            };
+        });
+    "#,
+    );
+    for (n, expected) in [
+        (0., [-1., -1., -1., -1., 10., 0., -1., -1.]),
+        (1., [0., 0., -1., 0., 14., 4., 0., 0.]),
+        (3., [0., 2., -1., 0., 23., 664., 0., 2.]),
+    ] {
+        app.set_input("count", number(n));
+        for (name, want) in [
+            "first", "last", "none", "original", "sum", "reverse", "start", "end",
+        ]
+        .into_iter()
+        .zip(expected)
+        {
+            assert_eq!(app.output(name), number(want), "{name}, {n}");
+        }
+    }
+}
+
+#[test]
+fn lunch_poll_counts_visits_in_order_and_preserves_private_reads() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,type PatternState} from '@commonfabric/pattern-language';
+        interface Visit {title:string}
+        export const Poll=pattern((s:PatternState<{visits:Visit[]}>)=>({
+            count:s.visits.reduce((n,v)=>n+(v.title==="Cafe"?1:0),0),
+            titles:s.visits.flatMap(v=>[v.title,v.title]).join("|"),
+            names:s.visits.map(v=>v.title).join(),
+            first:s.visits.findIndex(v=>v.title==="Cafe"),
+            missing:s.visits.findIndex(v=>v.title==="Bar"),
+            objects:s.visits.join(),
+            last:s.visits.findLastIndex(v=>v.title==="Cafe"),
+            reversed:s.visits.reduceRight((a,v)=>a+v.title,""),
+            entries:s.visits.entries().map(([i,v])=>v.title+i.toString()).join(),
+            copy:Array.from(s.visits,(v,i)=>v.title+i.toString()).join()
+        }));
+    "#,
+    );
+    let private = app
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            integrity: vec![],
+        })
+        .unwrap();
+    assert_eq!(app.output("count"), number(0.));
+    assert_eq!(app.output("first"), number(-1.));
+    assert_eq!(app.output("last"), number(-1.));
+    let relation = app.relation("visits");
+    app.world.existence.insert(relation, private.clone());
+    for (view, output) in app.plan.interface.outputs.clone() {
+        let query = app.plan.views[&view].query;
+        assert_eq!(
+            app.query(query)[0].label,
+            private,
+            "empty {:?}",
+            output.name.current
+        );
+    }
+    app.world.existence.insert(relation, app.labels.public());
+    app.supply("visits", 1, &[("title", app.value(text("Deli")))]);
+    app.supply(
+        "visits",
+        2,
+        &[("title", Datum::new(text("Cafe"), private.clone()))],
+    );
+    for (name, want) in [
+        ("count", number(1.)),
+        ("titles", text("Deli|Deli|Cafe|Cafe")),
+        ("names", text("Deli,Cafe")),
+        ("missing", number(-1.)),
+        ("first", number(1.)),
+        ("last", number(1.)),
+        ("reversed", text("CafeDeli")),
+        ("entries", text("Deli0,Cafe1")),
+        ("copy", text("Deli0,Cafe1")),
+    ] {
+        assert_eq!(app.output(name), want, "{name}");
+        let (view, _) = app
+            .plan
+            .interface
+            .outputs
+            .iter()
+            .find(|(_, out)| out.name.current == Text::from(name))
+            .unwrap();
+        assert_eq!(
+            app.query(app.plan.views[view].query)[0].label,
+            private,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn collection_join_and_index_search_keep_opaque_rows_distinct() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,type PatternState} from '@commonfabric/pattern-language';
+        interface Item {n:number}
+        export const Read=pattern((s:PatternState<{items:Item[]}>)=>({
+            joined:s.items.join("|"),
+            positions:Array.from(s.items).map(r=>s.items.indexOf(r)).join(),
+            last:s.items.map(r=>s.items.lastIndexOf(r,-2)).join(),
+            next:s.items.map(r=>s.items.indexOf(r,1)).join(),
+            repeated:s.items.flatMap(r=>[r,r]).map(r=>s.items.indexOf(r)).join()
+        }));
+    "#,
+    );
+    assert_eq!(app.output("joined"), text(""));
+    app.supply("items", 1, &[("n", app.value(number(1.)))]);
+    assert_eq!(app.output("joined"), text("[object Object]"));
+    app.supply("items", 2, &[("n", app.value(number(1.)))]);
+    for (name, want) in [
+        ("joined", "[object Object]|[object Object]"),
+        ("positions", "0,1"),
+        ("last", "0,-1"),
+        ("next", "-1,1"),
+        ("repeated", "0,0,1,1"),
+    ] {
+        assert_eq!(app.output(name), text(want), "{name}");
+    }
+}
+
+#[test]
+fn for_each_accumulates_into_a_local_in_a_derived_helper() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,type PatternState} from '@commonfabric/pattern-language';
+        function sum(xs:number[]):number {
+            let total=0;
+            xs.forEach((x,i)=>{total+=x+i;});
+            return total;
+        }
+        export const Read=pattern((s:PatternState<{n:number}>)=>({result:sum([s.n,2,3])}));
+    "#,
+    );
+    app.set_input("n", number(1.));
+    assert_eq!(app.output("result"), number(9.));
+}
+
+#[test]
+fn computed_slice_bounds_preserve_window_order_and_source_keys() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,type PatternState,UI} from '@commonfabric/pattern-language';
+        interface Item {n:number}
+        export const Read=pattern((s:PatternState<{items:Item[];limit:number}>)=>({
+            names:s.items.slice(s.limit-1,s.limit+1).map(r=>r.n),
+            [UI]:<ul>{s.items.slice(s.limit-1,s.limit+1).map(r=><li>{r.n}</li>)}</ul>
+        }));
+    "#,
+    );
+    app.set_input("limit", number(2.));
+    let keys = (1..=4)
+        .map(|id| app.supply("items", id, &[("n", app.value(number(id as f64)))]))
+        .collect::<Vec<_>>();
+    assert_eq!(app.outputs("names"), [number(2.), number(3.)]);
+    let changes = app
+        .paint(&mut Default::default())
+        .into_iter()
+        .filter_map(|cmd| match cmd {
+            render::Command::Render(change) => Some(change),
+            _ => None,
+        });
+    assert_eq!(
+        inserted_items(changes)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>(),
+        [keys[1].id, keys[2].id]
+    );
+}
+
+#[test]
+fn a_bound_handler_folds_a_snapshot_and_keeps_the_seed_in_scope() {
+    let mut app = Survey::source(
+        r#"
+        import {handler,pattern,type PatternState,type Default,UI} from '@commonfabric/pattern-language';
+        interface Visit {n:number}
+        interface State {visits:Visit[];total:Default<number,0>}
+        const count=handler<void,State>((_,s)=>{
+            const seed=s.total;
+            let visits=0;
+            s.visits.forEach(v=>{visits+=v.n;});
+            s.total=s.visits.reduce((a,v)=>a+v.n+seed,seed)+visits;
+        });
+        export const Poll=pattern((s:PatternState<State>)=>({total:s.total,[UI]:<button onClick={count(s)}>Count</button>}));
+    "#,
+    );
+    let id = HandlerId(app.lock.handlers.active["entry#count"]);
+    assert!(app.plan.handlers[&id].bound);
+    assert!(app.plan.handlers[&id].exported_verb.is_none());
+    app.supply("visits", 1, &[("n", app.value(number(2.)))]);
+    app.supply("visits", 2, &[("n", app.value(number(3.)))]);
+    app.send("count", vec![]);
+    assert_eq!(app.output("total"), number(10.));
+    app.send("count", vec![]);
+    assert_eq!(app.output("total"), number(40.));
+}
+
+#[test]
+fn snapshot_callbacks_observe_their_stage_and_implicit_seeds() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,type PatternState,UI} from '@commonfabric/pattern-language';
+        interface Row {n:number}
+        function project(x:number,i:number):number {return x+i;}
+        export const Read=pattern((s:PatternState<{rows:Row[];start:number;end:number}>)=>({
+            result:Array.from(s.rows).slice(s.start+1,s.end-1).filter((r,i)=>i!==1).map((r,i)=>r.n+i).join(),
+            named:Array.from([4,4],project).join(),
+            forward:[1,2,3].reduce((a,n,i)=>a*10+n+i),
+            backward:[1,2,3].reduceRight((a,n,i)=>a*10+n+i),
+            [UI]:<div>{Array.from(["a","b"]).map((x,i)=><span>{x+i.toString()}</span>)}</div>
+        }));
+    "#,
+    );
+    for id in 1..=5 {
+        app.supply("rows", id, &[("n", app.value(number(id as f64)))]);
+    }
+    app.set_input("start", number(0.));
+    app.set_input("end", number(5.));
+    assert_eq!(app.output("result"), text("2,5"));
+    assert_eq!(app.output("named"), text("4,5"));
+    assert_eq!(app.output("forward"), number(135.));
+    assert_eq!(app.output("backward"), number(331.));
+    let commands = app.paint(&mut Default::default());
+    rendered(&commands, text("a0"));
+    rendered(&commands, text("b1"));
+}
+
+#[test]
+fn indexed_filters_and_for_each_count_matching_rows() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,type PatternState} from '@commonfabric/pattern-language';
+        interface Item {n:number}
+        export const Read=pattern((s:PatternState<{items:Item[]}>)=>{
+            let total=0;
+            s.items.forEach((r,i)=>{if(r.n>i){total++;}});
+            return {total,filtered:s.items.filter((r,i)=>r.n>i).length};
+        });
+    "#,
+    );
+    for id in 1..=3 {
+        app.supply("items", id, &[("n", app.value(number(2.)))]);
+    }
+    assert_eq!(app.output("total"), number(2.));
+    assert_eq!(app.output("filtered"), number(2.));
+}
+
+#[test]
+fn keyed_array_copies_and_computed_constant_windows_keep_row_keys() {
+    for source in [
+        "Array.from(s.items)",
+        "Array.from(s.items,r=>r.n)",
+        "s.items.flat()",
+    ] {
+        let expr = if source.contains("r=>") { "v" } else { "v.n" };
+        let mut app = Survey::source(&format!(
+            r#"
+            import {{pattern,type PatternState,UI}} from '@commonfabric/pattern-language';
+            interface Item {{n:number}}
+            export const Read=pattern((s:PatternState<{{items:Item[]}}>)=>({{
+                [UI]:<ol>{{{source}.slice(1+0,1+1).map(v=><li>{{{expr}}}</li>)}}</ol>
+            }}));
+        "#
+        ));
+        app.supply("items", 1, &[("n", app.value(number(3.)))]);
+        let second = app.supply("items", 2, &[("n", app.value(number(3.)))]);
+        let changes = app
+            .paint(&mut Default::default())
+            .into_iter()
+            .filter_map(|cmd| match cmd {
+                render::Command::Render(change) => Some(change),
+                _ => None,
+            });
+        assert_eq!(
+            inserted_items(changes)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            [second.id]
+        );
+    }
+}
+
+#[test]
+fn nested_joins_keep_entry_pairs_and_skip_empty_flat_map_results() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,type PatternState} from '@commonfabric/pattern-language';
+        export const Read=pattern((s:PatternState<{n:number}>)=>{
+            const xs=[s.n,2,3];
+            return {
+                pairs:xs.entries().join("|"),
+                nested:[xs,xs].flat(0).join("|"),
+                selected:xs.flatMap(x=>x===2?[]:[x,x]).join(),
+                pairLengths:xs.entries().map(entry=>entry.length).join()
+            };
+        });
+    "#,
+    );
+    app.set_input("n", number(1.));
+    for (name, expected) in [
+        ("pairs", "0,1|1,2|2,3"),
+        ("nested", "1,2,3|1,2,3"),
+        ("selected", "1,1,3,3"),
+        ("pairLengths", "2,2,2"),
+    ] {
+        assert_eq!(app.output(name), text(expected), "{name}");
+    }
+}
+
+#[test]
+fn flattening_and_reducing_stop_at_the_query_budget() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,type PatternState} from '@commonfabric/pattern-language';
+        export const Read=pattern((s:PatternState<{n:number}>)=>{
+            const xs=[s.n,2,3,4,5,6,7,8];
+            return {total:xs.flatMap(x=>xs.map(y=>x*y)).reduce((a,n)=>a+n,0)};
+        });
+    "#,
+    );
+    app.set_input("n", number(1.));
+    let view = app.plan.interface.outputs.keys().next().unwrap();
+    let query = app.plan.views[view].query;
+    assert!(matches!(
+        app.query_with_budget(query, &mut EvalCounters::default(), 128),
+        Err(Refusal::Limit)
+    ));
+    assert_eq!(app.output("total"), number(1296.));
 }

@@ -598,6 +598,10 @@ impl<'a> Checker<'a, '_> {
                         let value = element()?;
                         let mut ps = vec![value.clone(), T::Number, obj.clone()];
                         let target = match n {
+                            "from" => {
+                                ps.truncate(2);
+                                None
+                            }
                             "toSorted" | "sort" => {
                                 ps = vec![value.clone(), value];
                                 Some(T::Number)
@@ -615,7 +619,19 @@ impl<'a> Checker<'a, '_> {
                             | "findLastIndex" | "filter" => Some(T::Bool),
                             _ => None,
                         };
+                        let prior = self.for_each;
+                        if n == "forEach"
+                            && let Expression::ArrowFunctionExpression(a) = x
+                        {
+                            self.for_each = Some(a.body.span);
+                        }
                         let (t, w) = self.callback(x, &ps, target)?;
+                        self.for_each = prior;
+                        if n == "forEach" {
+                            self.flow.facts.retain(|(key, _), _| {
+                                self.sources[key.0.as_str()].stable.contains(&key.1)
+                            });
+                        }
                         if w {
                             self.facts
                                 .writes

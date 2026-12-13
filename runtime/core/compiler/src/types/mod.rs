@@ -400,7 +400,8 @@ struct Checker<'a, 'b> {
     params: Map<Key, Ty>,
     flow: Flow,
     depth: usize,
-    body_depth: usize,
+    bodies: Vec<Span>,
+    for_each: Option<Span>,
     functions: Vec<(Key, bool)>,
     instantiations: Map<Key, Vec<(Vec<Ty>, Ty)>>,
 }
@@ -426,7 +427,8 @@ pub(crate) fn check<'a>(
         params: Map::new(),
         flow: Flow::default(),
         depth: 0,
-        body_depth: 0,
+        bodies: vec![],
+        for_each: None,
         functions: vec![],
         instantiations: Map::new(),
     };
