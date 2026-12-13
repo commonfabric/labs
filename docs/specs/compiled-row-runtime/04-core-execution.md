@@ -204,7 +204,11 @@ that `abi` defines.
   only by a send from a handler of its own plan, by a rule, or by
   `deliver`. An event to a bound handler is admitted and checked as an
   event to a verb is: the binding it came through proves nothing about
-  its arguments or its sender.
+  its arguments or its sender. An event may instead name an input of the
+  instance. Where that input's binding holds a verb reference, the event
+  goes to the instance and the handler the reference names, with the
+  state the reference holds, and nothing the event carries is read as
+  state. Where the binding holds anything else, the event is refused.
 - **CORE-27.** On the server, `read` and `subscribe` may be called from any
   thread, and they read a snapshot without waiting for the sequencer.
   `submit`, `deliver`, and `park` for one space are called by that space's
@@ -793,7 +797,8 @@ which CORE-20, CORE-21, and CORE-61 remove.
   lattice or a clearance. An event submitted for a session to the handler
   of an effect's response, and one to a handler that only another handler
   sends to, are refused with nothing run. An event to a handler that a
-  template binds and the pattern does not return is admitted.
+  template binds and the pattern does not return is admitted. An event
+  that names an input whose binding holds a field reference is refused.
 - **T-CORE-4. Differential.** Generated functions and every function of
   every plan in the tree give the same record of observations in the
   reference interpreter and in the executor, compared as decoded values.

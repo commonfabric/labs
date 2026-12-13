@@ -145,11 +145,21 @@ placeholders that [the language survey](#the-language-survey) settles.
 
 State is declared by TypeScript types, and by nothing else.
 
-- **LANG-8.** An interface declares a row type. The compiler derives the
-  relation, its fields, and their permanent identifiers from the interface.
-  A handler declares its event and its state as type arguments,
-  `handler<Event, State>(fn)`, and the function's parameters are not
-  described a second time.
+- **LANG-8.** An interface declares a row type: a type whose values have
+  an identity and are held by reference. An object type, written in place
+  or named by a type alias, declares a record type: a value with no
+  identity, held inside whatever holds it (DATA-68). Where a collection
+  of a row type is declared, the compiler derives the relation, its
+  fields, and their permanent identifiers from the interface. A row is
+  made by adding a record to a collection (LANG-19). An object literal
+  given where a row type is expected in any other position is a compile
+  error that offers a type alias, so the type of an event, of a nested
+  value, and of a helper's record parameter is an object type and not an
+  interface. An interface also types an instance by what the instance
+  exports (LANG-62), and a pattern's `Input` may be an interface or an
+  object type (LANG-58). A handler declares its event and its state as
+  type arguments, `handler<Event, State>(fn)`, and the function's
+  parameters are not described a second time.
 - **LANG-9.** A field's type is one of: `boolean`, `number`, `bigint`,
   `string`, a decimal, bytes, `Principal`, a `Vector` (SEARCH-6), a
   reference to an instance typed by an interface it exports (LANG-62), a
@@ -430,8 +440,14 @@ ends.
 
 ### Views
 
-- **LANG-52.** A view is JSX in the record a pattern returns. It uses the
-  existing `cf-*` components and their two-way bindings, such as `$value`.
+- **LANG-52.** A view is JSX in the record a pattern returns, as the
+  record's `[UI]` property. It uses the existing `cf-*` components and
+  their two-way bindings, such as `$value`. A JSX expression is a _view
+  value_, typed `JSX.Element`. A view value is held in a `const`,
+  returned by a helper, chosen by a conditional expression, and placed as
+  a child of an element. It is the type of no field, input, event, or
+  output, and `[UI]` is a key of an object literal and of no written
+  type.
 - **LANG-53.** A list is `collection.map((row) => ...)`. Its elements are
   keyed by row identity. An author writes no key.
 - **LANG-54.** An element named by an imported pattern is a sub-pattern. Its
@@ -442,10 +458,14 @@ ends.
 - **LANG-55.** An element name that resolves to none of a known component,
   a pattern, a pattern reference (LANG-89), and a member of a collection
   of instances (LANG-84) is a compile error.
-- **LANG-56.** An event attribute is bound to a verb, to a handler applied
-  to its state, or to a field reference. The arguments are expressions over
-  the row and the view's values. An event attribute the compiler cannot
-  bind is a compile error.
+- **LANG-56.** An event attribute is bound to a verb reference (LANG-111),
+  which a handler applied to its state is, or to a field reference. It is
+  written as the reference, where the component's event is the event the
+  reference takes, or as an arrow function whose body is one call of a
+  verb reference, as `() => cast({ option, color })`. The call's arguments
+  are expressions over the row, the view's values, and the arrow's
+  parameter, which is the component's event. An event attribute the
+  compiler cannot bind is a compile error.
 - **LANG-93.** An action on one item of a list passes the item: the
   attribute's argument is the row, as in `onCheck={toggle({ item })}`,
   which the compiler passes as a reference (DATA-10). The handler then
@@ -489,11 +509,14 @@ ends.
   `T`, with each array of a row type as a collection (LANG-11), and it is
   also the type of a handler's state. A pattern whose outputs are declared
   apart from its body is written `pattern<Input, Output>(fn)`, and the
-  function's result is then assignable to `Output`. A call of `pattern`
-  with one type argument is outside the language, because TypeScript gives
-  such a pattern no outputs. A pattern is applied by calling it with its
-  inputs, or as a JSX element. Its result is its outputs, its verbs, and
-  its view.
+  function's result is then assignable to `Output`, which does not list
+  the view. In both forms the function's result is one record type:
+  every `return` gives a record with the same fields, a verb is a
+  property of that record and of no record nested in it, and the view is
+  its `[UI]` property. A call of `pattern` with one type argument is
+  outside the language, because TypeScript gives such a pattern no
+  outputs. A pattern is applied by calling it with its inputs, or as a
+  JSX element. Its result is its outputs, its verbs, and its view.
 - **LANG-59.** An input is a value, a reference, or a query that takes
   parameters. Passing a field, a row, or a collection passes a reference to
   it and not a copy. Two sub-patterns that are passed the same field read
@@ -528,6 +551,30 @@ ends.
   send against the interface's field and verb, as it declares a write
   through an input (LABEL-45), and the write is admitted or refused at
   commit like any write through a reference (D6).
+- **LANG-111.** A _verb reference_ is typed `Verb<Event>` (DATA-79). An
+  expression gives one in three ways: a handler applied to its state, as
+  `rate({ ratings })`; a verb read from an instance or a member through
+  its interface (LANG-85); and an input typed `Verb<Event>`. The record a
+  handler is applied to has each field of the handler's `State`. A field
+  given as a field, a row, or a collection is bound by reference
+  (LANG-59), and a field given as any other value is bound as that value.
+  A verb reference is used in four ways. A handler calls it with an
+  event, which sends the event (LANG-41). An event attribute is bound to
+  it (LANG-56). The pattern function returns it as a property of its
+  result, which exports it as a verb under the property's name (LANG-42).
+  It is passed as an input of a sub-pattern, an instance, or a pattern
+  reference. No derived value calls one, no row holds one, and no event
+  carries one.
+- **LANG-112.** A verb reference passed as an input keeps the state it was
+  bound to, and no event sent through it changes that state. A host can
+  therefore hand a kind an operation that acts on one message for one
+  participant, and the kind can act on no other. A handler applied inside
+  a view to a row of a list or to a value the view computes is different:
+  that state is computed where the view is shown and reaches the handler
+  as an event's arguments do, so it proves nothing (LANG-32). A handler
+  that the pattern function returns is applied to fields, collections,
+  and inputs of the pattern, and to nothing a view computes.
+
 A pattern is also a value. A host that is handed a kind after it was
 compiled can store it, pass it on, and make instances of it:
 
@@ -646,22 +693,31 @@ a checker of its own, by the rules of this section.
   | `boolean`, `number`, `bigint`, `string` | `Bool`, `Number`, `Int`, `String` |
   | A union of string literals | `Enum` |
   | The decimal type, bytes, `Principal`, and the context's time and date | `Decimal`, `Bytes`, `Principal`, `Time`, `Date` |
-  | An object type or an interface that declares no row | `Record` |
+  | An object type, written in place or named by a type alias (LANG-8) | `Record` |
   | A tuple of fixed length | `Record`, with its positions as fields |
   | `T[]`, `readonly T[]`, and `Array<T>` over a value type | `Array` |
   | `T \| undefined`, and an optional property | `Optional` |
-  | A union of records that share one property, typed in each record as a different string literal | `Union`, tagged by that property |
-  | An interface that declares a row (LANG-8), as the type of a value | `Row` |
+  | A union of records that share one property, the _tag_, typed in each record as a string literal or a union of string literals, with no literal in two records | `Union`, tagged by that property, with one member for each literal |
+  | An interface (LANG-8), as the type of a value | `Row` |
   | An array of a row type, in declared state or as an input | `Collection` |
   | `Writable<T>` | `FieldRef` |
+  | `Verb<Event>` | `VerbRef` (LANG-111) |
   | A function type, as the type of an input (LANG-60) | `QueryRef` |
   | `Map<K, V>` and `Set<T>`, local to a function | `Map`, `Set` |
   | `unknown` | `Opaque` (LANG-21) |
-  | `void`, and `undefined` as a function's whole result | `Unit` |
+  | `void`, as a function's whole result and as the type of an event that carries nothing, and `undefined` as a function's whole result | `Unit` |
 
   The scope, default, and policy types, `Kept`, `Text`, `Anchor`,
-  `Vector`, `PatternRef`, and the type a guard narrows to are types of the
-  authoring module, and each has the meaning its own requirement gives it.
+  `Vector`, `PatternRef`, `JSX.Element`, and the type a guard narrows to
+  are types of the authoring module, and each has the meaning its own
+  requirement gives it. The arguments of a scope, default, or policy
+  type after its first are declarations and not types of values: a
+  literal type or `[]` for a default (LANG-14), and for a policy a
+  `readonly` tuple of object types whose fields are literal types and
+  subject types of the authoring module, or `typeof h` for a handler `h`
+  (LANG-23, LANG-27). The exclusions that follow do not apply to them. A
+  function type is also the written type of a `const` that holds a
+  function or a handler, where it has no type in a plan (LANG-102).
   `null` is in a type only where LANG-97 allows it. Every other form of
   type is outside the language: an intersection that LANG-101 does not
   compute, a conditional type, a mapped type that LANG-101 does not name,
@@ -670,7 +726,9 @@ a checker of its own, by the rules of this section.
   `object`, `symbol`, and a class.
 - **LANG-101.** A type alias and an interface, generic or not, are
   expanded where they are used, and an interface that extends another has
-  the fields of both. `Partial`, `Required`, `Readonly`, `Pick`, and `Omit`
+  the fields of both, and declares a field of the other again only with
+  the same type. A union that names another union has the members
+  of both. `Partial`, `Required`, `Readonly`, `Pick`, and `Omit`
   over a record or a row type, with their keys written as string literals,
   are computed by their definitions. `A & B`, where each operand is a
   record type or a row type, is the record type with the fields of both,
@@ -689,7 +747,10 @@ a checker of its own, by the rules of this section.
   that call (LANG-58); a `let` with no initializer; an empty array literal,
   `new Map()`, and `new Set()` where no expected type reaches them; and
   the result of a function that calls itself, directly or through other
-  functions. Every other type is inferred.
+  functions. Every other type is inferred. A `const` that holds a handler
+  has the type `(state: State) => Verb<Event>`. It is written where
+  TypeScript requires it, which is where a policy type in the handler's
+  own state names the handler by `typeof`.
 - **LANG-103.** The type of an expression is computed from its parts, in
   one pass over a function in source order, with no fixed point. An
   _expected type_ flows down from a written type, a parameter's type, a
@@ -708,7 +769,12 @@ a checker of its own, by the rules of this section.
   `T | undefined`, and a member of a tagged union to the union. A record
   or a row is assignable to a record type when it has each of that type's
   fields with an assignable type, and an object literal written where a
-  record type is expected has no field the type lacks. A tuple is
+  record type is expected has no field the type lacks. A row type is
+  assignable to no other row type, whatever fields the two declare, and a
+  record is assignable to no row type. A collection of one interface is
+  therefore not a collection of another, and the fields and policies of a
+  relation are declared on one interface. An instance is assignable to
+  an interface whose fields and verbs it exports (LANG-62). A tuple is
   assignable to a tuple of the same length, position by position. An
   array is assignable to an array type with the same element type, or
   with an assignable element type where the target is `readonly`. A
@@ -745,7 +811,9 @@ a checker of its own, by the rules of this section.
   another value.
 - **LANG-107.** `value.name` is typed by the type of `value`: it is a
   field of a record or a row, or a member the language's table lists for
-  that type (PLAN-5). An operator is typed by the standard library table's
+  that type (PLAN-5). Of a tagged union that has not been narrowed, an
+  expression reads the tag and each field that every member declares
+  with one type. An operator is typed by the standard library table's
   row for the types of its operands. The target of a call is a function
   the bundle declares, an export of the authoring module, a member of the
   table, or a pattern reference (LANG-70). A pattern's own function has
@@ -858,10 +926,14 @@ Each exclusion has a replacement in the language or outside it.
 | Module-level variables that change | A function has no state outside its arguments | A field with a scope type |
 | A property name computed from a value | Fields are known when the pattern is compiled | A collection of rows with a field to look up by; a local `Map` |
 | `any`, unresolved types, unchecked casts, non-null assertions | Every value has a static type | A declared type and a decode at the boundary; narrowing |
+| `never`, and a union whose records are told apart by a nested field or by a field that one of them forbids | A union has one tag, on its own records | A tag on the union's records; an optional field that the handler empties in the same event |
 | A key built from strings, numbers, or principals | The system mints identity | A reference; a lookup among rows the code may read |
 | A list encoded in a string | Arrays and records are in the language | An array |
 | A numeric identifier for a relation, a field, or a label class | The system assigns them | Nothing. The compiler derives them. |
 | A write from a derived value | A view has no effects on state | A handler; a rule |
+| Two interfaces for the rows of one collection, one with the policy types and one without, or an inherited field declared again with a policy type | A relation's policy is declared once (LANG-104) | One interface that holds the policy types, and the written type of the handler's `const` where TypeScript asks for it (LANG-102) |
+| `satisfies` on a pattern's result, with a type that lists the view | The view is not an output | `pattern<Input, Output>(fn)`, which checks the result against `Output` (LANG-58) |
+| Verbs returned in a nested record, or only on one path | A pattern's exports are one record | Verbs returned as properties of the result on every path, each making its own check of who acts |
 | A handler exported for tests or repair only | Every verb is callable by a client | Seeding through the pattern's verbs; a migration |
 | Code that holds a credential or waits on a network | A pattern does not wait | A connector, reached through a sink |
 | Unrestricted browser code | The language is closed | A guest frame |
@@ -1048,20 +1120,43 @@ implementation plan sets out.
   type" or "Type error" at the stated location. The rejected fixtures
   include each excluded form of type; an intersection of a string with a
   record, one of a record with a union, and one of two records that give
-  one field two types; a call of `pattern` with one type argument, and one
-  whose function's first parameter has no written type; a parameter with
-  no written type; an empty array literal that no expected type reaches;
-  a function that calls itself with no written result; a generic call
-  whose matching leaves a type parameter open, which compiles once the
-  argument is written; an object literal with a field its expected type
-  lacks; an array assigned to a mutable array of a wider element type; a
-  read after a narrowing was ended by an assignment, by a write, and by a
-  call of a helper that writes; an overload declaration; and `enum`. The
-  accepted
-  fixtures include an intersection of two records, which has the plan
-  type of the interface that extends both, and a pattern declared by its
+  one field two types; an object literal assigned to a field of a row
+  type; a collection of one interface given where a collection of another
+  with the same fields is expected; a call of `pattern` with one type
+  argument, and one whose function's first parameter has no written
+  type; a parameter with no written type; an empty array literal that no
+  expected type reaches; a function that calls itself with no written
+  result; a generic call whose matching leaves a type parameter open,
+  which compiles once the argument is written; an object literal with a
+  field its expected type lacks; an array assigned to a mutable array of
+  a wider element type; a read after a narrowing was ended by an
+  assignment, by a write, and by a call of a helper that writes; an
+  overload declaration; `never`; a union of records told apart only by
+  a field nested in each; a pattern function whose two `return`
+  statements give different fields; a verb in a record nested in a
+  pattern's result; `[UI]` in a written type; a field typed
+  `JSX.Element`; an interface that declares an inherited field again
+  with another type; and `enum`. The accepted fixtures include an
+  intersection of two records, which has the plan type of the interface
+  that extends both, a tagged union one of whose members has two
+  literals as its tag, narrowed by each literal and read for a field
+  every member declares before any narrowing, a view value held in a
+  `const` typed `JSX.Element | undefined`, a handler whose state holds a
+  field with a policy type that names the handler, with the handler's
+  `const` given its written type, a pattern with a written
+  `Output` whose result also has a view, and a pattern declared by its
   function's parameter, whose outputs have the type of the function's
   result. Each accepted fixture passes plain evaluation.
+- **T-LANG-22. Verb references.** A host applies a kind and binds, as one
+  of its inputs, a handler applied to one message and one participant.
+  The kind's button sends through that input, and the event acts on that
+  message for that participant. An event a client sends to the same input
+  with other state in its arguments acts on the same message. An event
+  attribute bound to an arrow function that calls a verb reference sends
+  the arguments the arrow computes. A verb reference as a field of a row
+  type, as part of an event's type, and called in a derived value each
+  fail to compile, as does a returned handler applied to a value its view
+  computes.
 
 ## Interfaces to other modules
 
