@@ -1340,11 +1340,6 @@ Where the implementation departs from that text:
 - None of its evidence atoms but `ReleaseDecided` and `AnswerReleased` is minted.
   The code enforces each guard directly, and the run's receipts record each
   verdict, with the digests of the proposal and the action it judged.
-- The consent checker judges the whole set of the run's intents and standing
-  grants, and the receipt names no one of them. When a standing grant ends, each
-  request to the person made while the run held it, each action judged then
-  and not yet sent, each need stated then, and each value a search or a need
-  released then, ends with it, though an intent may have covered it.
 - Whether a node reference names an element of the current document, in a frame on
   the bound site, is learned from the host's description of it, after consent
   rather than in the first step. A refusal there delivers nothing.
@@ -1355,14 +1350,27 @@ Where the implementation departs from that text:
   one entered into a card form's fields, so that an agent enters payment details
   it has without a hand-off. This admits more than the specification.
   `cfc-spec-correspondence.md` records the direction it follows.
-- Each payment card number in the person's words is held as a reference that
-  no model reads, where R-prompt and BD28 (§13.13.19.10) let those words reach
-  every site a session contacts, and §13.13.19.7 and §13.13.19.11 let a
-  research agent enter card details the person wrote anywhere. Only an
-  elevated input into a card form of a locked-down session, on a page that
-  loaded over verified TLS, enters the number, under the label of the person's
-  words. This admits less than the specification, except that the input into
-  a card form rests on the card-field departure above, which admits more.
+- Each payment card number in the person's words is held as a reference that no
+  model reads, where R-prompt and BD28 (§13.13.19.10) let those words reach
+  every site a session contacts, and §13.13.19.7 and §13.13.19.11 let a research
+  agent enter card details the person wrote anywhere. The runner writes no
+  number to its database: every string and field name it writes there, but ids,
+  tokens, digests, codes and labels, holds each number only as its last four
+  digits, describing so, the first time it opens a database, each number that a
+  row an older runner wrote holds and retaking the digest of each intent that
+  runner minted over the words so described, and its job API hands out what the
+  database holds. It keeps the person's words as written only in its process's
+  memory, for the job's run, and no screen, attachment, model output or result
+  so. The harness writes none to the files it keeps of a run or a task given by
+  file, describing each number there so but in ids, digests and paths, though a
+  model of a job that does not browse reads the words as given. A job's
+  structured result reaches its caller as the model gave it, and the runner
+  removes the file the harness wrote it to as the job's run ends. Only an
+  elevated `fill` or `type` into a card-number field (`cc-number`) of a
+  locked-down session, on a page that loaded over verified TLS, whose consent
+  checker named a consent whose words hold the number, enters it, under the
+  label `anyOf(User(p), card-number)`, as BD37 of commonfabric/specs#126 rules.
+  This admits less than the specification.
 - `state_need` and `start_browsing` release what a task needs of the person's
   data by §13.13.19.13 of
   [specs#125](https://github.com/commonfabric/specs/pull/125), which merged
@@ -1372,11 +1380,19 @@ Where the implementation departs from that text:
   the consent checker's assessment, or to one site; and a job's agent may
   start a browsing run whenever it judges the web would help, releasing its
   task text by R-prompt or R-need (BD33) and values it found by R-need or to
-  one site. The section lists as not bounded what a
-  misled agent and checker release. The code adds no bound of its own to
-  `state_need`; `start_browsing` admits less in three ways, which
-  `agent-browsing-sessions.md` lists among its departures. The gap
-  closes when the snapshot is regenerated at a commit that holds the section.
+  one site. Either may name a site whose signed-in session shows a value
+  (BD36): a reading run then reads it there, and what a signed-in session
+  showed is released to another site or to the task, the exception to S1
+  that the section makes, on the same criterion and basis as the person's
+  stored data. That run's reader scrolls, and a need's text that holds what
+  a page wrote is held by reference, as
+  [specs#126](https://github.com/commonfabric/specs/pull/126) settles and
+  ahead of its merge. The section lists as not bounded what a misled agent
+  and checker release, from the person's accounts included. The code adds no
+  bound of its own to `state_need`; `start_browsing` admits less in three
+  ways, which `agent-browsing-sessions.md` lists among its departures. The
+  gap closes when the snapshot is regenerated at a commit that holds the
+  section.
 - The sources a search reads are the command host's to keep to the person's own.
   An answer that a hit with a clause neither caveats alone nor a well-formed
   clause with `User(p)` among its alternatives took part in is refused whole,

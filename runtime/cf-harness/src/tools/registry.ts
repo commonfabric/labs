@@ -27,6 +27,7 @@ import {
 import { loomSearchReleasedTool } from "./loom-search-released.ts";
 import { startBrowsingTool } from "./start-browsing.ts";
 import { stateNeedTool } from "./state-need.ts";
+import { giveValueTool } from "./give-value.ts";
 import { bashTool } from "./bash.ts";
 import { browseTool } from "./browse.ts";
 import { browserTool } from "./browser.ts";
@@ -76,6 +77,7 @@ const BROWSING_TOOL_TABLE = {
   browse: browseTool,
   page: pageTool,
   answer: answerTool,
+  give_value: giveValueTool,
 } satisfies Partial<BuiltinToolTable>;
 
 const ORDINARY_TOOL_TABLE = {

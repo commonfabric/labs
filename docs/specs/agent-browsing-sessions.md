@@ -45,7 +45,9 @@ job starts, between sessions and that child. So no combination of an older or
 newer Weaver, CFS and runner loses what works today. With all three new, a job
 whose words the person consented to may start browsing runs, and its own agent
 judges whether to ("Which runs browse", below); a job without consent has no
-browser. The child's path is deleted when no supported Weaver lacks sessions and console
+browser. A need read at a site works only where the Weaver also sends
+`"scopes": true`, which says it keeps the browsing scopes the harness mints
+for reading runs (contract B, "Minted scopes"). The child's path is deleted when no supported Weaver lacks sessions and console
 turns browse in sessions too.
 
 Revisit this design when any of the following changes: the Weaver gains a
@@ -93,8 +95,9 @@ gains a source that a declassifier reports as missing today.
   else to them.
 - **Checker agent.** A logged-in agent, started fresh, that judges one
   proposed action on its session. It answers true or false.
-- **Consent checker.** A subagent with no session. It judges whether a goal
-  falls within the person's consent, and answers true or false.
+- **Consent checker.** A subagent with no session. It judges which of the
+  person's consents covers a goal, and answers with that consent's name, or
+  `none`.
 - **Typed value.** A value whose type is one of: boolean, number, date, one
   string from a list the asker supplied (an enumeration), site, URL reference,
   node reference, or passage reference. An answer may be a record with named
@@ -210,9 +213,9 @@ gains a source that a declassifier reports as missing today.
       context, allows release to the session's site. The same check guards
       every outbound channel of the main agent: a `session-open` address, a
       question or enumeration handed to a subagent, and any tool argument.
-   2. The consent checker answers true for the goal and the whole action,
-      which it is shown: the operation, the site, the address or a URL
-      reference's site, and the value (rule 7).
+   2. The consent checker names a consent of the run that covers the goal and
+      the whole action, which it is shown: the operation, the site, the address
+      or a URL reference's site, and the value (rule 7).
    3. The Weaver's `describe` operation reports facts about the target, and
       from those facts the code picks the checkers (rule 8). From the same
       facts, the code refuses an input that enters a value into a password
@@ -284,6 +287,17 @@ gains a source that a declassifier reports as missing today.
      narrows an earlier one does so. The consent checker is told both. While a
      job runs, its own words still cover what they asked for. Once it has
      ended, the person says again what they want.
+   - The consent checker is shown each consent under a name, `request 1`,
+     `request 2` and so on in the order the person sent them, then
+     `standing grant 1`, and answers with the name of the one that covers what
+     it judges, a request where a request and the grant both do, or `none`.
+     The harness takes only a name of a consent the run still holds, and the
+     receipt, or the evidence of a need or a start, cites that consent. So an
+     action, need or start that only the standing grant covers ends with the
+     grant, its question to the person or its reading run included, and one
+     that a request covers does not. A need or start that no consent checker
+     judged cites the standing grant while the run holds one, and otherwise an
+     intent.
 
    A run with neither source does not browse ("Which runs browse",
    below). Nothing in this design shows the person an
@@ -349,7 +363,10 @@ gains a source that a declassifier reports as missing today.
    label, clause by clause (§13.13.19.14): a job's result with the label of all
    the run read (`report.resultLabel`), the text and the tool steps of each
    turn with the label of the model context they were written in, and each receipt with the label of
-   what decided it and of the main agent's context. Each of these follows §13.13.19 of the CFC specification.
+   what decided it and of the main agent's context. Whatever reads them again
+   gets the label with them: the job API's views and events, and a follow-up
+   job, which goes on from the run only where its read ceiling admits the label.
+   Each of these follows §13.13.19 of the CFC specification.
 
    The CFC specification rules as follows (§13.13.19, merged in
    [specs#113](https://github.com/commonfabric/specs/pull/113)):
@@ -530,24 +547,99 @@ gains a source that a declassifier reports as missing today.
     four whose last has one to four digits, or in groups of four, six and five
     or four digits. Separators of one kind stand between every two groups:
     white space or zero-width spaces, or a dot, a slash, or a hyphen, dash or
-    minus sign, with or without white space around it. Of a card in five
+    minus sign, with or without white space around it. Neither a letter nor a
+    digit stands just before or after the digits, so the digits inside an id
+    or a hexadecimal digest are never taken for a number. Of a card in five
     groups, the shortest number is taken, since a security code written after
     a card is the commoner. A number written otherwise, with commas, with mixed
     separators, in other scripts' digits, or run together with its security
     code, is not found, and models read it as written.
     - A number in words the person consented to is held under its reference.
       A number in words that no consent of the run covers, such as an earlier
-      job's prompt, becomes words that say what it was, and nothing enters it.
-    - Only `browser_act` on a locked-down session enters the number, and only
-      into a form that the page marks as having a field for card details. The
-      number carries the label of the person's words, and code sends it only
-      to a page that loaded over verified TLS, checked again after the
-      checkers run. The input is elevated (rule 6). Which site receives it is
-      the checkers' and the consent checker's to judge. Its judges see the
-      reference's description and token, never the digits. No reader agent is
-      handed one, and no research agent learns the digits from the person's
-      words. A page that shows the number back after it is entered shows it to
-      the agents that read that page, as it shows any of the person's data.
+      job's prompt or what the person's screen showed (a job's
+      `quotedContext`), becomes words that say what it was, and nothing enters
+      it.
+    - Only a `fill` or `type` of `browser_act` on a locked-down session enters
+      the number, and only into a card-number field, one whose `autocomplete`
+      is `cc-number`, in an input whose consent checker named a consent whose
+      words hold the number (R-card). The checker may name only those, and is
+      shown the person's other requests and grants, since a later request can
+      take back an earlier one. The number is labeled
+      `anyOf(User(p), card-number{p, intentId})`, with an alternative for each
+      consent whose words hold it, which no agent's ceiling admits and only
+      that check releases. Code sends it only to a page that loaded over
+      verified TLS, checked again after the checkers run. The input is
+      elevated (rule 6). Which site receives it is the checkers' and the
+      consent checker's to judge. Its judges see the reference's description
+      and token, never the digits. No reader agent is handed one, and no
+      research agent learns the digits from the person's words. A page that
+      shows the number back after it is entered shows it to the agents that
+      read that page, as it shows any of the person's data.
+    - The harness holds a number only while a consent whose words hold it
+      lasts, and discards it, with its reference, when the last such consent
+      ends: the standing grant's end, or the run's.
+    - Every copy of the person's words that the harness or the runner stores
+      holds the reference, or words that show only the last four digits. The
+      files a run writes of itself under its run root, its transcript and run
+      state among them, and a task given to the model by file hold what its
+      models were given with each other number so described, though a model of a
+      job that does not browse reads the words as written; a run continued or
+      resumed from those files reads the descriptions. Those files keep as they
+      are the fields that name an identifier, such as a run's id, a tool call's
+      id, a digest or a path (`holdsIdentifier()` in `card-numbers.ts`), at any
+      depth, or, in a tool's output, among its own fields alone. A job's
+      structured result is its model's own output, which reaches the job's
+      caller as the model gave it: the harness writes it to a file in the
+      conversation's workspace, and the runner removes that file as the job's
+      run ends, once it has read it, so no later job's model reads it. The
+      runner describes each number so in every string it writes to its database,
+      as it writes it: a job's request, its `context` included, each message and
+      its attachments, each want's grant words, the text, outputs, errors and
+      receipts of every event, their evidence included, and a job's result and
+      report. It writes as they are only the fields that hold ids, tokens,
+      digests, codes or labels, which its store names in one place, with the
+      same `holdsIdentifier()` for the fields of an event or a report, which
+      goes by a field's name and, where only the end of the name says so, takes
+      a value with white space in it for words: a request's inputs, the routes
+      of its spaces, its mounts, its image bytes and the command host's ids in
+      its `context`; and of an event or a report,
+      the ids of runs, subagents, sessions, commands, messages, jobs, passages
+      and scopes, a site, the consent an action rested on, error codes, labels,
+      digests, and where a run's artifacts are. A number in a field's name is
+      described as one in a string is, with a number after it where the record
+      already has a field of that name. The first time it opens a database,
+      which it records there, it so describes each number that a row an older
+      runner wrote holds, and retakes the digest of each intent that runner
+      minted over the words as they then hold them. So a number that a page
+      showed back is described in a receipt or a passage too. The runner keeps
+      as written, only in its process's memory, the person's words that a
+      consent can hold, a job's task and standing grant's words and a message's
+      words, and the instructions given with a job or a message, which no
+      consent covers, from when it accepts them until the job that holds them
+      ends, however it ends, since the harness is given the number through them.
+      It keeps no screen, attachment, model output or result so. Of a want's
+      latest grant words it keeps, while the want is live, only an HMAC under a
+      key it generates when it starts and holds only in memory. A follow-up is
+      given the earlier job's request as the database holds it, whenever it
+      opens, since no consent of the follow-up covers those words. A job that
+      outlives the process, queued or running across a restart, runs with no
+      number to enter, so its card entry fails closed. An intent's digest is of
+      the words with each number so described. A request or message sent again
+      is compared with the first as described, and, since two numbers can end in
+      the same digits, by the HMAC under the same key of the whole of what was
+      sent. The runner keeps that HMAC in memory for the latest thousand
+      requests and messages that held a number, after their jobs end too. Where
+      it has none, as after a restart, or where what is sent again holds its
+      numbers only as described, the first comparison decides. A job's standing
+      grant is compared with the want's latest grant by their HMAC while the
+      runner holds both so, and as described otherwise. A listing of jobs by a
+      value of their `context` matches the value as given or as described, so
+      two values shaped like card numbers that end in the same four digits match
+      the same jobs: the runner describes a `context`, which models are shown as
+      the person's screen, but for the command host's ids. The job API hands out
+      jobs, messages and events as the database holds them, so it hands out no
+      number. The browser host's stream alone carries a number the person wrote,
+      into the field it is entered in.
     - A continued run holds none of an earlier run's references, so the person
       writes the number again.
 
@@ -575,7 +667,7 @@ the CFS relay (`src/lib/agent_jobs.py`, `/agent-job-browser`), and the
 Weaver's `AgentBrowserPump`.
 
 **Requests.**
-`{ "id": string, "session"?: string, "holdsAccount"?: true, "operation": Operation }`.
+`{ "id": string, "scope"?: string, "session"?: string, "holdsAccount"?: true, "operation": Operation }`.
 The harness chooses the `session` name, which must match
 `^[A-Za-z0-9_-]{1,64}$`. A request with no `session` addresses the run's
 unnamed session. The unnamed session behaves exactly as today's single
@@ -583,6 +675,26 @@ session does, so an older harness keeps working. The harness always names
 a session. Each `id` is unique across all sessions of a run. A malformed
 `session` makes the request unreadable as an operation, and the Weaver
 refuses it as `invalid`. `withdraw` keeps its shape.
+
+**Minted scopes.** A request with no `scope` is in the job's own browsing
+scope, the one CFS reports as `context.browsingScope`, else the job's want. A
+request may name a scope the harness minted for a reading run ("Reading runs",
+BD36), which matches `^reading-[A-Za-z0-9_-]{1,56}$` and so never equals a
+scope CFS names. A minted scope is a namespace of its own: its session names,
+its `session-list` and the URL references its sessions mint are its own, and a
+`UrlRef` minted in one scope does not open in another. `site-of` ignores
+`scope`. The harness opens only `locked-down` sessions in a minted scope and
+never sends `read-only` there, which the Weaver may refuse as `invalid`. A
+minted scope's sessions are not kept: the harness closes them when the
+reading run ends, and the Weaver ends any that remain when the job that
+opened them ends, as it ends read-only sessions. `sign-in` works there as in
+any locked-down session, by both routes. Activity lists them with the run's
+other sessions; the `reading` receipt (contract D) says which reading run
+they belonged to. A Weaver older than minted scopes ignores `scope`, so the
+harness starts a reading run only for a host that declares
+`"browserHost": {"sessions": true, "scopes": true}`, and refuses a need with
+`at` otherwise. The CFS relay passes `scope` through unchanged, as it passes
+`session`.
 
 **Session operations.**
 
@@ -745,7 +857,9 @@ been detached, succeeds and changes nothing.
 **Channels.** Every channel allows one operation outstanding per session,
 where the unnamed session counts as one session. A resumed stream sends again
 every operation that is still outstanding in every session. The harness
-interface is `perform(request: { session?: string; operation }, signal)`.
+interface is `perform(request: { scope?: string; session?: string; operation }, signal)`.
+Each session of each minted scope is a queue of its own, apart from the
+session of the same name in the job's own scope.
 
 ### C. `loom search` released to a site
 
@@ -906,7 +1020,11 @@ Labs and CFS agree on this shape:
   goal the main agent wrote. Each receipt is one of:
   - `{ type: "subagent", id, role: "research" | "logged-in" | "reader" | "checker" | "consent-checker" | "finder", session?, question, schema }`
   - `{ type: "answer", subagent, status: "answered" | "no-answer", value? }`
-  - `{ type: "action", id, session, site, action, from?, reason?, goal, tier?: "ordinary" | "elevated", proposalDigest?, actionDigest?, verdicts: [{ by: "consent" | "goal" | "scam" | "side-effect", verdict: boolean | null }], outcome: "performed" | "refused" | "failed", handoff?: "done" | "declined", refusedAt?: "code-checks" | "consent" | "describe" | "checkers" }`
+  - `{ type: "action", id, session, site, action, from?, reason?, goal, tier?: "ordinary" | "elevated", proposalDigest?, actionDigest?, verdicts: [{ by: "consent" | "goal" | "scam" | "side-effect", verdict: boolean | null }], consent?, outcome: "performed" | "refused" | "failed", handoff?: "done" | "declined", refusedAt?: "code-checks" | "consent" | "describe" | "checkers" }`
+
+    `consent` is the consent the consent checker named as covering the action:
+    an intent's id, or `want:<id>` for a standing grant. The consent verdict is
+    `true` when it named one the run held.
 
     `proposalDigest` is the SHA-256, as hex, of what the consent checker judged:
     the receipt's `id`, which no other action shares, with the goal, operation, a
@@ -920,7 +1038,7 @@ Labs and CFS agree on this shape:
     `from`, `"weaver-profile"` or `"owner"`, and a hand-off names its `reason` as
     the `handoff` operation does. `handoff` says how the person ended a hand-off,
     or a sign-in from `owner`. There is no separate receipt for either. Route 2 of signing in is a sequence of ordinary actions.
-  - `{ type: "need", need: { what, level, schema, why, to }, outcome: "released" | "none" | "refused" | "failed", reason?, evidence?, leftOut? }`,
+  - `{ type: "need", need: { what, level, schema, why, to, at? }, outcome: "released" | "none" | "refused" | "failed", reason?, evidence?, leftOut? }`,
     one for each need the main agent states with `state_need`, as code checked
     it. `refused` is a need with no basis, one after the run's last release
     to its task, or one whose search the command host refused or that read data
@@ -933,10 +1051,52 @@ Labs and CFS agree on this shape:
     each as `{ source, reason: "switched-off" | "not-connected" }`. `evidence` holds
     the atoms of the release, which carry a digest of the value and never the
     value. A finder's `subagent` receipt holds fixed words in place of its
-    question, which quotes the person's data.
+    question, which quotes the person's data. A need with `at` is also
+    refused where the host keeps no minted scope (`reading-unavailable`), or the
+    stating agent holds a clause the person may not add to or one scoped to
+    another site (`label`), and fails (`search-failed`) where its reading run
+    failed.
+  - `{ type: "reading", id, scope, site, need, task, evidence, outcome: "found" | "none" | "failed" }`,
+    one for each reading run ("Reading runs", below): its own run, the scope
+    minted for it, the site it read at, the need, the task text its main agent
+    was given, the `ReleaseDecided` that released the need's text to the site,
+    and whether it gave the need a value, found none, or failed, its session
+    not opening at the site or the run ending in an error. It holds no value.
+    Its label is that of the need's text joined with all the run observed,
+    however it ended. The agents and actions of the run record their
+    own receipts, as any run's do, with the reading run's `run`.
 - A receipt never holds a checker's reasoning.
 
 The Weaver renders the receipts.
+
+### E. The masked form of a card number
+
+Labs and CFS each store copies of the person's words with every payment card
+number in them replaced by the same text, and CFS compares its masked copy of
+a want's words with the masked `request.task` the runner hands back. The
+replacement is therefore part of the contract between the two, and neither
+changes it without the other. The files are labs
+[`runtime/cf-harness/src/browsing/card-numbers.ts`](../../runtime/cf-harness/src/browsing/card-numbers.ts)
+(`describeCardNumbers`) and CFS's `src/lib/card_numbers.py`, which is tested
+against the same cases.
+
+- A card number is replaced by exactly
+  `[the payment card number the person wrote, ending NNNN]`, where `NNNN` is
+  the number's last four digits in ASCII, brackets included.
+- Replacing is idempotent: masked text holds no card number, so masking it
+  again changes nothing.
+- A card number is 13 to 19 digits, in ASCII or fullwidth form, that start
+  with a digit from 2 to 9 and pass the Luhn check. They are written in one
+  unbroken group; in groups of four, the last of one to four digits; or in
+  groups of four, six, and five or four digits. Between every two groups
+  stands a separator of one kind: white space (zero-width spaces and joiners
+  included), a dot, a slash, or a hyphen, dash or minus sign, with or without
+  white space around it. Of a number printed in five groups, the shortest
+  card number is taken.
+- No ASCII letter, ASCII digit or fullwidth digit stands just before or after
+  the run of digits, so digits inside an identifier or a hexadecimal digest
+  are not taken for a card number, while a number written against Chinese,
+  Japanese or Korean words still is.
 
 ## What each repository builds
 
@@ -1073,14 +1233,14 @@ a job of the want.
   live, and only for the words `grant` names. Once it no longer holds for the
   words in a running job's `context.standingGrants`, for the same person, that
   job's grant ends for good. The harness withdraws each request to the person
-  that the run made while it held the grant and that the person has not
-  answered, and does not send an action whose consent the consent checker
-  judged while the run held the grant. An operation already sent otherwise
-  completes, since every check it rests on was made while the grant held. From
-  then on the grant is in none of the run's consent: no check accepts it, the
-  consent checker is not shown its words, a value released under it and a
-  card number that only its words hold are not entered, and a need stated
-  while the run held it releases nothing (`consent-ended`). A run left with no
+  that the run made under the grant, one whose consent checker named it, and
+  that the person has not answered, and does not send an action whose consent
+  checker named it. An operation already sent otherwise completes, since every
+  check it rests on was made while the grant held. From then on the grant is
+  in none of the run's consent: no check accepts it, the consent checker is
+  not shown its words, a value released under it and a card number that only
+  its words hold are not entered, and a need or start that rests on it releases
+  nothing (`consent-ended`). A run left with no
   consent sends the host nothing more. A later call that gives the grant again
   does not give it back to that run. The runner keeps each want's latest
   call, and a job starts with its grant only when that call gives it for the
@@ -1132,8 +1292,8 @@ policy admit that label.
     consent covers, and text fixed by the harness, R-prompt covers the task
     text, whether the person wrote it or the starter reworded it. The starter
     has then called no tool, and was given no `instructions`, `context`,
-    attachment, image, input, result schema, earlier transcript, or message
-    without an intent.
+    attachment, image, input, result schema, preloaded skill, earlier
+    transcript, or message without an intent.
   - Otherwise the start is also a need to the task, which the starter states
     and supplies, and R-need releases it with a basis: what the starter holds
     has no caveat, or the consent checker judged the task text and the needs
@@ -1163,7 +1323,10 @@ policy admit that label.
   named as what brought it to the need's level, and the value is released by
   the rule of the need's destination, with the label of what the starter
   holds. Where that holds a clause scoped to one site, the value may come from
-  it, and no need is released. A need to the task is counted toward the run's
+  it, and no need is released. In place of a value, a need may name a site
+  whose signed-in session shows it, `at`, and a reading run reads it there
+  before the run starts ("Reading runs", below). A need to the task is
+  counted toward the run's
   eight, whatever its outcome, and the main agent finds a released value in
   its first message, each string as a value reference. A value released to
   one site is held until the main agent has a locked-down session bound to
@@ -1201,7 +1364,9 @@ policy admit that label.
   which keeps that run's count of needs. What the person declined in a run
   stays declined for the rest of the job.
 - **Follow-ups.** A follow-up job goes on from its predecessor's run, as any
-  follow-up does, with the labels of what that run's agent read. `continues:
+  follow-up does, with the labels of what that run's agent read, and only
+  where its own read ceiling and observation policy admit them: the harness
+  refuses to go on otherwise, and the job fails. `continues:
   true` goes on from the latest browsing run of the conversation, which the
   run that started it records, when that run browsed for the same person in
   the same browsing scope and its whole transcript is labeled. The main
@@ -1300,7 +1465,9 @@ The main agent receives each released hit as an opaque value reference, with
 agent never sees the value's text. It may enter the reference into a page blind,
 under rule 6. When the label of a question to a logged-in agent on S holds a released value, the harness gives that agent no `scroll`,
 which makes it a reader (§13.13.19.4). Its remaining operations reach no
-site, so its ceiling admits `released-to-site(S)`.
+site, so its ceiling admits `released-to-site(S)`. A reading run's reader
+keeps `scroll`: the only released value its question holds is its need's
+text, which was released to S before the run started ("Reading runs").
 
 The release also returns `missing`, one entry for every source that a
 declassifier needs and search does not have, which the harness reads from
@@ -1322,11 +1489,71 @@ brings the value to the stated level and validates it, and R-need or
 R-declassify (`stated-need`) releases it to the task or to one site. The
 harness's README, "Browser sessions", gives the steps. A run's starter
 states needs too, supplying their values ("Which runs browse", above). A need
-with `at` (BD36), and a need whose `from` names a passage (BD34), are not
-built yet. Each need to the task that comes to an outcome, a value or `none`,
-counts toward the run's eight, and is counted before its search. The count is
-kept in memory for each run, and the value references for each job, so a
-resumed run starts a new count.
+with `at` is answered by a reading run ("Reading runs", below). A need whose
+`from` names a passage (BD34) is not built yet. Each need to the task that
+comes to an outcome, a value or `none`, counts toward the run's eight, and is
+counted before its search. The count is kept in memory for each run, and the
+value references for each job, so a resumed run starts a new count.
+
+#### Reading runs
+
+A need may name, as `at`, an https site `s` whose signed-in session shows the
+value (§13.13.19.13, BD36). `state_need` takes it as `at`, and a starter's need
+as `at` in place of `value`. The harness answers it with a reading run, whose
+main agent reads the value at `s`; code holds the rest:
+
+- **Before it starts.** The need's text goes to `s`, so it is released there
+  by R-declassify (`ReleaseDecided{declassifier: "stated-need", site: s}`,
+  bound to the need's digest), and the label test applies: a stating agent
+  whose context holds a clause the person may not add to, or one scoped to a
+  site other than `s` (another site's account data, or a value released to
+  another site, by the rule a starter's `confinedSite()` applies), states no
+  such need (receipt reason `label`), and a context of caveats alone may. The need needs
+  a basis whatever its destination, the consent checker's verdict naming `s`
+  where the stating agent has read what others wrote, and a need to the task
+  is counted. A host that did not declare `"scopes": true` reads at no site,
+  and such a need is refused before anything is counted (`reading-unavailable`).
+  A starter that holds a clause scoped to one site starts no reading run, as
+  it releases no value of its own.
+- **The run.** The harness mints a browsing scope, `reading-<uuid>`, and opens
+  one locked-down session in it at `s` itself, which sends `s` nothing but its
+  own address. The run's consent is the stating run's, and so are its standing
+  grant and scope ends. Where the need rests on the standing grant, all the
+  run's consent ends with the grant, its requests included. Where the consent
+  checker found that a request covers the need, the grant's end takes only the
+  grant from the run. Its main agent's task text is fixed words that quote
+  the need's `what` and schema and name `s` and the session, and its context
+  starts with the label of the need's text. Where that text holds what a page
+  wrote, which the main agent's observation policy refuses, the agent holds
+  the `what` and the schema as a value reference that it hands to the
+  logged-in agents it asks, and never reads them; its task text then names
+  the kind of the value in words code fixes. Its tools are `browser_sessions` (sign-in and
+  hand-off; it opens and closes no session), `browser_act`, `ask_agent`
+  (logged-in agents only, handed no value but that reference) and
+  `give_value`. A logged-in agent it asks holds a released value, the need's
+  text, and so is a reader, which here may scroll, since that text was
+  released to `s` before the run started. The two rulings this rests on are
+  [specs#126](https://github.com/commonfabric/specs/pull/126)'s, and their
+  deciding sites carry its marker.
+- **The value.** `give_value` names the answer that holds the value, by the
+  `outputId` of the `ask_agent` call that returned it, and the field of a
+  record; or says none was found. The harness takes the value from the
+  answer, with each passage's text in place of its reference, so no main agent
+  writes or reads it. Its label is the answer's and each passage's, which is
+  account data of `s` and the page's caveats, less the clauses of the need's
+  text. A run whose session does not open at `s`, or that ends in an error,
+  read nothing that answers the need, and fails: the need comes to the error
+  `search-failed` and no outcome, as for a search that did not complete, with
+  no evidence, is not counted, and holds nothing for a site. The run's
+  sessions are closed however it ends, one whose opening it stopped waiting
+  for included.
+- **The release.** Steps 2 to 4 of any need follow, with the reading run's
+  logged-in agent as the author of `Generalized`. R-need or R-declassify
+  releases the value, whose label then holds `web-account-data{p, s}` and
+  `User(p)` beside the release; a value with account data of any other site is
+  not released. The stating agent is given a reference to it whatever its
+  form. The outcome carries what the reading run observed, released as the
+  value is, and a `reading` receipt records the run.
 
 #### Passage references
 
@@ -1498,7 +1725,8 @@ specification changes:
   data or of a value released to one site stays as it is on the start, and
   confines the run's main agent to that site, and no value the starter
   supplies is released while it holds such a clause, since the value may come
-  from it. This admits less than the specification.
+  from it; nor is a need read at a site, whose text would go there. This
+  admits less than the specification.
 - **The release is decided in the harness when the search returns**, not at
   the commit point where the value leaves for the site (§7.3.6.4). The
   released label travels with the value, and the harness checks it at rule
@@ -1519,13 +1747,6 @@ specification changes:
   judged. Of the evidence atoms, only `ReleaseDecided` and `AnswerReleased` are
   minted. Minting the others belongs to the change that re-derives the kernel at
   the merged specification.
-- **Consent names the whole set.** The consent checker judges an action against
-  all of the run's intents and standing grants, and no receipt names the one that
-  covers it. So when a standing grant ends, each request to the person made
-  while the run held it, each action judged then and not yet sent, each need
-  stated then, and each value a search or a need released then, ends with it,
-  though an intent may have covered it. This admits less than the
-  specification.
 - **A node reference is checked against its document after consent.** The
   harness learns from `describe` whether the element is in the current document,
   in a frame on the bound site. That follows the consent step, where §13.13.19.9
@@ -1563,11 +1784,10 @@ specification changes:
   §13.13.19.7 says a research agent can enter card details the person wrote in
   the prompt anywhere, and §13.13.19.11 lists that among what the rules do not
   bound. The harness gives every model the words with each payment card number
-  replaced by a reference instead (rule 15). The number goes only into a card
-  form of a locked-down session whose page loaded over verified TLS, under the
-  label of the person's words. That admits less than the specification. Typing
-  it into a card form rests on the departure about card fields above, which
-  admits more.
+  replaced by a reference instead, keeps the number out of every string it or
+  the runner stores, and enters it only into a card-number field of a
+  locked-down session whose page loaded over verified TLS, under R-card
+  (rule 15), as BD37 of specs#126 rules. That admits less than the specification.
 
 This design follows §13.13.19 as
 [specs#113](https://github.com/commonfabric/specs/pull/113) merged it, at

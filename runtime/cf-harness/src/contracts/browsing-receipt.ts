@@ -127,6 +127,12 @@ export interface BrowsingActionReceipt extends BrowsingReceiptBase {
 
   /** Each verdict given, or `null` for a judge that gave no answer. */
   verdicts: { by: BrowsingVerdictSource; verdict: boolean | null }[];
+
+  /**
+   * The consent the consent checker named as covering the action: an intent's
+   * id, or `want:<id>` for a standing grant.
+   */
+  consent?: string;
   outcome: "performed" | "refused" | "failed";
 
   /** How the person ended a hand-off, or a sign-in from `owner`. */
@@ -147,8 +153,12 @@ export interface BrowsingSourceLeftOut {
 
 /**
  * Why a need has no outcome. Before any search: the run had released its last
- * value to the task (`count`), or the need had no basis (`no-basis`). Of the
- * search: it did not complete (`search-failed`), nothing was found and a
+ * value to the task (`count`), the need had no basis (`no-basis`), the
+ * stating agent held a clause the person may not add to (`label`), or the
+ * need names a site to read at and the host keeps no scope for a reading run
+ * (`reading-unavailable`). Of the
+ * search: it, or the reading run that stands for it, did not complete
+ * (`search-failed`), nothing was found and a
  * source that was asked was not read (`source-unanswered`) or none was
  * (`source-unread`), the command host refused it
  * (`search-refused`) or had no source to search (`no-source`), a hit carried
@@ -159,6 +169,8 @@ export interface BrowsingSourceLeftOut {
 export type BrowsingNeedReason =
   | "count"
   | "no-basis"
+  | "label"
+  | "reading-unavailable"
   | "search-failed"
   | "source-unanswered"
   | "source-unread"
@@ -243,10 +255,48 @@ export interface BrowsingStartReceipt extends BrowsingReceiptBase {
   outcome: "started" | "refused";
 }
 
+/**
+ * A reading run the harness started for a need that names a site whose
+ * signed-in session shows its value (CFC §13.13.19.13, BD36): the scope it
+ * read in, the need, the task text its main agent was given, the evidence
+ * that released the need's text to the site, and whether it gave the need a
+ * value. It holds no value. Its label is that of the need's text joined with
+ * all the run observed, however it ended.
+ */
+export interface BrowsingReadingReceipt extends BrowsingReceiptBase {
+  type: "reading";
+
+  /** The reading run's own run. */
+  id: string;
+
+  /** The browsing scope minted for it, which its sessions were opened in. */
+  scope: string;
+
+  /** The site it read at. */
+  site: string;
+
+  /** The need, as code checked it. */
+  need: unknown;
+
+  /** The task text its main agent was given. */
+  task: string;
+
+  /** `ReleaseDecided` by `stated-need`, for the need's text at the site. */
+  evidence: unknown[];
+
+  /**
+   * Whether it gave the need a value, `found`, or found none, `none`; or
+   * `failed`, where its session did not open at the site or it ended in an
+   * error, which is no outcome of the need.
+   */
+  outcome: "found" | "none" | "failed";
+}
+
 /** One receipt. */
 export type BrowsingReceipt =
   | BrowsingSubagentReceipt
   | BrowsingAnswerReceipt
   | BrowsingActionReceipt
   | BrowsingNeedReceipt
-  | BrowsingStartReceipt;
+  | BrowsingStartReceipt
+  | BrowsingReadingReceipt;

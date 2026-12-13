@@ -215,8 +215,37 @@ describe("runHarnessJob()", () => {
     expect(seen.prompt).not.toContain(task);
     expect(seen.openingResearchTask).toBe(task);
     expect(seen.role).toBe("direct-command");
-    await expect(runScripted(spec, answering("Titan"))).rejects.toThrow(
-      Deno.errors.AlreadyExists,
+    const again = await runScripted(spec, answering("Titan"));
+    expect(again.result).toMatchObject({ outcome: "failed" });
+    expect(again.seen.prompt).toBeUndefined();
+  });
+
+  it("delivers the opening task by file with each payment card number the person wrote as the reference a run that may browse gives the model, and described otherwise", async () => {
+    const task = "buy socks with 4111 1111 1111 1111";
+    const path = join(runRoot, "workspace", ".job-task");
+    const written: string[] = [];
+    for (const browsing of [true, false]) {
+      await Deno.remove(path).catch(() => {});
+      await runScripted(
+        plainSpec({ task, taskDelivery: "file" }),
+        async (context) => {
+          written.push(await Deno.readTextFile(path));
+          return await answering("Titan")(context);
+        },
+        browsing
+          ? {
+            browserHost: new LocalJobBrowserHost(),
+            browsing: { authorizedBy: "intent_1", person: "did:key:zPerson" },
+          }
+          : {},
+      );
+    }
+
+    expect(written[0]).toMatch(
+      /^buy socks with \[the payment card number the person wrote, ending 1111: card-[0-9a-f-]+\]$/,
+    );
+    expect(written[1]).toBe(
+      "buy socks with [the payment card number the person wrote, ending 1111]",
     );
   });
 
@@ -1490,6 +1519,66 @@ describe("runHarnessJob()", () => {
 
       expect(result.outcome).toBe("failed");
       await expect(Deno.stat(resultPath)).rejects.toThrow(Deno.errors.NotFound);
+    });
+
+    it("returns a result the model submitted as it gave it, a number shaped like a payment card number included, and leaves no result file in the workspace", async () => {
+      // An IMEI passes the Luhn check a payment card number does, and the
+      // schema's `pattern` holds only for its digits as written.
+      const imei = "490154203237518";
+      const result = await runHarnessJob(
+        plainSpec({
+          resultSchema: {
+            type: "object",
+            properties: { imei: { type: "string", pattern: "^[0-9]{15}$" } },
+            required: ["imei"],
+          },
+          tools: [],
+          taskRole: "context",
+        }),
+        {
+          runRoot,
+          signal: new AbortController().signal,
+          harnessDeps: {
+            env: {
+              ...SCRIPTED_ENV,
+              CF_HARNESS_RUNSC_CFC_POLICY:
+                "/nonexistent/harness-job-test/policy.json",
+            },
+            createPromptLoop: (options) =>
+              new CfHarnessPromptLoop({
+                ...options,
+                modelClient: {
+                  providerId: "fixture",
+                  complete: () =>
+                    Promise.resolve({
+                      assistant: {
+                        role: "assistant",
+                        content: "",
+                        toolCalls: [{
+                          id: "call-1",
+                          type: "function",
+                          function: {
+                            name: "submit_result",
+                            arguments: JSON.stringify({ result: { imei } }),
+                          },
+                        }],
+                      },
+                    }),
+                },
+              }),
+          },
+        },
+      );
+
+      expect(result).toMatchObject({
+        outcome: "completed",
+        structuredResult: { imei },
+      });
+      expect(
+        Array.from(
+          Deno.readDirSync(join(runRoot, "workspace", ".job-results")),
+        ),
+      ).toEqual([]);
     });
   });
 });

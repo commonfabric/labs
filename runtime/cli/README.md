@@ -2772,36 +2772,52 @@ with `GET /jobs/<id>` or the newest with `GET /jobs?limit=n` (narrowed to one
 caller's or one profile's jobs with `caller=` and `profile=`), stops one with
 `POST /jobs/<id>/cancel`, and watches one with
 `GET /jobs/<id>/events?after=<seq>`, a stream of server-sent events that ends
-after the job's terminal state. The command host tells the runner of each change
-to a want that has had a job with `POST /wants/<id>/changed`, exactly
-`{person, live, grant}`, which ends the want's standing grant in the jobs that
-hold it once it no longer covers their words, and, once the want is no longer
-live, the browsing scopes whose latest job runs it, and which ends with
-`POST /wants/delivered` after a start; `docs/specs/agent-browsing-sessions.md`,
-"Hearing that a want changed", says how. A request's `depth` (`quick`,
-`standard` or `deep`), `tags` and `domains` say how far to take the task, what
-kind of work it is and where it happens, each of the last two in place of the
-harness's classification. `domains: []` states no domain; `tags` must name at
-least one known tag. They grant nothing. `reasoningEffort` may lower the
-profile's, never raise it. `GET /health` keeps `lanes.local` and `lanes.fabric`
-as booleans and adds `readiness.local` and `readiness.fabric`, each
-`{state, since, reason}`. States are `starting`, `up`, `down`, or `refused`;
-`since` is an ISO timestamp of the last state or reason change. `reason` is null
-for an up lane. Fabric remains `starting` until its first successful queue scan;
-`--local-only` leaves it `down` with that reason, and a failed start leaves it
-`refused` with the error. Observed queue scan or record-follow failures mark it
-`down`; a successful scan marks it `up`. An idle queue is healthy: this does not
-detect a subscription that silently stops delivering changes.
+after the job's terminal state. None of these answers holds a payment card
+number: in each string and field name it writes to its database, the runner
+replaces each number with words that show only its last four digits, and it
+answers with what it wrote. The exception is the fields that hold ids, tokens,
+digests, codes and labels, which it writes as they are, since one may be shaped
+like a card number. The first time it opens a database, which it records there,
+it so describes each number a row an older runner wrote holds, and retakes over
+the words so described the digest of each intent that runner minted. It holds
+the person's words as written (a job's task, instructions and grant words, and a
+message's words) only in memory, for the job's run, so a job that outlives the
+runner's process runs with none (CFC §13.13.19.15). The command host tells the
+runner of each change to a want that has had a job with
+`POST /wants/<id>/changed`, exactly `{person, live, grant}`, which ends the
+want's standing grant in the jobs that hold it once it no longer covers their
+words, and, once the want is no longer live, the browsing scopes whose latest
+job runs it, and which ends with `POST /wants/delivered` after a start;
+`docs/specs/agent-browsing-sessions.md`, "Hearing that a want changed", says
+how. A request's `depth` (`quick`, `standard` or `deep`), `tags` and `domains`
+say how far to take the task, what kind of work it is and where it happens, each
+of the last two in place of the harness's classification. `domains: []` states
+no domain; `tags` must name at least one known tag. They grant nothing.
+`reasoningEffort` may lower the profile's, never raise it. `GET /health` keeps
+`lanes.local` and `lanes.fabric` as booleans and adds `readiness.local` and
+`readiness.fabric`, each `{state, since, reason}`. States are `starting`, `up`,
+`down`, or `refused`; `since` is an ISO timestamp of the last state or reason
+change. `reason` is null for an up lane. Fabric remains `starting` until its
+first successful queue scan; `--local-only` leaves it `down` with that reason,
+and a failed start leaves it `refused` with the error. Observed queue scan or
+record-follow failures mark it `down`; a successful scan marks it `up`. An idle
+queue is healthy: this does not detect a subscription that silently stops
+delivering changes.
 
 The listing also accepts `contextKey` and `contextValue` together: a simple
 identifier naming a top-level context field, and the string it equals or its
-array contains. The value may be empty and is limited to 4,096 UTF-16 code
-units; names and cursor ids are nonempty and limited to 200. Each filter and
-cursor parameter may occur only once. All filters apply before the limit. The
-response's `nextCursor` is the id of the last returned job when more match, and
-null at the end of retained history; otherwise pass it as `before`, keeping the
-same filters, to read the next page. Jobs added between pages do not shift the
-continuation. An unknown cursor is refused. These are read filters on the
+array contains, as given or as the runner writes it, with each payment card
+number described. So a value shaped like a card number also matches the jobs
+whose context holds another that ends in the same four digits: the runner keeps
+a request's `context` described, since a job's model is shown it as the person's
+screen where the request gives no `quotedContext`. A browsing run that the job
+starts is shown neither. The value may be empty and is limited to 4,096 UTF-16
+code units; names and cursor ids are nonempty and limited to 200. Each filter
+and cursor parameter may occur only once. All filters apply before the limit.
+The response's `nextCursor` is the id of the last returned job when more match,
+and null at the end of retained history; otherwise pass it as `before`, keeping
+the same filters, to read the next page. Jobs added between pages do not shift
+the continuation. An unknown cursor is refused. These are read filters on the
 private socket, not grants of authority over a job.
 
 `interactive` is an optional boolean indicating that a person is waiting.
@@ -2874,9 +2890,13 @@ reach its agents.
 
 A local job profile can set `taskDelivery: "file"` for jobs that consume a
 structured task in the workspace. On the opening run, the runner writes the
-submitted task verbatim to `.job-task` before the first turn and puts its
-location in the task's prompt slot. The workspace must have that name free.
-Follow-up messages arrive inline in the same conversation and workspace.
+submitted task to `.job-task` before the first turn, and puts its location in
+the task's prompt slot. The file never holds a payment card number the person
+wrote. In a job that may browse, it holds in the number's place the reference
+the prompt would hold, which shows the last four digits and which `browser_act`
+can enter. In any other job, it holds words that show the last four digits, and
+the model reads the number only as described. The workspace must have that name
+free. Follow-up messages arrive inline in the same conversation and workspace.
 
 A profile may grant `hostMounts`, a list of
 `{name, hostPath, sandboxPath, mode, hidden?}` objects. Each names an existing
@@ -3129,12 +3149,15 @@ detached, succeeds and changes nothing. `GET /jobs/<id>` shows the host as
 
 `resultSchema` is optional. With a schema, a job ends `completed` with its
 validated JSON result once the harness accepts the model's `submit_result` and
-no message is waiting to be taken; the run then asks the model for nothing
-further, so nothing after the accepted result can fail it. When a message is
-waiting and a model turn remains, the run takes it and continues, and that later
-work decides how the job ends: a later `submit_result` replaces the result, and
-a later failure or cancellation is the job's outcome. Without a schema, the job
-has no structured-result contract, result file or `submit_result` tool, and its
+no message is waiting to be taken; the harness writes the result as the model
+gave it to `.job-results` in the workspace, and the runner removes that file
+when the job's run ends, once it has read it, so no later job in the
+conversation reads it; the run then asks the model for nothing further, so
+nothing after the accepted result can fail it. When a message is waiting and a
+model turn remains, the run takes it and continues, and that later work decides
+how the job ends: a later `submit_result` replaces the result, and a later
+failure or cancellation is the job's outcome. Without a schema, the job has no
+structured-result contract, result file or `submit_result` tool, and its
 `result` is the final assistant text as a plain string. Follow-ups inherit the
 absence of a schema. An empty assistant answer with no tool calls fails under
 the harness's existing `PROVIDER_FAILURE` handling; exhausting its turn budget

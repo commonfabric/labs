@@ -22,6 +22,7 @@ import {
   type BrowserHostUrlRef,
   type HarnessBrowserHost,
   isBrowserHostSessionName,
+  scopedBrowserHost,
 } from "../contracts/browser-host.ts";
 import type { BrowsingReceipt } from "../contracts/browsing-receipt.ts";
 import type { BrowsingConsent, BrowsingIntent } from "./agents.ts";
@@ -36,7 +37,11 @@ import {
   urlAddressAtom,
   webAccountDataConfidentiality,
 } from "../cfc-browsing.ts";
-import { cardNumbersIn, replaceCardNumbers } from "./card-numbers.ts";
+import {
+  cardNumbersIn,
+  describeCardNumber,
+  replaceCardNumbers,
+} from "./card-numbers.ts";
 import { MAX_TASK_RELEASES } from "./needs.ts";
 import { MAX_TYPED_ANSWER_PASSAGES } from "./typed-answer.ts";
 import { type BrowsingScopeRecord, MemoryScopeRecord } from "./scope-record.ts";
@@ -136,7 +141,8 @@ export interface BrowsingValueRef {
 
 /**
  * A payment card number the person wrote, which no model reads: only an input
- * on a locked-down session enters it, released to that session's site.
+ * into a card-number field of a locked-down session enters it, released to
+ * that session's site (R-card).
  */
 export interface BrowsingCardRef {
   kind: "card";
@@ -146,6 +152,13 @@ export interface BrowsingCardRef {
 
   /** What the number is, in words that name no more of it than its end. */
   description: string;
+
+  /**
+   * The consents whose words hold the number, each an intent's id or
+   * `want:<id>`: the input that enters it is one that the consent checker
+   * found one of them covers.
+   */
+  consents: string[];
 }
 
 /**
@@ -183,7 +196,11 @@ export interface BrowsingHeldValue {
    */
   what?: string;
 
-  /** The value, with each string as a value reference. */
+  /**
+   * The value, with each string as a value reference, or `null` where a need
+   * read at the site's account found none (CFC BD36), which tells the main
+   * agent that outcome.
+   */
   value: unknown;
 
   /** The label of the value and of its presence. */
@@ -216,10 +233,18 @@ export interface BrowsingSessionsOptions {
 
   /**
    * Aborted when the standing grant in `consent` ends. From then on no check
-   * accepts it, and a request to the person that the run made while it held
-   * the grant is withdrawn if the person has not answered it.
+   * accepts it, and a request to the person that the run made under it is
+   * withdrawn if the person has not answered it.
    */
   standingGrantEnds?: AbortSignal;
+
+  /**
+   * Aborted when all of `consent` ends: for a reading run whose need rests on
+   * a standing grant, when that grant does. From then on the run holds no
+   * consent, and a request to the person it made is withdrawn if the person has
+   * not answered it.
+   */
+  consentEnds?: AbortSignal;
 
   /**
    * Aborted when the browsing scope ends. From then on the run lists, finds
@@ -232,6 +257,12 @@ export interface BrowsingSessionsOptions {
 
   /** Mints the part of a session name that keeps it unique in the scope. */
   mintNameSuffix?: () => string;
+
+  /**
+   * Whether the host keeps the browsing scopes the harness mints for reading
+   * runs (CFC BD36), as it declared when the job started.
+   */
+  readingScopes?: boolean;
 }
 
 /** Why a run that holds none of the person's consent does nothing more. */
@@ -254,12 +285,6 @@ export class BrowsingSessions {
 
   /** The token of each payment card number the person wrote, by its digits. */
   #cards = new Map<string, string>();
-
-  /**
-   * The tokens of the card numbers that only the standing grant's words hold,
-   * which no input enters once the grant has ended.
-   */
-  #grantCards = new Set<string>();
   #standingGrants: BrowsingConsent["standingGrants"];
   #intents: BrowsingIntent[];
   #record: BrowsingScopeRecord;
@@ -268,6 +293,12 @@ export class BrowsingSessions {
    * The operation that asks the person to act in each session, until it ends.
    */
   #asked = new Map<string, Promise<unknown>>();
+
+  /**
+   * The sessions an open was sent for whose result never came, since the run
+   * stopped waiting for it, which the host may have opened all the same.
+   */
+  #unanswered = new Set<string>();
 
   /** What the person declined in this job, with the labels of their answers. */
   #declined = new Map<string, readonly CfcConfClause[]>();
@@ -297,16 +328,19 @@ export class BrowsingSessions {
     this.#options = kept;
     this.#intents = intents.map((intent) => ({
       ...intent,
-      prompt: this.referenceCards(intent.prompt, true),
+      prompt: this.#holdCards(intent.prompt, intent.authorizedBy),
     }));
-    const intentCards = new Set(this.#cards.values());
     this.#standingGrants = standingGrants.map((grant) => ({
       ...grant,
-      text: this.referenceCards(grant.text, true),
+      text: this.#holdCards(grant.text, `want:${grant.want}`),
     }));
-    for (const token of this.#cards.values()) {
-      if (!intentCards.has(token)) this.#grantCards.add(token);
-    }
+    // The number that only the grant's words hold is discarded with it.
+    options.standingGrantEnds?.addEventListener(
+      "abort",
+      () => this.#discardCards(),
+      { once: true },
+    );
+    this.#discardCards();
     this.#record = options.scopeRecord ?? new MemoryScopeRecord();
     this.#task = {
       person: options.person,
@@ -351,14 +385,77 @@ export class BrowsingSessions {
     return result.status === "ok" ? result.sites : hosts.map(() => null);
   }
 
+  /**
+   * Whether the host keeps the browsing scopes the harness mints, so that a
+   * need may be read at a site (CFC BD36).
+   */
+  get readsInScopes(): boolean {
+    return this.#options.readingScopes === true;
+  }
+
+  /**
+   * The record of `scope`, a browsing scope minted for a reading run (CFC
+   * BD36), whose every request reaches the host in that scope. It holds the
+   * consent this run holds now, a standing grant only until it ends, and loses
+   * all of it when `consentEnds` is aborted, the end of the standing grant its
+   * need rests on, if it rests on one. It ends with this run's browsing scope,
+   * and records its receipts where this run does; it shares no session,
+   * reference or count with this run, and is kept for no later job.
+   *
+   * @throws Error when `scope` is not a scope the harness mints.
+   */
+  readingScope(scope: string, consentEnds?: AbortSignal): BrowsingSessions {
+    const {
+      standingGrantEnds,
+      scopeEnds,
+      onReceipt,
+    } = this.#options;
+    return new BrowsingSessions(scopedBrowserHost(this.#host, scope), {
+      person: this.person,
+      browsingScope: scope,
+      consent: this.consent,
+      ...(standingGrantEnds !== undefined ? { standingGrantEnds } : {}),
+      ...(consentEnds !== undefined ? { consentEnds } : {}),
+      ...(scopeEnds !== undefined ? { scopeEnds } : {}),
+      ...(onReceipt !== undefined ? { onReceipt } : {}),
+    });
+  }
+
+  /**
+   * Closes every session this record holds, and every one it sent an open
+   * for whose result never came, whatever the person's consent and the run's
+   * signal now say, and forgets each: what ends a reading run ends its
+   * sessions. A session the host has already ended is forgotten too, and one
+   * the host cannot be reached about stays listed.
+   */
+  async closeAll(): Promise<void> {
+    const names = new Set([...this.#sessions.keys(), ...this.#unanswered]);
+    await Promise.allSettled(
+      [...names].map(async (name) => {
+        const result = await this.#host.perform({
+          session: name,
+          operation: { action: "session-close" },
+        });
+        if (result.status === "ok" || result.status === "session-ended") {
+          this.#sessions.delete(name);
+          this.#unanswered.delete(name);
+          this.#record.closed(name);
+        }
+      }),
+    );
+  }
+
   /** Whether the run holds any of the person's consent. */
   get consented(): boolean {
     const { intents, standingGrants } = this.consent;
     return intents.length > 0 || standingGrants.length > 0;
   }
 
-  /** The person's consent, as it stands: without a standing grant that ended. */
+  /** The person's consent, as it stands: without what of it has ended. */
   get consent(): BrowsingConsent {
+    if (this.#options.consentEnds?.aborted) {
+      return { intents: [], standingGrants: [] };
+    }
     return {
       intents: [...this.#intents],
       standingGrants: this.#options.standingGrantEnds?.aborted
@@ -394,39 +491,73 @@ export class BrowsingSessions {
    * its words as a model may read them ({@link referenceCards}).
    */
   addIntent(intent: BrowsingIntent): string {
-    const prompt = this.referenceCards(intent.prompt, true);
-    for (const { digits } of cardNumbersIn(intent.prompt)) {
-      const token = this.#cards.get(digits);
-      if (token !== undefined) this.#grantCards.delete(token);
-    }
+    const prompt = this.#holdCards(intent.prompt, intent.authorizedBy);
     this.#intents.push({ ...intent, prompt });
     return prompt;
   }
 
   /**
    * `text`, words of the person's, with each payment card number in it
-   * replaced by the token of a {@link BrowsingCardRef}, so that no model reads
-   * the number, when the run has the person's consent to the words
-   * (`consented`); a number the run already holds keeps its token. In words
-   * without consent, each number is replaced by words that say only what it
-   * was, since no input of this run may enter it.
+   * replaced by the token of the {@link BrowsingCardRef} that holds it, so
+   * that no model reads the number, where the run has the person's consent to
+   * the words (`consented`). The run holds only the numbers its consents'
+   * words hold. A number in words without consent, or one the run does not
+   * hold, is replaced by words that say only what it was, since no input of
+   * this run may enter it.
    */
   // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
   referenceCards(text: string, consented: boolean): string {
     return replaceCardNumbers(text, (digits) => {
-      const description = `the payment card number the person wrote, ending ${
-        digits.slice(-4)
-      }`;
-      if (!consented) {
-        return `[${description}, which this run cannot enter]`;
-      }
-      let token = this.#cards.get(digits);
-      if (token === undefined) {
-        token = this.mintRef({ kind: "card", digits, description });
-        this.#cards.set(digits, token);
-      }
-      return `[${description}: ${token}]`;
+      const token = consented ? this.#cards.get(digits) : undefined;
+      const description = describeCardNumber(digits);
+      return token === undefined
+        ? `[${description}, which this run cannot enter]`
+        : `[${description}: ${token}]`;
     });
+  }
+
+  /**
+   * Helper for the consents, which holds each payment card number in
+   * `text`, the words of the consent `intentId`, as a {@link BrowsingCardRef}
+   * that consent covers, and returns `text` as a model may read it
+   * ({@link referenceCards}).
+   */
+  #holdCards(text: string, intentId: string): string {
+    for (const { digits } of cardNumbersIn(text)) {
+      const token = this.#cards.get(digits);
+      const held = token === undefined ? undefined : this.cardRef(token);
+      if (held === undefined) {
+        this.#cards.set(
+          digits,
+          this.mintRef({
+            kind: "card",
+            digits,
+            description: describeCardNumber(digits),
+            consents: [intentId],
+          }),
+        );
+      } else if (!held.consents.includes(intentId)) {
+        held.consents.push(intentId);
+      }
+    }
+    return this.referenceCards(text, true);
+  }
+
+  /**
+   * Helper that discards each payment card number whose consents the run no
+   * longer holds, with its reference.
+   */
+  #discardCards(): void {
+    for (const [digits, token] of this.#cards) {
+      const held = this.cardRef(token);
+      if (
+        held === undefined ||
+        !held.consents.some((intentId) => this.holdsConsent(intentId))
+      ) {
+        this.#cards.delete(digits);
+        this.#refs.delete(token);
+      }
+    }
   }
 
   /** Whether an agent of `ceiling` may observe what is labeled so. */
@@ -484,16 +615,16 @@ export class BrowsingSessions {
    * the person to act in the session, no other of the run reaches the host
    * there, and each comes back as `failed`. A run that no longer holds any of
    * the person's consent sends nothing. An operation that rests on a standing
-   * grant, because the run held it when the operation was sent or when its
-   * consent was judged (`judged`, the grant's {@link standingGrantEnds} then),
-   * is not sent once the grant has ended, and one that asks the person comes
-   * back as `failed` if the grant ends before they answer.
+   * grant, because the consent checker named it (`grant`, its
+   * {@link standingGrantEnds} then) or because the whole run does, is not sent
+   * once the grant has ended, and one that asks the person comes back as
+   * `failed` if the grant ends before they answer.
    */
   async perform<O extends BrowserHostOperation>(
     session: string | undefined,
     operation: O,
     signal?: AbortSignal,
-    judged?: AbortSignal,
+    grant?: AbortSignal,
   ): Promise<BrowserHostResult<O>> {
     signal?.throwIfAborted();
     const kind = operation.action === "session-open"
@@ -507,7 +638,7 @@ export class BrowsingSessions {
     if (!this.consented) {
       return { status: "failed", message: BROWSING_CONSENT_ENDED };
     }
-    const ends = judged ?? this.standingGrantEnds;
+    const ends = grant ?? this.#options.consentEnds;
     if (ends?.aborted === true) {
       return { status: "failed", message: BROWSING_GRANT_ENDED };
     }
@@ -536,12 +667,14 @@ export class BrowsingSessions {
       operation,
     });
     if (asksThePerson(operation)) this.#asked.set(session, sent);
+    if (operation.action === "session-open") this.#unanswered.add(session);
     let result: BrowserHostResult<O>;
     try {
       result = await sent;
     } finally {
       if (this.#asked.get(session) === sent) this.#asked.delete(session);
     }
+    this.#unanswered.delete(session);
     // A session that has ended is closed by closing it, as any other is.
     if (
       operation.action === "session-close" &&
@@ -712,16 +845,23 @@ export class BrowsingSessions {
   }
 
   /**
-   * The payment card reference `token` names, if it names one, and words of
-   * the person's that the run still has consent to hold its number.
+   * The payment card reference `token` names, if it names one: words of the
+   * person's that the run still has consent to hold its number.
    */
   cardRef(token: string): BrowsingCardRef | undefined {
     const ref = this.#refs.get(token);
-    return ref?.kind === "card" &&
-        !(this.#grantCards.has(token) &&
-          this.consent.standingGrants.length === 0)
-      ? ref
-      : undefined;
+    return ref?.kind === "card" ? ref : undefined;
+  }
+
+  /** The passage reference `token` names, if it names one. */
+  passageRef(token: string): BrowsingPassageRef | undefined {
+    const ref = this.#refs.get(token);
+    return ref?.kind === "passage" ? ref : undefined;
+  }
+
+  /** Whether `token` names a reference of any kind this run holds. */
+  holdsRef(token: string): boolean {
+    return this.#refs.has(token);
   }
 
   /** The value reference `token` names, if it names one. */

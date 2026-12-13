@@ -782,12 +782,13 @@ export interface TaskRelease {
  * `undefined` when it is not released. The value's label gains the task's
  * `browser-task` beside the person in each clause that names them, and keeps
  * every caveat; the evidence holds the need, its basis and the value's
- * digest. All of these must hold: the need goes to the task and names no
- * `at`, it has a basis, the run counted fewer than
- * {@link MAX_TASK_RELEASES} needs to the task before it, the value validates
- * against the schema, holds no payment card number (CFC §13.13.19.15) and is
- * the one its `Generalized` evidence is bound to, it was not read in a
- * signed-in session, and every clause of its label is the person's to add to.
+ * digest. All of these must hold: the need goes to the task, it has a
+ * basis, the run counted fewer than {@link MAX_TASK_RELEASES} needs to the
+ * task before it, the value validates against the schema, holds no payment
+ * card number (CFC §13.13.19.15) and is the one its `Generalized` evidence is
+ * bound to, its label holds account data of no site but the one its need is
+ * read at ({@link readOnlyAt}), and every clause of its label is the person's
+ * to add to.
  */
 // SPEC-PENDING https://github.com/commonfabric/specs/pull/125
 export const releaseNeedToTask = (
@@ -801,9 +802,10 @@ export const releaseNeedToTask = (
   | undefined => {
   const { need, task, basis, generalized, counted } = release;
   if (
-    need.to !== "task" || isElsewhere(need) || basis === undefined ||
+    need.to !== "task" || basis === undefined ||
     !Number.isInteger(counted) || counted < 0 ||
-    counted >= MAX_TASK_RELEASES || readInSession(release.confidentiality)
+    counted >= MAX_TASK_RELEASES ||
+    !readOnlyAt(release.confidentiality, need, task.person)
   ) {
     return undefined;
   }
@@ -900,15 +902,23 @@ export const needDecided = (
 });
 
 /**
- * Whether `confidentiality` labels a value read in a signed-in session, which
- * a clause marks by holding a site's account data beside the person. Only a
- * need that names the site releases such a value (CFC §13.13.19.8, BD36).
+ * Whether what `confidentiality` labels was read in a signed-in session only
+ * at the site `need` names with `at`, where it was read in one at all: every
+ * account data it holds, which a clause marks by holding a site's account
+ * data among its alternatives, is `person`'s at that site. A need without
+ * `at` admits no account data, so a value read in a signed-in session is
+ * released only for a need that names its site (CFC §13.13.19.13, BD36).
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/126
-const readInSession = (confidentiality: readonly CfcConfClause[]): boolean =>
-  confidentiality.some((clause) =>
-    clauseAlternatives(clause).some((atom) =>
-      isResourceOf(atom, WEB_ACCOUNT_DATA_CLASS)
+const readOnlyAt = (
+  confidentiality: readonly CfcConfClause[],
+  need: Need,
+  person: string,
+): boolean =>
+  confidentiality.every((clause) =>
+    clauseAlternatives(clause).every((atom) =>
+      !isResourceOf(atom, WEB_ACCOUNT_DATA_CLASS) ||
+      (need.at !== undefined && atom.subject === person &&
+        isObjectNotArray(atom.scope) && atom.scope.site === need.at.site)
     )
   );
 
@@ -948,8 +958,9 @@ export interface SiteRelease {
 /**
  * R-declassify for a stated need (CFC §13.13.19.13): the release of a need's
  * value to the one `https` site the need names, or `undefined` when it is not
- * released, as a value read in a signed-in session is not. The label gains
- * that site's `released-to-site`, as a hit that the `called-for` declassifier
+ * released, as a value whose label holds account data of any site but the one
+ * the need is read at is not ({@link readOnlyAt}). The label gains that
+ * site's `released-to-site`, as a hit that the `called-for` declassifier
  * releases does, and the value then reaches the site only in an assessed
  * action on a locked-down session bound to it.
  */
@@ -966,8 +977,8 @@ export const releaseNeedToSite = (
   | undefined => {
   const { need, generalized } = release;
   if (
-    need.to === "task" || isElsewhere(need) || !isHttpsSite(need.to.site) ||
-    readInSession(release.confidentiality)
+    need.to === "task" || !isHttpsSite(need.to.site) ||
+    !readOnlyAt(release.confidentiality, need, release.person)
   ) {
     return undefined;
   }
@@ -1000,17 +1011,6 @@ export const releaseNeedToSite = (
     integrity: [needDecided(site, release.intentId, valueDigest), generalized],
   };
 };
-
-/**
- * Whether `need` names a site whose signed-in session shows its value (`at`).
- * Such a value is not found by a search, and goes by reference with that
- * site's account data on its label, whatever its form (BD36). That rule is not
- * built here, so neither release function releases such a need: by the rules
- * for a searched value it would be released more widely. A value the run's
- * starter holds (`from`, BD33) is released as a searched one is, with the
- * label of what the starter had read.
- */
-const isElsewhere = (need: Need): boolean => need.at !== undefined;
 
 /**
  * Helper for {@link needBasisOf}: whether `confidentiality` holds a caveat in
