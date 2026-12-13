@@ -440,8 +440,14 @@ ends.
 
 ### Views
 
-- **LANG-52.** A view is JSX in the record a pattern returns. It uses the
-  existing `cf-*` components and their two-way bindings, such as `$value`.
+- **LANG-52.** A view is JSX in the record a pattern returns, as the
+  record's `[UI]` property. It uses the existing `cf-*` components and
+  their two-way bindings, such as `$value`. A JSX expression is a _view
+  value_, typed `JSX.Element`. A view value is held in a `const`,
+  returned by a helper, chosen by a conditional expression, and placed as
+  a child of an element. It is the type of no field, input, event, or
+  output, and `[UI]` is a key of an object literal and of no written
+  type.
 - **LANG-53.** A list is `collection.map((row) => ...)`. Its elements are
   keyed by row identity. An author writes no key.
 - **LANG-54.** An element named by an imported pattern is a sub-pattern. Its
@@ -503,11 +509,14 @@ ends.
   `T`, with each array of a row type as a collection (LANG-11), and it is
   also the type of a handler's state. A pattern whose outputs are declared
   apart from its body is written `pattern<Input, Output>(fn)`, and the
-  function's result is then assignable to `Output`. A call of `pattern`
-  with one type argument is outside the language, because TypeScript gives
-  such a pattern no outputs. A pattern is applied by calling it with its
-  inputs, or as a JSX element. Its result is its outputs, its verbs, and
-  its view.
+  function's result is then assignable to `Output`, which does not list
+  the view. In both forms the function's result is one record type:
+  every `return` gives a record with the same fields, a verb is a
+  property of that record and of no record nested in it, and the view is
+  its `[UI]` property. A call of `pattern` with one type argument is
+  outside the language, because TypeScript gives such a pattern no
+  outputs. A pattern is applied by calling it with its inputs, or as a
+  JSX element. Its result is its outputs, its verbs, and its view.
 - **LANG-59.** An input is a value, a reference, or a query that takes
   parameters. Passing a field, a row, or a collection passes a reference to
   it and not a copy. Two sub-patterns that are passed the same field read
@@ -699,8 +708,9 @@ a checker of its own, by the rules of this section.
   | `void`, as a function's whole result and as the type of an event that carries nothing, and `undefined` as a function's whole result | `Unit` |
 
   The scope, default, and policy types, `Kept`, `Text`, `Anchor`,
-  `Vector`, `PatternRef`, and the type a guard narrows to are types of the
-  authoring module, and each has the meaning its own requirement gives it.
+  `Vector`, `PatternRef`, `JSX.Element`, and the type a guard narrows to
+  are types of the authoring module, and each has the meaning its own
+  requirement gives it.
   `null` is in a type only where LANG-97 allows it. Every other form of
   type is outside the language: an intersection that LANG-101 does not
   compute, a conditional type, a mapped type that LANG-101 does not name,
@@ -910,6 +920,8 @@ Each exclusion has a replacement in the language or outside it.
 | A list encoded in a string | Arrays and records are in the language | An array |
 | A numeric identifier for a relation, a field, or a label class | The system assigns them | Nothing. The compiler derives them. |
 | A write from a derived value | A view has no effects on state | A handler; a rule |
+| `satisfies` on a pattern's result, with a type that lists the view | The view is not an output | `pattern<Input, Output>(fn)`, which checks the result against `Output` (LANG-58) |
+| Verbs returned in a nested record, or only on one path | A pattern's exports are one record | Verbs returned as properties of the result on every path, each making its own check of who acts |
 | A handler exported for tests or repair only | Every verb is callable by a client | Seeding through the pattern's verbs; a migration |
 | Code that holds a credential or waits on a network | A pattern does not wait | A connector, reached through a sink |
 | Unrestricted browser code | The language is closed | A guest frame |
@@ -1108,11 +1120,16 @@ implementation plan sets out.
   a wider element type; a read after a narrowing was ended by an
   assignment, by a write, and by a call of a helper that writes; an
   overload declaration; `never`; a union of records told apart only by
-  a field nested in each; and `enum`. The accepted fixtures include an
+  a field nested in each; a pattern function whose two `return`
+  statements give different fields; a verb in a record nested in a
+  pattern's result; `[UI]` in a written type; a field typed
+  `JSX.Element`; and `enum`. The accepted fixtures include an
   intersection of two records, which has the plan type of the interface
   that extends both, a tagged union one of whose members has two
   literals as its tag, narrowed by each literal and read for a field
-  every member declares before any narrowing, and a pattern declared by its
+  every member declares before any narrowing, a view value held in a
+  `const` typed `JSX.Element | undefined`, a pattern with a written
+  `Output` whose result also has a view, and a pattern declared by its
   function's parameter, whose outputs have the type of the function's
   result. Each accepted fixture passes plain evaluation.
 - **T-LANG-22. Verb references.** A host applies a kind and binds, as one
