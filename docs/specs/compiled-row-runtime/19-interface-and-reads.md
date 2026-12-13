@@ -56,7 +56,9 @@ else.
   hash of its plan, and its interface as the plan states it: for each
   export its present name, its permanent identifier, its kind, its row
   type or its event and result types, its parameters, its declared
-  effects, its declared requirements, and its counts of work.
+  effects, its declared requirements, and its counts of work. A bound
+  handler ([CORE-108](04-core-execution.md)) is not an export and is not
+  described.
 - **READ-5.** `described` also carries, for each export, the description
   its author wrote, which the compiler takes from the comment on the
   declaration and stores in the plan's `debug` section
