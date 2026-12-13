@@ -1,0 +1,541 @@
+{
+  "format": "CRAB v1. Each hex string holds one envelope. Append zeroBytes zero octets when present. Binary values use lowercase hex, 64-bit integers use decimal strings, and maps use JSON objects. For skipped fields canonical is the known encoding. After each skip read the accepted kind named by after.",
+  "accepted": [
+    {
+      "direction": "client",
+      "value": {
+        "kind": "subscribe",
+        "subId": 7,
+        "requestId": 11,
+        "space": "0100",
+        "instance": "0080",
+        "view": 2,
+        "parameters": "2a",
+        "window": {
+          "cursor": "00ff",
+          "count": 50
+        },
+        "heldPlanHashes": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ],
+        "positions": {
+          "space": "9007199254740999",
+          "user": "12"
+        },
+        "includeChanges": true
+      },
+      "hex": "43524142010082000000070000000b00000002000000010002000000008002000000010000002a0200000000ff3200000002000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb010700000000002000010c000000000000000100000000"
+    },
+    {
+      "direction": "client",
+      "value": {
+        "kind": "window",
+        "subId": 7,
+        "requestId": 12,
+        "window": {
+          "cursor": "00ff",
+          "count": 50
+        }
+      },
+      "hex": "43524142010116000000070000000c0000000200000000ff3200000000000000"
+    },
+    {
+      "direction": "client",
+      "value": {
+        "kind": "unsubscribe",
+        "subId": 7
+      },
+      "hex": "435241420102080000000700000000000000"
+    },
+    {
+      "direction": "client",
+      "value": {
+        "kind": "event",
+        "clientEventId": "10",
+        "space": "0100",
+        "instance": "0080",
+        "planHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "handler": 0,
+        "createdAtMs": 12.5,
+        "owningRow": "09",
+        "arguments": "0100000000000000020700000000000000",
+        "sessionValues": "",
+        "dependencies": [
+          "f1"
+        ],
+        "evidence": "0d"
+      },
+      "hex": "435241420103740000000100000010020000000100020000000080000000000000000000002940010100000009110000000100000000000000020700000000000000000000000100000001000000f101010000000d010000000120000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "direction": "client",
+      "value": {
+        "kind": "designateRoot",
+        "clientEventId": "11",
+        "space": "0100",
+        "instance": "0080"
+      },
+      "hex": "43524142010c1600000001000000110200000001000102000000008000000000"
+    },
+    {
+      "direction": "client",
+      "value": {
+        "kind": "save",
+        "requestId": 13,
+        "space": "0100",
+        "bundle": {
+          "entry": "a.ts",
+          "modules": {
+            "a.ts": "2f2f20636166c3a9"
+          },
+          "lock": "0001"
+        },
+        "lockMode": "update",
+        "expectedPlanHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "hex": "4352414201085f0000000d0000000200000001000400000061002e0074007300010000000400000061002e0074007300080000002f2f20636166c3a9010200000000010201aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00000000"
+    },
+    {
+      "direction": "client",
+      "value": {
+        "kind": "source",
+        "requestId": 14,
+        "space": "0100",
+        "planHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "hex": "4352414201092e0000000e000000020000000100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00000000"
+    },
+    {
+      "direction": "server",
+      "value": {
+        "kind": "first",
+        "seq": "1",
+        "subId": 7,
+        "requestId": 11,
+        "positions": {
+          "space": "9007199254740999",
+          "user": "12"
+        },
+        "plans": "01",
+        "identifiers": "02",
+        "labels": "03",
+        "rows": "04",
+        "supportRows": "05",
+        "changes": ""
+      },
+      "hex": "435241420104430000000100000000000000070000000b0000000700000000002000010c0000000000000001000000010100000002010000000301000000040100000005010000000000000000"
+    },
+    {
+      "direction": "server",
+      "value": {
+        "kind": "frame",
+        "seq": "2",
+        "plans": "01",
+        "identifiers": "02",
+        "labels": "03",
+        "deltas": [
+          {
+            "subId": 7,
+            "requestId": 12,
+            "positions": {
+              "space": "9007199254740999",
+              "user": "12"
+            },
+            "delta": "06"
+          }
+        ],
+        "outcomes": [
+          {
+            "clientEventId": "10",
+            "kind": "committed",
+            "generation": "9",
+            "positions": {
+              "space": "9007199254740999",
+              "user": "12"
+            },
+            "result": {
+              "kind": "value",
+              "value": {
+                "kind": "ref",
+                "value": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+              }
+            },
+            "minted": [
+              {
+                "site": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "ordinal": "2",
+                "id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+              }
+            ]
+          },
+          {
+            "clientEventId": "11",
+            "generation": "9",
+            "kind": "committed",
+            "positions": {
+              "space": "3"
+            },
+            "result": {
+              "kind": "withheld"
+            },
+            "minted": []
+          },
+          {
+            "clientEventId": "12",
+            "generation": "9",
+            "kind": "committed",
+            "positions": {
+              "space": "5"
+            },
+            "result": {
+              "kind": "value",
+              "value": {
+                "kind": "unit"
+              }
+            },
+            "minted": []
+          },
+          {
+            "clientEventId": "20",
+            "kind": "fault",
+            "generation": "9"
+          },
+          {
+            "clientEventId": "21",
+            "kind": "plan-changed",
+            "generation": "9"
+          },
+          {
+            "clientEventId": "22",
+            "kind": "undisclosed",
+            "generation": "9"
+          },
+          {
+            "kind": "busy",
+            "clientEventId": "30",
+            "retryAfterMs": 120
+          }
+        ]
+      },
+      "hex": "43524142010579010000020000000000000001000000010100000002010000000301000000070000000c0000000700000000002000010c0000000000000001000000060700000001000000108d000000000900000000000000000700000000002000010c000000000000000106cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc01000000bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0200000000000000cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc0000000001000000111c0000000009000000000000000003000000000000000000000000000000000001000000121d000000000900000000000000000500000000000000000100000000000000000001000000200e000000020900000000000000000000000001000000210e000000040900000000000000000000000001000000220e000000050900000000000000000000000001000000300900000003780000000000000000000000"
+    },
+    {
+      "direction": "server",
+      "value": {
+        "kind": "frame",
+        "seq": "3",
+        "plans": "01",
+        "identifiers": "02",
+        "labels": "03",
+        "deltas": [],
+        "outcomes": [
+          {
+            "clientEventId": "40",
+            "kind": "rejected",
+            "reason": {
+              "class": "invalid",
+              "detail": 2
+            }
+          },
+          {
+            "clientEventId": "41",
+            "kind": "rejected",
+            "reason": {
+              "class": "not-found"
+            }
+          },
+          {
+            "clientEventId": "42",
+            "kind": "rejected",
+            "reason": {
+              "class": "expired",
+              "detail": "1000"
+            }
+          },
+          {
+            "clientEventId": "43",
+            "kind": "refused",
+            "generation": "9",
+            "reason": {
+              "class": "dependency",
+              "detail": "f1"
+            }
+          },
+          {
+            "clientEventId": "44",
+            "kind": "refused",
+            "generation": "9",
+            "reason": {
+              "class": "handler",
+              "detail": "No café"
+            }
+          },
+          {
+            "clientEventId": "45",
+            "kind": "refused",
+            "generation": "9",
+            "reason": {
+              "class": "policy",
+              "detail": {
+                "function": 2,
+                "instruction": 5,
+                "source": 3,
+                "destination": 7
+              }
+            }
+          },
+          {
+            "clientEventId": "46",
+            "kind": "refused",
+            "generation": "9",
+            "reason": {
+              "class": "guard",
+              "detail": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            }
+          },
+          {
+            "clientEventId": "47",
+            "kind": "refused",
+            "generation": "9",
+            "reason": {
+              "class": "evidence",
+              "detail": 4
+            }
+          },
+          {
+            "clientEventId": "48",
+            "kind": "refused",
+            "generation": "9",
+            "reason": {
+              "class": "budget"
+            }
+          },
+          {
+            "clientEventId": "49",
+            "kind": "refused",
+            "generation": "9",
+            "reason": {
+              "class": "unavailable"
+            }
+          }
+        ]
+      },
+      "hex": "435241420105770100000300000000000000010000000101000000020100000003000000000a00000001000000400e000000060004000000020000000000000001000000410a00000006010000000000000000010000004212000000060208000000e8030000000000000000000001000000431800000001090000000000000000030500000001000000f100000000010000004425000000010900000000000000000412000000070000004e006f002000630061006600e900000000000100000045230000000109000000000000000005100000000200000005000000030000000700000000000000010000004633000000010900000000000000000620000000cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc000000000100000047170000000109000000000000000007040000000400000000000000010000004813000000010900000000000000000800000000000000000100000049130000000109000000000000000009000000000000000000000000"
+    },
+    {
+      "direction": "server",
+      "value": {
+        "kind": "refusal",
+        "seq": "4",
+        "subId": 7,
+        "requestId": 11,
+        "reason": "refused"
+      },
+      "hex": "435241420106150000000400000000000000070000000b0000000000000000"
+    },
+    {
+      "direction": "server",
+      "value": {
+        "kind": "refusal",
+        "seq": "5",
+        "subId": 7,
+        "requestId": 11,
+        "reason": "busy",
+        "retryAfterMs": 25
+      },
+      "hex": "435241420106190000000500000000000000070000000b000000011900000000000000"
+    },
+    {
+      "direction": "server",
+      "value": {
+        "kind": "stream",
+        "seq": "6",
+        "subId": 7,
+        "hole": "07",
+        "text": "café 😀"
+      },
+      "hex": "43524142010727000000060000000000000007000000010000000707000000630061006600e90020003dd800de00000000"
+    },
+    {
+      "direction": "server",
+      "value": {
+        "kind": "saved",
+        "seq": "7",
+        "requestId": 13,
+        "result": {
+          "kind": "accepted",
+          "planHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "subPlanHashes": [
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          ],
+          "lock": "0001",
+          "diagnostics": [],
+          "outcome": {
+            "kind": "committed",
+            "requestId": 13,
+            "generation": "9",
+            "positions": {
+              "space": "9"
+            },
+            "result": {
+              "kind": "value",
+              "value": {
+                "kind": "bytes",
+                "value": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+              }
+            },
+            "minted": []
+          }
+        }
+      },
+      "hex": "43524142010aa800000007000000000000000d00000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01000000bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0200000000010000000045000000000900000000000000010d000000090000000000000000010520000000dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd000000000000000000000000"
+    },
+    {
+      "direction": "server",
+      "value": {
+        "kind": "bundle",
+        "seq": "8",
+        "requestId": 14,
+        "result": {
+          "kind": "found",
+          "planHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bundleHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "entry": "a.ts",
+          "modules": {
+            "a.ts": "2f2f20636166c3a9"
+          },
+          "lock": "0001",
+          "compilerVersion": "1.0",
+          "declaration": {
+            "module": "a.ts",
+            "export": "A"
+          },
+          "debug": "08"
+        }
+      },
+      "hex": "43524142010ba300000008000000000000000e000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0400000061002e0074007300010000000400000061002e0074007300080000002f2f20636166c3a9010200000000010300000031002e003000010400000061002e007400730001000000410001010000000800000000"
+    }
+  ],
+  "skipped": [
+    {
+      "direction": "client",
+      "hex": "4352414201fe0300000001ff02",
+      "value": {
+        "kind": "unknown",
+        "tag": 254
+      },
+      "after": "window"
+    },
+    {
+      "direction": "client",
+      "hex": "435241420102100000000700000001000000570300000001ff02",
+      "value": {
+        "kind": "unsubscribe",
+        "subId": 7
+      },
+      "canonical": "435241420102080000000700000000000000",
+      "after": "window"
+    },
+    {
+      "direction": "server",
+      "hex": "4352414201fe0300000001ff02",
+      "value": {
+        "kind": "unknown",
+        "tag": 254
+      },
+      "after": "stream"
+    },
+    {
+      "direction": "server",
+      "hex": "4352414201061d0000000400000000000000070000000b0000000001000000570300000001ff02",
+      "value": {
+        "kind": "refusal",
+        "seq": "4",
+        "subId": 7,
+        "requestId": 11,
+        "reason": "refused"
+      },
+      "canonical": "435241420106150000000400000000000000070000000b0000000000000000",
+      "after": "stream"
+    }
+  ],
+  "refused": [
+    {
+      "name": "bad magic",
+      "direction": "client",
+      "hex": "005241420102080000000700000000000000"
+    },
+    {
+      "name": "unsupported version",
+      "direction": "client",
+      "hex": "435241420202080000000700000000000000"
+    },
+    {
+      "name": "truncated body",
+      "direction": "client",
+      "hex": "43524142010082000000070000000b00000002000000010002000000008002000000010000002a0200000000ff3200000002000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb010700000000002000010c0000000000000001000000"
+    },
+    {
+      "name": "overflowing body length",
+      "direction": "client",
+      "hex": "4352414201feffffffff"
+    },
+    {
+      "name": "overflowing field length",
+      "direction": "client",
+      "hex": "4352414201020e000000070000000100000057ffffffff00"
+    },
+    {
+      "name": "trailing unclaimed bytes",
+      "direction": "client",
+      "hex": "435241420102090000000700000000000000ff"
+    },
+    {
+      "name": "bytes beyond envelope",
+      "direction": "server",
+      "hex": "43524142010727000000060000000000000007000000010000000707000000630061006600e90020003dd800de0000000000"
+    },
+    {
+      "name": "invalid UTF-8 module",
+      "direction": "client",
+      "hex": "4352414201085f0000000d0000000200000001000400000061002e0074007300010000000400000061002e0074007300080000002f2f20636166c3ff010200000000010201aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00000000"
+    },
+    {
+      "name": "unpaired UTF-16 surrogate in source path",
+      "direction": "client",
+      "hex": "4352414201085f0000000d0000000200000001000400000000d82e0074007300010000000400000000d82e0074007300080000002f2f20636166c3a9010200000000010201aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00000000"
+    },
+    {
+      "name": "invalid lock mode tag",
+      "direction": "client",
+      "hex": "4352414201085f0000000d0000000200000001000400000061002e0074007300010000000400000061002e0074007300080000002f2f20636166c3a901020000000001ff01aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00000000"
+    },
+    {
+      "name": "invalid refusal tag",
+      "direction": "server",
+      "hex": "435241420106150000000400000000000000070000000b0000000200000000"
+    },
+    {
+      "name": "short event plan tag",
+      "direction": "client",
+      "hex": "435241420103550000000100000010020000000100020000000080000000000000000000002940010100000009110000000100000000000000020700000000000000000000000100000001000000f101010000000d010000000101000000ff"
+    },
+    {
+      "name": "unknown outcome disposition",
+      "direction": "server",
+      "hex": "4352414201053a0000000200000000000000010000000101000000020100000003000000000100000001000000420e000000ff0900000000000000000000000000000000"
+    },
+    {
+      "name": "mismatched installation request",
+      "direction": "server",
+      "hex": "43524142010aa800000007000000000000000e00000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01000000bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0200000000010000000045000000000900000000000000010d000000090000000000000000010520000000dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd000000000000000000000000"
+    },
+    {
+      "name": "oversized frame",
+      "direction": "client",
+      "hex": "4352414201fe37000001",
+      "zeroBytes": 16777271
+    }
+  ]
+}
