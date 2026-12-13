@@ -288,6 +288,16 @@ impl<'a> Checker<'a, '_> {
         }
         Ok(((*r).clone(), w))
     }
+    fn non_repeatable(&self, span: Span) -> Diagnostic {
+        Diagnostic::at(
+            &self.file,
+            self.source().program.source_text,
+            span.start as usize,
+            "EFFECT-21",
+            "D14 requires a repeatable sink that permits demand. Issue mutating effects from a handler.",
+        )
+    }
+
     fn author(&mut self, n: &str, ts: &[Ty], args: &Args<'a>, s: Span) -> Result<Ty> {
         Ok(match (n, ts, args) {
             ("handler", [event, state], [cb]) => {
@@ -324,6 +334,17 @@ impl<'a> Checker<'a, '_> {
                     .transpose()?;
                 let (out, writes) = self.callback(cb, &[state, ctx], expected)?;
                 if writes {
+                    let span = cb.span();
+                    let calls = self.facts.calls.range(
+                        (self.file.clone(), span.start, 0)..(self.file.clone(), span.end, 0),
+                    );
+                    for ((module, start, _), (call, target, _)) in calls {
+                        if matches!(target, T::Verb(_))
+                            && self.facts.writes.contains(&(module.clone(), *start))
+                        {
+                            return Err(self.non_repeatable(call.span));
+                        }
+                    }
                     return Err(self.error(s, "write in a derived value"));
                 }
                 if out.fields().is_none() {
@@ -355,6 +376,19 @@ impl<'a> Checker<'a, '_> {
                 self.reason(&reason, s)?
             }
             ("embed", _, [x]) => {
+                if let Expression::ObjectExpression(options) = x.get_inner_expression() {
+                    for option in &options.properties {
+                        if let ObjectPropertyKind::ObjectProperty(p) = option
+                            && matches!(
+                                p.key.static_name().as_deref(),
+                                Some("repeatable" | "allow_demand")
+                            )
+                            && !matches!(p.value.get_inner_expression(), Expression::BooleanLiteral(b) if b.value)
+                        {
+                            return Err(self.non_repeatable(s));
+                        }
+                    }
+                }
                 let t = self.expr(x, None)?;
                 self.require(
                     &t,

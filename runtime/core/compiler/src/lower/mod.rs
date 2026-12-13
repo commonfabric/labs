@@ -16,6 +16,7 @@ use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
 mod composition;
 mod data;
+mod derived;
 mod function;
 mod interface;
 mod iteration;
