@@ -9,6 +9,7 @@ import {
   diffPlan,
   encodePlan,
   isCallerSourceRevisionId,
+  isPieceSourceCompatibilityRefusal,
   type PatternCompatibilityReport,
   type PatternRef,
   type PatternUpdateReceipt,
@@ -2806,6 +2807,7 @@ is refused with exit status 3. A serving deployment that does not take these
 two is sent nothing, and the command exits 5. --json prints the update's
 receipt as JSON, or in its place an object whose code says why there is none:
 source-moved or revision-exists (exit 3), revision-unsupported (exit 5),
+incompatible (the piece's retained state cannot take the source; exit 1),
 invalid-arguments (refused before anything was sent), or outcome-unknown.`),
   )
   .usage(`${pieceUsage} <main>`)
@@ -2887,7 +2889,7 @@ invalid-arguments (refused before anything was sent), or outcome-unknown.`),
   )
   .option(
     "--json",
-    "Print the update's receipt as JSON: piece, patternIdentity, symbol, revisionId, seq, origin when the piece follows one, and refresh. A receipt means the source was committed, whatever the exit status. Without one, prints { code, message }, code being source-moved, revision-exists, revision-unsupported, invalid-arguments or outcome-unknown.",
+    "Print the update's receipt as JSON: piece, patternIdentity, symbol, revisionId, seq, origin when the piece follows one, and refresh. A receipt means the source was committed, whatever the exit status. Without one, prints { code, message }, code being source-moved, revision-exists, revision-unsupported, incompatible, invalid-arguments or outcome-unknown.",
     { conflicts: ["check"] },
   )
   .arguments("<main:string>")
@@ -6201,14 +6203,19 @@ export const REVISION_UNSUPPORTED_EXIT_CODE = 5;
  * another write changed the source inside the update's window.
  * `revision-exists`: the source log holds the `--revision-id`.
  * `revision-unsupported`: the deployment takes neither revision flag.
+ * `incompatible`: the candidate does not fit the piece's retained state (its
+ * schemas or its stored argument), and no
+ * `--dangerously-allow-incompatible-schema` was given.
  * `invalid-arguments`: the command's arguments were refused before anything
- * was sent, a slug's path once the slug was read. Those four wrote nothing. `outcome-unknown`: any other
- * failure, after which the command does not say whether the source changed.
+ * was sent, a slug's path once the slug was read. Those five wrote nothing.
+ * `outcome-unknown`: any other failure, after which the command does not say
+ * whether the source changed.
  */
 export type SetsrcFailureCode =
   | "source-moved"
   | "revision-exists"
   | "revision-unsupported"
+  | "incompatible"
   | "invalid-arguments"
   | "outcome-unknown";
 
@@ -6258,10 +6265,13 @@ export function setsrcFailureJson(
 
 /**
  * The refusal a failed `setsrc` ends with, with its code and exit status;
- * `undefined` for a failure that leaves the outcome unknown. A pinned served
- * update's `source-moved` and `revision-exists` arrive here already as the
- * in-process errors (`updateOnServer`), so an unpinned `source-moved`, a
- * lost race, stays a failure.
+ * `undefined` for a failure that leaves the outcome unknown, and for
+ * arguments refused before anything was sent. A pinned served update's
+ * `source-moved` and `revision-exists` arrive here already as the in-process
+ * errors (`updateOnServer`), so an unpinned `source-moved`, a lost race,
+ * stays a failure. A served failure is decided by its code alone, and only
+ * a failure raised in this process is read for a compatibility refusal
+ * ({@link isPieceSourceCompatibilityRefusal}).
  */
 function setsrcRefusal(error: unknown):
   | {
@@ -6284,17 +6294,37 @@ function setsrcRefusal(error: unknown):
       exitCode: PIN_REFUSED_EXIT_CODE,
     };
   }
-  if (
-    error instanceof ServedLifecycleError &&
-    error.code === "revision-unsupported"
-  ) {
-    return {
-      code: "revision-unsupported",
-      message: error.message,
-      exitCode: REVISION_UNSUPPORTED_EXIT_CODE,
-    };
+  // A serving deployment's code is its answer, whatever the message says.
+  if (error instanceof ServedLifecycleError) {
+    if (error.code === "revision-unsupported") {
+      return {
+        code: "revision-unsupported",
+        message: error.message,
+        exitCode: REVISION_UNSUPPORTED_EXIT_CODE,
+      };
+    }
+    // What the in-process refusal below is answered with.
+    if (error.code === "incompatible") {
+      return incompatibleRefusal(error.message);
+    }
+    return undefined;
+  }
+  // Arguments refused before anything was sent, whatever they quote.
+  if (error instanceof ValidationError) return undefined;
+  if (error instanceof Error && isPieceSourceCompatibilityRefusal(error)) {
+    return incompatibleRefusal(error.message);
   }
   return undefined;
+}
+
+/**
+ * Helper for {@link setsrcRefusal}: the `incompatible` refusal, with exit
+ * status 1, as `--check` and `follow` end an incompatible candidate.
+ */
+function incompatibleRefusal(
+  message: string,
+): { code: "incompatible"; message: string; exitCode: number } {
+  return { code: "incompatible", message, exitCode: 1 };
 }
 
 /** Injectable effects for {@link followPieceSourceAction}. */

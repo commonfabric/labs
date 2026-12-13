@@ -3820,6 +3820,50 @@ describe("cli piece parsing", () => {
       expect(result.thrown).toBeUndefined();
     });
 
+    it("prints `incompatible` on stdout for a candidate a serving deployment refuses over the piece's retained state, and exits 1", async () => {
+      const result = await applyFailing(
+        new ServedLifecycleError(
+          "incompatible",
+          "piece source is incompatible with retained input: input",
+        ),
+      );
+
+      expect(result.rendered.map((line) => JSON.parse(line))).toEqual([{
+        code: "incompatible",
+        message: "piece source is incompatible with retained input: input",
+      }]);
+      expect(result.exitCodes).toEqual([1]);
+      expect(result.errors).toEqual([
+        `${PIECE} was not set to /repo/pattern.tsx: ` +
+        "piece source is incompatible with retained input: input",
+      ]);
+      expect(result.thrown).toBeUndefined();
+    });
+
+    it("prints `outcome-unknown`, not `incompatible`, for a served failure of another code whose message quotes a compatibility refusal", async () => {
+      for (
+        const failure of [
+          new ServedLifecycleError(
+            "internal",
+            "lost the storage connection after setup reported " +
+              "updated arguments do not match the candidate schema: title",
+          ),
+          new ServedLifecycleError(
+            "setup-failed",
+            "updated arguments do not match the candidate schema: title",
+          ),
+        ]
+      ) {
+        const result = await applyFailing(failure);
+
+        expect(result.rendered.map((line) => JSON.parse(line).code)).toEqual([
+          "outcome-unknown",
+        ]);
+        expect(result.exitCodes).toEqual([]);
+        expect(result.thrown).toBe(failure);
+      }
+    });
+
     it("prints `outcome-unknown` on stdout for any other failure, and lets the failure out", async () => {
       for (
         const failure of [

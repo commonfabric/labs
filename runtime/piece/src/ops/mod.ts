@@ -143,6 +143,7 @@ export {
 export {
   CALLER_SOURCE_REVISION_ID_FORM,
   isCallerSourceRevisionId,
+  isPieceSourceCompatibilityRefusal,
   type PatternCompatibilityReport,
   type PatternUpdateReceipt,
   PieceController,
