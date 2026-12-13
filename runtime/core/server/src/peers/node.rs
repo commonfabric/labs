@@ -1,0 +1,567 @@
+//! Dispatch for the space writer and the receiving server's subscriptions.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+};
+
+use crate::{HostResult, lifecycle::chain::Revocations};
+use commonfabric_core_exec::{
+    across::Viewer,
+    mirror::{Delta, Lease, RepairRequest, VerifiedLease},
+    remote::{
+        Failure::Refusal, Key, LeasePolicy, Outcome, RemoteStageRequest, RemoteStageResponse,
+        Stage, Subscription,
+    },
+    roles::{Role, SpaceRoles, role},
+};
+use commonfabric_core_identity::{
+    DelegationId, MlDsa65Did, SigningKey, Target, verify_principal_signature,
+};
+use commonfabric_core_ir::plan::FieldId;
+use commonfabric_core_kernel::{Atom, IntegrityPattern};
+use commonfabric_core_store::{
+    binding::{Store, Work},
+    events::PrincipalId,
+    fence::{
+        AuthorityConsumer, AuthorityResponder, FenceDependency, FenceRefusal, SpendRequest,
+        SpendResult,
+    },
+    sequencer::{QueuedEvent, Sequencer},
+    two_commit::Space,
+};
+
+use super::{
+    Identity, Peer, invalid,
+    wire::{self, Kind, fields, fixed, number, pack},
+};
+
+/// A viewer authorizes one bound export on a named server for a named peer.
+pub struct Query {
+    pub(super) stage: RemoteStageRequest,
+    pub(super) resource: Key,
+    pub(super) until_ms: u64,
+    source: Key,
+    consumer: Key,
+    viewer: MlDsa65Did,
+    signature: Vec<u8>,
+}
+
+impl Query {
+    pub fn sign(
+        stage: RemoteStageRequest,
+        resource: Key,
+        until_ms: u64,
+        viewer: &SigningKey,
+        source: &MlDsa65Did,
+        consumer: &MlDsa65Did,
+    ) -> Outcome<Self> {
+        let mut q = Self {
+            source: source.digest(),
+            consumer: consumer.digest(),
+            stage,
+            resource,
+            until_ms,
+            viewer: viewer.did().clone(),
+            signature: vec![],
+        };
+        q.signature = viewer.try_sign(&q.statement()?).map_err(invalid)?.to_vec();
+        Ok(q)
+    }
+    fn statement(&self) -> Outcome<Vec<u8>> {
+        pack(&[
+            b"cf-row-peer/viewer/v1",
+            &self.source,
+            &self.consumer,
+            &self.resource,
+            &self.until_ms.to_le_bytes(),
+            &self.stage.encode()?,
+        ])
+    }
+    pub(super) fn encode(&self) -> Outcome<Vec<u8>> {
+        pack(&[
+            &self.stage.encode()?,
+            &self.resource,
+            &self.until_ms.to_le_bytes(),
+            &self.viewer.digest(),
+            &self.signature,
+        ])
+    }
+    fn decode(peer: &Peer, data: &[u8]) -> Outcome<Self> {
+        let [request, resource, until, viewer, signature] = fields(data)?;
+        let q = Self {
+            source: peer.local().digest(),
+            consumer: peer.remote().digest(),
+            stage: RemoteStageRequest::decode(request)?,
+            resource: fixed(resource)?,
+            until_ms: number(until)?,
+            viewer: MlDsa65Did::from_digest(fixed(viewer)?),
+            signature: signature.into(),
+        };
+        Ok(q)
+    }
+    fn verify(&self) -> Outcome<()> {
+        verify_principal_signature(self.viewer.as_str(), &self.statement()?, &self.signature)
+            .map(|_| ())
+            .map_err(invalid)
+    }
+
+    pub(super) fn image(&self, data: Vec<u8>) -> Outcome<RemoteStageResponse> {
+        let image = self.stage.exchange(|_| Ok(data))?;
+        if image.resource != self.resource {
+            return Err(Refusal);
+        }
+        Ok(image)
+    }
+    pub fn request(&self) -> &RemoteStageRequest {
+        &self.stage
+    }
+    pub fn viewer(&self) -> &MlDsa65Did {
+        &self.viewer
+    }
+}
+
+/// The host resolves policy and facts locally. A viewer proof caps the lifetime
+/// of every lease, including extensions and change-index repairs.
+pub struct Access<'a> {
+    pub policy: &'a LeasePolicy,
+    pub required: &'a BTreeMap<FieldId, Vec<IntegrityPattern>>,
+    pub facts: &'a [Atom],
+    pub now_ms: u64,
+}
+
+impl Access<'_> {
+    /// Recheck live membership and the source's grant scope at each use.
+    pub fn authorize<'a>(
+        &'a self,
+        peer: &'a Peer,
+        q: &'a Query,
+        source: &'a Space<'a>,
+        stage: &'a Stage<'a>,
+    ) -> Outcome<Publication<'a>> {
+        let scope = self.policy.scope;
+        if q.source != peer.local().digest()
+            || q.consumer != peer.remote().digest()
+            || scope.grantee != peer.remote().digest()
+            || scope.resource != q.resource
+            || scope.grant != q.stage.viewer_clearance
+            || self.now_ms >= q.until_ms
+            || !role(
+                PrincipalId(q.viewer.digest()),
+                &SpaceRoles::new(source.store().members()),
+            )
+            .is_some_and(Role::can_read)
+        {
+            return Err(Refusal);
+        }
+        Ok(Publication {
+            source,
+            stage,
+            q,
+            access: self,
+            peer: peer.remote().digest(),
+        })
+    }
+}
+
+/// A single use of an installed export under current authority.
+pub struct Publication<'a> {
+    source: &'a Space<'a>,
+    stage: &'a Stage<'a>,
+    q: &'a Query,
+    access: &'a Access<'a>,
+    peer: Key,
+}
+
+impl Publication<'_> {
+    fn viewer(&self) -> Viewer<'_> {
+        Viewer {
+            user: self.q.viewer.as_str(),
+            grant: self.q.stage.viewer_clearance,
+            now: self.access.now_ms / 1000,
+            facts: self.access.facts,
+            required: self.access.required,
+        }
+    }
+    fn subscription(&self) -> Subscription<'_> {
+        Subscription {
+            policy: self.access.policy,
+            peer: self.peer,
+            now_ms: self.access.now_ms,
+        }
+    }
+    pub fn read(&self) -> Outcome<(RemoteStageResponse, Work)> {
+        let (image, work) = Stage::execute(
+            Some(self.stage),
+            Some(self.source),
+            &self.q.stage,
+            &self.viewer(),
+        )?;
+        if image.resource != self.q.resource {
+            return Err(Refusal);
+        }
+        Ok((image, work))
+    }
+    pub fn issue(&self) -> Outcome<(Lease, RemoteStageResponse)> {
+        let (mut lease, image) = self.stage.issue(
+            self.source,
+            &self.q.stage,
+            &self.viewer(),
+            self.subscription(),
+        )?;
+        lease.expires_at_ms = lease.expires_at_ms.min(self.q.until_ms);
+        Ok((lease, image))
+    }
+    pub fn changes(&self, gap: &RepairRequest) -> Outcome<Delta<Lease>> {
+        let mut delta = self.stage.changes(
+            self.source,
+            &self.q.stage,
+            &self.viewer(),
+            gap,
+            self.subscription(),
+        )?;
+        delta.lease.expires_at_ms = delta.lease.expires_at_ms.min(self.q.until_ms);
+        Ok(delta)
+    }
+}
+
+fn lease_statement(lease: &Lease) -> Outcome<Vec<u8>> {
+    pack(&[b"cf-row-peer/lease/v1", &lease.encode()?])
+}
+pub(super) fn sign_lease(peer: &Peer, lease: &Lease) -> Outcome<Vec<u8>> {
+    if lease.grantee != peer.remote().digest() {
+        return Err(Refusal);
+    }
+    Ok(peer
+        .key()
+        .try_sign(&lease_statement(lease)?)
+        .map_err(invalid)?
+        .to_vec())
+}
+fn authentic(peer: &MlDsa65Did, lease: &Lease, sig: &[u8]) -> bool {
+    lease_statement(lease)
+        .is_ok_and(|data| verify_principal_signature(peer.as_str(), &data, sig).is_ok())
+}
+pub(super) fn verify_lease(peer: &MlDsa65Did, lease: Lease, sig: &[u8]) -> Outcome<VerifiedLease> {
+    lease.verify(|l| authentic(peer, l, sig))
+}
+pub(super) fn verify_delta(peer: &MlDsa65Did, data: &[u8]) -> Outcome<(Key, Delta)> {
+    let [bytes, sig] = fields(data)?;
+    let delta = Delta::<Lease>::decode(bytes)?;
+    Ok((delta.lease.id, delta.verify(|l| authentic(peer, l, sig))?))
+}
+
+#[derive(Clone, Copy)]
+pub enum Revoked {
+    Grant(Key),
+    Member(Key),
+}
+
+pub enum Notice {
+    Push(Key, Delta),
+    Heartbeat(Key, VerifiedLease),
+    Revoke {
+        space: Key,
+        generation: u64,
+        target: Revoked,
+    },
+    Home(RevocationLease),
+}
+
+pub enum Request {
+    Stage(Query),
+    Subscribe(Query),
+    Repair(RepairRequest),
+    Release {
+        space: Key,
+        generation: u64,
+        lease: Key,
+    },
+    Notice(Notice),
+    Fence(FenceDependency),
+    Spend(SpendRequest),
+    Record(u64, commonfabric_core_identity::Revocation),
+}
+
+impl Request {
+    pub(super) fn decode(peer: &Peer, kind: Kind, data: &[u8]) -> Outcome<Self> {
+        Ok(match kind {
+            Kind::Hello | Kind::Proof => return Err(Refusal),
+            Kind::Stage => Self::Stage(Query::decode(peer, data)?),
+            Kind::Subscribe => Self::Subscribe(Query::decode(peer, data)?),
+            Kind::Push => {
+                let (id, delta) = verify_delta(peer.remote(), data)?;
+                Self::Notice(Notice::Push(id, delta))
+            }
+            Kind::Heartbeat => {
+                let [terms, sig] = fields(data)?;
+                let l = Lease::decode(terms)?;
+                Self::Notice(Notice::Heartbeat(
+                    l.id,
+                    verify_lease(peer.remote(), l, sig)?,
+                ))
+            }
+            Kind::Repair => Self::Repair(RepairRequest::decode(fields::<1>(data)?[0])?),
+            Kind::Release | Kind::Revoke | Kind::Role => {
+                let [s, g, v] = fields(data)?;
+                let (space, generation, id) = (fixed(s)?, number(g)?, fixed(v)?);
+                if kind == Kind::Release {
+                    Self::Release {
+                        space,
+                        generation,
+                        lease: id,
+                    }
+                } else {
+                    Self::Notice(Notice::Revoke {
+                        space,
+                        generation,
+                        target: if kind == Kind::Role {
+                            Revoked::Member(id)
+                        } else {
+                            Revoked::Grant(id)
+                        },
+                    })
+                }
+            }
+            Kind::Home => Self::Notice(Notice::Home(RevocationLease::decode(data)?)),
+            Kind::Fence => Self::Fence(wire::parse_dependency(data)?),
+            Kind::Record => {
+                let [generation, proof] = fields(data)?;
+                let record =
+                    commonfabric_core_identity::Revocation::decode(proof).map_err(invalid)?;
+                record.verify(&[], 0, |_| true).map_err(invalid)?;
+                Self::Record(number(generation)?, record)
+            }
+            Kind::Spend => Self::Spend(wire::parse_spend(data)?),
+        })
+    }
+}
+
+/// Only the server that authenticated the request can sign its response.
+pub struct Incoming {
+    pub(super) peer: Peer,
+    pub(super) id: u64,
+    pub(super) kind: Kind,
+    pub(super) request: Request,
+}
+
+impl Incoming {
+    /// Return an acknowledgment only after the receiver applies the operation.
+    pub fn handle(self, run: impl FnOnce(&Peer, Request) -> Outcome<Reply>) -> Outcome<()> {
+        // Verify viewer proofs on the space worker so independent queries
+        // can proceed together. No handler sees an unverified viewer.
+        let verified = match &self.request {
+            Request::Stage(q) | Request::Subscribe(q) => q.verify(),
+            _ => Ok(()),
+        };
+        let result = verified
+            .and_then(|()| run(&self.peer, self.request))
+            .and_then(|reply| reply.encode(&self.peer, self.kind));
+        self.peer.respond(self.kind, self.id, result)
+    }
+}
+
+pub enum Reply {
+    Ack,
+    Rows(RemoteStageResponse),
+    Lease(Lease, RemoteStageResponse),
+    Repair(Delta<Lease>),
+    Confirmation(commonfabric_core_store::fence::FenceConfirmation),
+    Changed(u64),
+    Spent(SpendResult),
+}
+
+impl Reply {
+    /// The host admits the dependency set before consulting the durable head.
+    pub fn confirm(
+        peer: &Peer,
+        store: &Store,
+        space: Key,
+        d: &FenceDependency,
+        now: u64,
+        ttl: u64,
+    ) -> Outcome<Self> {
+        match AuthorityResponder::<Identity>::confirm(store, space, peer.key(), d, now, ttl) {
+            Ok(proof) => Ok(Self::Confirmation(proof)),
+            Err(FenceRefusal::Changed { at_position }) => Ok(Self::Changed(at_position)),
+            Err(_) => Err(Refusal),
+        }
+    }
+
+    /// The event comes from the authority's admission path, bound to the peer.
+    pub fn spend(
+        peer: &Peer,
+        writer: &mut Sequencer<'_>,
+        space: Key,
+        s: &SpendRequest,
+        event: QueuedEvent,
+        now: u64,
+    ) -> Outcome<Self> {
+        if event.principal != peer.remote().digest() {
+            return Err(Refusal);
+        }
+        AuthorityConsumer::<Identity>::spend_claim(writer, space, peer.key(), s, event, now)
+            .map(Self::Spent)
+            .map_err(invalid)
+    }
+
+    fn encode(self, peer: &Peer, kind: Kind) -> Outcome<Vec<u8>> {
+        match (kind, self) {
+            (Kind::Stage, Self::Rows(image)) => image.encode(),
+            (Kind::Subscribe, Self::Lease(lease, image)) => pack(&[
+                &lease.encode()?,
+                &sign_lease(peer, &lease)?,
+                &image.encode()?,
+            ]),
+            (Kind::Repair, Self::Repair(delta)) => {
+                pack(&[&delta.encode()?, &sign_lease(peer, &delta.lease)?])
+            }
+            (Kind::Fence, Self::Confirmation(proof)) => pack(&[&[0], &wire::confirmation(&proof)?]),
+            (Kind::Fence, Self::Changed(at)) => pack(&[&[1], &at.to_le_bytes()]),
+            (Kind::Spend, Self::Spent(SpendResult::Committed(receipt))) => wire::receipt(&receipt),
+            (Kind::Spend, Self::Spent(SpendResult::AlreadySpent))
+            | (
+                Kind::Heartbeat
+                | Kind::Push
+                | Kind::Release
+                | Kind::Home
+                | Kind::Role
+                | Kind::Revoke
+                | Kind::Record,
+                Self::Ack,
+            ) => Ok(vec![]),
+            _ => Err(Refusal),
+        }
+    }
+}
+
+/// A complete, monotone snapshot issued by the pinned home server.
+pub struct RevocationLease {
+    pub issuer: Key,
+    pub generation: u64,
+    pub issued_ms: u64,
+    pub until_ms: u64,
+    pub revoked: BTreeSet<Target>,
+}
+
+impl RevocationLease {
+    pub(super) fn encode(&self) -> Outcome<Vec<u8>> {
+        let mut ids = vec![];
+        let mut delegates = vec![];
+        for target in &self.revoked {
+            match target {
+                Target::Id(id) => ids.extend(id),
+                Target::Delegate(d) => delegates.extend(d.digest()),
+            }
+        }
+        pack(&[
+            &self.issuer,
+            &self.generation.to_le_bytes(),
+            &self.issued_ms.to_le_bytes(),
+            &self.until_ms.to_le_bytes(),
+            &ids,
+            &delegates,
+        ])
+    }
+    fn decode(data: &[u8]) -> Outcome<Self> {
+        let [issuer, generation, start, end, ids, delegates] = fields(data)?;
+        let (ids, a) = ids.as_chunks::<16>();
+        let (delegates, b) = delegates.as_chunks::<32>();
+        if !a.is_empty() || !b.is_empty() || ids.len() + delegates.len() > 65536 {
+            return Err(Refusal);
+        }
+        let revoked = ids
+            .iter()
+            .copied()
+            .map(Target::Id)
+            .chain(
+                delegates
+                    .iter()
+                    .map(|d| Target::Delegate(MlDsa65Did::from_digest(*d))),
+            )
+            .collect();
+        let lease = Self {
+            issuer: fixed(issuer)?,
+            generation: number(generation)?,
+            issued_ms: number(start)?,
+            until_ms: number(end)?,
+            revoked,
+        };
+        if lease.encode()? != data {
+            return Err(Refusal);
+        }
+        Ok(lease)
+    }
+}
+
+/// A session policy for an issuer whose home lives on another server.
+/// Missing, unreachable past expiry, and unknown homes all fail closed.
+pub struct RevocationMirror {
+    authority: MlDsa65Did,
+    issuer: Key,
+    generation: u64,
+    skew_ms: u64,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    lease: Mutex<Option<RevocationLease>>,
+}
+
+impl RevocationMirror {
+    pub fn new(
+        authority: MlDsa65Did,
+        issuer: Key,
+        generation: u64,
+        skew_ms: u64,
+        clock: impl Fn() -> u64 + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            authority,
+            issuer,
+            generation,
+            skew_ms,
+            clock: Arc::new(clock),
+            lease: Mutex::new(None),
+        }
+    }
+    fn current(&self, l: &RevocationLease) -> bool {
+        (self.clock)()
+            .checked_add(self.skew_ms)
+            .is_some_and(|t| t >= l.issued_ms && t < l.until_ms)
+    }
+    pub fn install(&self, peer: &Peer, next: RevocationLease) -> Outcome<()> {
+        let mut state = self.lease.lock().map_err(invalid)?;
+        if peer.remote() != &self.authority
+            || next.issuer != self.issuer
+            || next.generation != self.generation
+            || !self.current(&next)
+            || state.as_ref().is_some_and(|old| {
+                old.issued_ms > next.issued_ms || !old.revoked.is_subset(&next.revoked)
+            })
+        {
+            return Err(Refusal);
+        }
+        *state = Some(next);
+        Ok(())
+    }
+}
+
+impl Revocations for RevocationMirror {
+    fn revoked(
+        &self,
+        issuer: &MlDsa65Did,
+        id: DelegationId,
+        delegate: &MlDsa65Did,
+    ) -> Option<bool> {
+        let state = self.lease.lock().ok()?;
+        let lease = state.as_ref()?;
+        if issuer.digest() != self.issuer || !self.current(lease) {
+            return None;
+        }
+        Some(
+            lease.revoked.contains(&Target::Id(id))
+                || lease.revoked.contains(&Target::Delegate(delegate.clone())),
+        )
+    }
+    fn record(&self, _: &MlDsa65Did, _: &Target) -> HostResult<()> {
+        Err("Only the issuer's home can record a revocation".into())
+    }
+}
