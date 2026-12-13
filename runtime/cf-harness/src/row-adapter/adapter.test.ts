@@ -5,7 +5,11 @@ import { FrameWriter } from "@commonfabric/row-client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { buildFixture } from "../../../row-client/scripts/native-fixture.ts";
-import { SigningKey } from "../../../row-client/src/identity/mod.ts";
+import {
+  fullScope,
+  issueDelegation,
+  SigningKey,
+} from "../../../row-client/src/identity/mod.ts";
 import {
   connectRowAdapter,
   enqueueHarnessTask,
@@ -163,6 +167,97 @@ describe("Harness row adapter", () => {
         }
       } finally {
         await alice.close();
+      }
+    });
+  });
+
+  it("describes, reads and replays the same model action without plan bytes", async () => {
+    await withServer(async (url, server, key) => {
+      const client = await connectRowAdapter(url, { key }, server, {
+        ceiling: [],
+        label: () => ({}),
+      });
+      try {
+        const { tools, views } = client.discover();
+        expect(tools.find((t) => t.name === "add")?.toolClass).toBe("write");
+        await expect(client.readTool(views[0], {}, { projection: [999] }))
+          .rejects.toThrow("projection");
+        const before = await client.readTool(views[0]);
+        const add = () => client.callTool("add", { "0": 7 }, "response", 0);
+        const [first, concurrent] = await Promise.all([add(), add()]);
+        expect(first.status).toBe("committed");
+        if (first.status !== "committed") throw new Error("Missing commit");
+        expect(first.handles).toEqual([first.value]);
+        expect(concurrent).toEqual(first);
+        const after = await client.readTool(views[0], {}, { projection: [0] });
+        expect(after.positions.space > before.positions.space).toBe(true);
+        expect(after.value.edits.some((e) => e.kind === "update")).toBe(true);
+        expect(await add()).toEqual(first);
+        await expect(client.callTool("add", { "0": 8 }, "response", 0)).rejects
+          .toThrow("Conflicting");
+        expect(await client.readTool(views[0], {}, { projection: [0] }))
+          .toEqual(after);
+        client.beginTurn();
+        const next = await client.readTool(views[0]);
+        expect(next.value.edits[0].handle).not.toEqual(
+          after.value.edits[0].handle,
+        );
+        await expect(client.call("add", new Uint8Array())).rejects.toThrow(
+          "callTool",
+        );
+      } finally {
+        await client.close();
+      }
+    });
+  });
+
+  it("redelivers a call after reconnecting under the same principal", async () => {
+    await withServer(async (url, server, key) => {
+      const created = Date.now();
+      const apply = async () => {
+        const client = await connectRowAdapter(url, { key }, server, {
+          ceiling: [],
+          label: () => ({}),
+        });
+        try {
+          const outcome = await client.callTool(
+            "add",
+            { "0": 42 },
+            "durable",
+            1,
+            created,
+          );
+          expect(outcome.status).toBe("committed");
+          const read = await client.readTool(client.discover().views[0]);
+          return read.positions;
+        } finally {
+          await client.close();
+        }
+      };
+      const first = await apply();
+      expect(await apply()).toEqual(first);
+    });
+  });
+
+  it("never retries an unsupported bound or delegation as an unrestricted session", async () => {
+    await withServer(async (url, server, issuer, key) => {
+      const link = issueDelegation(issuer, {
+        delegate: key.did,
+        kind: "acts-for",
+        scope: fullScope,
+        notBefore: 0n,
+        expires: BigInt(Date.now() + 60000),
+      });
+      for (
+        const agent of [{ key, readBound: [] }, {
+          key,
+          delegationChain: [link],
+        }]
+      ) {
+        await expect(connectRowAdapter(url, agent, server, {
+          ceiling: [],
+          label: () => ({}),
+        })).rejects.toThrow("authentication");
       }
     });
   });
