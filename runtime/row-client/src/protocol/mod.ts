@@ -67,3 +67,18 @@ export {
   type Resolve,
   type ResolvedMessage,
 } from "./resolve.ts";
+export {
+  decodeDescription,
+  type Describe,
+  type Described,
+  encodeDescription,
+  type InterfaceExport,
+  type InterfaceField,
+  type StructuralType,
+} from "./describe.ts";
+export {
+  type Column,
+  decodeRows,
+  type RowDelivery,
+  type RowEdit,
+} from "./rows.ts";

@@ -3,6 +3,8 @@
 mod wire;
 
 #[cfg(not(target_arch = "wasm32"))]
+pub use commonfabric_core_abi::describe::{Describe, Described};
+#[cfg(not(target_arch = "wasm32"))]
 pub use commonfabric_core_abi::resolve::{Resolve, Resolved, ResolvedMessage};
 
 use std::{collections::HashSet, error::Error, fmt, hash::Hash};
@@ -96,10 +98,25 @@ fn decode<T>(
     decode_with_generation(bytes, read).map(|(message, _)| message)
 }
 
+/// Subscription extensions are kept separate from the worker's view request.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ReadOptions {
+    pub generation: Option<u64>,
+    pub once: bool,
+    pub projection: Option<Vec<u32>>,
+}
+
 fn decode_with_generation<T>(
     bytes: &[u8],
     read: impl FnOnce(&mut Reader<'_>, u8) -> Result<T>,
 ) -> std::result::Result<(T, Option<u64>), DecodeError> {
+    decode_extended(bytes, read).map(|(m, o)| (m, o.generation))
+}
+
+fn decode_extended<T>(
+    bytes: &[u8],
+    read: impl FnOnce(&mut Reader<'_>, u8) -> Result<T>,
+) -> std::result::Result<(T, ReadOptions), DecodeError> {
     let mut r = Reader::new(bytes)?;
     let kind = r.u8()?;
     let len = r.u32()? as usize;
@@ -110,23 +127,44 @@ fn decode_with_generation<T>(
         return Err(DecodeError::Unknown { kind });
     }
     let message = read(&mut r, kind)?;
-    let mut generation = None;
+    let mut options = ReadOptions::default();
+    let mut once = None;
     if kind != 3 {
         for (tag, value) in r.list(|r| Ok((r.u8()?, r.blob()?)))? {
             if matches!(kind, 0 | 4 | 5) && tag == 2 {
-                if generation.is_some() {
+                if options.generation.is_some() {
                     return Err(CodecError("Duplicate generation").into());
                 }
-                generation = Some(u64::from_le_bytes(
+                options.generation = Some(u64::from_le_bytes(
                     value
                         .try_into()
                         .map_err(|_| CodecError("Invalid generation"))?,
                 ));
+            } else if kind == 0 && tag == 3 {
+                if once.is_some() || !matches!(value.as_slice(), [0] | [1]) {
+                    return Err(CodecError("Invalid once flag").into());
+                }
+                once = Some(value[0] != 0);
+            } else if kind == 0 && tag == 4 {
+                if options.projection.is_some() || value.len() < 4 {
+                    return Err(CodecError("Invalid projection").into());
+                }
+                let count = u32::from_le_bytes(value[..4].try_into().unwrap()) as usize;
+                if count > 65536 || value.len() != 4 + 4 * count {
+                    return Err(CodecError("Invalid projection size").into());
+                }
+                let fields = value[4..]
+                    .chunks_exact(4)
+                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                    .collect::<Vec<_>>();
+                distinct(fields.iter())?;
+                options.projection = Some(fields);
             }
         }
     }
+    options.once = once.unwrap_or(false);
     r.end()?;
-    Ok((message, generation))
+    Ok((message, options))
 }
 
 /// Adds the generation to a locally encoded subscribe, first or frame.
@@ -341,6 +379,47 @@ pub enum RowMessage {
     Server(ServerMessage),
 }
 
+impl SubscribeMessage {
+    /// Encodes all requested read extensions in tag order.
+    pub fn encode_read(&self, options: &ReadOptions) -> Result<Vec<u8>> {
+        let mut bytes = ClientMessage::Subscribe(self.clone()).encode()?;
+        let mut fields = Vec::new();
+        if let Some(g) = options.generation {
+            if self.positions.is_none() {
+                return Err(CodecError("Missing generation positions"));
+            }
+            fields.push((2, g.to_le_bytes().to_vec()));
+        }
+        if options.once {
+            fields.push((3, vec![1]));
+        }
+        if let Some(ids) = &options.projection {
+            if ids.len() > 65536 {
+                return Err(CodecError("Oversized projection"));
+            }
+            distinct(ids.iter())?;
+            let mut value = (ids.len() as u32).to_le_bytes().to_vec();
+            for id in ids {
+                value.extend_from_slice(&id.to_le_bytes());
+            }
+            fields.push((4, value));
+        }
+        bytes.truncate(bytes.len() - 4);
+        bytes.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+        for (tag, value) in fields {
+            bytes.push(tag);
+            bytes.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            bytes.extend(value);
+        }
+        if bytes.len() > MAX_FRAME_BYTES {
+            return Err(CodecError("Oversized frame"));
+        }
+        let length = (bytes.len() - BODY_START) as u32;
+        bytes[6..10].copy_from_slice(&length.to_le_bytes());
+        Ok(bytes)
+    }
+}
+
 impl ClientMessage {
     /// Encodes a complete client message.
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -414,8 +493,13 @@ impl ClientMessage {
     pub fn decode_positioned(
         bytes: &[u8],
     ) -> std::result::Result<(Self, Option<u64>), DecodeError> {
-        let (message, generation) = decode_with_generation(bytes, read_client)?;
-        if generation.is_some()
+        Self::decode_read(bytes).map(|(m, o)| (m, o.generation))
+    }
+
+    /// Retains the row options for the session dispatcher.
+    pub fn decode_read(bytes: &[u8]) -> std::result::Result<(Self, ReadOptions), DecodeError> {
+        let (message, options) = decode_extended(bytes, read_client)?;
+        if options.generation.is_some()
             && matches!(
                 message,
                 Self::Subscribe(SubscribeMessage {
@@ -426,7 +510,7 @@ impl ClientMessage {
         {
             return Err(CodecError("Missing generation positions").into());
         }
-        Ok((message, generation))
+        Ok((message, options))
     }
 
     /// Decodes one client message or signals an opaque kind to skip.

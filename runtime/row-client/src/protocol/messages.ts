@@ -32,6 +32,10 @@ export interface SubscribeMessage {
   readonly heldPlanHashes: readonly string[];
   readonly positions?: Positions;
   readonly includeChanges: boolean;
+  /** Ends demand after the first durable baseline. */
+  readonly once?: boolean;
+  /** Permanent field identifiers of the exported row. */
+  readonly projection?: readonly number[];
 }
 
 /** Moves a subscription's window. */

@@ -1,0 +1,298 @@
+/** CRAB structural interfaces shared by row readers and tool builders. */
+
+import {
+  type Bytes,
+  FrameReader,
+  FrameWriter,
+  readEnvelope,
+} from "./binary.ts";
+import { writeHash } from "./source.ts";
+
+/** Requests the interface of an instance known to the session. */
+export interface Describe {
+  readonly kind: "describe";
+  readonly requestId: number;
+  readonly space: string;
+  readonly instance: string;
+}
+
+/** A plan-independent field declaration, keyed by permanent identifier. */
+export interface InterfaceField {
+  readonly id: number;
+  readonly name: string;
+  readonly optional: boolean;
+  readonly label: string;
+  readonly type: StructuralType;
+}
+
+/** Union field identifiers are the case tags. */
+export type StructuralType =
+  | { readonly kind: "scalar"; readonly name: string }
+  | {
+    readonly kind: "record" | "union";
+    readonly fields: readonly InterfaceField[];
+  }
+  | { readonly kind: "array" | "optional"; readonly element: StructuralType }
+  | { readonly kind: "reference"; readonly rowType: number };
+
+const kinds = ["view", "query", "verb", "output"] as const;
+const calls = ["meets", "doesNotMeet", "atCommit"] as const;
+
+/** One public declaration with its caller requirements and static work. */
+export type InterfaceExport =
+  & {
+    readonly id: number;
+    readonly name: string;
+    readonly description?: string;
+    readonly parameters: readonly InterfaceField[];
+    readonly effects: readonly string[];
+    readonly requirements: readonly string[];
+    readonly work: {
+      readonly rowsReturned: boolean;
+      readonly changesSinceRead: boolean;
+      readonly relationsScanned: readonly number[];
+      readonly referenceHops: number;
+      readonly otherSpaces: number;
+      readonly firstResultRoundTrips: number;
+    };
+  }
+  & ({
+    readonly kind: "verb";
+    readonly event: StructuralType;
+    readonly result: StructuralType;
+    readonly callable: typeof calls[number];
+  } | {
+    readonly kind: "view" | "query" | "output";
+    readonly rows: StructuralType;
+  });
+
+/** The interface at a specific executable hash. */
+export interface Described {
+  readonly kind: "described";
+  readonly seq: bigint;
+  readonly requestId: number;
+  readonly lineage: string;
+  readonly planHash: string;
+  readonly exports: readonly InterfaceExport[];
+}
+
+function unique<T>(
+  items: readonly T[],
+  key: (value: T) => number | string,
+): readonly T[] {
+  if (new Set(items.map(key)).size !== items.length) {
+    throw new TypeError("Duplicate interface identifier");
+  }
+  return items;
+}
+
+function scans(ids: readonly number[]): readonly number[] {
+  if (ids.some((id, i) => i > 0 && ids[i - 1]! >= id)) {
+    throw new TypeError("Invalid relation order");
+  }
+  return ids;
+}
+
+function readFields(r: FrameReader, depth: number): readonly InterfaceField[] {
+  return unique(
+    r.list(() => ({
+      id: r.u32(),
+      name: r.text(),
+      optional: r.bool(),
+      label: r.text(),
+      type: readType(r, depth),
+    })),
+    (f) => f.id,
+  );
+}
+
+function readType(r: FrameReader, depth = 0): StructuralType {
+  if (depth >= 32) throw new RangeError("Type exceeds depth limit");
+  switch (r.u8()) {
+    case 0:
+      return { kind: "scalar", name: r.text() };
+    case 1:
+      return { kind: "record", fields: readFields(r, depth + 1) };
+    case 2:
+      return { kind: "union", fields: readFields(r, depth + 1) };
+    case 3:
+      return { kind: "array", element: readType(r, depth + 1) };
+    case 4:
+      return { kind: "reference", rowType: r.u32() };
+    case 5:
+      return { kind: "optional", element: readType(r, depth + 1) };
+    default:
+      throw new TypeError("Invalid structural type");
+  }
+}
+
+function writeFields(
+  w: FrameWriter,
+  fields: readonly InterfaceField[],
+  depth: number,
+): void {
+  w.list(unique(fields, (f) => f.id), (f) => {
+    w.u32(f.id);
+    w.text(f.name);
+    w.bool(f.optional);
+    w.text(f.label);
+    writeType(w, f.type, depth);
+  });
+}
+
+function writeType(w: FrameWriter, t: StructuralType, depth = 0): void {
+  if (depth >= 32) throw new RangeError("Type exceeds depth limit");
+  switch (t.kind) {
+    case "scalar":
+      w.u8(0);
+      return w.text(t.name);
+    case "record":
+    case "union":
+      w.u8(t.kind === "record" ? 1 : 2);
+      return writeFields(w, t.fields, depth + 1);
+    case "array":
+    case "optional":
+      w.u8(t.kind === "array" ? 3 : 5);
+      return writeType(w, t.element, depth + 1);
+    case "reference":
+      w.u8(4);
+      return w.u32(t.rowType);
+    default:
+      throw new TypeError("Invalid structural type");
+  }
+}
+
+function readExport(r: FrameReader): InterfaceExport {
+  const id = r.u32(), name = r.text(), kind = kinds[r.u8()];
+  if (!kind) throw new TypeError("Invalid export kind");
+  const description = r.bool() ? { description: r.text() } : {};
+  const parameters = readFields(r, 0);
+  const types = kind === "verb"
+    ? {
+      kind,
+      event: readType(r),
+      result: readType(r),
+      callable: calls[r.u8()],
+    } as const
+    : { kind, rows: readType(r) } as const;
+  const effects = r.list(() => r.text()), requirements = r.list(() => r.text());
+  const work = {
+    rowsReturned: r.bool(),
+    changesSinceRead: r.bool(),
+    relationsScanned: scans(r.list(() => r.u32())),
+    referenceHops: r.u32(),
+    otherSpaces: r.u32(),
+    firstResultRoundTrips: r.u32(),
+  };
+  const common = {
+    id,
+    name,
+    ...description,
+    parameters,
+    effects,
+    requirements,
+    work,
+  };
+  if (types.kind !== "verb") return { ...common, ...types };
+  if (!types.callable) throw new TypeError("Invalid callability");
+  return { ...common, ...types, callable: types.callable };
+}
+
+function exportKey(e: InterfaceExport): string {
+  return e.kind + "." + e.id;
+}
+
+/** Encodes the interface without compiler or execution data. */
+export function encodeDescription(m: Describe | Described): Bytes {
+  const w = new FrameWriter();
+  const id = new FrameWriter("payload");
+  if (!m.requestId) throw new RangeError("Missing request identifier");
+  id.u32(m.requestId);
+  const fields: [number, Bytes][] = [[1, id.finish()]];
+  const hash = (tag: number, value: string) => {
+    const item = new FrameWriter("payload");
+    writeHash(item, value);
+    fields.push([tag, item.finish()]);
+  };
+  if (m.kind === "describe") {
+    w.messageKind(22);
+    hash(2, m.space);
+    hash(3, m.instance);
+  } else {
+    w.messageKind(23);
+    if (!m.seq) throw new RangeError("Missing sequence number");
+    w.u64(m.seq);
+    hash(2, m.lineage);
+    hash(3, m.planHash);
+    const body = new FrameWriter("payload");
+    body.list(unique(m.exports, exportKey), (e) => {
+      body.u32(e.id);
+      body.text(e.name);
+      body.u8(kinds.indexOf(e.kind));
+      body.bool(e.description !== undefined);
+      if (e.description !== undefined) body.text(e.description);
+      writeFields(body, e.parameters, 0);
+      if (e.kind === "verb") {
+        writeType(body, e.event);
+        writeType(body, e.result);
+        body.u8(calls.indexOf(e.callable));
+      } else writeType(body, e.rows);
+      for (const items of [e.effects, e.requirements]) {
+        body.list(items, (item) => body.text(item));
+      }
+      body.bool(e.work.rowsReturned);
+      body.bool(e.work.changesSinceRead);
+      body.list(scans(e.work.relationsScanned), (id) => body.u32(id));
+      body.u32(e.work.referenceHops);
+      body.u32(e.work.otherSpaces);
+      body.u32(e.work.firstResultRoundTrips);
+    });
+    fields.push([4, body.finish()]);
+  }
+  return w.finishMessage(fields);
+}
+
+/** Checks all required fields and skips unknown tagged extensions. */
+export function decodeDescription(bytes: Bytes): Describe | Described {
+  const { kind, body } = readEnvelope(bytes);
+  if (kind !== 22 && kind !== 23) {
+    throw new TypeError("Expected interface message");
+  }
+  const r = new FrameReader(body, "payload");
+  const seq = kind === 23 ? r.u64() : undefined;
+  const fields = new Map<number, Bytes>();
+  r.endMessage((tag, b) => {
+    if (tag < 1 || tag > (kind === 23 ? 4 : 3)) return;
+    if (fields.has(tag)) throw new TypeError("Duplicate interface field");
+    fields.set(tag, b);
+  });
+  const id = fields.get(1), a = fields.get(2), b = fields.get(3);
+  if (id?.length !== 4 || a?.length !== 32 || b?.length !== 32) {
+    throw new TypeError("Invalid interface field");
+  }
+  const requestId = new FrameReader(id, "payload").u32();
+  if (!requestId || seq === 0n) {
+    throw new RangeError("Invalid interface number");
+  }
+  if (seq === undefined) {
+    return {
+      kind: "describe",
+      requestId,
+      space: a.toHex(),
+      instance: b.toHex(),
+    };
+  }
+  const payload = fields.get(4);
+  if (!payload) throw new TypeError("Missing exports");
+  const entries = new FrameReader(payload, "payload");
+  const exports = unique(entries.list(() => readExport(entries)), exportKey);
+  entries.end();
+  return {
+    kind: "described",
+    requestId,
+    seq,
+    lineage: a.toHex(),
+    planHash: b.toHex(),
+    exports,
+  };
+}

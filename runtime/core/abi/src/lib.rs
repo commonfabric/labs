@@ -16,6 +16,8 @@ mod browser;
 #[cfg(not(feature = "tooling"))]
 mod browser_install;
 #[cfg(feature = "tooling")]
+pub mod describe;
+#[cfg(feature = "tooling")]
 mod flows;
 #[cfg(feature = "tooling")]
 mod operations;
