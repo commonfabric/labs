@@ -1227,6 +1227,39 @@ impl<'a> Lower<'a, '_> {
             let mut parameters = parameters.clone();
             let view = ViewId(self.lock.views.active[&path]);
             let mut projection = Projection::new(view);
+            // Caller parameters belong to this export only. Put them before
+            // instructions so SSA IDs stay aligned with the function ABI.
+            let caller = if let Expression::ArrowFunctionExpression(arrow) =
+                e.get_inner_expression()
+            {
+                let Some(Ty::Function(args, _, false)) = declared.get(&name).map(|d| &d.ty) else {
+                    return Err(f.fail("expected a query signature"));
+                };
+                let ([arg], [param]) = (args.as_slice(), arrow.params.items.as_slice()) else {
+                    return Err(f.fail("expected one query parameter"));
+                };
+                if !f.block.instructions.is_empty() {
+                    return Err(f.fail("a query must start from pattern inputs"));
+                }
+                let ty = self.scalar(arg)?;
+                let v = f.param(ty);
+                parameters.push(Parameter {
+                    id: ParameterId(v.id.0),
+                    source: ParameterSource::Caller,
+                    ty,
+                });
+                self.bind_value(&mut f, &param.pattern, v)?;
+                let body = Body::arrow(arrow);
+                let returned = body
+                    .returned()
+                    .ok_or_else(|| f.fail("expected a query return value"))?;
+                for st in &body.body.statements[..body.body.statements.len() - 1] {
+                    self.statement(&mut f, st)?;
+                }
+                Some(returned)
+            } else {
+                None
+            };
             let collection_output = match e.get_inner_expression() {
                 Expression::CallExpression(c) => {
                     matches!(self.graph.operation(file,c)?,Ty::Method(_,method) if matches!(method.as_str(),"map"|"some"|"every"))
@@ -1237,7 +1270,7 @@ impl<'a> Lower<'a, '_> {
                 _ => false,
             };
             let query = QueryId(id);
-            let vector = if name == "[UI]" {
+            let vector = if name == "[UI]" || caller.is_some() {
                 None
             } else {
                 self.vector_output(&mut f, e, query)?
@@ -1281,7 +1314,7 @@ impl<'a> Lower<'a, '_> {
             } else {
                 let value = match &vector {
                     Some(v) => v.value.clone(),
-                    None => self.expr(&mut f, e)?,
+                    None => self.expr(&mut f, caller.unwrap_or(e))?,
                 };
                 let field = FieldId(id);
                 fields.insert(

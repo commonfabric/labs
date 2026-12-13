@@ -1,0 +1,137 @@
+/** Authoring declarations for native compiled-row pattern tests (LIFE-83). */
+
+import type { InstanceRef, Verb } from "./authoring.ts";
+
+declare const step: unique symbol;
+declare const selector: unique symbol;
+declare const subset: unique symbol;
+
+/** A declaration interpreted in source order by the native runner. */
+type Step = { readonly [step]: true };
+
+/** A control in one instance's rendered view. */
+type Control = { readonly [selector]: true };
+
+/** The exports visible to the principal performing this step. */
+interface Reads {
+  /** Reads a value or evaluates a parameterized query at this step. */
+  read<T>(output: T extends (...args: never[]) => unknown ? never : T): T;
+  read<P, R>(
+    query: ((parameters: P) => R) & (R extends void ? never : unknown),
+    parameters: NoInfer<P>,
+  ): R;
+}
+
+/** A value fixed at authoring time or computed at the step. */
+type AtStep<T> = T | ((context: Reads) => T);
+
+/** Only stated fields participate, including inside lists. */
+type Stated<T> = T extends readonly (infer R)[] ? readonly Stated<R>[]
+  : T extends object ? { [K in keyof T]?: Stated<T[K]> }
+  : T;
+
+/** An unordered subset of the rows read. */
+type Included<T> = { readonly [subset]: T };
+
+/** A partial value or a subset of rows. */
+type Match<T> =
+  | Stated<T>
+  | (T extends readonly (infer R)[] ? Included<Stated<R>> : never);
+
+/** The compiler distinguishes a destructured read context from a predicate. */
+type Expected<T> = Match<T> | ((value: T & Reads) => boolean | Match<T>);
+
+/** A send commits unless the test states a refusal. */
+interface Send<R> extends Step {
+  /** Compares the committed result. */
+  returns(expected: Expected<R>): Step;
+
+  /** Requires a refusal of the given class. */
+  refused(
+    reason:
+      | "invalid"
+      | "not-found"
+      | "expired"
+      | "dependency"
+      | "handler"
+      | "policy"
+      | "guard"
+      | "evidence"
+      | "budget"
+      | "unavailable",
+  ): Step;
+}
+
+/** One principal acting in the test's isolated space. */
+interface Actor {
+  /** Sends a typed event to a bound verb. */
+  sends<V extends (event: never) => void>(
+    verb: V & Verb<Parameters<V>[0]>,
+    event: AtStep<NoInfer<Parameters<V>[0]>>,
+  ): Send<ReturnType<V>>;
+
+  /** Compares a query result after binding its parameters. */
+  sees<P, R>(
+    query: ((parameters: P) => R) & (R extends void ? never : unknown),
+    expected: Expected<NoInfer<R>>,
+  ): {
+    /** Supplies the caller's query parameters. */
+    given(parameters: NoInfer<P>): Step;
+  };
+
+  /** Compares a view's current value. */
+  sees<T>(
+    output: T extends (...args: never[]) => unknown ? never : T,
+    expected: Expected<NoInfer<T>>,
+  ): Step;
+
+  /** Sets a visible field's value. */
+  fills(target: Control, value: AtStep<string | number | boolean>): Step;
+
+  /** Activates a visible control through its binding. */
+  presses(target: Control): Step;
+
+  /** Requires the control to be absent for this principal. */
+  lacks(target: Control): Step;
+}
+
+/** The roles available when declaring a test. */
+type Principals = Record<
+  "owner" | "writer" | "reader" | "sender" | "stranger",
+  (name: string) => Actor
+>;
+
+/** Declares an independent test with a fresh space and clock. */
+export declare function test(
+  name: string,
+  fn: (t: Principals) => readonly Step[],
+): void;
+
+/** Advances the test clock in milliseconds or a sum of named units. */
+export declare function wait(
+  duration:
+    | number
+    | Partial<Record<"ms" | "seconds" | "minutes" | "hours" | "days", number>>,
+): Step;
+
+/** Selects a button by accessible name. */
+export declare function button(
+  name: string,
+  instance?: InstanceRef<object>,
+): Control;
+
+/** Selects a text field by accessible name. */
+export declare function field(
+  name: string,
+  instance?: InstanceRef<object>,
+): Control;
+
+/** Selects a control by role and accessible name. */
+export declare function control(
+  role: string,
+  name: string,
+  instance?: InstanceRef<object>,
+): Control;
+
+/** Requires the stated rows in any order and allows other rows. */
+export declare function including<T>(rows: readonly T[]): Included<T>;

@@ -29,7 +29,7 @@ pub(crate) struct Body<'a> {
 }
 
 impl<'a> Body<'a> {
-    fn function(f: &'a Function<'a>) -> Option<Self> {
+    pub(crate) fn function(f: &'a Function<'a>) -> Option<Self> {
         Some(Self {
             params: &f.params,
             body: f.body.as_deref()?,

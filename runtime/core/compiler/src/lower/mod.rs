@@ -111,9 +111,12 @@ fn work(scans: PlanKeys<RelationId>) -> WorkCounts {
     }
 }
 
-pub(crate) fn compile(graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
+pub(crate) fn compile(
+    graph: Graph<'_, '_>,
+    types: Option<&mut crate::pattern_test::Interface>,
+) -> Result<Option<CompiledPlan>> {
     let file = graph.request.entry.clone();
-    build(graph).map_err(|mut error| {
+    build(graph, types).map_err(|mut error| {
         if error.file.is_empty() {
             error.file = file
         }
@@ -121,7 +124,10 @@ pub(crate) fn compile(graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
     })
 }
 
-fn build(mut graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
+fn build(
+    mut graph: Graph<'_, '_>,
+    types: Option<&mut crate::pattern_test::Interface>,
+) -> Result<Option<CompiledPlan>> {
     let req = graph.request;
     let file = &req.entry;
     let error = |rule: &str, msg: String| Error::error(file, rule, msg);
@@ -146,6 +152,10 @@ fn build(mut graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
         return Ok(None);
     }
     let selected = entry(&graph, &patterns)?;
+    if let Some(types) = types {
+        let root = &patterns[&selected];
+        types.capture(&root.state, &root.output, &selected, &graph)?;
+    }
     let sequence = order(&patterns, &selected)?;
     // Reserve the entry path in the existing export namespace. Preserve
     // unmarked UI exports on replay of an older version 1 lock.

@@ -3053,3 +3053,5 @@ fn unbound_writable_uses_the_instances_own_scoped_default() {
     app.send("advance", vec![]);
     assert_eq!(app.output("n"), number(8.));
 }
+
+mod pattern_test;

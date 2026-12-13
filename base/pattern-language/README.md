@@ -98,3 +98,60 @@ even when an earlier term has the same spelling.
 The BM25 logarithm uses the software algorithm from
 [fdlibm e_log.c](https://netlib.org/fdlibm/e_log.c). The shared language-lane
 vectors hold the resulting scores and distances for the operation library.
+
+## Pattern tests
+
+Put exported tests in a sibling `*.test.ts` or `*.test.tsx` module. Import
+patterns, their types, and the test declarations from
+`@commonfabric/pattern-language/test`. Each test declares its own principals,
+applies the pattern with its creation inputs, and returns steps in run order.
+
+```ts
+import {
+  button,
+  field,
+  including,
+  test,
+  wait,
+} from "@commonfabric/pattern-language/test";
+import Menu from "./main.tsx";
+
+export const addsItem = test("a reader sees an added item", (t) => {
+  const owner = t.owner("Ada");
+  const reader = t.reader("Ben");
+  const menu = Menu({ title: "Desserts" });
+  return [
+    owner.fills(field("Item"), "Plum tart"),
+    owner.presses(button("Add", menu)),
+    reader.sees(menu.items, including([{ name: "Plum tart" }])),
+    wait({ minutes: 5 }),
+    reader.sends(menu.clear, {}).refused("policy"),
+  ];
+});
+```
+
+Use `t.writer(name)`, `t.sender(name)`, or `t.stranger(name)` for other roles. A
+send expects a commit. Append `.returns(expected)` to compare its result or
+`.refused(reason)` to require a refusal class. A row compares only the fields
+you state. A list compares all rows in order. Use `including(rows)` to allow
+other rows, or a predicate such as `rows => rows.length === 2`. Use
+`.given(parameters)` on a query expectation. A callback such as
+`({ read }) => ({ name: read(menu.names)[0] })` computes a value from the acting
+principal's exports at that step.
+
+Use `control(role, name)` for other accessible roles and `actor.lacks(target)`
+to check absence. A selector's last argument selects an instance when the test
+applies multiple patterns. Pass milliseconds or a sum of `ms`, `seconds`,
+`minutes`, `hours`, and `days` to `wait` to advance the test clock.
+
+The native compiler exposes `compile_test_file` and `compile_test_bundle`. Pass
+the result to `commonfabric_core_workloads::pattern_test::run_tests` with a seed
+and optional store directory. The report supports human-readable display and
+`json()`. Its `kind.exit_code()` returns 0 on success, 1 for a failed test, and
+2 for a compilation error.
+
+Each test uses an isolated SQLite store and a space journal in a temporary
+directory. The runner removes the directory when the test finishes unless you
+supply a store directory. In that case the report gives the path to each
+retained database. Keep the files beside it together when inspecting a run. The
+seed reproduces the test keys, so use them only in the test space.

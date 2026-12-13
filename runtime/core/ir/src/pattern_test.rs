@@ -1,0 +1,147 @@
+//! Native test instructions. Only the imported pattern artifacts have a wire encoding.
+
+use crate::{identity::SiteId, plan::*};
+use std::collections::BTreeMap as Map;
+
+#[derive(Debug)]
+pub struct TestPlan {
+    pub file: String,
+    pub patterns: Map<String, Pattern>,
+    pub tests: Vec<Test>,
+}
+
+/// The initial save, with its active lock names and author-visible shapes.
+#[derive(Debug)]
+pub struct Pattern {
+    pub entry: String,
+    pub modules: Map<String, Vec<u8>>,
+    pub lock: Vec<u8>,
+    pub sites: Map<u32, SiteId>,
+    pub names: Map<ScopeName, Map<String, u32>>,
+    pub plans: Vec<Artifact>,
+    pub inputs: Shape,
+    pub outputs: Map<String, Shape>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ScopeName {
+    Relation,
+    Field(u32),
+    Site,
+    Handler,
+    View,
+    Template,
+    Export,
+    Policy,
+}
+
+#[derive(Debug)]
+pub struct Artifact {
+    pub root: String,
+    pub bytes: Vec<u8>,
+    pub debug: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shape {
+    String,
+    Number,
+    Bool,
+    Int,
+    Principal,
+    Undefined,
+    Literal(String),
+    Optional(Box<Self>),
+    Array(Box<Self>),
+    Record(Map<String, Self>),
+    Verb(Box<Self>),
+    Query(Box<Self>, Box<Self>),
+    Union(Vec<Self>),
+    Opaque,
+}
+
+#[derive(Debug)]
+pub struct Test {
+    pub name: String,
+    pub principals: Vec<(String, Role)>,
+    pub instances: Vec<(String, Expr)>,
+    pub steps: Vec<Step>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Owner,
+    Writer,
+    Reader,
+    Sender,
+    Stranger,
+}
+
+#[derive(Debug)]
+pub struct Step {
+    pub line: usize,
+    pub column: usize,
+    pub source: String,
+    pub action: Action,
+}
+
+#[derive(Debug)]
+pub enum Action {
+    Wait(i64),
+    Send(usize, Export, Expr, Outcome),
+    See(usize, Export, Option<Expr>, Expect),
+    Activate(usize, Control, Activation),
+}
+
+#[derive(Debug)]
+pub enum Outcome {
+    Commit,
+    Returns(Expect),
+    Refused(String),
+}
+
+#[derive(Debug)]
+pub enum Activation {
+    Fill(Expr),
+    Press,
+    Lacks,
+}
+
+#[derive(Debug)]
+pub struct Control {
+    pub instance: usize,
+    pub role: String,
+    pub name: String,
+}
+
+#[derive(Debug)]
+pub struct Export {
+    pub instance: usize,
+    pub name: String,
+}
+
+#[derive(Debug)]
+pub enum Expect {
+    Value(Expr),
+    Including(Expr),
+    Predicate(String, Expr),
+}
+
+/// A closed expression with lexical slots for predicate and iteration arguments.
+#[derive(Debug)]
+pub enum Expr {
+    Undefined,
+    Bool(bool),
+    Number(Number),
+    String(String),
+    Array(Vec<Self>),
+    Record(Map<String, Self>),
+    Read(Export, Option<Box<Self>>),
+    Slot(usize),
+    Field(Box<Self>, String),
+    Index(Box<Self>, Box<Self>),
+    Binary(String, Box<Self>, Box<Self>),
+    Unary(String, Box<Self>),
+    If(Box<Self>, Box<Self>, Box<Self>),
+    Iterate(String, Box<Self>, Box<Self>),
+}

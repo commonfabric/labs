@@ -1,0 +1,349 @@
+//! Turns principal and application declarations into lexical indices.
+
+use super::*;
+
+impl Module<'_> {
+    pub(super) fn test(&self, e: &Expression) -> Result<Test> {
+        let c = self.call(e)?;
+        if self.function(&c.callee) != Some("test") {
+            return Err(self.error(e.span(), "expected test(name, fn)"));
+        }
+        let args = self.args(c, 2)?;
+        let fail = || {
+            self.error(
+                args[1].span(),
+                "expected a synchronous test function returning a list of steps",
+            )
+        };
+        let body = match args[1] {
+            Expression::ArrowFunctionExpression(a) if !a.r#async => Body::arrow(a),
+            Expression::FunctionExpression(f) if !f.r#async && !f.generator => {
+                Body::function(f).ok_or_else(fail)?
+            }
+            _ => return Err(fail()),
+        };
+        let [p] = body.params.items.as_slice() else {
+            return Err(fail());
+        };
+        let t = p
+            .pattern
+            .get_binding_identifier()
+            .ok_or_else(fail)?
+            .name
+            .as_str();
+        if p.initializer.is_some() || body.params.rest.is_some() {
+            return Err(fail());
+        }
+        let mut ctx = Context {
+            module: self,
+            actors: Map::new(),
+            instances: Map::new(),
+            test: Test {
+                name: self.string(args[0])?,
+                principals: vec![],
+                instances: vec![],
+                steps: vec![],
+            },
+        };
+
+        let Expression::ArrayExpression(steps) =
+            body.returned().ok_or_else(fail)?.get_inner_expression()
+        else {
+            return Err(fail());
+        };
+        for st in &body.body.statements[..body.body.statements.len() - 1] {
+            let bad = || {
+                self.error(
+                    st.span(),
+                    "declare principals and applied patterns with const",
+                )
+            };
+            let Statement::VariableDeclaration(v) = st else {
+                return Err(bad());
+            };
+            if v.kind != VariableDeclarationKind::Const {
+                return Err(bad());
+            }
+            for d in &v.declarations {
+                let name =
+                    d.id.get_binding_identifier()
+                        .ok_or_else(bad)?
+                        .name
+                        .to_string();
+                if self.imports.contains_key(&name)
+                    || self.functions.contains_key(&name)
+                    || name == t
+                {
+                    return Err(bad());
+                }
+                let c = self.call(d.init.as_ref().ok_or_else(bad)?)?;
+                let arg = self.args(c, 1)?[0];
+                if let Expression::StaticMemberExpression(m) = &c.callee
+                    && id(&m.object) == Some(t)
+                {
+                    let actor = ctx.principal(m, arg)?;
+                    ctx.actors.insert(name, actor);
+                } else {
+                    let path = self
+                        .imports
+                        .get(id(&c.callee).ok_or_else(bad)?)
+                        .ok_or_else(bad)?;
+                    let value = ctx.checked(arg, &self.patterns[path].inputs, false, false)?;
+                    ctx.instances.insert(name, ctx.test.instances.len());
+                    ctx.test.instances.push((path.clone(), value));
+                }
+            }
+        }
+        for el in &steps.elements {
+            let expr = el
+                .as_expression()
+                .ok_or_else(|| self.error(el.span(), "expected a test step"))?;
+            let loc = self.error(expr.span(), "");
+            let action = ctx.step(expr, t)?;
+            ctx.test.steps.push(Step {
+                line: loc.line,
+                column: loc.column,
+                source: self.source(expr.span()),
+                action,
+            });
+        }
+        if ctx.instances.is_empty() || !ctx.test.principals.iter().any(|(_, r)| *r == Role::Owner) {
+            return Err(self.error(e.span(), "apply a pattern and declare an owner"));
+        }
+        Ok(ctx.test)
+    }
+}
+
+impl Context<'_> {
+    pub(super) fn export(&self, e: &Expression) -> Result<(Export, &Shape)> {
+        let bad = || self.module.error(e.span(), "expected an instance export");
+        let Expression::StaticMemberExpression(m) = e else {
+            return Err(bad());
+        };
+        let instance = *self
+            .instances
+            .get(id(&m.object).ok_or_else(bad)?)
+            .ok_or_else(bad)?;
+        let name = m.property.name.to_string();
+        let shape = self.module.patterns[&self.test.instances[instance].0]
+            .outputs
+            .get(&name)
+            .ok_or_else(|| {
+                self.module
+                    .error(m.property.span, format!("unknown export or verb `{name}`"))
+            })?;
+        Ok((Export { instance, name }, shape))
+    }
+
+    fn principal(&mut self, method: &StaticMemberExpression, arg: &Expression) -> Result<usize> {
+        let role = match method.property.name.as_str() {
+            "owner" => Role::Owner,
+            "writer" => Role::Writer,
+            "reader" => Role::Reader,
+            "sender" => Role::Sender,
+            "stranger" => Role::Stranger,
+            _ => return Err(self.module.error(method.span, "unknown principal role")),
+        };
+        let who = self.module.string(arg)?;
+        if self.test.principals.iter().any(|(n, _)| n == &who) {
+            return Err(self.module.error(arg.span(), "duplicate principal name"));
+        }
+        self.test.principals.push((who, role));
+        Ok(self.test.principals.len() - 1)
+    }
+
+    fn step(&mut self, e: &Expression, t: &str) -> Result<Action> {
+        let m = self.module;
+        let mut c = m.call(e)?;
+        let bad = || m.error(e.span(), "invalid test step or outcome");
+        if m.function(&c.callee) == Some("wait") {
+            let arg = m.args(c, 1)?[0];
+            let fail = || {
+                m.error(
+                    arg.span(),
+                    "expected a nonnegative duration in milliseconds or named units",
+                )
+            };
+            let ms = |e: &Expression| {
+                if let Expression::NumericLiteral(n) = e {
+                    Ok(n.value)
+                } else {
+                    Err(fail())
+                }
+            };
+            let mut total = 0.;
+            if let Expression::ObjectExpression(o) = arg {
+                for p in &o.properties {
+                    let ObjectPropertyKind::ObjectProperty(p) = p else {
+                        return Err(fail());
+                    };
+                    let scale = match p.key.static_name().as_deref() {
+                        Some("ms") => 1.,
+                        Some("seconds") => 1000.,
+                        Some("minutes") => 60000.,
+                        Some("hours") => 3600000.,
+                        Some("days") => 86400000.,
+                        _ => return Err(fail()),
+                    };
+                    total += ms(&p.value)? * scale;
+                }
+            } else {
+                total = ms(arg)?;
+            }
+            if total.fract() != 0. || !(0.0..=9007199254740991.).contains(&total) {
+                return Err(fail());
+            }
+            return Ok(Action::Wait(total as i64));
+        }
+        let Expression::StaticMemberExpression(mut_ref) = &c.callee else {
+            return Err(bad());
+        };
+        let mut method = &**mut_ref;
+        let mut chain = None;
+        if matches!(
+            method.property.name.as_str(),
+            "given" | "returns" | "refused"
+        ) {
+            chain = Some((method.property.name.as_str(), m.args(c, 1)?[0]));
+            c = m.call(&method.object)?;
+            let Expression::StaticMemberExpression(inner) = &c.callee else {
+                return Err(bad());
+            };
+            method = inner;
+        }
+        let actor = if let Expression::CallExpression(decl) = &method.object {
+            let Expression::StaticMemberExpression(role) = &decl.callee else {
+                return Err(bad());
+            };
+            if id(&role.object) != Some(t) {
+                return Err(bad());
+            }
+            self.principal(role, m.args(decl, 1)?[0])?
+        } else {
+            *self
+                .actors
+                .get(id(&method.object).ok_or_else(bad)?)
+                .ok_or_else(bad)?
+        };
+        match method.property.name.as_str() {
+            "sends" => {
+                let args = m.args(c, 2)?;
+                let (target, ty) = self.export(args[0])?;
+                let Shape::Verb(event) = ty else {
+                    return Err(m.error(args[0].span(), "expected a verb"));
+                };
+                let event = self.checked(args[1], event, false, true)?;
+                let path = &self.test.instances[target.instance].0;
+                if let Some(fields) = m.references.get(&(path.clone(), target.name.clone())) {
+                    for field in fields {
+                        let Expr::Record(values) = &event else {
+                            return Err(bad());
+                        };
+                        let Some(value) = values.get(field) else {
+                            continue;
+                        };
+                        if !matches!(value,Expr::Index(list,_) if matches!(&**list,Expr::Read(source,_) if source.instance==target.instance))
+                        {
+                            return Err(m.error(
+                                args[1].span(),
+                                format!("expected {field} to be a row read from this instance"),
+                            ));
+                        }
+                    }
+                }
+                let outcome = match chain {
+                    None => Outcome::Commit,
+                    Some(("refused", x)) => {
+                        let reason = m.string(x)?;
+                        if !matches!(
+                            reason.as_str(),
+                            "invalid"
+                                | "not-found"
+                                | "expired"
+                                | "dependency"
+                                | "handler"
+                                | "policy"
+                                | "guard"
+                                | "evidence"
+                                | "budget"
+                                | "unavailable"
+                        ) {
+                            return Err(m.error(x.span(), "unknown refusal class"));
+                        }
+                        Outcome::Refused(reason)
+                    }
+                    Some(("returns", x)) => Outcome::Returns(self.expected(x, &Shape::Undefined)?),
+                    _ => return Err(bad()),
+                };
+                Ok(Action::Send(actor, target, event, outcome))
+            }
+            "sees" => {
+                let args = m.args(c, 2)?;
+                let (target, ty) = self.export(args[0])?;
+                let (ty, params) = match (ty, chain) {
+                    (Shape::Query(p, r), Some(("given", x))) => {
+                        (&**r, Some(self.checked(x, p, false, false)?))
+                    }
+                    (Shape::Verb(_), _) => {
+                        return Err(m.error(args[0].span(), "a verb is not readable"));
+                    }
+                    (Shape::Query(..), _) | (_, Some(_)) => {
+                        return Err(m.error(e.span(), "supply .given(parameters) only for a query"));
+                    }
+                    (_, None) => (ty, None),
+                };
+                Ok(Action::See(
+                    actor,
+                    target,
+                    params,
+                    self.expected(args[1], ty)?,
+                ))
+            }
+            op @ ("presses" | "fills" | "lacks") if chain.is_none() => {
+                let args = m.args(c, if op == "fills" { 2 } else { 1 })?;
+                let control = self.control(args[0])?;
+                let action = match op {
+                    "fills" => Activation::Fill(self.checked(
+                        args[1],
+                        &Shape::Union(vec![Shape::String, Shape::Number, Shape::Bool]),
+                        false,
+                        true,
+                    )?),
+                    "presses" => Activation::Press,
+                    _ => Activation::Lacks,
+                };
+                Ok(Action::Activate(actor, control, action))
+            }
+            _ => Err(bad()),
+        }
+    }
+    fn control(&self, e: &Expression) -> Result<Control> {
+        let m = self.module;
+        let c = m.call(e)?;
+        let bad = || m.error(e.span(), "expected a control and an unambiguous instance");
+        let kind = m.function(&c.callee).ok_or_else(bad)?;
+        let n = if kind == CONTROL_FUNCTION { 2 } else { 1 };
+        let args = m.args(c, c.arguments.len())?;
+        let instance = if args.len() == n && self.instances.len() == 1 {
+            0
+        } else if args.len() == n + 1 {
+            *self
+                .instances
+                .get(id(args[n]).ok_or_else(bad)?)
+                .ok_or_else(bad)?
+        } else {
+            return Err(bad());
+        };
+        let role = match kind {
+            "field" => "textbox".into(),
+            "button" => "button".into(),
+            CONTROL_FUNCTION => m.string(args[0])?,
+            _ => return Err(bad()),
+        };
+        Ok(Control {
+            instance,
+            role,
+            name: m.string(args[n - 1])?,
+        })
+    }
+}

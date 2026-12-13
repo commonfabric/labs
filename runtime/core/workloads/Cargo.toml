@@ -11,17 +11,18 @@ commonfabric-core-ir = { path = "../ir" }
 commonfabric-core-kernel = { path = "../kernel" }
 commonfabric-core-verify = { path = "../verify" }
 
-[dev-dependencies]
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 serde_json = "=1.0.157"
 
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-commonfabric-core-reference = { path = "../reference" }
 commonfabric-core-store = { path = "../store" }
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 tempfile = "3"
 commonfabric-core-exec = { path = "../exec" }
-commonfabric-core-server = { path = "../server" }
 commonfabric-core-identity = { path = "../identity" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+commonfabric-core-reference = { path = "../reference" }
+commonfabric-core-server = { path = "../server" }
 futures-util = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread","net","sync","time"] }
 tokio-tungstenite = "0.29"

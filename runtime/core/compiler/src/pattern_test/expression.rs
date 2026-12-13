@@ -1,0 +1,310 @@
+//! Checks the closed, pure expressions used by steps against resolved exports.
+
+use super::*;
+use Shape as S;
+
+#[derive(Default)]
+struct Env {
+    slots: Vec<(String, Shape)>,
+    read: Option<String>,
+}
+
+fn compatible(actual: &Shape, want: &Shape, partial: bool) -> bool {
+    match (actual, want) {
+        (_, S::Optional(t)) => *actual == S::Undefined || compatible(actual, t, partial),
+        (S::Literal(_), S::String) => true,
+        (S::Union(ts), _) => ts.iter().all(|t| compatible(t, want, partial)),
+        (_, S::Union(ts)) => ts.iter().any(|t| compatible(actual, t, partial)),
+        (S::Record(a), S::Record(b)) => {
+            a.iter()
+                .all(|(k, t)| b.get(k).is_some_and(|w| compatible(t, w, partial)))
+                && (partial
+                    || b.iter()
+                        .all(|(k, t)| a.contains_key(k) || matches!(t, S::Optional(_))))
+        }
+        (S::Array(a), S::Array(b)) => compatible(a, b, partial),
+        _ => actual == want,
+    }
+}
+
+impl Context<'_> {
+    pub(super) fn expected(&self, e: &Expression, want: &Shape) -> Result<Expect> {
+        if let Expression::CallExpression(c) = e
+            && self.module.function(&c.callee) == Some("including")
+        {
+            if !matches!(want, S::Array(_)) {
+                return Err(self.module.error(e.span(), "including requires a list"));
+            }
+            return Ok(Expect::Including(self.checked(
+                self.module.args(c, 1)?[0],
+                want,
+                true,
+                false,
+            )?));
+        }
+        if let Expression::ArrowFunctionExpression(a) = e
+            && let Some(name) = a
+                .params
+                .items
+                .first()
+                .and_then(|p| p.pattern.get_binding_identifier())
+        {
+            let body = self.body(a)?;
+            let mut env = Env {
+                slots: vec![(name.name.to_string(), want.clone())],
+                read: None,
+            };
+            let expr = self.check(body, &S::Bool, false, &mut env)?;
+            return Ok(Expect::Predicate(self.module.source(e.span()), expr));
+        }
+        Ok(Expect::Value(self.checked(e, want, true, true)?))
+    }
+
+    fn body<'a>(&self, a: &'a ArrowFunctionExpression<'a>) -> Result<&'a Expression<'a>> {
+        if !a.r#async
+            && a.params.items.len() == 1
+            && a.params.items[0].initializer.is_none()
+            && a.params.rest.is_none()
+            && a.body.statements.len() == 1
+            && let Some(e) = Body::arrow(a).returned()
+        {
+            return Ok(e.get_inner_expression());
+        }
+        Err(self.module.error(
+            a.span,
+            "expected a pure function with one parameter and one result",
+        ))
+    }
+
+    pub(super) fn checked<'a>(
+        &self,
+        mut e: &'a Expression<'a>,
+        want: &Shape,
+        partial: bool,
+        read: bool,
+    ) -> Result<Expr> {
+        let mut env = Env::default();
+        if read && let Expression::ArrowFunctionExpression(a) = e {
+            e = self.body(a)?;
+            let bad = || self.module.error(a.span, "expected ({ read }) => value");
+            let BindingPattern::ObjectPattern(p) = &a.params.items[0].pattern else {
+                return Err(bad());
+            };
+            let [prop] = p.properties.as_slice() else {
+                return Err(bad());
+            };
+            if p.rest.is_some() || prop.key.static_name().as_deref() != Some("read") {
+                return Err(bad());
+            }
+            env.read = Some(
+                prop.value
+                    .get_binding_identifier()
+                    .ok_or_else(bad)?
+                    .name
+                    .to_string(),
+            );
+        }
+        self.check(e, want, partial, &mut env)
+    }
+
+    fn check(&self, e: &Expression, want: &Shape, partial: bool, env: &mut Env) -> Result<Expr> {
+        let m = self.module;
+        let e = e.get_inner_expression();
+        if let S::Optional(t) = want
+            && id(e) != Some("undefined")
+        {
+            return self.check(e, t, partial, env);
+        }
+        if let (Expression::ObjectExpression(o), S::Record(fields)) = (e, want) {
+            let mut values = Map::new();
+            for p in &o.properties {
+                let bad = || m.error(p.span(), "expected a named field");
+                let ObjectPropertyKind::ObjectProperty(p) = p else {
+                    return Err(bad());
+                };
+                if p.computed {
+                    return Err(bad());
+                }
+                let k = p.key.static_name().ok_or_else(bad)?.into_owned();
+                let t = fields
+                    .get(&k)
+                    .ok_or_else(|| m.error(p.key.span(), format!("unknown field `{k}`")))?;
+                if values
+                    .insert(k, self.check(&p.value, t, partial, env)?)
+                    .is_some()
+                {
+                    return Err(m.error(p.span(), "duplicate field"));
+                }
+            }
+            if !partial
+                && let Some((k, _)) = fields
+                    .iter()
+                    .find(|(k, t)| !values.contains_key(*k) && !matches!(t, S::Optional(_)))
+            {
+                return Err(m.error(e.span(), format!("missing field `{k}`")));
+            }
+            return Ok(Expr::Record(values));
+        }
+        if let (Expression::ArrayExpression(a), S::Array(t)) = (e, want) {
+            return Ok(Expr::Array(
+                a.elements
+                    .iter()
+                    .map(|v| {
+                        self.check(
+                            v.as_expression()
+                                .ok_or_else(|| m.error(v.span(), "expected an element"))?,
+                            t,
+                            partial,
+                            env,
+                        )
+                    })
+                    .collect::<Result<_>>()?,
+            ));
+        }
+        let (expr, ty) = self.expr(e, env)?;
+        if !compatible(&ty, want, partial) {
+            return Err(m.error(e.span(), format!("expected {want:?}, received {ty:?}")));
+        }
+        Ok(expr)
+    }
+
+    fn expr(&self, e: &Expression, env: &mut Env) -> Result<(Expr, Shape)> {
+        use Expression as E;
+        let m = self.module;
+        let bad = || m.error(e.span(), "unsupported or ill-typed pure test expression");
+        let result = match e.get_inner_expression() {
+            E::StringLiteral(s) => (
+                Expr::String(s.value.to_string()),
+                S::Literal(s.value.to_string()),
+            ),
+            E::BooleanLiteral(b) => (Expr::Bool(b.value), S::Bool),
+            E::NumericLiteral(n) => (Expr::Number(Number::new(n.value)), S::Number),
+            E::Identifier(i) if i.name == "undefined" => (Expr::Undefined, S::Undefined),
+            E::Identifier(i) => {
+                let (index, (_, t)) = env
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, (name, _))| name == i.name.as_str())
+                    .ok_or_else(bad)?;
+                (Expr::Slot(index), t.clone())
+            }
+            E::StaticMemberExpression(member) => {
+                let (x, t) = self.expr(&member.object, env)?;
+                let name = member.property.name.to_string();
+                let ty = match t {
+                    S::Array(_) | S::String | S::Literal(_) if name == "length" => S::Number,
+                    S::Record(mut fs) => fs.remove(&name).ok_or_else(|| {
+                        m.error(member.property.span, format!("unknown field `{name}`"))
+                    })?,
+                    _ => return Err(bad()),
+                };
+                (Expr::Field(Box::new(x), name), ty)
+            }
+            E::ComputedMemberExpression(member) => {
+                let (x, S::Array(t)) = self.expr(&member.object, env)? else {
+                    return Err(bad());
+                };
+                let i = self.check(&member.expression, &S::Number, false, env)?;
+                (Expr::Index(Box::new(x), Box::new(i)), *t)
+            }
+            E::CallExpression(c) if env.read.is_some() && env.read.as_deref() == id(&c.callee) => {
+                let args = m.args(c, c.arguments.len())?;
+                let (target, t) = self.export(args.first().ok_or_else(bad)?)?;
+                let (param, ty) = match (t, args.as_slice()) {
+                    (S::Query(p, r), [_, x]) => {
+                        (Some(Box::new(self.check(x, p, false, env)?)), &**r)
+                    }
+                    (S::Verb(_) | S::Query(..), _) => return Err(bad()),
+                    (_, [_]) => (None, t),
+                    _ => return Err(bad()),
+                };
+                (Expr::Read(target, param), ty.clone())
+            }
+            E::CallExpression(c) => {
+                let E::StaticMemberExpression(f) = &c.callee else {
+                    return Err(bad());
+                };
+                let (list, S::Array(item)) = self.expr(&f.object, env)? else {
+                    return Err(bad());
+                };
+                let op = f.property.name.to_string();
+                let E::ArrowFunctionExpression(a) = m.args(c, 1)?[0] else {
+                    return Err(bad());
+                };
+                let body = self.body(a)?;
+                let key = a.params.items[0]
+                    .pattern
+                    .get_binding_identifier()
+                    .ok_or_else(bad)?;
+                env.slots.push((key.name.to_string(), (*item).clone()));
+                let (expr, ty) = self.expr(body, env)?;
+                env.slots.pop();
+                let result = match op.as_str() {
+                    "map" => S::Array(Box::new(ty)),
+                    "some" | "every" if ty == S::Bool => S::Bool,
+                    "filter" if ty == S::Bool => S::Array(item),
+                    _ => return Err(bad()),
+                };
+                (Expr::Iterate(op, Box::new(list), Box::new(expr)), result)
+            }
+            E::BinaryExpression(b) => {
+                let (x, t) = self.expr(&b.left, env)?;
+                let (y, u) = self.expr(&b.right, env)?;
+                let op = b.operator.as_str();
+                let ty = match op {
+                    "===" | "!=="
+                        if compatible(&t, &u, false)
+                            || compatible(&u, &t, false)
+                            || matches!((&t, &u), (S::Literal(_), S::Literal(_))) =>
+                    {
+                        S::Bool
+                    }
+                    "<" | "<=" | ">" | ">=" if t == S::Number && u == S::Number => S::Bool,
+                    "+" | "-" | "*" | "/" | "%" if t == S::Number && u == S::Number => S::Number,
+                    "+" if compatible(&t, &S::String, false)
+                        && compatible(&u, &S::String, false) =>
+                    {
+                        S::String
+                    }
+                    _ => return Err(bad()),
+                };
+                (Expr::Binary(op.into(), Box::new(x), Box::new(y)), ty)
+            }
+            E::LogicalExpression(b) if matches!(b.operator.as_str(), "&&" | "||") => {
+                let mut arg = |v| self.check(v, &S::Bool, false, env).map(Box::new);
+                (
+                    Expr::Binary(b.operator.as_str().into(), arg(&b.left)?, arg(&b.right)?),
+                    S::Bool,
+                )
+            }
+            E::UnaryExpression(u) => {
+                let op = u.operator.as_str();
+                let t = match op {
+                    "!" => S::Bool,
+                    "-" => S::Number,
+                    _ => return Err(bad()),
+                };
+                (
+                    Expr::Unary(
+                        op.into(),
+                        Box::new(self.check(&u.argument, &t, false, env)?),
+                    ),
+                    t,
+                )
+            }
+            E::ConditionalExpression(c) => {
+                let guard = self.check(&c.test, &S::Bool, false, env)?;
+                let (x, t) = self.expr(&c.consequent, env)?;
+                let (y, u) = self.expr(&c.alternate, env)?;
+                (
+                    Expr::If(Box::new(guard), Box::new(x), Box::new(y)),
+                    S::Union(vec![t, u]),
+                )
+            }
+            _ => return Err(bad()),
+        };
+        Ok(result)
+    }
+}
