@@ -403,6 +403,15 @@ describe("cfc-browsing", () => {
       expect(browsingReleasableToResearch([card], TASK)).toBe(false);
     });
 
+    it("admits to the finder the person's own data, and no payment card number they wrote", () => {
+      const finder = browsingCeilingOf("finder");
+      const own = { type: CFC_ATOM_TYPE.User, subject: PERSON };
+
+      expect(admits(finder, own)).toBe(true);
+      expect(admits(finder, cardNumberConfidentiality(PERSON, ["intent-1"])))
+        .toBe(false);
+    });
+
     it("admits to each role the task's words, and account data and releases on the role's sites alone", () => {
       const clauses = [words, account(bank), released(bank), account(shop)];
       const stored = [

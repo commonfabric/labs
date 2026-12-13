@@ -352,7 +352,8 @@ export const browsingCeilingOf = (
  * agent's observation policy rather than to its ceiling. Every other clause
  * needs an alternative that is `task` itself, or its person's account data or
  * a value released to them at a site of the ceiling's, or, for a ceiling with
- * `person`, the finder's, the person's own `User` atom.
+ * `person`, the finder's, the person's own `User` atom, unless the clause is a
+ * payment card number's, which no agent observes (CFC §13.13.19.15).
  */
 export const browsingCeilingAdmits = (
   confidentiality: CfcObservedConfidentiality,
@@ -367,16 +368,19 @@ export const browsingCeilingAdmits = (
     isResourceOf(atom, resourceClass) && atom.subject === task.person &&
     (sites === "every" ||
       sites.some((site) => isPersonsAtSite(atom, task.person, site)));
-  return confidentiality.every((clause) =>
-    isCaveatClause(clause) ||
-    clauseAlternatives(clause).some((atom) =>
-      isBrowserTask(atom, task) ||
-      (ceiling.person === true && isObjectNotArray(atom) &&
-        atom.type === CFC_ATOM_TYPE.User && atom.subject === task.person) ||
-      admits(atom, WEB_ACCOUNT_DATA_CLASS, ceiling.accountData) ||
-      admits(atom, RELEASED_TO_SITE_CLASS, ceiling.released)
-    )
-  );
+  return confidentiality.every((clause) => {
+    const alternatives = clauseAlternatives(clause);
+    const person = ceiling.person === true &&
+      !alternatives.some((atom) => isResourceOf(atom, CARD_NUMBER_CLASS));
+    return isCaveatClause(clause) ||
+      alternatives.some((atom) =>
+        isBrowserTask(atom, task) ||
+        (person && isObjectNotArray(atom) &&
+          atom.type === CFC_ATOM_TYPE.User && atom.subject === task.person) ||
+        admits(atom, WEB_ACCOUNT_DATA_CLASS, ceiling.accountData) ||
+        admits(atom, RELEASED_TO_SITE_CLASS, ceiling.released)
+      );
+  });
 };
 
 /** Whether page caveats are all that `clause` is made up of. */
