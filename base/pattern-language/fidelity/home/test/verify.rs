@@ -1,0 +1,67 @@
+//! Checks the CLI frames against an independent compilation of the Home sources.
+
+use commonfabric_core_compiler::{
+    CompileRequest, CompileResponse, LockMode, compile_in_process, flow::Decision, flow::Verdict,
+};
+use commonfabric_core_ir::plan::{PlanHash, decode_executable};
+use commonfabric_core_verify::{InstalledPlan, verify_plan, verify_plan_with_imports};
+use std::{env, fs, path::PathBuf};
+
+/// A deferred decision still requires the kernel at execution.
+fn report(name: &str, flows: &[Verdict]) {
+    let mut allowed = 0;
+    let mut deferred = 0;
+    for flow in flows {
+        match flow.decision {
+            Decision::Allowed => allowed += 1,
+            Decision::DecidedAtRunTime => deferred += 1,
+            Decision::Refused => panic!("Refused {flow:?}"),
+        }
+    }
+    println!("{name} verified, {allowed} allowed, {deferred} deferred");
+}
+
+fn main() {
+    let dir = PathBuf::from(
+        env::args_os()
+            .nth(1)
+            .expect("Pass the CLI output directory"),
+    );
+    let request = CompileRequest {
+        entry: "main.tsx".into(),
+        modules: ["main.tsx", "model.ts", "cards.tsx"]
+            .into_iter()
+            .map(|path| (path.to_owned(), fs::read_to_string(path).unwrap()))
+            .collect(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    };
+    let plan = match compile_in_process(&request) {
+        CompileResponse::Analyzed {
+            executable: Some(plan),
+            ..
+        } => plan,
+        other => panic!("Expected a Home plan, got {other:?}"),
+    };
+    assert_eq!(plan.links.len(), 4);
+    let mut installed = Vec::new();
+    for (i, link) in plan.links.iter().enumerate() {
+        let bytes = fs::read(dir.join(format!("link-{i}.plan"))).unwrap();
+        assert_eq!(bytes, link.plan_bytes);
+        let child = decode_executable(&bytes).unwrap();
+        assert_eq!(verify_plan(&child).unwrap().hash().0, link.plan_hash);
+        installed.push(
+            InstalledPlan::install_with_imports(&bytes, PlanHash(link.plan_hash), &[]).unwrap(),
+        );
+        report(&link.root, &link.flows);
+    }
+    let bytes = fs::read(dir.join("root.plan")).unwrap();
+    assert_eq!(bytes, plan.plan_bytes);
+    let root = decode_executable(&bytes).unwrap();
+    assert_eq!(root.sub_plans.len(), 4);
+    let imports = installed.iter().collect::<Vec<_>>();
+    let verified = verify_plan_with_imports(&root, &imports).unwrap();
+    assert_eq!(verified.hash().0, plan.plan_hash);
+    report(&plan.root, &plan.flows);
+}
