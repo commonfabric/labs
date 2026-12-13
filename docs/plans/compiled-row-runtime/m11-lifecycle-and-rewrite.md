@@ -6,7 +6,9 @@ and branches), builds the tool for the one transition from today's runtime,
 and rewrites the patterns the owner chooses in the new language.
 
 Specification:
-[Lifecycle and migration](../../specs/compiled-row-runtime/13-lifecycle-and-migration.md).
+[Lifecycle and migration](../../specs/compiled-row-runtime/13-lifecycle-and-migration.md),
+and for M11.9
+[Releases and following](../../specs/compiled-row-runtime/25-releases-and-following.md).
 
 Needs: [M7](m7-compiler.md) and [M8](m8-client.md). M11.7 also needs
 [M9](m9-effects-and-agents.md) for a pattern that fetches, calls a model,
@@ -30,7 +32,8 @@ act and who may see.
 ## Work packages
 
 M11.1 first. M11.2 to M11.6 own different modules and run at the same time.
-M11.8 needs M11.2.
+M11.8 needs M11.2. M11.9 needs M11.8, and its cases on two servers need
+[M10](m10-two-servers.md).
 M11.7 is many small packages, one per pattern or group, and starts when
 M11.1's parity harness and M11.6's skill exist.
 
@@ -229,9 +232,63 @@ M11.1's parity harness and M11.6's skill exist.
 - **Rules.** LABEL-97 has no ruling. It is built as proposed, each site is
   marked `RULING-PENDING(LABEL-97)`, and it is behind `successor_trust`,
   which is off unless a deployment sets it. No plan is recompiled because
-  a space opened or a server started (LIFE-61). How a successor version
-  is published and found is not built (LIFE-60).
+  a space opened or a server started (LIFE-61). The decision of who may
+  install a successor is made at one site (LIFE-60). This package admits
+  an owner there, and M11.9 adds the follow.
 - **Tests.** T-LIFE-15 and T-LABEL-32.
+
+### M11.9 Releases and following
+
+- [ ] **Goal.** A pattern's owner publishes a lineage and its releases. A
+      space whose owner follows the lineage installs each later release
+      as one upgrade event that no session sends, with a reach no larger
+      than the one an owner accepted, and every grant that
+      [the table of FOLLOW-36](../../specs/compiled-row-runtime/25-releases-and-following.md#what-carries-to-a-successor)
+      lists holds for the successor.
+- **Needs.** M11.8, [C.11](contracts-lane.md), and the statement vectors
+  of [C.1](contracts-lane.md). The cases on two servers need
+  [M10.4](m10-two-servers.md).
+- **Read first.** Releases and following, all of it. Lifecycle and
+  migration: LIFE-10 to LIFE-17 and LIFE-59 to LIFE-62. Labels and policy:
+  LABEL-24, LABEL-97, LABEL-99, and the open rows that name a follow.
+  Identity and delegation: IDENT-13 and IDENT-25. Across spaces and
+  servers: "Mirrors and leases".
+  [The correspondence procedure](../../development/cfc-spec-correspondence.md),
+  to classify the change before writing it.
+- **Files owned.** `runtime/core/server/src/follow/` for occasions,
+  staging, the material request, and the upgrade event the server
+  submits. `runtime/core/exec/src/upgrade/follow/` for the admission of
+  that event, the reach of a plan, and the accepted reach. The relations
+  for publications, releases, and follows in the monotone plane. The one
+  site of M11.8 that decides who may install a successor gains the follow
+  case and stays one site.
+- **Rules.** The package is built in this order, and each step lands with
+  its tests: publication and release statements (FOLLOW-1 to FOLLOW-8).
+  The follow record and its states (FOLLOW-9 to FOLLOW-15). Occasions and
+  staging on one server (FOLLOW-16 to FOLLOW-20). The upgrade event, its
+  acting principal, and the upgrade record (FOLLOW-21 to FOLLOW-30). Reach
+  and the accepted reach (FOLLOW-31 to FOLLOW-35). What carries
+  (FOLLOW-36 to FOLLOW-38). Two servers (FOLLOW-39 to FOLLOW-44).
+  Recovery, deprecation, and the views and verbs (FOLLOW-45 to
+  FOLLOW-52). No row of
+  [Rulings needed](../../specs/compiled-row-runtime/25-releases-and-following.md#rulings-needed)
+  has a ruling. Each is built as proposed, and each site is marked with
+  its requirement, as `RULING-PENDING(FOLLOW-27)` is for the acting
+  principal. The follow relaxes nothing and has no setting. The part of
+  FOLLOW-37 that lets a statement by hash hold for a release is LABEL-97
+  and stays behind `successor_trust`. With the setting off, a follow
+  still installs releases. No occasion compiles, fetches, verifies, or
+  migrates on the path that opens a space (FOLLOW-18). The event holds
+  the statements and the material it installs, so a replay of the log
+  sends no message (FOLLOW-21). The server signs the upgrade record with
+  its own key and holds no key of the issuer (FOLLOW-29). A `save` and a
+  recompilation of a followed lineage are refused at the site that
+  admits a save (FOLLOW-13).
+- **Tests.** T-FOLLOW-2 to T-FOLLOW-15, T-LABEL-34, and T-IDENT-15.
+  T-LIFE-14's case of a release with no follow.
+- **Done when.** The tests pass, T-FOLLOW-5 holds its bound on the work
+  at open, and T-FOLLOW-6 shows one upgrade event for ten sessions that
+  open the space at once.
 
 ## Gate
 
@@ -240,6 +297,12 @@ M11.1's parity harness and M11.6's skill exist.
   its succession recorded (T-LIFE-15). A statement that names a plan
   holds for its successors with `successor_trust` on and does not with it
   off (T-LABEL-32).
+- A release its publisher signed reaches a following space on a second
+  server and installs as one upgrade event that no session sent, acting
+  as the follow's issuer (T-FOLLOW-6, T-FOLLOW-7, T-FOLLOW-11). A release
+  that widens what an owner accepted installs nothing until an owner
+  applies it (T-FOLLOW-9). With no follow, a release installs nothing
+  (T-LIFE-14).
 - Every pattern on the owner's list is rewritten and passes its original's
   tests.
 - The transition has run on a copy of each of the team's real spaces, with

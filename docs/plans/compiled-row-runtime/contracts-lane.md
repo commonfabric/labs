@@ -119,16 +119,17 @@ same time.
 ### C.1 Vectors and the row-client driver
 
 - [ ] **Goal.** One file of vectors for every message kind, one for
-      addresses, and one for delegations and control statements, each
+      addresses, one for delegations and control statements, and one for
+      release statements, retractions, deprecations, and hand-overs, each
       with accepted and refused cases, and a row client in Rust and in
       TypeScript that tests use to drive a server.
-- **Read first.** CONN-2, CONN-6, ADDR-13, IDENT-1.
+- **Read first.** CONN-2, CONN-6, ADDR-13, IDENT-1, FOLLOW-3 to FOLLOW-6.
 - **Files owned.** `runtime/core/abi/vectors/`,
   `runtime/row-client/src/driver/`.
 - **Rules.** A vector is written before the code that reads it. The Swift
   reader is not in this repository. The kit of C.18 gives it the same
   files.
-- **Tests.** T-CONN-1, T-ADDR-1, T-IDENT-1.
+- **Tests.** T-CONN-1, T-ADDR-1, T-IDENT-1, T-FOLLOW-1.
 
 ### C.2 Sessions
 
@@ -280,7 +281,8 @@ same time.
 ### C.12 The command line
 
 - [ ] **Goal.** `cf-row` is a binary in Rust and a row client. It has the
-      commands of LIFE-53 and LIFE-75, prints canonical addresses,
+      commands of LIFE-53, LIFE-75, and FOLLOW-53, prints canonical
+      addresses,
       journals an event before it sends it, and exits with a status per
       outcome. It is built on a client library in Rust that holds what
       every command needs: the session and its handshake, a chain of
@@ -298,9 +300,11 @@ same time.
   shell keep the TypeScript row client, and the vectors of C.1 and the
   kit of C.18 hold the two clients to one behavior. The package starts
   with resolve, describe, read, and call, and adds a command when the
-  package among C.8 to C.11 that serves it lands. The test command is
-  C.20's. A live document describes each command.
-- **Tests.** T-LIFE-11, T-ADDR-2.
+  package among C.8 to C.11 that serves it lands. The commands of
+  FOLLOW-53 are added when [M11.9](m11-lifecycle-and-rewrite.md) serves
+  their verbs and views. The test command is C.20's. A live document
+  describes each command.
+- **Tests.** T-LIFE-11, T-ADDR-2, T-FOLLOW-16.
 
 ### C.13 The inspector and the mount
 
@@ -312,6 +316,9 @@ same time.
 - **Files owned.** `runtime/state-inspector/`, `runtime/fuse/`.
 - **Rules.** The inspector is built as soon as [M2](m2-store-and-commit.md)
   has a store, and each later milestone adds what it stores.
+  [M11.9](m11-lifecycle-and-rewrite.md) adds the follows, the upgrade
+  records, and the check of each link of a succession that a follow
+  admitted (FOLLOW-30), which is a case of T-FOLLOW-7.
 - **Tests.** T-LIFE-21.
 
 ### C.14 Across servers
