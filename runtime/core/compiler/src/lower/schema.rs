@@ -718,6 +718,13 @@ impl Lower<'_, '_> {
                     kind: RefKind::Members { interface },
                 }
             }
+            Ty::Tuple(items) => {
+                let types = items
+                    .iter()
+                    .map(|t| self.scalar(t))
+                    .collect::<Result<Vec<_>>>()?;
+                return Ok(self.layout(&types));
+            }
             Ty::Array(element, _) => TypeDef::Array {
                 element: self.scalar(element)?,
             },

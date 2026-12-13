@@ -299,6 +299,25 @@ impl<'a> Checker<'a, '_> {
         }
         Ok(if optional { ty.optional() } else { ty })
     }
+    // Only a let owned by the enclosing function can be accumulated
+    // locally. Writes through members and module bindings remain effects.
+    fn local_accumulator(&self, target: &SimpleAssignmentTarget) -> bool {
+        let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = target else {
+            return false;
+        };
+        let [.., outer, inner] = self.bodies.as_slice() else {
+            return false;
+        };
+        if self.for_each != Some(*inner) {
+            return false;
+        }
+        let Some(key) = self.symbol(id) else {
+            return false;
+        };
+        matches!(self.source().decls.get(&key.1),Some(AstKind::VariableDeclarator(v))
+            if v.kind==VariableDeclarationKind::Let && outer.start<=v.span.start && v.span.end<=outer.end)
+    }
+
     fn target(&mut self, t: &'a SimpleAssignmentTarget<'a>) -> Result<Ty> {
         if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = t {
             let k = self
@@ -587,7 +606,13 @@ impl<'a> Checker<'a, '_> {
                 if !matches!(a.operator.as_str(), "=" | "??=" | "||=" | "&&=") {
                     c.binary(a.operator.as_str().trim_end_matches('='), t, v.clone(), s)?;
                 }
-                c.write();
+                if !a
+                    .left
+                    .as_simple_assignment_target()
+                    .is_some_and(|t| c.local_accumulator(t))
+                {
+                    c.write();
+                }
                 v
             }
             UpdateExpression(u) => {
@@ -595,7 +620,9 @@ impl<'a> Checker<'a, '_> {
                 if !matches!(t, T::Number | T::Int) {
                     return Err(c.error(s, "expected a numeric target"));
                 }
-                c.write();
+                if !c.local_accumulator(&u.argument) {
+                    c.write();
+                }
                 t
             }
             CallExpression(call) => c.call(call, expected, false)?,

@@ -135,6 +135,26 @@ impl<'a> Lower<'a, '_> {
         ))
     }
 
+    fn slice_argument(
+        &mut self,
+        pipe: &mut Pipeline,
+        bound: &'a Expression<'a>,
+    ) -> Result<QueryArgument> {
+        if let Ok(argument) = self.list_argument(pipe, bound) {
+            return Ok(argument);
+        }
+        let (base, _) = self.projection.as_ref().unwrap();
+        let (argument, param, trace) = self.computed_bound(base.clone(), bound, None)?;
+        if let Some(p) = param {
+            if let ParameterSource::Input { input } = p.source {
+                pipe.inputs.insert(ViewInput::Binding { input });
+            }
+            pipe.parameter(&p);
+        }
+        pipe.trace.extend(trace);
+        Ok(argument)
+    }
+
     fn pipeline_labels(&mut self, query: QueryId, pipe: &mut Pipeline) -> Option<InstructionSite> {
         let mut last = None;
         for (i, n) in pipe.nodes.iter().enumerate() {
@@ -620,6 +640,14 @@ impl<'a> Lower<'a, '_> {
             .collect::<Result<Vec<_>>>()?;
         match self.graph.operation(&file, c)?.clone() {
             Ty::Method(_, name) => {
+                if name == "from" {
+                    let from = self.list_source(pipe, args[0], depth + 1)?;
+                    return if args.len() == 1 {
+                        Ok(from)
+                    } else {
+                        self.project(pipe, from, c, None)
+                    };
+                }
                 let source = c
                     .callee
                     .as_member_expression()
@@ -628,6 +656,24 @@ impl<'a> Lower<'a, '_> {
                 let from = self.list_source(pipe, source, depth + 1)?;
                 match name.as_str() {
                     "values" => Ok(from),
+                    "entries" => Err(Error::error(
+                        &file,
+                        "PLAN-61",
+                        "a keyed list has no index; use entries on an array snapshot outside JSX",
+                    )),
+                    "flat"
+                        if !matches!(
+                            self.plan.types[from.row_type.0 as usize],
+                            TypeDef::Array { .. }
+                        ) =>
+                    {
+                        Ok(from)
+                    }
+                    "flatMap" | "flat" => Err(Error::error(
+                        &file,
+                        "PLAN-61",
+                        "use a one-to-one map for a keyed list; flatten values outside JSX",
+                    )),
                     "filter" | "map" => self.project(pipe, from, c, None),
                     "toReversed" => {
                         let spec = self.reverse_window();
@@ -636,7 +682,7 @@ impl<'a> Lower<'a, '_> {
                     "slice" => {
                         let mut bounds = args
                             .iter()
-                            .map(|e| self.list_argument(pipe, e))
+                            .map(|e| self.slice_argument(pipe, e))
                             .collect::<Result<Vec<_>>>()?
                             .into_iter();
                         let spec = self.window(bounds.next(), bounds.next());
@@ -707,10 +753,20 @@ impl<'a> Lower<'a, '_> {
         let row = f.item_parameter(from.row_type)?;
         let arg = c
             .arguments
-            .first()
+            .last()
             .and_then(Argument::as_expression)
             .ok_or_else(|| f.fail("missing callback"))?;
         let filter = matches!(self.graph.operation(&f.file,c)?,Ty::Method(_,n) if n=="filter");
+        if let Expression::ArrowFunctionExpression(cb) = arg.get_inner_expression()
+            && cb.params.items.len() > 1
+        {
+            return Err(self.graph.error(
+                &f.file,
+                cb.span,
+                "PLAN-61",
+                "a keyed JSX list has no index. Use a row field for display order or compute positions outside JSX",
+            ));
+        }
         let value = if let Some((view, template)) = item {
             let body = self.graph.callback(&f.file, c)?;
             let [param] = body.params.items.as_slice() else {
@@ -831,7 +887,13 @@ impl<'a> Lower<'a, '_> {
                     };
                     init.get_inner_expression()
                 }
-                Expression::CallExpression(call) if matches!(self.graph.operation(&f.file,call)?,Ty::Method(_,name) if matches!(name.as_str(),"toReversed"|"values")) => {
+                Expression::CallExpression(call) if matches!(self.graph.operation(&f.file,call)?,Ty::Method(receiver, name) if matches!(receiver.as_ref(),Ty::Builtin(owner) if owner=="Array") && name=="from") => {
+                    call.arguments[0]
+                        .as_expression()
+                        .ok_or_else(|| f.fail("expected an array"))?
+                        .get_inner_expression()
+                }
+                Expression::CallExpression(call) if matches!(self.graph.operation(&f.file,call)?,Ty::Method(_,name) if matches!(name.as_str(),"toReversed"|"values"|"entries"|"keys"|"map")) => {
                     call.callee
                         .as_member_expression()
                         .ok_or_else(|| f.fail("expected array method"))?
@@ -843,9 +905,6 @@ impl<'a> Lower<'a, '_> {
         }
         if let Expression::ArrayExpression(a) = literal {
             let body = self.graph.callback(&f.file, c)?;
-            let [param] = body.params.items.as_slice() else {
-                return Err(f.fail("expected one callback parameter"));
-            };
             let values = self.expr(f, source)?;
             let TypeDef::Array { element } = self.plan.types[values.ty.0 as usize] else {
                 return Err(f.fail("expected an array"));
@@ -862,7 +921,8 @@ impl<'a> Lower<'a, '_> {
                     },
                     values.trace.clone(),
                 );
-                self.bind_value(f, &param.pattern, v)?;
+                let position = self.index_number(f, index.id, values.trace.clone());
+                self.bind_callback(f, body, &[v, position])?;
                 for st in &body.body.statements[..body.body.statements.len() - 1] {
                     self.statement(f, st)?
                 }

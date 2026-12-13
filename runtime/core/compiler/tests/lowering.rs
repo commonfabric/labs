@@ -2068,3 +2068,123 @@ fn templates_accept_inferred_and_annotated_printable_alternatives() {
     "#,
     ));
 }
+
+#[test]
+fn collection_read_methods_verify_in_both_compiler_hosts() {
+    for expression in [
+        "xs.flatMap((x,i)=>[x,i]).flat()",
+        "[[xs]].flat(2)",
+        "xs.entries().map(([i,x])=>i+x)",
+        "xs.findIndex(x=>x===1)",
+        "xs.findLastIndex(x=>x===1)",
+        "xs.reduce((a,x)=>a+x,0)",
+        "xs.reduceRight((a,x)=>a-x,0)",
+        "xs.filter((x,i)=>x>i).map((x,i)=>i+x)",
+        "Array.from(xs,(x,i)=>x+i)",
+        "Array.from(s.items,r=>r.n)",
+        "s.items.join('/')",
+        "s.items.some(r=>s.items.indexOf(r)===s.items.lastIndexOf(r))",
+    ] {
+        accepted(&request(&format!(
+            r#"
+        import {{pattern,type PatternState}} from '@commonfabric/pattern-language';
+        interface Row {{n:number}}
+        export const Read=pattern((s:PatternState<{{items:Row[]}}>)=>{{
+            const xs=[1,2,1];
+            return {{result:{expression}}};
+        }});
+        "#
+        )));
+    }
+}
+
+#[test]
+fn private_fields_and_computed_windows_cannot_feed_public_outputs() {
+    for expression in [
+        "s.items.reduce((sum,r)=>sum+r.n,0)",
+        "s.items.flatMap(r=>[r.n])",
+        "s.items.map(r=>r.n).join()",
+        "s.items.findIndex(r=>r.n>0)",
+        "s.items.slice(0,s.limit+1).map(r=>r.title)",
+    ] {
+        refused(
+            &request(&format!(
+                r#"
+        import {{pattern,type PatternState,type Confidential}} from '@commonfabric/pattern-language';
+        type Team=readonly [{{type:"https://commonfabric.org/cfc/atom/User";subject:"alice"}}];
+        interface Item {{title:string;n:Confidential<number,Team>}}
+        export const Read=pattern((s:PatternState<{{items:Item[];limit:Confidential<number,Team>}}>)=>({{result:{expression}}}));
+        "#
+            )),
+            "D18",
+        );
+    }
+}
+
+#[test]
+fn maintained_lists_explain_why_a_position_is_unavailable() {
+    for pipeline in [
+        "map((r,i)=><li>{i}</li>)",
+        "filter((r,i)=>i>0).map(r=><li>{r.n}</li>)",
+    ] {
+        let error = refused(
+            &request(&format!(
+                r#"
+        import {{pattern,type PatternState,UI}} from '@commonfabric/pattern-language';
+        interface Item {{n:number}}
+        export const Read=pattern((s:PatternState<{{items:Item[]}}>)=>({{[UI]:<ul>{{s.items.{pipeline}}}</ul>}}));
+        "#
+            )),
+            "PLAN-61",
+        );
+        assert!(error.message.contains("index"), "{error:?}");
+    }
+}
+
+#[test]
+fn for_each_does_not_authorize_state_writes_in_a_projection() {
+    refused(
+        &request(
+            r#"
+        import {pattern,type PatternState} from '@commonfabric/pattern-language';
+        export const Read=pattern((s:PatternState<{total:number}>)=>{
+            [1,2].forEach(x=>{s.total+=x;});
+            return {total:s.total};
+        });
+    "#,
+        ),
+        "Type error",
+    );
+}
+
+#[test]
+fn indexed_query_results_require_an_explicit_snapshot() {
+    let source = r#"
+        import {pattern,type PatternState} from '@commonfabric/pattern-language';
+        interface Item {n:number}
+        export const Read=pattern((s:PatternState<{items:Item[]}>)=>({
+            result:s.items.slice(1).map((x,i)=>i+x.n)
+        }));
+    "#;
+    let diagnostic = refused(&request(source), "PLAN-61");
+    assert!(diagnostic.message.contains("Array.from"));
+    accepted(&request(
+        &source.replace("s.items.slice", "Array.from(s.items).slice"),
+    ));
+}
+
+#[test]
+fn a_private_read_carried_between_for_each_iterations_stays_private() {
+    let source = r#"
+        import {pattern,type PatternState,type Confidential} from '@commonfabric/pattern-language';
+        type Team=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"alice"}];
+        interface Item {n:Confidential<number,Team>}
+        export const Read=pattern((s:PatternState<{items:Item[]}>)=>{
+            let last=0;
+            let previous=0;
+            s.items.forEach(r=>{previous=last;last=r.n;});
+            return {previous};
+        });
+    "#;
+    refused(&request(source), "D18");
+}
