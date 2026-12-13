@@ -29,7 +29,8 @@ use commonfabric_core_server::{
     protocol::*,
 };
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, future::join_all, stream};
+use serde_json::json;
 use socket::{LIMIT, Socket, key};
 use std::{
     fs,
@@ -202,6 +203,117 @@ async fn disconnect_parks_all_stores_and_wake_preserves_history_and_receipts() {
     server.stop().await;
 }
 
+/// Prepares independent sessions within the server's challenge limit.
+async fn clients(server: &Server, count: usize) -> Vec<Socket> {
+    stream::iter((0..count).map(|_| server.connect(1)))
+        .buffered(8)
+        .collect()
+        .await
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hundred_concurrent_wakes_restore_every_history_and_receipt_then_park() {
+    use std::io::Write;
+    const WORKERS: usize = 8;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("spaces");
+    fast_parking(&root);
+    let settings = json!({"creators": {(did(&id(1))): 100}});
+    fs::write(dir.path().join("creation.json"), settings.to_string()).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut sockets = clients(&server, 100).await;
+    let snapshots = join_all(sockets.iter_mut().zip(10..110u8).map(|(s, n)| async move {
+        let g = genesis(n, 1, n.into());
+        let target = (g.genesis.space_id, create(s, &g).await);
+        let m = signed(s, target, n, SpaceVerb::Grant(person(2), Role::Reader), 1).await;
+        assert!(matches!(
+            invoke(s, m.clone()).await.outcomes[0].kind,
+            Outcome::Committed { .. }
+        ));
+        (target, history(s, target, 4).await, receipt(s, &m).await, m)
+    }))
+    .await;
+    let targets: Vec<_> = snapshots.iter().map(|s| s.0).collect();
+    assert_eq!(handles(&root).0, 100);
+    drop(sockets);
+    parked(&root, &targets).await;
+    assert_eq!(handles(&root), (0, 0));
+
+    // Hold the first eight wakes inside cursor recovery. Each FIFO writer
+    // opens only after the corresponding store has reached recovery.
+    let mut sockets = clients(&server, 100).await;
+    let (send, mut opened) = tokio::sync::mpsc::channel(WORKERS);
+    for (&target, s) in targets.iter().zip(&mut sockets).take(WORKERS) {
+        let cursor = space_dir(&root, target).join("cursor");
+        let bytes = fs::read(&cursor).unwrap();
+        fs::remove_file(&cursor).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&cursor)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let send = send.clone();
+        std::thread::spawn(move || {
+            let pipe = fs::OpenOptions::new().write(true).open(&cursor).unwrap();
+            fs::remove_file(&cursor).unwrap();
+            fs::write(cursor, &bytes).unwrap();
+            let _ = send.blocking_send((pipe, bytes));
+        });
+        s.send(Message::Binary(subscription(target.0, target.1, 4).into()))
+            .await
+            .unwrap();
+    }
+    drop(send);
+    let mut gates = vec![];
+    while let Some(gate) = timeout(LIMIT, opened.recv())
+        .await
+        .expect("concurrent recovery")
+    {
+        gates.push(gate);
+    }
+    assert_eq!(gates.len(), WORKERS);
+    for (&target, s) in targets.iter().zip(&mut sockets).skip(WORKERS) {
+        s.send(Message::Binary(subscription(target.0, target.1, 4).into()))
+            .await
+            .unwrap();
+    }
+    assert_eq!(handles(&root).0, WORKERS);
+    for (mut pipe, bytes) in gates {
+        pipe.write_all(&bytes).unwrap();
+    }
+    let reads =
+        sockets
+            .iter_mut()
+            .zip(snapshots)
+            .map(|(s, (_, expected, outcome, m))| async move {
+                let ServerMessage::First(mut first) =
+                    ServerMessage::decode(&receive(s).await).unwrap()
+                else {
+                    panic!("Missing recovered history")
+                };
+                first.seq = 0;
+                assert_eq!(first, expected);
+                assert_eq!(receipt(s, &m).await, outcome);
+            });
+    timeout(LIMIT, join_all(reads))
+        .await
+        .expect("100 wakes stalled");
+    let active = handles(&root);
+    assert_eq!(active.0, 100);
+    drop(sockets);
+    parked(&root, &targets).await;
+    let idle = handles(&root);
+    assert_eq!(idle, (0, 0));
+    println!(
+        "{}",
+        json!({"wakes":100,"concurrent_recoveries":WORKERS,"active_stores_fds":active,"parked_stores_fds":idle})
+    );
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn delete_after_wake_leaves_a_permanent_tombstone_and_its_neighbor_intact() {
     let dir = tempfile::tempdir().unwrap();
@@ -339,6 +451,260 @@ async fn neighbor_commits_and_reads_during_sustained_writes() {
     // test separately proves progress independent of the other writer.
     assert!(loaded.0 < idle.0 * 4 + Duration::from_millis(100));
     assert!(loaded.1 < idle.1 * 4 + Duration::from_millis(100));
+    server.stop().await;
+}
+
+/// Adds a verb whose only exit is exhaustion of the directory's invocation fuel.
+fn contention_plan() -> commonfabric_core_ir::plan::ExecutablePlan {
+    use commonfabric_core_ir::plan::*;
+    let mut plan = fixture::fixture();
+    fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
+    let mut burn = plan.functions[1].clone();
+    burn.effects = EffectSummary::default();
+    burn.body.instructions = vec![fixture::instruction(
+        None,
+        Operation::Loop {
+            initial: vec![],
+            body: Box::new(Block {
+                parameters: vec![],
+                result: None,
+                instructions: vec![],
+                exit: Exit::Branch {
+                    target: Branch {
+                        depth: 0,
+                        kind: BranchKind::Continue,
+                        arguments: vec![],
+                    },
+                },
+            }),
+        },
+    )];
+    let mut handler = plan.handlers[&fixture::HANDLER].clone();
+    handler.effects = burn.effects.clone();
+    handler.bound = false;
+    handler.function = FunctionId(plan.functions.len() as _);
+    handler.exported_verb = Some(VerbId(1));
+    let mut verb = plan.interface.verbs[&VerbId(0)].clone();
+    verb.effects = burn.effects.clone();
+    verb.name.current = "burn".into();
+    verb.handler = HandlerId(1);
+    plan.functions.push(burn);
+    plan.handlers.insert(verb.handler, handler);
+    plan.interface.verbs.insert(VerbId(1), verb);
+    plan
+}
+
+struct Client {
+    socket: Socket,
+    root: Space,
+    plan: [u8; 32],
+    sequence: u64,
+}
+
+impl Client {
+    async fn create(
+        mut socket: Socket,
+        addr: SocketAddr,
+        n: u8,
+        lineage: commonfabric_core_ir::plan::LineageId,
+    ) -> Self {
+        let mut g = genesis(n, 1, n.into());
+        g.genesis.root = Some(lineage);
+        g.genesis.signature = key(n)
+            .try_sign(&g.genesis.signing_bytes())
+            .unwrap()
+            .to_vec();
+        create(&mut socket, &g).await;
+        let space = g.genesis.space_id;
+        let request = Resolve {
+            request_id: 1,
+            address: format!("cf://{addr}/{}/~root", did(&space)),
+        };
+        let bytes = exchange(&mut socket, request.encode().unwrap()).await;
+        let Resolved::Found {
+            entity,
+            kind: commonfabric_core_abi::resolve::Kind::Instance { plan, .. },
+            ..
+        } = ResolvedMessage::decode(&bytes).unwrap().result
+        else {
+            panic!("Missing root")
+        };
+        Self {
+            socket,
+            root: (space, entity),
+            plan: plan.0,
+            sequence: 0,
+        }
+    }
+
+    fn next(&mut self, handler: u32) -> EventMessage {
+        self.sequence += 1;
+        let arguments = [
+            1u32.to_le_bytes().as_slice(),
+            &fixture::KEY.0.to_le_bytes(),
+            &[2],
+            &self.sequence.to_le_bytes(),
+        ]
+        .concat();
+        let mut id = [0; 32];
+        id[..8].copy_from_slice(&self.sequence.to_le_bytes());
+        id[8..12].copy_from_slice(&handler.to_le_bytes());
+        EventMessage {
+            client_event_id: id.to_vec(),
+            space: self.root.0.to_vec(),
+            instance: self.root.1.to_vec(),
+            plan: Some(self.plan),
+            handler,
+            created_at_ms: now() as f64,
+            owning_row: None,
+            arguments,
+            session_values: vec![],
+            dependencies: vec![],
+            evidence: None,
+        }
+    }
+
+    async fn measure(&mut self) -> (Duration, Duration) {
+        let m = self.next(0);
+        write_and_read(&mut self.socket, m).await
+    }
+
+    async fn send_burn(&mut self) -> EventMessage {
+        let m = self.next(1);
+        let bytes = ClientMessage::Event(m.clone()).encode().unwrap();
+        self.socket
+            .send(Message::Binary(bytes.into()))
+            .await
+            .unwrap();
+        m
+    }
+
+    async fn expect_budget(&mut self, m: &EventMessage) {
+        let reply = socket::outcome(&mut self.socket, &m.client_event_id).await;
+        assert!(
+            matches!(&reply, Outcome::Refused { reason } if reason.class() == ReasonClass::Budget),
+            "{reply:?}"
+        );
+    }
+}
+
+type Sample = (Duration, Duration);
+
+/// Rotates burst positions equally in both arms. Early commits queue their
+/// receipt reads behind more writes than the last commits in a burst.
+async fn rounds(neighbors: &mut [Client], samples: &mut [Vec<Sample>], count: usize) {
+    for _ in 0..count {
+        let offset = (samples[0].len() * 9) % neighbors.len();
+        let (head, tail) = neighbors.split_at_mut(offset);
+        let round = join_all(tail.iter_mut().chain(head).map(Client::measure)).await;
+        for (i, pair) in round.into_iter().enumerate() {
+            samples[(offset + i) % neighbors.len()].push(pair);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ninety_three_creation_spaces_bound_neighbor_p95_under_full_fuel_load() {
+    let dir = tempfile::tempdir().unwrap();
+    // Keep all 93 stores open even during a long idle arm on slow disks.
+    let root = dir.path().join("spaces");
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("parking.json"),
+        json!({"idle_ms":u64::MAX, "sweep_ms":1000}).to_string(),
+    )
+    .unwrap();
+    let plan = contention_plan();
+    commonfabric_core_verify::verify_plan(&plan).unwrap();
+    let settings = json!({"creators": {(did(&id(1))): 93}, "plans":["root.plan"]});
+    fs::write(dir.path().join("creation.json"), settings.to_string()).unwrap();
+    fs::write(
+        dir.path().join("root.plan"),
+        commonfabric_core_ir::plan::encode_executable(&plan).unwrap(),
+    )
+    .unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut neighbors = join_all(
+        clients(&server, 93)
+            .await
+            .into_iter()
+            .zip(10..103u8)
+            .map(|(socket, n)| Client::create(socket, server.addr, n, plan.header.lineage)),
+    )
+    .await;
+    let mut hot = neighbors.pop().unwrap();
+    let mut writer = Client {
+        socket: server.connect(1).await,
+        ..hot
+    };
+    assert_eq!(neighbors.len(), 92);
+    join_all(neighbors.iter_mut().map(Client::measure)).await;
+    writer.measure().await;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    assert_eq!(handles(&root).0, 93);
+    let mut idle = vec![vec![]; 92];
+    let mut loaded = idle.clone();
+    let mut burns = 0;
+    let mut writes = 0;
+    let (blocks, size) = if cfg!(debug_assertions) {
+        (2, 10)
+    } else {
+        (10, 30)
+    };
+    for _ in 0..blocks {
+        rounds(&mut neighbors, &mut idle, size).await;
+        // Keep a successor queued throughout the measurement. A second
+        // socket writes and queries committed receipts on the same hot space.
+        let first = hot.send_burn().await;
+        let mut next = hot.send_burn().await;
+        hot.expect_budget(&first).await;
+        let stop = tokio_util::sync::CancellationToken::new();
+        tokio::join!(
+            async {
+                rounds(&mut neighbors, &mut loaded, size).await;
+                stop.cancel();
+            },
+            async {
+                while !stop.is_cancelled() {
+                    let current = next;
+                    next = hot.send_burn().await;
+                    hot.expect_budget(&current).await;
+                    burns += 1;
+                }
+                hot.expect_budget(&next).await;
+            },
+            async {
+                while !stop.is_cancelled() {
+                    writer.measure().await;
+                    writes += 1;
+                }
+            }
+        );
+    }
+    let count = blocks * size;
+    assert!(burns >= blocks && writes >= blocks);
+    let pooled = |arm: &[Vec<Sample>]| {
+        let (commit, receipt) = p95(&arm.concat());
+        json!({"commit_us":commit.as_micros(), "receipt_us":receipt.as_micros()})
+    };
+    let mut worst = [0.0_f64; 2];
+    for (baseline, busy) in idle.iter().zip(&loaded) {
+        assert_eq!((baseline.len(), busy.len()), (count, count));
+        let a = p95(baseline);
+        let b = p95(busy);
+        worst[0] = worst[0].max(b.0.as_secs_f64() / a.0.as_secs_f64());
+        worst[1] = worst[1].max(b.1.as_secs_f64() / a.1.as_secs_f64());
+    }
+    println!(
+        "{}",
+        json!({
+            "spaces": 93, "samples_per_neighbor_per_arm": count,
+            "full_fuel_events": burns, "hot_commits_with_receipts": writes,
+            "idle_p95": pooled(&idle), "loaded_p95": pooled(&loaded),
+            "worst_commit_ratio": worst[0], "worst_receipt_ratio": worst[1]
+        })
+    );
+    assert!(worst[0] <= 4.0 && worst[1] <= 4.0, "{worst:?}");
     server.stop().await;
 }
 

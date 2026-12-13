@@ -940,6 +940,93 @@ mod application {
     }
 
     #[test]
+    fn one_stock_connection_serves_an_independent_read_while_a_space_wakes() {
+        use commonfabric_core_server::peers::Peer;
+
+        let dir = tempfile::tempdir().unwrap();
+        let addr = address();
+        let (hash, instances) = configure(dir.path(), 2, address(), addr);
+        let provider = Server::launch(dir.path(), &[], false);
+        insert(&provider, SECOND, instances[1], hash, 7);
+
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream.write_all(&key(1).did().digest()).unwrap();
+        let (peer, _incoming) = Peer::open(
+            stream,
+            key(1).into(),
+            key(2).did().clone(),
+            &[71; 32],
+            LIMIT,
+        )
+        .unwrap();
+        let query = |space| {
+            Query::sign(
+                RemoteStageRequest {
+                    source_space: space,
+                    generation: 0,
+                    export_view: fixture::VIEW,
+                    parameters: BTreeMap::new(),
+                    projected_fields: [fixture::KEY].into(),
+                    window: 2,
+                    viewer_clearance: GRANT,
+                },
+                RESOURCE,
+                (SystemTime::now().duration_since(UNIX_EPOCH).unwrap() + LIMIT).as_millis() as u64,
+                &key(3),
+                peer.remote(),
+                peer.local(),
+            )
+            .unwrap()
+        };
+        // The writer can open the FIFO only once the first read is inside
+        // wake. Hold the journal until the other space has returned its row.
+        let journal = dir.path().join(format!("{}.sqlite.ingress", hex(&SOURCE)));
+        let bound = if journal.exists() {
+            let bytes = fs::read(&journal).unwrap();
+            fs::remove_file(&journal).unwrap();
+            bytes
+        } else {
+            0u64.to_le_bytes().to_vec()
+        };
+        assert!(
+            Command::new("mkfifo")
+                .arg(&journal)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (send, opened) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(fs::OpenOptions::new().write(true).open(journal).unwrap());
+        });
+        // A single batch fills the host's sixteen shared worker slots if
+        // requests waiting for the same space each occupy a worker.
+        let slow = vec![query(SOURCE); 17];
+        let fast = query(SECOND);
+        std::thread::scope(|scope| {
+            let batch = scope.spawn(|| peer.fanout(&slow).unwrap());
+            let mut pipe = opened.recv_timeout(LIMIT).expect("source wake");
+            let image = peer.read(&fast).unwrap();
+            assert_eq!(image.source_space, SECOND);
+            assert_eq!(image.rows.len(), 1);
+            assert_eq!(
+                image.rows[0].fields[&fixture::KEY].value,
+                Some(Stored::Int(10007))
+            );
+            pipe.write_all(&bound).unwrap();
+            drop(pipe);
+            let replies = batch.join().unwrap();
+            assert_eq!(replies.len(), slow.len());
+            for reply in replies {
+                let image = reply.unwrap();
+                assert_eq!(image.source_space, SOURCE);
+                assert!(image.rows.is_empty());
+            }
+        });
+        provider.stop();
+    }
+
+    #[test]
     fn compiled_union_follows_both_writers_and_independent_projections_across_restart() {
         let a = tempfile::tempdir().unwrap();
         let b = tempfile::tempdir().unwrap();
