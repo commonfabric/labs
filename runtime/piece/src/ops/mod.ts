@@ -141,6 +141,8 @@ export {
   vetSpace,
 } from "./space-vetting.ts";
 export {
+  CALLER_SOURCE_REVISION_ID_FORM,
+  isCallerSourceRevisionId,
   type PatternCompatibilityReport,
   type PatternUpdateReceipt,
   PieceController,
@@ -153,6 +155,7 @@ export {
   type PieceSourceCompatibilityIssues,
   type PieceSourcePreparation,
   type PieceSourceProgram,
+  PieceSourceRevisionExistsError,
   type PreparedPieceSourceChange,
 } from "./piece-controller.ts";
 export {

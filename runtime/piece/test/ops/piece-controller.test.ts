@@ -960,6 +960,12 @@ describe("piece-controller", () => {
         .rejects.toThrow(PieceSourceChangedError);
       await expect(piece.setPattern(counterProgram(), { expectedPattern }))
         .rejects.toThrow(PieceSourceChangedError);
+      await expect(
+        piece.checkPattern(counterProgram(), { expectedRevision: null }),
+      ).rejects.toThrow(PieceSourceChangedError);
+      await expect(
+        piece.setPattern(counterProgram(), { expectedRevision: null }),
+      ).rejects.toThrow(PieceSourceChangedError);
       await expect(piece.checkPattern(counterProgram())).rejects.toThrow(
         "piece missing pattern identity",
       );

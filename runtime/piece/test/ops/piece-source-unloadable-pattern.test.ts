@@ -14,7 +14,10 @@ import {
   describe,
   it,
 } from "@commonfabric/test-support/test";
-import { PieceSourceChangedError } from "../../src/ops/piece-controller.ts";
+import {
+  PieceSourceChangedError,
+  PieceSourceRevisionExistsError,
+} from "../../src/ops/piece-controller.ts";
 import { PiecesController } from "../../src/ops/pieces-controller.ts";
 import {
   readPieceSourceMetadata,
@@ -247,6 +250,30 @@ describe("piece-controller", () => {
       expect(getPatternIdentityRef(piece.getCell())?.identity).toBe(
         RETIRED_BUNDLE_IDENTITY,
       );
+    });
+
+    it("refuses a retry under an id the log holds as held, before reporting that the current pattern does not load", async () => {
+      const piece = await pieces.create(versionProgram("v1"), { input: {} });
+      await piece.setPattern(versionProgram("v2"), {
+        revisionId: "cfs-landed",
+      });
+      await runtime.idle();
+      // The piece then moves onto a pattern this runtime cannot load, its
+      // source log kept.
+      const { error } = await runtime.editWithRetry((tx) =>
+        piece.getCell().withTx(tx).setMetaRaw("patternIdentity", {
+          identity: RETIRED_BUNDLE_IDENTITY,
+          symbol: "default",
+        }, rawMetaWriteAuthorization)
+      );
+      expect(error).toBeUndefined();
+
+      const retry = await piece.setPattern(versionProgram("v2"), {
+        revisionId: "cfs-landed",
+      }).then(() => undefined, (error) => error);
+
+      expect(retry).toBeInstanceOf(PieceSourceRevisionExistsError);
+      expect(retry.message).toContain("cfs-landed");
     });
 
     it("returns an incompatible `checkPattern()` report naming the pattern that does not load", async () => {

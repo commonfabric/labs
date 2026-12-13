@@ -1151,20 +1151,25 @@ export class PiecesController<T = unknown> {
     return getResultCellWithSourceSchema(piece as Cell<T>);
   }
 
+  /**
+   * Opens the piece `pieceId` names, as {@link getPieceCell} resolves it: an
+   * id, or a cell a caller already resolved, which keeps a caller that
+   * checked that cell on the same piece.
+   */
   async get<S extends JSONSchema = JSONSchema>(
-    pieceId: string,
+    pieceId: string | Cell<unknown>,
     runIt: boolean,
     schema: S,
     scope?: CellScope,
   ): Promise<PieceController<Schema<S>>>;
   async get<T = unknown>(
-    pieceId: string,
+    pieceId: string | Cell<unknown>,
     runIt?: boolean,
     schema?: JSONSchema,
     scope?: CellScope,
   ): Promise<PieceController<T>>;
   async get(
-    pieceId: string,
+    pieceId: string | Cell<unknown>,
     runIt: boolean = false,
     schema?: JSONSchema,
     scope?: CellScope,

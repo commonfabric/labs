@@ -1615,6 +1615,44 @@ export default pattern(() => {
       expect(refusal.code).toBe("source-moved");
     });
 
+    it("appends the revision under the id the request chose, refuses a stale revision pin as `source-moved` and a held id as `revision-exists`", async () => {
+      const created = await instantiate({ program: BASE_PROGRAM });
+      const reader = await clientPieces();
+      const read = getPieceSourceRevisions(
+        (await reader.get(created.pieceId)).getCell(),
+      ).at(-1)?.revisionId ?? null;
+
+      const receipt = await setSource(created.pieceId, {
+        program: BASE_PROGRAM,
+      }, { expectedRevision: read, revisionId: "cfs-served-1" });
+      expect(receipt.revisionId).toBe("cfs-served-1");
+
+      const stale = await refusalOf(
+        setSource(created.pieceId, { program: BASE_PROGRAM }, {
+          expectedRevision: read,
+          revisionId: "cfs-served-2",
+        }),
+      );
+      expect(stale.code).toBe("source-moved");
+      expect(stale.message).toContain("cfs-served-1");
+
+      const held = await refusalOf(
+        setSource(created.pieceId, { program: BASE_PROGRAM }, {
+          revisionId: "cfs-served-1",
+        }),
+      );
+      expect(held.code).toBe("revision-exists");
+
+      const pieces = await clientPieces();
+      const log = getPieceSourceRevisions(
+        (await pieces.get(created.pieceId)).getCell(),
+      );
+      expect(log.at(-1)?.revisionId).toBe("cfs-served-1");
+      expect(log.map((revision) => revision.revisionId)).not.toContain(
+        "cfs-served-2",
+      );
+    });
+
     it("refuses a pattern the space does not hold", async () => {
       const created = await instantiate({ program: BASE_PROGRAM });
       const refusal = await refusalOf(

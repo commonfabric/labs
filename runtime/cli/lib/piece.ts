@@ -34,6 +34,7 @@ import {
   patternIndexStoreRoot,
 } from "@commonfabric/pattern-index/store";
 import type { UnservedReason } from "@commonfabric/memory/v2";
+import { patternLifecycleTakes } from "@commonfabric/memory/v2/client";
 import {
   ownerReleaseByIntentRequest,
   ownerReleaseByIntentSignature,
@@ -62,6 +63,7 @@ import {
   PiecesController,
   type PieceSourceActionResult,
   PieceSourceChangedError,
+  PieceSourceRevisionExistsError,
   readServedInstantiateReceipt,
   servedInstantiatePiece,
   ServedLifecycleRefusal,
@@ -189,6 +191,7 @@ import {
   followPieceOnServer,
   instantiatePieceOnServer,
   type LifecycleClientConfig,
+  refuseUnsendableSetsrc,
   ServedLifecycleError,
   type ServedPieceScope,
   setPieceSourceOnServer,
@@ -305,6 +308,21 @@ export interface SetPiecePatternOptions {
    * one is refused rather than written over.
    */
   expectedPattern?: { identity: string; symbol: string };
+
+  /**
+   * The revision the piece's source log must still end at, `null` for a log
+   * that must still be empty, refused the same way and checked the same two
+   * times. Unlike the pattern pin, it refuses a piece moved away from a
+   * pattern and back again since the caller read it.
+   */
+  expectedRevision?: string | null;
+
+  /**
+   * The id the revision this update appends gets, in place of a fresh random
+   * one; a log that already holds it is refused as
+   * `PieceSourceRevisionExistsError`, and nothing is written.
+   */
+  revisionId?: string;
 
   /**
    * The origin the piece follows from then on, recorded with the revision;
@@ -1919,23 +1937,37 @@ function lifecycleClient(pieces: PiecesController): LifecycleClientConfig {
   const storageManager = (pieces.runtime as Runtime | undefined)
     ?.storageManager;
   return {
-    session: (space, verb, body) => {
+    session: (space, verb, body, requires) => {
       if (storageManager?.runPatternLifecycle === undefined) {
         throw new Error(
           "This connection's storage manager has no memory sessions to send " +
             `the \`${verb}\` verb on`,
         );
       }
-      return storageManager.runPatternLifecycle(space, verb, body);
+      return requires === undefined
+        ? storageManager.runPatternLifecycle(space, verb, body)
+        : storageManager.runPatternLifecycle(space, verb, body, { requires });
     },
-    takesOrigins: async (space) => {
+    // One read of the flags, each field answered as the connection that
+    // sends the verb decides (`patternLifecycleTakes`): a field is taken
+    // only beside `patternLifecycle`.
+    lifecycleFlags: async (space) => {
       const flags = await storageManager?.serverFlags?.(space);
-      return flags === undefined
-        ? undefined
-        : flags?.patternLifecycleOrigins === true;
+      return {
+        ...(flags === undefined ? {} : {
+          takesOrigins: patternLifecycleTakes(
+            flags,
+            "patternLifecycleOrigins",
+          ),
+          servesLifecycle: flags?.patternLifecycle === true,
+        }),
+        takesScopes: patternLifecycleTakes(flags, "patternLifecycleScopes"),
+        takesRevisions: patternLifecycleTakes(
+          flags,
+          "patternLifecycleRevisions",
+        ),
+      };
     },
-    takesScopes: async (space) =>
-      (await storageManager?.serverFlags?.(space))?.patternLifecycleScopes,
   };
 }
 
@@ -2493,21 +2525,25 @@ function assertSourceTargetHere(
 /**
  * The piece a served `setsrc` or `follow` changes, which the address is
  * resolved to here once: the request, the refresh, the receipt and the
- * version record all name what this returns ({@link sourceTarget}).
+ * version record all name what this returns ({@link sourceTarget}), and
+ * `setsrc --check` reviews `cell`, the piece it resolved, rather than
+ * resolving the address again.
  *
  * @throws Error as {@link sourceTarget} does.
  */
 async function servedSourceTarget(
   pieces: PiecesController,
   resolvedConfig: PieceConfig,
-): Promise<{ id: string; scope: PieceConfig["pieceScope"] }> {
+): Promise<
+  { id: string; scope: PieceConfig["pieceScope"]; cell: Cell<unknown> }
+> {
   const cell = await pieces.getPieceCell(
     resolvedConfig.piece,
     false,
     undefined,
     resolvedConfig.pieceScope,
   );
-  return sourceTarget(pieces, cell, resolvedConfig.piece);
+  return { ...sourceTarget(pieces, cell, resolvedConfig.piece), cell };
 }
 
 /**
@@ -2546,6 +2582,12 @@ async function updateOnServer(
         ...(options.expectedPattern === undefined
           ? {}
           : { expectedPattern: options.expectedPattern }),
+        ...(options.expectedRevision === undefined
+          ? {}
+          : { expectedRevision: options.expectedRevision }),
+        ...(options.revisionId === undefined
+          ? {}
+          : { revisionId: options.revisionId }),
         ...(options.origin === undefined ? {} : { origin: options.origin }),
       });
   } catch (error) {
@@ -2553,16 +2595,25 @@ async function updateOnServer(
     // update that lost a race is a failure, not a refusal the caller asked
     // for.
     if (
-      options.expectedPattern !== undefined &&
+      (options.expectedPattern !== undefined ||
+        options.expectedRevision !== undefined) &&
       error instanceof ServedLifecycleError && error.code === "source-moved"
     ) {
       throw new PieceSourceChangedError(error.message);
     }
+    if (
+      options.revisionId !== undefined &&
+      error instanceof ServedLifecycleError &&
+      error.code === "revision-exists"
+    ) {
+      throw new PieceSourceRevisionExistsError(error.message);
+    }
     throw error;
   }
   noteWroteTo(config.space);
-  // A server from before `setsrc` took an origin drops the field and
-  // detaches the piece, and its receipt names no origin.
+  // The connection the update went out on advertised origins, or it would
+  // not have been sent. A receipt that names none all the same is of an
+  // update that committed detached, which the caller asked not to.
   if (options.origin !== undefined && receipt.origin === undefined) {
     throw new Error(
       `The source update committed as revision ${receipt.revisionId}, but ` +
@@ -2812,9 +2863,13 @@ export type PieceSourceUpdate = PatternUpdateReceipt & {
  *
  * @throws ServedLifecycleError (`scope-unsupported`) for a piece addressed
  * at a scope on a serving deployment whose verbs do not take one;
- * `PieceSourceChangedError` under `options.expectedPattern` when the piece is
- * off that pattern when this update reads it, or another write changes its
- * source before the update commits.
+ * `PieceSourceChangedError` under `options.expectedPattern` or
+ * `options.expectedRevision` when the piece is off that pin when this update
+ * reads it, or another write changes its source before the update commits;
+ * `PieceSourceRevisionExistsError` when the piece's source log already holds
+ * `options.revisionId`; `ServedLifecycleError` (`revision-unsupported`) for
+ * either of those two options on a serving deployment whose `setsrc` takes
+ * neither.
  */
 export async function setPiecePattern(
   config: PieceConfig,
@@ -2828,10 +2883,16 @@ export async function setPiecePattern(
     pieces,
     deps,
   );
+  // Served: the target, the program, then what the deployment takes (in
+  // `setPieceSourceOnServer`). In process: the program, then the target.
+  // `checkPiecePattern` validates in the same order, lane by lane.
+  const servedTarget = servesLifecycleVerbs(pieces)
+    ? await servedSourceTarget(pieces, resolvedConfig)
+    : undefined;
   const program = await (deps.getPinnedProgramFromFile ??
     getPinnedProgramFromFile)(pieces, entry);
-  if (servesLifecycleVerbs(pieces)) {
-    const target = await servedSourceTarget(pieces, resolvedConfig);
+  if (servedTarget !== undefined) {
+    const target = servedTarget;
     const served = await updateOnServer(
       config,
       pieces,
@@ -2865,6 +2926,12 @@ export async function setPiecePattern(
     ...(options.expectedPattern === undefined
       ? {}
       : { expectedPattern: options.expectedPattern }),
+    ...(options.expectedRevision === undefined
+      ? {}
+      : { expectedRevision: options.expectedRevision }),
+    ...(options.revisionId === undefined
+      ? {}
+      : { revisionId: options.revisionId }),
     ...(options.origin === undefined ? {} : { origin: options.origin }),
   });
   noteWroteTo(config.space);
@@ -2885,17 +2952,31 @@ export async function setPiecePattern(
  * Same shape as `setPiecePattern` up to the point of the swap, so the verdict
  * is about the source the user would actually apply — including its resolved
  * imports and pinned program — rather than an approximation of it. With
- * `options.expectedPattern` it also refuses a piece off that pin, as the
- * update would; the update checks the pin again when it commits.
+ * `options.expectedPattern` or `options.expectedRevision` it also refuses a
+ * piece off that pin, and with `options.revisionId` a piece whose source log
+ * already holds that id, before either pin, as the update would; the update
+ * checks all three again when it commits. On a serving deployment that takes
+ * neither revision option, either refuses as the update would, before the
+ * piece is read, and so does `options.origin` on one whose verbs take no
+ * origin (`origin-unsupported`). An `options.origin` the piece cannot
+ * follow, itself or one of no form a follow takes, is refused by the
+ * validation the update runs.
  *
  * @throws Error when the address redirects to a piece in another space, as
- * the update would; PieceSourceChangedError when the piece is off
- * `options.expectedPattern`.
+ * the update would; `PieceOriginError` for an origin the update refuses;
+ * PieceSourceChangedError when the piece is off
+ * `options.expectedPattern` or `options.expectedRevision`;
+ * `PieceSourceRevisionExistsError` when its log holds `options.revisionId`;
+ * `ServedLifecycleError` (`revision-unsupported`) for either revision option
+ * on a serving deployment whose `setsrc` takes neither.
  */
 export async function checkPiecePattern(
   config: PieceConfig,
   entry: EntryConfig,
-  options: Pick<SetPiecePatternOptions, "expectedPattern"> = {},
+  options: Pick<
+    SetPiecePatternOptions,
+    "expectedPattern" | "expectedRevision" | "revisionId" | "origin"
+  > = {},
   deps: PieceOperationDependencies = {},
 ): Promise<PatternCompatibilityReport> {
   const pieces = await (deps.loadPieces ?? loadPieces)(config);
@@ -2904,24 +2985,50 @@ export async function checkPiecePattern(
     pieces,
     deps,
   );
+  // The validation the update runs before it reads the piece's source, in
+  // its order, lane by lane (`setPiecePattern`): served, the target, the
+  // program, and the fields the update would be sent with; in process, the
+  // program and then the target. A check that passed a step the update
+  // fails would promise an update that is refused.
+  const target = servesLifecycleVerbs(pieces)
+    ? await servedSourceTarget(pieces, resolvedConfig)
+    : undefined;
   const program = await (deps.getPinnedProgramFromFile ??
     getPinnedProgramFromFile)(pieces, entry);
+  if (target !== undefined) {
+    await refuseUnsendableSetsrc(lifecycleClient(pieces), pieces.getSpace(), {
+      revisions: options.expectedRevision !== undefined ||
+        options.revisionId !== undefined,
+      scope: servedScope(target.scope) !== undefined,
+      origin: options.origin !== undefined,
+    }, "so the update would not be sent.");
+  }
+  // Served, the piece whose scope was checked above is the piece reviewed:
+  // the address is not resolved again, since a slot moving in between would
+  // have each check pass on a different piece.
   const piece = await pieces.get(
-    resolvedConfig.piece,
+    target?.cell ?? resolvedConfig.piece,
     false,
     undefined,
     resolvedConfig.pieceScope,
   );
-  // The target the update would refuse, this refuses.
+  // The cell the review reads is validated as the update validates the cell
+  // it writes.
   assertSourceTargetHere(pieces, piece.getCell(), resolvedConfig.piece);
-  // The pin is compared with the pattern the review reads, so the verdict is
-  // about the pattern the caller pinned.
-  return await piece.checkPattern(
-    program,
-    options.expectedPattern === undefined
+  // The preconditions are compared with the state the review reads, so the
+  // verdict is about the piece they describe.
+  return await piece.checkPattern(program, {
+    ...(options.expectedPattern === undefined
       ? {}
-      : { expectedPattern: options.expectedPattern },
-  );
+      : { expectedPattern: options.expectedPattern }),
+    ...(options.expectedRevision === undefined
+      ? {}
+      : { expectedRevision: options.expectedRevision }),
+    ...(options.revisionId === undefined
+      ? {}
+      : { revisionId: options.revisionId }),
+    ...(options.origin === undefined ? {} : { origin: options.origin }),
+  });
 }
 
 /** What a piece runs now: the pattern it points at and that pattern's source. */
