@@ -124,8 +124,9 @@ async fn install(s: &mut Socket, target: Space) -> (Vec<u8>, [u8; 32]) {
 #[tokio::test]
 async fn conditional_save_check_and_redelivery_survive_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let (mut s, target) = setup(&server).await;
+    let server = Binary::launch(dir.path(), serde_json::json!({}));
+    let mut s = server.socket(1).await;
+    let target = (id(10), create(&mut s, &genesis(10, 1, 7)).await);
     let (lock, hash) = install(&mut s, target).await;
     let text = format!("// edited\n{SOURCE}");
     let mut check = options(2, Condition::ExpectedRevision(1));
@@ -155,9 +156,9 @@ async fn conditional_save_check_and_redelivery_survive_restart() {
         assert_eq!(o.revision, Some(2));
         assert_eq!(o.report.unwrap().refusal.as_deref(), Some("guard"));
     }
-    server.stop().await;
-    let server = Server::start(dir.path(), 99).await;
-    let mut s = server.connect(1).await;
+    drop(server);
+    let server = Binary::launch(dir.path(), serde_json::json!({}));
+    let mut s = server.socket(1).await;
     let replay = save(
         &mut s,
         target,
@@ -171,12 +172,21 @@ async fn conditional_save_check_and_redelivery_survive_restart() {
         &mut s,
         target,
         SOURCE,
-        Some(lock),
+        Some(lock.clone()),
         options(5, Condition::ExpectedPlan(hash)),
     )
     .await;
+    assert_eq!(o.report.unwrap().refusal.as_deref(), Some("guard"));
+    let (_, o) = save(
+        &mut s,
+        target,
+        SOURCE,
+        Some(lock),
+        options(7, Condition::ExpectedRevision(2)),
+    )
+    .await;
     assert_eq!(o.revision, Some(3));
-    server.stop().await;
+    drop(server);
 }
 
 fn one(value: impl Into<Vec<u8>>) -> Vec<u8> {
@@ -369,8 +379,9 @@ async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
 #[tokio::test]
 async fn administration_branch_and_reviewed_recovery() {
     let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let (mut owner, target) = setup(&server).await;
+    let server = Binary::launch(dir.path(), serde_json::json!({}));
+    let mut owner = server.socket(1).await;
+    let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
     let (lock, _) = install(&mut owner, target).await;
     let lineage = commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap())
         .unwrap()
@@ -423,7 +434,7 @@ async fn administration_branch_and_reviewed_recovery() {
     assert!(Described::decode(&exchange(&mut owner, scoped(describe.clone())).await).is_some());
     let resolve = Resolve {
         request_id: 8,
-        address: format!("cf://{}/{}/~space", server.addr, did(&target.0)),
+        address: format!("cf://{}/{}/~space", server.1, did(&target.0)),
     }
     .encode()
     .unwrap();
@@ -479,10 +490,7 @@ async fn administration_branch_and_reviewed_recovery() {
     o.branch = Some(branch_id);
     let (_, reply) = save(&mut owner, target, SOURCE, Some(lock.clone()), o).await;
     assert_eq!(reply.revision, Some(2));
-    let mut check = options(
-        7,
-        Condition::ExpectedPlan(reply.report.unwrap().plan_hash.unwrap()),
-    );
+    let mut check = options(7, Condition::ExpectedRevision(2));
     check.branch = Some(branch_id);
     check.check = true;
     let (_, o) = save(&mut owner, target, SOURCE, Some(lock), check).await;
@@ -507,16 +515,20 @@ async fn administration_branch_and_reviewed_recovery() {
     ));
     let proof = evidence(1, target.0, SpaceVerbId::Recover, &args, challenge);
     let mut recover = event(target, 6, SpaceVerbId::Recover, args, Some(proof));
+    let recovered = invoke(&mut owner, recover.clone()).await;
+    assert!(
+        matches!(result(&recovered),Value::Record(fields) if matches!(fields[&1],Value::Bytes(_)) && fields[&2]==Value::Int(0) && fields[&3]==Value::Int(0) && fields[&4]==Value::Array(vec![]))
+    );
     assert_eq!(
-        result(&invoke(&mut owner, recover.clone()).await),
-        &Value::Unit
+        recovered.replies,
+        invoke(&mut owner, recover.clone()).await.replies
     );
     recover.client_event_id = vec![13; 32];
     assert!(matches!(
         invoke(&mut owner, recover).await.outcomes[0].kind,
         Outcome::Refused { .. }
     ));
-    server.stop().await;
+    drop(server);
 }
 
 #[tokio::test]
@@ -565,17 +577,12 @@ async fn authority_is_rechecked_for_every_directory_request() {
                 .path()
                 .join("directory/data")
                 .join(hex::encode(target.0));
-            let proof = fs::read_dir(data)
-                .unwrap()
-                .flatten()
-                .map(|e| e.path())
-                .find(|p| p.extension().is_some_and(|e| e == "provenance"))
-                .unwrap();
-            let proof: serde_json::Value =
-                serde_json::from_slice(&fs::read(proof).unwrap()).unwrap();
-            assert_eq!(proof["delegations"], serde_json::json!([link.id]));
-            assert_eq!(proof["issuer"], serde_json::json!(id(1)));
-            assert_eq!(proof["principal"], serde_json::json!(id(2)));
+            assert!(
+                !fs::read_dir(data)
+                    .unwrap()
+                    .flatten()
+                    .any(|e| e.path().extension().is_some_and(|v| v == "provenance"))
+            );
         }
         let revoke = commonfabric_core_identity::Revocation::sign(
             &key(1),
@@ -631,10 +638,11 @@ async fn installed_verbs_use_their_declared_roles() {
     const DECLARED: &str = r#"
 import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
 type State = {items:Default<{title:string}[],[]>};
-const add = handler<{},State>((_,s)=>{s.items.push({title:"sent"});});
+import type {AdmitsSender} from '@commonfabric/pattern-language';
+const add = handler<AdmitsSender<{}>,State>((_,s)=>{s.items.push({title:"sent"});});
 const edit = handler<{},State>((_,s)=>{s.items.push({title:"edited"});});
 export const List = pattern((s:PatternState<State>)=>({
-  edit:edit(s),add:add(s),count:s.items.length,verbRoles:{edit:"writer",add:"sender"}
+  edit:edit(s),add:add(s),count:s.items.length
 }));
 "#;
     let dir = tempfile::tempdir().unwrap();
@@ -809,31 +817,29 @@ async fn instantiate_recovers_one_instance_after_interrupted_publication() {
     .unwrap();
     let (mut device, control) = server.open(2, vec![link.encode().unwrap()]).await;
     assert!(matches!(control, Control::Welcome { .. }));
-    // The provenance rename follows the instance sync and precedes the index.
-    let proof = record.with_extension("provenance");
-    fs::create_dir(&proof).unwrap();
-    let reply = exchange(
-        &mut device,
-        ClientMessage::Event(m.clone()).encode().unwrap(),
-    )
-    .await;
-    assert!(
-        matches!(
-            Control::decode(&reply),
-            Some(Control::Closing {
-                reason: commonfabric_core_abi::session::Closing::Restart,
-                ..
-            })
-        ),
-        "{:?}",
-        FrameMessage::decode_batch(&reply)
-    );
+    let first = invoke(&mut device, m.clone()).await;
+    assert!(matches!(first.outcomes[0].kind, Outcome::Committed { .. }));
     server.stop().await;
     assert!(!record.exists());
-    fs::remove_dir(&proof).unwrap();
     let committed = {
         let store =
             commonfabric_core_store::binding::Store::open(data.join("space.sqlite")).unwrap();
+        let ingress = store
+            .reader()
+            .unwrap()
+            .read(|s| {
+                let head = s.image_positions()?;
+                Ok(
+                    commonfabric_core_store::log::read_batch(s, head.generation, head.batch)?
+                        .unwrap()
+                        .events[0]
+                        .ingress,
+                )
+            })
+            .unwrap();
+        let provenance = store.event_provenance(ingress).unwrap().unwrap();
+        assert_eq!(provenance.delegate, PrincipalId(id(2)));
+        assert_eq!(provenance.delegation_ids, [link.id]);
         let space = core::SpaceInstance::open(store, true).unwrap();
         let instances = space.instances(PrincipalId(id(1))).unwrap();
         assert_eq!(instances.len(), 1);
@@ -851,7 +857,7 @@ async fn instantiate_recovers_one_instance_after_interrupted_publication() {
     let SettledState::Found(receipt) = Settled::decode(&found).unwrap().state else {
         panic!()
     };
-    assert!(proof.is_file());
+    assert!(!record.with_extension("provenance").exists());
     let retry = invoke(&mut owner, m).await;
     assert_eq!(retry.replies[0].kind, Outcome::Receipt(Box::new(receipt)));
     assert_eq!(result(&retry), &Value::Bytes(committed.to_vec()));
@@ -862,15 +868,16 @@ async fn instantiate_recovers_one_instance_after_interrupted_publication() {
 const INBOX: &str = r#"
 import {pattern,handler,type PatternState,type Default,type Principal} from '@commonfabric/pattern-language';
 type State = {owner:Principal; items:Default<{title:string}[],[]>};
-const deliver = handler<{},State>((_,s)=>{s.items.push({title:"delivered"});});
+import type {AdmitsSender} from '@commonfabric/pattern-language';
+/// @description deliver Deliver an item.
+const deliver = handler<AdmitsSender<{}>,State>((_,s)=>{s.items.push({title:"delivered"});});
 const record = handler<{},State>((_,s,{issuer})=>{
   if (issuer !== s.owner) throw new Error("Owner required");
   s.items.push({title:"recorded"});
 });
 export const Inbox = pattern((s:PatternState<State>,{viewer})=>{
   const items = s.items.filter((_)=>viewer===s.owner);
-  return {items:items.map((row)=>row.title),summary:items.length,deliver:deliver(s),record:record(s),
-    verbRoles:{deliver:"sender",record:"writer"}};
+  return {items:items.map((row)=>row.title),summary:items.length,deliver:deliver(s),record:record(s)};
 });
 "#;
 
@@ -911,7 +918,15 @@ impl Inbox {
             .1;
         let created = invoke(
             owner,
-            instantiate(target, lock, [(input, principal(1))].into()),
+            instantiate(
+                target,
+                lock,
+                [(
+                    input,
+                    Value::Record([(1, principal(1)), (2, Value::Int(0))].into()),
+                )]
+                .into(),
+            ),
         )
         .await;
         let Value::Bytes(id) = result(&created) else {
@@ -988,8 +1003,9 @@ fn assert_value(rows: &[u8], value: Value) {
 #[tokio::test]
 async fn bound_owner_receives_offline_delivery_and_rebind_survives_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let (mut owner, target) = setup(&server).await;
+    let server = Binary::launch(dir.path(), serde_json::json!({}));
+    let mut owner = server.socket(1).await;
+    let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
     let inbox = Inbox::install(&mut owner, target).await;
     commit(
         &mut owner,
@@ -1006,12 +1022,12 @@ async fn bound_owner_receives_offline_delivery_and_rebind_survives_restart() {
     )
     .await;
     drop(owner);
-    let mut sender = server.connect(2).await;
+    let mut sender = server.socket(2).await;
     assert_eq!(
         result(&invoke(&mut sender, inbox.call(5, "deliver")).await),
         &Value::Unit
     );
-    let mut owner = server.connect(1).await;
+    let mut owner = server.socket(1).await;
     inbox.assert_items(&mut owner, None, &["delivered"]).await;
     let summary = rows(&mut owner, inbox.app, inbox.export("summary"), None).await;
     assert_value(&summary, Value::Number(1f64.to_bits()));
@@ -1024,19 +1040,27 @@ async fn bound_owner_receives_offline_delivery_and_rebind_survives_restart() {
     inbox
         .assert_items(&mut owner, None, &["delivered", "recorded"])
         .await;
-    let mut next = server.connect(3).await;
+    let mut next = server.socket(3).await;
     inbox.assert_items(&mut next, None, &[]).await;
     subscribe(&mut owner, inbox.app, inbox.export("items")).await;
-    let rebound = invoke(&mut owner, inbox.rebind(target, 7, principal(3))).await;
+    let rebound = invoke(
+        &mut owner,
+        inbox.rebind(
+            target,
+            7,
+            Value::Record([(1, principal(3)), (2, Value::Int(0))].into()),
+        ),
+    )
+    .await;
     assert_eq!(result(&rebound), &Value::Unit);
     assert_value(&rebound.deltas[0].delta, Value::Array(vec![]));
     inbox
         .assert_items(&mut next, None, &["delivered", "recorded"])
         .await;
-    server.stop().await;
-    let server = Server::start(dir.path(), 99).await;
-    let mut owner = server.connect(1).await;
-    let mut next = server.connect(3).await;
+    drop(server);
+    let server = Binary::launch(dir.path(), serde_json::json!({}));
+    let mut owner = server.socket(1).await;
+    let mut next = server.socket(3).await;
     inbox.assert_items(&mut owner, None, &[]).await;
     assert!(matches!(
         invoke(&mut owner, inbox.call(8, "record")).await.outcomes[0].kind,
@@ -1049,7 +1073,7 @@ async fn bound_owner_receives_offline_delivery_and_rebind_survives_restart() {
     inbox
         .assert_items(&mut next, None, &["delivered", "recorded", "recorded"])
         .await;
-    server.stop().await;
+    drop(server);
 }
 
 #[tokio::test]
@@ -1094,39 +1118,18 @@ async fn merge_reports_a_removal_already_committed_on_main_and_continues() {
         .path()
         .join("directory/data")
         .join(hex::encode(target.0));
-    let cursor = data.join("cursor");
-    let before = fs::read(&cursor).unwrap();
+    assert!(!data.join("cursor").exists());
     let merged = invoke(&mut owner, merge.clone()).await;
     assert_merge(result(&merged), &[Some(ReasonClass::NotFound), None]);
     server.stop().await;
 
-    // Keep the save batch and the preceding refusal. Withhold the save
-    // finish, its verdict, the discard, and the directory publication.
-    truncate_frames(&data.join("space.sqlite.space"), 3);
-    let digest = content_hash(&[id(1), merge.outcome_target().unwrap(), [6; 32]].concat());
-    fs::remove_file(data.join(format!("receipt-{}", hex::encode(digest)))).unwrap();
-    fs::write(cursor, before).unwrap();
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
     assert_eq!(invoke(&mut owner, merge).await.replies, merged.replies);
     server.stop().await;
     let store = commonfabric_core_store::binding::Store::open(data.join("space.sqlite")).unwrap();
     let space = core::SpaceInstance::open(store, true).unwrap();
-    assert_eq!(space.history(PrincipalId(id(1))).unwrap().len(), 4);
-}
-
-// Model a stop at a frame boundary without changing the SQLite batch.
-fn truncate_frames(journal: &Path, count: usize) {
-    let bytes = fs::read(journal).unwrap();
-    let mut frames = vec![];
-    let mut offset = 0;
-    while offset < bytes.len() {
-        frames.push(offset);
-        let len = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
-        offset += 8 + len as usize + 32;
-    }
-    assert_eq!(offset, bytes.len());
-    fs::write(journal, &bytes[..frames[frames.len() - count]]).unwrap();
+    assert_eq!(space.history(PrincipalId(id(1))).unwrap().len(), 6);
 }
 
 #[tokio::test]
@@ -1213,8 +1216,17 @@ async fn mixed_merge(interrupt_replay: bool) {
         .join(hex::encode(target.0));
     let actor = PrincipalId(id(1));
     let database = data.join("space.sqlite");
+    server.stop().await;
+    let original_ingresses = {
+        let store = Store::open(&database).unwrap();
+        Branch::open(&store, actor, branch)
+            .unwrap()
+            .events()
+            .iter()
+            .map(|e| e.ingress)
+            .collect::<Vec<_>>()
+    };
     let server = if interrupt_replay {
-        server.stop().await;
         let mut space = core::SpaceInstance::open(Store::open(&database).unwrap(), true).unwrap();
         let session = core::Session {
             principal: actor,
@@ -1227,16 +1239,13 @@ async fn mixed_merge(interrupt_replay: bool) {
         });
         assert!(matches!(stopped, Err(core::AdminError::Store(_))));
         drop(space);
-        // Stop just after SQLite commits the removal. Omit its finish,
-        // its replay verdict, and the next step's prepare.
-        truncate_frames(&data.join("space.sqlite.space"), 3);
         Server::start(dir.path(), 99).await
     } else {
-        server
+        Server::start(dir.path(), 99).await
     };
     let digest = content_hash(&[id(1), site, [10; 32]].concat());
     let record = data.join(format!("receipt-{}", hex::encode(digest)));
-    let proof = record.with_extension("provenance");
+
     let start = now();
     let link = Delegation::issue(
         &key(1),
@@ -1249,47 +1258,36 @@ async fn mixed_merge(interrupt_replay: bool) {
     .unwrap();
     let (mut device, control) = server.open(2, vec![link.encode().unwrap()]).await;
     assert!(matches!(control, Control::Welcome { .. }));
-    // Fail the first rename between durable discard and receipt indexing.
-    fs::create_dir(&proof).unwrap();
-    let reply = exchange(
-        &mut device,
-        ClientMessage::Event(merge.clone()).encode().unwrap(),
-    )
-    .await;
-    assert!(
-        matches!(
-            Control::decode(&reply),
-            Some(Control::Closing {
-                reason: commonfabric_core_abi::session::Closing::Restart,
-                ..
-            })
-        ),
-        "{:?}",
-        FrameMessage::decode_batch(&reply)
+    let first = invoke(&mut device, merge.clone()).await;
+    assert_merge(
+        result(&first),
+        &[None, None, None, Some(ReasonClass::Handler)],
     );
     server.stop().await;
     assert!(!record.exists());
-    fs::remove_dir(&proof).unwrap();
-
     let ingresses = {
         let store = Store::open(&database).unwrap();
-        let log = Branch::open(&store, actor, branch).unwrap();
-        let ingresses = log.events().iter().map(|e| e.ingress).collect::<Vec<_>>();
+        let ingresses = original_ingresses;
         let mut reader = store.reader().unwrap();
         reader
             .read(|s| {
                 let head = s.image_positions()?;
-                assert_eq!(head.batch, 8);
+                assert_eq!(head.batch, 10);
                 let batch = |n| read_batch(s, head.generation, n).unwrap().unwrap();
-                let removal = batch(5);
+                let removal = batch(head.batch - 4);
                 let [event] = removal.events.as_slice() else {
                     panic!()
                 };
-                assert_eq!(event.target, b"CF/admin/1");
-                assert!(event.evidence.as_ref().unwrap().ends_with(&removed));
+                assert_eq!(
+                    &event.target[32..],
+                    &(SpaceVerbId::Remove as u32).to_le_bytes()
+                );
                 assert!(event.outcome.applied());
-                assert!(batch(6).is_source_install());
-                for (n, name, applied) in [(7, "deliver", true), (8, "record", false)] {
+                assert!(batch(head.batch - 3).is_source_install());
+                for (n, name, applied) in [
+                    (head.batch - 2, "deliver", true),
+                    (head.batch - 1, "record", false),
+                ] {
                     let application = batch(n);
                     let [event] = application.events.as_slice() else {
                         panic!()
@@ -1306,11 +1304,6 @@ async fn mixed_merge(interrupt_replay: bool) {
         assert_eq!(space.instances(actor).unwrap().len(), 1);
         ingresses
     };
-    if interrupt_replay {
-        // Keep the store commit and the journal through the last step's
-        // prepare. Its verdict and the discard have not reached disk yet.
-        truncate_frames(&data.join("space.sqlite.space"), 2);
-    }
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
     let query = OutcomeQuery {
@@ -1322,13 +1315,11 @@ async fn mixed_merge(interrupt_replay: bool) {
     let answer = exchange(&mut owner, query.encode().unwrap()).await;
     let state = Settled::decode(&answer).unwrap().state;
     let retry = invoke(&mut owner, merge.clone()).await;
-    if interrupt_replay {
-        assert!(matches!(state, SettledState::NotRecorded { .. }));
-    } else {
+    {
         let SettledState::Found(receipt) = state else {
             panic!()
         };
-        assert!(proof.is_file());
+        assert!(!record.with_extension("provenance").exists());
         assert_eq!(retry.replies[0].kind, Outcome::Receipt(Box::new(receipt)));
     }
     assert_merge(
@@ -1353,7 +1344,7 @@ async fn mixed_merge(interrupt_replay: bool) {
     inbox.assert_items(&mut owner, None, &["delivered"]).await;
     server.stop().await;
     let space = core::SpaceInstance::open(Store::open(database).unwrap(), true).unwrap();
-    assert_eq!(space.history(actor).unwrap().len(), 9);
+    assert_eq!(space.history(actor).unwrap().len(), 11);
     assert_eq!(space.lineages(actor).unwrap()[0].revision, 2);
     assert!(space.branches(actor).unwrap().is_empty());
 }
@@ -1436,7 +1427,17 @@ async fn branch_application_replays_in_order_against_the_current_owner() {
         SettledState::NotRecorded { .. }
     ));
     assert_eq!(
-        result(&invoke(&mut reader, inbox.rebind(target, 7, principal(3))).await),
+        result(
+            &invoke(
+                &mut reader,
+                inbox.rebind(
+                    target,
+                    7,
+                    Value::Record([(1, principal(3)), (2, Value::Int(0))].into())
+                )
+            )
+            .await
+        ),
         &Value::Unit
     );
     inbox.assert_items(&mut reader, None, &[]).await;
@@ -1530,11 +1531,12 @@ export const Page = pattern((s: PatternState<{}>) => ({[UI]: <p>Hello</p>}));
 }
 
 #[tokio::test]
-async fn shipped_home_releases_offline_offers_and_spaces_only_to_the_bound_owner() {
+async fn sender_annotated_home_releases_offline_offers_and_spaces_only_to_the_bound_owner() {
     use commonfabric_core_compiler::PlanLock;
     use commonfabric_core_store::binding::Store;
 
     let source = include_str!("../../../../patterns-row/system/home-protocols/main.tsx");
+    let source=source.replace("const deliverOffer = handler<\n  { targetSpace: string; invitationId: string; note: string },","import type {AdmitsSender} from '@commonfabric/pattern-language';\nconst deliverOffer = handler<\n  AdmitsSender<{ targetSpace: string; invitationId: string; note: string }>,");
     let shipped = include_bytes!("../../../../patterns-row/system/home-protocols/root.lock");
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
@@ -1542,7 +1544,7 @@ async fn shipped_home_releases_offline_offers_and_spaces_only_to_the_bound_owner
     let (saved, options) = save(
         &mut owner,
         target,
-        source,
+        &source,
         Some(shipped.to_vec()),
         options(1, Condition::First),
     )
@@ -1965,4 +1967,600 @@ async fn t_conn_13_one_form() {
             })
         ));
     }
+}
+
+struct Binary(std::process::Child, SocketAddr);
+
+impl Drop for Binary {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Binary {
+    fn launch(data: &Path, mut settings: serde_json::Value) -> Self {
+        use std::{
+            io::{BufRead, BufReader},
+            process::{Command, Stdio},
+        };
+        let public = data.join("public");
+        fs::create_dir_all(&public).unwrap();
+        let seed = data.join("seed");
+        fs::write(&seed, [99; 32]).unwrap();
+        let file = data.join("server.json");
+        fs::write(
+            &file,
+            serde_json::json!({"listen":"127.0.0.1:0","static_dir":public,"data_dir":data})
+                .to_string(),
+        )
+        .unwrap();
+        settings["creators"] = serde_json::json!({(did(&id(1))):3});
+        settings["sender_role"] = true.into();
+        settings["invitation_lifetime_ms"] = 60000.into();
+        fs::write(data.join("creation.json"), settings.to_string()).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_commonfabric-row-server"))
+            .args(["--compile-mode", "in-process"])
+            .arg(file)
+            .env("CF_ROW_SIGNING_SEED_FILE", seed)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        let mut stream = BufReader::new(child.stderr.take().unwrap());
+        stream.read_line(&mut line).unwrap();
+        std::thread::spawn(move || std::io::copy(&mut stream, &mut std::io::stderr()));
+        let addr = line
+            .trim()
+            .strip_prefix("Compiled-row server listening on ")
+            .unwrap_or_else(|| panic!("{line}"))
+            .parse()
+            .unwrap();
+        Self(child, addr)
+    }
+    async fn socket(&self, n: u8) -> Socket {
+        let (socket, control) = open_at(self.1, n, vec![], None).await;
+        assert!(matches!(control, Control::Welcome { .. }));
+        socket
+    }
+}
+
+async fn lookup_address(s: &mut Socket, address: String) -> Resolved {
+    let request = Resolve {
+        request_id: 5,
+        address,
+    }
+    .encode()
+    .unwrap();
+    ResolvedMessage::decode(&exchange(s, request).await)
+        .unwrap()
+        .result
+}
+
+#[tokio::test]
+async fn binary_names_rows_sender_admission_and_delivery() {
+    use commonfabric_core_abi::resolve::Kind as ResolvedKind;
+    use commonfabric_core_address::{Address, Entity, parse_strict};
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Binary::launch(dir.path(), json!({"sender_rate":1,"clock_lead_ms":1000}));
+    let mut owner = server.socket(1).await;
+    let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    let app = Inbox::install(&mut owner, target).await;
+    assert_eq!(
+        app.description
+            .exports
+            .iter()
+            .find(|e| e.name == "deliver")
+            .unwrap()
+            .description
+            .as_deref(),
+        Some("Deliver an item.")
+    );
+    let address = |entity, tokens: Vec<String>| {
+        Address::new(
+            parse_strict(&format!("cf://{}", server.1))
+                .unwrap()
+                .authority()
+                .clone(),
+            Some(did(&target.0)),
+            Some(entity),
+            tokens,
+        )
+        .unwrap()
+        .to_string()
+    };
+    let named = Entity::Name("inbox".into());
+    let name = Value::text(&"inbox".into());
+    let bind = event(
+        target,
+        6,
+        SpaceVerbId::Name,
+        arguments(&[(1, name.clone()), (2, Value::Bytes(app.app.1.to_vec()))].into()).unwrap(),
+        None,
+    );
+    let first = invoke(&mut owner, bind.clone()).await;
+    assert_eq!(result(&first), &Value::Unit);
+    assert_eq!(first.replies, invoke(&mut owner, bind).await.replies);
+    assert!(
+        matches!(lookup_address(&mut owner,address(named.clone(),vec![])).await,Resolved::Found{entity,..} if entity==app.app.1)
+    );
+    assert_eq!(ids(&rows(&mut owner, target, 12, None).await).len(), 1);
+    let unname = event(
+        target,
+        7,
+        SpaceVerbId::Unname,
+        arguments(&[(1, name)].into()).unwrap(),
+        None,
+    );
+    assert_eq!(result(&invoke(&mut owner, unname).await), &Value::Unit);
+    assert_eq!(
+        lookup_address(&mut owner, address(named, vec![])).await,
+        Resolved::NotFound
+    );
+    for created in [1., now() as f64 + 120000.] {
+        let mut old = app.call(9, "deliver");
+        old.created_at_ms = created;
+        assert!(
+            matches!(&invoke(&mut owner,old).await.replies[0].kind,Outcome::Rejected{reason} if reason.class()==ReasonClass::Expired)
+        );
+    }
+    let accepted = invoke(&mut owner, app.call(9, "deliver")).await;
+    let Outcome::Receipt(receipt) = &accepted.replies[0].kind else {
+        panic!("{accepted:?}")
+    };
+    let Disposition::Committed { minted, .. } = &receipt.disposition else {
+        panic!("{receipt:?}")
+    };
+    let row = minted[0].id;
+    assert!(matches!(
+        lookup_address(&mut owner, address(Entity::Row(row), vec![])).await,
+        Resolved::Found {
+            kind: ResolvedKind::Row,
+            ..
+        }
+    ));
+    let field = lookup_address(&mut owner, address(Entity::Row(row), vec!["title".into()])).await;
+    assert!(
+        matches!(
+            field,
+            Resolved::Found {
+                kind: ResolvedKind::Field { .. },
+                ..
+            }
+        ),
+        "{field:?}"
+    );
+    let mut params = one(row);
+    params.drain(4..8);
+    let ServerMessage::First(f) = read(&mut owner, target, 13, params, None).await else {
+        panic!()
+    };
+    assert_eq!(ids(&f.rows), [row]);
+    commit(
+        &mut owner,
+        target,
+        10,
+        SpaceVerb::Grant(person(2), Role::Sender),
+    )
+    .await;
+    let mut sender = server.socket(2).await;
+    let me = rows(&mut sender, target, 1, None).await;
+    let send = app.call(11, "deliver");
+    assert_eq!(
+        result(&invoke(&mut sender, send.clone()).await),
+        &Value::Unit
+    );
+    // A pair can straddle the per-second quota boundary.
+    let mut limited = false;
+    for n in 12..=14 {
+        if matches!(
+            invoke(&mut sender, app.call(n, "deliver")).await.outcomes[0].kind,
+            Outcome::Busy { .. }
+        ) {
+            limited = true;
+            break;
+        }
+    }
+    assert!(limited);
+    assert_eq!(
+        result(&invoke(&mut owner, app.call(12, "deliver")).await),
+        &Value::Unit
+    );
+    let site = send.outcome_target().unwrap();
+    let query = OutcomeQuery {
+        request_id: 9,
+        space_id: target.0,
+        target: site,
+        client_event_id: [11; 32],
+    }
+    .encode()
+    .unwrap();
+    assert!(matches!(
+        Settled::decode(&exchange(&mut sender, query.clone()).await)
+            .unwrap()
+            .state,
+        SettledState::Found(_)
+    ));
+    drop(server);
+    let data = dir.path().join("spaces/data").join(hex::encode(target.0));
+    for file in fs::read_dir(&data).unwrap() {
+        let name = file.unwrap().file_name();
+        assert!(
+            matches!(
+                name.to_str().unwrap(),
+                "space.sqlite" | "space.sqlite-wal" | "space.sqlite-shm"
+            ),
+            "{name:?}"
+        );
+    }
+    let store = commonfabric_core_store::binding::Store::open(data.join("space.sqlite")).unwrap();
+    let entry = store
+        .members()
+        .me(PrincipalId(id(2)))
+        .unwrap()
+        .personal
+        .unwrap()
+        .id;
+    assert!(me.windows(16).any(|v| v == entry));
+    store.park().unwrap();
+    let server = Binary::launch(
+        dir.path(),
+        json!({"outcome_policies":{(hex::encode(site)):{"detail":{"grant":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}}}}),
+    );
+    let mut sender = server.socket(2).await;
+    assert_eq!(rows(&mut sender, target, 1, None).await, me);
+    let settled = Settled::decode(&exchange(&mut sender, query).await).unwrap();
+    assert!(matches!(
+        settled.state,
+        SettledState::Found(call::Outcome {
+            disposition: Disposition::Committed {
+                result: Shown::Withheld,
+                ..
+            },
+            ..
+        })
+    ));
+    let denied = invoke(&mut sender, app.call(13, "record")).await;
+    assert!(
+        matches!(&denied.replies[0].kind,Outcome::Rejected{reason} if reason.class()==ReasonClass::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn binary_gesture_binds_the_signed_session_and_consumes_the_nonce() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Binary::launch(dir.path(), json!({}));
+    let mut owner = server.socket(1).await;
+    let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    let app = Inbox::install(&mut owner, target).await;
+    let verb = app.export("deliver");
+    let plan = hex::encode(app.description.plan_hash.0);
+    let template = hex::encode([9; 32]);
+    drop(server);
+    let server = Binary::launch(
+        dir.path(),
+        json!({"reviewed_actions":[{"plan":plan,"verb":verb,"template":template,"action":"confirm","purpose":"delivery","inputs":{}}]}),
+    );
+    let mut owner = server.socket(1).await;
+    let mut request = review(target.0, SpaceVerbId::Grant);
+    request[6..10].copy_from_slice(&96u32.to_le_bytes());
+    request[10..14].copy_from_slice(&4u32.to_le_bytes());
+    request[65..69].copy_from_slice(&verb.to_le_bytes());
+    request.extend([4, 32, 0, 0, 0]);
+    request.extend(app.app.1);
+    let challenge = Nonce::decode(&exchange(&mut owner, request).await).unwrap();
+    let instance = hex::encode(app.app.1);
+    let payload=json!({"plan_hash":plan,"template_hash":template,"action_node":"confirm","instance":instance,"owning_row":instance,"positions":{"space":1},"disclosed_digest":hex::encode(content_hash(b"[]")),"user_inputs":{},"nonce":hex::encode(challenge.nonce),"gesture_time":now()}).to_string();
+    let proof = |signer| {
+        let signature = key(signer)
+            .try_sign(format!("cf-gesture\n{payload}").as_bytes())
+            .unwrap()
+            .to_vec();
+        serde_json::to_vec(&json!({"signature":signature,"payload":payload})).unwrap()
+    };
+    for (n, signer) in [(4, None), (5, Some(2)), (6, Some(1)), (7, Some(1))] {
+        let mut m = app.call(n, "deliver");
+        m.evidence = signer.map(proof);
+        let response = invoke(&mut owner, m).await;
+        if n == 6 {
+            assert_eq!(result(&response), &Value::Unit)
+        } else {
+            assert!(
+                matches!(&response.outcomes[0].kind,Outcome::Refused{reason} if reason.class()==ReasonClass::Evidence),
+                "{response:?}"
+            )
+        }
+    }
+}
+
+#[tokio::test]
+async fn binary_t_share_5_preview_and_redeem_retain_only_the_digest() {
+    use commonfabric_core_store::{
+        binding::Store,
+        invitations::digest,
+        log::{read_batch, rebuild_at_batch},
+    };
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let settings = json!({"invitation_by_secret":true,"preview_rate":1});
+    let server = Binary::launch(dir.path(), settings.clone());
+    let mut owner = server.socket(1).await;
+    let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    let secret = [88; 32];
+    let invitation = [12; 16];
+    let gift = SpaceVerb::Invite(core::Invite {
+        id: invitation,
+        role: Role::Reader,
+        addressee: None,
+        secret: Some(&secret),
+        max_uses: 3,
+        expires_at_ms: now() as i64 + 50000,
+        note: "Join",
+    });
+    let challenge = nonce(&mut owner, target.0, gift.id()).await;
+    let proof = evidence(1, target.0, gift.id(), &gift.arguments(), challenge);
+    let issue = event(
+        target,
+        10,
+        gift.id(),
+        invitation_arguments(gift).unwrap(),
+        Some(proof),
+    );
+    assert_eq!(result(&invoke(&mut owner, issue).await), &Value::Unit);
+    let mut guest = server.socket(2).await;
+    let mut params = 2u32.to_le_bytes().to_vec();
+    for bytes in [&invitation[..], &secret[..]] {
+        params.push(5);
+        params.extend((bytes.len() as u32).to_le_bytes());
+        params.extend(bytes);
+    }
+    assert!(matches!(
+        read(&mut guest, target, 5, params.clone(), None).await,
+        ServerMessage::First(_)
+    ));
+    let mut limited = false;
+    for _ in 0..3 {
+        if matches!(
+            read(&mut guest, target, 5, params.clone(), None).await,
+            ServerMessage::Refusal(RefusalMessage {
+                reason: Refusal::Busy { .. },
+                ..
+            })
+        ) {
+            limited = true;
+            break;
+        }
+    }
+    assert!(limited);
+    let redeem = |bytes: &[u8]| {
+        event(
+            target,
+            11,
+            SpaceVerbId::Redeem,
+            invitation_arguments(SpaceVerb::Redeem(invitation, Some(bytes))).unwrap(),
+            None,
+        )
+    };
+    let original = redeem(&secret);
+    let committed = invoke(&mut guest, original.clone()).await;
+    assert!(matches!(result(&committed), Value::Record(_)));
+    drop(server);
+    let database = dir
+        .path()
+        .join("spaces/data")
+        .join(hex::encode(target.0))
+        .join("space.sqlite");
+    let store = Store::open(&database).unwrap();
+    let logged = digest(target.0, invitation, &secret);
+    store
+        .reader()
+        .unwrap()
+        .read(|snapshot| {
+            let head = snapshot.image_positions()?;
+            for n in 1..=head.batch {
+                let record = read_batch(snapshot, head.generation, n)?.unwrap();
+                for event in record.events {
+                    assert!(
+                        event
+                            .arguments
+                            .iter()
+                            .all(|a| !a.value.windows(32).any(|w| w == secret))
+                    );
+                    if n == head.batch {
+                        assert_eq!(event.arguments[0].value, logged)
+                    }
+                }
+            }
+            rebuild_at_batch(snapshot, head.generation, 0, &[])?;
+            Ok(())
+        })
+        .unwrap();
+    store.park().unwrap();
+    assert!(!fs::read(database).unwrap().windows(32).any(|w| w == secret));
+    let server = Binary::launch(dir.path(), settings);
+    let mut guest = server.socket(2).await;
+    assert_eq!(
+        result(&invoke(&mut guest, original).await),
+        result(&committed)
+    );
+    let mut stranger = server.socket(3).await;
+    let miss = invoke(&mut stranger, redeem(&logged)).await;
+    assert!(
+        matches!(
+            miss.outcomes[0].kind,
+            Outcome::Refused { .. } | Outcome::Rejected { .. }
+        ),
+        "{miss:?}"
+    );
+    drop(server);
+    let server = Binary::launch(dir.path(), json!({}));
+    let mut stranger = server.socket(3).await;
+    let disabled = invoke(&mut stranger, redeem(&secret)).await;
+    assert_eq!(disabled.outcomes, miss.outcomes);
+    let mut malformed = review(target.0, SpaceVerbId::Grant);
+    malformed.pop();
+    let closing = exchange(&mut stranger, malformed).await;
+    assert_eq!(closing[5], 19);
+    assert_eq!(closing.last(), Some(&4));
+}
+
+#[tokio::test]
+async fn binary_source_and_previous_verb_without_live_demand() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Binary::launch(dir.path(), serde_json::json!({}));
+    let mut owner = server.socket(1).await;
+    let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    let (initial, _) = save(
+        &mut owner,
+        target,
+        INBOX,
+        None,
+        options(1, Condition::First),
+    )
+    .await;
+    let SaveResult::Accepted {
+        lock, plan_hash, ..
+    } = initial
+    else {
+        panic!("{initial:?}")
+    };
+    let request = SourceMessage::FetchSource {
+        request_id: 9,
+        space: target.0.to_vec(),
+        plan_hash,
+    }
+    .encode()
+    .unwrap();
+    let (
+        SourceMessage::SourceReply {
+            result: commonfabric_core_abi::source::SourceResult::Found { bundle, .. },
+            ..
+        },
+        reply,
+    ) = SourceMessage::decode_with(&exchange(&mut owner, request).await).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(reply.revision, Some(1));
+    assert_eq!(bundle.modules["main.tsx"], INBOX);
+    let installed =
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let app = Inbox::bind(&mut owner, target, &installed).await;
+    let stale = app.call(7, "deliver");
+    let changed = INBOX.replace("delivered", "updated");
+    let (result2, _) = save(
+        &mut owner,
+        target,
+        &changed,
+        Some(lock),
+        options(5, Condition::ExpectedRevision(1)),
+    )
+    .await;
+    assert!(
+        matches!(result2,SaveResult::Accepted{plan_hash:new,..} if new!=plan_hash),
+        "{result2:?}"
+    );
+    assert_eq!(result(&invoke(&mut owner, stale).await), &Value::Unit);
+    app.assert_items(&mut owner, None, &["updated"]).await;
+    let undo = event(target, 8, SpaceVerbId::Undo, one([7; 32]), None);
+    let undone = invoke(&mut owner, undo.clone()).await;
+    assert!(
+        matches!(result(&undone),Value::Record(fields) if matches!(&fields[&2],Value::Array(restored) if !restored.is_empty()) && fields[&3]==Value::Array(vec![]))
+    );
+    assert_eq!(undone.replies, invoke(&mut owner, undo).await.replies);
+    let remove = event(target, 9, SpaceVerbId::Remove, one(app.app.1), None);
+    assert_eq!(result(&invoke(&mut owner, remove).await), &Value::Unit);
+    let forget = event(
+        target,
+        10,
+        SpaceVerbId::Forget,
+        one(hex::decode(installed.lineage).unwrap()),
+        None,
+    );
+    assert_eq!(
+        result(&invoke(&mut owner, forget.clone()).await),
+        &Value::Unit
+    );
+    drop(server);
+    let server = Binary::launch(dir.path(), serde_json::json!({}));
+    let mut owner = server.socket(1).await;
+    assert_eq!(result(&invoke(&mut owner, forget).await), &Value::Unit);
+    let request = SourceMessage::FetchSource {
+        request_id: 11,
+        space: target.0.to_vec(),
+        plan_hash,
+    }
+    .encode()
+    .unwrap();
+    assert!(matches!(
+        SourceMessage::decode(&exchange(&mut owner, request).await),
+        Some(SourceMessage::SourceReply {
+            result: commonfabric_core_abi::source::SourceResult::Refused,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn binary_outcome_lookup_reclaims_expired_retries_and_preserves_recent_ones() {
+    use commonfabric_core_store::{binding::Store, events::EventTarget};
+    let dir = tempfile::tempdir().unwrap();
+    let server = Binary::launch(dir.path(), serde_json::json!({}));
+    let mut owner = server.socket(1).await;
+    let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    drop(server);
+    // Seed both sides of the production retention horizon without sleeping
+    // for the full retry window or replacing the binary's clock.
+    let database = dir
+        .path()
+        .join("spaces/data")
+        .join(hex::encode(target.0))
+        .join("space.sqlite");
+    let actor = PrincipalId(id(1));
+    let verb = SpaceVerbId::Unname;
+    let site = EventTarget {
+        instance: target.1,
+        handler: verb as u32,
+        owning_row: None,
+    };
+    let mut core = core::SpaceInstance::open(Store::open(&database).unwrap(), true).unwrap();
+    let ancient = now() as i64 - 2 * 86_400_000;
+    for (n, time) in [(1, ancient), (2, now() as i64)] {
+        core.set_call(Some(core::Call {
+            instance: target.1,
+            key: vec![n; 32],
+            digest: [7; 32],
+            created: time,
+            provenance: None,
+        }));
+        core.refuse(actor, verb, ReasonClass::Guard, time).unwrap();
+        assert!(
+            core.store()
+                .space_receipt(actor, site, &[n; 32])
+                .unwrap()
+                .is_some()
+        );
+    }
+    core.into_store().unwrap().park().unwrap();
+    let server = Binary::launch(dir.path(), serde_json::json!({}));
+    let mut owner = server.socket(1).await;
+    let query = |n| {
+        OutcomeQuery {
+            request_id: 9,
+            space_id: target.0,
+            target: content_hash(&site.encode()),
+            client_event_id: [n; 32],
+        }
+        .encode()
+        .unwrap()
+    };
+    let old = Settled::decode(&exchange(&mut owner, query(1)).await).unwrap();
+    assert!(
+        matches!(old.state,SettledState::NotRecorded{trimmed_before_ms} if trimmed_before_ms>ancient),
+        "{old:?}"
+    );
+    let current = Settled::decode(&exchange(&mut owner, query(2)).await).unwrap();
+    assert!(matches!(current.state, SettledState::Found(_)));
 }

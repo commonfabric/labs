@@ -320,11 +320,14 @@ fn compact(schedule: &mut ParkSchedule) {
 mod application;
 mod create;
 mod engine;
+mod gesture;
 mod receipts;
 mod review;
+pub use gesture::Surface;
 mod routing;
 mod views;
 
+pub(crate) mod restore;
 pub use create::{CreationPolicy, Directory};
 pub(crate) use routing::{DeliveryQueue, Peer};
 mod admin;

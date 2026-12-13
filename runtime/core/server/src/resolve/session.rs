@@ -37,12 +37,16 @@ impl SessionIds {
     /// Provisional owners are validated against predecessor receipts by the
     /// executor. A literal identifier always needs a prior delivery.
     pub fn permits(&self, event: &EventMessage) -> bool {
+        self.permits_arguments(event, false)
+    }
+
+    fn permits_arguments(&self, event: &EventMessage, installed: bool) -> bool {
         let Ok(space) = Identifier::try_from(event.space.as_slice()) else {
             return false;
         };
         let known =
             |bytes: &[u8]| Identifier::try_from(bytes).is_ok_and(|id| self.contains(space, id));
-        if !known(&event.instance)
+        if (!installed && !known(&event.instance))
             || event
                 .owning_row
                 .as_deref()
@@ -95,8 +99,20 @@ impl Resolver<'_> {
         ids: &SessionIds,
         event: &EventMessage,
     ) -> Result<Datum, ReasonClass> {
+        self.checked_arguments(store, ids, event, false)
+    }
+    pub(crate) fn checked_arguments(
+        &self,
+        store: &Store,
+        ids: &SessionIds,
+        event: &EventMessage,
+        installed: bool,
+    ) -> Result<Datum, ReasonClass> {
         use ReasonClass::{Invalid, NotFound, Unavailable};
-        if self.access(store).is_none() || event.space != self.space || !ids.permits(event) {
+        if self.access(store).is_none()
+            || event.space != self.space
+            || !ids.permits_arguments(event, installed)
+        {
             return Err(NotFound);
         }
         let id = Id::from_bytes(event.instance.as_slice().try_into().map_err(|_| Invalid)?);

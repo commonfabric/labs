@@ -119,7 +119,7 @@ async fn window(socket: &mut Socket) -> ServerMessage {
 }
 
 #[tokio::test]
-async fn t_label_31_source_requires_live_plan_delivery_and_adds_zero_cold_bytes() {
+async fn t_label_31_owner_can_fetch_saved_source_without_adding_cold_bytes() {
     timeout(LIMIT, source_visibility()).await.unwrap();
 }
 
@@ -216,7 +216,7 @@ async fn source_visibility() {
     assert!(matches!(
         exchange(&mut a, fetch(1, child_hash)).await,
         SourceMessage::SourceReply {
-            result: SourceResult::Refused,
+            result: SourceResult::Found { .. },
             ..
         }
     ));
@@ -1066,9 +1066,27 @@ async fn click(session: &mut Socket, first: FirstMessage, survey: Survey) {
     assert!(delivered.starts_with(b"CRAB\x01\0"), "{delivered:?}");
 }
 
+fn encode_source(request: &SourceMessage) -> Vec<u8> {
+    use commonfabric_core_abi::administration::{Condition, Options};
+    if let SourceMessage::SavePattern { lock_mode, .. } = request {
+        let condition = if matches!(lock_mode, crab::LockMode::Check) {
+            Condition::ExpectedRevision(1)
+        } else {
+            Condition::First
+        };
+        return request
+            .encode_with(&Options {
+                condition: Some(condition),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    request.encode().unwrap()
+}
+
 async fn exchange(socket: &mut Socket, request: SourceMessage) -> SourceMessage {
     socket
-        .send(Message::Binary(request.encode().unwrap().into()))
+        .send(Message::Binary(encode_source(&request).into()))
         .await
         .unwrap();
     let Message::Binary(bytes) = socket.next().await.unwrap().unwrap() else {
@@ -1105,7 +1123,7 @@ fn normalize_first(mut first: FirstMessage, space: u8, hash: PlanHash) -> Vec<u8
 }
 
 #[tokio::test]
-async fn t_client_22_websocket_fetch_is_scoped_to_live_demand_and_shares_view_sequence() {
+async fn t_client_22_owner_fetch_survives_unsubscribe_and_shares_view_sequence() {
     timeout(LIMIT, async {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -1231,7 +1249,7 @@ async fn t_client_22_websocket_fetch_is_scoped_to_live_demand_and_shares_view_se
         assert!(matches!(window(&mut viewer).await, ServerMessage::Frame(frame) if frame.seq == 4));
         assert_eq!(
             exchange(&mut viewer, fetch(2)).await,
-            reply(5, SourceResult::Refused)
+            reply(5, SourceResult::NoSource)
         );
         let mut other = authenticate(addr, 1, 2).await;
         assert_eq!(
@@ -1247,10 +1265,14 @@ async fn t_client_22_websocket_fetch_is_scoped_to_live_demand_and_shares_view_se
             ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: 1 }),
         )
         .await;
-        assert_eq!(
+        assert!(matches!(
             exchange(&mut viewer, fetch(1)).await,
-            reply(6, SourceResult::Refused)
-        );
+            SourceMessage::SourceReply {
+                seq: 6,
+                result: SourceResult::FoundWithHistory { .. },
+                ..
+            }
+        ));
         stop.send(()).unwrap();
         task.await.unwrap().unwrap();
     })
@@ -1351,7 +1373,7 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
     assert_eq!(compiler_version, env!("CARGO_PKG_VERSION"));
     let request = save(24, text, None);
     owner
-        .send(Message::Binary(request.encode().unwrap().into()))
+        .send(Message::Binary(encode_source(&request).into()))
         .await
         .unwrap();
     send(
@@ -2657,7 +2679,7 @@ async fn a_browser_event_requires_the_version_that_supplied_its_handler() {
 }
 
 #[tokio::test]
-async fn stale_event_returns_plan_changed_on_the_same_root_after_save() {
+async fn earlier_plan_with_unchanged_arguments_runs_once_on_the_upgraded_root() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool(CompileMode::InProcess);
     let server = RootServer::open(dir.path(), &pool).await;
@@ -2673,10 +2695,14 @@ async fn stale_event_returns_plan_changed_on_the_same_root_after_save() {
         socket.instance,
         bootstrap(server.addr, "", Some(upgraded)).await
     );
-    for _ in 0..2 {
-        send_event(&mut socket, 1, original, b"stale").await;
-        assert_eq!(outcome(&mut socket, b"stale").await, Outcome::PlanChanged);
-    }
+    send_event(&mut socket, 1, PlanHash([0; 32]), b"unknown").await;
+    assert_eq!(outcome(&mut socket, b"unknown").await, Outcome::PlanChanged);
+    // FixtureEmitter changes a constant, leaving the verb contract intact.
+    send_event(&mut socket, 1, original, b"stale").await;
+    let first = outcome(&mut socket, b"stale").await;
+    assert!(matches!(first, Outcome::Committed { .. }));
+    send_event(&mut socket, 1, original, b"stale").await;
+    assert_eq!(outcome(&mut socket, b"stale").await, first);
     let instance = socket.instance;
     let (mut socket, first) = subscription(
         socket,
@@ -2710,7 +2736,7 @@ async fn stale_event_returns_plan_changed_on_the_same_root_after_save() {
         .unwrap()
         .read(|s| s.scan_relation(key))
         .unwrap();
-    assert_eq!(rows.len(), 1, "only the rebased event should create a row");
+    assert_eq!(rows.len(), 2, "each distinct event should create one row");
 }
 
 #[tokio::test]

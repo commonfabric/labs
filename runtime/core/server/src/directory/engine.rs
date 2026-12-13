@@ -134,6 +134,12 @@ impl Live {
             };
             let queue = config.queue(true)?;
             let mut core = ExecSpaceCore::new(assets, principals, seed);
+            for (target, ceiling) in &policy.outcome_policies {
+                core.set_outcome_policy(
+                    crate::auth::decode_hex(target).ok_or("Invalid outcome target")?,
+                    *ceiling,
+                );
+            }
             core.route_roots(id, Default::default(), Default::default());
             let running =
                 Running::from_store(store, &config, &mut core, &queue, Some(self.generation))?;
@@ -207,6 +213,9 @@ impl Live {
                 }
                 while let Ok(wake) = client.output.try_recv() {
                     if let Some(bytes) = client.session.next_write(Some(wake)) {
+                        if let Ok(message) = crate::protocol::ServerMessage::decode(&bytes) {
+                            peer.ids.lock().unwrap().delivery(id, &message);
+                        }
                         if matches!(
                             crate::protocol::ServerMessage::decode(&bytes),
                             Ok(crate::protocol::ServerMessage::Refusal(_))

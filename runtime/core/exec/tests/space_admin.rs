@@ -75,9 +75,6 @@ impl Fixture {
         )
         .unwrap()
     }
-    fn journal(&self) -> PathBuf {
-        self.0.join("space.space")
-    }
     fn bytes(&self) -> BTreeMap<PathBuf, [u8; 32]> {
         fs::read_dir(&self.0)
             .unwrap()
@@ -472,6 +469,10 @@ fn conditional_saves_detect_handler_and_comment_edits_in_either_order() {
                 ),
                 Err(AdminError::Save(SaveRefusal::Condition { .. }))
             ));
+            // Finish the preceding saves' asynchronous checkpoints before
+            // comparing the main file and WAL across the rejected claim.
+            s.into_store().unwrap().park().unwrap();
+            let mut s = f.open();
             let before = f.bytes();
             let claim = SaveRequest {
                 expected_plan_hash: Some(PlanHash([0; 32])),
@@ -497,13 +498,7 @@ fn retry_after_lost_response_reopens_the_original_receipt_even_after_another_edi
     let req = request(&[1; 16], SaveCondition::Absent);
     let receipt = save(&mut s, session(OWNER), req, &plan(), "first").unwrap();
     drop(s);
-    // Interrupt publication just after the installing batch synced.
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .open(f.journal())
-        .unwrap();
-    file.set_len(file.metadata().unwrap().len() - 1).unwrap();
-    drop(file);
+    assert!(!f.0.join("space.space").exists());
     let mut s = f.open();
     assert_eq!(s.lineages(OWNER).unwrap()[0].revision, 1);
     install(&mut s, 2, &plan(), "second");
@@ -532,7 +527,11 @@ fn checks_return_schema_work_and_refusals_without_changing_durable_state() {
         check: true,
         ..request(&[2; 16], SaveCondition::Revision(1))
     };
-    let before = f.bytes();
+    let before = (
+        s.history(OWNER).unwrap(),
+        s.lineages(OWNER).unwrap(),
+        s.store().authority_records().unwrap(),
+    );
     for (p, added, refused) in [
         (extended(true), true, false),
         (extended(false), true, true),
@@ -578,7 +577,14 @@ fn checks_return_schema_work_and_refusals_without_changing_durable_state() {
         },
         || panic!(),
     ));
-    assert_eq!(before, f.bytes());
+    assert_eq!(
+        before,
+        (
+            s.history(OWNER).unwrap(),
+            s.lineages(OWNER).unwrap(),
+            s.store().authority_records().unwrap()
+        )
+    );
     assert_eq!(s.saved_receipt(OWNER, req.client_event_id).unwrap(), None);
 }
 
@@ -612,7 +618,13 @@ fn unused_source_and_recompilation_belong_to_the_lineage_in_one_space() {
     fork.header.lineage = LineageId([12; 32]);
     assert_eq!(install(&mut s, 3, &fork, "fork").revision, 1);
     assert_eq!(s.lineages(OWNER).unwrap().len(), 2);
-    assert_eq!(second.source(OWNER, LINEAGE).unwrap().0, original);
+    assert_eq!(
+        second.source(OWNER, LINEAGE).unwrap().0,
+        Saved {
+            position: 1,
+            ..original
+        }
+    );
 }
 
 fn binding(n: i64) -> Binding {
@@ -658,7 +670,7 @@ fn creators_and_owners_control_instances_and_only_the_genesis_lineage_gets_one_r
         .unwrap();
     let id = instance.instance_id;
     assert_eq!(instance.created_by, WRITER);
-    assert_eq!(instance.created_at_position, 2);
+    assert_eq!(instance.created_at_position, 5);
     assert_eq!(instance.owning_row, None);
     assert!(matches!(
         s.forget(owner, LINEAGE, 101),
@@ -778,7 +790,7 @@ fn populated(f: &Fixture) -> SpaceInstance {
         };
         sequencer
             .submit(
-                vec![event(n, WRITER)],
+                vec![event(n * 100, WRITER)],
                 &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
                     use commonfabric_core_store::schema::outcome::{Outcome, Positions, Shown};
                     let mut overlay = edit(n as i64);
@@ -825,32 +837,32 @@ fn recovery_requires_a_direct_owner_and_a_fresh_gesture_for_that_batch() {
         acts_for: true,
         ..owner
     };
-    let branch = s.branch(agent, 3).unwrap();
+    let branch = s.branch(agent, 5).unwrap();
     s.discard_branch(agent, branch).unwrap();
     let arguments = [
-        1, 0, 0, 0, 1, 0, 0, 0, 5, 8, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 1, 0, 0, 0, 5, 8, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0,
     ];
-    assert_eq!(recovery_digest(3), content_hash(&arguments));
+    assert_eq!(recovery_digest(5), content_hash(&arguments));
     let proof = signed(
-        review(&mut s, OWNER, SpaceVerbId::Recover, recovery_digest(3)),
+        review(&mut s, OWNER, SpaceVerbId::Recover, recovery_digest(5)),
         OWNER,
     );
-    policy(s.recover(&Crypto, session(WRITER), 3, Some(&proof), 110));
+    policy(s.recover(&Crypto, session(WRITER), 5, Some(&proof), 110));
     assert!(matches!(
-        s.recover(&Crypto, agent, 3, Some(&proof), 110),
+        s.recover(&Crypto, agent, 5, Some(&proof), 110),
         Err(AdminError::Refused(ReasonClass::Evidence))
     ));
     assert!(matches!(
-        s.recover(&Crypto, owner, 3, None, 110),
+        s.recover(&Crypto, owner, 5, None, 110),
         Err(AdminError::Refused(ReasonClass::Evidence))
     ));
-    assert!(s.recover(&Crypto, owner, 4, Some(&proof), 110).is_err());
-    assert_eq!(s.history(OWNER).unwrap().len(), 4);
-    let report = s.recover(&Crypto, owner, 3, Some(&proof), 110).unwrap();
-    assert_eq!((report.batch, report.restored), (5, 1));
+    assert!(s.recover(&Crypto, owner, 6, Some(&proof), 110).is_err());
+    assert_eq!(s.history(OWNER).unwrap().len(), 8);
+    let report = s.recover(&Crypto, owner, 5, Some(&proof), 110).unwrap();
+    assert_eq!((report.batch, report.restored), (9, 1));
     drop(s);
     let mut s = f.open();
-    assert!(s.recover(&Crypto, owner, 3, Some(&proof), 110).is_err());
+    assert!(s.recover(&Crypto, owner, 5, Some(&proof), 110).is_err());
     assert_eq!(main_value(&s.into_store().unwrap()), Value::Int(10));
 }
 
@@ -862,16 +874,16 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
     let writer = session(WRITER);
     let history = s.history(OWNER).unwrap();
     assert_eq!(
-        history[2],
+        history[4],
         HistoryView {
-            position: 3,
+            position: 5,
             time_ms: 110
         }
     );
     policy(s.history(READER));
     policy(s.branches(READER));
     policy(s.branch(writer, 3));
-    let id = s.branch(owner, 3).unwrap();
+    let id = s.branch(owner, 5).unwrap();
     let clearance = Clearance::new(&make_principal(10, &[]), &[], Default::default());
     let read = |s: &SpaceInstance| {
         s.branch_row(READER, id, &clearance, REL, &[10; 32])
@@ -915,13 +927,13 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
         s.branches(OWNER).unwrap(),
         [BranchView {
             branch_id: id,
-            base_batch: 3,
+            base_batch: 5,
             created_by: OWNER,
             event_count: 2,
             recorded_effects_count: 1
         }]
     );
-    assert_eq!(s.history(OWNER).unwrap(), history);
+    assert_eq!(s.history(OWNER).unwrap()[..history.len()], history);
     assert_eq!(s.source(OWNER, LINEAGE).unwrap().0.revision, 1);
     policy(s.discard_branch(writer, id));
     policy(s.merge_branch(writer, id, 111, |_| panic!()));
@@ -1052,10 +1064,10 @@ fn undo_targets_the_senders_event_and_history_starts_at_the_retained_floor() {
     grant(&mut s, OTHER, Role::Writer);
     policy(s.undo(session(OTHER), WRITER, &[20; 16], 120));
     let report = s.undo(session(WRITER), WRITER, &[20; 16], 120).unwrap();
-    assert_eq!(report.batch, 5);
+    assert_eq!(report.batch, 8);
     let mut store = s.into_store().unwrap();
     assert_eq!(main_value(&store), Value::Int(10));
-    while commonfabric_core_store::log::trim_batch_log(&mut store, 4).unwrap() < 4 {}
+    while commonfabric_core_store::log::trim_batch_log(&mut store, 7).unwrap() < 7 {}
     let mut s = SpaceInstance::open(store, false).unwrap();
     assert_eq!(
         s.history(OWNER)
@@ -1063,7 +1075,7 @@ fn undo_targets_the_senders_event_and_history_starts_at_the_retained_floor() {
             .iter()
             .map(|r| r.position)
             .collect::<Vec<_>>(),
-        [4, 5]
+        [7, 8]
     );
     assert!(s.branch(session(OWNER), 3).is_err());
     assert!(matches!(

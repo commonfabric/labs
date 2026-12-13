@@ -2,7 +2,7 @@
 
 #![cfg(all(feature = "server", not(target_arch = "wasm32")))]
 
-use std::{fs, io::Write, path::PathBuf};
+use std::{fs, path::PathBuf};
 
 use commonfabric_core_exec::space_instance::{
     ChangeCause, Genesis, Me, Member, PrincipalId, Review, ReviewError, ReviewEvidence,
@@ -12,7 +12,7 @@ use commonfabric_core_exec::space_instance::{
     SpaceVerb::{self, *},
     SpaceVerbId,
     Subject::{Everyone, Principal},
-    admits_message, journal_path, not_found, role, space_review_signing_bytes,
+    admits_message, not_found, role, space_review_signing_bytes,
 };
 use commonfabric_core_ir::{bundle::content_hash, plan::LineageId};
 use commonfabric_core_kernel::trusted::{Evidence as TemplateEvidence, SessionCrypto, Values};
@@ -206,11 +206,13 @@ fn t_space_3_leave_keeps_everyone_and_views_observe_authority() {
         s.me(A),
         Ok(Me {
             role: Owner,
+            entry_id: s.store().members().me(A).unwrap().personal.map(|e| e.id),
             from_own_entry: true
         })
     );
     committed(reviewed(&mut s, A, 1, Grant(Principal(B), Sender)));
     assert_eq!(s.me(B).unwrap().role, Sender);
+    let birth = s.me(B).unwrap().entry_id.unwrap();
     assert_eq!(s.space(B), Err(Policy));
     assert_eq!(s.members(B), Err(Policy));
     assert_eq!(s.changes(B), Err(Policy));
@@ -225,10 +227,12 @@ fn t_space_3_leave_keeps_everyone_and_views_observe_authority() {
         s.me(B),
         Ok(Me {
             role: Writer,
+            entry_id: Some(birth),
             from_own_entry: false
         })
     );
-    assert_eq!(s.me(C), s.me(B));
+    assert_eq!(s.me(C).unwrap().role, Writer);
+    assert_eq!(s.me(C).unwrap().entry_id, None);
     refused(reviewed(&mut s, A, 5, Grant(Everyone, Owner)), Guard);
     refused(call(&mut s, B, 6, Revoke(Everyone), None), Policy);
     let left = call(&mut s, B, 7, Leave, None);
@@ -257,7 +261,7 @@ fn t_space_3_leave_keeps_everyone_and_views_observe_authority() {
     let last = changes[4];
     assert_eq!(
         (last.at, last.cause, last.by, last.subject),
-        (5, ChangeCause::Leave, B, Principal(B))
+        (5, ChangeCause::Leave, Some(B), Principal(B))
     );
     assert_eq!(
         (last.before, last.after, last.surface, last.evidence_digest),
@@ -386,7 +390,7 @@ fn t_space_7_binds_review_to_the_arguments_and_retries_to_the_actor_and_target()
     let record = changes[1];
     assert_eq!(
         (record.at, record.by, record.subject, record.cause),
-        (2, A, Principal(B), ChangeCause::Grant)
+        (2, Some(A), Principal(B), ChangeCause::Grant)
     );
     assert_eq!(
         (record.before, record.after, record.surface),
@@ -431,48 +435,21 @@ fn t_space_8_restore_keeps_the_live_relation_history_and_consumed_nonce() {
             Some(ReviewSurface::Shell)
         )
     );
-    let mut store = s.into_store().unwrap();
-    use commonfabric_core_store::{
-        log::EventOutcome,
-        sequencer::{BatchLimits, BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer},
-    };
-    let event = QueuedEvent {
-        ingress: 1,
-        principal: A.0,
-        target: vec![1],
-        retry_key: None,
-        plan_hash: [1; 32],
-        arguments: vec![],
-        evidence: None,
-        admitted_at_ms: 110,
-        random_seed: [3; 32],
-    };
-    let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
-    seq.submit(
-        vec![event],
-        &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
-            Ok(EventOverlay::new(EventOutcome::Accepted(vec![])))
-        },
-        BatchOptions::default(),
-    )
-    .unwrap();
-    assert_eq!(seq.durable().batch, 1);
-    store
-        .reader()
-        .unwrap()
-        .read(|snapshot| commonfabric_core_store::log::rebuild_at_batch(snapshot, 0, 0, &[]))
-        .unwrap();
+    let store = s.into_store().unwrap();
+    let records = store.authority_records().unwrap();
     let s = SpaceInstance::open(store, false).unwrap();
     assert_eq!(s.members(A).unwrap(), members);
     assert_eq!(s.changes(A).unwrap(), history);
     s.into_store().unwrap().park().unwrap();
     fs::copy(backup, path).unwrap();
-    let mut s = dir.open();
+    let mut store = dir.store();
+    store.restore_authority(&records).unwrap();
+    let mut s = SpaceInstance::open(store, false).unwrap();
     assert_eq!(s.members(A).unwrap(), members);
     assert_eq!(s.changes(A).unwrap(), history);
     assert_eq!(s.role(B), None);
     assert_eq!(s.role(C), Some(Reader));
-    assert_eq!(call(&mut s, A, 3, revoke, Some(&evidence)), receipt);
+    refused(call(&mut s, A, 3, revoke, Some(&evidence)), Evidence);
     refused(call(&mut s, A, 4, revoke, Some(&evidence)), Evidence);
 }
 
@@ -649,32 +626,17 @@ fn t_space_12_rejects_each_invalid_review_before_and_after_reopening() {
 }
 
 #[test]
-fn restart_repairs_a_commit_between_journal_sync_and_member_projection() {
+fn restart_keeps_the_receipt_and_member_in_one_file() {
     let dir = Fixture::new();
-    let path = dir.0.join("space");
-    let members = dir.0.join("space.members");
-    let s = dir.create(ID, false);
-    let store = s.into_store().unwrap();
-    let log = journal_path(&store);
-    store.park().unwrap();
-    let before = fs::read(&path).unwrap();
-    let prior_members = fs::read(&members).unwrap();
-    let mut s = dir.open();
+    let mut s = dir.create(ID, false);
     let grant = Grant(Principal(B), Writer);
     let proof = signed(review(&mut s, A, grant.id(), grant.args_digest()), A);
     let result = call(&mut s, A, 1, grant, Some(&proof));
     committed(result.clone());
     s.into_store().unwrap().park().unwrap();
 
-    // Reproduce the two files before projection and a torn next append.
-    fs::write(path, before).unwrap();
-    fs::write(members, prior_members).unwrap();
-    fs::OpenOptions::new()
-        .append(true)
-        .open(log)
-        .unwrap()
-        .write_all(&[1, 2, 3])
-        .unwrap();
+    assert!(!dir.0.join("space.members").exists());
+    assert!(!dir.0.join("space.space").exists());
     let mut s = dir.open();
     assert_eq!(s.role(B), Some(Writer));
     assert_eq!(call(&mut s, A, 1, grant, Some(&proof)), result);
@@ -709,7 +671,7 @@ fn t_space_12_pins_the_grant_argument_and_signing_domains() {
 }
 
 #[test]
-fn genesis_requires_an_empty_relation_and_a_matching_journal_on_reopen() {
+fn genesis_requires_an_empty_relation_and_stored_genesis_on_reopen() {
     let dir = Fixture::new();
     let mut store = dir.store();
     store.set_member(Principal(A), Some(Owner)).unwrap();
@@ -724,12 +686,12 @@ fn genesis_requires_an_empty_relation_and_a_matching_journal_on_reopen() {
     assert!(SpaceInstance::open(dir.store(), false).is_err());
 
     let other = Store::open(dir.0.join("other")).unwrap();
-    let log = journal_path(&other);
+
     let s = SpaceInstance::create(other, genesis, false).unwrap();
     assert_eq!(s.space(A).unwrap().root_lineage, None);
     drop(s);
     let store = dir.store();
-    fs::copy(&log, journal_path(&store)).unwrap();
+
     assert!(SpaceInstance::open(store, false).is_err());
 }
 

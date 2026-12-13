@@ -358,11 +358,6 @@ fn t_addr_9_reserved_entities_and_row_ids_survive_restore_and_move() {
     assert_eq!(found(r.resolve(&store, &row)).1, ROW);
     drop(store);
     let copy = dir.path().join("restored");
-    std::fs::copy(
-        file.with_extension("members"),
-        copy.with_extension("members"),
-    )
-    .unwrap();
     std::fs::copy(file, &copy).unwrap();
     let store = Store::open(copy).unwrap();
     assert_eq!(found(r.resolve(&store, &canonical)).1, id);

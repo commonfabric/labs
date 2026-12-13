@@ -4,17 +4,18 @@
 pub mod admin;
 mod evidence;
 mod invitations;
-mod journal;
+mod projection;
 mod sender;
+mod transaction;
 mod verbs;
 mod views;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use commonfabric_core_ir::plan::LineageId;
 use commonfabric_core_store::{
     binding::{Error, Result, Store},
-    schema::outcome::{Outcome, ReasonClass},
+    schema::outcome::ReasonClass,
 };
 
 pub use admin::*;
@@ -24,9 +25,8 @@ pub use commonfabric_core_store::{
 };
 pub use evidence::*;
 pub use invitations::*;
-pub use journal::journal_path;
-use journal::{Journal, Record};
 pub use sender::*;
+pub use transaction::Call;
 pub use verbs::*;
 pub use views::*;
 
@@ -34,7 +34,7 @@ pub use views::*;
 pub const SPACE_INSTANCE: &str = "~space";
 
 /// Fixed views exposed by the reserved entity.
-pub const SPACE_VIEWS: [&str; 11] = [
+pub const SPACE_VIEWS: [&str; 13] = [
     "me",
     "space",
     "members",
@@ -46,10 +46,12 @@ pub const SPACE_VIEWS: [&str; 11] = [
     "instances",
     "history",
     "branches",
+    "names",
+    "row",
 ];
 
 /// Built-in verb names and permanent wire identifiers for description.
-pub const SPACE_VERBS: [(&str, SpaceVerbId); 16] = [
+pub const SPACE_VERBS: [(&str, SpaceVerbId); 18] = [
     ("grant", SpaceVerbId::Grant),
     ("revoke", SpaceVerbId::Revoke),
     ("leave", SpaceVerbId::Leave),
@@ -66,6 +68,8 @@ pub const SPACE_VERBS: [(&str, SpaceVerbId); 16] = [
     ("discard", SpaceVerbId::Discard),
     ("undo", SpaceVerbId::Undo),
     ("recover", SpaceVerbId::Recover),
+    ("name", SpaceVerbId::Name),
+    ("unname", SpaceVerbId::Unname),
 ];
 
 /// Immutable fields from the genesis admitted by the directory.
@@ -85,115 +89,111 @@ pub struct Session {
     pub acts_for: bool,
 }
 
-/// Exclusive administration of one space. The journal indexes subjects
-/// for enumeration. Authority always comes from the store's live relation.
+/// Exclusive writer and projections derived from the committed space.
 pub struct SpaceInstance {
     store: Store,
-    journal: Journal,
     metadata: Space,
+    founder: PrincipalId,
+    journal: Option<transaction::IngressJournal>,
     sender_role_enabled: bool,
     position: u64,
     admin: admin::Administration,
-    sharing: invitations::Sharing,
+    settings: InvitationSettings,
     changes: Vec<MembershipChange>,
     subjects: HashSet<Subject>,
-    receipts: HashMap<(PrincipalId, SpaceVerbId, Vec<u8>), Outcome>,
-    nonces: HashMap<[u8; 32], Issued>,
+    call: Option<Call>,
     fenced: bool,
 }
 
 impl SpaceInstance {
-    /// Installs the first owner and genesis record before directory publication.
-    pub fn create(store: Store, genesis: Genesis, sender_role_enabled: bool) -> Result<Self> {
-        // Enumeration starts at genesis, so every entry must originate
-        // in this journal, including the first owner's entry.
-        if store.members().entries(genesis.first_owner)?.is_some() {
-            return Err(Error::Format("Space already has members"));
+    /// Creates the space and its first owner in the same database transaction.
+    pub fn create(mut store: Store, genesis: Genesis, sender_role_enabled: bool) -> Result<Self> {
+        if store.space_genesis()?.is_some() {
+            return Err(Error::Format("Existing space"));
         }
-        let journal = Journal::create(&store, genesis)?;
-        Self::load(store, journal, genesis, sender_role_enabled)
+        store.initialize_space(commonfabric_core_store::space::Genesis {
+            space_id: genesis.space_id,
+            first_owner: genesis.first_owner,
+            root_lineage: genesis.root_lineage.map(|l| l.0),
+            created_at_ms: genesis.created_at_ms,
+        })?;
+        Self::open(store, sender_role_enabled)
     }
 
-    /// Replays the monotone journal and finishes an interrupted member write.
+    /// Rebuilds only derived indexes on wake. SQLite owns all retry decisions.
     pub fn open(store: Store, sender_role_enabled: bool) -> Result<Self> {
-        let (journal, genesis) = Journal::open(&store)?;
-        Self::load(store, journal, genesis, sender_role_enabled)
-    }
-
-    fn load(
-        store: Store,
-        journal: Journal,
-        genesis: Genesis,
-        sender_role_enabled: bool,
-    ) -> Result<Self> {
-        let generation = store
-            .reader()?
-            .read(|snapshot| Ok(snapshot.image_positions()?.generation))?;
-        let founder = Subject::Principal(genesis.first_owner);
+        let genesis = store
+            .space_genesis()?
+            .ok_or(Error::Format("Missing space genesis"))?;
+        let head = store.reader()?.read(|s| s.image_positions())?;
         let mut space = Self {
-            store,
-            journal,
+            founder: genesis.first_owner,
+            journal: None,
             metadata: Space {
                 space_id: genesis.space_id,
-                root_lineage: genesis.root_lineage,
+                root_lineage: genesis.root_lineage.map(LineageId),
                 created_at_ms: genesis.created_at_ms,
-                generation,
+                generation: head.generation,
                 is_home: genesis.space_id == genesis.first_owner.0,
                 deleted: false,
             },
+            store,
             sender_role_enabled,
-            position: 1,
+            position: 0,
             admin: Default::default(),
-            sharing: Default::default(),
-            subjects: HashSet::from([founder]),
-            changes: vec![MembershipChange {
-                at: 1,
-                by: genesis.first_owner,
-                subject: founder,
-                before: None,
-                after: Some(Role::Owner),
-                cause: ChangeCause::Genesis,
-                evidence_digest: None,
-                surface: None,
-            }],
-            receipts: HashMap::new(),
-            nonces: HashMap::new(),
+            settings: Default::default(),
+            subjects: Default::default(),
+            changes: vec![],
+            call: None,
             fenced: false,
         };
-        while let Some(record) = space.journal.read()? {
-            space.index(record)?;
-        }
-        space.recover_invitation()?;
-        // The store restores its own journal first. Only the final projection
-        // can still be missing when a process stops between the two syncs.
-        let last = space.changes.last().unwrap();
-        let current = space.store.members().get(last.subject);
-        if current.map(|m| m.role) != last.after {
-            if matches!(last.cause, ChangeCause::Redemption(_))
-                || current.map(|m| m.role) != last.before
-            {
-                return Err(Error::Format("Inconsistent member projection"));
-            }
-            space.store.set_member(last.subject, last.after)?;
-        }
-        let mut seen = HashSet::new();
-        for change in space.changes.iter().rev() {
-            if seen.insert(change.subject)
-                && space.store.members().get(change.subject)
-                    != change.after.map(|role| Member {
-                        subject: change.subject,
-                        role,
-                        changed_at: change.at,
-                    })
-            {
-                return Err(Error::Format("Inconsistent member position"));
-            }
-        }
-        space.check_invitation_projection()?;
+        space.refresh_members()?;
         space.open_admin()?;
         Ok(space)
     }
 
+    /// Returns the store for reads made under the directory's writer turn.
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    fn refresh_members(&mut self) -> Result<()> {
+        use commonfabric_core_store::members::Cause;
+        for c in self
+            .store
+            .member_changes()?
+            .into_iter()
+            .skip(self.changes.len())
+        {
+            if c.after.is_some() {
+                self.subjects.insert(c.subject);
+            } else {
+                self.subjects.remove(&c.subject);
+            }
+            self.position = c.position;
+            self.changes.push(MembershipChange {
+                at: c.position,
+                by: c.actor,
+                subject: c.subject,
+                before: c.before,
+                after: c.after,
+                cause: match c.cause {
+                    Cause::Genesis => ChangeCause::Genesis,
+                    Cause::Grant => ChangeCause::Grant,
+                    Cause::Revoke => ChangeCause::Revoke,
+                    Cause::Leave => ChangeCause::Leave,
+                    Cause::Redemption(id) => ChangeCause::Redemption(id),
+                    Cause::Projection => ChangeCause::Projection,
+                },
+                surface: c.evidence.map(|e| e.surface),
+                evidence_digest: c.evidence.map(|e| e.digest),
+            });
+        }
+        if self.changes.is_empty() {
+            return Err(Error::Format("Missing founder"));
+        }
+        Ok(())
+    }
     /// Returns the identifier for directory validation, including on restart.
     pub fn space_id(&self) -> [u8; 32] {
         self.metadata.space_id
@@ -224,89 +224,5 @@ impl SpaceInstance {
 
     fn require_role(&self, principal: PrincipalId) -> std::result::Result<Role, ReasonClass> {
         self.role(principal).ok_or(ReasonClass::NotFound)
-    }
-
-    fn commit(&mut self, record: Record) -> Result<()> {
-        if self.fenced {
-            return Err(Error::CommitOutcomeIndeterminate);
-        }
-        self.fenced = true;
-        self.journal.append(&record)?;
-        let previous = self.changes.len();
-        self.index(record)?;
-        if let Some(change) = self.changes.get(previous)
-            && !matches!(change.cause, ChangeCause::Redemption(_))
-        {
-            self.store.set_member(change.subject, change.after)?;
-        }
-        self.fenced = false;
-        Ok(())
-    }
-
-    fn index(&mut self, record: Record) -> Result<()> {
-        if self.metadata.deleted {
-            return Err(Error::Format("Unexpected record after space deletion"));
-        }
-        match record {
-            Record::Admin(entry) => self.index_admin(entry)?,
-            Record::Prepare(pending) => self.sharing.prepare(pending)?,
-            Record::Resolve(resolution) => self.resolve_invitation(resolution)?,
-            Record::Issue(nonce, issued) => {
-                if self.nonces.insert(nonce, issued).is_some() {
-                    return Err(Error::Format("Duplicate review nonce"));
-                }
-            }
-            Record::Consume(nonce) => self.consume(nonce)?,
-            Record::Settlement {
-                actor,
-                verb,
-                receipt,
-                proof,
-                change,
-            } => {
-                if let Some(proof) = proof {
-                    self.consume(proof.nonce)?;
-                }
-                if let Some(change) = change {
-                    self.index_change(change)?;
-                }
-                if verb == SpaceVerbId::Delete && proof.is_some() {
-                    self.metadata.deleted = true;
-                }
-                let event = receipt
-                    .event
-                    .clone()
-                    .ok_or(Error::Format("Missing event identifier"))?;
-                if self
-                    .receipts
-                    .insert((actor, verb, event), *receipt)
-                    .is_some()
-                {
-                    return Err(Error::Format("Duplicate space event"));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn index_change(&mut self, change: MembershipChange) -> Result<()> {
-        if change.at != self.position + 1 {
-            return Err(Error::Format("Missing space change"));
-        }
-        if change.after.is_some() {
-            self.subjects.insert(change.subject);
-        } else {
-            self.subjects.remove(&change.subject);
-        }
-        self.position = change.at;
-        self.changes.push(change);
-        Ok(())
-    }
-
-    fn consume(&mut self, nonce: [u8; 32]) -> Result<()> {
-        self.nonces
-            .remove(&nonce)
-            .ok_or(Error::Format("Missing review nonce"))?;
-        Ok(())
     }
 }

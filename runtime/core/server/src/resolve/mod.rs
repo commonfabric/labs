@@ -59,7 +59,6 @@ impl Resolver<'_> {
             self.actor,
             &self.roles.clone().with_members(store.members()),
         )
-        .filter(|r| r.can_read())
     }
 
     /// RULING-PENDING(ADDR-15) All absent and unreadable designations have
@@ -105,6 +104,9 @@ impl Resolver<'_> {
         let Some(target) = self.target(store, id)? else {
             return Ok(None);
         };
+        if access == Role::Sender && !matches!(target, Target::Row(..)) {
+            return Ok(None);
+        }
         let tokens = address.tokens();
         let (kind, names) = match (&target, tokens) {
             (Target::Space(_), []) => (
@@ -194,9 +196,48 @@ impl Resolver<'_> {
         let timed = store
             .reader()?
             .read(|s| Ok(labels.row_label(s, key, row, position)))??;
-        Ok(self
-            .clearance(&labels)
-            .allows(labels.dictionary().resolve(&timed)?))
+        let label = labels.dictionary().resolve(&timed)?;
+        if matches!(position, LabelPosition::RowExistence)
+            && self.access(store) == Some(Role::Sender)
+            && !label
+                .confidentiality()
+                .iter()
+                .any(|c| c.contains(&Atom::User(did(&self.actor.0))))
+        {
+            return Ok(false);
+        }
+        Ok(label.exchange_units().is_empty() && self.clearance(&labels).allows(label))
+    }
+
+    pub(crate) fn active_owner(&self, store: &Store, owner: Identifier) -> HostResult<bool> {
+        Ok(!store.admin_changes(0)?.iter().any(|(_,_,c)|matches!(c,commonfabric_core_store::space::AdminChange::Remove(id) if *id==owner)))
+    }
+
+    pub(crate) fn owns_user_row(
+        &self,
+        store: &Store,
+        key: RelationKey,
+        owner: Identifier,
+    ) -> HostResult<bool> {
+        use commonfabric_core_ir::bundle::content_hash;
+        use commonfabric_core_store::space::AdminChange;
+        if owner == self.actor.0 {
+            return Ok(true);
+        }
+        let matches = |instance| content_hash(&[instance, self.actor.0].concat()) == owner;
+        let mut active = matches(*store.configured_instance(key.lineage)?.as_bytes());
+        for (_, _, change) in store.admin_changes(0)? {
+            match change {
+                AdminChange::Instantiate { id, lineage, .. }
+                    if lineage == key.lineage.0 && matches(id) =>
+                {
+                    active = true
+                }
+                AdminChange::Remove(id) if matches(id) => active = false,
+                _ => {}
+            }
+        }
+        Ok(active)
     }
 
     fn target(&self, store: &Store, id: Id) -> HostResult<Option<Target>> {
@@ -250,9 +291,13 @@ impl Resolver<'_> {
             return Ok(None);
         };
         let visible = match relation.scope {
-            Scope::PerSpace => row.partition == 0 && row.id == *id.as_bytes(),
+            Scope::PerSpace => {
+                row.partition == 0
+                    && row.id == *id.as_bytes()
+                    && self.active_owner(store, row.owner)?
+            }
             Scope::PerUser => {
-                row.owner == self.actor.0
+                self.owns_user_row(store, key, row.owner)?
                     && row.partition == u32::from_le_bytes(self.actor.0[..4].try_into()?).max(1)
             }
             Scope::PerSession => false,
@@ -310,9 +355,9 @@ fn state(identity: &SpaceIdentity, owner: Id, key: RelationKey, partition: Parti
     )
 }
 
-pub const NAME: u32 = 1;
-pub const UNNAME: u32 = 2;
-pub const NAMES: u32 = 3;
+pub const NAME: u32 = 17;
+pub const UNNAME: u32 = 18;
+pub const NAMES: u32 = 12;
 const SPACE_LINEAGE: LineageId = LineageId(*b"commonfabric-space-instance-v001");
 
 fn space_plan() -> PlanHash {

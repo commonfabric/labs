@@ -143,7 +143,8 @@ fn t_space_1_crash_before_publication_removes_the_whole_unpublished_store() {
         )
         .unwrap(),
     );
-    assert!(orphan.join("space.sqlite.space").exists());
+    assert!(orphan.join("space.sqlite").exists());
+    assert!(!orphan.join("space.sqlite.space").exists());
     let mut dir = Directory::open(root, policy()).unwrap();
     assert!(!orphan.exists());
     assert!(matches!(
@@ -350,8 +351,11 @@ async fn t_space_6_revocation_ends_only_affected_demand_and_regrant_reuses_the_s
         SpaceVerb::Grant(person(2), Role::Sender),
     )
     .await;
-    let (_, ended) = FrameMessage::decode_batch(&receive(&mut reader).await).unwrap();
-    assert_eq!(ended[0].sub_id, 1);
+    // A sender keeps the personal me view across the role change.
+    let (batch, ended) = FrameMessage::decode_batch(&receive(&mut reader).await).unwrap();
+    assert!(ended.is_empty());
+    assert_eq!(batch.deltas.len(), 1);
+    assert_eq!(batch.deltas[0].sub_id, 1);
     server.stop().await;
 }
 
@@ -985,22 +989,10 @@ async fn t_space_12_restart_recovers_a_reviewed_grant_before_receipt_publication
         .join(hex(&target.0))
         .join(format!("receipt-{}", hex(&digest)));
 
-    // Fail the index rename after the core has synced its settlement.
-    fs::create_dir(&record).unwrap();
-    let reply = exchange(
-        &mut owner,
-        ClientMessage::Event(m.clone()).encode().unwrap(),
-    )
-    .await;
-    assert!(matches!(
-        Control::decode(&reply),
-        Some(Control::Closing {
-            reason: commonfabric_core_abi::session::Closing::Restart,
-            ..
-        })
-    ));
+    let first = invoke(&mut owner, m.clone()).await;
+    assert!(matches!(first.outcomes[0].kind, Outcome::Committed { .. }));
     server.stop().await;
-    fs::remove_dir(&record).unwrap();
+    assert!(!record.exists());
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
     let query = OutcomeQuery {

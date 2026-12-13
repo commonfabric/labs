@@ -88,8 +88,8 @@ async fn exercise() {
     drop(b);
     // The store releases its writer lock after closing every SQLite connection.
     for n in [1, 2] {
-        let lock = fs::File::open(installed::path(&root, n).with_extension("sqlite-lock")).unwrap();
-        tokio::task::spawn_blocking(move || lock.lock().unwrap())
+        let path = installed::path(&root, n);
+        tokio::task::spawn_blocking(move || installed::wait_for_park(path))
             .await
             .unwrap();
     }

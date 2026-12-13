@@ -62,27 +62,34 @@ fn space_dir(root: &Path, target: Space) -> std::path::PathBuf {
 // The store releases its exclusive lock after the readers and writer close.
 // Wait for that transition so the test never guesses when a sweep ran.
 async fn parked(root: &Path, targets: &[Space]) {
-    let files: Vec<_> = targets
+    use commonfabric_core_store::binding::{Error, Store};
+    let paths: Vec<_> = targets
         .iter()
-        .map(|&target| {
-            fs::File::options()
-                .read(true)
-                .write(true)
-                .open(space_dir(root, target).join("space.sqlite-lock"))
-                .unwrap()
-        })
+        .map(|&target| space_dir(root, target).join("space.sqlite"))
         .collect();
-    let (send, done) = oneshot::channel();
-    std::thread::spawn(move || {
-        for file in files {
-            file.lock().unwrap();
-        }
-        let _ = send.send(());
-    });
-    timeout(LIMIT, done)
-        .await
-        .expect("stores still open")
-        .unwrap();
+    timeout(
+        LIMIT,
+        tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + LIMIT;
+            for path in paths {
+                loop {
+                    match Store::open(&path) {
+                        Ok(store) => {
+                            store.park().unwrap();
+                            break;
+                        }
+                        Err(Error::SpaceLocked) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(e) => panic!("Cannot reopen {path:?}: {e:?}"),
+                    }
+                }
+            }
+        }),
+    )
+    .await
+    .expect("stores still open")
+    .unwrap();
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -243,12 +250,12 @@ async fn a_hundred_concurrent_wakes_restore_every_history_and_receipt_then_park(
     parked(&root, &targets).await;
     assert_eq!(handles(&root), (0, 0));
 
-    // Hold the first eight wakes inside cursor recovery. Each FIFO writer
+    // Hold the first eight wakes inside restore reconciliation. Each FIFO writer
     // opens only after the corresponding store has reached recovery.
     let mut sockets = clients(&server, 100).await;
     let (send, mut opened) = tokio::sync::mpsc::channel(WORKERS);
     for (&target, s) in targets.iter().zip(&mut sockets).take(WORKERS) {
-        let cursor = space_dir(&root, target).join("cursor");
+        let cursor = root.join("restore").join(hex(&target.0));
         let bytes = fs::read(&cursor).unwrap();
         fs::remove_file(&cursor).unwrap();
         assert!(
@@ -619,13 +626,30 @@ async fn a_read_wake_preserves_the_ingress_bound_until_the_next_event() {
     drop(client);
     parked(&root, &[target]).await;
 
-    let path = space_dir(&root, target).join("space.sqlite.ingress");
-    let bound = || u64::from_le_bytes(fs::read(&path).unwrap().try_into().unwrap());
+    let path = space_dir(&root, target).join("space.sqlite");
+    let bound = || {
+        use commonfabric_core_store::{binding::Store, events::IngressReservations};
+        let mut db = Store::open(&path).unwrap();
+        let mut bound = 0;
+        drop(
+            IngressReservations::open(&mut db, 1.try_into().unwrap(), 0, |n| {
+                bound = n;
+                Ok(())
+            })
+            .unwrap(),
+        );
+        db.park().unwrap();
+        bound
+    };
     let before = bound();
     let mut socket = server.connect(1).await;
     let first = subscribe(&mut socket, target, fixture::VIEW.0).await;
-    assert_eq!(first.positions.space, 1);
+    assert_eq!(first.positions.space, 2);
+    drop(socket);
+    parked(&root, &[target]).await;
     assert_eq!(bound(), before);
+    let mut socket = server.connect(1).await;
+    subscribe(&mut socket, target, fixture::VIEW.0).await;
     let mut client = Client {
         socket,
         root: target,
@@ -633,9 +657,14 @@ async fn a_read_wake_preserves_the_ingress_bound_until_the_next_event() {
         sequence: 1,
     };
     client.measure().await;
-    assert!(bound() > before);
     drop(client);
     parked(&root, &[target]).await;
+    assert!(bound() > before);
+    assert!(
+        !space_dir(&root, target)
+            .join("space.sqlite.ingress")
+            .exists()
+    );
     server.stop().await;
 }
 
@@ -698,7 +727,7 @@ async fn single_wake_among_a_hundred_parked_spaces() {
             let start = Instant::now();
             let first = subscribe(&mut socket, target, fixture::VIEW.0).await;
             samples.push(start.elapsed());
-            assert_eq!(first.positions.space, round);
+            assert_eq!(first.positions.space, round + 1);
             // Change the next baseline outside the timed read, then wait for
             // the production sweep to release the store before another wake.
             if round < 3 {
@@ -853,25 +882,23 @@ async fn ninety_three_creation_spaces_bound_neighbor_p95_under_full_fuel_load() 
 async fn neighbor_progress_does_not_depend_on_another_spaces_disk_io() {
     use std::io::Write;
     let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("spaces");
+    fast_parking(&root);
+    fs::write(
+        dir.path().join("creation.json"),
+        json!({"creators":{(did(&id(1))):2}}).to_string(),
+    )
+    .unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut hot, a) = setup(&server).await;
     let mut neighbor = server.connect(1).await;
     let m = changes(&mut hot, a, 1..2).await.pop().unwrap();
     write_and_read(&mut hot, m.clone()).await;
-
-    // A FIFO opens its write end only when the server is inside the receipt
-    // read. Keep it open until B has created, committed and read its receipt.
-    let path = fs::read_dir(space_dir(&dir.path().join("directory"), a))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|p| {
-            p.file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .starts_with("receipt-")
-        })
-        .unwrap();
+    drop(hot);
+    parked(&root, &[a]).await;
+    let mut hot = server.connect(1).await;
+    // Keep the first space blocked in restore while its neighbor commits.
+    let path = root.join("restore").join(hex(&a.0));
     let bytes = fs::read(&path).unwrap();
     fs::remove_file(&path).unwrap();
     assert!(
@@ -892,6 +919,8 @@ async fn neighbor_progress_does_not_depend_on_another_spaces_disk_io() {
     let change = changes(&mut neighbor, b, 1..2).await.pop().unwrap();
     let latency = write_and_read(&mut neighbor, change).await;
     println!("Neighbor (commit, receipt read) with A stalled {latency:?}");
+    fs::remove_file(root.join("restore").join(hex(&a.0))).unwrap();
+    fs::write(root.join("restore").join(hex(&a.0)), &bytes).unwrap();
     pipe.write_all(&bytes).unwrap();
     drop(pipe);
     let reply = receive(&mut hot).await;

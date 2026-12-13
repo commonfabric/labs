@@ -34,6 +34,7 @@ fn policy() -> CreationPolicy {
         sender_role: true,
         invitation_lifetime_ms: 60_000,
         invitation_by_secret: true,
+        ..Default::default()
     }
 }
 

@@ -180,3 +180,20 @@ pub fn synthetic(dir: &Path, n: u8, plan: &ExecutablePlan) {
     .unwrap();
     db.park().unwrap();
 }
+
+/// Standalone stores lock the database itself. Wait until the last writer
+/// releases the lock before checking file descriptors or reopening it.
+pub fn wait_for_park(path: std::path::PathBuf) {
+    use commonfabric_core_store::binding::Error;
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match Store::open(&path) {
+            Ok(store) => return store.park().unwrap(),
+            Err(Error::SpaceLocked) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            Err(e) => panic!("Cannot reopen {path:?}: {e:?}"),
+        }
+    }
+}

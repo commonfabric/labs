@@ -25,7 +25,7 @@ pub(super) const LINEAGE: LineageId = LineageId(*b"commonfabric-space-instance-v
 
 pub(super) fn plan() -> PlanHash {
     PlanHash(content_hash(
-        b"cf-space/v1:me,space,members,changes,invitation,invitations,redemptions,lineages,instances,history,branches;grant,revoke,leave,delete,invite,recover,withdraw,redeem,instantiate,bind,remove,forget,branch,merge,discard,undo",
+        b"cf-space/v1:me,space,members,changes,invitation,invitations,redemptions,lineages,instances,history,branches,names,row;grant,revoke,leave,delete,invite,recover,withdraw,redeem,instantiate,bind,remove,forget,branch,merge,discard,undo,name,unname",
     ))
 }
 
@@ -47,7 +47,13 @@ fn fields(columns: &[(&str, &str)]) -> Type {
 
 fn columns(view: u32) -> Option<&'static [(&'static str, &'static str)]> {
     Some(match view {
-        1 => &[("role", "enum"), ("fromOwnEntry", "bool")],
+        1 => &[
+            ("role", "enum"),
+            ("fromOwnEntry", "bool"),
+            ("entryId?", "bytes"),
+        ],
+        12 => &[("name", "text"), ("entity", "bytes")],
+        13 => &[("row", "record")],
         2 => &[
             ("space", "bytes"),
             ("root?", "bytes"),
@@ -119,7 +125,7 @@ fn columns(view: u32) -> Option<&'static [(&'static str, &'static str)]> {
     })
 }
 
-fn export(id: u32, name: &str, kind: ExportKind) -> Export {
+fn structural_export(id: u32, name: &str, kind: ExportKind) -> Export {
     Export {
         id,
         name: name.into(),
@@ -143,6 +149,27 @@ fn export(id: u32, name: &str, kind: ExportKind) -> Export {
     }
 }
 
+fn export(id: u32, name: &str, kind: ExportKind) -> Export {
+    let mut export = structural_export(id, name, kind);
+    export.description = Some(
+        match name {
+            "me" => "Your effective role and personal membership entry.",
+            "names" => "The current names and their permanent targets.",
+            "row" => "Read the visible fields of a previously received row.",
+            "name" => "Bind a name to a readable target.",
+            "unname" => "Release a name.",
+            "invite" => "Issue the reviewed invitation.",
+            "redeem" => "Join using an invitation.",
+            "recover" => "Restore retained state after review.",
+            "undo" => "Reverse the changes still owned by an event.",
+            "merge" => "Replay the branch inputs in order.",
+            _ => return export,
+        }
+        .into(),
+    );
+    export
+}
+
 pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer) -> Described {
     let mut exports = Vec::new();
     for (index, name) in SPACE_VIEWS.iter().enumerate() {
@@ -150,8 +177,9 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer) -> Descr
         let Some(cols) = columns(id) else {
             continue;
         };
-        if !role.can_read()
-            || (id > 2 && id != 5 && (!role.is_owner() || !peer.verified.owner_metadata()))
+        if !role.can_read() && !matches!(id, 1 | 13)
+            || (matches!(id, 3 | 4 | 6..=11)
+                && (!role.is_owner() || !peer.verified.owner_metadata()))
             || (id == 5 && (peer.session.acts_for || !peer.verified.owner_metadata()))
         {
             continue;
@@ -163,12 +191,18 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer) -> Descr
                 e.parameters = params;
             }
         }
+        if id == 13 {
+            e.kind = ExportKind::Query;
+            if let Type::Record(params) = fields(&[("reference", "bytes")]) {
+                e.parameters = params;
+            }
+        }
         e.rows = Some(fields(cols));
         exports.push(e);
     }
     for (name, verb) in SPACE_VERBS {
         use SpaceVerbId::*;
-        if !role.can_read() && verb != Leave {
+        if !role.can_read() && (!matches!(verb, Leave | Redeem) || !peer.permits(verb)) {
             continue;
         }
         let mut e = export(verb as u32, name, ExportKind::Verb);
@@ -203,9 +237,22 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer) -> Descr
             Merge | Discard => &[("branch", "bytes")],
             Undo => &[("event", "bytes"), ("sender?", "bytes")],
             Leave => &[],
+            Name => &[("name", "text"), ("entity", "bytes")],
+            Unname => &[("name", "text")],
         }));
         e.result = Some(match verb {
             Redeem => fields(&[("role", "enum"), ("root?", "ref")]),
+            Undo => fields(&[
+                ("batch", "bytes"),
+                ("restored", "array"),
+                ("skipped", "array"),
+            ]),
+            Recover => fields(&[
+                ("batch", "bytes"),
+                ("restored", "int"),
+                ("removed", "int"),
+                ("expired", "array"),
+            ]),
             Branch | Instantiate => Type::Scalar("bytes".into()),
             _ => Type::Scalar("unit".into()),
         });
@@ -239,7 +286,8 @@ pub(super) fn required_role(verb: SpaceVerbId) -> Role {
     use SpaceVerbId::*;
     match verb {
         Leave | Redeem => Role::Sender,
-        Instantiate | Bind | Remove | Undo => Role::Writer,
+        Instantiate | Bind | Remove | Undo | Name => Role::Writer,
+        Unname => Role::Reader,
         _ => Role::Owner,
     }
 }
@@ -272,6 +320,11 @@ impl InstancePlan {
             {
                 export.callable = Some(Callable::DoesNotMeet);
             }
+        }
+        if access == Role::Sender {
+            description
+                .exports
+                .retain(|e| e.callable != Some(Callable::DoesNotMeet));
         }
         Some(description)
     }
@@ -363,6 +416,47 @@ impl Live {
         peer: &super::Peer,
         branch: Option<u64>,
     ) -> Option<Resolved> {
+        if branch.is_none()
+            && matches!(address.entity(), Some(Entity::Name(_) | Entity::Row(_)))
+            && address.entity() != Some(&Entity::Row(self.instance))
+        {
+            let roles = commonfabric_core_exec::roles::SpaceRoles::new(self.core.store().members());
+            let resolver = crate::resolve::Resolver {
+                authority: &peer.authority,
+                space: self.core.space_id(),
+                actor: peer.session.principal,
+                roles: &roles,
+            };
+            let resolved = resolver.resolve(self.core.store(), &address.to_string());
+            match &resolved {
+                Resolved::Found {
+                    kind: Kind::Row | Kind::Field { .. },
+                    ..
+                } if !peer.verified.bounded() => return Some(resolved),
+                Resolved::Found { entity, kind, .. } => {
+                    let p = self.instance_plan(peer, *entity, None)?;
+                    if let Kind::Export { export, what } = kind {
+                        let m = crate::protocol::Describe {
+                            request_id: 1,
+                            space: self.core.space_id(),
+                            instance: *entity,
+                        };
+                        if !p
+                            .describe(&m, role, peer)?
+                            .exports
+                            .iter()
+                            .any(|e| e.id == *export && e.kind == *what)
+                        {
+                            return None;
+                        }
+                    }
+                    return Some(resolved);
+                }
+                Resolved::Unavailable { .. } => return Some(resolved),
+                _ if matches!(address.entity(), Some(Entity::Name(_))) => return None,
+                _ => {}
+            }
+        }
         let mut entity = self.instance;
         let kind = match address.entity() {
             None => Kind::Space,
@@ -469,6 +563,7 @@ fn cause(c: ChangeCause) -> Value {
         ChangeCause::Revoke => 2,
         ChangeCause::Leave => 3,
         ChangeCause::Redemption(_) => 4,
+        ChangeCause::Projection => 5,
     })
 }
 
@@ -480,6 +575,8 @@ pub(super) struct Demand {
     projection: Option<Vec<u32>>,
     image: Image,
     pub branch: Option<u64>,
+    presented: Option<commonfabric_core_exec::space_instance::Presentation>,
+    row: Option<crate::describe::ReferencedRow>,
     pub(super) parameters: Vec<u8>,
     pub(super) application: Option<super::application::Read>,
 }
@@ -491,6 +588,7 @@ impl Demand {
         m: &SubscribeMessage,
         options: &ReadOptions,
         branch: Option<u64>,
+        presented: Option<commonfabric_core_exec::space_instance::Presentation>,
     ) -> Option<Self> {
         if m.instance != live.instance {
             if !peer.access(live)?.can_read() {
@@ -503,6 +601,8 @@ impl Demand {
                 request: m.request_id,
                 resumed: m.positions.is_some(),
                 parameters: m.parameters.clone(),
+                presented,
+                row: None,
                 branch,
                 view: m.view,
                 window: request.window,
@@ -511,13 +611,28 @@ impl Demand {
                 application: Some(read),
             });
         }
+        let row = if m.view == crate::describe::ROW {
+            if branch.is_some() || peer.verified.bounded() {
+                return None;
+            }
+            let roles = commonfabric_core_exec::roles::SpaceRoles::new(live.core.store().members());
+            let resolver = crate::resolve::Resolver {
+                authority: &peer.authority,
+                space: live.core.space_id(),
+                actor: peer.session.principal,
+                roles: &roles,
+            };
+            Some(resolver.read_row(live.core.store(), &*peer.ids.lock().ok()?, m, options)?)
+        } else {
+            None
+        };
         let width = columns(m.view)?.len() as u32;
-        if (m.view != 5 && !matches!(m.parameters.as_slice(), [] | [0, 0, 0, 0]))
-            || (m.view == 5 && !options.once)
+        if (!matches!(m.view, 5 | 13) && !matches!(m.parameters.as_slice(), [] | [0, 0, 0, 0]))
+            || (matches!(m.view, 5 | 13) && !options.once)
             || options
                 .projection
                 .as_ref()
-                .is_some_and(|ids| ids.iter().any(|id| !(1..=width).contains(id)))
+                .is_some_and(|ids| m.view != 13 && ids.iter().any(|id| !(1..=width).contains(id)))
         {
             return None;
         }
@@ -525,6 +640,8 @@ impl Demand {
             request: m.request_id,
             resumed: m.positions.is_some(),
             parameters: m.parameters.clone(),
+            presented,
+            row,
             branch,
             view: m.view,
             window: m.window.clone(),
@@ -557,8 +674,9 @@ impl Demand {
         let actor = peer.session.principal;
         let access = peer.access(live);
         if self.view != 5
-            && (!access?.can_read()
-                || self.view > 2 && (!access?.is_owner() || !peer.verified.owner_metadata()))
+            && (!access?.can_read() && !matches!(self.view, 1 | 13)
+                || matches!(self.view, 3 | 4 | 6..=11)
+                    && (!access?.is_owner() || !peer.verified.owner_metadata()))
         {
             return None;
         }
@@ -571,11 +689,29 @@ impl Demand {
             .map(|v| super::branch::Image::load(live, v))
             .transpose()
             .ok()?;
-        if delta && !live.core.role(actor)?.can_read() {
+        if delta && self.view != 1 && !live.core.role(actor)?.can_read() {
             return None;
         }
         if self.window.count > 65536 || !matches!(self.window.cursor.len(), 0 | 32) {
             return None;
+        }
+        if let Some(row) = self.row.take() {
+            if delta
+                || !peer.verified.admits_label(&row.existence)
+                || row
+                    .fields
+                    .values()
+                    .any(|(_, l)| !peer.verified.admits_label(l))
+            {
+                return None;
+            }
+            let bytes = row.encode()?;
+            tables.identifiers.extend(sub.to_le_bytes());
+            tables.identifiers.extend(live.instance);
+            tables.identifiers.extend(row.plan_hash.0);
+            tables.identifiers.extend(self.view.to_le_bytes());
+            tables.identifiers.push(0);
+            return Some(bytes);
         }
         let mut output = Output::default();
         let mut seeking = !self.window.cursor.is_empty();
@@ -619,7 +755,11 @@ impl Demand {
                 let me = live.core.me(actor).ok()?;
                 add(
                     live.instance,
-                    vec![Some(role(access?)), Some(Value::Bool(me.from_own_entry))],
+                    vec![
+                        Some(role(access?)),
+                        Some(Value::Bool(me.from_own_entry)),
+                        me.entry_id.and_then(bytes),
+                    ],
                 );
             }
             2 => {
@@ -656,7 +796,7 @@ impl Demand {
                         content_hash(&c.at.to_le_bytes()),
                         vec![
                             Some(Value::Int(c.at as i64)),
-                            Some(Value::Bytes(c.by.0.to_vec())),
+                            c.by.map(|actor| Value::Bytes(actor.0.to_vec())),
                             Some(subject(c.subject)),
                             c.before.map(role),
                             c.after.map(role),
@@ -668,11 +808,11 @@ impl Demand {
                 }
             }
             5 => {
-                let (id, secret) = commonfabric_core_abi::space::preview(&self.parameters)?;
-                let v = live.core.invitation(
+                let id = self.parameters.as_slice().try_into().ok()?;
+                let v = live.core.preview(
                     peer.session,
                     id,
-                    secret,
+                    self.presented,
                     crate::lifecycle::now() as i64,
                 )?;
                 add(
@@ -809,6 +949,22 @@ impl Demand {
                             ],
                         );
                     }
+                }
+            }
+            12 => {
+                for (name, id) in live
+                    .reader
+                    .borrow_mut()
+                    .read(|s| s.names(access.unwrap()))
+                    .ok()?
+                {
+                    add(
+                        content_hash(name.as_bytes()),
+                        vec![
+                            Some(Value::text(&name.as_str().into())),
+                            bytes(*id.as_bytes()),
+                        ],
+                    )
                 }
             }
             _ => return None,

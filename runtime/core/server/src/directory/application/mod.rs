@@ -44,15 +44,22 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub fn new(store: &mut Store) -> HostResult<Self> {
+    pub fn new(store: &mut Store, policy: &CreationPolicy) -> HostResult<Self> {
         // The directory owns the reader for the lifetime of the space.
-        let core = ExecSpaceCore::new(Default::default(), vec![], Default::default());
+        let mut core = ExecSpaceCore::new(Default::default(), vec![], Default::default());
+        for (target, ceiling) in &policy.outcome_policies {
+            core.set_outcome_policy(
+                crate::auth::decode_hex(target).ok_or("Invalid outcome target")?,
+                *ceiling,
+            );
+        }
         let (_, handle) = Receipts::attach(store, &core)?;
-        let receipts = handle
+        let mut receipts = handle
             .lock()
             .expect("receipt reader")
             .take()
             .ok_or("Missing receipt reader")?;
+        receipts.clock_lead_ms = policy.clock_lead_ms.unwrap_or(60_000);
         let public =
             LabelStore::open(store)?.write(store, |tx| tx.intern_class(Default::default()))?;
         // Reconcile both durable bounds before exposing the space. A read

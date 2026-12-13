@@ -38,8 +38,10 @@ pub(crate) type DeliveryQueue = mpsc::Receiver<(Vec<u8>, OwnedSemaphorePermit)>;
 pub(crate) struct Peer {
     pub(super) id: SpaceId,
     pub engine: bool,
+    pub(super) authority: commonfabric_core_address::Authority,
     pub limits: Limits,
     pub session: Session,
+    pub(super) reviews: Mutex<BTreeMap<String, commonfabric_core_kernel::trusted::NonceRecord>>,
     resolved: Mutex<crate::resolve::SessionIds>,
     retries: Mutex<std::collections::BTreeSet<Retry>>,
     pub(super) ids: Mutex<crate::resolve::SessionIds>,
@@ -54,7 +56,7 @@ pub(crate) struct Peer {
 
 impl Peer {
     pub fn channel(
-        id: SpaceId,
+        identity: (SpaceId, commonfabric_core_address::Authority),
         engine: bool,
         limits: Limits,
         session: Session,
@@ -65,9 +67,11 @@ impl Peer {
         let (output, receiver) = mpsc::channel(Limits::default().max_outbound_messages);
         (
             Arc::new(Self {
-                id,
+                id: identity.0,
+                authority: identity.1,
                 engine,
                 limits,
+                reviews: Mutex::default(),
                 resolved: Mutex::default(),
                 retries: Mutex::default(),
                 ids: Mutex::default(),
@@ -193,6 +197,7 @@ impl Shared {
     pub(crate) fn dispatch(
         self: &Arc<Self>,
         turn: Option<Turn>,
+        admission: Admission,
         peer: &Arc<Peer>,
         request: Request,
         extensions: Options,
@@ -208,6 +213,14 @@ impl Shared {
                         retry_after_ms: 1000,
                     })
             };
+            if let CreateResult::Created {
+                space_id,
+                space_instance,
+                ..
+            } = &result
+            {
+                peer.ids.lock().unwrap().sent(*space_id, *space_instance);
+            }
             peer.send(
                 Created {
                     seq: 1,
@@ -230,7 +243,14 @@ impl Shared {
             return Ok(());
         }
         slot.wake(self, id)?;
-        let result = self.serve(slot, peer, request, extensions, compiler);
+        let result = self.serve(
+            slot,
+            peer,
+            request,
+            extensions,
+            compiler,
+            admission.presented,
+        );
         slot.last_activity = std::time::Instant::now();
         if slot.live.as_ref().is_some_and(|l| l.application.pending) {
             self.deliver(turn);
@@ -280,6 +300,7 @@ impl Shared {
         request: Request,
         extensions: Options,
         compiler: &CompilePool,
+        presented: Option<Presentation>,
     ) -> HostResult<()> {
         let Some(live) = slot.live.as_mut() else {
             peer.refuse(&request);
@@ -288,7 +309,7 @@ impl Shared {
         let actor = peer.session.principal;
         live.application.effects = self.effects.clone();
         let id = live.core.space_id();
-        let path = self.data(id);
+
         let branch = extensions.branch;
         let membership = peer.access(live);
         let invitation = matches!(&request,Request::View(ClientMessage::Subscribe(m),o) if m.instance == live.instance && m.view==5 && o.once)
@@ -303,9 +324,41 @@ impl Shared {
             return Ok(());
         }
         let access = membership.unwrap_or(Role::Sender);
+        if matches!(
+            request,
+            Request::Outcome(_) | Request::View(ClientMessage::Event(_), _)
+        ) {
+            live.core.retain_outcomes(
+                crate::lifecycle::now() as i64,
+                self.policy.clock_lead_ms.unwrap_or(60_000),
+            )?;
+        }
+        if let Request::View(ClientMessage::Event(m), _) = &request {
+            let now = crate::lifecycle::now() as f64;
+            if !m.created_at_ms.is_finite()
+                || m.created_at_ms
+                    < now
+                        - commonfabric_core_store::events::AdmissionConfig::default()
+                            .retry_window_ms as f64
+                || m.created_at_ms > now + self.policy.clock_lead_ms.unwrap_or(60_000) as f64
+            {
+                if invitation {
+                    peer.refuse(&request);
+                    return Ok(());
+                }
+                let mut f = frame();
+                f.outcomes.push(EventOutcome {
+                    client_event_id: m.client_event_id.clone(),
+                    kind: crate::queue::rejected(crate::protocol::ReasonClass::Expired),
+                });
+                peer.send(ServerMessage::Frame(f).encode()?);
+                return Ok(());
+            }
+        }
         if peer.engine
             && branch.is_none()
             && let Request::View(message, options) = &request
+            && !matches!(message,ClientMessage::Event(m) if access==Role::Sender || m.evidence.is_some() || self.policy.reviewed_actions.iter().any(|a|a.verb==m.handler))
             && super::engine::handles(live, peer, message)
         {
             if !access.can_read()
@@ -317,6 +370,26 @@ impl Shared {
                 return Ok(());
             }
             let mut message = message.clone();
+            if let ClientMessage::Event(event) = &mut message
+                && !crate::exec_core::is_refresh(event)
+                && let Some(previous) = event.plan
+                && let Ok(instance) = event.instance.as_slice().try_into()
+                && let Some(current) = live.instance_plan(peer, instance, None)
+                && previous != current.hash.0
+                && let Some(bytes) = live
+                    .reader
+                    .borrow_mut()
+                    .read(|s| s.plan_bytes(commonfabric_core_ir::plan::PlanHash(previous)))?
+                && let Ok(old) = commonfabric_core_ir::plan::decode_executable(&bytes)
+                && let Some(verb) = old
+                    .handlers
+                    .get(&commonfabric_core_ir::plan::HandlerId(event.handler))
+                    .and_then(|h| h.exported_verb)
+                && crate::describe::same_call(&old, &current.plan, verb)
+            {
+                event.plan = Some(current.hash.0);
+                event.handler = current.plan.interface.verbs[&verb].handler.0;
+            }
             if let ClientMessage::Subscribe(m) = &mut message
                 && (options.generation.is_some_and(|g| g != live.generation)
                     || m.positions.is_some_and(|p| {
@@ -333,6 +406,9 @@ impl Shared {
             return slot.update(|live| live.engine_turn(peer, message, &self.policy));
         }
         let response = match &request {
+            Request::PatternReview(m, instance) if branch.is_none() => {
+                live.review_pattern(peer, m, *instance, &self.policy.reviewed_actions)
+            }
             Request::Review(m)
                 if access.is_owner()
                     && reviewed_verb(m.verb_id).is_some_and(|v| peer.permits(v)) =>
@@ -344,14 +420,16 @@ impl Shared {
                 plan_hash,
                 ..
             }) if peer.engine
+                && !access.is_owner()
                 && access.can_read()
                 && peer.verified.unrestricted()
                 && !peer.session.acts_for =>
             {
-                if !live
-                    .engine
-                    .as_ref()
-                    .is_some_and(|engine| engine.delivered(peer, *plan_hash))
+                if !access.is_owner()
+                    && !live
+                        .engine
+                        .as_ref()
+                        .is_some_and(|engine| engine.delivered(peer, *plan_hash))
                 {
                     peer.refuse(&request);
                     return Ok(());
@@ -394,8 +472,7 @@ impl Shared {
                 });
             }
             Request::Source(m) if access.is_owner() => {
-                let (reply, changed) =
-                    live.source_request(peer, m, &extensions, compiler, &path)?;
+                let (reply, changed) = live.source_request(peer, m, &extensions, compiler)?;
                 if let Some(bytes) = reply {
                     peer.send(bytes);
                 } else {
@@ -423,34 +500,36 @@ impl Shared {
                 if let Some(merge) = description.exports.iter_mut().find(|e| e.name == "merge") {
                     merge.result = Some(super::admin::merge_result());
                 }
-                description.encode()
-            }
-            Request::Describe(m)
-                if live
-                    .reader
-                    .borrow_mut()
-                    .read(|s| s.root_instance())
-                    .ok()
-                    .flatten()
-                    .is_some_and(|row| row.id.as_bytes() == &m.instance)
-                    && !peer.resolved.lock().unwrap().contains(id, m.instance)
-                    && !live.subscribers.get(&peer.id).is_some_and(|sub| {
-                        sub.demands.values().any(|d| {
-                            d.application
-                                .as_ref()
-                                .is_some_and(|app| app.instance() == m.instance)
-                        })
-                    }) =>
-            {
-                None
+                description
+                    .encode()
+                    .inspect(|_| peer.ids.lock().unwrap().sent(id, m.instance))
             }
             Request::Describe(m) => live
                 .instance_plan(peer, m.instance, branch)
-                .and_then(|p| p.describe(m, access, peer))
+                .and_then(|p| {
+                    let mut d = p.describe(m, access, peer)?;
+                    if branch.is_none()
+                        && let Some(files) = live
+                            .core
+                            .store()
+                            .source_bundle(p.hash)
+                            .ok()?
+                            .and_then(|v| v.files)
+                        && let Some(text) = files
+                            .modules
+                            .get(&files.entry)
+                            .and_then(|b| std::str::from_utf8(b).ok())
+                    {
+                        crate::describe::descriptions(&mut d, text);
+                    }
+                    Some(d)
+                })
                 .and_then(|d| d.encode())
                 .inspect(|_| peer.ids.lock().unwrap().sent(id, m.instance)),
             Request::View(ClientMessage::Subscribe(m), options)
-                if access.can_read() || options.once =>
+                if access.can_read()
+                    || options.once
+                    || m.instance == live.instance && m.view == 1 =>
             {
                 // A socket dispatches one request at a time. Other writers can
                 // only remove subscriptions while this projection runs.
@@ -473,7 +552,9 @@ impl Shared {
                 };
                 if !available {
                     None
-                } else if let Some(mut demand) = Demand::new(live, peer, m, options, branch) {
+                } else if let Some(mut demand) =
+                    Demand::new(live, peer, m, options, branch, presented)
+                {
                     let mut dictionaries = frame().dictionaries;
                     let Some(rows) = demand.release(live, peer, m.sub_id, &mut dictionaries, false)
                     else {
@@ -585,7 +666,7 @@ impl Shared {
                         {
                             crate::protocol::ReasonClass::Evidence
                         } else {
-                            crate::protocol::ReasonClass::Policy
+                            crate::protocol::ReasonClass::NotFound
                         };
                         live.publish(
                             peer,
@@ -601,7 +682,7 @@ impl Shared {
                     return Ok(());
                 }
                 let previous = live.position;
-                let result = match live.settle(&path, peer, m, branch, compiler) {
+                let result = match live.settle(peer, m, branch, compiler, verb, presented) {
                     Ok(result) => result,
                     Err(error) => {
                         for subscriber in live.subscribers.values() {
@@ -617,6 +698,20 @@ impl Shared {
                 if invitation && !committed {
                     peer.refuse(&request);
                     return Ok(());
+                }
+                if committed
+                    && live.position > previous
+                    && matches!(m.handler, 1..=3 | 5 | 7 | 8)
+                    && let Err(error) = super::create::checkpoint(&self.root, id, live.core.store())
+                {
+                    slot.fence();
+                    return Err(error);
+                }
+                if committed
+                    && matches!(m.handler, 1..=4 | 8)
+                    && let Some(q) = self.ingress.lock().unwrap().get_mut(&id)
+                {
+                    q.refresh(live);
                 }
                 let changed = live.position > previous
                     || committed && (branch.is_some() || m.handler >= 9 || m.handler == 6);
@@ -709,25 +804,10 @@ impl Shared {
                     peer.refuse(&request);
                     return Ok(());
                 };
+
                 return slot.update(|live| {
                     let (mut live, kind, changed) =
                         live.application_event(peer, m, &self.policy, &self.effects, branch)?;
-                    if let crate::protocol::Outcome::Receipt(r) = &kind
-                        && let crate::protocol::Disposition::Committed { positions, .. } =
-                            &r.disposition
-                        && let Some(target) = m.outcome_target()
-                    {
-                        let key = Retry::new(
-                            actor.0,
-                            super::receipts::scoped(target, branch),
-                            &m.client_event_id,
-                        );
-                        super::receipts::provenance(
-                            peer,
-                            &path.join(super::receipts::name(key)),
-                            positions.space,
-                        )?;
-                    }
                     let event = EventOutcome {
                         client_event_id: m.client_event_id.clone(),
                         kind,
@@ -748,18 +828,15 @@ impl Shared {
                     Ok(live)
                 });
             }
-            Request::Outcome(m) if !peer.verified.bounded() && !peer.session.acts_for => {
+            Request::Outcome(m) if !peer.verified.bounded() => {
                 let key = Retry {
                     principal: actor.0,
                     target: m.target,
                     event: m.client_event_id,
                 };
-                let mut state = live.lookup(&path, key)?;
-                if matches!(state, crate::protocol::SettledState::NotRecorded { .. }) {
-                    state = live.application.receipts.query(key)?;
-                    if matches!(state, crate::protocol::SettledState::Found(_)) {
-                        peer.retries.lock().unwrap().insert(key);
-                    }
+                let state = live.lookup(key)?;
+                if matches!(state, crate::protocol::SettledState::Found(_)) {
+                    peer.retries.lock().unwrap().insert(key);
                 }
                 Settled {
                     seq: 1,
@@ -918,7 +995,15 @@ impl Live {
                     subs.remove(&sub);
                 }
                 match reply {
-                    Ok(bytes) => peer.send(bytes),
+                    Ok(bytes) => {
+                        if let Ok((frame, _)) = FrameMessage::decode_batch(&bytes) {
+                            peer.ids
+                                .lock()
+                                .unwrap()
+                                .delivery(self.core.space_id(), &ServerMessage::Frame(frame));
+                        }
+                        peer.send(bytes)
+                    }
                     Err(_) => peer.closed.cancel(),
                 }
                 !subscriber.demands.is_empty()
@@ -928,8 +1013,180 @@ impl Live {
         if let Some((caller, event)) = reply {
             let mut batch = frame();
             batch.outcomes.push(event);
-            caller.send(batch.encode_batch(self.generation, &[])?);
+            let bytes = batch.encode_batch(self.generation, &[])?;
+            if let Ok((frame, _)) = FrameMessage::decode_batch(&bytes) {
+                caller
+                    .ids
+                    .lock()
+                    .unwrap()
+                    .delivery(self.core.space_id(), &ServerMessage::Frame(frame));
+            }
+            caller.send(bytes);
         }
         Ok(())
+    }
+}
+
+use commonfabric_core_exec::space_instance::{
+    Presentation, PrincipalId, QueueLimits, QueueSlot, SenderQueueQuota, Subject,
+};
+
+/// A snapshot used only to select the queue share. The writer rechecks
+/// authority for every call, including calls waiting behind a revocation.
+pub(super) struct Ingress {
+    instance: SpaceId,
+    roles: std::collections::HashMap<Subject, Role>,
+    events: SenderQueueQuota,
+}
+
+pub(super) fn preview_quota(policy: &super::CreationPolicy) -> SenderQueueQuota {
+    let limits = QueueLimits {
+        slots: 8,
+        per_principal_per_second: policy.preview_rate.unwrap_or(10),
+    };
+    SenderQueueQuota::new(limits, limits)
+}
+
+impl Ingress {
+    pub fn new(instance: SpaceId, policy: &super::CreationPolicy) -> Self {
+        let limits = Limits::default();
+        let members = QueueLimits {
+            slots: limits.max_queued_requests,
+            per_principal_per_second: limits.events_per_principal_instance_per_second as u32,
+        };
+        let limited = |rate| QueueLimits {
+            slots: 8,
+            per_principal_per_second: rate,
+        };
+        Self {
+            instance,
+            roles: Default::default(),
+            events: SenderQueueQuota::new(limited(policy.sender_rate.unwrap_or(10)), members),
+        }
+    }
+
+    pub fn refresh(&mut self, live: &Live) {
+        self.roles = live.core.queue_roles().collect();
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Admission {
+    _slot: Option<QueueSlot>,
+    presented: Option<Presentation>,
+}
+
+impl Shared {
+    /// Removes presented secrets and charges capacity before waiting for the
+    /// writer. Only the reserved instance interprets handlers 5 and 8 here.
+    pub(crate) fn admit(&self, peer: &Peer, request: &mut Request) -> Option<Admission> {
+        use commonfabric_core_abi::space::{preview, space_verb};
+        use commonfabric_core_exec::space_instance::SpaceVerb;
+        let actor = peer.session.principal;
+        let mut result = Admission::default();
+        let Request::View(message, _) = request else {
+            return Some(result);
+        };
+        let (space, instance) = match message {
+            ClientMessage::Subscribe(m) if m.view == 5 => (&m.space, &m.instance),
+            ClientMessage::Event(m) => (&m.space, &m.instance),
+            _ => return Some(result),
+        };
+        let Ok(space) = SpaceId::try_from(space.as_slice()) else {
+            peer.refuse(request);
+            return None;
+        };
+        let mut registry = self.ingress.lock().unwrap();
+        let q = registry.get_mut(&space);
+        let reserved = q.as_ref().is_none_or(|q| instance.as_slice() == q.instance);
+        let now = crate::lifecycle::now();
+        let retry_after_ms = peer.limits.retry_after_ms;
+        let reservation = match message {
+            ClientMessage::Subscribe(m) if reserved => {
+                let params = std::mem::take(&mut m.parameters);
+                let Some((id, secret)) = preview(&params) else {
+                    peer.refuse(request);
+                    return None;
+                };
+                m.parameters = id.to_vec();
+                if let Some(secret) = secret {
+                    let Some(p) = Presentation::new(space, id, secret) else {
+                        peer.refuse(request);
+                        return None;
+                    };
+                    result.presented = Some(p);
+                }
+                self.previews
+                    .lock()
+                    .unwrap()
+                    .admit(Role::Sender, actor, now)
+                    .map_err(|_| {
+                        ServerMessage::Refusal(crate::protocol::RefusalMessage {
+                            seq: 1,
+                            sub_id: m.sub_id,
+                            request_id: m.request_id,
+                            reason: crate::protocol::Refusal::Busy { retry_after_ms },
+                        })
+                    })
+            }
+            ClientMessage::Event(m) => {
+                if reserved && m.handler == 8 {
+                    let args = std::mem::take(&mut m.arguments);
+                    let Some(SpaceVerb::Redeem(id, secret)) = space_verb(8, &args) else {
+                        peer.refuse(request);
+                        return None;
+                    };
+                    m.arguments = id.to_vec();
+                    if let Some(secret) = secret {
+                        let Some(p) = Presentation::new(space, id, secret) else {
+                            peer.refuse(request);
+                            return None;
+                        };
+                        result.presented = Some(p);
+                    }
+                }
+                let Some(q) = q else {
+                    peer.refuse(request);
+                    return None;
+                };
+                let role = q
+                    .roles
+                    .get(&Subject::Principal(actor))
+                    .max(q.roles.get(&Subject::Everyone))
+                    .copied()
+                    .unwrap_or(Role::Sender)
+                    .min(peer.verified.cap());
+                q.events.admit(role, actor, now).map_err(|_| {
+                    let mut f = frame();
+                    f.outcomes.push(EventOutcome {
+                        client_event_id: m.client_event_id.clone(),
+                        kind: crate::protocol::Outcome::Busy { retry_after_ms },
+                    });
+                    ServerMessage::Frame(f)
+                })
+            }
+            _ => return Some(result),
+        };
+        match reservation {
+            Ok(slot) => {
+                result._slot = Some(slot);
+                Some(result)
+            }
+            Err(reply) => {
+                peer.send(reply.encode().ok()?);
+                None
+            }
+        }
+    }
+}
+
+impl Peer {
+    pub(super) fn provenance(&self) -> Option<commonfabric_core_store::space::Provenance> {
+        self.verified
+            .provenance()
+            .map(|p| commonfabric_core_store::space::Provenance {
+                delegate: PrincipalId(self.verified.principal().digest()),
+                delegation_ids: p.delegations,
+            })
     }
 }

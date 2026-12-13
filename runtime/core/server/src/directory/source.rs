@@ -1,13 +1,10 @@
 //! LIFE-63..72. The directory owns the writer across the retry lookup,
 //! compiler admission and the conditional install.
 
-use super::{
-    Peer,
-    create::{Live, replace},
-};
+use super::{Peer, create::Live};
+use crate::auth::hex;
 use crate::{
     HostResult,
-    auth::hex,
     compile::{CompileError, CompilePool},
     lifecycle::now,
     protocol::{Disposition, Shown, call},
@@ -29,7 +26,6 @@ use commonfabric_core_ir::{
     plan::{PlanHash, decode_plan, executable_hash},
 };
 use commonfabric_core_store::binding::{SourceFiles, SourcePlan};
-use std::{fs, path::Path};
 
 struct Reply {
     id: u32,
@@ -157,7 +153,6 @@ impl Live {
         message: &SourceMessage,
         o: &Options,
         pool: &CompilePool,
-        path: &Path,
     ) -> HostResult<(Option<Vec<u8>>, bool)> {
         let actor = peer.session.principal;
         let denied = (None, false);
@@ -170,25 +165,24 @@ impl Live {
             ..
         } = message
         {
-            let Some(v) = self
-                .core
-                .lineages(actor)
-                .ok()
-                .and_then(|vs| vs.into_iter().find(|v| v.plan_hash.0 == *plan_hash))
-            else {
+            let hash = PlanHash(*plan_hash);
+            let Ok(lineages) = self.core.lineages(actor) else {
                 return Ok(denied);
             };
-            let result = if !v.has_bundle {
-                wire::SourceResult::NoSource
+            let store = self.core.store();
+            let record = store.source_bundle(hash)?;
+            let Some(v) = lineages.iter().find(|v| v.plan_hash == hash).or_else(|| {
+                let bundle = record.as_ref()?.bundle_hash;
+                lineages.iter().find(|v| v.bundle_id == Some(bundle))
+            }) else {
+                return Ok(denied);
+            };
+            let result = if record.is_some() {
+                Fetched::read(store, hash)
+                    .and_then(fetched)
+                    .map_err(|_| "Invalid source record")?
             } else {
-                let Ok((_, record)) = self.core.source(actor, v.lineage) else {
-                    return Ok(denied);
-                };
-                fetched(Fetched {
-                    record,
-                    history: vec![],
-                })
-                .map_err(|_| "Invalid source record")?
+                wire::SourceResult::NoSource
             };
             return Ok((
                 SourceMessage::SourceReply {
@@ -228,17 +222,6 @@ impl Live {
         };
         let key = content_hash(&[peer.id.as_slice(), &request_id.to_le_bytes()].concat());
         let event = o.client_event_id.as_deref().unwrap_or(&key);
-        let file = path.join(format!(
-            "saved-{}",
-            hex(&content_hash(
-                &[
-                    actor.0.as_slice(),
-                    &o.branch.unwrap_or(0).to_le_bytes(),
-                    event
-                ]
-                .concat()
-            ))
-        ));
         if !o.check {
             let receipt = if o.branch.is_none() {
                 match self.core.saved_receipt(actor, event) {
@@ -249,45 +232,12 @@ impl Live {
             } else {
                 None
             };
-            if receipt.is_some() || o.branch.is_some() {
-                match fs::read(&file) {
-                    Ok(bytes) => {
-                        let Some((
-                            SourceMessage::SavePatternResult {
-                                result, outcome, ..
-                            },
-                            options,
-                        )) = SourceMessage::decode_with(&bytes)
-                        else {
-                            return Err("Invalid save receipt".into());
-                        };
-                        reply.options = options;
-                        let outcome = outcome.map(|mut r| {
-                            r.request = Some(*request_id);
-                            *r
-                        });
-                        return Ok((reply.encode(result, outcome), false));
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
             if let Some(saved) = receipt {
-                let (_, source) = self
+                let (lock, imports) = self
                     .core
-                    .source(actor, saved.lineage)
-                    .map_err(|_| "Missing saved bundle")?;
-                if Some(source.bundle_hash) != saved.bundle_id {
-                    return Err("Mismatched saved bundle".into());
-                }
-                return Ok((
-                    reply.accepted(
-                        saved,
-                        source.files.ok_or("Missing source files")?.lock,
-                        vec![],
-                    ),
-                    false,
-                ));
+                    .save_files(actor, saved)
+                    .map_err(|_| "Missing saved reply")?;
+                return Ok((reply.accepted(saved, lock, imports), false));
             }
         }
         let (request, response) = match compile(pool, peer, bundle, *lock_mode) {
@@ -335,7 +285,7 @@ impl Live {
         let prepared = Prepared::new(&request, compiled)?;
         let plans = prepared.plans()?;
         let lineage = plans.last().ok_or("No compiled root")?.plan.header.lineage;
-        let mut image = o
+        let image = o
             .branch
             .map(|id| {
                 let view = self.branch(peer, id).ok_or("Missing branch")?;
@@ -399,13 +349,15 @@ impl Live {
                 .into_bytes(),
         };
         let condition = match o.condition {
-            None => SaveCondition::None,
             Some(Condition::First) => SaveCondition::Absent,
             Some(Condition::ExpectedRevision(n)) => SaveCondition::Revision(n),
-            // Installed revisions start at one. Submit a mismatch to the
-            // writer too, so it journals exactly the same guard receipt.
-            Some(Condition::ExpectedPlan(hash)) => {
-                SaveCondition::Revision(current.filter(|v| v.1 == hash).map_or(0, |v| v.0))
+            _ => {
+                return Ok((
+                    reply.refusal(SaveRefusal::Condition {
+                        present_revision: current.map(|v| v.0),
+                    }),
+                    false,
+                ));
             }
         };
         let version = prepared.version.clone();
@@ -474,15 +426,6 @@ impl Live {
             Err(AdminError::Refused(_)) => return Ok(denied),
             Err(e) => return Err(format!("Save failed: {e:?}").into()),
         };
-        if let (Some(id), Some(image)) = (o.branch, &mut image) {
-            let bytes = commonfabric_core_ir::plan::encode_executable(
-                plans.last().ok_or("Missing root")?.plan,
-            )?;
-            image.install(saved, files.lock.clone(), bytes);
-            image
-                .save(self, id)
-                .map_err(|_| "Failed to index branch save")?;
-        }
         let links = prepared.declarations[..prepared.declarations.len() - 1]
             .iter()
             .map(|d| d.3)
@@ -490,13 +433,12 @@ impl Live {
         let bytes = reply
             .accepted(saved, files.lock, links)
             .ok_or("Invalid save receipt")?;
-        super::receipts::provenance(peer, &file, saved.position)?;
-        if o.client_event_id.is_some() {
-            replace(&file, &bytes)?;
-        }
         if o.branch.is_none() {
-            self.position = self.position.max(saved.position);
-            super::receipts::checkpoint(path, self.position)?;
+            self.position = self
+                .core
+                .store()
+                .reader()?
+                .read(|s| Ok(s.image_positions()?.space_position + 1))?;
         }
         Ok((Some(bytes), true))
     }
