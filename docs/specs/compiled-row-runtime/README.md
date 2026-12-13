@@ -166,6 +166,7 @@ open to review.
 | D35 | The command line is a binary in Rust on a client library in Rust, separate from the command line of the runtime this engine replaces, and takes its name at the cutover. The agent harness, the mount, and the shell keep the TypeScript row client. | Proposed |
 | D36 | One connection carries several sessions, each opened by its own proof and each one principal, so a client acts as a person and as the person's profiles on one connection. | Proposed |
 | D37 | A person may let a profile read as the person, by a delegation from the person to the profile. What is read keeps the person's label, and nothing is written as the person. It holds in every deployment, and a scope finer than a delegation's scope states is left open. | Ruled |
+| D38 | Data that the runtime this engine replaces wrote with no label is governed by its space when it is carried. Whoever may read the space reads it, and whoever may write the space writes it. The transition adds no label to it. | Ruled |
 
 ## Conventions
 
