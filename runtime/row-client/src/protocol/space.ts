@@ -9,6 +9,7 @@ import {
   readEnvelope,
 } from "./binary.ts";
 import { queryFields, readQueryFields } from "./codec.ts";
+import { readValue, type ResultValue, writeValue } from "./outcome.ts";
 import { writeHash } from "./source.ts";
 
 /** Signed facts in SPACE-2. Keys are DID digests in lowercase hex. */
@@ -107,7 +108,15 @@ export function spaceReviewSigningBytes(review: {
     w.bytes(new TextEncoder().encode("cf-space-review/v1\0"));
     writeHash(w, review.space);
     w.u32(verb(review.verbId));
-    w.bytes(new Uint8Array(sha256(review.arguments)));
+    w.bytes(
+      new Uint8Array(
+        sha256(
+          review.verbId === 5
+            ? inviteReview(review.arguments)
+            : review.arguments,
+        ),
+      ),
+    );
     writeHash(w, review.nonce);
     w.u64(review.gestureTimeMs);
     w.u8(review.surface === "shell" ? 1 : 2);
@@ -252,4 +261,139 @@ export function decodeSpaceMessage(bytes: Bytes): SpaceRequest | SpaceReply {
   }
   v.end();
   return { kind: "created", seq, requestId, result };
+}
+
+/** Permanent identifiers used in reserved events and views. */
+export const spaceVerbs = {
+  grant: 1,
+  revoke: 2,
+  leave: 3,
+  delete: 4,
+  invite: 5,
+  recover: 6,
+  withdraw: 7,
+  redeem: 8,
+  instantiate: 9,
+  bind: 10,
+  remove: 11,
+  forget: 12,
+  branch: 13,
+  merge: 14,
+  discard: 15,
+  undo: 16,
+} as const;
+
+/** Encodes a reserved event with the field IDs returned by describe. */
+export function spaceArguments(
+  fields: ReadonlyMap<number, ResultValue>,
+): Bytes {
+  return field((w) =>
+    w.list([...fields].sort(([a], [b]) => a - b), ([id, v]) => {
+      w.u32(id);
+      writeValue(w, v);
+    })
+  );
+}
+
+/** Decodes a sorted reserved record before reconstructing a review. */
+export function readSpaceArguments(bytes: Bytes): Map<number, ResultValue> {
+  const r = new FrameReader(bytes, "payload");
+  let previous = 0;
+  const args = new Map(r.list(() => {
+    const id = r.u32();
+    if (id <= previous) throw new TypeError("Unsorted space arguments");
+    previous = id;
+    return [id, readValue(r)] as const;
+  }));
+  r.end();
+  return args;
+}
+
+/** Encodes the full unsigned position or branch identifier. */
+export function spacePosition(position: bigint): Bytes {
+  return spaceArguments(
+    new Map([[1, { kind: "bytes", value: field((w) => w.u64(position)) }]]),
+  );
+}
+
+/** Encodes the redeem or withdraw event, including a secret only for redemption. */
+export function invitationKey(id: Bytes, secret?: Bytes): Bytes {
+  if (id.length !== 16) throw new TypeError("Invalid invitation ID");
+  const fields = new Map<number, ResultValue>([[1, {
+    kind: "bytes",
+    value: id,
+  }]]);
+  if (secret) fields.set(2, { kind: "bytes", value: secret });
+  return spaceArguments(fields);
+}
+
+/** Encodes the parameter vector for a one-shot invitation preview. */
+export function invitationParameters(id: Bytes, secret?: Bytes): Bytes {
+  if (id.length !== 16) throw new TypeError("Invalid invitation ID");
+  return field((w) =>
+    w.list(
+      secret ? [id, secret] : [id],
+      (value) => writeValue(w, { kind: "bytes", value }),
+    )
+  );
+}
+
+/** Trusted terms for an addressed or secret-bearing invitation. */
+export interface Invitation {
+  readonly id: Bytes;
+  readonly role: 1 | 2;
+  readonly addressee?: string;
+  readonly secret?: Bytes;
+  readonly uses: number;
+  readonly expiresAtMs: bigint;
+  readonly note: string;
+}
+
+/** Returns the event record. The signed review commits to a digest of its secret. */
+export function inviteArguments(m: Invitation): Bytes {
+  if (m.id.length !== 16) throw new TypeError("Invalid invitation ID");
+  const fields = new Map<number, ResultValue>([
+    [1, { kind: "bytes", value: m.id }],
+    [2, { kind: "enum", value: m.role }],
+    [4, { kind: "int", value: BigInt(m.uses) }],
+    [5, { kind: "int", value: m.expiresAtMs }],
+    [6, { kind: "bytes", value: new TextEncoder().encode(m.note) }],
+  ]);
+  if (m.addressee !== undefined) {
+    fields.set(3, { kind: "bytes", value: hash(m.addressee) });
+  }
+  if (m.secret !== undefined) fields.set(7, { kind: "bytes", value: m.secret });
+  return spaceArguments(fields);
+}
+
+/** Reconstructs the exact SHARE-5 member-access warning and terms. */
+function inviteReview(args: Bytes): Bytes {
+  const fields = readSpaceArguments(args);
+  const id = fields.get(1),
+    role = fields.get(2),
+    address = fields.get(3),
+    uses = fields.get(4),
+    expires = fields.get(5),
+    note = fields.get(6),
+    secret = fields.get(7);
+  if (
+    id?.kind !== "bytes" || id.value.length !== 16 || role?.kind !== "enum" ||
+    (role.value !== 1 && role.value !== 2) ||
+    (address && (address.kind !== "bytes" || address.value.length !== 32)) ||
+    uses?.kind !== "int" || expires?.kind !== "int" || note?.kind !== "bytes" ||
+    (secret && secret.kind !== "bytes") ||
+    fields.size !== 5 + Number(!!address) + Number(!!secret)
+  ) throw new TypeError("Invalid invitation");
+  return field((w) => {
+    w.bytes(new TextEncoder().encode("cf-invite/member-access\0"));
+    w.bytes(id.value);
+    w.u8(role.value);
+    w.bool(!!address);
+    if (address) w.bytes(address.value);
+    w.u32(Number(uses.value));
+    w.u64(expires.value);
+    w.u64(BigInt(note.value.length));
+    w.bytes(note.value);
+    if (secret) w.bytes(new Uint8Array(sha256(secret.value)));
+  });
 }

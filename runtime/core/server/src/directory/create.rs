@@ -34,6 +34,10 @@ pub struct CreationPolicy {
     pub sender_role: bool,
     #[serde(default)]
     pub plans: Vec<PathBuf>,
+    #[serde(default)]
+    pub invitation_by_secret: bool,
+    #[serde(default)]
+    pub invitation_lifetime_ms: i64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -51,25 +55,34 @@ enum Registration {
 pub(super) struct Live {
     pub core: SpaceInstance,
     pub journal: PathBuf,
-    pub root: Option<Instance>,
+    pub reader: std::cell::RefCell<commonfabric_core_store::binding::Reader>,
     pub instance: SpaceId,
     pub generation: u64,
     pub position: u64,
     pub subscribers: BTreeMap<SpaceId, Subscriber>,
 }
 
+impl CreationPolicy {
+    fn configure(&self, core: &mut SpaceInstance) {
+        core.set_invitation_settings(space_instance::InvitationSettings {
+            invitation_by_secret: self.invitation_by_secret,
+            max_lifetime_ms: self.invitation_lifetime_ms,
+        });
+    }
+}
+
 impl Live {
     fn new(
         core: SpaceInstance,
         journal: PathBuf,
-        root: Option<Instance>,
+        reader: commonfabric_core_store::binding::Reader,
         instance: SpaceId,
         generation: u64,
     ) -> Self {
         Self {
             core,
             journal,
-            root,
+            reader: std::cell::RefCell::new(reader),
             instance,
             generation,
             position: 1,
@@ -149,7 +162,6 @@ impl Directory {
             if let Registration::Active {
                 instance,
                 generation,
-                rooted,
                 ..
             } = registration
             {
@@ -168,17 +180,9 @@ impl Directory {
                     return Err("Space identity or generation mismatch".into());
                 }
                 let journal = space_instance::journal_path(&store);
-                let root = if rooted {
-                    Some(
-                        store
-                            .reader()?
-                            .read(|s| s.root_instance())?
-                            .ok_or("Missing root instance")?,
-                    )
-                } else {
-                    None
-                };
-                let core = SpaceInstance::open(store, directory.policy.sender_role)?;
+                let reader = store.reader()?;
+                let mut core = SpaceInstance::open(store, directory.policy.sender_role)?;
+                directory.policy.configure(&mut core);
                 if core.space_id() != id {
                     return Err("Space journal mismatch".into());
                 }
@@ -187,7 +191,7 @@ impl Directory {
                     directory.delete(id)?;
                     continue;
                 }
-                let mut live = Live::new(core, journal, root, instance, generation);
+                let mut live = Live::new(core, journal, reader, instance, generation);
                 live.recover(&path)?;
                 directory.live.insert(id, live);
             }
@@ -320,7 +324,8 @@ impl Directory {
             None
         };
         let journal = space_instance::journal_path(&store);
-        let core = SpaceInstance::create(
+        let reader = store.reader()?;
+        let mut core = SpaceInstance::create(
             store,
             space_instance::Genesis {
                 space_id: id,
@@ -330,6 +335,7 @@ impl Directory {
             },
             self.policy.sender_role,
         )?;
+        self.policy.configure(&mut core);
         let generation = core
             .space(actor)
             .map_err(|_| "Genesis owner unavailable")?
@@ -347,7 +353,7 @@ impl Directory {
             },
         )?;
         self.live
-            .insert(id, Live::new(core, journal, root, instance, generation));
+            .insert(id, Live::new(core, journal, reader, instance, generation));
         Ok(Created {
             space_id: id,
             generation,

@@ -2,13 +2,18 @@
 
 import { utf8Compare } from "@commonfabric/text/utf8";
 
-import type { FrameReader, FrameWriter } from "./binary.ts";
+import { type Bytes, FrameReader, FrameWriter } from "./binary.ts";
 import type {
   Installation,
   LockMode,
+  SaveCondition,
+  SavePattern,
+  SavePatternResult,
+  SaveReport,
   SaveResult,
   SourceBundle,
   SourceDiagnostic,
+  SourceReply,
   SourceResult,
 } from "./messages.ts";
 import { readResponse, writeResponse } from "./outcome.ts";
@@ -294,4 +299,156 @@ export function readSaveResult(r: FrameReader, requestId: number): SaveResult {
     default:
       throw new TypeError("Invalid save result");
   }
+}
+
+/** Encodes the same branch tag on every request that can target a branch. */
+export function branchField(id: bigint): [number, Bytes] {
+  const w = new FrameWriter("payload");
+  w.u64(id);
+  return [6, w.finish()];
+}
+
+/** Rejects ambiguous branch routing before delivering the message. */
+export function readBranch(bytes: Bytes, previous?: bigint): bigint {
+  if (previous !== undefined || bytes.length !== 8) {
+    throw new TypeError("Invalid branch");
+  }
+  return new FrameReader(bytes, "payload").u64();
+}
+
+type SourceFrame = SavePattern | SavePatternResult | SourceReply;
+
+/** Writes LIFE-63..70 extensions without changing a legacy frame. */
+export function writeAdministration(m: SourceFrame, fields: [number, Bytes][]) {
+  const add = (tag: number, write: (w: FrameWriter) => void) => {
+    const w = new FrameWriter("payload");
+    write(w);
+    fields.push([tag, w.finish()]);
+  };
+  if (m.kind === "save") {
+    if (m.branch !== undefined) fields.push(branchField(m.branch));
+    const c = m.condition;
+    if (c) {
+      add(7, (w) => {
+        switch (c.kind) {
+          case "first":
+            return w.u8(0);
+          case "expectedRevision":
+            w.u8(1);
+            return w.u64(c.revision);
+          case "expectedPlan":
+            w.u8(2);
+            return writeHash(w, c.planHash);
+          default:
+            throw new TypeError("Invalid condition");
+        }
+      });
+    }
+  }
+  if (m.kind !== "bundle") {
+    if (m.check) fields.push([8, Uint8Array.of(1)]);
+    if (m.clientEventId !== undefined) {
+      const id = Uint8Array.fromHex(m.clientEventId);
+      if (
+        id.length < 16 || id.length > 65536 || id.toHex() !== m.clientEventId
+      ) throw new TypeError("Invalid save event ID");
+      fields.push([9, id]);
+    }
+  }
+  if (m.kind !== "save" && m.revision !== undefined) {
+    fields.push([10, branchField(m.revision)[1]]);
+  }
+  if (m.kind === "saved") {
+    const { bundleId, report } = m;
+    if (bundleId !== undefined) add(11, (w) => writeHash(w, bundleId));
+    if (report) {
+      add(12, (w) => {
+        w.bool(report.planHash !== undefined);
+        if (report.planHash !== undefined) writeHash(w, report.planHash);
+        w.text(report.refusal ?? "");
+        w.list(report.changes, (change) => w.text(change));
+      });
+    }
+  }
+}
+
+/** Checks each known extension once, including lengths and nested types. */
+export function readAdministration(
+  m: SourceFrame,
+  r: FrameReader,
+): SourceFrame {
+  const seen = new Set<number>();
+  let branch: bigint | undefined, revision: bigint | undefined;
+  let condition: SaveCondition | undefined, report: SaveReport | undefined;
+  let check = false,
+    clientEventId: string | undefined,
+    bundleId: string | undefined;
+  r.endMessage((tag, b) => {
+    if (
+      m.kind === "bundle"
+        ? tag !== 10
+        : m.kind === "save"
+        ? tag < 6 || tag > 9
+        : tag < 8 || tag > 12
+    ) return;
+    if (seen.has(tag)) throw new TypeError("Duplicate administration field");
+    seen.add(tag);
+    const f = new FrameReader(b, "payload");
+    switch (tag) {
+      case 6:
+        branch = f.u64();
+        break;
+      case 7: {
+        switch (f.u8()) {
+          case 0:
+            condition = { kind: "first" };
+            break;
+          case 1:
+            condition = { kind: "expectedRevision", revision: f.u64() };
+            break;
+          case 2:
+            condition = { kind: "expectedPlan", planHash: f.bytes(32).toHex() };
+            break;
+          default:
+            throw new TypeError("Invalid save condition");
+        }
+        break;
+      }
+      case 8:
+        check = f.bool();
+        break;
+      case 9:
+        if (b.length < 16 || b.length > 65536) {
+          throw new TypeError("Invalid save event ID");
+        }
+        clientEventId = b.toHex();
+        return;
+      case 10:
+        revision = f.u64();
+        break;
+      case 11:
+        bundleId = f.bytes(32).toHex();
+        break;
+      case 12: {
+        const planHash = f.bool() ? f.bytes(32).toHex() : undefined;
+        const refusal = f.text();
+        report = {
+          ...(planHash && { planHash }),
+          ...(refusal && { refusal }),
+          changes: f.list(() => f.text()),
+        };
+      }
+    }
+    f.end();
+  });
+  return {
+    ...m,
+    ...(branch !== undefined && { branch }),
+    ...(revision !== undefined && { revision }),
+    ...(condition && { condition }),
+    ...(check ? { check } : {}),
+    ...(clientEventId && { clientEventId }),
+    ...(bundleId && { bundleId }),
+    ...(report && { report }),
+  };
 }

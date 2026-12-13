@@ -71,6 +71,7 @@ pub struct Event<'a> {
 }
 
 /// RULING-PENDING(IDENT-12) No serialization or diagnostic dump of the chain.
+#[derive(Clone)]
 pub struct Verified {
     authority: Authority,
     links: Vec<Delegation>,
@@ -136,16 +137,60 @@ impl Verified {
         self.authority.expires
     }
 
-    /// RULING-PENDING(IDENT-17) A principal-only transport cannot apply
-    /// per-request ceilings or separate integrity from access. Further
-    /// delegation is checked independently of row transport.
+    /// The initial signer lookup can admit only principals with at least
+    /// read access. The socket checks transport capabilities before welcome.
     pub(super) fn supports_principal_only(&self) -> bool {
+        self.authority.scope.role >= Ceiling::Reader
+    }
+
+    pub(crate) fn unrestricted(&self) -> bool {
         let scope = &self.authority.scope;
         !self.authority.acts_for
             && scope.spaces == Covered::All
             && scope.role == Ceiling::Owner
             && scope.verbs == Covered::All
             && scope.reads.is_none()
+    }
+
+    pub(crate) fn acts_for(&self) -> bool {
+        self.authority.acts_for
+    }
+
+    pub(crate) fn covers(&self, id: &[u8; 32]) -> bool {
+        self.authority
+            .scope
+            .spaces
+            .contains(&crate::auth::did(id).parse().expect("canonical DID"))
+    }
+
+    pub(crate) fn permits(&self, lineage: LineageId, verb: &str) -> bool {
+        self.cap().can_write()
+            && self
+                .authority
+                .scope
+                .verbs
+                .contains(&(lineage, verb.to_owned()))
+    }
+
+    /// Reserved owner metadata is private to the access principal.
+    pub(crate) fn owner_metadata(&self) -> bool {
+        self.admits_label(&Label {
+            confidentiality: vec![vec![Atom::User(self.authority.issuer.to_string())]],
+            ..Default::default()
+        })
+    }
+
+    pub(crate) fn bounded(&self) -> bool {
+        self.authority.scope.reads.is_some()
+    }
+
+    pub(crate) fn cap(&self) -> Role {
+        match self.authority.scope.role {
+            Ceiling::Owner => Role::Owner,
+            Ceiling::Writer => Role::Writer,
+            Ceiling::Reader => Role::Reader,
+            Ceiling::Sender => Role::Sender,
+        }
     }
 
     /// RULING-PENDING(IDENT-20) Signatures and scopes are immutable. Recheck
@@ -165,12 +210,7 @@ impl Verified {
         if !scope.spaces.contains(space) {
             return None;
         }
-        let cap = match scope.role {
-            Ceiling::Owner => Role::Owner,
-            Ceiling::Writer => Role::Writer,
-            Ceiling::Reader => Role::Reader,
-            Ceiling::Sender => Role::Sender,
-        };
+        let cap = self.cap();
         Some(role(self.access_principal(), members)?.min(cap))
     }
 
@@ -190,13 +230,17 @@ impl Verified {
         {
             return Ok(false);
         }
-        Ok(self.authority.scope.reads.as_ref().is_none_or(|bound| {
+        Ok(self.admits_label(label))
+    }
+
+    pub(crate) fn admits_label(&self, label: &Label) -> bool {
+        self.authority.scope.reads.as_ref().is_none_or(|bound| {
             let ceiling: Vec<_> = bound
                 .iter()
                 .map(|id| vec![Atom::User(id.to_string())])
                 .collect();
             is_more_restrictive_cnf(&label.confidentiality, &ceiling)
-        }))
+        })
     }
 
     /// RULING-PENDING(IDENT-15) RULING-PENDING(IDENT-16) Call at admission
@@ -239,20 +283,46 @@ impl Verified {
         {
             return Err(ReasonClass::Policy);
         }
-        Ok(self.authority.acts_for.then(|| Provenance {
+        Ok(self.provenance())
+    }
+
+    pub(crate) fn provenance(&self) -> Option<Provenance> {
+        self.authority.acts_for.then(|| Provenance {
             issuer: self.access_principal(),
             delegations: self.links.iter().map(|l| l.id).collect(),
-        }))
+        })
     }
 
     /// RULING-PENDING(IDENT-18) Checks the live issuer session and signature
     /// before handing the monotone record to the home space.
     pub(super) fn revoke(&self, record: &Revocation, time: u64) -> HostResult<()> {
         let policy = self.policy.as_ref().ok_or("Missing revocation provider")?;
-        if self.principal() != &record.issuer || !self.supports_principal_only() {
+        if self.principal() != &record.issuer || !self.unrestricted() {
             return Err("Revocation refused".into());
         }
         record.verify(&self.links, time, |l| policy.revoked(l))?;
         policy.revocations.record(&record.issuer, &record.target)
+    }
+}
+
+impl super::Lease {
+    /// Captures only facts already authenticated by the lease registry.
+    pub(crate) fn verified(&self) -> Option<Verified> {
+        let registry = self.sessions.0.lock().ok()?;
+        let session = registry.sessions.get(&self.token)?;
+        session.live(super::now()).ok()?;
+        Some(session.verified.clone())
+    }
+}
+
+impl super::Sessions {
+    pub(crate) fn unrestricted_principal(&self, token: &[u8; 32]) -> Option<PrincipalId> {
+        let registry = self.0.lock().ok()?;
+        let session = registry.sessions.get(token)?;
+        session.live(super::now()).ok()?;
+        session
+            .verified
+            .unrestricted()
+            .then(|| session.verified.access_principal())
     }
 }

@@ -114,13 +114,14 @@ fn decode_with_generation<T>(
     bytes: &[u8],
     read: impl FnOnce(&mut Reader<'_>, u8) -> Result<T>,
 ) -> std::result::Result<(T, Option<u64>), DecodeError> {
-    decode_extended(bytes, read, &mut Vec::new()).map(|(m, o)| (m, o.generation))
+    decode_extended(bytes, read, &mut Vec::new(), &mut None).map(|(m, o)| (m, o.generation))
 }
 
 fn decode_extended<T>(
     bytes: &[u8],
     read: impl FnOnce(&mut Reader<'_>, u8) -> Result<T>,
     ended: &mut Vec<(u32, u32)>,
+    branch: &mut Option<u64>,
 ) -> std::result::Result<(T, ReadOptions), DecodeError> {
     let mut r = Reader::new(bytes)?;
     let kind = r.u8()?;
@@ -136,7 +137,9 @@ fn decode_extended<T>(
     let mut once = None;
     if kind != 3 {
         for (tag, value) in r.list(|r| Ok((r.u8()?, r.blob()?)))? {
-            if matches!(kind, 0 | 4 | 5) && tag == 2 {
+            if kind == 0 && tag == 6 {
+                read_branch(branch, &value)?;
+            } else if matches!(kind, 0 | 4 | 5) && tag == 2 {
                 if options.generation.is_some() {
                     return Err(CodecError("Duplicate generation").into());
                 }
@@ -454,6 +457,10 @@ pub enum RowMessage {
 impl SubscribeMessage {
     /// Encodes all requested read extensions in tag order.
     pub fn encode_read(&self, options: &ReadOptions) -> Result<Vec<u8>> {
+        self.encode_scoped(options, None)
+    }
+
+    pub fn encode_scoped(&self, options: &ReadOptions, branch: Option<u64>) -> Result<Vec<u8>> {
         let mut bytes = ClientMessage::Subscribe(self.clone()).encode()?;
         let mut fields = Vec::new();
         if let Some(g) = options.generation {
@@ -476,6 +483,9 @@ impl SubscribeMessage {
             }
             fields.push((4, value));
         }
+        if let Some(b) = branch {
+            fields.push((6, b.to_le_bytes().to_vec()));
+        }
         bytes.truncate(bytes.len() - 4);
         bytes.extend_from_slice(&(fields.len() as u32).to_le_bytes());
         for (tag, value) in fields {
@@ -495,6 +505,18 @@ impl SubscribeMessage {
 impl ClientMessage {
     /// Encodes a complete client message.
     pub fn encode(&self) -> Result<Vec<u8>> {
+        self.encode_scoped(None)
+    }
+
+    pub fn encode_scoped(&self, branch: Option<u64>) -> Result<Vec<u8>> {
+        if let Some(id) = branch {
+            if let Self::Subscribe(m) = self {
+                return m.encode_scoped(&ReadOptions::default(), Some(id));
+            }
+            if !matches!(self, Self::Event(_)) {
+                return Err(CodecError("Unexpected branch"));
+            }
+        }
         let mut w = Writer::new();
         match self {
             Self::DesignateRoot {
@@ -550,12 +572,16 @@ impl ClientMessage {
                 distinct(m.dependencies.iter())?;
                 w.list(&m.dependencies, |w, id| w.identifier(id))?;
                 w.optional(m.evidence.as_deref(), Writer::blob)?;
+                w.u32(u32::from(m.plan.is_some()) + u32::from(branch.is_some()))?;
                 if let Some(plan) = m.plan {
-                    w.u32(1)?;
                     w.u8(EVENT_PLAN)?;
                     w.blob(&plan)?;
-                    return w.finish_fields();
                 }
+                if let Some(id) = branch {
+                    w.u8(6)?;
+                    w.blob(&id.to_le_bytes())?;
+                }
+                return w.finish_fields();
             }
         }
         w.finish_message()
@@ -570,7 +596,20 @@ impl ClientMessage {
 
     /// Retains the row options for the session dispatcher.
     pub fn decode_read(bytes: &[u8]) -> std::result::Result<(Self, ReadOptions), DecodeError> {
-        let (message, options) = decode_extended(bytes, read_client, &mut Vec::new())?;
+        Self::decode_scoped(bytes).map(|(m, o, _)| (m, o))
+    }
+
+    pub fn decode_scoped(
+        bytes: &[u8],
+    ) -> std::result::Result<(Self, ReadOptions, Option<u64>), DecodeError> {
+        let mut event_branch = None;
+        let mut branch = None;
+        let (message, options) = decode_extended(
+            bytes,
+            |r, k| read_client_scoped(r, k, &mut event_branch),
+            &mut Vec::new(),
+            &mut branch,
+        )?;
         if options.generation.is_some()
             && matches!(
                 message,
@@ -582,7 +621,7 @@ impl ClientMessage {
         {
             return Err(CodecError("Missing generation positions").into());
         }
-        Ok((message, options))
+        Ok((message, options, branch.or(event_branch)))
     }
 
     /// Decodes one client message or signals an opaque kind to skip.
@@ -608,7 +647,8 @@ impl FrameMessage {
         bytes: &[u8],
     ) -> std::result::Result<(Self, Vec<RefusalMessage>), DecodeError> {
         let mut ended = Vec::new();
-        let (ServerMessage::Frame(frame), _) = decode_extended(bytes, read_server, &mut ended)?
+        let (ServerMessage::Frame(frame), _) =
+            decode_extended(bytes, read_server, &mut ended, &mut None)?
         else {
             return Err(CodecError("Expected a frame").into());
         };
@@ -738,7 +778,24 @@ impl RowMessage {
     }
 }
 
+fn read_branch(branch: &mut Option<u64>, bytes: &[u8]) -> Result<()> {
+    if branch.is_some() {
+        return Err(CodecError("Duplicate branch"));
+    }
+    *branch = Some(u64::from_le_bytes(
+        bytes.try_into().map_err(|_| CodecError("Invalid branch"))?,
+    ));
+    Ok(())
+}
+
 fn read_client(r: &mut Reader<'_>, tag: u8) -> Result<ClientMessage> {
+    read_client_scoped(r, tag, &mut None)
+}
+fn read_client_scoped(
+    r: &mut Reader<'_>,
+    tag: u8,
+    branch: &mut Option<u64>,
+) -> Result<ClientMessage> {
     Ok(match tag {
         12 => ClientMessage::DesignateRoot {
             client_event_id: r.identifier()?,
@@ -779,7 +836,9 @@ fn read_client(r: &mut Reader<'_>, tag: u8) -> Result<ClientMessage> {
             };
             distinct(event.dependencies.iter())?;
             for (tag, bytes) in r.list(|r| Ok((r.u8()?, r.blob()?)))? {
-                if tag == EVENT_PLAN {
+                if tag == 6 {
+                    read_branch(branch, &bytes)?;
+                } else if tag == EVENT_PLAN {
                     if event.plan.is_some() {
                         return Err(CodecError("Duplicate event plan"));
                     }

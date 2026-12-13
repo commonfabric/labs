@@ -11,6 +11,8 @@ use commonfabric_core_verify::InstalledProgram;
 use plan::{Location, Refusal};
 
 #[cfg(feature = "tooling")]
+pub mod administration;
+#[cfg(feature = "tooling")]
 mod batch;
 mod browser;
 #[cfg(not(feature = "tooling"))]

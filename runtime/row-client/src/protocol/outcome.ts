@@ -181,7 +181,7 @@ function signed(w: FrameWriter, n: bigint): void {
 }
 
 /** Encodes the result when a host splits a frame by space. */
-function writeValue(w: FrameWriter, v: ResultValue, depth = 0): void {
+export function writeValue(w: FrameWriter, v: ResultValue, depth = 0): void {
   if (depth >= 32) throw new RangeError("Nested result exceeds depth limit");
   const optional = (value?: ResultValue) => {
     w.bool(value !== undefined);

@@ -12,7 +12,7 @@ use crate::{
     queue::rejected,
 };
 use commonfabric_core_abi::space::{decode_evidence, space_verb};
-use commonfabric_core_exec::space_instance::{PrincipalId, Session};
+use commonfabric_core_exec::space_instance::{AdminError, PrincipalId, Session};
 use commonfabric_core_ir::bundle::content_hash;
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
@@ -54,6 +54,28 @@ fn index(path: &Path, key: Retry, receipt: &call::Outcome) -> HostResult<()> {
         .encode()
         .ok_or("Invalid space receipt")?;
     replace(&path.join(name(key)), &bytes)
+}
+
+/// Keep only the public write provenance next to a settled event. Never
+/// persist signed links, invitation arguments or the session token.
+pub(super) fn provenance(peer: &super::Peer, file: &Path, position: u64) -> HostResult<()> {
+    if let Some(proof) = peer.verified.provenance() {
+        let record = serde_json::json!({
+            "position": position,
+            "issuer":proof.issuer.0,
+            "principal":peer.verified.principal().digest(),
+            "delegations":proof.delegations
+        });
+        replace(
+            &file.with_extension("provenance"),
+            &serde_json::to_vec(&record)?,
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn checkpoint(path: &Path, position: u64) -> HostResult<()> {
+    save(path, position, None)
 }
 
 impl Live {
@@ -115,8 +137,10 @@ impl Live {
     pub(super) fn settle(
         &mut self,
         path: &Path,
-        session: Session,
+        peer: &super::Peer,
         m: &EventMessage,
+        branch: Option<u64>,
+        pool: &crate::compile::CompilePool,
     ) -> HostResult<Outcome> {
         if m.plan.is_some_and(|hash| hash != super::views::plan().0)
             || m.owning_row.is_some()
@@ -129,10 +153,90 @@ impl Live {
         let Some(target) = m.outcome_target() else {
             return Ok(rejected(ReasonClass::Invalid));
         };
+        let session = peer.session;
+        let key = Retry::new(session.principal.0, target, &m.client_event_id);
+        if m.handler == 6 || m.handler >= 9 {
+            let target = branch.map_or(target, |id| {
+                content_hash(&[target.as_slice(), &id.to_le_bytes()].concat())
+            });
+            let key = Retry::new(session.principal.0, target, &m.client_event_id);
+            if let SettledState::Found(receipt) = self.lookup(path, key)? {
+                return Ok(Outcome::Receipt(Box::new(receipt)));
+            }
+            let disposition = match self.admin(peer, m, branch, pool) {
+                Ok(value) => {
+                    let position = if let Some(id) = branch {
+                        self.branch(peer, id).ok_or("Missing branch")?.event_count as u64
+                    } else {
+                        self.position += 1;
+                        self.position
+                    };
+                    Disposition::Committed {
+                        positions: call::Positions {
+                            space: position,
+                            user: None,
+                        },
+                        result: call::Shown::Value(value),
+                        minted: vec![],
+                    }
+                }
+                Err(AdminError::Store(e)) => return Err(e.into()),
+                Err(AdminError::History(commonfabric_core_store::history::Error::Store(e))) => {
+                    return Err(e.into());
+                }
+                Err(err) => {
+                    let class = match err {
+                        AdminError::Refused(c) => c,
+                        AdminError::Save(r) => r.class(),
+                        _ => ReasonClass::Guard,
+                    };
+                    Disposition::Refused {
+                        reason: call::Reason::new(class),
+                    }
+                }
+            };
+            let receipt = call::Outcome {
+                event: Some(m.client_event_id.clone()),
+                request: None,
+                generation: self.generation,
+                disposition,
+            };
+            if let Disposition::Committed { positions, .. } = &receipt.disposition {
+                provenance(peer, &path.join(name(key)), positions.space)?;
+            }
+            index(path, key, &receipt)?;
+            if branch.is_none() {
+                save(path, self.position, None)?;
+            }
+            return Ok(Outcome::Receipt(Box::new(receipt)));
+        }
+        if branch.is_some() {
+            return Ok(rejected(ReasonClass::Policy));
+        }
         let evidence = m.evidence.as_deref().and_then(decode_evidence);
         let Some(verb) = space_verb(m.handler, &m.arguments) else {
-            return super::review::unavailable(path, &self.core, session, m, evidence.as_ref());
+            return Ok(rejected(ReasonClass::Invalid));
         };
+        // The invitation journal stores its own durable retry decisions.
+        // A write-ahead copy of the wire arguments would retain raw secrets.
+        if matches!(m.handler, 5 | 7 | 8) {
+            let receipt = self.core.invoke(
+                &ReviewCrypto,
+                session,
+                &m.client_event_id,
+                verb,
+                evidence.as_ref(),
+                now() as i64,
+            )?;
+            if receipt.generation != 0
+                || matches!(receipt.disposition, Disposition::Committed { .. })
+            {
+                self.advance(&receipt);
+                index(path, key, &receipt)?;
+                save(path, self.position, None)?;
+            }
+            return Ok(Outcome::Receipt(Box::new(receipt)));
+        }
         let pending = Pending {
             journal_len: fs::metadata(&self.journal)?.len(),
             principal: session.principal.0,

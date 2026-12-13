@@ -6,12 +6,14 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
+use crate::{compile::CompilePool, lifecycle::chain::Verified};
 use commonfabric_core_abi::{
+    administration::Options,
     outcome_query::Settled,
     resolve::ResolvedMessage,
-    space::{CreateResult, Created, Nonce, reviewed_verb},
+    space::{CreateResult, Created, reviewed_verb},
 };
-use commonfabric_core_exec::space_instance::{ReviewError, Session};
+use commonfabric_core_exec::space_instance::{BranchView, Role, SPACE_VERBS, Session, SpaceVerbId};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -24,7 +26,6 @@ use crate::{
     HostResult,
     exec_core::Retry,
     http::socket::Request,
-    lifecycle::now,
     protocol::{
         ClientMessage, Dictionaries, EventOutcome, FirstMessage, FrameMessage, ServerMessage,
         SubscriptionDelta, with_generation,
@@ -35,8 +36,11 @@ use crate::{
 pub(crate) type DeliveryQueue = mpsc::Receiver<(Vec<u8>, OwnedSemaphorePermit)>;
 
 pub(crate) struct Peer {
-    id: SpaceId,
+    pub(super) id: SpaceId,
     pub session: Session,
+    pub verified: Verified,
+    registry: crate::lifecycle::Sessions,
+    token: [u8; 32],
     pub closed: CancellationToken,
     output: mpsc::Sender<(Vec<u8>, OwnedSemaphorePermit)>,
     capacity: Arc<Semaphore>,
@@ -44,12 +48,21 @@ pub(crate) struct Peer {
 }
 
 impl Peer {
-    pub fn channel(id: SpaceId, session: Session) -> (Arc<Self>, DeliveryQueue) {
+    pub fn channel(
+        id: SpaceId,
+        session: Session,
+        verified: Verified,
+        registry: crate::lifecycle::Sessions,
+        token: [u8; 32],
+    ) -> (Arc<Self>, DeliveryQueue) {
         let (output, receiver) = mpsc::channel(Limits::default().max_outbound_messages);
         (
             Arc::new(Self {
                 id,
                 session,
+                verified,
+                registry,
+                token,
                 output,
                 capacity: Arc::new(Semaphore::new(Limits::default().max_outbound_bytes)),
                 closed: CancellationToken::new(),
@@ -57,6 +70,38 @@ impl Peer {
             }),
             receiver,
         )
+    }
+
+    pub(super) fn access(&self, live: &Live) -> Option<Role> {
+        self.registry.principal(&self.token)?;
+        if !self.verified.covers(&live.core.space_id()) {
+            return None;
+        }
+        Some(
+            live.core
+                .role(self.session.principal)?
+                .min(self.verified.cap()),
+        )
+    }
+
+    pub(super) fn permits(&self, verb: SpaceVerbId) -> bool {
+        let Some((name, _)) = SPACE_VERBS.iter().find(|(_, v)| *v == verb) else {
+            return false;
+        };
+        self.verified.permits(views::LINEAGE.0, name)
+            && (self.verified.owner_metadata() || matches!(verb, SpaceVerbId::Leave))
+            && !(self.session.acts_for
+                && matches!(
+                    verb,
+                    SpaceVerbId::Grant
+                        | SpaceVerbId::Revoke
+                        | SpaceVerbId::Delete
+                        | SpaceVerbId::Leave
+                        | SpaceVerbId::Recover
+                        | SpaceVerbId::Invite
+                        | SpaceVerbId::Withdraw
+                        | SpaceVerbId::Redeem
+                ))
     }
 
     fn send(&self, bytes: Vec<u8>) {
@@ -113,13 +158,19 @@ fn frame() -> FrameMessage {
 }
 
 impl Directory {
-    pub(crate) fn dispatch(&mut self, peer: &Arc<Peer>, request: Request) -> HostResult<()> {
+    pub(crate) fn dispatch(
+        &mut self,
+        peer: &Arc<Peer>,
+        request: Request,
+        extensions: Options,
+        compiler: &CompilePool,
+    ) -> HostResult<()> {
         if self.fenced {
             return Err("Directory needs recovery".into());
         }
         let actor = peer.session.principal;
         if let Request::Create(m) = &request {
-            let result = if peer.session.acts_for {
+            let result = if !peer.verified.unrestricted() {
                 CreateResult::Refused
             } else {
                 self.create(actor, &m.genesis)
@@ -150,49 +201,60 @@ impl Directory {
             peer.refuse(&request);
             return Ok(());
         };
-        let Some(access) = live.core.role(actor) else {
+        let branch = extensions.branch;
+        let membership = peer.access(live);
+        let invitation = matches!(&request,Request::View(ClientMessage::Subscribe(m),o) if m.view==5 && o.once)
+            || matches!(&request,Request::View(ClientMessage::Event(m),_) if m.handler==SpaceVerbId::Redeem as u32);
+        if peer.registry.principal(&peer.token).is_none()
+            || !peer.verified.covers(&id)
+            || membership.is_none() && !invitation
+            || invitation
+                && (branch.is_some() || peer.session.acts_for || !peer.verified.owner_metadata())
+            || branch.is_some_and(|id| live.branch(peer, id).is_none())
+        {
             peer.refuse(&request);
             return Ok(());
-        };
+        }
+        let access = membership.unwrap_or(Role::Sender);
         let response = match &request {
-            Request::Review(m) if access.is_owner() && !peer.session.acts_for => {
-                let verb = reviewed_verb(m.verb_id).ok_or("Invalid reviewed verb")?;
-                let issued = now() as i64;
-                match live.core.reviews().issue_nonce(
-                    id,
-                    verb,
-                    actor,
-                    peer.session.acts_for,
-                    issued,
-                    60_000,
-                ) {
-                    Ok(n) => {
-                        super::review::record(&path, actor, verb, issued, n)?;
-                        Nonce {
-                            seq: 1,
-                            request_id: m.request_id,
-                            nonce: n.nonce,
-                            expires_at_ms: n.expires_at_ms as u64,
-                        }
-                        .encode()
-                    }
-                    Err(ReviewError::Refused(_)) => None,
-                    Err(ReviewError::Store(e)) => return Err(e.into()),
-                }
+            Request::Review(m)
+                if access.is_owner()
+                    && reviewed_verb(m.verb_id).is_some_and(|v| peer.permits(v)) =>
+            {
+                super::review::issue(&mut live.core, peer.session, m)?
             }
-            Request::Resolve(m, Some(address)) => {
-                live.resolve(access, address).and_then(|result| {
+            Request::Source(m) if access.is_owner() => {
+                let (reply, changed) =
+                    live.source_request(peer, m, &extensions, compiler, &path)?;
+                if let Some(bytes) = reply {
+                    peer.send(bytes);
+                } else {
+                    peer.refuse(&request);
+                }
+                if changed {
+                    live.publish(peer, None, true, branch, true)?;
+                }
+                return Ok(());
+            }
+            Request::Resolve(m, Some(address)) => live
+                .resolve(access, address, peer, branch)
+                .and_then(|result| {
                     ResolvedMessage {
                         seq: 1,
                         request_id: m.request_id,
                         result,
                     }
                     .encode()
-                })
-            }
+                }),
             Request::Describe(m) if m.instance == live.instance => {
-                views::describe(m.request_id, access).encode()
+                views::describe(m.request_id, access, peer).encode()
             }
+            Request::Describe(m) if access.can_read() => live
+                .instance_plan(peer, m.instance, branch)
+                .and_then(|p| {
+                    crate::describe::describe_plan(m, access, p.hash, &p.plan, p.lock.as_deref())
+                })
+                .and_then(|d| d.encode()),
             Request::View(ClientMessage::Subscribe(m), options)
                 if m.instance == live.instance && (access.can_read() || options.once) =>
             {
@@ -201,10 +263,9 @@ impl Directory {
                     || subs.len() >= Limits::default().max_subscriptions_per_session
                 {
                     None
-                } else if let Some(mut demand) = Demand::new(m, options) {
+                } else if let Some(mut demand) = Demand::new(m, options, branch) {
                     let mut dictionaries = frame().dictionaries;
-                    let Some(rows) =
-                        demand.release(live, actor, m.sub_id, &mut dictionaries, false)
+                    let Some(rows) = demand.release(live, peer, m.sub_id, &mut dictionaries, false)
                     else {
                         peer.refuse(&request);
                         return Ok(());
@@ -213,7 +274,7 @@ impl Directory {
                         seq: 1,
                         sub_id: m.sub_id,
                         request_id: m.request_id,
-                        positions: live.positions(),
+                        positions: live.positions_for(peer, branch),
                         dictionaries,
                         rows,
                         support_rows: vec![],
@@ -243,9 +304,10 @@ impl Directory {
                     return Ok(());
                 };
                 let mut batch = frame();
+                let branch = subscriber.demands.get(&m.sub_id).and_then(|d| d.branch);
                 let delta = subscriber.demands.get_mut(&m.sub_id).and_then(|d| {
                     let old = std::mem::replace(&mut d.window, m.window.clone());
-                    let bytes = d.release(live, actor, m.sub_id, &mut batch.dictionaries, true);
+                    let bytes = d.release(live, peer, m.sub_id, &mut batch.dictionaries, true);
                     if bytes.is_none() {
                         d.window = old;
                     }
@@ -256,7 +318,7 @@ impl Directory {
                     batch.deltas.push(SubscriptionDelta {
                         sub_id: m.sub_id,
                         request_id: Some(m.request_id),
-                        positions: live.positions(),
+                        positions: live.positions_for(peer, branch),
                         delta,
                     });
                     Some(batch.encode_batch(live.generation, &[])?)
@@ -278,8 +340,40 @@ impl Directory {
                 return Ok(());
             }
             Request::View(ClientMessage::Event(m), _) if m.instance == live.instance => {
+                let Some(&(_, verb)) = SPACE_VERBS.iter().find(|(_, v)| *v as u32 == m.handler)
+                else {
+                    peer.refuse(&request);
+                    return Ok(());
+                };
+                if !peer.permits(verb)
+                    || access < views::required_role(verb)
+                    || (peer.session.acts_for && m.evidence.is_some())
+                {
+                    if invitation {
+                        peer.refuse(&request);
+                    } else {
+                        let reason = if peer.session.acts_for
+                            && (m.evidence.is_some() || reviewed_verb(m.handler).is_some())
+                        {
+                            crate::protocol::ReasonClass::Evidence
+                        } else {
+                            crate::protocol::ReasonClass::Policy
+                        };
+                        live.publish(
+                            peer,
+                            Some(EventOutcome {
+                                client_event_id: m.client_event_id.clone(),
+                                kind: crate::queue::rejected(reason),
+                            }),
+                            false,
+                            branch,
+                            false,
+                        )?;
+                    }
+                    return Ok(());
+                }
                 let previous = live.position;
-                let result = match live.settle(&path, peer.session, m) {
+                let result = match live.settle(&path, peer, m, branch, compiler) {
                     Ok(result) => result,
                     Err(error) => {
                         self.fenced = true;
@@ -291,18 +385,30 @@ impl Directory {
                         return Err(error);
                     }
                 };
-                let changed = live.position > previous;
+                let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
+                if invitation && !committed {
+                    peer.refuse(&request);
+                    return Ok(());
+                }
+                let changed = live.position > previous
+                    || committed && (branch.is_some() || m.handler >= 9 || m.handler == 6);
                 let event = EventOutcome {
                     client_event_id: m.client_event_id.clone(),
                     kind: result,
                 };
-                live.publish(peer, event, changed || live.core.deleted())?;
+                live.publish(
+                    peer,
+                    Some(event),
+                    changed || live.core.deleted(),
+                    branch,
+                    matches!(m.handler, 5 | 7),
+                )?;
                 if live.core.deleted() {
                     self.delete(id)?;
                 }
                 return Ok(());
             }
-            Request::Outcome(m) => {
+            Request::Outcome(m) if !peer.verified.bounded() && !peer.session.acts_for => {
                 let key = Retry {
                     principal: actor.0,
                     target: m.target,
@@ -328,29 +434,59 @@ impl Directory {
 }
 
 impl Live {
-    fn publish(&mut self, caller: &Peer, event: EventOutcome, changed: bool) -> HostResult<()> {
-        let mut reply = Some(event);
+    pub(super) fn branch(&self, peer: &Peer, id: u64) -> Option<BranchView> {
+        if !peer.access(self)?.is_owner() {
+            return None;
+        }
+        self.core
+            .branches(peer.session.principal)
+            .ok()?
+            .into_iter()
+            .find(|v| v.branch_id == id)
+    }
+
+    fn positions_for(&self, peer: &Peer, branch: Option<u64>) -> crate::protocol::Positions {
+        let mut pos = self.positions();
+        if let Some(view) = branch.and_then(|id| self.branch(peer, id)) {
+            pos.space = view.event_count as u64;
+        }
+        pos
+    }
+
+    fn publish(
+        &mut self,
+        caller: &Peer,
+        mut reply: Option<EventOutcome>,
+        changed: bool,
+        branch: Option<u64>,
+        private: bool,
+    ) -> HostResult<()> {
         if changed {
             let mut subscribers = std::mem::take(&mut self.subscribers);
             subscribers.retain(|&id, subscriber| {
                 let Some(peer) = subscriber.peer.upgrade() else {
                     return false;
                 };
+                if private
+                    && !(peer.access(self) == Some(Role::Owner) && peer.verified.owner_metadata())
+                {
+                    return true;
+                }
                 let mut batch = frame();
                 let mut ended = Vec::new();
                 let mut subs = peer.subs.lock().expect("session subscriptions");
                 subscriber.demands.retain(|&sub, demand| {
-                    if let Some(delta) = demand.release(
-                        self,
-                        peer.session.principal,
-                        sub,
-                        &mut batch.dictionaries,
-                        true,
-                    ) {
+                    if (private && demand.view < 6) || (branch.is_some() && branch != demand.branch)
+                    {
+                        return true;
+                    }
+                    if let Some(delta) =
+                        demand.release(self, &peer, sub, &mut batch.dictionaries, true)
+                    {
                         batch.deltas.push(SubscriptionDelta {
                             sub_id: sub,
                             request_id: None,
-                            positions: self.positions(),
+                            positions: self.positions_for(&peer, demand.branch),
                             delta,
                         });
                         true
@@ -362,6 +498,9 @@ impl Live {
                 });
                 if id == caller.id {
                     batch.outcomes.extend(reply.take());
+                }
+                if batch.outcomes.is_empty() && batch.deltas.is_empty() && ended.is_empty() {
+                    return !subscriber.demands.is_empty();
                 }
                 match batch.encode_batch(self.generation, &ended) {
                     Ok(bytes) => peer.send(bytes),

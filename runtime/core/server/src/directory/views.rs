@@ -9,9 +9,7 @@ use commonfabric_core_abi::{
 use commonfabric_core_address::{Address, Entity};
 use commonfabric_core_exec::{
     client::views::{self, Image, Output, Row},
-    space_instance::{
-        ChangeCause, PrincipalId, Role, SPACE_VERBS, SPACE_VIEWS, SpaceVerbId, Subject,
-    },
+    space_instance::{ChangeCause, Role, SPACE_VERBS, SPACE_VIEWS, SpaceVerbId, Subject},
 };
 use commonfabric_core_ir::{
     bundle::content_hash,
@@ -23,11 +21,11 @@ use commonfabric_core_store::schema::Value;
 use super::create::Live;
 use crate::protocol::{Dictionaries, Positions, ReadOptions, SubscribeMessage, ViewWindow};
 
-const LINEAGE: LineageId = LineageId(*b"commonfabric-space-instance-v001");
+pub(super) const LINEAGE: LineageId = LineageId(*b"commonfabric-space-instance-v001");
 
 pub(super) fn plan() -> PlanHash {
     PlanHash(content_hash(
-        b"cf-space/v1:me,space,members,changes;grant,revoke,leave,delete",
+        b"cf-space/v1:me,space,members,changes,invitation,invitations,redemptions,lineages,instances,history,branches;grant,revoke,leave,delete,invite,recover,withdraw,redeem,instantiate,bind,remove,forget,branch,merge,discard,undo",
     ))
 }
 
@@ -67,6 +65,56 @@ fn columns(view: u32) -> Option<&'static [(&'static str, &'static str)]> {
             ("evidenceDigest?", "bytes"),
             ("surface?", "enum"),
         ],
+        5 => &[
+            ("note", "bytes"),
+            ("role", "enum"),
+            ("expiresAtMs", "int"),
+            ("issuer", "bytes"),
+            ("rootLineage?", "bytes"),
+        ],
+        6 => &[
+            ("id", "bytes"),
+            ("state", "enum"),
+            ("remainingUses", "int"),
+            ("role", "enum"),
+            ("addressee?", "bytes"),
+            ("note", "bytes"),
+            ("expiresAtMs", "int"),
+            ("issuer", "bytes"),
+            ("createdAt", "int"),
+            ("withdrawnAt?", "int"),
+        ],
+        7 => &[
+            ("invitation", "bytes"),
+            ("principal", "bytes"),
+            ("role", "enum"),
+            ("position", "int"),
+            ("redeemedAtMs", "int"),
+        ],
+        8 => &[
+            ("lineage", "bytes"),
+            ("planHash", "bytes"),
+            ("revision", "int"),
+            ("hasBundle", "bool"),
+            ("bundleId?", "bytes"),
+            ("succession", "bytes"),
+        ],
+        9 => &[
+            ("instance", "bytes"),
+            ("lineage", "bytes"),
+            ("owningRow?", "bytes"),
+            ("createdBy", "bytes"),
+            ("createdAt", "int"),
+            ("root", "bool"),
+        ],
+        10 => &[("position", "int"), ("timeMs", "int")],
+        11 => &[
+            ("branch", "bytes"),
+            ("base", "int"),
+            ("createdBy", "bytes"),
+            ("events", "int"),
+            ("effects", "int"),
+        ],
         _ => return None,
     })
 }
@@ -95,46 +143,87 @@ fn export(id: u32, name: &str, kind: ExportKind) -> Export {
     }
 }
 
-pub(super) fn describe(request_id: u32, role: Role) -> Described {
+pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer) -> Described {
     let mut exports = Vec::new();
     for (index, name) in SPACE_VIEWS.iter().enumerate() {
         let id = index as u32 + 1;
         let Some(cols) = columns(id) else {
             continue;
         };
-        if !role.can_read() || (id > 2 && !role.is_owner()) {
+        if !role.can_read()
+            || (id > 2 && id != 5 && (!role.is_owner() || !peer.verified.owner_metadata()))
+            || (id == 5 && (peer.session.acts_for || !peer.verified.owner_metadata()))
+        {
             continue;
         }
         let mut e = export(id, name, ExportKind::View);
+        if id == 5 {
+            e.kind = ExportKind::Query;
+            if let Type::Record(params) = fields(&[("id", "bytes"), ("secret?", "bytes")]) {
+                e.parameters = params;
+            }
+        }
         e.rows = Some(fields(cols));
         exports.push(e);
     }
     for (name, verb) in SPACE_VERBS {
-        if !matches!(
-            verb,
-            SpaceVerbId::Grant | SpaceVerbId::Revoke | SpaceVerbId::Leave | SpaceVerbId::Delete
-        ) {
-            continue;
-        }
-        if !role.can_read() && verb != SpaceVerbId::Leave {
+        use SpaceVerbId::*;
+        if !role.can_read() && verb != Leave {
             continue;
         }
         let mut e = export(verb as u32, name, ExportKind::Verb);
         e.event = Some(fields(match verb {
-            SpaceVerbId::Grant => &[("subject", "bytes"), ("role", "enum")],
-            SpaceVerbId::Revoke => &[("subject", "bytes")],
-            SpaceVerbId::Delete => &[("space", "bytes")],
-            _ => &[],
+            Grant => &[("subject", "bytes"), ("role", "enum")],
+            Revoke => &[("subject", "bytes")],
+            Delete => &[("space", "bytes")],
+            Invite => &[
+                ("id", "bytes"),
+                ("role", "enum"),
+                ("addressee?", "bytes"),
+                ("uses", "int"),
+                ("expiresAtMs", "int"),
+                ("note", "bytes"),
+                ("secret?", "bytes"),
+            ],
+            Withdraw => &[("id", "bytes")],
+            Redeem => &[("id", "bytes"), ("secret?", "bytes")],
+            Instantiate => &[
+                ("lineage", "bytes"),
+                ("bindings", "record"),
+                ("root", "bool"),
+            ],
+            Bind => &[
+                ("instance", "bytes"),
+                ("input", "int"),
+                ("binding", "value"),
+            ],
+            Remove => &[("instance", "bytes")],
+            Forget => &[("lineage", "bytes")],
+            Recover | Branch => &[("position", "bytes")],
+            Merge | Discard => &[("branch", "bytes")],
+            Undo => &[("event", "bytes"), ("sender?", "bytes")],
+            Leave => &[],
         }));
-        e.result = Some(Type::Scalar("unit".into()));
-        e.callable = Some(if verb == SpaceVerbId::Leave || role.is_owner() {
+        e.result = Some(match verb {
+            Redeem => fields(&[("role", "enum"), ("root?", "ref")]),
+            Branch | Instantiate => Type::Scalar("bytes".into()),
+            _ => Type::Scalar("unit".into()),
+        });
+        let required = required_role(verb);
+        if required == Role::Owner {
+            e.requirements.push("owner".into());
+        }
+        if required == Role::Writer {
+            e.requirements.push("writer".into());
+        }
+        if commonfabric_core_abi::space::reviewed_verb(verb as u32).is_some() {
+            e.requirements.push("review".into());
+        }
+        e.callable = Some(if role >= required && peer.permits(verb) {
             Callable::AtCommit
         } else {
             Callable::DoesNotMeet
         });
-        if verb != SpaceVerbId::Leave {
-            e.requirements = vec!["owner".into(), "review".into()];
-        }
         exports.push(e);
     }
     Described {
@@ -146,25 +235,95 @@ pub(super) fn describe(request_id: u32, role: Role) -> Described {
     }
 }
 
+pub(super) fn required_role(verb: SpaceVerbId) -> Role {
+    use SpaceVerbId::*;
+    match verb {
+        Leave | Redeem => Role::Sender,
+        Instantiate | Bind | Remove | Undo => Role::Writer,
+        _ => Role::Owner,
+    }
+}
+
+pub(super) struct InstancePlan {
+    pub hash: PlanHash,
+    pub plan: commonfabric_core_ir::plan::ExecutablePlan,
+    pub lock: Option<Vec<u8>>,
+}
+
 impl Live {
-    pub(super) fn resolve(&self, role: Role, address: &Address) -> Option<Resolved> {
+    pub(super) fn instance_plan(
+        &self,
+        peer: &super::Peer,
+        id: [u8; 32],
+        branch: Option<u64>,
+    ) -> Option<InstancePlan> {
+        let id = Id::from_bytes(id);
+        if !self.core.live_instance(id) || !peer.access(self)?.can_read() || peer.verified.bounded()
+        {
+            return None;
+        }
+        let mut reader = self.reader.borrow_mut();
+        let row = reader.read(|s| s.instance(id)).ok()??;
+        let mut hash = row.plan;
+        let mut lock = None;
+        let mut bytes = None;
+        if let Some(branch) = branch {
+            let view = self.branch(peer, branch)?;
+            let image = super::branch::Image::load(self, view).ok()?;
+            if image.removed.contains(id.as_bytes())
+                || !self
+                    .core
+                    .instances(peer.session.principal)
+                    .ok()?
+                    .iter()
+                    .any(|i| i.instance_id == id && i.created_at_position <= view.base_batch)
+            {
+                return None;
+            }
+            let v = image.version(row.lineage)?;
+            hash = PlanHash(v.hash);
+            bytes = v.executable.clone();
+            lock = v.lock.clone();
+        }
+        let bytes = bytes.or_else(|| reader.read(|s| s.plan_bytes(hash)).ok().flatten())?;
+        let plan = commonfabric_core_ir::plan::decode_executable(&bytes).ok()?;
+        if commonfabric_core_ir::plan::executable_hash(&plan).ok()? != hash {
+            return None;
+        }
+        if branch.is_none() {
+            lock = reader
+                .read(|s| s.source_bundle(hash))
+                .ok()?
+                .and_then(|v| v.files)
+                .map(|f| f.lock);
+        }
+        Some(InstancePlan { hash, plan, lock })
+    }
+
+    pub(super) fn resolve(
+        &self,
+        role: Role,
+        address: &Address,
+        peer: &super::Peer,
+        branch: Option<u64>,
+    ) -> Option<Resolved> {
         let mut entity = self.instance;
         let kind = match address.entity() {
             None => Kind::Space,
-            Some(Entity::Root | Entity::Row(_))
-                if role.can_read()
-                    && self.root.is_some_and(|r| match address.entity() {
-                        Some(Entity::Row(id)) => r.id.as_bytes() == id,
-                        _ => true,
-                    })
-                    && address.tokens().is_empty() =>
-            {
-                let root = self.root?;
-                entity = *root.id.as_bytes();
-                Kind::Instance {
-                    lineage: root.lineage,
-                    plan: root.plan,
-                }
+            Some(target @ (Entity::Root | Entity::Row(_))) if target != &Entity::Row(entity) => {
+                entity = match target {
+                    Entity::Root => *self
+                        .reader
+                        .borrow_mut()
+                        .read(|s| s.root_instance())
+                        .ok()??
+                        .id
+                        .as_bytes(),
+                    Entity::Row(id) => *id,
+                    _ => return None,
+                };
+                let p = self.instance_plan(peer, entity, branch)?;
+                crate::resolve::instance_kind(&p.plan, p.hash, address.tokens())?.0
             }
             Some(Entity::SpaceInstance | Entity::Row(_)) => {
                 if matches!(address.entity(), Some(Entity::Row(id)) if *id != entity) {
@@ -176,7 +335,7 @@ impl Live {
                         plan: plan(),
                     },
                     [name] => {
-                        let e = describe(1, role)
+                        let e = describe(1, role, peer)
                             .exports
                             .into_iter()
                             .find(|e| e.name == *name)?;
@@ -241,16 +400,19 @@ fn cause(c: ChangeCause) -> Value {
 
 pub(super) struct Demand {
     pub request: u32,
-    view: u32,
+    pub(super) view: u32,
     pub window: ViewWindow,
     projection: Option<Vec<u32>>,
     image: Image,
+    pub branch: Option<u64>,
+    parameters: Vec<u8>,
 }
 
 impl Demand {
-    pub fn new(m: &SubscribeMessage, options: &ReadOptions) -> Option<Self> {
+    pub fn new(m: &SubscribeMessage, options: &ReadOptions, branch: Option<u64>) -> Option<Self> {
         let width = columns(m.view)?.len() as u32;
-        if !matches!(m.parameters.as_slice(), [] | [0, 0, 0, 0])
+        if (m.view != 5 && !matches!(m.parameters.as_slice(), [] | [0, 0, 0, 0]))
+            || (m.view == 5 && !options.once)
             || options
                 .projection
                 .as_ref()
@@ -260,6 +422,8 @@ impl Demand {
         }
         Some(Self {
             request: m.request_id,
+            parameters: m.parameters.clone(),
+            branch,
             view: m.view,
             window: m.window.clone(),
             projection: options.projection.clone(),
@@ -271,11 +435,28 @@ impl Demand {
     pub fn release(
         &mut self,
         live: &Live,
-        actor: PrincipalId,
+        peer: &super::Peer,
         sub: u32,
         tables: &mut Dictionaries,
         delta: bool,
     ) -> Option<Vec<u8>> {
+        let actor = peer.session.principal;
+        let access = peer.access(live);
+        if self.view != 5
+            && (!access?.can_read()
+                || self.view > 2 && (!access?.is_owner() || !peer.verified.owner_metadata()))
+        {
+            return None;
+        }
+        let branch = if let Some(id) = self.branch {
+            Some(live.branch(peer, id)?)
+        } else {
+            None
+        };
+        let image = branch
+            .map(|v| super::branch::Image::load(live, v))
+            .transpose()
+            .ok()?;
         if delta && !live.core.role(actor)?.can_read() {
             return None;
         }
@@ -324,7 +505,7 @@ impl Demand {
                 let me = live.core.me(actor).ok()?;
                 add(
                     live.instance,
-                    vec![Some(role(me.role)), Some(Value::Bool(me.from_own_entry))],
+                    vec![Some(role(access?)), Some(Value::Bool(me.from_own_entry))],
                 );
             }
             2 => {
@@ -372,6 +553,150 @@ impl Demand {
                     );
                 }
             }
+            5 => {
+                let (id, secret) = commonfabric_core_abi::space::preview(&self.parameters)?;
+                let v = live.core.invitation(
+                    peer.session,
+                    id,
+                    secret,
+                    crate::lifecycle::now() as i64,
+                )?;
+                add(
+                    content_hash(&id),
+                    vec![
+                        Some(Value::Bytes(v.note.into_bytes())),
+                        Some(role(v.role)),
+                        Some(Value::Int(v.expires_at_ms)),
+                        bytes(v.issuer.0),
+                        v.root_lineage.and_then(bytes),
+                    ],
+                );
+            }
+            6 => {
+                for v in live
+                    .core
+                    .invitations(actor, crate::lifecycle::now() as i64)
+                    .ok()?
+                {
+                    add(
+                        content_hash(&v.id),
+                        vec![
+                            bytes(v.id),
+                            Some(Value::Enum(v.state as u32)),
+                            Some(Value::Int(v.remaining_uses.into())),
+                            Some(role(v.role)),
+                            v.addressee.and_then(|p| bytes(p.0)),
+                            Some(Value::Bytes(v.note.into_bytes())),
+                            Some(Value::Int(v.expires_at_ms)),
+                            bytes(v.issuer.0),
+                            int(v.created_at_position),
+                            v.withdrawn_at_position.and_then(int),
+                        ],
+                    );
+                }
+            }
+            7 => {
+                for v in live.core.redemptions(actor).ok()? {
+                    add(
+                        content_hash(&v.position.to_le_bytes()),
+                        vec![
+                            bytes(v.invitation_id),
+                            bytes(v.principal.0),
+                            Some(role(v.role_granted)),
+                            int(v.position),
+                            Some(Value::Int(v.redeemed_at_ms)),
+                        ],
+                    );
+                }
+            }
+            8 if image.is_some() => {
+                for v in image?.versions {
+                    add(
+                        v.lineage,
+                        vec![
+                            bytes(v.lineage),
+                            bytes(v.hash),
+                            int(v.revision),
+                            Some(Value::Bool(v.bundle.is_some())),
+                            v.bundle.and_then(bytes),
+                            Some(Value::Bytes(v.succession)),
+                        ],
+                    );
+                }
+            }
+            8 => {
+                for v in live.core.lineages(actor).ok()? {
+                    let mut succession = vec![];
+                    for s in v.succession {
+                        succession.extend(s.predecessor.0);
+                        succession.extend(s.successor.0);
+                        succession.push(s.same_bundle.into());
+                    }
+                    add(
+                        v.lineage.0,
+                        vec![
+                            bytes(v.lineage.0),
+                            bytes(v.plan_hash.0),
+                            int(v.revision),
+                            Some(Value::Bool(v.has_bundle)),
+                            v.bundle_id.and_then(bytes),
+                            Some(Value::Bytes(succession)),
+                        ],
+                    );
+                }
+            }
+            9 => {
+                for v in live.core.instances(actor).ok()? {
+                    if branch
+                        .as_ref()
+                        .is_some_and(|b| v.created_at_position > b.base_batch)
+                    {
+                        continue;
+                    }
+                    let id = *v.instance_id.as_bytes();
+                    if image.as_ref().is_some_and(|i| i.removed.contains(&id)) {
+                        continue;
+                    }
+                    add(
+                        id,
+                        vec![
+                            bytes(id),
+                            bytes(v.lineage.0),
+                            v.owning_row.and_then(|id| bytes(*id.as_bytes())),
+                            bytes(v.created_by.0),
+                            int(v.created_at_position),
+                            Some(Value::Bool(v.is_root)),
+                        ],
+                    );
+                }
+            }
+            10 => {
+                for v in live.core.history(actor).ok()? {
+                    if branch.as_ref().is_some_and(|b| v.position > b.base_batch) {
+                        continue;
+                    }
+                    add(
+                        content_hash(&v.position.to_le_bytes()),
+                        vec![int(v.position), Some(Value::Int(v.time_ms))],
+                    );
+                }
+            }
+            11 => {
+                for v in live.core.branches(actor).ok()? {
+                    if self.branch.is_none_or(|id| id == v.branch_id) {
+                        add(
+                            content_hash(&v.branch_id.to_le_bytes()),
+                            vec![
+                                bytes(v.branch_id.to_le_bytes()),
+                                int(v.base_batch),
+                                bytes(v.created_by.0),
+                                int(v.event_count as u64),
+                                int(v.recorded_effects_count as u64),
+                            ],
+                        );
+                    }
+                }
+            }
             _ => return None,
         }
         let slot = (ViewId(self.view), 0);
@@ -390,4 +715,11 @@ impl Demand {
         tables.identifiers.push(more.into());
         Some(rows)
     }
+}
+
+fn bytes<const N: usize>(id: [u8; N]) -> Option<Value> {
+    Some(Value::Bytes(id.to_vec()))
+}
+fn int(n: u64) -> Option<Value> {
+    Some(Value::Int(n.try_into().ok()?))
 }

@@ -21,6 +21,7 @@ export interface ViewWindow {
 
 /** Requests a view and supplies the state available for a resumed delivery. */
 export interface SubscribeMessage {
+  readonly branch?: bigint;
   readonly kind: "subscribe";
   readonly subId: number;
   readonly requestId: number;
@@ -54,6 +55,7 @@ export interface UnsubscribeMessage {
 
 /** One core-produced event and its stable retry identity. */
 export interface EventMessage {
+  readonly branch?: bigint;
   readonly kind: "event";
   readonly clientEventId: string;
   readonly space: string;
@@ -152,8 +154,25 @@ export interface SourceBundle {
 /** Compiler policy for the bundle's declaration identifiers. */
 export type LockMode = "check" | "init" | "update";
 
+/** Guard against the durable state at installation time. */
+export type SaveCondition =
+  | { readonly kind: "first" }
+  | { readonly kind: "expectedRevision"; readonly revision: bigint }
+  | { readonly kind: "expectedPlan"; readonly planHash: string };
+
+/** A preview or rehearsal, including changes on a refused upgrade. */
+export interface SaveReport {
+  readonly planHash?: string;
+  readonly refusal?: string;
+  readonly changes: readonly string[];
+}
+
 /** A request to compile and install a bundle in one space. */
 export interface SavePattern {
+  readonly branch?: bigint;
+  readonly condition?: SaveCondition;
+  readonly check?: boolean;
+  readonly clientEventId?: string;
   readonly kind: "save";
   readonly requestId: number;
   readonly space: string;
@@ -206,6 +225,11 @@ export type SaveResult =
 
 /** A sequenced response to a save. */
 export interface SavePatternResult {
+  readonly revision?: bigint;
+  readonly bundleId?: string;
+  readonly check?: boolean;
+  readonly clientEventId?: string;
+  readonly report?: SaveReport;
   readonly kind: "saved";
   readonly seq: bigint;
   readonly requestId: number;
@@ -247,6 +271,7 @@ export type SourceResult =
 
 /** A sequenced response to a source request. */
 export interface SourceReply {
+  readonly revision?: bigint;
   readonly kind: "bundle";
   readonly seq: bigint;
   readonly requestId: number;

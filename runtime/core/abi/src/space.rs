@@ -274,8 +274,158 @@ mod event {
         })
     }
 
+    use commonfabric_core_exec::space_instance::Invite;
+    use commonfabric_core_store::schema::Value;
+    use std::collections::BTreeMap;
+
+    /// Reserved events carry a sorted record of permanent field IDs.
+    pub fn arguments(fields: &BTreeMap<u32, Value>) -> Option<Vec<u8>> {
+        let mut w = Writer::payload();
+        w.len(fields.len()).ok()?;
+        for (id, value) in fields {
+            w.u32(*id).ok()?;
+            crate::browser::server::values(&mut w, value, 0).ok()?;
+        }
+        Some(w.finish())
+    }
+
+    pub fn read_arguments(bytes: &[u8]) -> Option<BTreeMap<u32, Value>> {
+        let mut r = Reader::payload(bytes);
+        let mut fields = BTreeMap::new();
+        for _ in 0..r.count(65536, 5).ok()? {
+            let id = r.u32().ok()?;
+            if fields.last_key_value().is_some_and(|(n, _)| *n >= id) {
+                return None;
+            }
+            fields.insert(id, crate::browser::stored(&mut r, 0).ok()?);
+        }
+        r.finish().ok()?;
+        Some(fields)
+    }
+
+    /// The secret travels only in the request. The core hashes it when
+    /// reconstructing the reviewed terms.
+    pub fn invitation_arguments(verb: SpaceVerb<'_>) -> Option<Vec<u8>> {
+        let (id, secret) = match verb {
+            SpaceVerb::Invite(m) => {
+                let mut fields = BTreeMap::from([
+                    (1, Value::Bytes(m.id.to_vec())),
+                    (2, Value::Enum(m.role as u32)),
+                    (4, Value::Int(m.max_uses.into())),
+                    (5, Value::Int(m.expires_at_ms)),
+                    (6, Value::Bytes(m.note.as_bytes().to_vec())),
+                ]);
+                if let Some(p) = m.addressee {
+                    fields.insert(3, Value::Bytes(p.0.to_vec()));
+                }
+                if let Some(secret) = m.secret {
+                    fields.insert(7, Value::Bytes(secret.to_vec()));
+                }
+                return arguments(&fields);
+            }
+            SpaceVerb::Redeem(id, secret) => (id, secret),
+            SpaceVerb::Withdraw(id) => (id, None),
+            _ => return None,
+        };
+        let mut fields = BTreeMap::from([(1, Value::Bytes(id.to_vec()))]);
+        if let Some(secret) = secret {
+            fields.insert(2, Value::Bytes(secret.to_vec()));
+        }
+        arguments(&fields)
+    }
+
+    fn octets<'a>(r: &mut Reader<'a>) -> Option<&'a [u8]> {
+        if r.byte().ok()? != 5 {
+            return None;
+        }
+        let len = r.u32().ok()? as usize;
+        r.take(len).ok()
+    }
+
+    pub fn preview(bytes: &[u8]) -> Option<([u8; 16], Option<&[u8]>)> {
+        let mut r = Reader::payload(bytes);
+        let n = r.u32().ok()?;
+        let id = octets(&mut r)?.try_into().ok()?;
+        let secret = match n {
+            1 => None,
+            2 => Some(octets(&mut r)?),
+            _ => return None,
+        };
+        r.finish().ok()?;
+        Some((id, secret))
+    }
+
+    fn invitation(handler: u32, bytes: &[u8]) -> Option<SpaceVerb<'_>> {
+        let mut r = Reader::payload(bytes);
+        let count = r.u32().ok()?;
+        if r.u32().ok()? != 1 {
+            return None;
+        }
+        let id = octets(&mut r)?.try_into().ok()?;
+        let verb = match handler {
+            5 => {
+                if r.u32().ok()? != 2 || r.byte().ok()? != 7 {
+                    return None;
+                }
+                let role = match r.u32().ok()? {
+                    1 => Role::Reader,
+                    2 => Role::Writer,
+                    _ => return None,
+                };
+                let mut next = r.u32().ok()?;
+                let addressee = if next == 3 {
+                    let p = PrincipalId(octets(&mut r)?.try_into().ok()?);
+                    next = r.u32().ok()?;
+                    Some(p)
+                } else {
+                    None
+                };
+                if next != 4 || r.byte().ok()? != 2 {
+                    return None;
+                }
+                let max_uses = r.u64().ok()?.try_into().ok()?;
+                if r.u32().ok()? != 5 || r.byte().ok()? != 2 {
+                    return None;
+                }
+                let expires_at_ms = i64::from_le_bytes(r.fixed().ok()?);
+                if r.u32().ok()? != 6 {
+                    return None;
+                }
+                let note = std::str::from_utf8(octets(&mut r)?).ok()?;
+                let secret = if !r.remaining().is_empty() && r.u32().ok()? == 7 {
+                    Some(octets(&mut r)?)
+                } else {
+                    None
+                };
+                SpaceVerb::Invite(Invite {
+                    id,
+                    role,
+                    addressee,
+                    max_uses,
+                    expires_at_ms,
+                    note,
+                    secret,
+                })
+            }
+            7 => SpaceVerb::Withdraw(id),
+            8 => SpaceVerb::Redeem(
+                id,
+                if count == 2 && r.u32().ok()? == 2 {
+                    Some(octets(&mut r)?)
+                } else {
+                    None
+                },
+            ),
+            _ => return None,
+        };
+        (invitation_arguments(verb)? == bytes).then_some(verb)
+    }
+
     /// Only canonical ABI arguments may reach a verb that recomputes their digest.
     pub fn space_verb(handler: u32, bytes: &[u8]) -> Option<SpaceVerb<'_>> {
+        if matches!(handler, 5 | 7 | 8) {
+            return invitation(handler, bytes);
+        }
         let mut r = Reader::payload(bytes);
         let count = r.u32().ok()?;
         let verb = if handler == SpaceVerbId::Leave as u32 {
@@ -327,7 +477,6 @@ pub fn projection(
     delta: bool,
 ) -> Option<Vec<u8>> {
     use commonfabric_core_exec::client::views::Edit;
-    use commonfabric_core_store::schema::Value;
     if edits.len() > 65536 {
         return None;
     }
@@ -392,23 +541,7 @@ pub fn projection(
                         return None;
                     }
                     w.bytes(&[0, 1]).ok()?;
-                    match column.value.as_ref()? {
-                        Value::Bool(b) => w.bytes(&[1, (*b).into()]).ok()?,
-                        Value::Int(n) => {
-                            w.byte(2).ok()?;
-                            w.bytes(&n.to_le_bytes()).ok()?;
-                        }
-                        Value::Bytes(v) => {
-                            w.byte(5).ok()?;
-                            w.len(v.len()).ok()?;
-                            w.bytes(v).ok()?;
-                        }
-                        Value::Enum(n) => {
-                            w.byte(7).ok()?;
-                            w.u32(*n).ok()?;
-                        }
-                        _ => return None,
-                    }
+                    crate::browser::server::values(&mut w, column.value.as_ref()?, 0).ok()?;
                     w.u32(1).ok()?;
                     label(&mut w)?;
                     w.u32(0).ok()?;
