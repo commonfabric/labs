@@ -7,7 +7,7 @@ import { CFC_ATOM_TYPE, CFC_CONCEPT_KIND } from "@commonfabric/api/cfc";
 import { Identity, legacySpaceDid } from "@commonfabric/identity";
 import type { ACL } from "@commonfabric/memory/acl";
 import { describe, it } from "@commonfabric/test-support/test";
-import { join } from "@std/path";
+import { basename, join } from "@std/path";
 
 import type {
   HarnessJobOptions,
@@ -168,6 +168,18 @@ const laneWith = (
     runs[index] !== undefined
       ? Promise.resolve(runs[index])
       : new Promise<HeldRun>((resolve) => started.push(resolve));
+
+  /**
+   * Resolves with the run of job `id`, however many others start before it:
+   * jobs the lane takes together start in no set order, since it prepares
+   * each on its own.
+   */
+  const runOf = async (id: string): Promise<HeldRun> => {
+    for (let index = 0;; index++) {
+      const run = await nextRun(index);
+      if (basename(run.options.runRoot) === id) return run;
+    }
+  };
   const enqueue = (
     key: string,
     request: LocalJobRequest = REQUEST,
@@ -178,7 +190,7 @@ const laneWith = (
     lane.kick();
     return enqueued.job.id;
   };
-  return { store, lane, runs, nextRun, enqueue };
+  return { store, lane, runs, nextRun, runOf, enqueue };
 };
 
 /** The consent and person a host puts in a job's context. */
@@ -2689,7 +2701,7 @@ describe("local-jobs/lane", () => {
       });
 
       it("ends the standing grant, and the browsing scope, of a running job when the command host says they end, and of no other job", async () => {
-        const { store, lane, nextRun, enqueue } = laneWith({
+        const { store, lane, runOf, enqueue } = laneWith({
           profiles: BROWSING,
           // Both jobs are background jobs, and one slot is held for a person.
           maxConcurrent: 3,
@@ -2707,7 +2719,7 @@ describe("local-jobs/lane", () => {
             standingGrants: [{ want: "want-2", text: "reorder socks" }],
           },
         });
-        const [one, two] = [await nextRun(0), await nextRun(1)];
+        const [one, two] = [await runOf(first), await runOf(second)];
         const change = { want: "want-1", person: "did:key:zPerson" };
         const [oneEnds, twoEnds] = [one, two].map(({ options }) => ({
           grant: options.browsing!.standingGrantEnds!,
@@ -3322,7 +3334,7 @@ describe("local-jobs/lane", () => {
         await Deno.makeTempDir({ prefix: "local-job-outbox-" }),
       );
       // two background jobs at once: one place is kept for an interactive job
-      const { store, lane, nextRun, enqueue, runs } = laneWith({
+      const { store, lane, runOf, enqueue, runs } = laneWith({
         profiles: new Map([["ask", { ...ASK, outboxes }]]),
         maxConcurrent: 3,
       });
@@ -3330,7 +3342,7 @@ describe("local-jobs/lane", () => {
         await lane.start();
         const first = enqueue("a");
         const second = enqueue("b");
-        const [ending, going] = [await nextRun(0), await nextRun(1)];
+        const [ending, going] = [await runOf(first), await runOf(second)];
         await Deno.writeTextFile(join(outboxes, first, "picture.png"), "png");
         await Deno.mkdir(join(outboxes, first, "locked"));
         await Deno.writeTextFile(join(outboxes, first, "locked", "a"), "a");
