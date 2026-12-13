@@ -147,7 +147,7 @@ const native =
   (await Deno.permissions.query({ name: "run", command: "cargo" })).state ===
     "granted";
 describe("T-LANG-20", () => {
-  it("matches the authoring declarations and the row host in both directions", {
+  it("checks the Rust declarations and the exact row host extension", {
     ignore: !native,
   }, async () => {
     // deno-lint-ignore cf-imports/no-inline-module-import -- The native lane alone grants TypeScript environment access.
@@ -172,7 +172,28 @@ describe("T-LANG-20", () => {
     const expected = declarations(ts);
     expect(printed.exports).toEqual(expected.exports);
     expect(printed.members).toEqual(expected.members);
-    expect(printed.components).toEqual(expected.components);
+    // The Rust compiler has a fixed component table. Pin the entire difference
+    // so a registration change on either side requires an explicit decision.
+    const extensions = Object.entries(expected.components).filter(([tag]) =>
+      !Object.hasOwn(printed.components, tag)
+    );
+    expect(
+      Object.fromEntries(
+        extensions.map(([tag, { element }]) => [tag, element]),
+      ),
+    ).toEqual({
+      "cf-avatar": "CFAvatar",
+      "cf-badge": "CFBadge",
+      "cf-card": "CFCard",
+      "cf-cell-link": "CFCellLink",
+      "cf-code-editor": "CFCodeEditor",
+      "cf-profile-badge": "CFProfileBadge",
+      "cf-screen": "CFScreen",
+      "cf-submit-input": "CFSubmitInput",
+      "cf-theme": "CFThemeProvider",
+    });
+    expect({ ...printed.components, ...Object.fromEntries(extensions) })
+      .toEqual(expected.components);
     expect(printed.writes).toEqual([
       "Collection.insertAfter",
       "Collection.insertBefore",

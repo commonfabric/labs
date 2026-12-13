@@ -145,6 +145,7 @@ export function assembly(
   const origins = new Map<Operation, ts.Node>();
   const context: ExpressionLowerContext = {
     origins,
+    contracts: declarations.symbols.contracts.table,
     folds,
     program,
     checker,

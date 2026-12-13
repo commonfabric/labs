@@ -9,6 +9,8 @@ const ACTIVE_TAGS = new Set(
     .split(" "),
 );
 
+const SVG_TAGS = new Set(["svg", "g", "path", "circle", "rect", "line"]);
+
 const HTML_TAGS = new Set(
   ("a abbr address area article aside audio b bdi bdo blockquote br button canvas caption " +
     "cite code col colgroup data datalist dd del details dfn dialog div dl dt em fieldset " +
@@ -55,7 +57,10 @@ const CSS_PROPERTIES = new Set(
     "gap height justify-content letter-spacing line-height margin margin-bottom margin-left " +
     "margin-right margin-top max-height max-width min-height min-width opacity overflow " +
     "padding padding-bottom padding-left padding-right padding-top text-align text-decoration " +
-    "visibility white-space width").split(" "),
+    "border border-bottom border-left border-right border-top box-shadow box-sizing " +
+    "cursor flex flex-basis flex-wrap font-family grid-template-columns grid-template-rows " +
+    "object-fit overflow-x overflow-y text-overflow transition visibility white-space width")
+    .split(" "),
 );
 
 const TWO_WAY_EVENTS = new Map([
@@ -89,7 +94,7 @@ export function activeTag(tag: string): boolean {
 
 /** Identifies the compiler's native HTML element surface. */
 export function nativeTag(tag: string): boolean {
-  return HTML_TAGS.has(tag);
+  return HTML_TAGS.has(tag) || SVG_TAGS.has(tag);
 }
 
 /** Normalizes listener names without converting them into inline attributes. */
@@ -150,6 +155,20 @@ export function attributeTarget(
     };
   }
 
+  if (SVG_TAGS.has(tag)) {
+    const name = authored.replace(
+      /^stroke(Width|Linecap|Linejoin)$/,
+      "stroke-$1",
+    );
+    return {
+      name: ["viewBox", "preserveAspectRatio"].includes(name)
+        ? name
+        : name.toLowerCase(),
+      sink: { variant: "Attribute" },
+      presence: false,
+      constant: true,
+    };
+  }
   const property = NATIVE_PROPERTIES.get(lower);
   const presence = PRESENCE_ATTRIBUTES.has(lower);
   if (
@@ -174,6 +193,16 @@ export function attributeTarget(
   };
 }
 
+/** SVG paint attributes can otherwise load external resources via url(). */
+export function acceptsPaint(
+  tag: string,
+  name: string,
+  value: unknown,
+): boolean {
+  if (!SVG_TAGS.has(tag) || (name !== "fill" && name !== "stroke")) return true;
+  return typeof value === "string" && safeCssValue(value.trim());
+}
+
 /** Checks static URL and CSS values against the renderer's sink constraints. */
 export function acceptsStatic(sink: SinkClass, value: unknown): boolean {
   if (sink.variant === "Url") {
@@ -190,9 +219,34 @@ export function acceptsStatic(sink: SinkClass, value: unknown): boolean {
           const colon = part.indexOf(":");
           return colon > 0 &&
             CSS_PROPERTIES.has(part.slice(0, colon).trim().toLowerCase()) &&
-            /^[a-z0-9 #.,%+\-]+$/i.test(part.slice(colon + 1).trim());
+            safeCssValue(part.slice(colon + 1).trim());
         },
       );
   }
   return true;
+}
+
+/** Checks nested color, token and arithmetic expressions from the inside out. */
+function safeCssValue(value: string): boolean {
+  value = value.replace(/"[- a-z0-9_]+"|'[- a-z0-9_]+'/gi, "font");
+  if (/\/\*|\*\//.test(value)) return false;
+  for (let depth = 0; value.includes("(") && depth < 12; depth++) {
+    const next = value.replace(
+      /([a-z0-9_-]+)\(([^()]*)\)/gi,
+      (full, name: string, args: string) => {
+        if (/^var$/i.test(name)) {
+          return /^\s*--[a-z0-9_-]+\s*(,[- a-z0-9#.,%+]+)?$/i.test(args)
+            ? "token"
+            : full;
+        }
+        return /^(calc|rgba?|hsla?)$/i.test(name) &&
+            /^[- a-z0-9#.,%+*/]+$/i.test(args)
+          ? "value"
+          : full;
+      },
+    );
+    if (next === value) return false;
+    value = next;
+  }
+  return /^[- a-z0-9_#.,%+]+$/i.test(value);
 }

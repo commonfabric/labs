@@ -16,6 +16,7 @@ import {
   resolveValue,
   symbolAt,
   type Symbols,
+  unalias,
   unwrap,
   walk,
   writtenTarget,
@@ -267,7 +268,7 @@ export class EffectChecks {
     );
   }
 
-  finish(): void {
+  finish(entries: readonly ts.SourceFile[]): void {
     this.#indexRebindings();
     for (const { target, node } of this.#writes) {
       this.#write(
@@ -297,30 +298,27 @@ export class EffectChecks {
         }
       }
     }
-    for (const root of this.#roots) {
-      if (root.kind !== "handler") continue;
-      const declaration = root.call.parent;
-      const statement = ts.isVariableDeclaration(declaration) &&
-        declaration.parent.parent;
-      if (
-        statement && ts.isVariableStatement(statement) &&
-        ts.getModifiers(statement)?.some((modifier) =>
-          modifier.kind === ts.SyntaxKind.ExportKeyword
-        )
-      ) {
+    // An imported module may share factories. Check the entry's public exports,
+    // including aliases and re-exports, for unbound handlers.
+    for (const file of entries) {
+      const module = this.#checker.getSymbolAtLocation(file);
+      if (!module) continue;
+      for (const item of this.#checker.getExportsOfModule(module)) {
+        const declaration = unalias(this.#checker, item)?.valueDeclaration;
+        const expr = declaration && ts.isExportAssignment(declaration)
+          ? declaration.expression
+          : constInitializer(declaration);
+        if (!expr) continue;
+        const call = resolveValue(this.#checker, expr);
+        if (
+          !ts.isCallExpression(call) ||
+          this.#symbols.callName(call) !== "handler"
+        ) continue;
         this.#report(
-          root.call,
+          call,
           "LANG-42",
           "Expose a handler through its pattern's verbs.",
           "Return the bound verb from the pattern, as in `return { submit: submit(state) }`.",
-        );
-      }
-      if (ts.isExportAssignment(declaration)) {
-        this.#report(
-          root.call,
-          "LANG-42",
-          "Expose a handler through its pattern's verbs.",
-          "Declare a pattern and return the bound verb from its body.",
         );
       }
     }

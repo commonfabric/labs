@@ -113,7 +113,8 @@ export function checkPattern(
       ));
     }
   }
-  effects.finish();
+  const entries = new Set(program.getRootFileNames());
+  effects.finish([...authored].filter((file) => entries.has(file.fileName)));
 
   const analysis = flowDecider &&
     checkFlows(program, [...authored], flowDecider, lineage);

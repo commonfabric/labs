@@ -10,8 +10,11 @@ type ViewChild<Native> =
   | readonly ViewChild<Native>[];
 
 type NativeProps<Props> =
-  & Omit<Props, "key" | "children">
-  & { key?: string | number }
+  & Omit<Props, "key" | "children" | "style">
+  & {
+    key?: string | number;
+    style?: string | Record<string, string | number>;
+  }
   & ("children" extends keyof Props
     ? { children?: ViewChild<Props["children"]> }
     : unknown);
@@ -22,10 +25,56 @@ type NativeIntrinsic = {
   >;
 };
 
+/** Presentation attributes shared by the supported SVG shapes. */
+type ShapeProps = NativeProps<{
+  class?: string;
+  role?: string;
+  fill?: string;
+  stroke?: string;
+  strokeWidth?: string | number;
+  strokeLinecap?: "butt" | "round" | "square";
+  strokeLinejoin?: "miter" | "round" | "bevel";
+  opacity?: string | number;
+  transform?: string;
+}>;
+
+/** Coordinates accept either unitless values or lengths with explicit units. */
+type Dimensions<Key extends string> = Partial<Record<Key, string | number>>;
+
+/** Groups may nest other shapes. */
+type GroupProps = ShapeProps & { children?: ViewChild<JSXElement> };
+
 export declare namespace JSX {
   type Element = JSXElement;
-  interface IntrinsicElements
-    extends Omit<NativeIntrinsic, "form" | "textarea"> {
+  interface IntrinsicElements extends
+    Omit<
+      NativeIntrinsic,
+      | "a"
+      | "form"
+      | "textarea"
+      | "time"
+      | "svg"
+      | "g"
+      | "path"
+      | "circle"
+      | "rect"
+      | "line"
+    > {
+    a: Omit<NativeIntrinsic["a"], "rel" | "target"> & {
+      rel?: string;
+      target?: string;
+    };
+    time: NativeIntrinsic["time"] & { datetime?: string };
+    svg: GroupProps & Dimensions<"width" | "height"> & {
+      viewBox?: string;
+      preserveAspectRatio?: string;
+      xmlns?: string;
+    };
+    g: GroupProps;
+    path: ShapeProps & { d?: string };
+    circle: ShapeProps & Dimensions<"cx" | "cy" | "r">;
+    rect: ShapeProps & Dimensions<"x" | "y" | "width" | "height" | "rx" | "ry">;
+    line: ShapeProps & Dimensions<"x1" | "y1" | "x2" | "y2">;
     form: NativeIntrinsic["form"] & { onSubmit?: () => void };
     textarea: NativeIntrinsic["textarea"] & {
       onInput?: (event: Event) => void;

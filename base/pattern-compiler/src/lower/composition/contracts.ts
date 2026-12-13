@@ -15,6 +15,7 @@ import { canonicalKey } from "../declarations/policies.ts";
 export function contracts(
   symbols: Symbols,
   intern: (type: ts.Type, node: ts.Node) => number,
+  eventRow: (record: number) => number,
   types: readonly TypeDef[],
   add: (type: TypeDef) => number,
 ) {
@@ -57,18 +58,11 @@ export function contracts(
               !(result.flags & ts.TypeFlags.Void)
             ) throw new Error("A verb needs one event and a void result.");
             const event = checker.getTypeOfSymbol(signature.parameters[0]);
-            const layout = event.flags & ts.TypeFlags.Void
-              ? undefined
-              : types[intern(event, field.node)];
-            if (layout && layout.variant !== "Record") {
-              throw new Error("A verb event needs a record.");
-            }
             callables.verbs.set(callables.verbs.size, {
               name,
-              argumentRowType: add({
-                variant: "Row",
-                fields: layout?.fields ?? new Map(),
-              }),
+              argumentRowType: event.flags & ts.TypeFlags.Void
+                ? add({ variant: "Row", fields: new Map() })
+                : eventRow(intern(event, field.node)),
               result: add({ variant: "Unit" }),
               callerRequirements: undefined,
             });
@@ -79,7 +73,8 @@ export function contracts(
                 "A minimum interface query must return a collection.",
               );
             }
-            callables.queries.set(callables.queries.size, {
+            // Slot zero is the member view.
+            callables.queries.set(callables.queries.size + 1, {
               name,
               rowType: output.element,
               parameters: signature.parameters.map((param, id) => ({
@@ -113,7 +108,12 @@ export function contracts(
     const args = typeArguments(type, checker);
     const signature = type.getCallSignatures()[0];
     const input = signature && args[0];
-    const output = signature ? args[1] : args[0];
+    // A scope or a type alias can erase the outer InstanceRef arguments.
+    const output = brand(type, "instance", symbols)
+      ? type
+      : signature
+      ? args[1]
+      : args[0];
     const verbs = new Map<number, ContractVerb>();
     const queries = new Map<number, ContractQuery>();
     const contract: MinimumInterface = {
