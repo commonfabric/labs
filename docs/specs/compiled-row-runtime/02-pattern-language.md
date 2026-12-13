@@ -164,14 +164,17 @@ State is declared by TypeScript types, and by nothing else.
   `string`, a decimal, bytes, `Principal`, a `Vector` (SEARCH-6), a
   reference to an instance typed by an interface it exports (LANG-62), a
   pattern reference (LANG-86), a text field and an anchor (LANG-94), a
-  literal union, a record of
-  fields, an array
-  of values, a tagged union of records, another row type, an array of a row
-  type, or one of these wrapped in a scope, a default, or a policy type. A
-  row may hold nested records, tagged unions, and arrays of values, to any
-  depth, as `address: { street, city }` in a person's row. They are stored
-  in the row, and a nested field may declare a policy of its own
-  (DATA-68, LABEL-90).
+  literal union, a record of fields, an array of values, a tagged union
+  of records, another row type, an array of a row type, or one of these
+  wrapped in a scope, a default, or a policy type. The wrappers nest in
+  one order, from the outside in: a wish (LANG-113), the scope type,
+  `Writable`, the policy types, the default, and the field's own type.
+  Each is optional, and a field has at most one scope and one default.
+  Another order is a compile error that shows the field's type in this
+  order. A row may hold nested records, tagged unions, and arrays of
+  values, to any depth, as `address: { street, city }` in a person's
+  row. They are stored in the row, and a nested field may declare a
+  policy of its own (DATA-68, LABEL-90).
 - **LANG-81.** A `Principal` value names a person or an agent. It supports
   `===`, `!==`, and use as the key of a lookup or a join, such as a join to
   a profile for a name to show. No expression reads its text, builds one
@@ -185,7 +188,14 @@ State is declared by TypeScript types, and by nothing else.
 - **LANG-11.** A field typed as an array of a row type is a collection. A
   stored collection is ordered and may hold the same row more than once. The
   system keeps the order. An author stores no position and no sequence
-  number to order by.
+  number to order by. A collection holds references. It holds rows of its
+  own relation, each made by adding a record to it, and it holds rows and
+  instances from elsewhere, each added by its reference (LANG-62). Both
+  are written `X[]`: the language has no separate type for a collection
+  of instances or for a reference to an instance, and the authoring
+  module exports none. An interface that declares a `Verb` or a
+  `Writable` field declares no relation, because no row holds either, so
+  no record is added to a collection of it.
 - **LANG-12.** A scope is a type wrapped around a field's type:
   `PerSpace<T>`, `PerUser<T>`, or `PerSession<T>`. A field with no scope
   type is in the space scope. Scope is carried from the type through
@@ -210,6 +220,12 @@ State is declared by TypeScript types, and by nothing else.
   with `set(value)`. A pattern may pass a field it only reads itself, and
   whether a write through it is admitted is decided at commit
   ([Labels and policy](08-labels-and-policy.md#writes-through-a-reference)).
+  Where whoever applies the pattern binds no reference to such an input,
+  the field is the instance's own. It is stored in the scope its
+  declaration gives, and the reference names it. The pattern reads it
+  with `get()`, writes it with `set(value)`, and passes or returns the
+  reference, which is how a pattern exports a field that a reader may
+  write (LANG-85).
 - **LANG-17.** The types keep four things apart. A row that does not exist
   is `undefined` where a row was looked for. A field that holds no value is
   a field whose type includes `undefined`, and it reads as `undefined`. A
@@ -555,9 +571,12 @@ ends.
   expression gives one in three ways: a handler applied to its state, as
   `rate({ ratings })`; a verb read from an instance or a member through
   its interface (LANG-85); and an input typed `Verb<Event>`. The record a
-  handler is applied to has each field of the handler's `State`. A field
-  given as a field, a row, or a collection is bound by reference
-  (LANG-59), and a field given as any other value is bound as that value.
+  handler is applied to has each field of the handler's `State`. It is
+  the pattern's state, or an object literal each of whose properties is
+  a field, a collection, or an input of the pattern, a row of a list the
+  application sits in (LANG-93), or a spread of the pattern's state.
+  Each is bound by reference (LANG-59). In a handler, a property may
+  also be any value of the field's type, and it is bound as that value.
   A verb reference is used in four ways. A handler calls it with an
   event, which sends the event (LANG-41). An event attribute is bound to
   it (LANG-56). The pattern function returns it as a property of its
@@ -568,12 +587,62 @@ ends.
 - **LANG-112.** A verb reference passed as an input keeps the state it was
   bound to, and no event sent through it changes that state. A host can
   therefore hand a kind an operation that acts on one message for one
-  participant, and the kind can act on no other. A handler applied inside
-  a view to a row of a list or to a value the view computes is different:
-  that state is computed where the view is shown and reaches the handler
-  as an event's arguments do, so it proves nothing (LANG-32). A handler
-  that the pattern function returns is applied to fields, collections,
-  and inputs of the pattern, and to nothing a view computes.
+  participant, and the kind can act on no other. A view binds no value
+  it computes into a handler's state. Such a value is an argument of the
+  event, written in the arrow form of LANG-56, so everything a client
+  chooses is in the event's type. A row of a list that a view binds is
+  named by the client as a row in an event is, and proves nothing
+  (LANG-32, DATA-61). A handler that the pattern function returns is
+  applied to fields, collections, and inputs of the pattern alone.
+
+- **LANG-113.** `Wish<T, From, Name>` on a field of a pattern's `Input`
+  declares a wish (DATA-91). `T` is any type an input has, `From` is
+  `"space"` or `"home"`, and `Name` is a string literal that names an
+  export. To the type checker the field has the type `T`. A wish from
+  `home` differs for each person, so it takes no scope type, and it is
+  evaluated as a field of the user scope is. A pattern applied with the
+  input bound uses the binding, which is how a test, and a pattern that
+  composes another, supply the value themselves.
+- **LANG-114.** A wished input is read as an input from another space is.
+  An expression that uses no guard waits or propagates, and a guard tells
+  apart a value that is pending, refused, or in error (LANG-92). An offer
+  that is empty reads as `undefined` where `T` includes it. That is not
+  the same as an offer that cannot be read, so a view offers to make a
+  profile only where the person's home says there is none.
+- **LANG-115.** The name in a wish is a name that root patterns export.
+  It has no meaning to the compiler, the core, or a host (SERVER-6), and
+  this specification fixes none. Which names the root pattern of a home
+  exports is a convention between patterns, and a wisher states the
+  shape it needs from the export and nothing about how the root keeps it
+  (LANG-61).
+
+An invented example: a tasting sheet in a shared space shows each taster
+their own name, and lets a person with no taster profile make one.
+
+```tsx
+// Shown for illustration only.
+interface Taster { principal: Principal; name: string }
+type Mine = RequiresIntegrity<
+  Taster,
+  readonly [{ kind: "represents-principal"; subject: CurrentPrincipal }]
+>;
+interface Chooser { label: string }
+
+interface Input {
+  taster?: Wish<Mine, "home", "taster">;
+  chooser: Wish<Chooser, "home", "tasterChooser">;
+}
+
+export default pattern((state: PatternState<Input>) => ({
+  [UI]: state.taster === undefined
+    ? <section>{state.chooser}</section>
+    : <p>Tasting as {state.taster.name}</p>,
+}));
+```
+
+The sheet names no home, no space, and no pattern. A person whose home
+offers another person's profile as `taster` sees the chooser, because the
+value does not carry the integrity the sheet requires (LANG-91).
 
 A pattern is also a value. A host that is handed a kind after it was
 compiled can store it, pass it on, and make instances of it:
@@ -934,6 +1003,7 @@ Each exclusion has a replacement in the language or outside it.
 | Two interfaces for the rows of one collection, one with the policy types and one without, or an inherited field declared again with a policy type | A relation's policy is declared once (LANG-104) | One interface that holds the policy types, and the written type of the handler's `const` where TypeScript asks for it (LANG-102) |
 | `satisfies` on a pattern's result, with a type that lists the view | The view is not an output | `pattern<Input, Output>(fn)`, which checks the result against `Output` (LANG-58) |
 | Verbs returned in a nested record, or only on one path | A pattern's exports are one record | Verbs returned as properties of the result on every path, each making its own check of who acts |
+| A value a view computes, bound into a handler's state | Everything a client chooses is in the event's type | An argument of the event, in the arrow form (LANG-56) |
 | A handler exported for tests or repair only | Every verb is callable by a client | Seeding through the pattern's verbs; a migration |
 | Code that holds a credential or waits on a network | A pattern does not wait | A connector, reached through a sink |
 | Unrestricted browser code | The language is closed | A guest frame |
@@ -1122,7 +1192,9 @@ implementation plan sets out.
   record, one of a record with a union, and one of two records that give
   one field two types; an object literal assigned to a field of a row
   type; a collection of one interface given where a collection of another
-  with the same fields is expected; a call of `pattern` with one type
+  with the same fields is expected; a record added to a collection of an
+  interface that declares a verb; a field whose policy type is written
+  outside its scope type; a call of `pattern` with one type
   argument, and one whose function's first parameter has no written
   type; a parameter with no written type; an empty array literal that no
   expected type reaches; a function that calls itself with no written
@@ -1140,7 +1212,9 @@ implementation plan sets out.
   intersection of two records, which has the plan type of the interface
   that extends both, a tagged union one of whose members has two
   literals as its tag, narrowed by each literal and read for a field
-  every member declares before any narrowing, a view value held in a
+  every member declares before any narrowing, a row and an instance each
+  added by reference to one collection of an interface that both
+  provide, a view value held in a
   `const` typed `JSX.Element | undefined`, a handler whose state holds a
   field with a policy type that names the handler, with the handler's
   `const` given its written type, a pattern with a written
@@ -1155,8 +1229,14 @@ implementation plan sets out.
   attribute bound to an arrow function that calls a verb reference sends
   the arguments the arrow computes. A verb reference as a field of a row
   type, as part of an event's type, and called in a derived value each
-  fail to compile, as does a returned handler applied to a value its view
-  computes.
+  fail to compile, as do a handler applied in a view to a value the view
+  computes and one applied to a spread of a local record.
+- **T-LANG-23. Wishes.** The tasting sheet compiles, and its plan states
+  two wishes with their sources and names. These fail to compile: a wish
+  on a field of a row type, a wish whose name is not a string literal, a
+  wish from `home` with a scope type, and a view that reads a wished
+  collection as rows with no account of a refusal (XSPACE-39). Under
+  plain evaluation the harness supplies the wished inputs as bindings.
 
 ## Interfaces to other modules
 

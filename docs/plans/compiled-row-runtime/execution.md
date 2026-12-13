@@ -130,6 +130,7 @@ of the specification is named neither by a work package nor here.
 | T-LANG-2, T-LANG-3 | The language lane's L.7 on plain evaluation alone, and M7.1 against the engine |
 | T-LANG-16 | M11.1, with its parity harness, for the four workloads. M11.7 for each other pattern on the owner's list. |
 | T-LANG-17 | The language lane's L.11 for the compile errors, and M8.2 for the bakery example in a browser |
+| T-LANG-23 | The language lane's L.11 for the compile errors, L.7 for plain evaluation, and M7.6 for the plan's wishes |
 | T-LANG-22 | The language lane's L.11 for the compile errors, M7.6 for the events through an input, and M8.2 for the button in a browser |
 | T-PLAN-23 | M1.1 |
 | T-CORE-17 | M5.1 writes it. M3.3 owns the point read in the executor, and M7.8 the plan's statement of how a handler reads each collection (PLAN-89). |

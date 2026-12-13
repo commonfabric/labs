@@ -204,6 +204,13 @@ what the server's own process relies on.
   whether it succeeded, and the length of each part. It sends the
   diagnostics to the session that sent the bundle and to no other, and it
   passes a plan to `install_plan` as it passes any plan.
+- **SERVER-56.** The host knows of a root instance, a home space, and a
+  wish what this specification says and nothing more. When a principal's
+  first session opens, the host creates the principal's home space and
+  designates as its root an instance of the plan that the deployment's
+  configuration names for new home spaces. It names no export, reads
+  none, and holds no code for a profile or for any other thing a home
+  offers (SERVER-6).
 
 ### The directory
 
@@ -409,7 +416,11 @@ relies on are taken outside the code they measure:
   a session would be. After a kill, pending rule activations and outgoing
   messages are present and keep their identifiers.
 - **T-SERVER-11. No application names.** The check of SERVER-6 fails when a
-  pattern's relation name is added to a host source file.
+  pattern's relation name, or the name of an export that a pattern
+  wishes for, is added to a host source file. A deployment whose
+  configuration names another plan for new home spaces gives a new
+  principal a home with that plan as its root, with no host source
+  changed.
 - **T-SERVER-12. Setup.** A seed whose third handler is refused makes the
   setup tool exit with an error that names the event.
 - **T-SERVER-13. Reachability.** For each entry point and each message kind

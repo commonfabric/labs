@@ -191,7 +191,7 @@ struct Plan {
 | Header | The format version, the language version, the execution profile, and the lineage | The loader, which refuses a version or a profile it does not implement |
 | Types | Every row type, record, union, and function signature the plan uses, each once | The verifier, for every edge |
 | Relations | For each row type the pattern owns: its identifier, its kind (record or statement), its scope, its fields, its owner column if it is state owned by a row, its declared policies, whether a row-set read may skip, and the indexes the queries ask for | The store, the verifier |
-| Inputs | For each input: its type, its kind (value, reference, or query), and for a reference the fields the plan reads and the fields it writes through it | Binding, the write check |
+| Inputs | For each input: its type, its kind (value, reference, or query), for a reference the fields the plan reads and the fields it writes through it, and for a wish its source and the export's name (PLAN-99) | Binding, the write check |
 | Queries | Operator graphs for derived values, for the lookups handlers make, and for rule triggers | The executor |
 | Constants | Regular expressions and large constant values, each once. A function names one by index. | The verifier, which checks each regular expression against the supported subset and compiles it once at installation |
 | Functions | Bodies in the function representation | The reference interpreter, the executor |
@@ -243,16 +243,25 @@ struct Plan {
 - **PLAN-98.** A field of a handler's state is either fixed by the plan,
   as a field, a collection, or an input of the instance the handler
   belongs to, or _open_, and bound where the handler is applied. A
-  binding of an open field is a reference or a value of the field's
-  type. An exported verb has no open field. An event binding that names
-  a handler lists an expression for each open field beside the
-  expressions for its arguments, and the two are computed and sent the
-  same way. `verb.bind` and an input binding of a sub-plan use give a
-  binding for each open field, and the verb reference they make holds
-  those bindings. The verifier checks each binding's type against the
-  field's, checks that `send.verb` is given an event of the reference's
-  event type, and rejects a `VerbRef` as the type of a field of a row
-  type, of an event, or of a parameter of a pure function.
+  binding of an open field is a reference, or, where a `verb.bind` in a
+  handler makes it, a value of the field's type. An exported verb has no
+  open field. An event binding that names a handler lists, for each open
+  field, the row of an enclosing list that it binds, and the client
+  names that row as it names a row in an argument. `verb.bind` and an
+  input binding of a sub-plan use give a binding for each open field,
+  and the verb reference they make holds those bindings. The verifier
+  checks each binding's type against the field's, checks that
+  `send.verb` is given an event of the reference's event type, and
+  rejects a `VerbRef` as the type of a field of a row type, of an event,
+  or of a parameter of a pure function.
+- **PLAN-99.** An input's entry may state a wish: `space` or `home`, and
+  the name of an export (DATA-91). The entry states the shape the plan
+  asks for, as every input's entry does, and no instruction resolves a
+  wish: a function reads a wished input as it reads any input. The
+  verifier rejects a wish on anything but an input, a wish from `home` on
+  an input with a space or a session scope, and a plan that reads a
+  wished input as rows without handling a refusal and an unavailable
+  source (XSPACE-39).
 - **PLAN-19.** A plan refers to another plan only by hash, in a sub-plan
   use. Installing a plan installs the plans it uses. The same sub-plan used
   at two sites is stored once.
