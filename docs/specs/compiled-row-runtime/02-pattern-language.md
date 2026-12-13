@@ -710,7 +710,14 @@ a checker of its own, by the rules of this section.
   The scope, default, and policy types, `Kept`, `Text`, `Anchor`,
   `Vector`, `PatternRef`, `JSX.Element`, and the type a guard narrows to
   are types of the authoring module, and each has the meaning its own
-  requirement gives it.
+  requirement gives it. The arguments of a scope, default, or policy
+  type after its first are declarations and not types of values: a
+  literal type or `[]` for a default (LANG-14), and for a policy a
+  `readonly` tuple of object types whose fields are literal types and
+  subject types of the authoring module, or `typeof h` for a handler `h`
+  (LANG-23, LANG-27). The exclusions that follow do not apply to them. A
+  function type is also the written type of a `const` that holds a
+  function or a handler, where it has no type in a plan (LANG-102).
   `null` is in a type only where LANG-97 allows it. Every other form of
   type is outside the language: an intersection that LANG-101 does not
   compute, a conditional type, a mapped type that LANG-101 does not name,
@@ -719,7 +726,8 @@ a checker of its own, by the rules of this section.
   `object`, `symbol`, and a class.
 - **LANG-101.** A type alias and an interface, generic or not, are
   expanded where they are used, and an interface that extends another has
-  the fields of both. A union that names another union has the members
+  the fields of both, and declares a field of the other again only with
+  the same type. A union that names another union has the members
   of both. `Partial`, `Required`, `Readonly`, `Pick`, and `Omit`
   over a record or a row type, with their keys written as string literals,
   are computed by their definitions. `A & B`, where each operand is a
@@ -739,7 +747,10 @@ a checker of its own, by the rules of this section.
   that call (LANG-58); a `let` with no initializer; an empty array literal,
   `new Map()`, and `new Set()` where no expected type reaches them; and
   the result of a function that calls itself, directly or through other
-  functions. Every other type is inferred.
+  functions. Every other type is inferred. A `const` that holds a handler
+  has the type `(state: State) => Verb<Event>`. It is written where
+  TypeScript requires it, which is where a policy type in the handler's
+  own state names the handler by `typeof`.
 - **LANG-103.** The type of an expression is computed from its parts, in
   one pass over a function in source order, with no fixed point. An
   _expected type_ flows down from a written type, a parameter's type, a
@@ -920,6 +931,7 @@ Each exclusion has a replacement in the language or outside it.
 | A list encoded in a string | Arrays and records are in the language | An array |
 | A numeric identifier for a relation, a field, or a label class | The system assigns them | Nothing. The compiler derives them. |
 | A write from a derived value | A view has no effects on state | A handler; a rule |
+| Two interfaces for the rows of one collection, one with the policy types and one without, or an inherited field declared again with a policy type | A relation's policy is declared once (LANG-104) | One interface that holds the policy types, and the written type of the handler's `const` where TypeScript asks for it (LANG-102) |
 | `satisfies` on a pattern's result, with a type that lists the view | The view is not an output | `pattern<Input, Output>(fn)`, which checks the result against `Output` (LANG-58) |
 | Verbs returned in a nested record, or only on one path | A pattern's exports are one record | Verbs returned as properties of the result on every path, each making its own check of who acts |
 | A handler exported for tests or repair only | Every verb is callable by a client | Seeding through the pattern's verbs; a migration |
@@ -1123,12 +1135,15 @@ implementation plan sets out.
   a field nested in each; a pattern function whose two `return`
   statements give different fields; a verb in a record nested in a
   pattern's result; `[UI]` in a written type; a field typed
-  `JSX.Element`; and `enum`. The accepted fixtures include an
+  `JSX.Element`; an interface that declares an inherited field again
+  with another type; and `enum`. The accepted fixtures include an
   intersection of two records, which has the plan type of the interface
   that extends both, a tagged union one of whose members has two
   literals as its tag, narrowed by each literal and read for a field
   every member declares before any narrowing, a view value held in a
-  `const` typed `JSX.Element | undefined`, a pattern with a written
+  `const` typed `JSX.Element | undefined`, a handler whose state holds a
+  field with a policy type that names the handler, with the handler's
+  `const` given its written type, a pattern with a written
   `Output` whose result also has a view, and a pattern declared by its
   function's parameter, whose outputs have the type of the function's
   result. Each accepted fixture passes plain evaluation.
