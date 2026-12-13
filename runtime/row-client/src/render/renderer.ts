@@ -761,17 +761,13 @@ export class Renderer {
       ? Reflect.get(event, "detail")
       : undefined;
     const payload = Object.fromEntries(payloadNames.flatMap((name) => {
-      const property = detail !== null && typeof detail === "object"
-        ? Object.getOwnPropertyDescriptor(detail, name)
-        : undefined;
-      const value =
-        name === "detail" && detail !== null && typeof detail === "object"
-          ? scalarEventValue(
-            Object.getOwnPropertyDescriptor(detail, "value")?.value,
-          )
-          : property
-          ? scalarEventValue(property.value)
-          : handleValue(element, event, name);
+      const value = payloadValue(
+        this.#options.components,
+        element,
+        event,
+        detail,
+        name,
+      );
       return value === undefined ? [] : [[name, value] as const];
     }));
     this.#options.onEvent?.({
@@ -899,6 +895,25 @@ function runCleanups(cleanups: readonly (() => void)[]): void {
       globalThis.reportError(error);
     }
   }
+}
+
+/** Reads own detail data without invoking accessors on the payload. */
+function payloadValue(
+  components: ComponentBindingRegistry | undefined,
+  element: DomElement,
+  event: Event,
+  detail: unknown,
+  name: string,
+) {
+  // A compiled `detail` argument carries the scalar from `detail.value`.
+  const field = name === "detail" ? "value" : name;
+  const supplied = components?.readPayload?.(element, event, field);
+  if (supplied !== undefined) return scalarEventValue(supplied);
+  if (detail !== null && typeof detail === "object") {
+    const property = Object.getOwnPropertyDescriptor(detail, field);
+    if (property || name === "detail") return scalarEventValue(property?.value);
+  }
+  return handleValue(element, event, name);
 }
 
 /** Reads a declared value from the event or its bound element. */

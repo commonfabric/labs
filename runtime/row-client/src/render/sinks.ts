@@ -29,7 +29,7 @@ export class TrustedValue {
   }
 }
 
-/** Host hooks for properties and handles on registered components. */
+/** Host hooks for properties and event arguments on registered components. */
 export interface ComponentBindingRegistry {
   /** Creates an instance-local binding for a declared property. */
   bindProperty?(
@@ -43,6 +43,9 @@ export interface ComponentBindingRegistry {
     event: Event,
     name: string,
   ): HandleRead;
+
+  /** Supplies a scalar payload field or returns `undefined` for the DOM reader. */
+  readPayload?(element: DomElement, event: Event, name: string): unknown;
 }
 
 /** Host property writer with optional instance-local teardown. */

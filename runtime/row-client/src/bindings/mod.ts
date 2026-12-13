@@ -150,32 +150,17 @@ export function bindTextField(
       event.preventDefault();
       return;
     }
-    const value = text(element, event);
-    if (submit) {
-      submit.send(value);
-      return;
-    }
-    const payload = detail(event, "value");
-    if (
-      event instanceof CustomEvent && event.target === event.currentTarget &&
-      typeof payload === "string" && payload !== value
-    ) {
-      // Compiled payload arguments read the component's own detail directly.
-      // A debounced editor can be ahead of that value when Enter arrives.
-      if (!Reflect.set(event.detail, "value", value)) {
-        event.stopImmediatePropagation();
-      }
-    }
+    submit?.send(text(element, event));
   };
   element.addEventListener("compositionstart", start);
   element.addEventListener("compositionend", end);
   element.addEventListener(eventType, change);
-  element.addEventListener("cf-submit", send);
+  if (submit) element.addEventListener("cf-submit", send);
   return bindValue<string>(element, write, () => {
     element.removeEventListener("compositionstart", start);
     element.removeEventListener("compositionend", end);
     element.removeEventListener(eventType, change);
-    element.removeEventListener("cf-submit", send);
+    if (submit) element.removeEventListener("cf-submit", send);
     deferred = undefined;
   });
 }
@@ -258,6 +243,15 @@ export const componentBindings: ComponentBindingRegistry = {
         break;
       case "cf-button":
         if (property === "disabled") return bindButton(element);
+    }
+  },
+  readPayload(element, event, name) {
+    if (
+      event.type === "cf-submit" && name === "value" &&
+      Object.is(event.target, element) &&
+      (element.localName === "cf-input" || element.localName === "cf-textarea")
+    ) {
+      return editor(element)?.value;
     }
   },
   readHandle(element, event, name) {

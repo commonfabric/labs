@@ -2,11 +2,12 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import type {
-  Change,
-  EventArgument,
-  RenderEvent,
-  RenderIssue,
+import {
+  type Change,
+  componentBindings,
+  type EventArgument,
+  type RenderEvent,
+  type RenderIssue,
 } from "../src/mod.ts";
 import {
   binding,
@@ -20,7 +21,128 @@ import {
   template,
 } from "./fixtures.ts";
 
+/** Mounts a compiled event binding with separate host and editor values. */
+function textField(tag: string, controlled = false) {
+  const events: RenderEvent[] = [];
+  const { document, root, renderer } = fixture({
+    components: componentBindings,
+    onEvent: (event) => events.push(event),
+  });
+  const gesture = {
+    ...binding(),
+    arguments: new Map<number, EventArgument>([
+      [0, { kind: "Payload", name: "detail" }],
+      [1, { kind: "Payload", name: "value" }],
+    ]),
+  };
+  const bindings = new Map([["cf-submit", gesture]]);
+  if (controlled) bindings.set("cf-input", gesture);
+  renderer.registerTemplate(
+    key(1),
+    template({
+      kind: "Component",
+      component: tag,
+      children: [],
+      properties: controlled
+        ? new Map([["value", { kind: "Hole", hole: 0 }]])
+        : new Map(),
+      events: bindings,
+    }, controlled ? [{ kind: "ComponentProperty", property: "value" }] : []),
+  );
+  expect(renderer.apply([mount(1, 1)])).toEqual([]);
+  const [host] = root.elements(tag);
+  const inner = document.createElement(
+    tag === "cf-input" ? "input" : "textarea",
+  );
+  Object.assign(host, { shadowRoot: { querySelector: () => inner } });
+  const submit = (buffered: string) => {
+    const event = new CustomEvent("cf-submit", {
+      detail: Object.freeze({ value: buffered }),
+      cancelable: true,
+    });
+    host.dispatch(event);
+    return event;
+  };
+  return { renderer, host, inner, events, submit };
+}
+
 describe("events", () => {
+  for (const tag of ["cf-input", "cf-textarea"]) {
+    describe(tag, () => {
+      it("submits each live value once, including a cleared editor", () => {
+        const { inner, events, submit } = textField(tag);
+        inner.value = "  first π  ";
+        submit("");
+        inner.value = "second";
+        submit("  first π  ");
+        inner.value = "";
+        submit("second");
+        expect(events.map((event) => event.payload)).toEqual([
+          { detail: "  first π  ", value: "  first π  " },
+          { detail: "second", value: "second" },
+          { detail: "", value: "" },
+        ]);
+      });
+
+      it("preserves the payload of a submit bubbling from another control", () => {
+        const { host, inner, events } = textField(tag);
+        inner.value = "outer";
+        const child = host.dom.createElement("cf-input");
+        host.insertBefore(child, null);
+        child.dispatch(
+          new CustomEvent("cf-submit", {
+            bubbles: true,
+            detail: { value: "nested" },
+          }),
+        );
+        expect(events.map((event) => event.payload)).toEqual([
+          { detail: "nested", value: "nested" },
+        ]);
+      });
+
+      it("suppresses submit until composition ends and sends the final text once", () => {
+        const { host, inner, events, submit } = textField(tag);
+        host.dispatch(new Event("compositionstart", { bubbles: true }));
+        inner.value = "に";
+        expect(submit("").defaultPrevented).toBe(true);
+        expect(events).toEqual([]);
+        inner.value = "日本";
+        host.dispatch(new Event("compositionend", { bubbles: true }));
+        submit("に");
+        expect(events.map((event) => event.payload)).toEqual([
+          { detail: "日本", value: "日本" },
+        ]);
+      });
+
+      for (const timing of ["immediate", "debounce"]) {
+        it(
+          "submits and clears a controlled editor with " + timing + " timing",
+          () => {
+            const { renderer, host, inner, events, submit } = textField(
+              tag,
+              true,
+            );
+            inner.value = "draft";
+            host.dispatch(
+              new CustomEvent("cf-input", { detail: { value: inner.value } }),
+            );
+            if (timing === "immediate") {
+              expect(renderer.apply([setHole(1, 0, "draft")])).toEqual([]);
+            }
+            submit(host.value);
+            expect(events.map(({ eventType, payload }) => [eventType, payload]))
+              .toEqual([
+                ["cf-input", { detail: "draft", value: "draft" }],
+                ["cf-submit", { detail: "draft", value: "draft" }],
+              ]);
+            expect(renderer.apply([setHole(1, 0, "")])).toEqual([]);
+            expect([host.value, inner.value]).toEqual(["", ""]);
+          },
+        );
+      }
+    });
+  }
+
   it("sends only declared handles from each instance of a shared template", () => {
     const events: RenderEvent[] = [];
     const { root, renderer } = fixture({
