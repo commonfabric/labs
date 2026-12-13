@@ -1247,6 +1247,25 @@ impl Core {
     }
 }
 
+/// Decodes the view edits in a row client's projected first window or delta.
+/// The client projection excludes the browser's prediction rows.
+#[cfg(all(feature = "tooling", not(target_arch = "wasm32")))]
+pub fn decode_projection(
+    bytes: &[u8],
+    delta: bool,
+) -> Option<commonfabric_core_exec::client::views::Changes> {
+    if bytes.is_empty() {
+        return Some(Default::default());
+    }
+    let mut input = Reader::payload(bytes);
+    if input.u32().ok()? != u32::from(delta) || (delta && input.byte().ok()? != 3) {
+        return None;
+    }
+    let changes = views::read(&mut input).ok()?;
+    input.finish().ok()?;
+    Some(changes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

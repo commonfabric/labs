@@ -36,6 +36,7 @@ export const decisions: ParityMap = [
     originalTest: "apps/lunch-poll/participant-identity-card.test.tsx",
     status: "covered",
     counterpart: "roster",
+    patternTest: "Lunch Poll distinguishes namesakes",
   },
   {
     originalTest: "apps/lunch-poll/poll-option-card.test.tsx",

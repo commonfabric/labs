@@ -31,6 +31,7 @@ export const decisions: ParityMap = [
     originalTest: "apps/topics/multi-user.test.tsx",
     status: "covered",
     counterpart: "authors",
+    patternTest: "Topics attributes each filing to its author",
   },
   {
     originalTest: "apps/topics/naming.test.tsx",
@@ -41,6 +42,7 @@ export const decisions: ParityMap = [
     originalTest: "apps/topics/topics-rejections.test.tsx",
     status: "covered",
     counterpart: "validation",
+    patternTest: "Topics rejects a filing from a stranger",
   },
   {
     originalTest: "apps/topics/topics.test.tsx",

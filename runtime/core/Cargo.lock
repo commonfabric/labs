@@ -241,7 +241,10 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "commonfabric-core-client",
+ "commonfabric-core-compiler",
  "commonfabric-core-identity",
+ "commonfabric-core-store",
+ "commonfabric-core-workloads",
  "hex",
  "serde_json",
  "tempfile",

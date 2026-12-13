@@ -11,6 +11,8 @@ mod args;
 mod keys;
 #[cfg(not(target_arch = "wasm32"))]
 mod space;
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_command;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
@@ -154,7 +156,7 @@ async fn run(cli: Cli) -> Result<Value> {
         Client::connect(endpoint, keys::credentials(&cli)?, journal, cli.branch).await?;
     let mut review = |terms: &Value| confirm(terms, cli.confirm_stdin);
     match &cli.command {
-        Keygen { .. } | Identity | Journal { .. } => unreachable!(),
+        Test { .. } | Keygen { .. } | Identity | Journal { .. } => unreachable!(),
         Create { home, root } => {
             client
                 .create(
@@ -238,9 +240,24 @@ async fn run(cli: Cli) -> Result<Value> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    if let Command::Test {
+        paths,
+        seed,
+        json,
+        store_dir,
+    } = cli.command
+    {
+        return tests_command::run(&paths, seed, json, store_dir.as_deref());
+    }
+    client_main(cli)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
-    let result = run(Cli::parse())
+async fn client_main(cli: Cli) -> ExitCode {
+    let result = run(cli)
         .await
         .unwrap_or_else(|e| match e.downcast::<Failure>() {
             Ok(f) => f.0,

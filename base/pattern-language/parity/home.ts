@@ -69,6 +69,7 @@ export const decisions: ParityMap = [
       "integration/home-shared-space-catalog.test.ts#shows a row for every entry once its tab is selected",
     status: "covered",
     counterpart: "list",
+    patternTest: "Home separates saved, deleted and other rooms",
   },
   {
     originalTest: "system/home/home-refusal-notice.test.tsx",

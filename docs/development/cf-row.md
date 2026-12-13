@@ -4,9 +4,21 @@
 [the row client library](../../runtime/core/client/) and the server's public
 protocol. Run `cargo build --locked --bin cf-row` in `runtime/core` and put
 `target/debug` on `PATH`. Use `cf-row --help` or `cf-row COMMAND --help`
-for syntax. A command writes one JSON result to stdout. `follow` writes one
+for syntax. Most commands write one JSON result to stdout. `follow` writes one
 JSON object per line. Prompts, pending event notices and argument errors go
 to stderr.
+
+## Test a pattern locally
+
+`cf-row test PATH... [--seed N] [--json] [--store-dir DIR]` compiles
+`.test.ts` and `.test.tsx` files and runs each test in an isolated space.
+It needs no deployment, credentials, or browser. The human-readable report
+prints the seed (default `0`), each result, and the source and field
+differences for a failing step. Use `--json` for one report on stdout and
+`--store-dir` to keep the stores and print their paths.
+
+See [Testing a compiled row pattern](pattern-tests.md) for a runnable example,
+the step functions, and how to reproduce failures.
 
 ## Connect and save a pattern
 
@@ -95,9 +107,12 @@ cf-row read "$app/count"
   for numeric field IDs and `--parameters HEX` for encoded view parameters.
   View replies, including catalog reads and invitation previews, carry the
   position, released row and reference addresses in `rows`, and hex ABI
-  bytes in `projection`, `identifiers` and `labels`. The shared Rust API
-  exposes identifiers but keeps the projected field decoder private.
-  `rows` therefore lists identifiers and does not display field values.
+  bytes in `projection`, `identifiers` and `labels`. The `edits` array gives
+  each row's canonical `address`, `view`, `slot`, and operation (`op`).
+  A `place` sets the row's index in `at`, and a `remove` drops the row.
+  An `update` carries decoded `fields` keyed by numeric field ID and a
+  `removed` list of field IDs. References appear as canonical addresses.
+  A delta contains only changes. Use `describe` to look up field names.
 - `call VERB [JSON]` sends an argument record, defaulting to `{}`. Match
   the field names or numeric IDs from `describe`. For example, for a verb
   whose text field has ID 1, use `cf-row call "$app/add" '{"1":"milk"}'`.
@@ -178,10 +193,10 @@ a session even if recording failed. Treat it as an active delegation.
 | Code | Meaning |
 | --- | --- |
 | 0 | Committed, checked or successful read or local command |
-| 1 | Transport, protocol, closing or local error |
-| 2 | Usage error |
+| 1 | Failed pattern test, transport, protocol, closing or local error |
+| 2 | Usage error or test compilation failure |
 | 3 | Refused without a recognized class |
-| 4 | Rejected, including compile errors |
+| 4 | Rejected, including server compilation errors |
 | 5 | Undisclosed |
 | 6 | Committed with result withheld |
 | 7 | Busy, see `retry_after_ms` |

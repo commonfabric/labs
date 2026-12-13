@@ -8,6 +8,7 @@ use commonfabric_core_abi::{
     resolve::{Kind, Resolve, Resolved, ResolvedMessage, released_rows},
 };
 use commonfabric_core_address::parse_strict;
+use commonfabric_core_exec::client::views::Edit;
 use commonfabric_core_server::protocol::{
     Dictionaries, FrameMessage, ReadOptions, ServerMessage, SubscribeMessage, ViewWindow,
 };
@@ -328,6 +329,48 @@ impl Client {
     }
 }
 
+/// Keeps the order of placements, removals and partial field updates on the wire.
+fn edits(address: &Address, bytes: &[u8], delta: bool) -> Result<Vec<Json>> {
+    let changes =
+        commonfabric_core_abi::decode_projection(bytes, delta).ok_or("Invalid view projection")?;
+    let mut edits = Vec::new();
+    for ((view, slot), changes) in changes {
+        for change in changes {
+            let (id, mut item) = match change {
+                Edit::Existence(_) => continue,
+                Edit::Remove(id) => (id, json!({"op":"remove"})),
+                Edit::Place { id, at } => (id, json!({"op":"place","at":at})),
+                Edit::Update { id, fields, .. } => {
+                    let mut decoded = serde_json::Map::new();
+                    let mut removed = Vec::new();
+                    for (key, field) in fields {
+                        if let Some(field) = field {
+                            let value = field
+                                .value
+                                .as_ref()
+                                .map(|v| values::output(v, address))
+                                .transpose()?
+                                .unwrap_or_default();
+                            decoded.insert(key.to_string(), value);
+                        } else {
+                            removed.push(key);
+                        }
+                    }
+                    (
+                        id,
+                        json!({"op":"update","fields":decoded,"removed":removed}),
+                    )
+                }
+            };
+            item["address"] = json!(at(address, Entity::Row(*id.as_bytes()), vec![])?.to_string());
+            item["view"] = json!(view.0);
+            item["slot"] = json!(slot);
+            edits.push(item);
+        }
+    }
+    Ok(edits)
+}
+
 fn delivery(
     address: &Address,
     bytes: &[u8],
@@ -347,6 +390,7 @@ fn delivery(
         "status": if delta { "delta" } else { "first" },
         "address": address.to_string(), "position": positions.space,
         "user_position": positions.user, "generation": generation, "rows": rows,
+        "edits": edits(address, bytes, delta)?,
         "projection": hex::encode(bytes), "identifiers": hex::encode(&dictionaries.identifiers),
         "labels": hex::encode(&dictionaries.labels)
     }))

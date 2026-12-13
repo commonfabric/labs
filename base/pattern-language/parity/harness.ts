@@ -2,7 +2,13 @@
 
 /** A decision for every original test, identified by its repository path and case. */
 export type ParityMap = readonly (
-  | { originalTest: string; status: "covered"; counterpart: string }
+  | {
+    originalTest: string;
+    status: "covered";
+    counterpart: string;
+    /** Additional behavior checked through the native pattern test runner. */
+    patternTest?: string;
+  }
   | { originalTest: string; status: "dropped"; reason: string }
 )[];
 
