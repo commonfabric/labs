@@ -22,12 +22,19 @@ async function run(cmd: string, args: string[]) {
 /** Links the loopback fixture loader against the server build. */
 export async function buildFixture(dir: string, source: string) {
   const fixture = join(dir, "fixture");
-  const server = await linkTool(source, fixture, "commonfabric-row-server", [
-    "-p",
-    "commonfabric-core-server",
-    "-p",
-    "commonfabric-core-compiler",
-  ]);
+  const release = Deno.env.get("ROW_FIXTURE_RELEASE") === "1";
+  const server = await linkTool(
+    source,
+    fixture,
+    "commonfabric-row-server",
+    [
+      "-p",
+      "commonfabric-core-server",
+      "-p",
+      "commonfabric-core-compiler",
+    ],
+    release,
+  );
   return { fixture, server };
 }
 
@@ -37,14 +44,22 @@ export async function linkTool(
   target: string,
   binary: string,
   selection: string[],
+  release = false,
 ) {
   const output = await run("cargo", [
     "build",
     "--locked",
+    ...(release ? ["--release"] : []),
     "--message-format=json-render-diagnostics",
     ...selection,
   ]);
-  const args = ["--edition=2024", "-o", target, source];
+  const args = [
+    "--edition=2024",
+    ...(release ? ["-O"] : []),
+    "-o",
+    target,
+    source,
+  ];
   // Cargo may report both a build dependency and a normal library for a
   // crate. Give rustc a single explicit path for each extern name.
   const libraries = new Map<string, string>();
