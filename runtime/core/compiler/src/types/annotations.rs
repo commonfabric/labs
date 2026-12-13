@@ -263,7 +263,7 @@ impl<'a> Checker<'a, '_> {
         } else if items.is_empty() {
             T::Undefined
         } else {
-            if !items.iter().all(|x| matches!(x, T::Literal(_))) {
+            if !items.iter().all(T::printable) {
                 let Some(fields) = items[0].fields() else {
                     return Err(self.bad(s, "write a string enum or tagged record union"));
                 };

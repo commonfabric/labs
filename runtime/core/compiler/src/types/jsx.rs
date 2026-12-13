@@ -231,12 +231,21 @@ impl<'a> Checker<'a, '_> {
                     let want = props.get(k).map(|f| &f.ty);
                     let actual = match &a.value {
                         None => T::Bool,
-                        Some(JSXAttributeValue::ExpressionContainer(e)) => c.expr(
-                            e.expression
+                        Some(JSXAttributeValue::ExpressionContainer(e)) => {
+                            let expr = e
+                                .expression
                                 .as_expression()
-                                .ok_or_else(|| c.bad(a.span, "expected a value"))?,
-                            want,
-                        )?,
+                                .ok_or_else(|| c.bad(a.span, "expected a value"))?;
+                            if special.contains_key(k)
+                                && k.starts_with("on")
+                                && let Expression::CallExpression(call) =
+                                    expr.get_inner_expression()
+                            {
+                                c.step(|c| c.call(call, want, true))?
+                            } else {
+                                c.expr(expr, want)?
+                            }
+                        }
                         Some(JSXAttributeValue::StringLiteral(l)) => {
                             T::Literal(crate::frontend::jsx_attribute(l))
                         }

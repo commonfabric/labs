@@ -45,7 +45,7 @@
       "type A={ [name:string]:number }"
     ],
     [
-      "Unresolved type",
+      "ok",
       "type A=string|number"
     ],
     [

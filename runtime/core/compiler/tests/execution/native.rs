@@ -564,6 +564,14 @@ impl Survey {
     }
 
     fn measured_query(&mut self, id: QueryId, counts: &mut EvalCounters) -> Vec<Datum> {
+        self.query_output(id, counts)
+            .rows
+            .into_iter()
+            .map(|row| row.record)
+            .collect()
+    }
+
+    fn query_output(&mut self, id: QueryId, counts: &mut EvalCounters) -> QueryOutput {
         let imports = self.library.iter().map(|(p, _)| p).collect::<Vec<_>>();
         let verified = verify_plan_with_imports(&self.plan, &imports).unwrap();
         let session = self.session();
@@ -580,10 +588,6 @@ impl Survey {
         );
         eval.query(id, &[], &mut self.labels, 1_000_000, counts)
             .unwrap_or_else(|e| panic!("{id:?} {e:?}"))
-            .rows
-            .iter()
-            .map(|row| row.record.clone())
-            .collect()
     }
 
     fn output(&mut self, name: &str) -> Value {
@@ -2098,5 +2102,428 @@ fn only_reviewed_writers_can_post_edit_and_obliterate_the_same_body() {
             assert_eq!(result, Err(Refusal::Refused));
         }
         stored = world.rows;
+    }
+}
+
+fn inserted_items(changes: impl IntoIterator<Item = render::Change>) -> Vec<(Id, u32)> {
+    let mut items = vec![];
+    for cmd in changes {
+        if let render::Change::ListInsert {
+            key, before, item, ..
+        } = cmd
+        {
+            let index = before.map_or(items.len(), |id| {
+                items.iter().position(|(k, _)| *k == id).unwrap()
+            });
+            items.insert(index, (key, item));
+        }
+    }
+    items
+}
+
+#[test]
+fn reversed_lists_keep_duplicate_keys_and_observe_each_stage_in_order() {
+    for (pipeline, expected) in [
+        ("toReversed()", vec![4, 3, 2, 1]),
+        ("filter(r=>r.keep).toReversed()", vec![4, 3, 1]),
+        ("toReversed().filter(r=>r.keep)", vec![4, 3, 1]),
+        ("slice(0,2).toReversed()", vec![2, 1]),
+        ("toReversed().slice(0,2)", vec![4, 3]),
+        ("slice(-2).toReversed()", vec![4, 3]),
+        ("toReversed().slice(-s.count)", vec![2, 1]),
+        ("toReversed().toReversed()", vec![1, 2, 3, 4]),
+        ("toSorted((a,b)=>a.n-b.n).toReversed()", vec![2, 3, 4, 1]),
+    ] {
+        let mut app = Survey::source(&format!(
+            r#"
+            import {{pattern, type PatternState, UI}} from '@commonfabric/pattern-language';
+            interface Item {{ n:number; keep:boolean }}
+            export const List=pattern((s:PatternState<{{items:Item[];count:number}}>)=>({{
+                [UI]:<ul>{{s.items.{pipeline}.map(r=><li>{{r.n}}</li>)}}</ul>
+            }}));
+        "#
+        ));
+        app.set_input("count", number(2.));
+        let keys = |commands: Vec<render::Command>| {
+            let changes = commands.into_iter().filter_map(|cmd| match cmd {
+                render::Command::Render(change) => Some(change),
+                _ => None,
+            });
+            inserted_items(changes)
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>()
+        };
+        let mut tree = render::Composition::default();
+        assert!(keys(app.paint(&mut tree)).is_empty());
+        let mut rows = vec![];
+        for (id, n) in [(1, 1.), (2, 3.), (3, 2.), (4, 1.)] {
+            rows.push(app.supply(
+                "items",
+                id,
+                &[
+                    ("n", app.value(number(n))),
+                    ("keep", app.value(Value::Bool(id != 2))),
+                ],
+            ));
+        }
+        assert_eq!(
+            keys(app.paint(&mut tree)),
+            expected.iter().map(|i| rows[i - 1].id).collect::<Vec<_>>(),
+            "{pipeline}"
+        );
+    }
+}
+
+#[test]
+fn reversed_output_keeps_membership_and_field_labels() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,type PatternState} from '@commonfabric/pattern-language';
+        interface Item { name:string }
+        export const Names=pattern((s:PatternState<{items:Item[]}>)=>({
+            names:s.items.toReversed().map(r=>r.name),
+            count:s.items.toReversed().length
+        }));
+    "#,
+    );
+    let relation = app.relation("items");
+    let private = app
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            integrity: vec![],
+        })
+        .unwrap();
+    let view = app
+        .plan
+        .interface
+        .outputs
+        .iter()
+        .find(|(_, out)| out.name.current == Text::from("names"))
+        .unwrap()
+        .0;
+    let query = app.plan.views[view].query;
+    app.world.existence.insert(relation, private.clone());
+    let empty = app.query_output(query, &mut EvalCounters::default());
+    assert!(empty.rows.is_empty());
+    assert_eq!(empty.existence, private);
+    let a = app.supply("items", 1, &[("name", app.value(text("a")))]);
+    let b = app.supply(
+        "items",
+        2,
+        &[("name", Datum::new(text("b"), private.clone()))],
+    );
+    let result = app.query_output(query, &mut EvalCounters::default());
+    assert_eq!(result.existence, private);
+    assert_eq!(
+        result.rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+        [b.id, a.id]
+    );
+    assert!(result.rows.iter().all(|r| r.record.label == private));
+    assert_eq!(app.outputs("names"), [text("b"), text("a")]);
+    assert_eq!(app.output("count"), number(2.));
+    app.world.existence.insert(relation, app.labels.public());
+    assert_eq!(app.query(query)[0].label, private);
+    let field = app.field(relation, "name");
+    let public = app.value(text("b"));
+    app.world
+        .rows
+        .get_mut(&b)
+        .unwrap()
+        .fields
+        .insert(field, public);
+    assert_eq!(app.query(query)[0].label, app.labels.public());
+    app.world.row_order.insert(b, (1, private.clone()));
+    assert_eq!(
+        app.query_output(query, &mut EvalCounters::default())
+            .existence,
+        private
+    );
+}
+
+#[test]
+fn reversing_local_values_leaves_the_original_in_place() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,type PatternState} from '@commonfabric/pattern-language';
+        export const Local=pattern((s:PatternState<{n:number}>)=>{
+            const xs=[s.n,2,2,3];
+            const ys=xs.toReversed();
+            return {label:`${ys.join(",")}/${xs.join(",")}`};
+        });
+    "#,
+    );
+    app.set_input("n", number(1.));
+    assert_eq!(app.output("label"), text("3,2,2,1/1,2,2,3"));
+}
+
+#[test]
+fn ordinal_templates_render_inferred_suffixes() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,type PatternState,UI} from '@commonfabric/pattern-language';
+        export const Ordinal=pattern((s:PatternState<{n:number}>)=>{
+            const n=s.n;
+            const suffix=n%10===1&&n%100!==11?"st":n%10===2&&n%100!==12?"nd":n%10===3&&n%100!==13?"rd":"th";
+            const label=`${n}${suffix}`;
+            return {label,[UI]:<span>{label}</span>};
+        });
+    "#,
+    );
+    for (n, label) in [
+        (1, "1st"),
+        (2, "2nd"),
+        (3, "3rd"),
+        (4, "4th"),
+        (-1, "-1th"),
+        (11, "11th"),
+        (21, "21st"),
+    ] {
+        app.set_input("n", number(n as f64));
+        assert_eq!(app.output("label"), text(label));
+        rendered(&app.paint(&mut Default::default()), text(label));
+    }
+}
+
+#[test]
+fn mixed_templates_print_the_selected_scalar_and_enum_name() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,type PatternState} from '@commonfabric/pattern-language';
+        export const Labels=pattern((s:PatternState<{n:number;mode:"on"|"off"}>)=>{
+            const n=s.n;
+            const a:string|number=n>0?"positive":n;
+            const b=n===1?"yes":n===2?"no":n;
+            const c:boolean|string=n===0?"zero":n>0;
+            const mode=n>0?s.mode:"idle";
+            return {label:`${s.mode}:${a}/${b}/${c}`,mode:`${mode}`};
+        });
+    "#,
+    );
+    for (n, tag, label) in [
+        (1, 1, "on:positive/yes/true"),
+        (2, 0, "off:positive/no/true"),
+        (0, 0, "off:0/0/zero"),
+        (-1, 1, "on:-1/-1/false"),
+    ] {
+        app.set_input("n", number(n as f64));
+        app.set_input("mode", Value::Enum(tag));
+        assert_eq!(
+            app.output("mode"),
+            text(if n <= 0 {
+                "idle"
+            } else if tag == 1 {
+                "on"
+            } else {
+                "off"
+            })
+        );
+        assert_eq!(app.output("label"), text(label));
+    }
+}
+
+#[test]
+fn clicking_the_first_reversed_item_toggles_only_the_last_occurrence() {
+    use commonfabric_core_exec::client::{BrowserCore, Gesture};
+    let mut app = Survey::source(
+        r#"
+        import {pattern,handler,type PatternState,UI} from '@commonfabric/pattern-language';
+        interface Item { done:boolean }
+        interface State {items:Item[]}
+        const change=handler<{item:Item},State>(({item},s)=>{
+            const row=s.items.find(r=>r===item);
+            if(row!==undefined) row.done=!row.done;
+        });
+        export const Tasks=pattern((s:PatternState<State>)=>{
+            const toggle=change(s);
+            return {toggle,[UI]:<div>{s.items.toReversed().map(item=>
+                <button onClick={toggle({item})}>{item.done?"done":"open"}</button>)}</div>};
+        });
+    "#,
+    );
+    let mut keys = vec![];
+    for (order, id) in [8, 2, 5].into_iter().enumerate() {
+        let key = app.supply("items", id, &[("done", app.value(Value::Bool(false)))]);
+        app.world
+            .row_order
+            .insert(key.clone(), (order as u64, app.labels.public()));
+        keys.push(key);
+    }
+    let plan = verify_plan(&app.plan).unwrap();
+    let session = app.session();
+    let identity = SpaceIdentity::new(&[8; 32]);
+    let bindings = Default::default();
+    let authority = Default::default();
+    let eval = Evaluator::new(
+        &plan, &app.world, &session, &identity, &bindings, &authority,
+    );
+    let mut image = views::Image::new();
+    for (&id, def) in &app.plan.views {
+        let output = eval
+            .query(
+                def.query,
+                &[],
+                &mut app.labels,
+                100000,
+                &mut EvalCounters::default(),
+            )
+            .unwrap();
+        image.insert(
+            (id, 0),
+            views::pack(&eval, session.clearance(), id, &output, &mut app.labels).unwrap(),
+        );
+    }
+    let hash = plan.hash();
+    let first = First {
+        request_id: 1,
+        sequence: 1,
+        policy: Default::default(),
+        session: BrowserSession {
+            id: vec![1],
+            principal: "alice".into(),
+        },
+        subscription: BrowserSubscription {
+            id: 1,
+            space: vec![1],
+            instance: vec![2],
+            plan: hash,
+            view: ViewId(app.lock.views.active[&format!("{}.[UI]", app.root)]),
+            params: vec![],
+            window: Default::default(),
+        },
+        space_position: 1,
+        user_position: None,
+        rows: vec![],
+        plans: vec![PlanBytes {
+            hash,
+            bytes: encode_executable(&app.plan).unwrap(),
+        }],
+    };
+    let mut core = BrowserCore::default();
+    core.first_with_views(
+        first,
+        vec![],
+        vec![],
+        views::diff(&Default::default(), &image),
+    )
+    .unwrap();
+    let items = inserted_items(core.tick(1.).unwrap().changes);
+    assert_eq!(items[0].0, keys[2].id);
+    let gesture = Gesture {
+        instance: render::InstanceRef::Explicit(items[0].1),
+        binding: 0,
+        event_type: "click".into(),
+        handles: Default::default(),
+        payload: Default::default(),
+    };
+    let event = core.submit(gesture, 2.).unwrap().event.unwrap();
+    let handler = app.plan.interface.verbs[&event.verb].handler;
+    // The browser and evaluator have separate label dictionaries.
+    let item = (*event.arguments[&0].value).clone();
+    assert_eq!(item, reference(&keys[2]));
+    app.dispatch(None, handler, app.record(vec![item]), app.labels.public())
+        .unwrap();
+    for (index, key) in keys.iter().enumerate() {
+        assert_eq!(
+            *app.world.rows[key].fields[&app.field(key.relation, "done")].value,
+            Value::Bool(index == 2)
+        );
+    }
+}
+
+#[test]
+fn scalar_index_search_respects_direction_and_relative_start() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,type PatternState} from '@commonfabric/pattern-language';
+        export const Index=pattern((s:PatternState<{n:number}>)=>{
+            const xs=[s.n,2,1];
+            return {first:xs.indexOf(1),next:xs.indexOf(1,1),last:xs.lastIndexOf(1),previous:xs.lastIndexOf(1,-2)};
+        });
+    "#,
+    );
+    app.set_input("n", number(1.));
+    for (name, n) in [("first", 0.), ("next", 2.), ("last", 2.), ("previous", 0.)] {
+        assert_eq!(app.output(name), number(n));
+    }
+}
+
+#[test]
+fn local_reversal_composes_with_inline_maps_and_jsx() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,type PatternState,UI} from '@commonfabric/pattern-language';
+        export const Local=pattern((s:PatternState<{n:number}>)=>({
+            values:[1,2].toReversed().map(n=>n*2),
+            [UI]:<div>{["a","b"].toReversed().map(n=><span>{n}</span>)}</div>
+        }));
+    "#,
+    );
+    assert_eq!(
+        app.output("values"),
+        Value::Array(vec![app.value(number(4.)), app.value(number(2.))])
+    );
+    assert_eq!(app.projected_text(), [Text::from("b"), Text::from("a")]);
+}
+
+#[test]
+fn scalar_array_copy_methods_compose_with_reverse() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,type PatternState} from '@commonfabric/pattern-language';
+        export const Local=pattern((s:PatternState<{n:number}>)=>{
+            const xs=[2,10,1];
+            return {
+                sorted:xs.toSorted().join(","),
+                combined:xs.concat([4],5).toReversed().join(","),
+                replaced:xs.with(-1,4).join(","),
+                spliced:xs.toSpliced(1,1,3).join(","),
+                original:xs.values().join(","),
+                indices:xs.keys().join(",")
+            };
+        });
+    "#,
+    );
+    for (name, expected) in [
+        ("sorted", "1,10,2"),
+        ("combined", "5,4,1,10,2"),
+        ("replaced", "2,10,4"),
+        ("spliced", "2,3,1"),
+        ("original", "2,10,1"),
+        ("indices", "0,1,2"),
+    ] {
+        assert_eq!(app.output(name), text(expected), "{name}");
+    }
+}
+
+#[test]
+fn template_helpers_print_stored_unions_and_nested_alternatives() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,type PatternState} from '@commonfabric/pattern-language';
+        function show(x:string|number){return `<${x}>`;}
+        export const Labels=pattern((s:PatternState<{choice:string|number; n:number}>)=>{
+            const nested=s.n===0?42n:s.n===1?true:s.n===2?"ready":s.n;
+            const flag:true|false=s.n===1?true:false;
+            return {label:`${show(s.choice)}${nested}/${flag}`};
+        });
+    "#,
+    );
+    for (n, tag, value, label) in [
+        (0, 0, text("a"), "<a>42/false"),
+        (1, 1, number(7.), "<7>true/true"),
+        (2, 1, number(3.), "<3>ready/false"),
+        (3, 0, text("z"), "<z>3/false"),
+    ] {
+        app.set_input(
+            "choice",
+            Value::Union {
+                tag,
+                payload: app.value(value),
+            },
+        );
+        app.set_input("n", number(n as f64));
+        assert_eq!(app.output("label"), text(label));
     }
 }

@@ -2,14 +2,76 @@
 use super::*;
 
 impl<'a> Lower<'a, '_> {
+    pub(super) fn window(
+        &mut self,
+        offset: Option<QueryArgument>,
+        end: Option<QueryArgument>,
+    ) -> Window {
+        let count = end.unwrap_or_else(|| {
+            let ty = self.ty(TypeDef::Unit);
+            QueryArgument::Constant {
+                id: self.constant(ty, Literal::Unit),
+            }
+        });
+        Window {
+            order: [OrderColumn::InputOrder, OrderColumn::RowIdentity]
+                .into_iter()
+                .map(|column| OrderKey {
+                    column,
+                    direction: Direction::Ascending,
+                })
+                .collect(),
+            anchor: WindowAnchor::Slice,
+            direction: Direction::Ascending,
+            offset,
+            count,
+        }
+    }
+
+    // Reverse both the upstream order and its identity tie-breaker. Each
+    // window consumes the preceding stage, including any earlier slice.
+    pub(super) fn reverse_window(&mut self) -> Window {
+        let mut spec = self.window(None, None);
+        for key in &mut spec.order {
+            key.direction = Direction::Descending;
+        }
+        spec
+    }
+
+    // Keep signed bounds on the window so slicing retains the input keys.
+    pub(super) fn negative_bound(&mut self, file: &str, id: ParameterId) -> Result<QueryArgument> {
+        let ty = self.ty(TypeDef::Number);
+        let mut f = self.frame(file, true);
+        let param = f.param(ty);
+        let value = f.push(
+            ty,
+            Operation::NumberNegate { value: param.id },
+            Trace::new(),
+        );
+        f.block.exit = Exit::Return {
+            value: Some(value.id),
+        };
+        let function = self.finish(f, ty, false)?;
+        Ok(QueryArgument::ComputeWithParameter { id, function })
+    }
+
+    pub(super) fn bound_operand(e: &'a Expression<'a>) -> (&'a Expression<'a>, bool) {
+        match e.get_inner_expression() {
+            Expression::UnaryExpression(u) if u.operator.as_str() == "-" => {
+                (u.argument.get_inner_expression(), true)
+            }
+            inner => (inner, false),
+        }
+    }
+
     pub(super) fn collection_output(
         &mut self,
-        mut frame: Frame,
+        frame: &Frame,
         expression: &'a Expression<'a>,
         name: &str,
         view: ViewId,
         id: u32,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut stages = vec![];
         let (call, terminal, mut source) = match expression.get_inner_expression() {
             Expression::CallExpression(c) => {
@@ -48,6 +110,7 @@ impl<'a> Lower<'a, '_> {
             let kind = match method.as_str() {
                 "filter" => "filter",
                 "toSorted" => "sort",
+                "toReversed" => "reverse",
                 "slice" => "slice",
                 _ => break,
             };
@@ -58,9 +121,11 @@ impl<'a> Lower<'a, '_> {
                 .ok_or_else(|| frame.fail("expected a collection method"))?
                 .object();
         }
-        let Some(Binding::Field(collection)) = self.binding(&frame, source) else {
-            return Err(frame.fail("map a bound collection"));
+        // Local arrays and computed sources use the function evaluator.
+        let Some(Binding::Field(collection)) = self.binding(frame, source) else {
+            return Ok(false);
         };
+        let mut frame = frame.clone();
         let relation = self
             .state
             .get(&collection)
@@ -95,13 +160,14 @@ impl<'a> Lower<'a, '_> {
         for (kind, c) in stages.into_iter().rev() {
             self.graph.budget.charge(&file, 64 + membership.len())?;
             let node = NodeId(nodes.len() as u32);
-            if kind == "slice" {
+            if matches!(kind, "slice" | "reverse") {
                 let mut args = vec![];
                 let mut labels = vec![];
                 for arg in &c.arguments {
                     let expr = arg
                         .as_expression()
                         .ok_or_else(|| frame.fail("expected a slice bound"))?;
+                    let (expr, negative) = Self::bound_operand(expr);
                     if let Some(Binding::Field(name)) = self.binding(&frame, expr) {
                         let slot = self
                             .state
@@ -119,7 +185,6 @@ impl<'a> Lower<'a, '_> {
                             source: ParameterSource::Input { input },
                         });
                         inputs.insert(ViewInput::Binding { input });
-                        args.push(QueryArgument::Parameter { id });
                         let field = slot.field.ok_or_else(|| frame.fail("use a scalar bound"))?;
                         let def = &self.plan.relations[&slot.relation].fields[&field];
                         membership.insert(self.influence(
@@ -129,20 +194,17 @@ impl<'a> Lower<'a, '_> {
                             def.floor,
                             def.write_ceiling.is_some(),
                         ));
+                        args.push(if negative {
+                            self.negative_bound(&file, id)?
+                        } else {
+                            QueryArgument::Parameter { id }
+                        });
                         labels.push(LabelExpr::Param { parameter: id });
                     } else {
-                        let number = match expr.get_inner_expression() {
-                            Expression::NumericLiteral(n) => n.value,
-                            Expression::UnaryExpression(u) if u.operator.as_str() == "-" => {
-                                let Expression::NumericLiteral(n) =
-                                    u.argument.get_inner_expression()
-                                else {
-                                    return Err(frame.fail("expected a negative literal"));
-                                };
-                                -n.value
-                            }
-                            _ => return Err(frame.fail("use a constant or input slice bound")),
+                        let Expression::NumericLiteral(n) = expr else {
+                            return Err(frame.fail("use a constant or input slice bound"));
                         };
+                        let number = if negative { -n.value } else { n.value };
                         let ty = self.ty(TypeDef::Number);
                         args.push(QueryArgument::Constant {
                             id: self.constant(
@@ -155,26 +217,11 @@ impl<'a> Lower<'a, '_> {
                     }
                 }
                 let mut args = args.into_iter();
-                let offset = args.next();
-                let count = args.next().unwrap_or_else(|| {
-                    let ty = self.ty(TypeDef::Unit);
-                    QueryArgument::Constant {
-                        id: self.constant(ty, Literal::Unit),
-                    }
-                });
                 bounds.insert(node, labels);
-                let spec = Window {
-                    order: [OrderColumn::InputOrder, OrderColumn::RowIdentity]
-                        .into_iter()
-                        .map(|column| OrderKey {
-                            column,
-                            direction: Direction::Ascending,
-                        })
-                        .collect(),
-                    anchor: WindowAnchor::Slice,
-                    direction: Direction::Ascending,
-                    offset,
-                    count,
+                let spec = if kind == "reverse" {
+                    self.reverse_window()
+                } else {
+                    self.window(args.next(), args.next())
                 };
                 nodes.push(QueryNode {
                     row_type,
@@ -443,6 +490,6 @@ impl<'a> Lower<'a, '_> {
             "VIEW-11",
             "The query scans the collection.",
         );
-        Ok(())
+        Ok(true)
     }
 }

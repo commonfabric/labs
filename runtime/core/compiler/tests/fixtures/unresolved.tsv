@@ -1,71 +1,15 @@
 case	file	line	column	Unresolved type
-lunch-poll	survey/lunch-poll/main.tsx	167	3	intersection; write a record or extend an interface
-lunch-poll	survey/lunch-poll/main.tsx	186	3	intersection; write a record or extend an interface
-lunch-poll	survey/lunch-poll/main.tsx	201	3	intersection; write a record or extend an interface
-lunch-poll	survey/lunch-poll/main.tsx	214	3	intersection; write a record or extend an interface
-lunch-poll	survey/lunch-poll/main.tsx	229	29	intersection; write a record or extend an interface
-lunch-poll	survey/lunch-poll/main.tsx	238	3	intersection; write a record or extend an interface
-lunch-poll	survey/lunch-poll/main.tsx	275	3	intersection; write a record or extend an interface
-lunch-poll	survey/lunch-poll/main.tsx	281	35	intersection; write a record or extend an interface
-lunch-poll	survey/lunch-poll/main.tsx	305	26	write type arguments for pattern
-topics	survey/topics/main.ts	159	24	intersection; write a record or extend an interface
-topics	survey/topics/main.ts	209	10	intersection; write a record or extend an interface
-topics	survey/topics/main.ts	213	5	intersection; write a record or extend an interface
-topics	survey/topics/main.ts	240	10	intersection; write a record or extend an interface
-topics	survey/topics/main.ts	244	5	intersection; write a record or extend an interface
-topics	survey/topics/main.ts	276	3	intersection; write a record or extend an interface
-topics	survey/topics/main.ts	323	23	write type arguments for pattern
-fabrichat	survey/fabrichat/main.tsx	63	3	intersection; write a record or extend an interface
-fabrichat	survey/fabrichat/main.tsx	174	36	write type arguments for pattern
-fabrichat	survey/fabrichat/main.tsx	241	40	write type arguments for pattern
-fabrichat	survey/fabrichat/main.tsx	305	26	write type arguments for pattern
-home	survey/home/main.tsx	125	3	intersection; write a record or extend an interface
-home	survey/home/main.tsx	202	29	write type arguments for pattern
-home	survey/home/main.tsx	236	30	write type arguments for pattern
-home	survey/home/main.tsx	261	21	write type arguments for pattern
-mixed-list	survey/mixed-list/main.tsx	55	32	write type arguments for pattern
-mixed-list	survey/mixed-list/main.tsx	117	26	write type arguments for pattern
-mixed-list	survey/mixed-list/main.tsx	196	15	intersection; write a record or extend an interface
-mixed-list	survey/mixed-list/main.tsx	200	35	write type arguments for pattern
-mixed-list	survey/mixed-list/main.tsx	203	7	intersection; write a record or extend an interface
-mixed-list	survey/mixed-list/main.tsx	209	37	write type arguments for pattern
-mixed-list	survey/mixed-list/main.tsx	210	24	intersection; write a record or extend an interface
-mixed-list	survey/mixed-list/main.tsx	215	34	write type arguments for pattern
-mixed-list	survey/mixed-list/main.tsx	218	7	intersection; write a record or extend an interface
-mixed-board	survey/mixed-board/main.tsx	76	18	intersection; write a record or extend an interface
-mixed-board	survey/mixed-board/main.tsx	108	3	intersection; write a record or extend an interface
-mixed-board	survey/mixed-board/main.tsx	118	3	intersection; write a record or extend an interface
-mixed-board	survey/mixed-board/main.tsx	125	3	intersection; write a record or extend an interface
-mixed-board	survey/mixed-board/main.tsx	147	3	intersection; write a record or extend an interface
-mixed-board	survey/mixed-board/main.tsx	189	31	write type arguments for pattern
-mixed-board	survey/mixed-board/main.tsx	202	27	write type arguments for pattern
-mixed-board	survey/mixed-board/main.tsx	373	26	write type arguments for pattern
-mixed-board	survey/mixed-board/main.tsx	384	30	write type arguments for pattern
-mixed-board	survey/mixed-board/main.tsx	387	7	intersection; write a record or extend an interface
-mixed-board	survey/mixed-board/main.tsx	399	17	intersection; write a record or extend an interface
-survey/topics/ui.tsx	survey/topics/ui.tsx	268	23	write type arguments for pattern
+fabrichat	survey/fabrichat/main.tsx	65	5	intersection requires records or rows
+home	survey/home/main.tsx	261	77	give each record a distinct literal tag
+mixed-list	survey/mixed-list/main.tsx	196	36	object is outside LANG-100, write a record type or JSX.Element
+mixed-board	survey/mixed-board/main.tsx	399	32	object is outside LANG-100, write a record type or JSX.Element
 test/authoring-types.tsx	test/authoring-types.tsx	48	29	conditional type; write a concrete type
-test/authoring-types.tsx	test/authoring-types.tsx	52	16	intersection; write a record or extend an interface
-test/authoring-types.tsx	test/authoring-types.tsx	53	16	intersection; write a record or extend an interface
-test/authoring-types.tsx	test/authoring-types.tsx	54	15	intersection; write a record or extend an interface
-test/authoring-types.tsx	test/authoring-types.tsx	97	27	intersection; write a record or extend an interface
-test/authoring-types.tsx	test/authoring-types.tsx	228	38	write type arguments for pattern
-test/authoring-types.tsx	test/authoring-types.tsx	278	33	write type arguments for pattern
-test/authoring-types.tsx	test/authoring-types.tsx	381	39	write type arguments for pattern
-test/authoring-types.tsx	test/authoring-types.tsx	383	45	write type arguments for pattern
-test/authoring-types.tsx	test/authoring-types.tsx	387	45	write type arguments for pattern
-test/authoring-types.tsx	test/authoring-types.tsx	392	10	write type arguments for pattern
-test/authoring-types.tsx	test/authoring-types.tsx	528	18	write type arguments for pattern
-test/authoring-types.tsx	test/authoring-types.tsx	534	20	write type arguments for pattern
 syntax-0	fixture.tsx	1	23	write a parameter type
-syntax-1	fixture.tsx	1	36	write a string enum or tagged record union
 syntax-9	fixture.tsx	1	57	write a parameter type
 syntax-12	fixture.tsx	1	22	write a scalar, record or array type
 syntax-13	fixture.tsx	1	22	write a scalar, record or array type
 syntax-14	fixture.tsx	1	22	write a scalar, record or array type
-syntax-16	fixture.tsx	2	20	write a string enum or tagged record union
 syntax-21	fixture.tsx	6	40	write a scalar, record or array type
-syntax-23	fixture.tsx	3	23	intersection; write a record or extend an interface
 syntax-24	fixture.tsx	1	27	write a scalar, record or array type
 syntax-25	fixture.tsx	2	27	conditional type; write a concrete type
 syntax-25	fixture.tsx	3	21	write a concrete type or narrow the value
@@ -77,7 +21,7 @@ syntax-31	fixture.tsx	3	85	write a scalar, record or array type
 syntax-34	fixture.tsx	1	30	write a concrete type or narrow the value
 syntax-35	fixture.tsx	1	1	write a record or function declaration
 syntax-36	fixture.tsx	1	13	unsupported expression
-syntax-37	fixture.tsx	5	23	intersection; write a record or extend an interface
+syntax-37	fixture.tsx	2	20	write a scalar, record or array type
 syntax-38	fixture.tsx	1	1	write a record or function declaration
 syntax-39	fixture.tsx	1	15	write a data field
 syntax-40	fixture.tsx	1	15	write a data field
@@ -98,7 +42,10 @@ syntax-61	fixture.tsx	4	18	write a scalar, record or array type
 syntax-62	fixture.tsx	1	44	write a scalar, record or array type
 syntax-65	fixture.tsx	1	1	write one function implementation without overloads
 syntax-66	fixture.tsx	1	27	unsupported expression
-authoring-0	fixture.tsx	24	39	write a string enum or tagged record union
+authoring-1	fixture.tsx	5	28	write both pattern type arguments or type the first parameter as PatternState<Input>
+authoring-2	fixture.tsx	4	28	write both pattern type arguments or type the first parameter as PatternState<Input>
+authoring-3	fixture.tsx	5	28	write both pattern type arguments or type the first parameter as PatternState<Input>
+authoring-5	fixture.tsx	4	28	write both pattern type arguments or type the first parameter as PatternState<Input>
 authoring-7	fixture.tsx	4	60	write a supported AnyOf type with its arguments
 Array.[Symbol.iterator]	fixture.tsx	1	48	unresolved name Symbol
 Array.[Symbol.unscopables]	fixture.tsx	1	48	unresolved name Symbol
@@ -254,14 +201,6 @@ RegExpConstructor.lastParen	fixture.tsx	1	30	unresolved name RegExp
 RegExpConstructor.leftContext	fixture.tsx	1	30	unresolved name RegExp
 RegExpConstructor.prototype	fixture.tsx	1	30	unresolved name RegExp
 RegExpConstructor.rightContext	fixture.tsx	1	30	unresolved name RegExp
-Map.get	fixture.tsx	1	66	write a string enum or tagged record union
-Map.set	fixture.tsx	1	66	write a string enum or tagged record union
-Map.has	fixture.tsx	1	66	write a string enum or tagged record union
-Map.delete	fixture.tsx	1	66	write a string enum or tagged record union
-Map.size	fixture.tsx	1	66	write a string enum or tagged record union
-Map.entries	fixture.tsx	1	66	write a string enum or tagged record union
-Map.keys	fixture.tsx	1	66	write a string enum or tagged record union
-Map.values	fixture.tsx	1	66	write a string enum or tagged record union
 Map.[Symbol.iterator]	fixture.tsx	1	59	unresolved name Symbol
 Map.[Symbol.toStringTag]	fixture.tsx	1	59	unresolved name Symbol
 Map.clear	fixture.tsx	1	53	unsupported member clear for Map
@@ -381,17 +320,24 @@ DateConstructor.UTC	fixture.tsx	1	30	unresolved name Date
 DateConstructor.now	fixture.tsx	1	30	unresolved name Date
 DateConstructor.parse	fixture.tsx	1	30	unresolved name Date
 DateConstructor.prototype	fixture.tsx	1	30	unresolved name Date
-stdlib-primitive conversions	fixture.tsx	1	36	write a string enum or tagged record union
+Collection.push	fixture.tsx	8	28	write both pattern type arguments or type the first parameter as PatternState<Input>
+Collection.remove	fixture.tsx	8	28	write both pattern type arguments or type the first parameter as PatternState<Input>
+Collection.insertBefore	fixture.tsx	8	28	write both pattern type arguments or type the first parameter as PatternState<Input>
+Collection.insertAfter	fixture.tsx	8	28	write both pattern type arguments or type the first parameter as PatternState<Input>
+Collection.moveBefore	fixture.tsx	8	28	write both pattern type arguments or type the first parameter as PatternState<Input>
+Collection.moveAfter	fixture.tsx	8	28	write both pattern type arguments or type the first parameter as PatternState<Input>
 stdlib-string iteration and UTF-16 indexing	fixture.tsx	1	56	write a string enum or tagged record union
 stdlib-code point order	fixture.tsx	1	36	write a string enum or tagged record union
-stdlib-map and set iteration	fixture.tsx	1	64	write a string enum or tagged record union
+stdlib-map and set iteration	fixture.tsx	1	131	write a string enum or tagged record union
 stdlib-dynamic RegExp construction	fixture.tsx	1	39	unsupported constructor RegExp
+stdlib-collection row field assignment	fixture.tsx	4	26	write both pattern type arguments or type the first parameter as PatternState<Input>
 stdlib-untyped array element	fixture.tsx	1	24	write a concrete type or narrow the value
 stdlib-dynamic flatten depth	fixture.tsx	1	40	write a constant depth
 stdlib-untyped JSON boundary	fixture.tsx	1	27	write the decoded type
+stdlib-stored Map	fixture.tsx	1	74	write both pattern type arguments or type the first parameter as PatternState<Input>
+stdlib-stored Set	fixture.tsx	1	74	write both pattern type arguments or type the first parameter as PatternState<Input>
 stdlib-host clock	fixture.tsx	1	27	unsupported constructor Date
 typing-outside_language-0	fixture.tsx	1	1	write one function implementation without overloads
-typing-outside_language-1	fixture.tsx	1	8	intersection; write a record or extend an interface
 typing-outside_language-2	fixture.tsx	1	11	conditional type; write a concrete type
 typing-outside_language-3	fixture.tsx	1	8	unsupported type Record; write a concrete type
 typing-outside_language-6	fixture.tsx	1	9	write an element type for the empty array
@@ -399,8 +345,7 @@ typing-outside_language-7	fixture.tsx	1	1	write a record or function declaration
 typing-outside_language-8	fixture.tsx	1	8	write a concrete type or narrow the value
 typing-outside_language-9	fixture.tsx	1	8	write a scalar, record or array type
 typing-outside_language-10	fixture.tsx	1	10	write a concrete type or narrow the value
-typing-outside_language-11	fixture.tsx	1	8	write a string enum or tagged record union
-typing-outside_language-12	fixture.tsx	1	8	write a scalar, record or array type
+typing-outside_language-12	fixture.tsx	1	8	object is outside LANG-100, write a record type or JSX.Element
 typing-outside_language-13	fixture.tsx	1	8	write a scalar, record or array type
 typing-outside_language-14	fixture.tsx	1	1	write a record or function declaration
 typing-written_types_and_inference-7	fixture.tsx	1	45	write explicit type arguments

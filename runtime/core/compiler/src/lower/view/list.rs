@@ -74,38 +74,13 @@ impl Frame {
 }
 
 impl<'a> Lower<'a, '_> {
-    pub(super) fn window(
-        &mut self,
-        offset: Option<QueryArgument>,
-        end: Option<QueryArgument>,
-    ) -> Window {
-        let count = end.unwrap_or_else(|| {
-            let ty = self.ty(TypeDef::Unit);
-            QueryArgument::Constant {
-                id: self.constant(ty, Literal::Unit),
-            }
-        });
-        Window {
-            order: [OrderColumn::InputOrder, OrderColumn::RowIdentity]
-                .into_iter()
-                .map(|column| OrderKey {
-                    column,
-                    direction: Direction::Ascending,
-                })
-                .collect(),
-            anchor: WindowAnchor::Slice,
-            direction: Direction::Ascending,
-            offset,
-            count,
-        }
-    }
-
     fn list_argument(
         &mut self,
         pipe: &mut Pipeline,
         e: &'a Expression<'a>,
     ) -> Result<QueryArgument> {
         let (base, params) = self.projection.as_ref().unwrap();
+        let (e, negative) = Self::bound_operand(e);
         let name = match self.binding(base, e) {
             Some(Binding::Field(n)) => Some(n),
             Some(Binding::Local(v)) => base
@@ -128,7 +103,11 @@ impl<'a> Lower<'a, '_> {
                 def.floor,
                 def.write_ceiling.is_some(),
             ));
-            return Ok(pipe.parameter(p));
+            let arg = pipe.parameter(p);
+            if negative {
+                return self.negative_bound(&base.file.clone(), p.id);
+            }
+            return Ok(arg);
         }
         let literal = match e.get_inner_expression() {
             Expression::Identifier(id) => self
@@ -143,7 +122,7 @@ impl<'a> Lower<'a, '_> {
                 id: self.constant(
                     ty,
                     Literal::Number {
-                        value: Number::new(n.value),
+                        value: Number::new(if negative { -n.value } else { n.value }),
                     },
                 ),
             });
@@ -648,64 +627,13 @@ impl<'a> Lower<'a, '_> {
                     .object();
                 let from = self.list_source(pipe, source, depth + 1)?;
                 match name.as_str() {
+                    "values" => Ok(from),
                     "filter" | "map" => self.project(pipe, from, c, None),
+                    "toReversed" => {
+                        let spec = self.reverse_window();
+                        Ok(pipe.add(from.row_type, Operator::Window { from, spec }))
+                    }
                     "slice" => {
-                        // A slice from the end needs JavaScript's signed bound
-                        // semantics, including -0 and fractional counts.
-                        if let Some(path) = self.sites.get(&(file.clone(), c.span.start)) {
-                            let site = self.lock.site_id(path).map_err(|_| {
-                                Error::error(&file, "PLAN-12", "missing slice site")
-                            })?;
-                            let mut f = self.frame(&file, true);
-                            let ty = self.ty(TypeDef::Array {
-                                element: from.row_type,
-                            });
-                            let rows = f.param(ty);
-                            let mut arguments = vec![];
-                            let mut bounds = vec![];
-                            for e in args {
-                                let negated = matches!(e,Expression::UnaryExpression(u) if u.operator.as_str()=="-");
-                                let arg = match e {
-                                    Expression::UnaryExpression(u) if negated => &u.argument,
-                                    _ => e,
-                                };
-                                arguments.push(self.list_argument(pipe, arg)?);
-                                let number = self.ty(TypeDef::Number);
-                                let param = f.param(number);
-                                bounds.push(if negated {
-                                    f.push(
-                                        number,
-                                        Operation::NumberNegate { value: param.id },
-                                        Trace::new(),
-                                    )
-                                    .id
-                                } else {
-                                    param.id
-                                });
-                            }
-                            let value = f.push(
-                                ty,
-                                Operation::ArraySlice {
-                                    array: rows.id,
-                                    start: bounds[0],
-                                    end: bounds.get(1).copied(),
-                                },
-                                Trace::new(),
-                            );
-                            f.block.exit = Exit::Return {
-                                value: Some(value.id),
-                            };
-                            let function = self.finish(f, ty, false)?;
-                            return Ok(pipe.add(
-                                from.row_type,
-                                Operator::ApplyWithArguments {
-                                    sources: vec![from],
-                                    arguments,
-                                    function,
-                                    site,
-                                },
-                            ));
-                        }
                         let mut bounds = args
                             .iter()
                             .map(|e| self.list_argument(pipe, e))
@@ -890,10 +818,30 @@ impl<'a> Lower<'a, '_> {
         p.nodes += 1;
         // A literal tuple has a fixed child count and captures the enclosing
         // item. Each child still computes its own event and attribute values.
-        if let Expression::Identifier(id) = source
-            && let Some(key) = self.graph.symbol(&f.file, id)
-            && let Some(Expression::ArrayExpression(a)) = self.graph.initializer(&key)
-        {
+        let mut literal = source.get_inner_expression();
+        for _ in 0..64 {
+            literal = match literal {
+                Expression::Identifier(id) => {
+                    let Some(init) = self
+                        .graph
+                        .symbol(&f.file, id)
+                        .and_then(|key| self.graph.initializer(&key))
+                    else {
+                        break;
+                    };
+                    init.get_inner_expression()
+                }
+                Expression::CallExpression(call) if matches!(self.graph.operation(&f.file,call)?,Ty::Method(_,name) if matches!(name.as_str(),"toReversed"|"values")) => {
+                    call.callee
+                        .as_member_expression()
+                        .ok_or_else(|| f.fail("expected array method"))?
+                        .object()
+                        .get_inner_expression()
+                }
+                _ => break,
+            };
+        }
+        if let Expression::ArrayExpression(a) = literal {
             let body = self.graph.callback(&f.file, c)?;
             let [param] = body.params.items.as_slice() else {
                 return Err(f.fail("expected one callback parameter"));

@@ -329,6 +329,7 @@ pub(super) fn declarations<'a>(
             .calls
             .range((body_file.clone(), span.start, 0)..(body_file.clone(), span.end, 0))
         {
+            // Signed slices reserve a site so later allocations keep stable paths.
             if matches!(op,Ty::Method(_,name) if name=="slice")
                 && call.arguments.iter().any(
                     |arg| matches!(arg,Argument::UnaryExpression(u) if u.operator.as_str()=="-"),

@@ -159,3 +159,79 @@ fn closures_only_keep_narrowing_for_stable_bindings() {
         "{response:?}"
     );
 }
+
+#[test]
+fn template_interpolation_preserves_narrowing_and_exhaustiveness() {
+    let source = r#"
+        type Shape={kind:"a";x:string}|{kind:"b";y:number};
+        function read(s:Shape) {
+            const tag=`${s.kind}`;
+            switch(s.kind) {
+                case "a":return `${tag}${s.x}`;
+                case "b":return `${tag}${s.y}`;
+            }
+        }
+        function status(x:"on"|"off") {
+            const label=`${x}`;
+            switch(x) {case "on":return label;case "off":return "off";}
+        }
+    "#;
+    assert!(matches!(check(source), CompileResponse::Analyzed { .. }));
+    for invalid in [
+        source.replace("s.x", "s.y"),
+        source.replace("case \"off\":return \"off\";", ""),
+    ] {
+        assert!(matches!(check(&invalid), CompileResponse::Rejected(_)));
+    }
+}
+
+#[test]
+fn template_interpolation_rejects_nonprintable_alternatives() {
+    for ty in [
+        "Item",
+        "Principal",
+        "{x:number}",
+        "number[]",
+        "undefined",
+        "null",
+    ] {
+        let source = format!(
+            r#"
+            import type {{Principal}} from '@commonfabric/pattern-language';
+            interface Item {{ name:string }}
+            function show(x:string|{ty}) {{return `${{x}}`;}}
+        "#
+        );
+        let CompileResponse::Rejected(ds) = check(&source) else {
+            panic!("accepted {ty}")
+        };
+        assert!(
+            ds.iter().any(|d| d.message.contains("printable scalar")
+                || d.message.contains("tagged record union")),
+            "{ty}: {ds:?}"
+        );
+    }
+}
+
+#[test]
+fn typed_map_pairs_allow_mixed_scalars_but_collections_stay_local() {
+    let source = r#"function read(){const m=new Map<string,number>([["n",1]]);return m.get("n");}"#;
+    assert!(matches!(check(source), CompileResponse::Analyzed { .. }));
+    assert!(matches!(
+        check(&source.replace("\"n\",1", "1,\"n\"")),
+        CompileResponse::Rejected(_)
+    ));
+    for ty in ["Map<string,number>", "Set<number>"] {
+        let source = format!(
+            "import {{pattern}} from '@commonfabric/pattern-language'; pattern<{{data:{ty}}},{{}}>(()=>({{}}))"
+        );
+        let CompileResponse::Rejected(ds) = check(&source) else {
+            panic!("stored {ty}")
+        };
+        assert!(
+            ds.iter()
+                .any(|d| d.message.contains("Map and Set are local")),
+            "{ds:?}"
+        );
+    }
+}

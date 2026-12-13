@@ -740,6 +740,14 @@ impl<'a> Lower<'a, '_> {
                     value: Number::new(n.value),
                 },
             )),
+            Expression::BigIntLiteral(n) => {
+                let value = n
+                    .value
+                    .as_str()
+                    .parse()
+                    .map_err(|_| f.fail("expected a signed 64-bit integer"))?;
+                Ok(self.literal(f, TypeDef::Int, Literal::Int { value }))
+            }
             Expression::BooleanLiteral(b) => {
                 Ok(self.literal(f, TypeDef::Bool, Literal::Bool { value: b.value }))
             }
@@ -1004,26 +1012,28 @@ impl<'a> Lower<'a, '_> {
     ) -> Result<Value> {
         let condition = self.truthy(f, condition)?;
         let missing = branches.iter().any(|e| self.undefined(f, e));
-        let mut trace = condition.trace.clone();
-        let mut result = None;
-        let mut arms = vec![];
-        let mut after = f.branch.clone();
-        for (index, branch) in branches.into_iter().enumerate() {
-            let mut inner = self.branch_frame(f, index as u32)?;
+        let mut branch_value = |index, branch: &'a Expression<'a>| -> Result<_> {
+            let mut inner = self.branch_frame(f, index)?;
             inner.branch.extend(condition.trace.iter().cloned());
-            let v = if self.undefined(f, branch) {
+            let value = if self.undefined(f, branch) {
                 let ty = self.scalar(&self.graph.checked(&f.file, span)?.clone())?;
                 inner.push(ty, Operation::OptionalNone, Trace::new())
             } else {
                 self.expr(&mut inner, branch)?
             };
-            let v = if missing {
-                let ty = self.optional(v.ty);
-                self.cast_value(&mut inner, v, ty)?
+            let value = if missing {
+                let ty = self.optional(value.ty);
+                self.cast_value(&mut inner, value, ty)?
             } else {
-                v
+                value
             };
-            if result.replace(v.ty).is_some_and(|ty| ty != v.ty) {
+            Ok((inner, value))
+        };
+        let (mut yes, mut a) = branch_value(0, branches[0])?;
+        let (mut no, mut b) = branch_value(1, branches[1])?;
+        if a.ty != b.ty {
+            let checked = self.graph.checked(&f.file, span)?;
+            if !checked.printable() {
                 return Err(self.graph.error(
                     &f.file,
                     span,
@@ -1031,32 +1041,97 @@ impl<'a> Lower<'a, '_> {
                     "use the same scalar type in both branches",
                 ));
             }
-            trace.extend(v.trace);
-            if !f.pure {
-                after.extend(inner.branch);
+            // An enum and a string literal can share a string result. Mixed
+            // primitives retain their tags until the interpolation reads them.
+            if matches!(checked, Ty::String)
+                || matches!(checked,Ty::Union(items) if items.iter().all(|t|matches!(t,Ty::Literal(_))))
+            {
+                a = self.stringify(&mut yes, a)?;
+                b = self.stringify(&mut no, b)?;
+            } else {
+                let ty = self.scalar(&checked.clone())?;
+                a = self.cast_value(&mut yes, a, ty)?;
+                b = self.cast_value(&mut no, b, ty)?;
             }
-            inner.block.result = Some(v.ty);
-            inner.block.exit = Exit::Yield { value: Some(v.id) };
-            arms.push(Box::new(Arm {
-                arguments: (0..f.types.len() as u32).map(ValueId).collect(),
-                body: inner.block,
-            }));
         }
-        f.branch = after;
+        let mut trace = condition.trace;
+        trace.extend(a.trace);
+        trace.extend(b.trace);
+        if !f.pure {
+            f.branch.extend(yes.branch.iter().cloned());
+            f.branch.extend(no.branch.iter().cloned());
+        }
         Ok(f.push(
-            result.unwrap(),
+            a.ty,
             Operation::If {
                 condition: condition.id,
-                no: arms.pop().unwrap(),
-                yes: arms.pop().unwrap(),
+                yes: Box::new(yes.arm(a.ty, Some(a.id))),
+                no: Box::new(no.arm(b.ty, Some(b.id))),
             },
             trace,
+        ))
+    }
+
+    // A switch proves the tag before extracting a payload. A nested
+    // conditional can also need a wider set of cases than either arm.
+    pub(super) fn convert_scalar_cases(
+        &mut self,
+        f: &mut Frame,
+        value: Value,
+        target: TypeId,
+    ) -> Result<Value> {
+        let mut arms = Map::new();
+        let mut cases = Vec::new();
+        match &self.plan.types[value.ty.0 as usize] {
+            TypeDef::Enum { cases: names } => {
+                for (tag, name) in names.clone() {
+                    let ty = self.ty(TypeDef::String);
+                    let constant = self.constant(ty, Literal::String { value: name });
+                    cases.push((tag, ty, Operation::Constant { constant }));
+                }
+            }
+            TypeDef::Union { cases: types } if !self.variants.contains_key(&value.ty) => {
+                for (&tag, &ty) in types {
+                    cases.push((
+                        tag,
+                        ty,
+                        Operation::UnionGet {
+                            union: value.id,
+                            tag,
+                        },
+                    ));
+                }
+            }
+            _ => return Err(f.fail("expected a printable scalar")),
+        }
+        for (tag, ty, operation) in cases {
+            let mut arm = self.branch_frame(f, tag)?;
+            let payload = arm.push(ty, operation, value.trace.clone());
+            let result = if matches!(self.plan.types[target.0 as usize], TypeDef::String) {
+                self.stringify(&mut arm, payload)?
+            } else {
+                self.cast_value(&mut arm, payload, target)?
+            };
+            arms.insert(tag, arm.arm(target, Some(result.id)));
+        }
+        Ok(f.push(
+            target,
+            Operation::Switch {
+                value: value.id,
+                arms,
+                default: None,
+            },
+            value.trace,
         ))
     }
 
     pub(super) fn stringify(&mut self, f: &mut Frame, value: Value) -> Result<Value> {
         Ok(match self.plan.types[value.ty.0 as usize] {
             TypeDef::String => value,
+            TypeDef::Union { .. } | TypeDef::Enum { .. } => {
+                let string = self.ty(TypeDef::String);
+                self.convert_scalar_cases(f, value, string)?
+            }
             TypeDef::Number => self.library(f, Op::NumberToString, TypeDef::String, vec![value]),
             TypeDef::Int => self.library(f, Op::IntToString, TypeDef::String, vec![value]),
             TypeDef::Bool => {

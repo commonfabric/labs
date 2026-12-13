@@ -166,6 +166,10 @@ impl<'a> Lower<'a, '_> {
                     return Err(f.fail("use a parameterless event arrow"));
                 }
                 (self.verb(f, &c.callee)?, Some(c))
+            } else if let Expression::CallExpression(c) = e.get_inner_expression()
+                && matches!(self.graph.operation(&f.file, c)?, Ty::Verb(_))
+            {
+                (self.verb(f, &c.callee)?, Some(c))
             } else {
                 (self.verb(f, e)?, None)
             };
@@ -933,7 +937,7 @@ impl<'a> Lower<'a, '_> {
                     matches!(self.graph.operation(file,c)?,Ty::Method(_,method) if matches!(method.as_str(),"map"|"some"|"every"))
                 }
                 Expression::StaticMemberExpression(m) if m.property.name == "length" => {
-                    matches!(m.object.get_inner_expression(),Expression::CallExpression(c) if matches!(self.graph.operation(file,c)?,Ty::Method(t,method) if matches!(&**t, Ty::Array(..)) && matches!(method.as_str(),"filter"|"toSorted"|"slice")))
+                    matches!(m.object.get_inner_expression(),Expression::CallExpression(c) if matches!(self.graph.operation(file,c)?,Ty::Method(t,method) if matches!(&**t, Ty::Array(..)) && matches!(method.as_str(),"filter"|"toSorted"|"toReversed"|"slice")))
                 }
                 _ => false,
             };
@@ -960,8 +964,9 @@ impl<'a> Lower<'a, '_> {
                         "unsupported collection output policy",
                     ));
                 }
-                self.collection_output(f, e, &name, view, id)?;
-                continue;
+                if self.collection_output(&f, e, &name, view, id)? {
+                    continue;
+                }
             }
             let mut fields = Map::new();
             let mut template = None;
