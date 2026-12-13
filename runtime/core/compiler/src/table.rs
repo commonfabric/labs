@@ -170,6 +170,7 @@ pub fn language() -> Table {
         ("UnavailableReason", "type", &[0][..]),
         ("Vector", "interface", &[1][..]),
         ("Verb", "type", &[1][..]),
+        ("Wish", "type", &[3][..]),
         ("Writable", "interface", &[1][..]),
         ("WriteAuthorizedBy", "type", &[2][..]),
         ("WritePolicyAnyOf", "type", &[2][..]),

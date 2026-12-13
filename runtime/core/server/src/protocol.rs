@@ -169,6 +169,13 @@ pub struct StreamMessage {
 /// The client-to-server CRAB messages.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClientMessage {
+    /// A space owner sets or clears the root using the same instance
+    /// identifier as a subscription. The session supplies the principal.
+    DesignateRoot {
+        client_event_id: Identifier,
+        space: Identifier,
+        instance: Option<Identifier>,
+    },
     Subscribe(SubscribeMessage),
     Window(WindowMessage),
     Unsubscribe(UnsubscribeMessage),
@@ -196,12 +203,26 @@ impl ClientMessage {
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut w = Writer::new();
         match self {
+            Self::DesignateRoot {
+                client_event_id,
+                space,
+                instance,
+            } => {
+                w.u8(12)?;
+                w.identifier(client_event_id)?;
+                w.identifier(space)?;
+                w.optional(instance.as_deref(), Writer::identifier)?;
+            }
             Self::Subscribe(m) => {
                 w.u8(0)?;
                 w.u32(m.sub_id)?;
                 w.u32(positive(m.request_id)?)?;
                 w.identifier(&m.space)?;
-                w.identifier(&m.instance)?;
+                if m.instance.is_empty() {
+                    w.blob(&[])?;
+                } else {
+                    w.identifier(&m.instance)?;
+                }
                 w.u32(m.view)?;
                 w.blob(&m.parameters)?;
                 write_window(&mut w, &m.window)?;
@@ -326,7 +347,7 @@ impl RowMessage {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = Reader::new(bytes)?;
         let tag = r.u8()?;
-        let message = if tag < 4 {
+        let message = if tag < 4 || tag == 12 {
             Self::Client(read_client(&mut r, tag)?)
         } else {
             Self::Server(read_server(&mut r, tag)?)
@@ -346,11 +367,16 @@ impl RowMessage {
 
 fn read_client(r: &mut Reader<'_>, tag: u8) -> Result<ClientMessage> {
     Ok(match tag {
+        12 => ClientMessage::DesignateRoot {
+            client_event_id: r.identifier()?,
+            space: r.identifier()?,
+            instance: r.optional(Reader::identifier)?,
+        },
         0 => ClientMessage::Subscribe(SubscribeMessage {
             sub_id: r.u32()?,
             request_id: positive(r.u32()?)?,
             space: r.identifier()?,
-            instance: r.identifier()?,
+            instance: r.instance(true)?,
             view: r.u32()?,
             parameters: r.blob()?,
             window: read_window(r)?,

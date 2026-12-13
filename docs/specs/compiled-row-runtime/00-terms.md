@@ -34,6 +34,13 @@ defined once, here or in the module that owns it, and the module is named.
 - **Bound handler.** A handler that an event binding of its plan names, or
   that its plan gives out as a verb reference. A session may send it an
   event, and it is not an export.
+- **Root instance.** The instance a space designates as its root. A space
+  has at most one, and its exports are what the space offers
+  ([05](05-data-model.md)).
+- **Home space.** The one space that belongs to a principal and is found
+  from the principal alone.
+- **Wish.** An input that, where nothing binds it, reads a named export of
+  the root instance of its space or of a person's home space.
 - **Rule.** A trigger query and the handler it fires, with a principal and a
   budget ([07](07-queries-views-and-rules.md)).
 - **Function representation (IR).** The typed form in which a plan carries

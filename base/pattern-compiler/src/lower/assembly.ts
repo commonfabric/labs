@@ -258,6 +258,9 @@ export function assembly(
       if (input === undefined) return;
       const binding = declarations.inputs.get(input)!;
       const type = types[binding.ty];
+      if (binding.wish && type.variant === "Array") {
+        return { input, element: binding.ty, singleton: true };
+      }
       if (type.variant === "Array") return { input, element: type.element };
       if (type.variant === "Reference" && type.kind.variant === "Collection") {
         return { input, element: type.kind.rowType };

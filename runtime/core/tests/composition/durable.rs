@@ -134,6 +134,8 @@ fn t_data_10_18_two_providers_seek_two_matches_at_the_source() {
     executable.inputs.insert(
         InputId(1),
         InputDef {
+            wish: None,
+            scope: None,
             ty: TypeId(4),
             kind: InputKind::Query {
                 parameters: vec![Parameter {
@@ -489,6 +491,8 @@ fn t_data_17_22_pattern_references_round_trip_and_instances_share_only_the_bound
     executable.inputs.insert(
         InputId(1),
         InputDef {
+            wish: None,
+            scope: None,
             ty: TypeId(0),
             kind: InputKind::Value,
             default: None,

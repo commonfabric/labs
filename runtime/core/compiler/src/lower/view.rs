@@ -152,6 +152,12 @@ impl<'a> Lower<'a, '_> {
     }
 
     fn event_prediction(&self, h: &HandlerDef) -> Prediction {
+        if h.state
+            .values()
+            .any(|id| self.plan.inputs[id].wish.is_some())
+        {
+            return Prediction::ConfirmedOnly;
+        }
         let effects = &h.effects;
         let session = |id: &RelationId| self.plan.relations[id].scope == Scope::PerSession;
         let external = !effects.sends.is_empty()
@@ -954,7 +960,11 @@ impl<'a> Lower<'a, '_> {
             let element = self.ty(TypeDef::Reference {
                 kind: RefKind::RowRef { row_type },
             });
-            let ty = self.ty(TypeDef::Array { element });
+            let ty = if self.plan.inputs[&input].wish.is_some() {
+                self.plan.inputs[&input].ty
+            } else {
+                self.ty(TypeDef::Array { element })
+            };
             let v = f.param(ty);
             parameters.push(Parameter {
                 id: ParameterId(v.id.0),
@@ -979,6 +989,30 @@ impl<'a> Lower<'a, '_> {
             inputs.insert(ViewInput::Binding { input });
             f.slots.insert(name.clone(), v);
         }
+        // Guards consume the availability wrapper. Compaction keeps this
+        // argument only in projections that actually test the input.
+        let mut guard_slots = Map::new();
+        for (name, input) in self
+            .state
+            .iter()
+            .map(|(n, s)| (n.clone(), s.input))
+            .collect::<Vec<_>>()
+        {
+            let def = &self.plan.inputs[&input];
+            if def.wish.is_none() {
+                continue;
+            }
+            let ty = def.ty;
+            let available = self.ty(TypeDef::Available { value: ty });
+            let v = f.param(available);
+            guard_slots.insert(input, v.id);
+            parameters.push(Parameter {
+                id: ParameterId(v.id.0),
+                source: ParameterSource::Input { input },
+                ty,
+            });
+            f.slots.insert(format!("?{name}"), v);
+        }
         for (name, slot) in &self.state {
             let ty = self.plan.inputs[&slot.input].ty;
             if let TypeDef::Reference {
@@ -994,6 +1028,8 @@ impl<'a> Lower<'a, '_> {
                     self.plan.inputs.insert(
                         input,
                         InputDef {
+                            wish: None,
+                            scope: None,
                             ty,
                             kind: InputKind::Value,
                             default: None,
@@ -1277,9 +1313,22 @@ impl<'a> Lower<'a, '_> {
                     true
                 }
             });
+            if parameters.iter().any(|p| {
+                let ParameterSource::Input { input } = p.source else {
+                    return false;
+                };
+                collections.contains_key(&input)
+                    && self.plan.inputs[&input].wish.is_some()
+                    && guard_slots
+                        .get(&input)
+                        .is_none_or(|slot| !live.contains_key(slot))
+            }) {
+                return Err(base.fail("handle refusal before reading a wished collection"));
+            }
             let prefix = bound.len();
             parameters.retain(|p| {
                 if let ParameterSource::Input { input } = p.source
+                    && self.plan.inputs[&input].wish.is_none()
                     && let Some(&relation) = collections.get(&input)
                 {
                     let node = NodeId(nodes.len() as u32);
@@ -1374,6 +1423,7 @@ impl<'a> Lower<'a, '_> {
                 .lock
                 .site_id(&format!("{path}/apply"))
                 .map_err(|_| Error::error(file, "PLAN-12", "missing projection site"))?;
+            let mut guards = vec![];
             let operator = if mapped {
                 Operator::Map {
                     from: sources.remove(0),
@@ -1385,7 +1435,25 @@ impl<'a> Lower<'a, '_> {
             } else {
                 let arguments = parameters
                     .iter()
-                    .map(|p| QueryArgument::Parameter { id: p.id })
+                    .map(|p| {
+                        if let ParameterSource::Input { input } = p.source {
+                            inputs.insert(ViewInput::Binding { input });
+                            if let Some(slot) = guard_slots.get(&input).and_then(|id| live.get(id))
+                            {
+                                guards.push(GuardedInput {
+                                    parameter: p.id,
+                                    path: vec![],
+                                    consumer: function,
+                                });
+                                return QueryArgument::GuardedParameter {
+                                    id: p.id,
+                                    path: vec![],
+                                    available: slot.0 == p.id.0,
+                                };
+                            }
+                        }
+                        QueryArgument::Parameter { id: p.id }
+                    })
                     .collect();
                 Operator::ApplyWithArguments {
                     sources,
@@ -1432,7 +1500,7 @@ impl<'a> Lower<'a, '_> {
                     },
                     row_set_mode: RowSetMode::Strict,
                     evaluation: Evaluation::Recompute,
-                    guards: vec![],
+                    guards,
                 },
             );
             self.plan.views.insert(
@@ -1706,6 +1774,7 @@ fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<(
         FieldGet { reference: value }
         | ToVector { numbers: value }
         | ContextNumber { value }
+        | ReasonIs { value, .. }
         | OptionalIsSome { value }
         | OptionalSome { value }
         | OptionalGet { value }

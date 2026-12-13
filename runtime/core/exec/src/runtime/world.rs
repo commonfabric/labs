@@ -157,6 +157,8 @@ impl EmbeddingBinding {
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
+    #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
+    pub wishes: crate::wish::Sources,
     pub inputs: PlanTable<InputId, (RowKey, FieldId)>,
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub embeddings: PlanTable<String, EmbeddingBinding>,

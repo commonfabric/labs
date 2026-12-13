@@ -432,6 +432,8 @@ fn private_library() -> commonfabric_core_ir::plan::ExecutablePlan {
     child.inputs.insert(
         input,
         InputDef {
+            wish: None,
+            scope: None,
             ty: INT,
             kind: InputKind::Value,
             default: None,
@@ -634,4 +636,56 @@ async fn exercise_library(child: commonfabric_core_ir::plan::ExecutablePlan, com
             );
         }
     }
+}
+
+#[test]
+fn t_data_24_only_the_owner_can_change_the_durable_root() {
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_store::{events::PrincipalId, instances::Instance};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space.sqlite");
+    let mut store = Store::open(&path).unwrap();
+    store.prepare_instances().unwrap();
+    let owner = PrincipalId([1; 32]);
+    let other = PrincipalId([2; 32]);
+    let instance = Instance {
+        id: Id::from_bytes([9; 32]),
+        plan: PlanHash([7; 32]),
+        owner: None,
+        lineage: fixture::fixture().header.lineage,
+    };
+    store
+        .write(|w| {
+            w.initialize_root(owner)?;
+            w.create_instance(instance, &Default::default())
+        })
+        .unwrap();
+    assert!(
+        store
+            .write(|w| w.designate_root(other, Some(instance.id)))
+            .is_err()
+    );
+    assert!(
+        store
+            .write(|w| w.designate_root(owner, Some(Id::from_bytes([5; 32]))))
+            .is_err()
+    );
+    store
+        .write(|w| w.designate_root(owner, Some(instance.id)))
+        .unwrap();
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.reader().unwrap().read(|s| s.root_instance()).unwrap(),
+        Some(instance)
+    );
+    store.write(|w| w.designate_root(owner, None)).unwrap();
+    assert!(
+        store
+            .reader()
+            .unwrap()
+            .read(|s| s.root_instance())
+            .unwrap()
+            .is_none()
+    );
 }

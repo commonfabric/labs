@@ -134,6 +134,8 @@ fn child(kind: u8) -> InstalledPlan {
     plan.inputs.insert(
         INPUT,
         InputDef {
+            wish: None,
+            scope: None,
             ty: TypeId(9),
             kind: InputKind::Value,
             default: None,
@@ -143,6 +145,8 @@ fn child(kind: u8) -> InstalledPlan {
     plan.inputs.insert(
         InputId(1),
         InputDef {
+            wish: None,
+            scope: None,
             ty: INT,
             kind: InputKind::Value,
             default: Some(ConstantId(0)),
@@ -725,6 +729,8 @@ fn members_binding_mounts_heterogeneous_instances_and_a_minimum() {
     plan.inputs.insert(
         INPUT,
         InputDef {
+            wish: None,
+            scope: None,
             ty,
             kind: InputKind::Reference {
                 reads: Default::default(),
@@ -845,6 +851,8 @@ fn member_send_resolves_the_bound_provider_export_across_distinct_verb_ids() {
     plan.inputs.insert(
         INPUT,
         InputDef {
+            wish: None,
+            scope: None,
             ty: MEMBER,
             kind: InputKind::Reference {
                 reads: Default::default(),

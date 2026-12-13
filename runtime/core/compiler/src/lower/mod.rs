@@ -310,6 +310,17 @@ fn build(mut graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
             .iter()
             .map(|name| &installed[name])
             .collect::<Vec<_>>();
+        for query in plan.queries.values_mut() {
+            query.viewer_dependent |= query.inputs.iter().any(|dependency| {
+                let ViewInput::Binding { input } = dependency else {
+                    return false;
+                };
+                plan.inputs[input]
+                    .wish
+                    .as_ref()
+                    .is_some_and(|wish| wish.source == WishSource::Home)
+            });
+        }
         let debug = flow::debug(&plan, &flows, &diagnostics);
         let (artifact, debug_frame) = emit::with_debug(plan, debug, &imports)
             .map_err(|e| error("PLAN-7", format!("invalid executable: {e:?}")))?;

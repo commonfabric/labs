@@ -631,6 +631,8 @@ fn viewer_parameters_isolate_own_rows_inside_the_same_class() {
     plan.inputs.insert(
         input,
         InputDef {
+            wish: None,
+            scope: None,
             ty: binding,
             kind: InputKind::Query {
                 parameters: vec![Parameter {
@@ -2026,6 +2028,8 @@ fn guarded_input_exposes_only_the_reason_at_the_verified_path() {
     plan.inputs.insert(
         input,
         InputDef {
+            wish: None,
+            scope: None,
             ty: TypeId(12),
             kind: InputKind::Value,
             default: None,
@@ -2853,6 +2857,8 @@ fn mixed_editor() -> ExecutablePlan {
     plan.inputs.insert(
         input,
         InputDef {
+            wish: None,
+            scope: None,
             ty: TypeId(10),
             kind: InputKind::Reference {
                 reads: [KEY].into(),
@@ -4852,6 +4858,8 @@ fn text_control(scope: Scope, tag: &str, shared: bool) -> (ExecutablePlan, Relat
     plan.inputs.insert(
         input,
         InputDef {
+            wish: None,
+            scope: None,
             ty: writable,
             kind: InputKind::Reference {
                 reads: [KEY].into(),
@@ -4966,3 +4974,52 @@ fn dynamic_style_checks_the_whole_declaration_list() {
         assert!(!allowed(css), "{css}");
     }
 }
+
+#[test]
+fn t_data_24_home_depends_only_on_the_reader() {
+    use commonfabric_core_exec::wish::{Unavailable, home_space};
+    let mut p = fixture();
+    let id = InputId(17);
+    p.inputs.insert(
+        id,
+        InputDef {
+            ty: INT,
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+            scope: None,
+            wish: Some(WishSpec {
+                source: WishSource::Home,
+                name: "count".into(),
+            }),
+        },
+    );
+    let verified = verify_plan(&p).unwrap();
+    let mut labels = LabelDictionary::new();
+    let identity = SpaceIdentity::new(&[7; 32]);
+    let a = session(&labels, "Alice", 1);
+    let b = session(&labels, "Bob", 2);
+    assert_ne!(home_space("Alice"), home_space("Bob"));
+    let mut data = world(&labels);
+    let empty = BTreeMap::new();
+    let authority = BTreeMap::new();
+    let read = |world: &World, s: &Session, labels: &mut LabelDictionary| {
+        Evaluator::new(&verified, world, s, &identity, &empty, &authority).wish(id, labels)
+    };
+    assert!(matches!(
+        read(&data, &a, &mut labels),
+        Err(Unavailable::Space)
+    ));
+    data.wishes.no_root(home_space("Alice"));
+    assert!(matches!(
+        read(&data, &a, &mut labels),
+        Err(Unavailable::Root)
+    ));
+    assert!(matches!(
+        read(&data, &b, &mut labels),
+        Err(Unavailable::Space)
+    ));
+}
+
+#[path = "execution/wishes.rs"]
+mod wishes;

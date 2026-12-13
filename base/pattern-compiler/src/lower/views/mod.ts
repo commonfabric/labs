@@ -282,7 +282,7 @@ class ViewLowerer {
         view: member.view,
       };
     }
-    if (!scalarType(type, textChildTypes)) {
+    if (!scalarType(type, textChildTypes) && !brand(type, "wish", symbols)) {
       return fail(
         expr,
         "PLAN-65",

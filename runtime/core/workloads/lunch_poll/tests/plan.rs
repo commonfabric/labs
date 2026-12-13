@@ -250,6 +250,8 @@ impl FixturePlan {
             self.plan.inputs.insert(
                 input,
                 InputDef {
+                    wish: None,
+                    scope: None,
                     ty,
                     kind: InputKind::Reference { reads, writes },
                     default: None,

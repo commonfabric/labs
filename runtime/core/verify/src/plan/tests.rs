@@ -115,6 +115,8 @@ fn fixture() -> ExecutablePlan {
         indexes: PlanTable::new(),
     };
     let input = |ty| InputDef {
+        wish: None,
+        scope: None,
         ty,
         default: None,
         requires_integrity: None,
@@ -602,6 +604,8 @@ fn durable_schemas_reject_nested_local_collections() {
         stored.inputs.insert(
             durable_input,
             InputDef {
+                wish: None,
+                scope: None,
                 ty: request,
                 kind: InputKind::Value,
                 default: None,
@@ -3239,6 +3243,8 @@ fn call_obligations_follow_exact_binding_identity() {
         plan.inputs.insert(
             input,
             InputDef {
+                wish: None,
+                scope: None,
                 ty: collection,
                 default: None,
                 requires_integrity: None,
@@ -3324,6 +3330,8 @@ fn query_helper_requires_proof_of_its_declared_input_binding() {
         (
             declared,
             InputDef {
+                wish: None,
+                scope: None,
                 ty: collection,
                 kind: InputKind::Reference {
                     reads: PlanKeys::new(),
@@ -3336,6 +3344,8 @@ fn query_helper_requires_proof_of_its_declared_input_binding() {
         (
             supplied,
             InputDef {
+                wish: None,
+                scope: None,
                 ty: collections,
                 kind: InputKind::Value,
                 default: None,
@@ -3792,6 +3802,8 @@ fn named_imports_resolve_against_verified_hashes_and_compare_type_shapes() {
     remote.inputs.insert(
         input,
         InputDef {
+            wish: None,
+            scope: None,
             ty: NUMBER,
             kind: InputKind::Value,
             default: None,
@@ -4663,4 +4675,74 @@ fn member_verbs_reject_ambiguous_providers_and_weaker_caller_requirements() {
         .unwrap()
         .caller_requirements = None;
     assert!(resolve(&implementation).is_err());
+}
+
+#[test]
+fn plan_99_wishes() {
+    let mut p = fixture();
+    let id = InputId(8);
+    for source in [WishSource::Space, WishSource::Home] {
+        p.inputs.insert(
+            id,
+            InputDef {
+                ty: STRING,
+                kind: InputKind::Value,
+                default: None,
+                requires_integrity: None,
+                scope: None,
+                wish: Some(WishSpec {
+                    source,
+                    name: "fruit".into(),
+                }),
+            },
+        );
+        verify_plan(&p).unwrap();
+        assert_eq!(
+            decode_executable(&encode_executable(&p).unwrap()).unwrap(),
+            p
+        );
+    }
+    for scope in [Scope::PerSession, Scope::PerSpace] {
+        mutation(&p, InvalidInputKind, |p| {
+            p.inputs.get_mut(&id).unwrap().scope = Some(scope)
+        });
+    }
+}
+
+#[test]
+fn plan_99_no_unguarded_wished_rows() {
+    let mut p = query_fixture();
+    let ty = TypeId(p.types.len() as u32);
+    p.types.push(TypeDef::Reference {
+        kind: RefKind::Collection { row_type: ROW },
+    });
+    let input = InputId(33);
+    p.inputs.insert(
+        input,
+        InputDef {
+            ty,
+            kind: InputKind::Reference {
+                reads: Default::default(),
+                writes: Default::default(),
+            },
+            default: None,
+            requires_integrity: None,
+            scope: None,
+            wish: None,
+        },
+    );
+    let query = p.queries.get_mut(&QUERY).unwrap();
+    query.nodes[0].operator = Operator::Input {
+        input,
+        arguments: PlanTable::new(),
+    };
+    query.evaluation = Evaluation::Recompute;
+    query.inputs.insert(ViewInput::Binding { input });
+    p.views.get_mut(&VIEW).unwrap().inputs = query.inputs.clone();
+    mutation(&p, InvalidInputKind, |p| {
+        p.inputs.get_mut(&input).unwrap().wish = Some(WishSpec {
+            source: WishSource::Space,
+            name: "fruit".into(),
+        })
+    });
 }

@@ -616,6 +616,8 @@ fn installed_view_requires_expiry_mirror_override_and_access_positions() {
     plan.inputs.insert(
         input,
         InputDef {
+            wish: None,
+            scope: None,
             ty: INT,
             kind: InputKind::Value,
             default: None,

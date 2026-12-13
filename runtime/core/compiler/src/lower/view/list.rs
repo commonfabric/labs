@@ -598,6 +598,9 @@ impl<'a> Lower<'a, '_> {
         let file = base.file.clone();
         if let Some(Binding::Field(name)) = self.binding(base, e) {
             let slot = &self.state[&name];
+            if self.plan.inputs[&slot.input].wish.is_some() {
+                return Err(base.fail("Handle refusal before reading a wished collection"));
+            }
             if let TypeDef::Reference {
                 kind: RefKind::Members { interface },
             } = self.plan.types[base.slots[&name].ty.0 as usize]

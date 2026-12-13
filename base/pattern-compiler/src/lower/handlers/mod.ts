@@ -277,13 +277,13 @@ function lowerWithState(
         );
       }
       const collection = declarations.symbols.relationByPath.get(path);
-      if (collection !== undefined) {
+      if (collection !== undefined && !binding.wish) {
         fields.set(name, { collection });
         continue;
       }
       const field = declarations.symbols.fieldByPath.get(path);
       const row = field && declarations.relations.get(field.relation);
-      if (field && row && binding.kind.variant === "Value") {
+      if (field && row && !binding.wish && binding.kind.variant === "Value") {
         const ty = expressions.internTypeDef({
           variant: "Reference",
           kind: {
@@ -436,7 +436,11 @@ export function handlerRoute(
   }
   const external = effects.sends.size || effects.effects.size ||
     effects.createsInstances.size;
+  const wishes = [...state.values()].some((input) =>
+    declarations.inputs.get(input)?.wish
+  );
   const reason = () => {
+    if (wishes) return "the handler reads a named root export";
     if (external) {
       return "the handler sends an event, schedules an effect, or creates an instance";
     }
@@ -467,7 +471,7 @@ export function handlerRoute(
       return "the handler needs rows beyond its bound inputs and support lookups";
     }
   };
-  const local = !external && !unknownWrite && writes.size > 0 &&
+  const local = !wishes && !external && !unknownWrite && writes.size > 0 &&
     [...writes].every(session);
   const confirmedReason = local ? undefined : reason();
   return {

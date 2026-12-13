@@ -122,6 +122,37 @@ export const authoringMatrix: readonly AuthoringCase[] = [
     ),
   },
   {
+    exports: "Wish",
+    test: admitted(
+      `
+      import { pattern, type Wish, type PatternState } from "@commonfabric/pattern-language";
+      interface Input { fruit: Wish<string, "home", "fruit"> }
+      export const view = pattern((state: PatternState<Input>) => ({ picked: state.fruit }));
+      `,
+      "Pear",
+      {
+        requiredSections: ["views"],
+        verifyPlan: (plan) => {
+          assert(
+            [...plan.inputs.values()].some((i) =>
+              i.wish?.name === "fruit" && i.wish.source.variant === "Home"
+            ),
+          );
+        },
+        probes: [{
+          name: "supplied binding",
+          inputs: () => ({ args: [{ fruit: "Pear" }] }),
+          observe: ({ view }, ...args) => {
+            if (typeof view !== "function") {
+              throw new Error("Missing authoring fixture export");
+            }
+            return view(...args).picked;
+          },
+        }],
+      },
+    ),
+  },
+  {
     exports: "Writable",
     test: admitted(
       `

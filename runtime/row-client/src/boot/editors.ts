@@ -32,10 +32,10 @@ function localRefresh(event: EventMessage, fields: [number, number][]) {
  */
 export function editorCodec(
   codec: HostCoreCodec,
-  instance: string,
+  instance: string | undefined,
   fields?: [number, number][],
 ): HostCoreCodec {
-  if (!fields?.length) return codec;
+  if (instance === undefined || !fields?.length) return codec;
   return {
     ...codec,
     decodeSubmit(bytes) {

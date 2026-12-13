@@ -9,6 +9,7 @@ use diagnostics::{Failure, report};
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
+pub(crate) mod roots;
 mod seed;
 #[cfg(test)]
 mod tests;
@@ -71,6 +72,7 @@ use std::{
 #[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Bootstrap {
+    pub root_owner: Option<String>,
     pub inputs: Vec<[u32; 3]>,
     pub rows: Vec<SeedRow>,
     #[serde(deserialize_with = "u32_map")]
@@ -123,6 +125,7 @@ struct Peer {
 
 /// One installed instance per lineage, with independent session release history.
 pub struct BrowserBindings {
+    roots: roots::Roots,
     assets: Arc<PlanAssets>,
     principals: Vec<PrincipalId>,
     seed: Bootstrap,
@@ -298,6 +301,7 @@ impl BrowserBindings {
             assets,
             principals,
             seed,
+            roots: Default::default(),
             routes: Default::default(),
             indexes: BTreeMap::new(),
             peers: BTreeMap::new(),
@@ -316,9 +320,7 @@ impl BrowserBindings {
 
     fn initialize(&mut self, store: &mut Store) -> HostResult<()> {
         self.identity = Some(store.space_identity()?);
-        if !self.seed.members.is_empty() {
-            store.prepare_instances()?;
-        }
+        self.install_roots(store)?;
         let mut initial = Vec::new();
         for (_, asset) in self.assets.instances() {
             for &principal in &self.principals {
@@ -535,7 +537,7 @@ fn subscription(request: &SubscribeMessage, hash: PlanHash) -> HostResult<Browse
     Ok(BrowserSubscription {
         id: request.sub_id,
         space: request.space.clone(),
-        instance: request.instance.clone(),
+        instance: hash.0.to_vec(),
         plan: hash,
         view: ViewId(request.view),
         params: commonfabric_core_abi::view_parameters(&request.parameters)
@@ -683,6 +685,7 @@ impl BrowserBindings {
         )?;
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
+        self.roots.attach(actor, world);
         let (session, _) =
             checked(policy.session(&browser(&self.connections, actor), 0, dictionary))?;
         if let Some(bytes) = &message.owning_row
@@ -933,7 +936,7 @@ impl BrowserBindings {
         actor: ActingSession,
         request: &SubscribeMessage,
     ) -> HostResult<FirstMessage> {
-        let hash = PlanHash(request.instance.as_slice().try_into()?);
+        let hash = self.root_hash(read.store(), request)?;
         let verified = self
             .assets
             .root(hash)
@@ -980,6 +983,7 @@ impl BrowserBindings {
             required.extend(relations);
         }
         let mut query = projection::Read {
+            roots: &self.roots,
             sites: &self.sites,
             assets: &self.assets,
             members: &self.seed.members,
@@ -1178,6 +1182,7 @@ impl BrowserBindings {
                 }
                 if !demand.remote.is_empty() {
                     let (current, applied) = projection::Read {
+                        roots: &self.roots,
                         sites: &self.sites,
                         assets: &self.assets,
                         members: &self.seed.members,
@@ -1313,6 +1318,81 @@ impl BrowserBindings {
 }
 
 impl Bindings for BrowserBindings {
+    fn designate(
+        &mut self,
+        store: &mut Store,
+        labels: &LabelStore,
+        image: &mut MemoryImage,
+        actor: ActingSession,
+        event: &[u8],
+        instance: Option<&[u8]>,
+    ) -> HostResult<bool> {
+        let target = if let Some(bytes) = instance {
+            let Ok(hash) = bytes.try_into() else {
+                return Ok(false);
+            };
+            let Some(asset) = self.assets.root(PlanHash(hash)) else {
+                return Ok(false);
+            };
+            let lineage = asset.installed.verified().header.lineage;
+            Some(Id::from_bytes(self.installations[&lineage].owner))
+        } else {
+            None
+        };
+        if !store.write(|w| w.root_event(actor.principal, event, target))? {
+            return Ok(false);
+        }
+        if self.root_required() {
+            if let Some(root) = store.reader()?.read(|s| s.root_instance())? {
+                let plan = self
+                    .assets
+                    .root(root.plan)
+                    .ok_or("Unknown root")?
+                    .installed
+                    .verified();
+                world::promote(
+                    image,
+                    store,
+                    &plan,
+                    plan.relations.keys().copied().collect(),
+                )?;
+            }
+            self.publish_roots(store, labels, image.sequenced())?;
+        }
+        Ok(true)
+    }
+
+    fn source_changed(&mut self, read: CoreRead, id: SessionId) -> HostResult<BatchDelivery> {
+        let mut delivery = BatchDelivery::default();
+        if !self.peers.get(&id).is_some_and(|peer| {
+            peer.demand.values().any(|d| {
+                self.assets.root(d.subscription.plan).is_some_and(|asset| {
+                    let plan = asset.installed.verified();
+                    plan.inputs.values().any(|input| input.wish.is_some())
+                }) || !d.children.is_empty()
+                    || !d.applied.is_empty()
+            })
+        }) {
+            return Ok(delivery);
+        }
+        match self.refresh(
+            id,
+            read.sequencer,
+            read.labels,
+            None,
+            vec![],
+            &[],
+            read.worlds,
+        ) {
+            Ok(frame) => {
+                if !frame.deltas.is_empty() {
+                    delivery.frames.insert(id, frame);
+                }
+            }
+            Err(_) => delivery.disconnect.push(id),
+        }
+        Ok(delivery)
+    }
     fn may_receive_plan(&self, actor: ActingSession, hash: PlanHash) -> bool {
         let Some(peer) = self.peers.get(&actor.id).filter(|peer| peer.actor == actor) else {
             return false;
@@ -1331,7 +1411,25 @@ impl Bindings for BrowserBindings {
     }
 
     fn load(&mut self, store: &Store) -> HostResult<Option<MemoryImage>> {
-        Ok(Some(world::load(store)?))
+        let mut image = world::load(store)?;
+        if self.root_required()
+            && let Some(root) = store.reader()?.read(|s| s.root_instance())?
+        {
+            let verified = self
+                .assets
+                .root(root.plan)
+                .ok_or("Unknown root")?
+                .installed
+                .verified();
+            world::promote(
+                &mut image,
+                store,
+                &verified,
+                verified.relations.keys().copied().collect(),
+            )?;
+            self.publish_roots(store, &LabelStore::open(store)?, image.sequenced())?;
+        }
+        Ok(Some(image))
     }
 
     fn prepare_view(
@@ -1342,7 +1440,7 @@ impl Bindings for BrowserBindings {
         actor: ActingSession,
         request: &SubscribeMessage,
     ) -> HostResult<()> {
-        let hash = PlanHash(request.instance.as_slice().try_into()?);
+        let hash = self.root_hash(store, request)?;
         let verified = self
             .assets
             .root(hash)
@@ -1594,6 +1692,10 @@ impl Bindings for BrowserBindings {
         report: BatchReport,
     ) -> HostResult<BatchDelivery> {
         let mut delivery = BatchDelivery::default();
+        if self.root_required() && !report.changed.is_empty() {
+            let root = self.root.clone().ok_or("Missing root image")?;
+            self.publish_roots(resources.sequencer.store(), resources.labels, &root)?;
+        }
         let mut session_edits = std::mem::take(&mut self.session_edits);
         for &(key, _) in &report.changed {
             self.revisions.insert(key, report.durable.batch);
@@ -1693,6 +1795,21 @@ impl Bindings for BrowserBindings {
 /// A binding supplies the host environment for a verified plan. The space
 /// owns admission, executable selection, ordered overlays and durable commit.
 pub trait Bindings {
+    fn designate(
+        &mut self,
+        _store: &mut Store,
+        _labels: &LabelStore,
+        _image: &mut MemoryImage,
+        _actor: ActingSession,
+        _event: &[u8],
+        _instance: Option<&[u8]>,
+    ) -> HostResult<bool> {
+        Ok(false)
+    }
+
+    fn source_changed(&mut self, _read: CoreRead, _id: SessionId) -> HostResult<BatchDelivery> {
+        Ok(Default::default())
+    }
     /// Checks the session's live subscriptions, including cached dependencies.
     fn may_receive_plan(&self, _actor: ActingSession, _hash: PlanHash) -> bool {
         false
@@ -1792,6 +1909,16 @@ pub struct ExecSpaceCore<B = BrowserBindings> {
 }
 
 impl ExecSpaceCore {
+    pub(crate) fn route_roots(
+        &mut self,
+        space: [u8; 32],
+        owner: Option<PrincipalId>,
+        homes: roots::Homes,
+    ) {
+        self.bindings.roots.owner = owner;
+        self.bindings.roots.space = space;
+        self.bindings.roots.homes = homes;
+    }
     pub(crate) fn connections(&self) -> Arc<SpaceIdentity> {
         self.bindings.connections.clone()
     }
@@ -1827,6 +1954,24 @@ impl<B: Bindings> ExecSpaceCore<B> {
 }
 
 impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
+    fn designate(
+        &mut self,
+        store: &mut Store,
+        labels: &LabelStore,
+        actor: ActingSession,
+        event: &[u8],
+        instance: Option<&[u8]>,
+    ) -> HostResult<bool> {
+        let Some(image) = self.image.as_mut() else {
+            return Ok(false);
+        };
+        self.bindings
+            .designate(store, labels, image, actor, event, instance)
+    }
+
+    fn source_changed(&mut self, read: CoreRead, id: SessionId) -> HostResult<BatchDelivery> {
+        self.bindings.source_changed(read, id)
+    }
     fn pattern_image(&mut self) -> Option<&mut MemoryImage> {
         self.image.as_mut()
     }

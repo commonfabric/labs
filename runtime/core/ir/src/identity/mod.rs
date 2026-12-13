@@ -328,5 +328,15 @@ fn encode_scalar_key(key: &IdentityKey<'_>, out: &mut impl FnMut(&[u8])) {
     }
 }
 
+/// The canonical principal text is public and independent of the space mint.
+pub fn home_space(principal: impl AsRef<[u8]>) -> [u8; 32] {
+    use sha2::Digest;
+    Sha256::new()
+        .chain_update(b"cf-row-home/v1\0")
+        .chain_update(principal.as_ref())
+        .finalize()
+        .into()
+}
+
 #[cfg(test)]
 mod tests;

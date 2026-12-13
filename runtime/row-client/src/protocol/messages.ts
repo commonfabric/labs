@@ -23,7 +23,7 @@ export interface SubscribeMessage {
   readonly subId: number;
   readonly requestId: number;
   readonly space: string;
-  readonly instance: string;
+  readonly instance?: string;
   readonly view: number;
   readonly parameters: Bytes;
   readonly window: ViewWindow;
@@ -242,6 +242,12 @@ export interface SourceReply {
 
 /** Messages carried from the client to its authenticated server. */
 export type ClientMessage =
+  | {
+    readonly kind: "designateRoot";
+    readonly clientEventId: string;
+    readonly space: string;
+    readonly instance?: string;
+  }
   | SubscribeMessage
   | WindowMessage
   | UnsubscribeMessage

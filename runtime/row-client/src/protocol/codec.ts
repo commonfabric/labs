@@ -133,7 +133,8 @@ export function encodeMessage(message: RowMessage): Bytes {
       writer.u32(message.subId);
       writer.u32(positive(message.requestId));
       writer.identifier(message.space);
-      writer.identifier(message.instance);
+      if (message.instance === undefined) writer.u32(0);
+      else writer.identifier(message.instance);
       writer.u32(message.view);
       writer.blob(message.parameters);
       writeWindow(writer, message.window);
@@ -155,6 +156,12 @@ export function encodeMessage(message: RowMessage): Bytes {
     case "unsubscribe":
       writer.u8(2);
       writer.u32(message.subId);
+      break;
+    case "designateRoot":
+      writer.u8(12);
+      writer.identifier(message.clientEventId);
+      writer.identifier(message.space);
+      writeOptional(writer, message.instance, (id) => writer.identifier(id));
       break;
     case "event":
       writer.u8(3);
@@ -281,7 +288,7 @@ function readMessage(read: FrameReader): RowMessage {
       const subId = read.u32();
       const requestId = positive(read.u32());
       const space = read.identifier();
-      const instance = read.identifier();
+      const instance = read.identifier(true);
       const view = read.u32();
       const parameters = read.blob();
       const window = windowFields(read);
@@ -299,7 +306,7 @@ function readMessage(read: FrameReader): RowMessage {
         subId,
         requestId,
         space,
-        instance,
+        ...(instance ? { instance } : {}),
         view,
         parameters,
         window,
@@ -411,6 +418,17 @@ function readMessage(read: FrameReader): RowMessage {
         bundle,
         lockMode,
         ...(expectedPlanHash && { expectedPlanHash }),
+      };
+    }
+    case 12: {
+      const clientEventId = read.identifier();
+      const space = read.identifier();
+      const instance = optional(read, () => read.identifier());
+      return {
+        kind: "designateRoot",
+        clientEventId,
+        space,
+        ...(instance && { instance }),
       };
     }
     case 9:

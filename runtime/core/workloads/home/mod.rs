@@ -113,6 +113,8 @@ pub fn shelf() -> ExecutablePlan {
     b.plan.inputs.insert(
         InputId(0),
         InputDef {
+            wish: None,
+            scope: None,
             ty,
             kind: InputKind::Reference {
                 reads: [field].into(),

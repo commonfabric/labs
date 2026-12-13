@@ -6,6 +6,7 @@ import type { Integrity } from "@commonfabric/api/cfc-authoring";
 import { checkPlainEvalIntegrity } from "./plain-eval.ts";
 
 declare const principal: unique symbol;
+declare const wish: unique symbol;
 declare const scope: unique symbol;
 declare const defaultValue: unique symbol;
 declare const statement: unique symbol;
@@ -22,6 +23,11 @@ export declare const UI: unique symbol;
 type NonNullValue = NonNullable<unknown> | undefined;
 
 type Scope<T, Kind> = T & ({ readonly [scope]?: Kind } | undefined);
+
+/** Reads a named root export when the caller supplies no binding. */
+export type Wish<T, From extends "home" | "space", Name extends string> =
+  & T
+  & ({ readonly [wish]?: readonly [From, Name] } | undefined);
 
 /** A field with one value for the space. */
 export type PerSpace<T extends NonNullValue> = Scope<T, "space">;
@@ -89,6 +95,7 @@ type StoredTypeCheck<T> = IsStoredType<T> extends true ? unknown : never;
 type OptionalCreationFields<Row> = {
   [Key in keyof Row]-?: undefined extends Row[Key] ? Key
     : [Row[Key]] extends [never] ? never
+    : typeof wish extends keyof Row[Key] ? Key
     : typeof defaultValue extends keyof Row[Key] ? Key
     : never;
 }[keyof Row];

@@ -51,6 +51,7 @@ fn redact_properties(
 }
 
 pub(super) struct Read<'a> {
+    pub roots: &'a roots::Roots,
     pub sites: &'a text::Sites,
     pub assets: &'a PlanAssets,
     pub members: &'a BTreeMap<u32, MemberInput>,
@@ -136,6 +137,10 @@ impl Read<'_> {
         let mut saved = BTreeMap::new();
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
+        self.roots.attach(self.actor, world);
+        if plan.inputs.values().any(|input| input.wish.is_some()) {
+            demand.cache.park();
+        }
         let result = (|| {
             for (field, (_, packed)) in &demand.controls {
                 let key = client::session_key(plan, field.relation, self.policy.partition);

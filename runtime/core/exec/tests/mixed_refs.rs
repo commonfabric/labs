@@ -800,6 +800,8 @@ mod durable {
             executable.inputs.insert(
                 input,
                 InputDef {
+                    wish: None,
+                    scope: None,
                     ty: INT,
                     kind: InputKind::Value,
                     default: None,
@@ -999,6 +1001,8 @@ mod durable {
         linked.inputs.insert(
             BOUND,
             InputDef {
+                wish: None,
+                scope: None,
                 ty: TypeId(4),
                 kind: InputKind::Reference {
                     reads: [KEY].into(),

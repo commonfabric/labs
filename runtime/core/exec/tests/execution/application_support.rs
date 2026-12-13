@@ -41,6 +41,8 @@ fn child() -> ExecutablePlan {
     plan.inputs.insert(
         INPUT,
         InputDef {
+            wish: None,
+            scope: None,
             ty: LINK,
             kind: InputKind::Reference {
                 reads: [KEY, COUNT].into(),

@@ -220,6 +220,7 @@ struct State {
     sessions: HashMap<SessionId, Arc<Session>>,
     closed: Vec<Arc<Session>>,
     next_session: u64,
+    refresh: std::collections::BTreeSet<SessionId>,
     stopping: bool,
     done: bool,
     rates: HashMap<(PrincipalId, [u8; 32]), usize>,
@@ -245,6 +246,7 @@ enum Turn {
     Events(Vec<(Arc<Session>, AdmittedRequest)>, Work),
     View(Request<ClientMessage>),
     Closed(Vec<Arc<Session>>),
+    SourceChanged(SessionId),
     ReserveIngress,
     Stop,
 }
@@ -257,7 +259,13 @@ impl Step {
         self.1
             || matches!(
                 self.0,
-                Turn::Events(..) | Turn::Rule(_) | Turn::Pattern(PatternCommand::Install { .. })
+                Turn::Events(..)
+                    | Turn::Rule(_)
+                    | Turn::Pattern(PatternCommand::Install { .. })
+                    | Turn::View(Request {
+                        message: ClientMessage::DesignateRoot { .. },
+                        ..
+                    })
             )
     }
 }
@@ -398,6 +406,18 @@ impl Queue {
         if self.full(&state, size) {
             drop(state);
             let (sub_id, request_id) = match message {
+                ClientMessage::DesignateRoot {
+                    client_event_id, ..
+                } => {
+                    send_outcome(
+                        &session,
+                        client_event_id,
+                        Outcome::Busy {
+                            retry_after_ms: self.limits.retry_after_ms,
+                        },
+                    );
+                    return Ok(());
+                }
                 ClientMessage::Subscribe(m) => (m.sub_id, m.request_id),
                 ClientMessage::Window(m) => (m.sub_id, m.request_id),
                 ClientMessage::Unsubscribe(_) => {
@@ -645,6 +665,13 @@ impl Queue {
         Ok(true)
     }
 
+    pub(crate) fn source_changed(&self, id: SessionId) {
+        let mut state = self.state.lock().expect("queue lock");
+        if state.sessions.contains_key(&id) {
+            state.refresh.insert(id);
+        }
+    }
+
     pub(crate) fn take_step(&self) -> Option<Step> {
         self.take(&mut self.state.lock().unwrap())
             .map(|(turn, reserve)| Step(turn, reserve))
@@ -693,6 +720,9 @@ impl Queue {
                 Turn::View(request)
             }
             None if state.stopping => Turn::Stop,
+            None if !state.refresh.is_empty() => {
+                Turn::SourceChanged(state.refresh.pop_first().unwrap())
+            }
             None if reserve => Turn::ReserveIngress,
             None => return None,
         };
