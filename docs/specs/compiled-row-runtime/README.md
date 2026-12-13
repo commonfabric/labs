@@ -165,7 +165,7 @@ open to review.
 | D34 | A pattern test is a module in the pattern language that the pattern compiler compiles and the command line runs in its own process: steps that send to verbs, read exports, and activate rendered controls, with no server process, no browser, and no JavaScript engine. Tests in a browser are the repository's tests of the engine client and the shell. | Ruled |
 | D35 | The command line is a binary in Rust on a client library in Rust, separate from the command line of the runtime this engine replaces, and takes its name at the cutover. The agent harness, the mount, and the shell keep the TypeScript row client. | Proposed |
 | D36 | One connection carries several sessions, each opened by its own proof and each one principal, so a client acts as a person and as the person's profiles on one connection. | Proposed |
-| D37 | A person may let a profile read as the person, by a delegation from the person to the profile. What is read keeps the person's label, and nothing is written as the person. Off unless its setting is on. | Proposed |
+| D37 | A person may let a profile read as the person, by a delegation from the person to the profile. What is read keeps the person's label, and nothing is written as the person. It holds in every deployment, and a scope finer than a delegation's scope states is left open. | Ruled |
 
 ## Conventions
 

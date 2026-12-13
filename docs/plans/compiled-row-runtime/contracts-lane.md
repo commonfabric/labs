@@ -243,8 +243,7 @@ same time.
   `runtime/core/server/src/session/chain.rs`.
 - **Rules.** Every rule of this module has a row with no ruling. Each
   site carries its marker (rule 7 of [the plan](README.md)). IDENT-24 is
-  behind the setting `reads_for`, which is off unless a deployment sets
-  it.
+  ruled by the owner and holds with no setting.
 - **Tests.** T-IDENT-2 to T-IDENT-8, T-IDENT-11, T-IDENT-12, T-IDENT-14.
   T-IDENT-1 with C.1, and T-IDENT-13 with C.0.
 
