@@ -292,12 +292,12 @@ M11.1's parity harness and M11.6's skill exist.
   releases, and a replacement map still passes the binding of each
   paired sink and lets a delegation's scope admit each paired verb,
   and no sink or verb without a pair. No occasion compiles, fetches,
-  verifies, or migrates on the path that opens a space (FOLLOW-18). The event holds the statements and the material it
-  installs, so a replay of the log sends no message (FOLLOW-21). The
-  server signs the upgrade record with its own key and holds no key of
-  the issuer (FOLLOW-29). A `save` and a recompilation of a followed
-  lineage are refused at the site that admits a save, and a `save` with
-  `check` is not (FOLLOW-13).
+  verifies, or migrates on the path that opens a space (FOLLOW-18). The
+  event holds the statements and the material it installs, so a replay
+  of the log sends no message (FOLLOW-21). The server signs the upgrade
+  record with its own key and holds no key of the issuer (FOLLOW-29). A
+  `save` and a recompilation of a followed lineage are refused at the
+  site that admits a save, and a `save` with `check` is not (FOLLOW-13).
 - **Tests.** T-FOLLOW-2 to T-FOLLOW-15, T-LABEL-34, and T-IDENT-15.
   T-LIFE-14's case of a release with no follow.
 - **Done when.** The tests pass, T-FOLLOW-5 holds its bound on the work
