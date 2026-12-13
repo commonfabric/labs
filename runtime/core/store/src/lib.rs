@@ -7,6 +7,8 @@
 pub mod binding;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod events;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub mod history;
 pub mod image;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod instances;

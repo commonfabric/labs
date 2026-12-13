@@ -163,7 +163,7 @@ pub(super) fn decode_class(
 
 /// Uses a policy-only executable frame to preserve the IR's typed policy
 /// representation and its located decoder errors.
-pub(super) fn encode_policy((lineage, id): PolicyKey, policy: &PolicyDef) -> Result<Vec<u8>> {
+pub(crate) fn encode_policy((lineage, id): PolicyKey, policy: &PolicyDef) -> Result<Vec<u8>> {
     let executable = encode_executable(&ExecutablePlan {
         header: Header {
             format_version: 1,

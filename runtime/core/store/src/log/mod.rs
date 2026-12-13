@@ -262,7 +262,7 @@ pub struct BatchRecord {
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "RelationKey")]
-struct RelationWire {
+pub(crate) struct RelationWire {
     #[serde(with = "serde_bytes")]
     #[serde(getter = "relation_lineage")]
     lineage: [u8; 32],
@@ -318,5 +318,5 @@ fn restore_row(id: [u8; 32], prior: PriorRow, fields: BTreeMap<u32, Value>) -> R
 
 pub(crate) use codec::visibility::encode_index;
 pub(crate) use history::{
-    capture, head_batch, meta, purge_deferred, read_batch_header, sql_position, trim_one,
+    apply, capture, head_batch, meta, purge_deferred, read_batch_header, sql_position, trim_one,
 };

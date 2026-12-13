@@ -1,0 +1,456 @@
+//! A branch journals only its changes. Reopening reconstructs the immutable
+//! base from retained history and reapplies its private log in order.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use commonfabric_core_ir::plan::PolicyDef;
+use commonfabric_core_kernel::Clearance;
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    LabelClassId,
+    binding::{self, DatabaseIdentity, Row, Store},
+    events::PrincipalId,
+    labels::{self, ConsumedClaim, LabelStore, PolicyKey, PolicySet},
+    log::{self, EventOutcome, LoggedEvent, PriorRowChange, RebuiltState, RefusalReason},
+    members::Role,
+    schema::{RelationKey, outcome::ReasonClass},
+    sequencer::{EventOverlay, QueuedEvent, RowId},
+};
+
+use super::{
+    Error, Input, Result, at_batch, authorize, commit, encode,
+    policy::{Action, Policy},
+    role,
+};
+
+/// Replay receives only the original input and branch verdict.
+pub type BranchEvent = LoggedEvent;
+
+/// Overrides indexed by the same lineage and permanent policy ID as main.
+pub type BranchPolicyOverrides = PolicySet;
+
+/// An effect has no dispatch state or entry in the main outbox.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RecordedBranchEffect {
+    pub ingress: u64,
+    pub key: [u8; 32],
+    pub sink: Vec<u8>,
+    pub payload: Vec<u8>,
+    pub label: LabelClassId,
+    pub principal: [u8; 32],
+    pub expires_at_ms: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Entry {
+    Base {
+        generation: u64,
+        batch: u64,
+    },
+    Policy(Vec<u8>),
+    Event {
+        event: Box<BranchEvent>,
+        changes: Vec<PriorRowChange>,
+        effects: Vec<RecordedBranchEffect>,
+    },
+}
+
+// LIFE-21. A tombstone shadows the base even when the main row reappears.
+pub struct Branch {
+    identity: DatabaseIdentity,
+    id: u64,
+    next: u64,
+    base_batch: u64,
+    base: RebuiltState,
+    overlay: BTreeMap<RelationKey, BTreeMap<RowId, Option<Row>>>,
+    events: Vec<BranchEvent>,
+    effects: Vec<RecordedBranchEffect>,
+    overrides: BranchPolicyOverrides,
+}
+
+fn key(id: u64, sequence: u64) -> String {
+    format!("branch/{id:016x}/{sequence:016x}")
+}
+
+impl Branch {
+    /// Creates an independent branch. The host pins its base for retention
+    /// while the branch must remain reopenable.
+    pub fn fork(store: &mut Store, actor: PrincipalId, id: u64, base_batch: u64) -> Result<Self> {
+        authorize(store, actor, Role::Writer)?;
+        let mut branch = Self::base(store, id, base_batch)?;
+        let entry = Entry::Base {
+            generation: branch.generation(),
+            batch: base_batch,
+        };
+        branch.append(store, |_| Ok(entry))?;
+        Ok(branch)
+    }
+
+    fn base(store: &Store, id: u64, base_batch: u64) -> Result<Self> {
+        let base = at_batch(store, base_batch, |s, generation, _| {
+            Ok(log::rebuild_at_batch(
+                s,
+                generation,
+                base_batch,
+                &s.relations(),
+            )?)
+        })?;
+        Ok(Self {
+            identity: store.db().identity()?,
+            id,
+            next: 0,
+            base_batch,
+            base,
+            overlay: Default::default(),
+            events: vec![],
+            effects: vec![],
+            overrides: Default::default(),
+        })
+    }
+
+    /// Loads a branch in this space and restore generation.
+    pub fn open(store: &Store, actor: PrincipalId, id: u64) -> Result<Self> {
+        authorize(store, actor, Role::Writer)?;
+        let entries = store.db().query(
+            "SELECT k,v FROM meta WHERE k BETWEEN ? AND ? ORDER BY k",
+            params![key(id, 0), key(id, u64::MAX)],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )?;
+        let mut entries = entries.into_iter().enumerate().map(|(i, (k, v))| {
+            if k != key(id, i as u64) {
+                return Err(Error::InvalidBranch);
+            }
+            rmp_serde::from_slice::<Entry>(&v).map_err(|_| Error::InvalidBranch)
+        });
+        let Some(Entry::Base { generation, batch }) = entries.next().transpose()? else {
+            return Err(Error::InvalidBranch);
+        };
+        if store.db().identity()?.generation != generation {
+            return Err(Error::StaleBranch);
+        }
+        let mut branch = Self::base(store, id, batch)?;
+        branch.next = 1;
+        for entry in entries {
+            branch.apply(store, entry?)?;
+        }
+        Ok(branch)
+    }
+
+    fn current(&self, store: &Store) -> Result<()> {
+        if store.db().identity()? != self.identity
+            || !store
+                .db()
+                .query(
+                    "SELECT 1 FROM meta WHERE k=?",
+                    [key(self.id, self.next)],
+                    |_| Ok(()),
+                )?
+                .is_empty()
+        {
+            return Err(Error::StaleBranch);
+        }
+        Ok(())
+    }
+
+    fn append(
+        &mut self,
+        store: &mut Store,
+        make: impl FnOnce(&binding::Writer<'_>) -> binding::Result<Entry>,
+    ) -> Result<()> {
+        self.current(store)?;
+        let entry = store.write(|writer| {
+            let entry = make(writer)?;
+            let bytes = rmp_serde::to_vec(&entry)
+                .map_err(|_| binding::Error::Format("Cannot encode branch record"))?;
+            writer.write_op(|db| {
+                db.execute(
+                    "INSERT INTO meta VALUES (?,?)",
+                    params![key(self.id, self.next), bytes],
+                )?;
+                Ok(())
+            })?;
+            Ok(entry)
+        })?;
+        self.apply(store, entry)
+    }
+
+    fn apply(&mut self, store: &Store, entry: Entry) -> Result<()> {
+        match entry {
+            Entry::Base { .. } if self.next == 0 => (),
+            Entry::Base { .. } => return Err(Error::InvalidBranch),
+            Entry::Policy(bytes) => {
+                let (key, def) = labels::decode_policy(&bytes)?;
+                self.overrides.insert(key, def);
+            }
+            Entry::Event {
+                event,
+                changes,
+                effects,
+            } => {
+                store.reader()?.read(|s| {
+                    for change in changes {
+                        let (relation, id) = (change.relation, change.id);
+                        let mut rows = BTreeMap::new();
+                        log::apply(s.db(), &mut rows, change)?;
+                        self.overlay
+                            .entry(relation)
+                            .or_default()
+                            .insert(id, rows.remove(&id));
+                    }
+                    Ok(())
+                })?;
+                self.events.push(*event);
+                self.effects.extend(effects);
+            }
+        }
+        self.next += 1;
+        Ok(())
+    }
+
+    /// Returns the immutable snapshot position.
+    pub fn base_batch(&self) -> u64 {
+        self.base_batch
+    }
+
+    /// Returns the restore generation of the base.
+    pub fn generation(&self) -> u64 {
+        self.identity.generation
+    }
+
+    /// Returns all accepted and refused inputs in execution order.
+    pub fn events(&self) -> &[BranchEvent] {
+        &self.events
+    }
+
+    /// Returns private records of unsent effects.
+    pub fn effects(&self) -> &[RecordedBranchEffect] {
+        &self.effects
+    }
+
+    /// Returns the proposed declarations for rehearsal.
+    pub fn overrides(&self) -> &BranchPolicyOverrides {
+        &self.overrides
+    }
+
+    fn lookup(&self, relation: RelationKey, id: &RowId) -> Option<&Row> {
+        match self.overlay.get(&relation).and_then(|rows| rows.get(id)) {
+            Some(value) => value.as_ref(),
+            None => self.base.get(&relation).and_then(|rows| rows.get(id)),
+        }
+    }
+
+    /// Reads the executor's row, subject to live membership and raised floors.
+    pub fn get(
+        &self,
+        store: &Store,
+        actor: PrincipalId,
+        clearance: &Clearance,
+        relation: RelationKey,
+        id: &RowId,
+    ) -> Result<Option<&Row>> {
+        self.current(store)?;
+        authorize(store, actor, Role::Reader)?;
+        let row = self.lookup(relation, id);
+        if let Some(row) = row {
+            let mut policy = Policy::load(store, &self.overrides)?;
+            let mut effective = row.clone();
+            policy.prepare(relation, &mut effective, None, None, Action::Inspect)?;
+            policy.check_read(&effective, clearance, actor)?;
+            if !policy.failures.is_empty() {
+                return Err(Error::Floors(policy.failures));
+            }
+        }
+        Ok(row)
+    }
+
+    // LIFE-22. Authority is never part of the base image.
+    // LABEL-52. The authenticated executor resolves the grantee at each use.
+    pub fn allows(
+        &self,
+        store: &Store,
+        actor: PrincipalId,
+        grantee: impl FnOnce(PrincipalId) -> commonfabric_core_kernel::Atom,
+        request: &labels::Grant,
+        now: u64,
+        claim: Option<&ConsumedClaim>,
+    ) -> Result<bool> {
+        self.current(store)?;
+        if !role(store, actor)?.is_some_and(Role::can_write) {
+            return Ok(false);
+        }
+        let labels = LabelStore::open(store)?;
+        Ok(labels.grant(&request.id).is_some_and(|grant| {
+            grant.resource == request.resource
+                && grant.kind == request.kind
+                && grant.grantee == request.grantee
+                && grant.grantee == grantee(actor)
+                && grant.deadline.is_none_or(|deadline| now < deadline)
+        }) && claim.is_none_or(|claim| {
+            labels.class_shape(claim.class).is_some() && !labels.is_consumed(claim)
+        }))
+    }
+
+    /// Rehearses a declaration against both the main and earlier branch versions.
+    pub fn tighten(
+        &mut self,
+        store: &mut Store,
+        actor: PrincipalId,
+        key: PolicyKey,
+        def: PolicyDef,
+    ) -> Result<()> {
+        // RULING-PENDING(LIFE-22)
+        authorize(store, actor, Role::Owner)?;
+        Policy::load(store, &self.overrides)?.propose(key, def.clone())?;
+        let bytes = labels::encode_policy(key, &def)?;
+        self.append(store, |_| Ok(Entry::Policy(bytes)))
+    }
+
+    /// Records one trusted executor decision. Authority changes require a
+    /// separate live turn. Only accepted rows and unsent effects survive.
+    pub fn record(
+        &mut self,
+        store: &mut Store,
+        event: QueuedEvent,
+        mut overlay: EventOverlay,
+    ) -> Result<()> {
+        let actor = PrincipalId(event.principal);
+        authorize(store, actor, Role::Writer)?;
+        let mut policy = Policy::load(store, &self.overrides)?;
+        let mut writes = BTreeMap::new();
+        let mut effects = vec![];
+        if overlay.commit_decision.applied() {
+            if !overlay.plane_records.is_empty()
+                || !overlay.rule_firings.is_empty()
+                || !overlay.version_guards.is_empty()
+            {
+                return Err(Error::InvalidBranch);
+            }
+            for (relation, row) in overlay.upserts {
+                policy.prepare(
+                    relation,
+                    &mut row.clone(),
+                    None,
+                    None,
+                    Action::Branch(actor),
+                )?;
+                writes.insert((relation, row.id), Some(row));
+            }
+            for (relation, id) in overlay.deletes {
+                if let Some(row) = self.lookup(relation, &id) {
+                    if row.issuer.is_some_and(|issuer| issuer != actor.0) {
+                        authorize(store, actor, Role::Owner)?;
+                    }
+                    policy.delete(relation, row, &[])?;
+                }
+                writes.insert((relation, id), None);
+            }
+            if !policy.failures.is_empty() {
+                overlay
+                    .commit_decision
+                    .refuse(RefusalReason::class(ReasonClass::Policy));
+                writes.clear();
+                overlay.outbox.clear();
+            }
+            effects.extend(
+                overlay
+                    .outbox
+                    .into_iter()
+                    .map(|effect| RecordedBranchEffect {
+                        ingress: event.ingress,
+                        key: effect.idempotency_key,
+                        sink: effect.sink,
+                        payload: effect.payload,
+                        label: effect.label,
+                        principal: effect.principal,
+                        expires_at_ms: effect.expires_at_ms,
+                    }),
+            );
+        }
+        self.append(store, |writer| {
+            // A complete prior image against absence is a self-contained overlay
+            // entry. Capture retains its blobs under the branch log's ownership.
+            let changes = writes
+                .into_iter()
+                .map(|((relation, id), row)| log::capture(writer, relation, id, row, None))
+                .collect::<binding::Result<_>>()?;
+            Ok(Entry::Event {
+                event: Box::new(event.into_logged(overlay.commit_decision)),
+                changes,
+                effects,
+            })
+        })
+    }
+}
+
+/// One result per input, in branch order, including ordinary refusals.
+#[derive(Debug, Default)]
+pub struct MergeReport {
+    pub policy_batch: Option<u64>,
+    pub outcomes: Vec<(u64, EventOutcome)>,
+}
+
+/// Revalidates every override before the first main write. The executor
+/// re-admits the logged input and commits it with current grants and policy.
+/// A business refusal is an outcome. A storage failure stops the replay.
+pub fn merge_branch(
+    store: &mut Store,
+    branch: &Branch,
+    input: Input,
+    mut execute: impl FnMut(&mut Store, &BranchEvent) -> binding::Result<EventOutcome>,
+) -> Result<MergeReport> {
+    branch.current(store)?;
+    authorize(
+        store,
+        input.actor,
+        if branch.overrides.is_empty() {
+            Role::Writer
+        } else {
+            Role::Owner
+        },
+    )?;
+    let mut report = MergeReport::default();
+    if !branch.overrides.is_empty() {
+        let mut policy = Policy::load(store, &branch.overrides)?;
+        let mut overlay = EventOverlay::new(EventOutcome::Accepted(encode(&branch.id)?));
+        let rows = store.reader()?.read(|s| {
+            s.relations()
+                .into_iter()
+                .map(|r| Ok((r, s.scan_relation(r)?)))
+                .collect::<binding::Result<Vec<_>>>()
+        })?;
+        for (relation, rows) in rows {
+            for mut row in rows {
+                let before = row.clone();
+                policy.prepare(relation, &mut row, None, None, Action::Inspect)?;
+                if before != row {
+                    overlay.upserts.push((relation, row));
+                }
+            }
+        }
+        if !policy.failures.is_empty() {
+            return Err(Error::Floors(policy.failures));
+        }
+        report.policy_batch = Some(commit(
+            store,
+            input,
+            b"history/policy",
+            branch.id,
+            overlay,
+            policy,
+        )?);
+    }
+    // LIFE-23. Replay sees no overlay rows or recorded effects.
+    for event in &branch.events {
+        let outcome = if role(store, PrincipalId(event.principal))?.is_some_and(Role::can_write) {
+            execute(store, event)?
+        } else {
+            EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
+        };
+        report.outcomes.push((event.ingress, outcome));
+    }
+    Ok(report)
+}
