@@ -85,6 +85,7 @@ not added to the engine
 | Evidence for a verb with no template | An owner grants a role from a terminal | CLIENT-65 signs a template and an action node, and the space instance has neither | SPACE-25 |
 | A delegation and its chain | A person's phone acts as the person without holding the person's root key, and an agent acts for a person within a stated bound | SERVER-15 refers to a delegation form without parts, scope, expiry, or revocation | IDENT-5 to IDENT-21 |
 | Pattern tests | A pattern's author runs the pattern's tests with one command, fast and with no browser, and a rewritten pattern's counterparts cover its verbs and its controls | LIFE-39 and LIFE-40 required counterparts and no module said what a test is or what runs one | LIFE-78 to LIFE-82 |
+| Reading for a profile | A room looked at as a profile shows the person's own calendar, and no other member learns whose it is | A profile's session read nothing of its person's, and a wish from `home` found only the profile's home space | IDENT-24 |
 | Several sessions on one connection | A person acts as two profiles and as themself from one client without three connections | IDENT-12 makes a session one principal, and a connection carried one session | CONN-24 |
 | The control statement | A profile whose own key was discarded opens a session | No key exists that could sign a delegation for it | IDENT-11 |
 | A scope a session states for itself | A mount for an agent's sandbox is sent nothing above a ceiling | Labels decide what a principal may read, and a session of that principal may read all of it | IDENT-17 |
@@ -126,8 +127,6 @@ and an implementer does not settle one silently.
 | Q23 | Does the cutover wait until every person to be carried has a binding, or is a person with none left out of every member relation and asked to join again (LIFE-76)? | 13 |
 | Q24 | Is data written with no label carried? LIFE-34 leaves it behind, and a rehearsal on a copy of a real space found no label on any document of the kinds to be carried. Either the data is labeled in the runtime this engine replaces before it stops, or a carry map may name the class "no label" and the owner accepts, per kind, the label the rewritten pattern's verb gives | 13 |
 | Q25 | May a deployment restrict which principals open a session at all? CONN-23 lets configuration bound who creates a space and nothing else, so that `everyone` and an invitation by secret admit a principal the operator never listed | 17 |
-| Q26 | The functions a pattern test calls to state principals and steps (LIFE-78 to LIFE-81) are part of the pattern language. Who writes them into module 02? | 13 |
-| Q27 | May a view or a handler that runs as a profile read what only the profile's person may read? It needs an acting principal that reads with another principal's access | 22 |
 
 ## Rulings the CFC specification has to make
 
@@ -142,6 +141,7 @@ built as proposed and marked.
 | Metadata | Who may read an interface. Listings as row-set reads. A name readable by every reader. One result for everything not found | READ-6, READ-15, READ-16, ADDR-15, ADDR-17, SPACE-23 | None |
 | Members | A principal's role where `everyone` has an entry. Several owners, the last owner, no owner by configuration. Adding a member as a release. Removing a member. Who reads the member list. The members of a home space. Evidence for a verb with no template | SPACE-11 to SPACE-18, SPACE-25 | None |
 | Sending without reading | A role that admits a write without a read, and the label of what it writes | SPACE-10, SHARE-14 to SHARE-16 | `sender_role` |
+| Reading for a profile | A read on a profile's session that is decided for the profile's person, under a delegation from the person | IDENT-24 | `reads_for` |
 | Delegation | The acting principal of a device's session. A profile that acts as itself. The acting principal, integrity, and access of an agent's session. A bound a session states for itself. When a revoked delegation stops | IDENT-9 to IDENT-21 | None |
 | Invitations | An invitation addressed to a principal. What a preview shows | SHARE-3, SHARE-9, SHARE-11 | None |
 | Invitations by a secret | An invitation redeemed by a secret | SHARE-4 | `invitation_by_secret` |

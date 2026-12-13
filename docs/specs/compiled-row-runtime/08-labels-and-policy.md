@@ -847,6 +847,7 @@ a setting this table does not list.
 | `skip_for_integrity` | LABEL-92, for a read that asks for `skip` | A value that lacks an integrity its reader requires refuses the read, as it does a strict read. No row is dropped for integrity. |
 | `successor_trust` | LABEL-97 | A statement that names a plan by its hash holds for that plan and for no other. After a recompilation or an upgrade, the new plan is trusted only by a new statement over its hash. |
 | `sender_role` | [SPACE-10](21-spaces-and-membership.md#members-and-roles), [SHARE-14](23-sharing-and-invitations.md#sending-without-reading) | No subject is given the `sender` role, and a principal sends an event to a space only with the `writer` role or higher. |
+| `reads_for` | [IDENT-24](22-identity-and-delegation.md#representing-a-principal) | A session open as a profile reads nothing of its person's, and an `open` that presents a `reads-for` delegation is refused. |
 | `invitation_by_secret` | [SHARE-4](23-sharing-and-invitations.md#an-invitation) | Every invitation names its addressee, and an `invite` with none is refused. |
 
 Neither of the first two settings changes a handler that requires an
@@ -945,6 +946,7 @@ proposed.
 | The acting principal of a device's session | [IDENT-9](22-identity-and-delegation.md#representing-a-principal) makes a session whose chain only represents act as the principal represented, and counts gesture evidence signed by the device's key as that principal's. §4.9.1 requires one authenticated acting principal and defines no delegation. |
 | A profile that acts as itself | IDENT-11 and IDENT-12 let a person open a session as a profile through the profile's control statement, with no access of the person's. Not stated. |
 | The acting principal, the integrity, and the access of an agent's session | [IDENT-13 to IDENT-16](22-identity-and-delegation.md#acting-for-a-principal) make the issuer the acting principal, give the agent's writes the issuer's integrity with a record of the delegate, and give the session the issuer's access narrowed by the delegation's scope. §13.13.19.7 lets an agent act only under a person's job intent. |
+| A profile that reads with its person's access | [IDENT-24](22-identity-and-delegation.md#representing-a-principal) admits a read on a profile's session where the person may make it, under a delegation from the person, and keeps the person's label on what is read. The specification decides a read for the acting principal alone. |
 | A bound on reads that a session states for itself | IDENT-17 has the server apply it. Not stated. |
 | When a revoked delegation stops | IDENT-20 and IDENT-21 stop it at the next use on the server that holds the revocation and within the lease on another. This joins the parked row on a mirror held under a lease. |
 | An invitation addressed to a principal | [SHARE-3](23-sharing-and-invitations.md#an-invitation) and [SHARE-9](23-sharing-and-invitations.md#redemption) make it a grant of membership to a named principal, consumed once in the redeeming transaction, with the redemption taken as the invitee's consent. §4.3.5 defines single-use grants and no grant of membership. |

@@ -79,7 +79,7 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   | Identifier | 16 random bytes |
   | Issuer | The principal whose access is delegated |
   | Delegate | The identifier of the key that receives it |
-  | Kind | `represents` or `acts-for` |
+  | Kind | `represents`, `acts-for`, or `reads-for` (IDENT-24) |
   | Scope | What the delegation covers (IDENT-6) |
   | Not before, expires | The times between which it holds |
   | Signature | By the issuer's key (IDENT-1) |
@@ -176,6 +176,22 @@ enum Covered<T> { All, Only(Vec<T>) }
   chain is shown to the server and to nobody else: no row, frame, outcome,
   or record that another principal can read says which person controls a
   profile.
+- **IDENT-24.** A person may let a profile read as the person. The person's
+  key issues a delegation of the kind `reads-for` to the profile's
+  identifier, with a scope whose role is `reader`. A session open as the
+  profile presents it in `open`, beside its chain, and the server verifies
+  it as a chain of one link whose delegate is the session's principal. On
+  that session a read is admitted where the profile may make it, or where
+  the person may make it within the scope and the scope's bound on reads. A
+  row read the second way keeps its label, which names the person, and what
+  a view or a handler derives from it carries that label as any derived
+  value does, so no other principal is sent it. A wish from `home`
+  ([DATA-91](05-data-model.md)) reads the profile's home space, and where
+  that exports nothing under the name, the person's. The delegation conveys
+  no role for an event: the session's events run as the profile, with the
+  profile's role, and nothing is written as the person. It is revoked as any
+  delegation is (IDENT-18), and the server shows it to nobody (IDENT-12).
+  This requirement is proposed, behind the setting `reads_for`.
 
 ### Acting for a principal
 
@@ -384,6 +400,17 @@ social space, and a profile exists so that it does not.
   refused, and a genesis whose signing key does not hash to the space's
   identifier is refused. A search of the engine's sources finds no Ed25519
   verification outside the transition tool.
+- **T-IDENT-14. Reading for a profile.** With `reads_for` on, a person
+  issues a `reads-for` delegation to a profile over the person's home space.
+  On a session open as the profile that presents it, a view reads a row
+  labeled for the person, a wish from `home` that the profile's home space
+  does not export reads the person's, and a handler that reads such a row
+  writes a row that no other member is sent. In two worlds that differ only
+  in the value of the person's row, every frame, row, and outcome sent to
+  any other member is equal bytes. An event from that session to a verb of
+  the person's home space is refused. After the person revokes the
+  delegation, the next such read is refused. With the setting off, an `open`
+  that presents one is refused.
 - **T-IDENT-12. Races.** A revocation and an event from the revoked
   session are admitted to one batch in each order: the event commits only
   when it precedes the revocation in the batch, and the outcome is the
@@ -418,6 +445,7 @@ proposed behind a marker that names the requirement.
 | Item | Proposed here | Alternatives |
 | --- | --- | --- |
 | The acting principal of a device's session | IDENT-9: the person | The device, linked to the person by a statement |
+| What a profile's session reads of its person's | IDENT-24: what the person may read, within a `reads-for` delegation from the person, with the person's label kept. Off unless `reads_for` is set | Nothing of the person's. Everything, with no delegation |
 | The acting principal of an agent's session | IDENT-13: the issuer, with the agent in the event's record only | The agent. Both, with reads where both may read |
 | Whose integrity an agent's write carries | IDENT-13, IDENT-16: the issuer's, with a record of the delegate | The agent's, with a record of the issuer. The issuer's, bounded by the scope. Both |
 | The access of an agent's session | IDENT-14: the issuer's, narrowed | The agent's own entries only. A grant per job and no standing access |
@@ -439,14 +467,6 @@ proposed behind a marker that names the requirement.
   policy can tell from the person's is still needed, so that a field can
   require that a person wrote it and not an agent. It needs a ruling on
   an acting principal that reads with another principal's access.
-- **A profile's reads of its person's home space.** A session open as a
-  profile reads nothing of its person's (IDENT-12), and a wish from `home`
-  in a view the profile looks at reads the profile's home space
-  ([DATA-91](05-data-model.md)). A client holds both sessions and passes a
-  value from one to the other only by the person's act. A view or a
-  handler that runs as the profile and reads what only the person may
-  read needs the ruling the question above needs: an acting principal
-  that reads with another principal's access.
 - **A later key for a principal.** The hybrid identity specification
   leaves unspecified the statement by which a principal hands its
   authority to a later ML-DSA-65 key. Replacing a root key waits for

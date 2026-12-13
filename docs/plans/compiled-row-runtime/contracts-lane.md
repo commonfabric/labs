@@ -243,8 +243,8 @@ same time.
   `runtime/core/server/src/session/chain.rs`.
 - **Rules.** Every rule of this module has a row with no ruling. Each
   site carries its marker (rule 7 of [the plan](README.md)).
-- **Tests.** T-IDENT-2 to T-IDENT-8, T-IDENT-11, T-IDENT-12. T-IDENT-1
-  with C.1, and T-IDENT-13 with C.0.
+- **Tests.** T-IDENT-2 to T-IDENT-8, T-IDENT-11, T-IDENT-12, T-IDENT-14.
+  T-IDENT-1 with C.1, and T-IDENT-13 with C.0.
 
 ### C.10 Invitations and senders
 
@@ -412,7 +412,7 @@ same time.
 
 - [ ] **Goal.** A pattern's author writes a test file beside the pattern
       in the pattern language and runs it with one command, with no
-      server process and no browser (LIFE-78 to LIFE-82).
+      server process and no browser (LIFE-78 to LIFE-83).
 - **Read first.** Lifecycle and migration: "Pattern tests", "Rewritten
   patterns". Spaces and membership: SPACE-25.
 - **Files owned.** The test functions in the authoring package, their
@@ -423,9 +423,8 @@ same time.
   engine. It uses `save` and `instantiate` of C.11 and no branch, so it
   does not wait for M11.3. The parity harness of
   [M11.1](m11-lifecycle-and-rewrite.md) runs counterparts through this
-  command and holds no second runner. The test functions are added to
-  [Pattern language](../../specs/compiled-row-runtime/02-pattern-language.md)
-  before they are built.
+  command and holds no second runner. The test functions are those of
+  LIFE-83, and a failure is printed as LIFE-82 says.
 - **Tests.** T-LIFE-24.
 - **Done when.** Each rewritten pattern's counterparts are test files
   that this command runs, and a live document says how to write one.

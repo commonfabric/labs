@@ -130,16 +130,18 @@ after `open`, and the server reads them only after it has sent `welcome`.
 | `closing` | Server to client | A reason (CONN-17) and a time to wait before a new connection |
 | `further` | Client to server | A request for a `challenge` for one more session on this connection (CONN-24) |
 
-- **CONN-8.** `open` carries the client's kind, the features it
-  understands and requires, a nonce of its own, the signing key, the
-  signature of [SERVER-13](11-server-host.md#sessions) over the server's
-  nonce and identity and the authority, the chain of delegations where
-  there is one ([IDENT-7](22-identity-and-delegation.md#a-delegation)), a
+- **CONN-8.** `open` carries the client's kind, the features it understands
+  and requires, a nonce of its own, the signing key, the signature of
+  [SERVER-13](11-server-host.md#sessions) over the server's nonce and
+  identity and the authority, the chain of delegations where there is one
+  ([IDENT-7](22-identity-and-delegation.md#a-delegation)), a `reads-for`
+  delegation where the session presents one
+  ([IDENT-24](22-identity-and-delegation.md#representing-a-principal)), a
   scope where the client narrows the session
   ([IDENT-17](22-identity-and-delegation.md#acting-for-a-principal)), and,
-  from an engine client, the plan formats and execution profiles its
-  core runs. It may carry a name and a build of the client, which the
-  server records for diagnosis and which decide nothing.
+  from an engine client, the plan formats and execution profiles its core
+  runs. It may carry a name and a build of the client, which the server
+  records for diagnosis and which decide nothing.
 - **CONN-9.** `welcome` carries the session's principal, the session's
   expiry, a nonce for renewal, the retry window
   ([CALL-22](20-invocation-and-outcomes.md#finding-an-outcome-again)), the

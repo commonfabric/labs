@@ -450,22 +450,23 @@ and a case that shows it:
   changes one only through a verb (LIFE-73). What a test has to observe,
   the pattern exports.
 - **LIFE-80.** The command that runs pattern tests runs them in its own
-  process, with no server process, no socket, no browser, and no
-  JavaScript engine. It links the crates the server's binary links, and
-  each step passes the code that a session's message passes: admission
-  by role, the handler, the commit path, and the labels on every read.
-  The server has no message, route, or configuration key that exists for
-  a test. Each test has a space of its own in a store in memory. Each
-  principal is a key the runner makes. The first one is the owner by the
-  space's genesis, and each other has its role through `grant`. For a
-  reviewed verb, of the space instance or of a pattern, the runner signs
-  the evidence with the test principal's key. This is the one case in
-  which a tool this repository ships produces evidence where no person
-  acted, and the runner does it only with a key it made and only for a
-  store it made. The runner owns the clock: a test starts at a fixed
-  time, and the time moves only by a wait step. A pattern test is an
-  author's test of a pattern and not a test of a requirement of this
-  specification, so [VERIFY-23](14-verification.md) does not apply to it.
+  process, with no server process, no socket, no browser, and no JavaScript
+  engine. It links the crates the server's binary links, and each step
+  passes the code that a session's message passes: admission by role, the
+  handler, the commit path, and the labels on every read. The server has no
+  message, route, or configuration key that exists for a test. Each test has
+  a space of its own, in a store with the layout a deployment's has, opened
+  in memory, so a run writes no file. Each principal is a key the runner
+  makes. The first one is the owner by the space's genesis, and each other
+  has its role through `grant`. For a reviewed verb, of the space instance
+  or of a pattern, the runner signs the evidence with the test principal's
+  key. This is the one case in which a tool this repository ships produces
+  evidence where no person acted, and the runner does it only with a key it
+  made and only for a store it made. The runner owns the clock: a test
+  starts at a fixed time, and the time moves only by a wait step. A pattern
+  test is an author's test of a pattern and not a test of a requirement of
+  this specification, so [VERIFY-23](14-verification.md) does not apply to
+  it.
 - **LIFE-81.** For an activation, the runner evaluates the view's
   template for the step's principal with the core, as the engine client
   does, and gets the tree of view nodes with their bindings. It finds a
@@ -478,17 +479,69 @@ and a case that shows it:
   shell ([Client and rendering](09-client-and-rendering.md#tests)), and a
   pattern's author writes none: what a pattern test cannot find is a
   defect of the engine client or of layout.
-- **LIFE-82.** The command prints, for each test, whether it passed. For
-  a test that failed it prints the step, what the step stated, and what
-  its principal was sent: the outcome with its class, or the rows. For a
-  `fault` it prints the cause, which the runner holds because it ran the
-  handler. The command has a form of output that a program reads, and
-  its exit status tells a failed test from a test file that did not
-  compile. A run takes a seed and prints it. The seed decides the keys
-  of the principals and every random value, and two runs with one seed
-  write the same batch log. An option writes each test's store to a
-  directory and prints the path, and the inspector opens the files there
-  (LIFE-50).
+- **LIFE-82.** The command prints, for each test, whether it passed. For a
+  test that failed it prints the step as the file writes it, with its line,
+  and what its principal was sent. For an expectation stated as a value it
+  prints each row that differs, field by field, with what was stated beside
+  what was read. For a predicate it prints the predicate's source text and
+  the rows it was given. For a send it prints the outcome with its class.
+  For a `fault` it prints the cause, which the runner holds because it ran
+  the handler. The command has a form of output that a program reads, and
+  its exit status tells a failed test from a test file that did not compile.
+  A run takes a seed and prints it. The seed decides the keys of the
+  principals and every random value, and two runs with one seed write the
+  same batch log. An option writes each test's store to a directory and
+  prints the path, and the inspector opens the files there (LIFE-50).
+- **LIFE-83.** A test file is written with these functions of the
+  authoring package and no others:
+
+  | Written | States |
+  | --- | --- |
+  | `test(name, fn)` | One test. `fn` is given the functions that make principals, applies the pattern, and returns the list of steps |
+  | `owner(name)`, `writer(name)`, `reader(name)`, `sender(name)`, `stranger(name)` | A principal and the role it holds in the test's space. A stranger holds none |
+  | `p.sends(verb, event)` | A send that commits. `.returns(expected)` states its result, and `.refused(reason)` states a refusal in its place |
+  | `p.sees(export, expected)` | An expectation over a view or a query, with `.given(parameters)` for a query |
+  | `p.fills(control, value)`, `p.presses(control)` | An activation: the first sets a field as typing does, and the second activates a control |
+  | `p.lacks(control)` | That the principal is shown no such control |
+  | `wait(duration)` | A wait |
+  | `button(name)`, `field(name)`, `control(role, name)` | A control by its role and accessible name, in the rendered view of the instance the test applied, or of the instance given as a last argument |
+
+  An expected row states the fields it compares, and its other fields are
+  not compared. A list states every row in order, and `including(rows)`
+  states rows that have to be among them. A function in place of a value
+  is a predicate, for what a value cannot state. Where an event or an
+  expected value depends on what the principal reads at that step, it is
+  a function of `read`. A step has no name. A file exports as many tests
+  as it states, and each runs alone.
+
+  ```text
+  import {
+    button, field, test, wait,
+  } from "@commonfabric/pattern-language/test";
+  import Tasting from "./main.tsx";
+
+  export const countedOnce = test("a vote is counted once", (t) => {
+    const ada = t.owner("ada");
+    const ben = t.writer("ben");
+    const tasting = Tasting({ title: "Autumn flavors" });
+
+    return [
+      ada.fills(field("New flavor"), "plum"),
+      ada.presses(button("Add flavor")),
+      ben.lacks(button("Add flavor")),
+      ben.sends(tasting.vote, ({ read }) => ({
+        flavor: read(tasting.flavors)[0],
+      })),
+      ben.sends(tasting.vote, { flavor: "fig" }).refused("handler"),
+      ada.sees(tasting.tally, [{ name: "plum", votes: 1 }]),
+      wait({ hours: 25 }),
+      ben.sends(tasting.close, {}).refused("policy"),
+    ];
+  });
+  ```
+
+  When the tally holds two votes, the run prints the `sees` step with its
+  line, the row `plum`, and `votes: stated 1, read 2`.
 
 ### Administration
 
@@ -815,16 +868,17 @@ an outcome, a retry key, and a place in the batch log
   its owner has a test file with two principals. The run passes, and it
   starts no server process, opens no socket, and starts no browser. With the
   pattern changed so that the second principal's send is refused, the run
-  fails and prints the step and the class of the refusal. With a handler
-  changed to fault, the run prints the cause. A step that sends the row an
-  earlier expectation read removes that row. An activation of the owner's
-  control by the second principal finds no control. With the template
-  changed so that the control's binding yields another value, the
-  expectation after the activation fails. A wait past the expiry makes the
-  next send refused, and no real time passes. A test file with a verb's name
-  misspelled does not compile, and nothing runs. Two runs with one seed
-  write the same batch log. With the option that keeps the store, the
-  inspector opens it.
+  fails and prints the step with its line and the class of the refusal. A
+  failed expectation stated as a value prints the one field that differs,
+  with the value stated and the value read. With a handler changed to fault,
+  the run prints the cause. A step that sends the row an earlier expectation
+  read removes that row. An activation of the owner's control by the second
+  principal finds no control. With the template changed so that the
+  control's binding yields another value, the expectation after the
+  activation fails. A wait past the expiry makes the next send refused, and
+  no real time passes. A test file with a verb's name misspelled does not
+  compile, and nothing runs. Two runs with one seed write the same batch
+  log. With the option that keeps the store, the inspector opens it.
 
 ## Interfaces to other modules
 
@@ -868,10 +922,6 @@ first two are parked until the milestone on lifecycle.
 - **The carry list and the list of rewritten patterns** are the owner's to
   choose, and neither is chosen. The transition tool and the rewrite are
   sized by them.
-- **The test functions.** LIFE-78 to LIFE-81 fix what a pattern test
-  states and what each kind of step does. The functions a test file
-  calls to state them are part of the pattern language and are not yet
-  in [Pattern language](02-pattern-language.md).
 - **Data written with no label.** LIFE-34 carries no document that has no
   label. A deployment whose data was written before labels existed
   carries nothing unless the data is labeled before the stop of LIFE-36,

@@ -31,8 +31,10 @@ one of the four rules below requires it.
   language only where JavaScript has nothing for the job. The added names
   are a statement and its issuer, removing a row from a collection by
   identity, a field reference a recipient writes through, the scope and
-  policy types, the functions that declare a pattern and a handler, and the
-  search functions with their vector type.
+  policy types, the functions that declare a pattern and a handler, the
+  functions that state a pattern test
+  ([LIFE-83](13-lifecycle-and-migration.md#pattern-tests)), and the search
+  functions with their vector type.
 - **LANG-2. The source means what it means as JavaScript.** A derived value
   is an ordinary expression over collections. Its value is what that
   expression gives when it is run as plain JavaScript over arrays of the

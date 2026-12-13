@@ -258,10 +258,10 @@ code it tests.
 | [Interface and reads](19-interface-and-reads.md#tests) | `T-READ-1` to `T-READ-8` | 8 | The contracts lane: C.6 at M4, and M7 for descriptions (T-READ-8) |
 | [Invocation and outcomes](20-invocation-and-outcomes.md#tests) | `T-CALL-1` to `T-CALL-14` | 14 | The contracts lane: C.7 from M3, with the effect cases at M9 |
 | [Spaces and membership](21-spaces-and-membership.md#tests) | `T-SPACE-1` to `T-SPACE-12` | 12 | The contracts lane: C.8 at M6, M8 for evidence (T-SPACE-7), and C.14 at M10 across servers (T-SPACE-11) |
-| [Identity and delegation](22-identity-and-delegation.md#tests) | `T-IDENT-1` to `T-IDENT-13` | 13 | The contracts lane: C.1 for vectors, C.9, C.15 for the shell (T-IDENT-9), and C.14 at M10 (T-IDENT-10) |
+| [Identity and delegation](22-identity-and-delegation.md#tests) | `T-IDENT-1` to `T-IDENT-14` | 14 | The contracts lane: C.1 for vectors, C.9, C.15 for the shell (T-IDENT-9), and C.14 at M10 (T-IDENT-10) |
 | [Sharing and invitations](23-sharing-and-invitations.md#tests) | `T-SHARE-1` to `T-SHARE-12` | 12 | The contracts lane: C.10, and C.17 for the shipped protocols (T-SHARE-11) |
 
-There are 382 tests in all. The six tests of this module run for every
+There are 383 tests in all. The six tests of this module run for every
 workload from the milestone in which the workload first exists.
 
 ## Interfaces to other modules
