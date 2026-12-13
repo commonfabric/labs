@@ -69,11 +69,23 @@ describe("protocol", () => {
       ...dictionaries,
       deltas: [{ subId: 1, requestId: 12, positions, delta: bytes }],
       outcomes: [
-        { clientEventId: "61", kind: "committed", allocations: bytes },
-        { clientEventId: "62", kind: "refused", reason: text },
-        { clientEventId: "63", kind: "fault" },
+        {
+          clientEventId: "61",
+          kind: "committed",
+          generation: 1n,
+          positions,
+          result: { kind: "value", value: { kind: "bytes", value: bytes } },
+          minted: [],
+        },
+        {
+          clientEventId: "62",
+          kind: "refused",
+          generation: 1n,
+          reason: { class: "handler", detail: text },
+        },
+        { clientEventId: "63", kind: "fault", generation: 1n },
         { clientEventId: "64", kind: "busy", retryAfterMs: 120 },
-        { clientEventId: "65", kind: "plan-changed" },
+        { clientEventId: "65", kind: "plan-changed", generation: 1n },
       ],
     },
     { kind: "refusal", seq: 3n, subId: 1, requestId: 12, reason: "refused" },
@@ -93,6 +105,31 @@ describe("protocol", () => {
       instance: "0080",
     },
   ];
+
+  it("skips unknown CALL-14 classes and their details", () => {
+    const frame = messages.find((m) => m.kind === "frame")!;
+    const encoded = encodeMessage({
+      ...frame,
+      outcomes: [{
+        clientEventId: "62",
+        kind: "refused",
+        generation: 1n,
+        reason: { class: "handler", detail: "x" },
+      }],
+    });
+    // The class precedes a six-byte text payload and two extension counts.
+    const offset = encoded.length - (1 + 4 + 6 + 4 + 4);
+    expect(encoded[offset]).toBe(4);
+    encoded[offset] = 255;
+    const result = decodeServerMessage(encoded);
+    if (result.kind !== "frame") throw new Error("Missing event frame");
+    expect(result.outcomes).toEqual([{
+      clientEventId: "62",
+      kind: "refused",
+      generation: 1n,
+      reason: { class: "unavailable" },
+    }]);
+  });
 
   it("matches the Rust server vectors byte for byte", async () => {
     const path = new URL(
@@ -251,6 +288,14 @@ describe("protocol", () => {
         seq: 1n,
         result: {
           kind: "accepted",
+          outcome: {
+            kind: "committed",
+            requestId: 2,
+            generation: 1n,
+            positions: { space: 7n },
+            minted: [],
+            result: { kind: "value", value: { kind: "bytes", value: bytes } },
+          },
           planHash,
           subPlanHashes: [otherHash],
           lock: bytes,

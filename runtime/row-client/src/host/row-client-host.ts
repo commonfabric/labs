@@ -75,6 +75,9 @@ export interface RowClientHostOptions {
   readonly onRenderIssues?: (issues: readonly RenderIssue[]) => void;
   readonly onLoadingChange?: (subId: number, loading: boolean) => void;
   readonly onSubscriptionRefused?: (subId: number) => void;
+  /** Reports the caller-visible receipt after the frame has been applied. */
+  readonly onOutcome?: (reply: EventOutcome) => void;
+
   readonly onError?: (error: unknown) => void;
   /** Maximum bytes retained by queued deliveries. Defaults to two full frames. */
   readonly maxQueuedDeliveryBytes?: number;
@@ -331,7 +334,11 @@ export class RowClientHost {
       } catch (error) {
         if (!(error instanceof RangeError)) throw error;
         this.#apply({
-          changes: [{ kind: "Refused", event: undefined, reason: "refused" }],
+          changes: [{
+            kind: "Refused",
+            event: undefined,
+            reason: { class: "invalid" },
+          }],
         });
         return;
       }
@@ -876,6 +883,7 @@ export class RowClientHost {
           this.#clock.now(),
         );
         this.#reloadPlans(reloads);
+        for (const reply of message.outcomes) this.#options.onOutcome?.(reply);
         break;
       }
       case "refusal":

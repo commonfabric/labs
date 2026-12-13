@@ -1,5 +1,7 @@
 //! Values, snapshot access, and atomic execution of verifier-issued functions.
 
+#[cfg(not(target_arch = "wasm32"))]
+mod invocation;
 mod machine;
 mod observe;
 pub use observe::{Projected, Visible, VisibleRun};
@@ -77,6 +79,8 @@ pub enum RunFault {
 /// A raw result, accessible to trusted differential tests and replay tools.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Run {
+    /// Control dependencies at the end of the handler (CALL-15).
+    pub branch_label: TimedLabel,
     pub result: Result<Datum, FaultObservation>,
     pub changes: Vec<Staged>,
     pub observations: Observations,

@@ -20,6 +20,7 @@ use crate::{
 };
 
 mod evidence;
+pub mod outcome;
 mod render;
 pub(super) mod server;
 #[cfg(feature = "tooling")]
@@ -325,29 +326,30 @@ impl Core {
                 let projected = unique(projected)?;
                 let settlements = list(&mut read, |read| {
                     let id = identifier(read)?.to_vec();
+                    use outcome::{Disposition, Response};
                     let mut allocations = Vec::new();
-                    let outcome = match read.byte()? {
-                        0 => {
-                            allocations = payload_list(blob(read)?, |read| {
-                                Ok(Allocation {
-                                    site: SiteId(read.fixed()?),
-                                    ordinal: read.u64()?,
-                                    confirmed: read.fixed()?,
-                                })
-                            })?;
-                            Outcome::Committed
-                        }
-                        1 => {
-                            let _reason = read.text_bytes()?;
-                            Outcome::Refused
-                        }
-                        2 => Outcome::Fault,
-                        3 => {
-                            read.u32()?;
-                            Outcome::Busy
-                        }
-                        4 => Outcome::PlanChanged,
-                        _ => return Err(Error::Encoding),
+                    let response =
+                        Response::decode(Some(id.clone()), blob(read)?).ok_or(Error::Encoding)?;
+                    let outcome = match response {
+                        Response::Busy { .. } => Outcome::Busy,
+                        Response::Rejected { .. } => Outcome::Refused,
+                        Response::Settled(receipt) => match receipt.disposition {
+                            Disposition::Committed { minted, .. } => {
+                                allocations = minted
+                                    .into_iter()
+                                    .map(|row| Allocation {
+                                        site: SiteId(row.site),
+                                        ordinal: row.ordinal,
+                                        confirmed: row.id,
+                                    })
+                                    .collect();
+                                Outcome::Committed
+                            }
+                            Disposition::Refused { .. } => Outcome::Refused,
+                            Disposition::Fault => Outcome::Fault,
+                            Disposition::PlanChanged => Outcome::PlanChanged,
+                            Disposition::Undisclosed => Outcome::Undisclosed,
+                        },
                     };
                     Ok(Settlement {
                         id,

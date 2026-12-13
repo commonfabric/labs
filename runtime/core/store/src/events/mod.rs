@@ -543,3 +543,34 @@ impl RetryCache {
             .retain(|_, state| matches!(state, RetryState::InFlight(_)));
     }
 }
+
+pub use crate::schema::outcome::Outcome;
+
+impl Outcome {
+    /// Serializes the complete receipt as the invocation payload of the
+    /// sequencer's event record. The same bytes enter the retry index and log.
+    pub fn record(&self) -> Result<crate::log::EventOutcome> {
+        let bytes = rmp_serde::to_vec_named(self)
+            .map_err(|_| crate::binding::Error::Format("Invalid invocation receipt"))?;
+        Ok(crate::log::EventOutcome::Accepted(bytes))
+    }
+
+    /// Requires the canonical encoding before using a stored result or names.
+    pub fn restore(bytes: &[u8]) -> Result<Self> {
+        let receipt: Self = rmp_serde::from_slice(bytes)
+            .map_err(|_| crate::binding::Error::Format("Invalid invocation receipt"))?;
+        if let crate::schema::outcome::Disposition::Refused { reason } = &receipt.disposition
+            && let Some(detail) = reason.detail()
+            && crate::schema::outcome::Reason::detailed(detail.clone()).class() != reason.class()
+        {
+            return Err(crate::binding::Error::Format("Invalid refusal detail"));
+        }
+        if !matches!(receipt.record()?, crate::log::EventOutcome::Accepted(encoded) if encoded == bytes)
+        {
+            return Err(crate::binding::Error::Format(
+                "Noncanonical invocation receipt",
+            ));
+        }
+        Ok(receipt)
+    }
+}

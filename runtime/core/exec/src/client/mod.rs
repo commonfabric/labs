@@ -133,6 +133,7 @@ pub enum Outcome {
     Fault,
     Busy,
     PlanChanged,
+    Undisclosed,
 }
 
 /// One authoritative release containing deltas and their outcomes.
@@ -554,6 +555,7 @@ impl BrowserCore {
         }
         let mut rejected = PlanSet::new();
         let mut completed = PlanSet::new();
+        let mut undisclosed = PlanSet::new();
         let mut recovered = PlanMap::new();
         let mut rekeys = PlanMap::new();
         let mut finalized = Vec::new();
@@ -619,6 +621,9 @@ impl BrowserCore {
                 Outcome::Refused | Outcome::Fault | Outcome::PlanChanged => {
                     rejected.insert(settlement.id);
                 }
+                Outcome::Undisclosed => {
+                    undisclosed.insert(settlement.id);
+                }
                 Outcome::Busy => {}
             }
         }
@@ -627,6 +632,10 @@ impl BrowserCore {
         self.stage_rows(&mut replacement)?;
         let mut pending = Vec::new();
         for mut entry in std::mem::take(&mut self.pending) {
+            if undisclosed.contains(&entry.id) {
+                continue;
+            }
+            entry.dependencies.retain(|id| !undisclosed.contains(id));
             if rejected.contains(&entry.id)
                 || entry.dependencies.iter().any(|id| rejected.contains(id))
                 || entry
@@ -1198,7 +1207,14 @@ impl BrowserCore {
                 handler: destination,
                 target: routed,
                 created_at: now_ms,
-                owning_row: row.map(|r| *r.id.as_bytes()),
+                // A synthetic query result has a render identity but owns no state.
+                owning_row: row
+                    .filter(|r| {
+                        causes.contains_key(&r.id)
+                            || fields.values().any(|value| names_row(value, r.id))
+                            || world.rows.keys().any(|key| key.id == r.id)
+                    })
+                    .map(|r| *r.id.as_bytes()),
                 arguments: fields,
                 dependencies,
                 causes,
@@ -1853,4 +1869,35 @@ fn rewrite_reference(
         _ => return,
     }
     *value = Datum::new(payload, value.label.clone());
+}
+
+// A delivered query can supply a real reference without shipping the source relation.
+fn names_row(value: &Datum, id: Id) -> bool {
+    match &*value.value {
+        Value::Reference(crate::Reference::Row(row) | crate::Reference::Field { row, .. }) => {
+            row.id == id
+        }
+        _ => value.children().any(|child| names_row(child, id)),
+    }
+}
+
+/// Returns the relations actually named by a well-typed event. A verb can
+/// return a reference without having any read effects on the relation.
+pub fn event_relations(
+    plan: &ExecutablePlan,
+    ty: TypeId,
+    event: &Datum,
+) -> Option<PlanSet<RelationId>> {
+    crate::eval::types::check(plan, ty, event).ok()?;
+    let mut result = PlanSet::new();
+    let mut stack = vec![event];
+    while let Some(value) = stack.pop() {
+        if let Value::Reference(crate::Reference::Row(row) | crate::Reference::Field { row, .. }) =
+            &*value.value
+        {
+            result.insert(row.relation);
+        }
+        stack.extend(value.children());
+    }
+    Some(result)
 }

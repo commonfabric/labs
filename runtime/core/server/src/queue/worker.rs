@@ -570,8 +570,13 @@ impl<C: SpaceCore> Worker<'_, '_, C> {
             },
             &admitted,
         )?;
-        if prior.checked_add(1) != Some(self.sequencer.durable().batch) {
-            return Err("The core must commit one sequencer batch per turn".into());
+        // Rejected requests never enter the sequencer or consume a retry key.
+        let settled = delivery
+            .outcomes
+            .iter()
+            .any(|outcome| !matches!(outcome, Outcome::Rejected { .. }));
+        if prior.checked_add(u64::from(settled)) != Some(self.sequencer.durable().batch) {
+            return Err("Expected one batch for settled events and none for rejections".into());
         }
         if admitted.len() != delivery.outcomes.len()
             || delivery

@@ -127,7 +127,10 @@ const committed = (
 ): Extract<EventOutcome, { kind: "committed" }> => ({
   clientEventId: id(clientEventId),
   kind: "committed",
-  allocations: empty,
+  generation: 1n,
+  positions: { space: 1n },
+  minted: [],
+  result: { kind: "value", value: { kind: "unit" } },
 });
 const refused = (clientEventId: string, reason: string): Change => ({
   kind: "Refused",
@@ -577,6 +580,14 @@ describe("host", () => {
       expect(original.bundle.modules.get("a.ts")).toEqual(Uint8Array.of(65));
       const result = {
         kind: "accepted",
+        outcome: {
+          kind: "committed",
+          requestId: original.requestId,
+          generation: 1n,
+          positions: { space: 1n },
+          minted: [],
+          result: { kind: "value", value: { kind: "unit" } },
+        },
         planHash: newHash,
         subPlanHashes: [oldHash],
         lock: Uint8Array.of(2),
@@ -1383,7 +1394,10 @@ describe("host", () => {
         return success();
       });
       f.transport.receive(
-        frame(2n, [{ ...committed("create"), allocations: cause }]),
+        frame(2n, [{
+          ...committed("create"),
+          minted: [{ site: oldHash, ordinal: 0n, id: newHash }],
+        }]),
       );
       expect(f.root.elements("li")).toHaveLength(1);
       f.scheduler.paint();
@@ -1434,8 +1448,13 @@ describe("host", () => {
         });
         f.transport.receive(frame(2n, [
           kind === "refused"
-            ? { kind, clientEventId: id("create"), reason }
-            : { kind, clientEventId: id("create") },
+            ? {
+              kind,
+              generation: 1n,
+              clientEventId: id("create"),
+              reason: { class: "policy" },
+            }
+            : { kind, generation: 1n, clientEventId: id("create") },
         ]));
         expect(f.root.elements("li")[0]?.textContent).toBe("edited again");
         f.scheduler.paint();
@@ -1498,7 +1517,10 @@ describe("host", () => {
           events.map((value) => ({
             kind: "committed",
             clientEventId: value.clientEventId,
-            allocations: empty,
+            generation: 1n,
+            positions: { space: 1n },
+            minted: [],
+            result: { kind: "value", value: { kind: "unit" } },
           })),
         ),
       );
@@ -1546,7 +1568,11 @@ describe("host", () => {
       ]));
       expect(f.scheduler.timers.size).toBe(1);
       f.transport.receive(frame(5n, [
-        { kind: "plan-changed", clientEventId: rejected.clientEventId },
+        {
+          kind: "plan-changed",
+          generation: 1n,
+          clientEventId: rejected.clientEventId,
+        },
       ]));
       const [, , , replaceA, replaceB] = f.transport.subscriptions();
       expect([replaceA?.subId, replaceB?.subId]).toEqual([1, 2]);
@@ -1586,7 +1612,11 @@ describe("host", () => {
 
       f.host.unmount(2);
       f.transport.receive(frame(3n, [
-        { kind: "plan-changed", clientEventId: rejected.clientEventId },
+        {
+          kind: "plan-changed",
+          generation: 1n,
+          clientEventId: rejected.clientEventId,
+        },
       ]));
       const requests = f.transport.subscriptions();
       expect(requests.map((request) => request.subId)).toEqual([1, 2, 1]);
@@ -1741,7 +1771,11 @@ describe("host", () => {
         overlapping.space,
       );
       f.transport.receive(frame(7n, [
-        { kind: "plan-changed", clientEventId: overlapping.clientEventId },
+        {
+          kind: "plan-changed",
+          generation: 1n,
+          clientEventId: overlapping.clientEventId,
+        },
       ]));
       expect(pendingEventSpace(overlapping.clientEventId)).toBeUndefined();
       expect(f.transport.subscriptions().map(({ subId }) => subId)).toEqual([
@@ -2362,7 +2396,10 @@ describe("host", () => {
       transport.receive(frame(2n, [{
         kind: "committed",
         clientEventId: create!.clientEventId,
-        allocations: empty,
+        generation: 1n,
+        positions: { space: 1n },
+        minted: [],
+        result: { kind: "value", value: { kind: "unit" } },
       }]));
       transport.setConnected(false);
       transport.setConnected(true);
@@ -2494,7 +2531,8 @@ describe("host", () => {
         frame(11n, [{
           clientEventId: event.clientEventId,
           kind: "refused",
-          reason: "refused",
+          generation: 1n,
+          reason: { class: "policy" },
         }]),
       );
       scheduler.paint();

@@ -281,6 +281,7 @@ pub(crate) fn execute(
         counters.0.set((vm.ordinals, vm.occurrence_ordinal));
     }
     let run = Run {
+        branch_label: vm.branch.unwrap_or_else(|| vm.labels.public()),
         result,
         changes: vm.overlay.staged,
         observations: vm.overlay.reads,
@@ -706,7 +707,8 @@ impl<'p> Machine<'p, '_, '_> {
             } else {
                 match exit {
                     Exit::Fault { reason } => {
-                        let data = self.branch_arg(top, *reason)?;
+                        // The throw is unconditional here. Only its text depends on this operand.
+                        let data = self.arg(top, *reason)?;
                         let Value::Text(message) = &*data.value else {
                             return Err(Failure::invalid_value());
                         };

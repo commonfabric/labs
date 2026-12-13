@@ -28,8 +28,8 @@ use crate::{
     auth::did,
     http::PlanAssets,
     protocol::{
-        EventMessage, FirstMessage, Outcome, Refusal, ServerMessage, SubscribeMessage,
-        WindowMessage,
+        Disposition, EventMessage, FirstMessage, Outcome, Reason, ReasonClass, Refusal,
+        ServerMessage, Shown, SubscribeMessage, WindowMessage, call,
     },
     queue::{
         AdmittedRequest, BatchDelivery, CoreRead, EventInput, EventPreparer, FrameDelivery,
@@ -507,22 +507,19 @@ fn policy_time(seq: &Sequencer) -> HostResult<i64> {
         .max(i64::try_from(now.as_secs())?.saturating_mul(1000)))
 }
 
-fn allocations(payload: &[u8]) -> HostResult<Vec<client::Allocation>> {
-    let (count, body) = payload
-        .split_first_chunk::<4>()
-        .ok_or("Missing allocation count")?;
-    if body.len() % 72 != 0 || body.len() / 72 != u32::from_le_bytes(*count) as usize {
-        return Err("Malformed allocation outcome".into());
+fn receipt(request: &AdmittedRequest, generation: u64, disposition: Disposition) -> call::Outcome {
+    call::Outcome {
+        event: Some(request.message.client_event_id.clone()),
+        request: None,
+        generation,
+        disposition,
     }
-    body.chunks_exact(72)
-        .map(|bytes| {
-            Ok(client::Allocation {
-                site: SiteId(bytes[..32].try_into()?),
-                ordinal: u64::from_le_bytes(bytes[32..40].try_into()?),
-                confirmed: bytes[40..].try_into()?,
-            })
-        })
-        .collect()
+}
+
+fn refused(class: ReasonClass) -> Disposition {
+    Disposition::Refused {
+        reason: Reason::new(class),
+    }
 }
 
 pub(crate) fn browser(identity: &SpaceIdentity, actor: ActingSession) -> BrowserSession {
@@ -604,20 +601,22 @@ impl BrowserBindings {
     ) -> HostResult<EventOverlay> {
         let actor = request.session;
         let plan = verified.executable();
-        let declined = |reason: &'static str, failure: Failure| {
-            self.report_event(verified.hash(), request, &failure);
-            EventOverlay::new(EventOutcome::Refused(RefusalReason::Refused(reason.into())))
+        let head = self
+            .root
+            .as_ref()
+            .ok_or("Missing image")?
+            .positions()
+            .clone();
+        let finish = |disposition| -> HostResult<EventOverlay> {
+            Ok(EventOverlay::new(
+                receipt(request, head.generation, disposition).record()?,
+            ))
         };
-        let invalid = |reason| {
-            declined(
-                reason,
-                Failure::new("validate", commonfabric_core_exec::Refusal::InvalidInput),
-            )
-        };
+        let decline = |class| finish(refused(class));
         let refresh = request.rule.is_none() && is_refresh(&request.message);
         let required = if refresh { Role::Reader } else { Role::Writer };
         if role(actor.principal, &self.roots.roles).is_none_or(|r| r < required) {
-            return Ok(invalid("space access refused"));
+            return decline(ReasonClass::NotFound);
         }
         if request.rule.is_none()
             && !refresh
@@ -625,12 +624,12 @@ impl BrowserBindings {
                 .session_handler(HandlerId(request.target.handler))
                 .is_none()
         {
-            return Ok(invalid("Unknown handler"));
+            return decline(ReasonClass::NotFound);
         }
         if refresh {
             let policy = self.policy(plan, labels, actor, request.admitted_at_ms())?;
             let Some(peer) = self.peers.get(&actor.id) else {
-                return Ok(invalid("unknown session"));
+                return decline(ReasonClass::NotFound);
             };
             let fields = views::session_fields(
                 plan,
@@ -647,7 +646,7 @@ impl BrowserBindings {
                 &labels.dictionary().public(),
                 &Default::default(),
             ) else {
-                return Ok(invalid("invalid view inputs"));
+                return decline(ReasonClass::Invalid);
             };
             if values.is_empty()
                 || values.iter().any(|((key, field), value)| {
@@ -663,7 +662,7 @@ impl BrowserBindings {
                         )
                 })
             {
-                return Ok(invalid("undeclared view inputs"));
+                return decline(ReasonClass::Invalid);
             }
             let mut edits = BTreeMap::new();
             for ((key, field), value) in values {
@@ -678,7 +677,17 @@ impl BrowserBindings {
                 );
             }
             self.session_edits.insert(request.ingress(), edits);
-            return Ok(EventOverlay::new(EventOutcome::Accepted(vec![0; 4])));
+            return finish(Disposition::Committed {
+                positions: call::Positions {
+                    space: head.space_position,
+                    user: None,
+                },
+                result: Shown::Value(Stored::Unit),
+                minted: vec![],
+            });
+        }
+        if request.message.evidence.is_some() {
+            return decline(ReasonClass::Evidence);
         }
         let rule = request.rule.map(|id| &plan.rules[&id]);
         let handler = match rule {
@@ -691,12 +700,17 @@ impl BrowserBindings {
             let Some(EventOutcome::Accepted(payload)) =
                 overlay.predecessor(&actor.principal.0, &request.target.instance, dependency)?
             else {
-                return Ok(invalid("dependency refused or unknown"));
+                return decline(ReasonClass::Dependency);
             };
-            for item in allocations(&payload)? {
+            let Disposition::Committed { minted, .. } =
+                call::Outcome::restore(&payload)?.disposition
+            else {
+                return decline(ReasonClass::Dependency);
+            };
+            for item in minted {
                 resolved.insert(
-                    (dependency.clone(), item.site, item.ordinal),
-                    item.confirmed,
+                    (dependency.clone(), SiteId(item.site), item.ordinal),
+                    item.id,
                 );
             }
         }
@@ -712,28 +726,27 @@ impl BrowserBindings {
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
         self.roots.attach(actor, world);
-        let (session, _) =
+        let (session, viewer) =
             checked(policy.session(&browser(&self.connections, actor), 0, dictionary))?;
-        if let Some(bytes) = &message.owning_row
-            && bytes.len() != 32
-        {
-            let Some(cause) = commonfabric_core_abi::Core::allocation_cause(bytes) else {
-                return Ok(invalid("invalid owner"));
+        let owner = if let Some(bytes) = &message.owning_row {
+            let owner = <&[u8; 32]>::try_from(bytes.as_slice()).ok().or_else(|| {
+                let cause = commonfabric_core_abi::Core::allocation_cause(bytes)?;
+                resolved.get(&(cause.event, cause.site, cause.ordinal))
+            });
+            let Some(owner) = owner else {
+                return decline(ReasonClass::NotFound);
             };
-            let Some(owner) = resolved.get(&(cause.event, cause.site, cause.ordinal)) else {
-                return Ok(invalid("unknown allocation"));
-            };
-            if !world.rows.keys().any(|key| key.id.as_bytes() == owner) {
-                return Ok(invalid("missing owner"));
-            }
-        }
+            Some(owner)
+        } else {
+            None
+        };
         let argument = if rule.is_none() {
             let Some(event) = commonfabric_core_abi::Core::resolved_arguments(
                 &message.arguments,
                 &dictionary.public(),
                 &resolved,
             ) else {
-                return Ok(invalid("invalid arguments"));
+                return decline(ReasonClass::Invalid);
             };
             Some(event)
         } else {
@@ -748,7 +761,7 @@ impl BrowserBindings {
             &supplied,
             &resolved,
         ) else {
-            return Ok(invalid("invalid session values"));
+            return decline(ReasonClass::Invalid);
         };
         let definition = &plan.handlers[&handler];
         let declared = client::session_reads(plan, definition, &policy);
@@ -772,7 +785,7 @@ impl BrowserBindings {
                     value,
                 )
             {
-                return Ok(invalid("undeclared session input"));
+                return decline(ReasonClass::Invalid);
             }
         }
         let bindings = BTreeMap::new();
@@ -786,6 +799,9 @@ impl BrowserBindings {
             &bindings,
             &authority,
         );
+        if owner.is_some_and(|id| !evaluator.may_name_owner(id, dictionary)) {
+            return decline(ReasonClass::NotFound);
+        }
         evaluator.allocations = Some(&allocations);
         evaluator.session_inputs = Some(&values);
         let mut fuel = request.fuel();
@@ -794,10 +810,8 @@ impl BrowserBindings {
             let output = match evaluator.query(rule.query, &[], dictionary, fuel, &mut counters) {
                 Ok(output) => output,
                 Err(error) => {
-                    return Ok(declined(
-                        "Rule query refused",
-                        Failure::new("rule_query", error),
-                    ));
+                    self.report_event(verified.hash(), request, &Failure::new("rule_query", error));
+                    return decline(ReasonClass::Policy);
                 }
             };
             fuel = fuel.saturating_sub(counters.fuel_used);
@@ -805,38 +819,28 @@ impl BrowserBindings {
                 || output.rows.len() != 1
                 || output.rows[0].record.label != dictionary.public()
             {
-                return Ok(invalid("Expected one public rule input"));
+                return decline(ReasonClass::Invalid);
             }
             output.rows.into_iter().next().unwrap().record
         } else {
             argument.expect("Browser invocation has decoded arguments")
         };
         let mut args = vec![event];
-        let execution = definition
-            .state
-            .values()
-            .try_for_each(|&input| {
-                args.push(evaluator.input(input, dictionary)?);
-                Ok(())
-            })
-            .and_then(|()| {
-                evaluator.run_handler(handler, args, request.ingress(), dictionary, fuel)
-            });
-        let mut run = match execution {
-            Ok(run) => run,
-            Err(commonfabric_core_exec::Refusal::Missing)
-                if self.assets.root(verified.hash()).is_some() =>
-            {
-                return Err(
-                    Failure::new("run_handler", commonfabric_core_exec::Refusal::Missing).into(),
-                );
+        for &input in definition.state.values() {
+            match evaluator.input(input, dictionary) {
+                Ok(value) => args.push(value),
+                Err(_) => return decline(ReasonClass::NotFound),
             }
-            Err(error) => return Ok(declined("refused", Failure::new("run_handler", error))),
-        };
+        }
+        let (mut run, mut disposition) =
+            match evaluator.invoke(handler, args, request.ingress(), dictionary, fuel, &viewer) {
+                Ok(execution) => execution,
+                Err(disposition) => return finish(disposition),
+            };
         if run.observations.fields.keys().any(|key| {
             plan.relations[&key.0.relation].scope == Scope::PerSession && !values.contains_key(key)
         }) {
-            return Ok(invalid("missing session input"));
+            return decline(ReasonClass::Invalid);
         }
         // Stage only the session portion of a mixed handler. A declined
         // transaction must leave every subscription on its prior controls.
@@ -884,16 +888,13 @@ impl BrowserBindings {
             overlay,
             allocations: &allocations,
         };
-        let mut payload = Vec::new();
         let mut edits = dispatch::Edits::default();
         let sends = run
             .changes
             .iter()
             .any(|e| matches!(e.change, Change::SendMember(..)));
-        edits.apply(world, policy.partition, &run, Some(&mut payload))?;
-        let mut response = u32::try_from(payload.len() / 72)?.to_le_bytes().to_vec();
-        response.extend(payload);
-        let mut result = EventOverlay::new(EventOutcome::Accepted(response));
+        edits.apply(world, policy.partition, &run, None)?;
+        let mut result = EventOverlay::new(EventOutcome::Accepted(vec![]));
         if sends {
             // An uncommitted provider write must never survive a refusal in the
             // writer's projection cache. Isolate every participant until commit.
@@ -913,13 +914,29 @@ impl BrowserBindings {
                     return Err(error);
                 }
                 self.report_event(verified.hash(), request, &*error);
-                return Ok(EventOverlay::new(EventOutcome::Refused(
-                    RefusalReason::Refused("Member call refused".into()),
-                )));
+                return decline(ReasonClass::Policy);
             }
         } else {
             edits.persist(&tx, plan, projection, &mut result)?;
         }
+        if let Disposition::Committed { positions, .. } = &mut disposition {
+            let mut touched = result
+                .upserts
+                .iter()
+                .map(|(_, row)| row.partition)
+                .collect::<BTreeSet<_>>();
+            for &(relation, id) in &result.deletes {
+                if let Some(row) = overlay.get(relation, &id)? {
+                    touched.insert(row.partition);
+                }
+            }
+            positions.space = head.space_position + u64::from(touched.contains(&0));
+            if touched.contains(&policy.partition) {
+                positions.user =
+                    Some(head.partitions.get(&policy.partition).copied().unwrap_or(0) + 1);
+            }
+        }
+        result.commit_decision = receipt(request, head.generation, disposition).record()?;
         Ok(result)
     }
 
@@ -1623,6 +1640,79 @@ impl Bindings for BrowserBindings {
         Ok(())
     }
 
+    fn rejection(
+        &self,
+        image: &mut MemoryImage,
+        read: CoreRead,
+        request: &AdmittedRequest,
+    ) -> HostResult<Option<Reason>> {
+        let message = &request.message;
+        // Provisional references can only be resolved against the accepted prefix.
+        if request.rule.is_some() || is_refresh(message) || !message.dependencies.is_empty() {
+            return Ok(None);
+        }
+        let hash = PlanHash(request.queued().plan_hash);
+        if !self.current_event(request, hash) {
+            return Ok(None);
+        }
+        let verified = self.assets.entries[&hash].installed.verified();
+        let plan = verified.executable();
+        let Some(handler) = verified.session_handler(HandlerId(request.target.handler)) else {
+            return Ok(Some(Reason::new(ReasonClass::NotFound)));
+        };
+        let invalid = Some(Reason::new(ReasonClass::Invalid));
+        let Some(event) = commonfabric_core_abi::event_arguments(
+            &message.arguments,
+            &read.labels.dictionary().public(),
+        ) else {
+            return Ok(invalid);
+        };
+        let Some(relations) = client::event_relations(plan, handler.argument_row_type, &event)
+        else {
+            return Ok(invalid);
+        };
+        if relations.is_empty() && message.owning_row.is_none() {
+            return Ok(None);
+        }
+        world::promote(
+            image,
+            read.sequencer.store(),
+            plan,
+            relations.into_iter().collect(),
+        )?;
+        let actor = request.session;
+        let policy = self.policy(plan, read.labels, actor, request.admitted_at_ms())?;
+        let projection = read.worlds.project(
+            &verified,
+            actor.principal,
+            &policy,
+            read.labels,
+            image.sequenced(),
+            None,
+        )?;
+        let labels = &mut projection.dictionary;
+        let (session, _) = checked(policy.session(&browser(&self.connections, actor), 0, labels))?;
+        let bindings = BTreeMap::new();
+        let authority = BTreeMap::new();
+        let evaluator = Evaluator::new(
+            &verified,
+            &projection.world,
+            &session,
+            self.identity.as_ref().ok_or("Missing mint")?,
+            &bindings,
+            &authority,
+        );
+        if !evaluator.may_name(&event, labels)
+            || message
+                .owning_row
+                .as_ref()
+                .is_some_and(|id| !evaluator.may_name_owner(id, labels))
+        {
+            return Ok(Some(Reason::new(ReasonClass::NotFound)));
+        }
+        Ok(None)
+    }
+
     fn publish(&mut self, root: &image::Root) {
         self.root = Some(root.clone());
     }
@@ -1682,9 +1772,6 @@ impl Bindings for BrowserBindings {
             }
             if plan_hash == hash.0 {
                 verified.session_handler(HandlerId(message.handler))?;
-            }
-            if message.evidence.is_some() {
-                return None;
             }
             let mut arguments = vec![LoggedArgument {
                 value: message.arguments.clone(),
@@ -1803,13 +1890,17 @@ impl Bindings for BrowserBindings {
         }
 
         let mut replies = BTreeMap::<SessionId, Vec<client::Settlement>>::new();
-        for (request, (ingress, decision)) in events.iter().zip(report.outcomes) {
-            if request.ingress() != ingress {
-                return Err("Mismatched ingress".into());
-            }
+        let mut submitted = events.iter();
+        for (ingress, decision) in report.outcomes {
+            let request = submitted
+                .find(|event| event.ingress() == ingress)
+                .ok_or("Mismatched ingress")?;
             let outcome = Self::redeliver(decision)?;
             let version = PlanHash(request.queued().plan_hash);
-            if !matches!(outcome, Outcome::PlanChanged)
+            let Outcome::Receipt(stored) = &outcome else {
+                return Err("Missing durable receipt".into());
+            };
+            if !matches!(stored.disposition, Disposition::PlanChanged)
                 && let Some(peer) = self.peers.get_mut(&request.session.id)
                 && let Some((&sub, _)) = peer.demand.iter().find(|(_, d)| {
                     d.subscription.instance == request.target.instance
@@ -1819,11 +1910,15 @@ impl Bindings for BrowserBindings {
                 let id = request.message.client_event_id.clone();
                 checked(peer.recipient.pending(sub, id.clone()))?;
                 let mut confirmed = Vec::new();
-                let status = if let Outcome::Committed {
-                    allocations: payload,
-                } = &outcome
-                {
-                    confirmed = allocations(payload)?;
+                let status = if let Disposition::Committed { minted, .. } = &stored.disposition {
+                    confirmed = minted
+                        .iter()
+                        .map(|row| client::Allocation {
+                            site: SiteId(row.site),
+                            ordinal: row.ordinal,
+                            confirmed: row.id,
+                        })
+                        .collect();
                     if let Some(edits) = session_edits.remove(&ingress) {
                         for demand in peer
                             .demand
@@ -1948,6 +2043,15 @@ pub trait Bindings {
     ) -> HostResult<()> {
         Ok(())
     }
+    /// Rejects unnameable targets and malformed arguments before recording a retry key.
+    fn rejection(
+        &self,
+        _image: &mut MemoryImage,
+        _read: CoreRead,
+        _event: &AdmittedRequest,
+    ) -> HostResult<Option<Reason>> {
+        Ok(None)
+    }
     fn publish(&mut self, _root: &image::Root) {}
 
     fn open(&mut self, store: &mut Store) -> HostResult<()>;
@@ -1993,20 +2097,23 @@ pub trait Bindings {
         report: BatchReport,
     ) -> HostResult<BatchDelivery>;
     fn redeliver(outcome: EventOutcome) -> HostResult<Outcome> {
-        Ok(match outcome {
-            EventOutcome::Accepted(allocations) => Outcome::Committed { allocations },
-            EventOutcome::Refused(RefusalReason::CommitCheck(reason))
-                if reason == "plan-changed" =>
-            {
-                Outcome::PlanChanged
+        let disposition = match outcome {
+            EventOutcome::Accepted(payload) => {
+                return Ok(Outcome::Receipt(Box::new(call::Outcome::restore(
+                    &payload,
+                )?)));
             }
-            EventOutcome::Refused(RefusalReason::Refused(reason)) => Outcome::Refused {
-                reason: reason.encode_utf16().collect(),
-            },
-            EventOutcome::Refused(_) => Outcome::Refused {
-                reason: "refused".encode_utf16().collect(),
-            },
-        })
+            EventOutcome::Refused(RefusalReason::VersionGuard) => refused(ReasonClass::Guard),
+            EventOutcome::Refused(RefusalReason::OutOfFuel) => refused(ReasonClass::Budget),
+            EventOutcome::Refused(RefusalReason::Fault(_)) => Disposition::Fault,
+            EventOutcome::Refused(_) => refused(ReasonClass::Policy),
+        };
+        Ok(Outcome::Receipt(Box::new(call::Outcome {
+            event: None,
+            request: None,
+            generation: 0,
+            disposition,
+        })))
     }
 }
 
@@ -2177,10 +2284,27 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         events: &[AdmittedRequest],
     ) -> HostResult<BatchDelivery> {
         self.refresh_installation(resources.sequencer.store())?;
+        let mut rejected = BTreeMap::new();
         if let Some(image) = &mut self.image {
             self.bindings
                 .prepare_events(image, resources.sequencer.store(), events)?;
+            for event in events {
+                let read = CoreRead {
+                    sequencer: resources.sequencer,
+                    labels: resources.labels,
+                    worlds: resources.worlds,
+                };
+                if let Some(reason) = self.bindings.rejection(image, read, event)? {
+                    rejected.insert(event.ingress(), Outcome::Rejected { reason });
+                }
+            }
             self.bindings.publish(image.sequenced());
+        }
+        if rejected.len() == events.len() {
+            return Ok(BatchDelivery {
+                outcomes: rejected.into_values().collect(),
+                ..Default::default()
+            });
         }
         let requests = events
             .iter()
@@ -2189,6 +2313,7 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         let pending = text::Batch::default();
         let mut prepare = text::Prepare(self.bindings.text_sites(), &pending);
         let indexed = !prepare.0.is_empty();
+        let generation = resources.sequencer.durable().generation;
         let mut run = |queued: &QueuedEvent, overlay: &mut OverlayView<'_>| {
             let request = requests[&queued.ingress];
             // An upgrade can commit after admission but before this batch.
@@ -2196,9 +2321,9 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                 .bindings
                 .current_event(request, PlanHash(queued.plan_hash))
             {
-                return Ok(EventOverlay::new(EventOutcome::Refused(
-                    RefusalReason::CommitCheck("plan-changed".into()),
-                )));
+                return Ok(EventOverlay::new(
+                    receipt(request, generation, Disposition::PlanChanged).record()?,
+                ));
             }
             let asset = self
                 .assets
@@ -2220,7 +2345,11 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
             )
         };
         resources.sequencer.store().take_work();
-        let queued = events.iter().map(AdmittedRequest::queued).collect();
+        let queued = events
+            .iter()
+            .filter(|event| !rejected.contains_key(&event.ingress()))
+            .map(AdmittedRequest::queued)
+            .collect();
         let mut options = BatchOptions {
             coarse_time_ms: events.last().ok_or("Empty turn")?.admitted_at_ms(),
             ..Default::default()
@@ -2257,6 +2386,19 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         if let Some(image) = &self.image {
             self.bindings.publish(image.sequenced());
         }
-        self.bindings.release(resources, events, report)
+        let mut delivery = self.bindings.release(resources, events, report)?;
+        if !rejected.is_empty() {
+            let mut settled = delivery.outcomes.into_iter();
+            delivery.outcomes = events
+                .iter()
+                .map(|event| {
+                    rejected
+                        .remove(&event.ingress())
+                        .or_else(|| settled.next())
+                        .ok_or("Missing event outcome")
+                })
+                .collect::<Result<_, _>>()?;
+        }
+        Ok(delivery)
     }
 }

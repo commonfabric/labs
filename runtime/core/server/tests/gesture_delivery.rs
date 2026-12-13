@@ -198,7 +198,10 @@ async fn session_refuses_response_send_only_and_repair_handlers_like_unknown_tar
         assert_eq!(
             result.outcome,
             Some(Outcome::Refused {
-                reason: "Refused".encode_utf16().collect()
+                reason: commonfabric_core_server::protocol::ReasonClass::NotFound
+                    .name()
+                    .encode_utf16()
+                    .collect()
             })
         );
         assert_eq!(result.broadcasts, 0);

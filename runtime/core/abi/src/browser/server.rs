@@ -27,7 +27,7 @@ pub(super) fn identifier(write: &mut Writer, value: &[u8]) -> Result<()> {
     blob_out(write, value)
 }
 
-fn positions(write: &mut Writer, space: u64, user: Option<u64>) -> Result<()> {
+pub(super) fn positions(write: &mut Writer, space: u64, user: Option<u64>) -> Result<()> {
     write.u64(space)?;
     write.byte(u8::from(user.is_some()))?;
     if let Some(user) = user {
@@ -114,7 +114,7 @@ fn tables(
     blob_out(write, &label_table.finish())
 }
 
-fn values(write: &mut Writer, value: &Value, depth: usize) -> Result<()> {
+pub(super) fn values(write: &mut Writer, value: &Value, depth: usize) -> Result<()> {
     if depth >= 32 {
         return Err(Error::Limit);
     }
@@ -432,29 +432,42 @@ fn frame(message: &Frame, labels: &[(u32, Label)], views: &Frames) -> Result<Vec
             return Err(Error::Arguments);
         }
         identifier(&mut write, &event.id)?;
-        match event.outcome {
-            Outcome::Committed => {
-                write.byte(0)?;
-                let mut allocations = Writer::payload();
-                count(&mut allocations, event.allocations.len())?;
-                for allocation in &event.allocations {
-                    allocations.bytes(&allocation.site.0)?;
-                    allocations.u64(allocation.ordinal)?;
-                    allocations.bytes(&allocation.confirmed)?;
-                }
-                blob_out(&mut write, &allocations.finish())?;
-            }
-            Outcome::Refused => {
-                write.byte(1)?;
-                write.text(&"refused".encode_utf16().collect::<Vec<_>>())?;
-            }
-            Outcome::Fault => write.byte(2)?,
-            Outcome::Busy => {
-                write.byte(3)?;
-                write.u32(0)?;
-            }
-            Outcome::PlanChanged => write.byte(4)?,
-        }
+        use super::outcome::{
+            self, Disposition, Minted, Positions, Reason, ReasonClass, Response, Shown,
+        };
+        let response = if event.outcome == Outcome::Busy {
+            Response::Busy { retry_after_ms: 0 }
+        } else {
+            let disposition = match event.outcome {
+                Outcome::Committed => Disposition::Committed {
+                    positions: Positions::default(),
+                    result: Shown::Value(Value::Unit),
+                    minted: event
+                        .allocations
+                        .iter()
+                        .map(|a| Minted {
+                            site: a.site.0,
+                            ordinal: a.ordinal,
+                            id: a.confirmed,
+                        })
+                        .collect(),
+                },
+                Outcome::Refused => Disposition::Refused {
+                    reason: Reason::new(ReasonClass::Policy),
+                },
+                Outcome::Fault => Disposition::Fault,
+                Outcome::PlanChanged => Disposition::PlanChanged,
+                Outcome::Undisclosed => Disposition::Undisclosed,
+                Outcome::Busy => unreachable!(),
+            };
+            Response::Settled(outcome::Outcome {
+                event: Some(event.id.clone()),
+                request: None,
+                generation: 0,
+                disposition,
+            })
+        };
+        blob_out(&mut write, &response.encode().ok_or(Error::Encoding)?)?;
     }
     write.finish_message()
 }
@@ -489,10 +502,11 @@ mod tests {
         assert_eq!(
             bytes,
             [
-                0x43, 0x52, 0x41, 0x42, 1, 5, 83, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, 2,
-                0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
-                0xaa, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                67, 82, 65, 66, 1, 5, 107, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0,
+                0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 170, 29,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0
             ]
         );
         assert_eq!(core.deliver(&bytes)[5], 1);

@@ -1402,13 +1402,14 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
         SourceMessage::SavePatternResult {
             seq: 1,
             request_id: 21,
+            outcome: None,
             result: SaveResult::Refused,
         }
     );
     let (mut owner, _) = connect(addr, 1, hash, 1, true).await;
     assert!(
         matches!(exchange(&mut owner, save(22, "// line one\nconst =", None)).await,
-            SourceMessage::SavePatternResult { seq: 2, request_id: 22, result: SaveResult::Rejected { diagnostics } } if diagnostics[0].line == 2 && diagnostics[0].file == "main.tsx")
+            SourceMessage::SavePatternResult { seq: 2, request_id: 22, outcome: None, result: SaveResult::Rejected { diagnostics } } if diagnostics[0].line == 2 && diagnostics[0].file == "main.tsx")
     );
     let mismatch = exchange(
         &mut owner,
@@ -1418,6 +1419,7 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
     let SourceMessage::SavePatternResult {
         seq: 3,
         request_id: 23,
+        outcome: None,
         result:
             SaveResult::Mismatch {
                 plan_hash: declined,
@@ -1460,6 +1462,7 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
     let SourceMessage::SavePatternResult {
         seq: save_seq,
         request_id: 24,
+        outcome: Some(installation),
         result: SaveResult::Accepted {
             plan_hash, lock, ..
         },
@@ -1467,6 +1470,12 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
     else {
         panic!("unexpected source reply")
     };
+    assert_eq!(installation.request, Some(24));
+    assert!(matches!(&installation.disposition,
+        commonfabric_core_abi::outcome::Disposition::Committed {
+            result: commonfabric_core_abi::outcome::Shown::Value(Stored::Bytes(digest)),
+            positions, minted,
+        } if digest.len() == 32 && minted.is_empty() && positions.user.is_none()));
     assert_eq!([frame_seq.min(save_seq), frame_seq.max(save_seq)], [4, 5]);
     let mut checked = save(25, text, Some(plan_hash));
     if let SourceMessage::SavePattern {
@@ -1478,7 +1487,7 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
     }
     assert!(
         matches!(exchange(&mut owner, checked).await, SourceMessage::SavePatternResult {
-        seq: 6, request_id: 25, result: SaveResult::Accepted { plan_hash: saved, .. }
+        seq: 6, request_id: 25, outcome: Some(_), result: SaveResult::Accepted { plan_hash: saved, .. }
     } if saved == plan_hash)
     );
     let linked = composites::mixed_board();
@@ -1500,6 +1509,7 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
     let SourceMessage::SavePatternResult {
         seq: 7,
         request_id: 26,
+        outcome: Some(_),
         result: SaveResult::Accepted {
             sub_plan_hashes, ..
         },
@@ -1510,7 +1520,7 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
     assert_eq!(sub_plan_hashes.len(), 1);
     assert!(
         matches!(exchange(&mut owner, save(27, text, None)).await, SourceMessage::SavePatternResult {
-        seq: 8, request_id: 27, result: SaveResult::Busy { retry_after_ms }
+        seq: 8, request_id: 27, outcome: None, result: SaveResult::Busy { retry_after_ms }
     } if retry_after_ms > 0)
     );
     stop.send(()).unwrap();
@@ -2699,10 +2709,14 @@ struct RootServer<'a> {
 
 impl<'a> RootServer<'a> {
     async fn open(dir: &Path, pool: &'a CompilePool) -> Self {
+        Self::with_plan(dir, pool, &fixture::fixture()).await
+    }
+
+    async fn with_plan(dir: &Path, pool: &'a CompilePool, plan: &ExecutablePlan) -> Self {
         let public = dir.join("public");
         fs::create_dir_all(&public).unwrap();
         let path = dir.join("root.plan");
-        fs::write(&path, encode_executable(&fixture::fixture()).unwrap()).unwrap();
+        fs::write(&path, encode_executable(plan).unwrap()).unwrap();
         let plans = Arc::new(PlanAssets::load(&[path]).unwrap());
         let space = Space::start(
             SpaceConfig {
@@ -2952,4 +2966,173 @@ async fn stale_event_returns_plan_changed_on_the_same_root_after_save() {
         .read(|s| s.scan_relation(key))
         .unwrap();
     assert_eq!(rows.len(), 1, "only the rebased event should create a row");
+}
+
+#[tokio::test]
+async fn t_call_1_returns_the_new_row_and_replays_the_receipt_after_restart() {
+    use fixture::{HANDLER, REF, ROW};
+    for returns_row in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = pool(CompileMode::InProcess);
+        let mut plan = fixture::fixture();
+        if returns_row {
+            plan.types[6] = TypeDef::Signature {
+                parameters: vec![ROW],
+                result: REF,
+            };
+            plan.functions[1].body.exit = Exit::Return {
+                value: Some(ValueId(1)),
+            };
+            plan.handlers.get_mut(&HANDLER).unwrap().result = REF;
+            plan.interface.verbs.get_mut(&VerbId(0)).unwrap().result = REF;
+        }
+        let hash = executable_hash(&plan).unwrap();
+        let mut original = None;
+        for _ in 0..2 {
+            let server = RootServer::with_plan(dir.path(), &pool, &plan).await;
+            let (mut socket, _) = connect_root(server.addr, hash, 1).await;
+            for _ in 0..2 {
+                send_event(&mut socket, 1, hash, &[18; 16]).await;
+                let ServerMessage::Frame(frame) = receive(&mut socket).await else {
+                    panic!("expected frame")
+                };
+                let Outcome::Receipt(receipt) = &frame.replies[0].kind else {
+                    panic!("expected receipt")
+                };
+                assert_eq!(original.get_or_insert_with(|| receipt.clone()), receipt);
+                assert_eq!(receipt.event.as_deref(), Some([18; 16].as_slice()));
+                let Disposition::Committed {
+                    result,
+                    minted,
+                    positions,
+                } = &receipt.disposition
+                else {
+                    panic!("{receipt:?}")
+                };
+                assert_eq!(minted.len(), 1);
+                assert_eq!(minted[0].site, [3; 32]);
+                assert_eq!(minted[0].ordinal, 0);
+                assert_eq!(
+                    *result,
+                    Shown::Value(if returns_row {
+                        Stored::Ref(minted[0].id)
+                    } else {
+                        Stored::Unit
+                    })
+                );
+                assert_eq!(positions.user, None);
+                assert!(positions.space > 0);
+            }
+            drop(socket);
+            server.close().await;
+        }
+        let store = Store::open(dir.path().join("space.sqlite")).unwrap();
+        store
+            .reader()
+            .unwrap()
+            .read(|s| {
+                let rows = s.scan_relation(RelationKey {
+                    lineage: plan.header.lineage,
+                    relation: fixture::REL,
+                })?;
+                assert_eq!(rows.len(), 1);
+                let receipt = original.unwrap();
+                let head = s.image_positions()?;
+                let batch =
+                    commonfabric_core_store::log::read_batch(s, head.generation, head.batch)?
+                        .unwrap();
+                let [event] = batch.events.as_slice() else {
+                    panic!("Expected one event in the creating batch")
+                };
+                assert_eq!(event.outcome, receipt.record()?);
+                assert_eq!(batch.header.space_position, head.space_position);
+                assert_eq!(receipt.generation, head.generation);
+                let Disposition::Committed { minted, .. } = receipt.disposition else {
+                    unreachable!()
+                };
+                assert_eq!(rows[0].id, minted[0].id);
+                Ok(())
+            })
+            .unwrap();
+        store.park().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn t_call_8_rejections_leave_the_same_retry_key_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(CompileMode::InProcess);
+    let plan = fixture::fixture();
+    let hash = executable_hash(&plan).unwrap();
+    let server = RootServer::with_plan(dir.path(), &pool, &plan).await;
+    let (mut socket, _) = connect_root(server.addr, hash, 1).await;
+    let id = [29; 16];
+    for class in [ReasonClass::Invalid, ReasonClass::NotFound] {
+        let mut event = browser_event(&socket, 1, hash, &id);
+        if class == ReasonClass::Invalid {
+            event.arguments.clear();
+        } else {
+            event.owning_row = Some([9; 32]);
+        }
+        socket
+            .send(Message::Binary(Core::encode_event(&event).unwrap().into()))
+            .await
+            .unwrap();
+        let ServerMessage::Frame(frame) = receive(&mut socket).await else {
+            panic!("Expected rejection")
+        };
+        assert_eq!(
+            frame.replies[0].kind,
+            Outcome::Rejected {
+                reason: Reason::new(class)
+            }
+        );
+    }
+    send_event(&mut socket, 1, hash, &id).await;
+    assert!(matches!(
+        outcome(&mut socket, &id).await,
+        Outcome::Committed { .. }
+    ));
+    drop(socket);
+    server.close().await;
+}
+
+#[tokio::test]
+async fn t_call_23_replays_a_refusal_instead_of_running_corrected_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(CompileMode::InProcess);
+    let plan = fixture::fixture();
+    let hash = executable_hash(&plan).unwrap();
+    let id = [33; 16];
+    let mut recorded = None;
+    for first in [true, false] {
+        let server = RootServer::with_plan(dir.path(), &pool, &plan).await;
+        let (mut socket, _) = connect_root(server.addr, hash, 1).await;
+        let event = browser_event(&socket, 1, hash, &id);
+        let ClientMessage::Event(mut request) =
+            ClientMessage::decode(&Core::encode_event(&event).unwrap()).unwrap()
+        else {
+            panic!("Expected event")
+        };
+        if first {
+            request.evidence = Some(vec![1]);
+        }
+        send(&mut socket, ClientMessage::Event(request)).await;
+        let ServerMessage::Frame(frame) = receive(&mut socket).await else {
+            panic!("Expected frame")
+        };
+        let Outcome::Receipt(receipt) = &frame.replies[0].kind else {
+            panic!("Expected settled refusal")
+        };
+        assert_eq!(
+            receipt.disposition,
+            Disposition::Refused {
+                reason: Reason::new(ReasonClass::Evidence)
+            }
+        );
+        assert_eq!(recorded.get_or_insert_with(|| receipt.clone()), receipt);
+        assert!(frame.deltas.is_empty());
+        drop(socket);
+        server.close().await;
+    }
 }

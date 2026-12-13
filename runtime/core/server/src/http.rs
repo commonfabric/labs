@@ -1253,8 +1253,9 @@ impl Connection {
                 lock_mode,
                 expected_plan_hash,
             } => {
-                let reply = move |result| {
+                let reply = move |result, outcome| {
                     session.send_source(SourceMessage::SavePatternResult {
+                        outcome,
                         seq: 0,
                         request_id,
                         result,
@@ -1264,7 +1265,7 @@ impl Connection {
                 let queue = self.queue.clone();
                 let state = self.state.clone();
                 let Ok(id) = queue.id.as_slice().try_into() else {
-                    reply(SaveResult::Refused);
+                    reply(SaveResult::Refused, None);
                     return true;
                 };
                 let binding = crate::exec_core::PatternSpace {
@@ -1272,29 +1273,37 @@ impl Connection {
                     roles: self.roles.clone(),
                 };
                 if space != queue.id || binding.authorize(actor, None).is_err() {
-                    reply(SaveResult::Refused);
+                    reply(SaveResult::Refused, None);
                     return true;
                 }
                 let Ok(slot) = state.compile_slots.clone().try_acquire_owned() else {
-                    reply(SaveResult::Busy {
-                        retry_after_ms: 100,
-                    });
+                    reply(
+                        SaveResult::Busy {
+                            retry_after_ms: 100,
+                        },
+                        None,
+                    );
                     return true;
                 };
                 saves.spawn(async move {
                     let _slot = slot;
                     let notify = || state.notify_queue(&queue);
-                    let service = PatternService::from_queue(
+                    let receipt = std::sync::OnceLock::new();
+                    let mut service = PatternService::from_queue(
                         queue.clone(),
                         binding,
                         &state.compiler,
                         Arc::new(NativeEmitter),
                     );
-                    reply(
-                        service
-                            .save_request(actor, bundle, lock_mode, expected_plan_hash, &notify)
-                            .await,
-                    );
+                    service.receipt = Some(&receipt);
+                    let result = service
+                        .save_request(actor, bundle, lock_mode, expected_plan_hash, &notify)
+                        .await;
+                    let outcome = receipt.into_inner().map(|mut receipt| {
+                        receipt.request = Some(request_id);
+                        Box::new(receipt)
+                    });
+                    reply(result, outcome);
                 });
             }
             _ => return false,

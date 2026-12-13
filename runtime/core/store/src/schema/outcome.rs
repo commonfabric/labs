@@ -1,0 +1,158 @@
+//! Portable receipts shared by the event log, the sequencer and CRAB.
+
+use super::Value;
+#[cfg(feature = "server")]
+use serde::{Deserialize, Serialize};
+
+/// Only the space and the caller's own partition can appear in a receipt.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
+pub struct Positions {
+    pub space: u64,
+    pub user: Option<u64>,
+}
+
+/// An allocation made by one invocation (CALL-12).
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
+pub struct Minted {
+    pub site: [u8; 32],
+    pub ordinal: u64,
+    pub id: [u8; 32],
+}
+
+/// A result has its own visibility, independent of the disposition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
+pub enum Shown<T> {
+    Value(T),
+    Withheld,
+}
+
+/// Stable CALL-14 class codes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
+#[repr(u8)]
+pub enum ReasonClass {
+    Invalid = 0,
+    NotFound = 1,
+    Expired = 2,
+    Dependency = 3,
+    Handler = 4,
+    Policy = 5,
+    Guard = 6,
+    Evidence = 7,
+    Budget = 8,
+    Unavailable = 9,
+}
+
+impl ReasonClass {
+    /// The static CALL-14 identifier used by text presentation surfaces.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Invalid => "invalid",
+            Self::NotFound => "not-found",
+            Self::Expired => "expired",
+            Self::Dependency => "dependency",
+            Self::Handler => "handler",
+            Self::Policy => "policy",
+            Self::Guard => "guard",
+            Self::Evidence => "evidence",
+            Self::Budget => "budget",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// A commit check's site and label identifiers (LABEL-88).
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
+pub struct PolicyDetail {
+    pub function: u32,
+    pub instruction: u32,
+    pub source: u32,
+    pub destination: u32,
+}
+
+/// Optional observations permitted for the corresponding class.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
+pub enum Detail {
+    Position(u32),
+    Window(u64),
+    Dependency(Vec<u8>),
+    Handler(Vec<u16>),
+    Policy(PolicyDetail),
+    Row([u8; 32]),
+    Field(u32),
+}
+
+/// A class and its independently disclosable detail. A missing or unreadable
+/// target never has a detail.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
+pub struct Reason {
+    class: ReasonClass,
+    detail: Option<Detail>,
+}
+
+impl Reason {
+    pub fn new(class: ReasonClass) -> Self {
+        Self {
+            class,
+            detail: None,
+        }
+    }
+
+    pub fn detailed(detail: Detail) -> Self {
+        let class = match detail {
+            Detail::Position(_) => ReasonClass::Invalid,
+            Detail::Window(_) => ReasonClass::Expired,
+            Detail::Dependency(_) => ReasonClass::Dependency,
+            Detail::Handler(_) => ReasonClass::Handler,
+            Detail::Policy(_) => ReasonClass::Policy,
+            Detail::Row(_) => ReasonClass::Guard,
+            Detail::Field(_) => ReasonClass::Evidence,
+        };
+        Self {
+            class,
+            detail: Some(detail),
+        }
+    }
+
+    pub fn class(&self) -> ReasonClass {
+        self.class
+    }
+
+    pub fn detail(&self) -> Option<&Detail> {
+        self.detail.as_ref()
+    }
+}
+
+/// The observations released for a settled event.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
+pub enum Disposition {
+    Committed {
+        positions: Positions,
+        result: Shown<Value>,
+        minted: Vec<Minted>,
+    },
+    Refused {
+        reason: Reason,
+    },
+    Fault,
+    PlanChanged,
+    Undisclosed,
+}
+
+/// System installations have no client retry key. Request IDs are transport
+/// correlation only and never participate in retry lookup.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
+pub struct Outcome {
+    pub event: Option<Vec<u8>>,
+    pub request: Option<u32>,
+    pub generation: u64,
+    pub disposition: Disposition,
+}
