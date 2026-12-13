@@ -5,7 +5,13 @@ use std::{
     fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::{Arc, mpsc::SyncSender},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+        mpsc::SyncSender,
+    },
+    task::{Wake, Waker},
+    time::{Duration, UNIX_EPOCH},
 };
 
 use commonfabric_core_store::{
@@ -18,11 +24,14 @@ use commonfabric_core_store::{
 
 use crate::{
     HostResult,
+    connectors::Registry,
+    exec_core::ExecSpaceCore,
     protocol::{
         ClientMessage, Dictionaries, EventMessage, EventOutcome, FirstMessage, FrameMessage,
         Outcome, ReasonClass, Refusal, RefusalMessage, ServerMessage, StreamMessage,
         SubscribeMessage, SubscriptionDelta, WindowMessage, call,
     },
+    runtime::browser::Effects,
     session::{ActingSession, Session, SessionId},
 };
 
@@ -80,6 +89,11 @@ pub struct BatchDelivery {
 
 /// A trusted compiled-row execution adapter for one space.
 pub trait SpaceCore {
+    /// Supplies the verified installation and trusted runtime for a bound space.
+    fn effects(&mut self) -> Option<(&mut ExecSpaceCore, &Registry, &tokio::runtime::Handle)> {
+        None
+    }
+
     /// Applies an owner event in the space writer's queue.
     fn designate(
         &mut self,
@@ -182,7 +196,7 @@ pub trait SpaceCore {
 pub(super) fn run<C: SpaceCore + 'static>(
     config: SpaceConfig,
     mut core: C,
-    queue: &Queue,
+    queue: &Arc<Queue>,
     ready: SyncSender<HostResult<PathBuf>>,
 ) -> HostResult<()> {
     let mut running = match Running::open(&config, &mut core, queue, None) {
@@ -195,17 +209,20 @@ pub(super) fn run<C: SpaceCore + 'static>(
         }
     };
     ready
-        .send(Ok(running.store.path().to_owned()))
+        .send(Ok(running.store().path().to_owned()))
         .map_err(|_| "Startup receiver closed")?;
     let mut worlds = crate::exec_core::Worlds::default();
     let result = (|| {
+        if matches!(running.writer, Writer::Bound(_)) {
+            return running.run_effects(queue, &mut core, &mut worlds);
+        }
         while running.process(queue, &mut core, &mut worlds, queue.next())? {}
         Ok(())
     })();
-    running.release(&mut core, &mut worlds);
+    let release = running.release(&mut core, &mut worlds);
     queue.stop();
     drop(core);
-    result.and(running.park(queue))
+    result.and(release).and(running.park(queue))
 }
 
 impl Queue {
@@ -216,13 +233,86 @@ impl Queue {
     }
 }
 
+/// Connector channels share the browser queue's condition variable. Taking
+/// its lock pairs the notification with the last check before the worker sleeps.
+struct ConnectorWake {
+    queue: Weak<Queue>,
+    ready: AtomicBool,
+}
+
+impl Wake for ConnectorWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if let Some(queue) = self.queue.upgrade() {
+            let _state = queue.state.lock().expect("queue lock");
+            self.ready.store(true, Ordering::Release);
+            queue.wake.notify_one();
+        }
+    }
+}
+
+impl ConnectorWake {
+    /// Waits for a browser turn, connector frame or the earliest request expiry.
+    fn next(
+        &self,
+        queue: &Queue,
+        deadline: Option<i64>,
+        defer_refill: bool,
+    ) -> HostResult<Option<(Turn, bool)>> {
+        let mut state = queue.state.lock().expect("queue lock");
+        loop {
+            if let Some((turn, reserve)) = queue.take(&mut state)
+                && !(defer_refill && matches!(turn, Turn::ReserveIngress))
+            {
+                return Ok(Some((turn, reserve && !defer_refill)));
+            }
+            if self.ready.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            state = if let Some(due) = deadline {
+                let delay = due.saturating_sub(i64::try_from(UNIX_EPOCH.elapsed()?.as_millis())?);
+                if delay <= 0 {
+                    return Ok(None);
+                }
+                queue
+                    .wake
+                    .wait_timeout(state, Duration::from_millis(delay as u64))
+                    .expect("queue lock")
+                    .0
+            } else {
+                queue.wake.wait(state).expect("queue lock")
+            };
+        }
+    }
+}
+
+/// The dispatcher owns the only writable connection in a bound space.
+enum Writer {
+    Direct {
+        store: Box<Store>,
+        ingress: IngressReservations<'static>,
+    },
+    Bound(Box<Effects>),
+}
+
+impl Writer {
+    fn store_mut(&mut self) -> HostResult<&mut Store> {
+        match self {
+            Self::Direct { store, .. } => Ok(store),
+            Self::Bound(effects) => Ok(effects.dispatcher()?.store_mut()),
+        }
+    }
+}
+
 /// Durable writer and subscription state that can move between pool workers.
 pub(crate) struct Running {
-    store: Store,
+    writer: Writer,
     labels: LabelStore,
     sequencing: SequencerState,
-    ingress: IngressReservations<'static>,
-    subscribed: HashMap<SessionId, (ActingSession, HashSet<u32>)>,
+    subscribed: Subscriptions,
 }
 
 impl Running {
@@ -272,17 +362,79 @@ impl Running {
             lookups: 0,
         });
 
+        let writer = match core.effects() {
+            Some((_, registry, _)) => Writer::Bound(Box::new(Effects::open(store, registry)?)),
+            None => Writer::Direct {
+                store: Box::new(store),
+                ingress,
+            },
+        };
         Ok(Self {
-            store,
+            writer,
             labels,
             sequencing,
-            ingress,
-            subscribed: HashMap::new(),
+            subscribed: Subscriptions::default(),
         })
     }
 
     pub(crate) fn store(&self) -> &Store {
-        &self.store
+        match &self.writer {
+            Writer::Direct { store, .. } => store,
+            Writer::Bound(effects) => effects.store(),
+        }
+    }
+
+    /// Drives recovery on wake and interleaves connector progress with browser
+    /// turns. The network tasks only hold channels and the queue waker.
+    fn run_effects(
+        &mut self,
+        queue: &Arc<Queue>,
+        core: &mut (impl SpaceCore + 'static),
+        worlds: &mut crate::exec_core::Worlds,
+    ) -> HostResult<()> {
+        let signal = Arc::new(ConnectorWake {
+            queue: Arc::downgrade(queue),
+            ready: AtomicBool::new(false),
+        });
+        let wake = Waker::from(signal.clone());
+        let mut defer_refill = false;
+        loop {
+            signal.ready.store(false, Ordering::Release);
+            let Writer::Bound(effects) = &mut self.writer else {
+                unreachable!()
+            };
+            let (exec, registry, runtime) = core.effects().ok_or("Missing effect bindings")?;
+            let _runtime = runtime.enter();
+            let mut deliveries =
+                if std::mem::take(&mut self.subscribed.demand_changed) || effects.deferred_demand {
+                    effects.activate(exec, registry, &mut self.sequencing)?
+                } else {
+                    vec![]
+                };
+            let (response, deadline) =
+                effects.drive(exec, registry, &mut self.sequencing, &wake)?;
+            deliveries.extend(response);
+            if !deliveries.is_empty() {
+                // A settlement can intern a new response label. Subsequent
+                // browser projections must see the same dictionary and rows.
+                self.labels = LabelStore::open(effects.store())?;
+                *worlds = Default::default();
+                for delivery in deliveries {
+                    self.subscribed.deliver(queue, delivery, vec![], &[])?;
+                }
+            }
+            if defer_refill {
+                defer_refill = !effects.can_reserve(registry)?;
+            }
+            if let Some((turn, reserve)) = signal.next(queue, deadline, defer_refill)? {
+                if reserve {
+                    defer_refill = !effects.can_reserve(registry)?;
+                }
+                if !self.process(queue, core, worlds, (turn, reserve && !defer_refill))? {
+                    return Ok(());
+                }
+            }
+        }
     }
 
     /// Runs the queue prefix selected by the space worker.
@@ -312,14 +464,16 @@ impl Running {
         (turn, reserve): (Turn, bool),
     ) -> HostResult<bool> {
         let Self {
-            store,
+            writer,
             labels,
             sequencing,
-            ingress,
             subscribed,
         } = self;
         if reserve {
-            let block = ingress.take_block(store)?;
+            let block = match writer {
+                Writer::Direct { store, ingress } => ingress.take_block(store)?,
+                Writer::Bound(effects) => effects.reserve()?,
+            };
             queue
                 .state
                 .lock()
@@ -331,6 +485,7 @@ impl Running {
                 .supply_ingress(block);
         }
 
+        let store = writer.store_mut()?;
         // Reuse the normal durable subscribe path. A source-change turn
         // can also carry a real refresh, which must still run below.
         let replacement = if let Turn::SourceChanged(id) = &turn {
@@ -366,7 +521,7 @@ impl Running {
             if replacement.is_some() {
                 request.session.unsubscribed(message.sub_id);
                 let actor = request.session.acting;
-                if let Some((_, active)) = subscribed.get_mut(&actor.id) {
+                if let Some((_, active)) = subscribed.sessions.get_mut(&actor.id) {
                     active.remove(&message.sub_id);
                 }
                 core.unsubscribe(
@@ -418,7 +573,7 @@ impl Running {
                     },
                 );
                 if committed {
-                    for id in subscribed.keys() {
+                    for id in subscribed.sessions.keys() {
                         queue.source_changed(*id);
                     }
                 }
@@ -443,7 +598,7 @@ impl Running {
                 if let Some(request) = replacement {
                     worker.view(queue, request, true)?;
                 }
-                if worker.subscribed.contains_key(&id) {
+                if worker.subscribed.sessions.contains_key(&id) {
                     let delivery = worker.core.source_changed(
                         CoreRead {
                             worlds: worker.worlds,
@@ -452,7 +607,7 @@ impl Running {
                         },
                         id,
                     )?;
-                    worker.deliver(queue, delivery, vec![], &[])?;
+                    worker.subscribed.deliver(queue, delivery, vec![], &[])?;
                 }
             }
             Turn::Closed(closed) => {
@@ -475,20 +630,25 @@ impl Running {
         &mut self,
         core: &mut (impl SpaceCore + 'static),
         worlds: &mut crate::exec_core::Worlds,
-    ) {
+    ) -> HostResult<()> {
         Worker {
             core,
             worlds,
-            sequencer: &mut Sequencer::resume(&mut self.store, &mut self.sequencing),
+            sequencer: &mut Sequencer::resume(self.writer.store_mut()?, &mut self.sequencing),
             labels: &mut self.labels,
             subscribed: &mut self.subscribed,
         }
         .release_all();
+        Ok(())
     }
 
     pub(crate) fn park(self, queue: &Queue) -> HostResult<()> {
         queue.state.lock().unwrap().admission.take();
-        Ok(self.store.park()?)
+        let store = match self.writer {
+            Writer::Direct { store, .. } => *store,
+            Writer::Bound(effects) => effects.into_store()?,
+        };
+        Ok(store.park()?)
     }
 }
 
@@ -497,7 +657,7 @@ struct Worker<'a, 'store, C> {
     worlds: &'a mut crate::exec_core::Worlds,
     sequencer: &'a mut Sequencer<'store>,
     labels: &'a mut LabelStore,
-    subscribed: &'a mut HashMap<SessionId, (ActingSession, HashSet<u32>)>,
+    subscribed: &'a mut Subscriptions,
 }
 
 impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
@@ -522,6 +682,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                 let (sub_id, request_id) = (message.sub_id, message.request_id);
                 let (_, active) = self
                     .subscribed
+                    .sessions
                     .entry(acting.id)
                     .or_insert_with(|| (acting, HashSet::new()));
                 if message.space != queue.id {
@@ -540,6 +701,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                     match self.core.subscribe(read, acting, message.clone())? {
                         ViewReply::Delivery(mut first) => {
                             active.insert(sub_id);
+                            self.subscribed.demand_changed = true;
                             first.sub_id = sub_id;
                             first.request_id = request_id;
                             let frame = self.resume(acting, &message, &first, replacement);
@@ -577,7 +739,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
             }
             ClientMessage::Window(message) => {
                 let (sub_id, request_id) = (message.sub_id, message.request_id);
-                if !self.is_subscribed(acting.id, sub_id) {
+                if !self.subscribed.is_subscribed(acting.id, sub_id) {
                     refusal(sub_id, request_id, Refusal::Refused)
                 } else {
                     let read = CoreRead {
@@ -595,6 +757,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                             delta.sub_id = sub_id;
                             delta.request_id = Some(request_id);
                             session.window(message);
+                            self.subscribed.demand_changed = true;
                             ServerMessage::Frame(FrameMessage {
                                 dictionaries: delivery.dictionaries,
                                 deltas: delivery.deltas,
@@ -606,7 +769,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                 }
             }
             ClientMessage::Unsubscribe(message) => {
-                if let Some((_, active)) = self.subscribed.get_mut(&acting.id)
+                if let Some((_, active)) = self.subscribed.sessions.get_mut(&acting.id)
                     && active.remove(&message.sub_id)
                 {
                     session.unsubscribed(message.sub_id);
@@ -677,14 +840,8 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
         Some(frame)
     }
 
-    fn is_subscribed(&self, id: SessionId, sub_id: u32) -> bool {
-        self.subscribed
-            .get(&id)
-            .is_some_and(|(_, active)| active.contains(&sub_id))
-    }
-
     fn release(&mut self, id: SessionId) {
-        if let Some((acting, active)) = self.subscribed.remove(&id) {
+        if let Some((acting, active)) = self.subscribed.sessions.remove(&id) {
             for sub_id in active {
                 self.core.unsubscribe(
                     CoreRead {
@@ -700,7 +857,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
     }
 
     fn release_all(&mut self) {
-        while let Some(id) = self.subscribed.keys().next().copied() {
+        while let Some(id) = self.subscribed.sessions.keys().next().copied() {
             self.release(id);
         }
     }
@@ -738,9 +895,25 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
         {
             return Err("The core returned invalid durable outcomes".into());
         }
-        self.deliver(queue, delivery, sessions, &admitted)
+        self.subscribed
+            .deliver(queue, delivery, sessions, &admitted)
+    }
+}
+
+#[derive(Default)]
+struct Subscriptions {
+    sessions: HashMap<SessionId, (ActingSession, HashSet<u32>)>,
+    demand_changed: bool,
+}
+
+impl Subscriptions {
+    fn is_subscribed(&self, id: SessionId, sub_id: u32) -> bool {
+        self.sessions
+            .get(&id)
+            .is_some_and(|(_, active)| active.contains(&sub_id))
     }
 
+    /// Publishes checked deltas and completes only the submitted client events.
     fn deliver(
         &self,
         queue: &Queue,

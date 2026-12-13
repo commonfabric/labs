@@ -9,6 +9,7 @@ use std::{
 
 use commonfabric_core_exec::{
     client::BrowserSession,
+    outbox::{State, can_resume},
     roles::{Role, SpaceRoles, role},
     rules::{Rule, Trigger},
 };
@@ -485,9 +486,16 @@ pub struct EffectWriter {
     id: SpaceId,
     core: ExecSpaceCore,
     registry: Registry,
-    dispatcher: Option<OutboxDispatcher>,
     sequencing: SequencerState,
+    effects: Effects,
+}
+
+/// Owns the store while a space has connector bindings. Demand and browser
+/// ingress blocks both advance the dispatcher's restore journal.
+pub(crate) struct Effects {
+    dispatcher: Option<OutboxDispatcher>,
     admission: ReadAdmission,
+    pub(crate) deferred_demand: bool,
 }
 
 pub(crate) fn ingress(
@@ -510,52 +518,17 @@ impl EffectWriter {
         limits: BatchLimits,
     ) -> HostResult<Self> {
         core.open(&mut store)?;
-        let sequencing = SequencerState::open(&mut store, limits)?;
-        let block = ingress(&mut store)?;
-        let admission = ReadAdmission::open(&store, AdmissionConfig::default(), block)?;
-        let dispatcher = OutboxDispatcher::open(store, registry.specs().clone())?;
-        let mut writer = Self {
+        let mut sequencing = SequencerState::open(&mut store, limits)?;
+        let mut effects = Effects::open(store, &registry)?;
+        let now = effects.now(&mut sequencing)?;
+        effects.dispatcher()?.start_ready(&registry, now)?;
+        Ok(Self {
             id,
             core,
             registry,
-            dispatcher: Some(dispatcher),
+            effects,
             sequencing,
-            admission,
-        };
-        writer.dispatch_ready()?;
-        Ok(writer)
-    }
-
-    pub(crate) async fn recover(
-        config: &SpaceConfig,
-        core: ExecSpaceCore,
-        registry: Registry,
-    ) -> HostResult<(ExecSpaceCore, Registry)> {
-        if !config.database.try_exists()? {
-            return Ok((core, registry));
-        }
-        let store = Store::open(&config.database)?;
-        let mut writer = Self::open(
-            config.id.as_slice().try_into()?,
-            store,
-            core,
-            registry,
-            BatchLimits {
-                max_events: 1,
-                max_bytes: config
-                    .limits
-                    .max_sequencer_bytes
-                    .min(config.limits.max_batch_bytes),
-            },
-        )?;
-        while writer.next_delivery().await?.is_some() {}
-        drop(writer.admission);
-        writer
-            .dispatcher
-            .ok_or("Closed effect writer")?
-            .into_store()
-            .park()?;
-        Ok((writer.core, writer.registry))
+        })
     }
 
     /// Waits for connector data or the first durable deadline, whichever
@@ -569,14 +542,16 @@ impl EffectWriter {
                 return Poll::Ready(Ok(delivery));
             }
             let Some(deadline) = deadline else {
-                let dispatcher = self.dispatcher.as_ref().ok_or("Closed effect writer")?;
+                let dispatcher = self.effects.dispatcher()?;
                 if dispatcher.outbox().ready()?.is_empty() {
                     return Poll::Ready(Ok(None));
                 }
                 return Poll::Pending;
             };
             if timer.as_ref().is_none_or(|(due, _)| *due != deadline) {
-                let delay = deadline.saturating_sub(self.now()?).max(0) as u64;
+                let delay = deadline
+                    .saturating_sub(self.effects.now(&mut self.sequencing)?)
+                    .max(0) as u64;
                 timer = Some((
                     deadline,
                     Box::pin(tokio::time::sleep(Duration::from_millis(delay))),
@@ -593,46 +568,6 @@ impl EffectWriter {
         .await
     }
 
-    fn dispatch_ready(&mut self) -> HostResult<()> {
-        let now = self.now()?;
-        self.dispatcher
-            .as_mut()
-            .ok_or("Closed effect writer")?
-            .start_ready(&self.registry, now)
-    }
-
-    fn now(&mut self) -> HostResult<i64> {
-        let dispatcher = self.dispatcher.as_mut().ok_or("Closed effect writer")?;
-        let seq = Sequencer::resume(dispatcher.store_mut(), &mut self.sequencing);
-        Ok(seq
-            .coarse_time_ms()
-            .max(i64::try_from(std::time::UNIX_EPOCH.elapsed()?.as_secs())?.saturating_mul(1000)))
-    }
-
-    fn admit(
-        &mut self,
-        actor: PrincipalId,
-        target: EventTarget,
-        key: Vec<u8>,
-        created: i64,
-        now: i64,
-    ) -> HostResult<Admission> {
-        if self.admission.needs_ingress() {
-            // An internal response can reserve a block between browser
-            // blocks. Both allocators must resume at the same journal head.
-            let dispatcher = self.dispatcher.take().ok_or("Closed effect writer")?;
-            let (dispatcher, block) = dispatcher.reserve_browser_block()?;
-            self.dispatcher = Some(dispatcher);
-            self.admission.supply_ingress(block);
-        }
-        self.admission.clear_completed_retries();
-        let decision = self
-            .admission
-            .admit(actor, target, Some(key), created, now)?
-            .ok_or("Missing ingress")?;
-        Ok(decision)
-    }
-
     /// Registers demand only after the browser release check succeeds.
     pub fn subscribe(
         &mut self,
@@ -642,11 +577,7 @@ impl EffectWriter {
         if request.space != self.id {
             return Err("Wrong subscription space".into());
         }
-        let store = self
-            .dispatcher
-            .as_mut()
-            .ok_or("Closed effect writer")?
-            .store_mut();
+        let store = self.effects.dispatcher()?.store_mut();
         let mut labels = LabelStore::open(store)?;
         self.core.prepare_view(store, &labels, actor, &request)?;
         let seq = Sequencer::resume(store, &mut self.sequencing);
@@ -661,45 +592,17 @@ impl EffectWriter {
         )?;
         let mut deliveries = vec![];
         if matches!(reply, ViewReply::Delivery(_)) {
-            deliveries = self.activate()?;
+            deliveries =
+                self.effects
+                    .activate(&mut self.core, &self.registry, &mut self.sequencing)?;
             if !deliveries.is_empty() {
-                self.dispatch_ready()?;
+                let now = self.effects.now(&mut self.sequencing)?;
+                self.effects
+                    .dispatcher()?
+                    .start_ready(&self.registry, now)?;
             }
         }
         Ok((reply, deliveries))
-    }
-
-    /// Activates each subscribed, sponsored rule once per installed plan.
-    fn activate(&mut self) -> HostResult<Vec<BatchDelivery>> {
-        let mut deliveries = vec![];
-        for (hash, id) in self.core.demanded_effects(&self.registry) {
-            let (installer, target) = self.core.demand_target(&self.registry, hash, id)?;
-            let mut key = b"rule\0demand".to_vec();
-            key.extend(hash.0);
-            key.extend(id.0.to_be_bytes());
-            let now = self.now()?;
-            let Admission::New(entry) = self.admit(installer, target, key, now, now)? else {
-                continue;
-            };
-            let store = self
-                .dispatcher
-                .as_mut()
-                .ok_or("Closed effect writer")?
-                .store_mut();
-            let mut labels = LabelStore::open(store)?;
-            let mut seq = Sequencer::resume(store, &mut self.sequencing);
-            let resources = SpaceResources {
-                sequencer: &mut seq,
-                labels: &mut labels,
-                worlds: &mut Default::default(),
-                admission_work: Default::default(),
-            };
-            let delivery =
-                self.core
-                    .activate_demand(resources, &self.registry, hash, id, entry, now)?;
-            deliveries.push(delivery);
-        }
-        Ok(deliveries)
     }
 
     /// Returns the first settled delivery. A pending connector releases the
@@ -708,12 +611,142 @@ impl EffectWriter {
         &mut self,
         wake: &std::task::Waker,
     ) -> HostResult<(Option<BatchDelivery>, Option<i64>)> {
-        let now = self.now()?;
-        let dispatcher = self.dispatcher.as_mut().ok_or("Closed effect writer")?;
-        let deadline = dispatcher.drive(&self.registry, now, wake)?;
-        let delivery =
-            self.core
-                .receive_effect(dispatcher, &self.registry, &mut self.sequencing, now)?;
+        self.effects
+            .drive(&mut self.core, &self.registry, &mut self.sequencing, wake)
+    }
+}
+
+impl Effects {
+    pub(crate) fn open(mut store: Store, registry: &Registry) -> HostResult<Self> {
+        let block = ingress(&mut store)?;
+        let admission = ReadAdmission::open(&store, AdmissionConfig::default(), block)?;
+        let dispatcher = OutboxDispatcher::open(store, registry.specs().clone())?;
+        Ok(Self {
+            dispatcher: Some(dispatcher),
+            deferred_demand: false,
+            admission,
+        })
+    }
+
+    pub(crate) fn dispatcher(&mut self) -> HostResult<&mut OutboxDispatcher> {
+        self.dispatcher
+            .as_mut()
+            .ok_or_else(|| "Closed effect writer".into())
+    }
+
+    pub(crate) fn store(&self) -> &Store {
+        self.dispatcher
+            .as_ref()
+            .expect("open effect writer")
+            .outbox()
+            .store()
+    }
+
+    pub(crate) fn into_store(self) -> HostResult<Store> {
+        Ok(self.dispatcher.ok_or("Closed effect writer")?.into_store())
+    }
+
+    /// Refilling a block reopens the dispatcher. Recovery would fence a
+    /// live non-idempotent attempt as interrupted, so wait for its reply.
+    pub(crate) fn can_reserve(&mut self, registry: &Registry) -> HostResult<bool> {
+        let outbox = self.dispatcher()?.outbox();
+        for id in outbox.ready()? {
+            if let Some(request) = outbox.request(id)?
+                && request.state == State::Reserved
+                && !can_resume(&request, registry.specs())
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Resumes response allocation beyond the newly reserved block.
+    pub(crate) fn reserve(&mut self) -> HostResult<commonfabric_core_store::events::IngressBlock> {
+        let dispatcher = self.dispatcher.take().ok_or("Closed effect writer")?;
+        let (dispatcher, block) = dispatcher.reserve_browser_block()?;
+        self.dispatcher = Some(dispatcher);
+        Ok(block)
+    }
+
+    fn now(&mut self, sequencing: &mut SequencerState) -> HostResult<i64> {
+        let seq = Sequencer::resume(self.dispatcher()?.store_mut(), sequencing);
+        Ok(seq
+            .coarse_time_ms()
+            .max(i64::try_from(std::time::UNIX_EPOCH.elapsed()?.as_secs())?.saturating_mul(1000)))
+    }
+
+    fn admit(
+        &mut self,
+        actor: PrincipalId,
+        target: EventTarget,
+        key: Vec<u8>,
+        created: i64,
+        now: i64,
+    ) -> HostResult<Admission> {
+        if self.admission.needs_ingress() {
+            let block = self.reserve()?;
+            self.admission.supply_ingress(block);
+        }
+        self.admission.clear_completed_retries();
+        let decision = self
+            .admission
+            .admit(actor, target, Some(key), created, now)?
+            .ok_or("Missing ingress")?;
+        Ok(decision)
+    }
+
+    /// Activates each subscribed, sponsored rule once per installed plan.
+    pub(crate) fn activate(
+        &mut self,
+        core: &mut ExecSpaceCore,
+        registry: &Registry,
+        sequencing: &mut SequencerState,
+    ) -> HostResult<Vec<BatchDelivery>> {
+        let mut deliveries = vec![];
+        self.deferred_demand = false;
+        for (hash, id) in core.demanded_effects(registry) {
+            if self.admission.needs_ingress() && !self.can_reserve(registry)? {
+                self.deferred_demand = true;
+                break;
+            }
+            let (installer, target) = core.demand_target(registry, hash, id)?;
+            let mut key = b"rule\0demand".to_vec();
+            key.extend(hash.0);
+            key.extend(id.0.to_be_bytes());
+            let now = self.now(sequencing)?;
+            let Admission::New(entry) = self.admit(installer, target, key, now, now)? else {
+                continue;
+            };
+            let store = self.dispatcher()?.store_mut();
+            let mut labels = LabelStore::open(store)?;
+            let mut seq = Sequencer::resume(store, sequencing);
+            let resources = SpaceResources {
+                sequencer: &mut seq,
+                labels: &mut labels,
+                worlds: &mut Default::default(),
+                admission_work: Default::default(),
+            };
+            let delivery = core.activate_demand(resources, registry, hash, id, entry, now)?;
+            deliveries.push(delivery);
+        }
+        Ok(deliveries)
+    }
+
+    /// Advances one response at a time so queued browser work can interleave.
+    pub(crate) fn drive(
+        &mut self,
+        core: &mut ExecSpaceCore,
+        registry: &Registry,
+        sequencing: &mut SequencerState,
+        wake: &std::task::Waker,
+    ) -> HostResult<(Option<BatchDelivery>, Option<i64>)> {
+        let now = self.now(sequencing)?;
+        let dispatcher = self.dispatcher()?;
+        // Expiry uses wall time even between coarse sequencer ticks.
+        let wall = i64::try_from(std::time::UNIX_EPOCH.elapsed()?.as_millis())?;
+        let deadline = dispatcher.drive(registry, now.max(wall), wake)?;
+        let delivery = core.receive_effect(dispatcher, registry, sequencing, now)?;
         if delivery.is_some() {
             wake.wake_by_ref();
         }

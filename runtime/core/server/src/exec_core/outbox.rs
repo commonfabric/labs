@@ -411,9 +411,7 @@ impl ExecSpaceCore {
         self.bindings.release(resources, events, report)
     }
 
-    /// Drains interrupted attempts before opening stock WebSocket admission.
-    /// New events each get a checked batch. Their entries remain pending
-    /// until the next handoff to the effect writer.
+    /// Starts one stock queue for browser events, demand and connector replies.
     pub async fn start_effect_admission(
         self,
         mut config: crate::queue::SpaceConfig,
@@ -421,9 +419,15 @@ impl ExecSpaceCore {
     ) -> HostResult<crate::queue::Space> {
         config.limits.validate()?;
         config.limits.max_batch_events = 1;
-        let (core, registry) =
-            crate::runtime::EffectWriter::recover(&config, self, registry).await?;
-        crate::queue::Space::start(config, BoundCore { core, registry })
+        let runtime = tokio::runtime::Handle::try_current()?;
+        crate::queue::Space::start(
+            config,
+            BoundCore {
+                core: self,
+                registry,
+                runtime,
+            },
+        )
     }
 
     /// Selects sponsored rules only from views whose first release succeeded.
@@ -640,9 +644,14 @@ impl ExecSpaceCore {
 struct BoundCore {
     core: ExecSpaceCore,
     registry: Registry,
+    runtime: tokio::runtime::Handle,
 }
 
 impl SpaceCore for BoundCore {
+    fn effects(&mut self) -> Option<(&mut ExecSpaceCore, &Registry, &tokio::runtime::Handle)> {
+        Some((&mut self.core, &self.registry, &self.runtime))
+    }
+
     fn open(&mut self, store: &mut Store) -> HostResult<()> {
         self.core.open(store)
     }
