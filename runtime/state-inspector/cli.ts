@@ -59,7 +59,7 @@ const BOOLEAN_FLAGS = new Set(["json", "doc", "full-depth", "help"]);
 const FLAGS_ALLOWING_EMPTY_VALUES = new Set(["branch", "path", "scope"]);
 
 const COMMAND_FLAGS = {
-  summary: new Set(["json", "address"]),
+  summary: new Set(["json", "address", "server-did", "publication-source"]),
   commits: new Set(["session", "limit", "json"]),
   hot: new Set(["limit", "branch", "json"]),
   history: new Set(["scope", "branch", "limit", "json"]),
@@ -260,7 +260,7 @@ function out(
 const USAGE = `cf state-inspector (prototype)
 
 single-space:
-  summary  <db> [--address <cf-space-address>]
+  summary  <db> [--address <cf-space-address>] [--server-did <did>] [--publication-source <db>]
   commits  <db> [--session <prefix>] [--limit <n>] [--json]
   hot      <db> [--limit <n>] [--branch <b>] [--json]
   history  <db> <entity-id> [--scope <s>] [--branch <b>] [--limit <n>] [--json]
@@ -521,11 +521,18 @@ export function main(argv: string[], output: CliOutput): number {
     }
     output.log(
       formatInspection(
-        inspectCompiledRowSpace(dbPath, str(flags.address)),
+        inspectCompiledRowSpace(dbPath, str(flags.address), undefined, {
+          serverDid: str(flags["server-did"]),
+          publicationSource: str(flags["publication-source"]),
+        }),
         json,
       ),
     );
     return 0;
+  }
+  if (flags["server-did"] || flags["publication-source"]) {
+    output.error("Follow verification requires a compiled-row backup");
+    return 1;
   }
   if (flags.address) {
     output.error("--address requires a compiled-row backup");

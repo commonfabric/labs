@@ -129,6 +129,23 @@ boundaries.
 From the repository root, run the replay and UTF-16 mutant check with
 `bash runtime/core/tests/two_builds/run.sh`.
 
+## Material exchange
+
+The native `tooling` feature exposes `material` for authenticated servers. The
+TypeScript mirror lives in `row-client/src/protocol/material.ts`. Both use the
+tagged CRAB envelope and skip unknown tags.
+
+Kind 31 requests one published plan, lock or bundle. Tags 1 through 6 carry a
+nonzero request ID (u32), generation (u64), source space digest, lineage,
+SHA-256 digest of the requested bytes and viewer proof. Each digest and the
+lineage occupy 32 bytes. Public reads use an empty proof.
+
+Kind 32 echoes the request ID and generation in tags 1 and 2. Tag 3 is a single
+byte. A zero denotes a refusal with an empty tag 4. A one denotes success with
+the material in tag 4, which can itself be empty. Use
+`MaterialRequest::decode_response` or `decodeMaterialResponse` to check
+correlation and the digest before using the bytes.
+
 ## Browser exports
 
 The [browser wire contract](browser-wire.md) describes session deliveries,

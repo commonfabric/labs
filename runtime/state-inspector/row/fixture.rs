@@ -23,6 +23,8 @@ use commonfabric_core_store::{
     sequencer::*,
 };
 
+mod follow_fixture;
+
 struct Crypto;
 
 impl SessionCrypto for Crypto {
@@ -41,6 +43,9 @@ impl SessionCrypto for Crypto {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let file = std::env::args().nth(1).unwrap();
+    if std::env::args().nth(2).as_deref() == Some("--follow") {
+        return follow_fixture::create(&file);
+    }
     let owner = PrincipalId([1; 32]);
     let space = [9; 32];
     let mut store = SpaceInstance::create(

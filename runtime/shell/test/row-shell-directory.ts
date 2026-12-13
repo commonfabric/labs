@@ -9,7 +9,6 @@ import {
   decodeSpaceMessage,
   encodeMessage,
   encodeSpaceMessage,
-  genesisSigningBytes,
   inviteArguments,
   spaceReviewEvidence,
   spaceReviewSigningBytes,
@@ -17,14 +16,22 @@ import {
 } from "@commonfabric/row-client/protocol";
 
 import { receive } from "../../row-client/conformance/matrix.ts";
-import { withShellDirectory as withServer } from "../../row-client/integration/browser.ts";
+import { withServer } from "../../row-client/integration/browser.ts";
+import {
+  createSpace,
+  instantiate,
+} from "../../row-client/integration/directory.ts";
+import { RowDriver } from "../../row-client/src/driver/mod.ts";
 import { buildFixture } from "../../row-client/scripts/native-fixture.ts";
 import {
   assetPath,
   buildManifest,
 } from "../../row-client/src/boot/manifest.ts";
 import { authenticateSocket } from "../../row-client/src/host/transport.ts";
-import { parseDid, SigningKey } from "../../row-client/src/identity/mod.ts";
+import {
+  didFromDigest,
+  SigningKey,
+} from "../../row-client/src/identity/mod.ts";
 import { connect, type Deployment, receipt } from "./row-shell-wire.ts";
 
 /** Publishes a minimal replacement inventory for native signing and client verification. */
@@ -56,12 +63,14 @@ export async function publishFiles(
   return manifest;
 }
 
-/** Installs the conformance root and enables the stock server's delegation provider. */
+type Installed = Deployment & { space: string; instance: string };
+
+/** Installs the conformance root on a stopped directory and instantiates it as owner. */
 export async function withDirectory(
   owner: SigningKey,
-  guest: string,
+  _guest: string,
   run: (
-    deployment: Deployment,
+    deployment: Installed,
     manifest: ReturnType<typeof buildManifest>,
     assets: string,
   ) => Promise<void | { space: string; visit: () => Promise<void> }>,
@@ -78,111 +87,80 @@ export async function withDirectory(
         new URL("../../core/server/tests/driver.rs", import.meta.url),
       ),
     );
-    const installed = await new Deno.Command(fixture, { cwd: dir }).output();
-    expect(installed.success).toBe(true);
     const seed = crypto.getRandomValues(new Uint8Array(32));
     const identity = new SigningKey(seed).did;
-    const peer = new SigningKey().did;
+
     const manifest = await install(dir + "/public", identity);
     await Deno.writeFile(dir + "/seed", seed, { mode: 0o600 });
-    await Deno.writeFile(
-      dir + "/pair",
-      crypto.getRandomValues(new Uint8Array(32)),
-      { mode: 0o600 },
-    );
-    await Deno.writeTextFile(dir + "/revocations", "[]");
     await Deno.writeTextFile(
       dir + "/creation.json",
       JSON.stringify({
         creators: { [owner.did]: 1 },
-        plans: ["root.plan"],
         invitation_lifetime_ms: 120000,
         invitation_by_secret: true,
       }),
     );
     const config = {
       server: identity,
-      principals: [...new Set([owner.did, guest])],
       static_dir: dir + "/public",
-      known_peers: { [peer]: "127.0.0.1:0" },
-      peer_secrets: { [peer]: dir + "/pair" },
-      peer_homes: [{
-        issuer: guest,
-        peer,
-        generation: 0,
-        journal: dir + "/revocations",
-      }],
+      data_dir: dir,
     };
     const path = dir + "/server.json";
     const args = ["--compile-mode", "in-process", path];
     const env = { CF_ROW_SIGNING_SEED_FILE: dir + "/seed" };
-    await Deno.writeTextFile(
-      path,
-      JSON.stringify({
-        ...config,
-        listen: "127.0.0.1:0",
-        spaces: [],
-        plans_dir: dir,
-      }),
-    );
-    let next:
-      | { space: string; listen: string; visit: () => Promise<void> }
-      | undefined;
-    await withServer(server, args, async (host) => {
+    const start = async (
+      visit: (url: string) => Promise<void>,
+      listen = "127.0.0.1:0",
+    ) => {
+      await Deno.writeTextFile(path, JSON.stringify({ ...config, listen }));
+      await withServer(server, args, (host) => visit("http://" + host), env);
+    };
+    const lineage = "01".repeat(32);
+    let target: Awaited<ReturnType<typeof createSpace>> | undefined;
+    await start(async (url) => {
+      target = await createSpace(url, identity, owner, lineage);
+    });
+    if (!target) throw new Error("Missing test space");
+    const db = dir + "/spaces/data/" + target.space + "/space.sqlite";
+    const installed = await new Deno.Command(fixture, {
+      cwd: dir,
+      args: [db],
+      stderr: "inherit",
+    }).output();
+    expect(installed.success).toBe(true);
+    let next: { listen: string; visit: () => Promise<void> } | undefined;
+    const { space, instance } = target;
+    await start(async (url) => {
+      const driver = await RowDriver.connectDirectory(
+        url,
+        owner,
+        identity,
+        space,
+      );
+      try {
+        await instantiate(driver, lineage);
+      } finally {
+        await driver.close();
+      }
       const result = await run(
-        { url: "http://" + host, identity },
+        { url, identity, space, instance },
         manifest,
         config.static_dir,
       );
-      if (result) next = { ...result, listen: host };
-    }, env);
-    // The directory releases projected rows. The single-space server
-    // supplies engine frames with executable dictionaries for the same store.
-    if (next) {
-      const { listen, space, visit } = next;
-      await Deno.writeTextFile(
-        path,
-        JSON.stringify({
-          ...config,
-          listen,
-          space,
-          database: dir + "/spaces/data/" + space + "/space.sqlite",
-          plans: [dir + "/root.plan"],
-        }),
-      );
-      await withServer(server, args, visit, env);
-    }
+      if (result) next = { ...result, listen: new URL(url).host };
+    });
+    if (next) await start(next.visit, next.listen);
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
 }
 
 /** Issues a single-use writer invitation for a fresh space. */
-export async function invite(deployment: Deployment, key: SigningKey) {
+export async function invite(deployment: Installed, key: SigningKey) {
   await using owner = await connect(deployment);
   const { socket } = owner;
   await authenticateSocket(socket, { key, identity: deployment.identity });
-  const signer = new SigningKey();
-  const space = parseDid(signer.did)!.toHex();
-  const genesis = {
-    space,
-    firstOwner: parseDid(key.did)!.toHex(),
-    root: "01".repeat(32),
-    createdAtMs: BigInt(Date.now()),
-  };
-  socket.send(encodeSpaceMessage({
-    kind: "create",
-    requestId: 1,
-    genesis: {
-      ...genesis,
-      signature: signer.sign(genesisSigningBytes(genesis)).toHex(),
-    },
-  }));
-  const reply = decodeSpaceMessage(await receive(socket));
-  if (reply.kind !== "created" || reply.result.kind !== "created") {
-    throw new Error("Space creation refused");
-  }
-  const instance = reply.result.spaceInstance;
+  const { space, instance } = deployment;
   const verbId = spaceVerbs.invite;
   socket.send(
     encodeSpaceMessage({ kind: "review", space, verbId, requestId: 2 }),
@@ -224,7 +202,8 @@ export async function invite(deployment: Deployment, key: SigningKey) {
     kind: "committed",
     clientEventId,
   });
-  const address = "cf://" + new URL(deployment.url).host + "/" + signer.did +
+  const address = "cf://" + new URL(deployment.url).host + "/" +
+    didFromDigest(Uint8Array.fromHex(space)) +
     "/~space";
   const url = new URL("/row/join", deployment.url);
   url.searchParams.set("address", address);

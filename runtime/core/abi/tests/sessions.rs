@@ -96,3 +96,40 @@ fn engine_accepts_not_found_only_for_the_matching_request_scope() {
         assert_eq!(Core::default().deliver(&bytes)[5], status);
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn material_exchange() {
+    use commonfabric_core_abi::material::{MaterialRequest, MaterialResponse};
+    let corpus: Value = serde_json::from_str(include_str!("../vectors/messages.json")).unwrap();
+    let vectors = &corpus["material"];
+    let frames: Vec<_> = vectors["accepted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(bytes)
+        .collect();
+    for frame in &frames {
+        let canonical = MaterialRequest::decode(frame)
+            .and_then(|r| r.encode())
+            .or_else(|| MaterialResponse::decode(frame).and_then(|r| r.encode()));
+        assert_eq!(canonical.as_ref(), Some(frame));
+    }
+    let skipped = &vectors["skipped"];
+    let mut request = MaterialRequest::decode(&bytes(&skipped[0])).unwrap();
+    assert_eq!(request.encode().unwrap(), frames[0]);
+    assert_eq!(request.source_space, [b'a'; 32]);
+    assert_eq!(request.lineage, [b'b'; 32]);
+    assert_eq!(request.generation, (1 << 63) + 1);
+    let reply = request.decode_response(&bytes(&skipped[1])).unwrap();
+    assert_eq!(reply.encode().unwrap(), frames[2]);
+    assert_eq!(reply.material, Some(vec![1, 255, 0]));
+    assert_eq!(request.decode_response(&frames[3]).unwrap().material, None);
+    assert!(request.decode_response(&frames[4]).is_none());
+    request.generation += 1;
+    assert!(request.decode_response(&frames[2]).is_none());
+    for bad in vectors["invalid"].as_array().unwrap().iter().map(bytes) {
+        assert!(MaterialRequest::decode(&bad).is_none());
+        assert!(MaterialResponse::decode(&bad).is_none());
+    }
+}

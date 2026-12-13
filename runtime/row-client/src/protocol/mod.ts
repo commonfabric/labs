@@ -114,3 +114,10 @@ export {
   spaceReviewSigningBytes,
   spaceVerbs,
 } from "./space.ts";
+export {
+  decodeMaterialMessage,
+  decodeMaterialResponse,
+  encodeMaterialMessage,
+  type MaterialRequest,
+  type MaterialResponse,
+} from "./material.ts";

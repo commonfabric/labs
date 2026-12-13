@@ -25,6 +25,11 @@ import {
   outcomeQuery,
   outcomeTarget,
 } from "./codec.ts";
+import {
+  decodeMaterialMessage,
+  decodeMaterialResponse,
+  encodeMaterialMessage,
+} from "./material.ts";
 import type { RowMessage } from "./messages.ts";
 import {
   decodeSpaceMessage,
@@ -57,6 +62,39 @@ function withFields(frame: Bytes, count: number, fields: number[]): Bytes {
 }
 
 describe("codec", () => {
+  it("checks published material and skips unknown server fields", () => {
+    const { accepted, skipped, invalid } = corpus.material;
+    for (const hex of accepted) {
+      const m = decodeMaterialMessage(Uint8Array.fromHex(hex));
+      expect(encodeMaterialMessage(m).toHex()).toBe(hex);
+    }
+    const query = decodeMaterialMessage(Uint8Array.fromHex(skipped[0]));
+    if (query.kind !== "materialRequest") throw new Error("Expected request");
+    expect(query).toMatchObject({
+      sourceSpace: "61".repeat(32),
+      lineage: "62".repeat(32),
+      generation: (1n << 63n) + 1n,
+    });
+    expect(encodeMaterialMessage(query).toHex()).toBe(accepted[0]);
+    const reply = decodeMaterialResponse(Uint8Array.fromHex(skipped[1]), query);
+    expect(reply.material).toEqual(Uint8Array.of(1, 255, 0));
+    expect(encodeMaterialMessage(reply).toHex()).toBe(accepted[2]);
+    expect(
+      decodeMaterialResponse(Uint8Array.fromHex(accepted[3]), query).material,
+    ).toBeNull();
+    expect(() => decodeMaterialResponse(Uint8Array.fromHex(accepted[4]), query))
+      .toThrow();
+    expect(() =>
+      decodeMaterialResponse(Uint8Array.fromHex(accepted[2]), {
+        ...query,
+        generation: 1n,
+      })
+    ).toThrow();
+    for (const hex of invalid) {
+      expect(() => decodeMaterialMessage(Uint8Array.fromHex(hex))).toThrow();
+    }
+  });
+
   it("preserves conditional saves, checks, receipts and invitation records", () => {
     const v = corpus.administration;
     const frames = v.frames.map((hex) => {
