@@ -307,6 +307,7 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "commonfabric-core-abi",
+ "commonfabric-core-address",
  "commonfabric-core-compiler",
  "commonfabric-core-exec",
  "commonfabric-core-identity",
