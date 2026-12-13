@@ -1,5 +1,8 @@
 //! Deployment-wide negotiation and mutually authenticated connection leases.
 
+#[path = "chain.rs"]
+pub mod chain;
+
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -8,7 +11,7 @@ use std::{
 
 use commonfabric_core_abi::session::{ClientKind, Closing, Control, Limits, Nonce, Open, Refused};
 use commonfabric_core_exec::roles::role;
-use commonfabric_core_identity::{SigningKey, verify_principal_signature};
+use commonfabric_core_identity::{Revocation, SigningKey, verify_principal_signature};
 use commonfabric_core_store::events::{AdmissionConfig, PrincipalId};
 use commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE;
 use serde::Serialize;
@@ -17,7 +20,7 @@ use tokio::sync::watch;
 
 use crate::{
     HostResult,
-    auth::{Auth, hex, parse_did},
+    auth::{Auth, hex},
     protocol::MAX_FRAME_BYTES,
 };
 
@@ -48,6 +51,8 @@ pub struct Build {
 /// Durations are in milliseconds. A reverse proxy supplies the configured
 /// public authority unchanged in Host.
 pub struct SessionConfig {
+    /// Delegated sessions require explicit caps and a home-space provider.
+    pub delegations: Option<chain::Policy>,
     pub authority: Option<String>,
     pub lifetime_ms: u64,
     pub valid_for_ms: u64,
@@ -61,6 +66,7 @@ impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             authority: None,
+            delegations: None,
             lifetime_ms: 3_600_000,
             valid_for_ms: 60_000,
             features: Features::default(),
@@ -109,7 +115,7 @@ impl Requirements {
 }
 
 struct Active {
-    principal: PrincipalId,
+    verified: chain::Verified,
     expires: u64,
     requirements: Requirements,
     end: watch::Sender<Option<Closing>>,
@@ -143,10 +149,56 @@ impl Sessions {
         self.0.lock().expect("sessions").sessions.len()
     }
 
+    /// RULING-PENDING(IDENT-18) Appends through the authenticated session.
+    pub fn revoke(&self, token: &[u8; 32], record: &Revocation) -> HostResult<()> {
+        let mut registry = self.0.lock().expect("sessions");
+        let time = now();
+        let session = registry.sessions.get(token).ok_or("Unknown session")?;
+        session.live(time).map_err(|_| "Session ended")?;
+        session.verified.revoke(record, time)?;
+        registry.refresh_authority(now());
+        Ok(())
+    }
+
+    /// RULING-PENDING(IDENT-20) The home-space writer calls this after
+    /// publishing records made outside the local session registry.
+    pub fn refresh_authority(&self) {
+        self.0.lock().expect("sessions").refresh_authority(now());
+    }
+
     pub(crate) fn principal(&self, token: &[u8; 32]) -> Option<PrincipalId> {
         let registry = self.0.lock().ok()?;
         let session = registry.sessions.get(token)?;
-        (now() < session.expires).then_some(session.principal)
+        session.live(now()).ok()?;
+        Some(PrincipalId(session.verified.principal().digest()))
+    }
+}
+
+impl Active {
+    fn live(&self, time: u64) -> Result<(), Closing> {
+        if let Some(reason) = *self.end.borrow() {
+            return Err(reason);
+        }
+        if let Err(reason) = self.verified.live(time) {
+            self.end.send_replace(Some(reason));
+            return Err(reason);
+        }
+        if time >= self.expires {
+            return Err(Closing::Expired);
+        }
+        Ok(())
+    }
+}
+
+impl Registry {
+    fn refresh_authority(&mut self, time: u64) {
+        self.sessions.retain(|_, s| {
+            if s.verified.live(time).is_err() {
+                s.end.send_replace(Some(Closing::Authority));
+                return false;
+            }
+            true
+        });
     }
 }
 
@@ -269,18 +321,21 @@ impl Deployment {
         m: Open,
     ) -> Result<(Lease, Control), Box<Control>> {
         let invalid = || Box::new(refuse(Refused::Authentication, vec![]));
-        let key = parse_did(&m.signing_key).ok_or_else(invalid)?;
-        let principal = PrincipalId(key.digest());
-        // Only direct authority can be established without a delegation verifier.
-        if !m.chain.is_empty() || m.scope.is_some() || role(principal, auth.signers()).is_none() {
-            return Err(invalid());
-        }
-        verify_principal_signature(
-            key.as_str(),
+        let verified = chain::verify_open(
+            &m,
             &open_bytes(nonce, self.key.did().as_str(), authority),
-            &m.signature,
+            self.config.delegations.as_ref(),
+            now(),
         )
         .map_err(|_| invalid())?;
+        // RULING-PENDING(IDENT-12) RULING-PENDING(IDENT-17)
+        if !verified.supports_principal_only()
+            || role(verified.access_principal(), auth.signers()).is_none()
+        {
+            return Err(invalid());
+        }
+        let acting = verified.principal().to_string();
+        let principal = PrincipalId(verified.principal().digest());
         let requirements = Requirements {
             understands: m.understands,
             requires: m.requires,
@@ -294,7 +349,7 @@ impl Deployment {
         }
         let proof = self
             .key
-            .try_sign(&welcome_bytes(&m.client_nonce, key.as_str()))
+            .try_sign(&welcome_bytes(&m.client_nonce, &acting))
             .map_err(|_| refuse(Refused::Unavailable, vec![]))?;
         let public_id = random()?;
         let token = random()?;
@@ -302,11 +357,32 @@ impl Deployment {
         let (end, ended) = watch::channel(None);
         let mut registry = self.sessions.0.lock().expect("sessions");
         requirements.check(&registry.features)?;
-        let expires = now() + self.config.lifetime_ms;
+        let time = now();
+        verified.live(time).map_err(|_| invalid())?;
+        let configured = time + self.config.lifetime_ms;
+        let deadline = verified.expires();
+        let expires = configured.min(deadline.unwrap_or(u64::MAX));
+        // RULING-PENDING(IDENT-20) Even an idle subscription must close
+        // with authority when the last link expires. Renewal cannot move it.
+        if let Some(at) = deadline {
+            let notify = end.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = notify.closed() => {},
+                    _ = tokio::time::sleep(Duration::from_millis(at.saturating_sub(now()))) => {
+                        notify.send_if_modified(|reason| {
+                            if reason.is_some() { return false; }
+                            *reason = Some(Closing::Authority);
+                            true
+                        });
+                    }
+                }
+            });
+        }
         registry.sessions.insert(
             token,
             Active {
-                principal,
+                verified,
                 expires,
                 requirements,
                 end,
@@ -314,7 +390,7 @@ impl Deployment {
             },
         );
         let welcome = Control::Welcome {
-            principal: m.signing_key.clone(),
+            principal: acting,
             expires,
             renewal_nonce,
             retry_window_ms: AdmissionConfig::default().retry_window_ms,
@@ -334,7 +410,8 @@ impl Deployment {
                 engine: matches!(m.kind, ClientKind::Engine(_)),
                 signing_key: m.signing_key,
                 renewal_nonce,
-                expires,
+                configured,
+                deadline,
                 token,
                 ended,
             },
@@ -350,24 +427,31 @@ pub(crate) struct Lease {
     pub engine: bool,
     signing_key: String,
     renewal_nonce: Nonce,
-    expires: u64,
+    configured: u64,
+    deadline: Option<u64>,
     pub token: [u8; 32],
     pub ended: watch::Receiver<Option<Closing>>,
 }
 
 impl Lease {
     pub fn remaining(&self) -> Duration {
-        Duration::from_millis(self.expires.saturating_sub(now()))
+        // The authority timer owns ties, including after renewal.
+        if self.deadline.is_some_and(|at| at <= self.configured) {
+            return Duration::MAX;
+        }
+        Duration::from_millis(self.configured.saturating_sub(now()))
     }
 
     pub fn live(&self) -> Result<(), Closing> {
         if let Some(reason) = *self.ended.borrow() {
             return Err(reason);
         }
-        if now() >= self.expires {
-            return Err(Closing::Expired);
-        }
-        Ok(())
+        let registry = self.sessions.0.lock().expect("sessions");
+        registry
+            .sessions
+            .get(&self.token)
+            .ok_or(Closing::Authority)?
+            .live(now())
     }
 
     pub fn renew(&mut self, signature: &[u8], lifetime: u64) -> Result<Control, Closing> {
@@ -382,16 +466,16 @@ impl Lease {
         let session = registry
             .sessions
             .get_mut(&self.token)
-            .ok_or(Closing::Features)?;
+            .ok_or_else(|| self.ended.borrow().unwrap_or(Closing::Authority))?;
         let time = now();
-        if time >= self.expires {
-            return Err(Closing::Expired);
-        }
+        session.live(time)?;
         self.renewal_nonce = nonce;
-        self.expires = time + lifetime;
-        session.expires = self.expires;
+        self.configured = time + lifetime;
+        session.expires = self
+            .configured
+            .min(session.verified.expires().unwrap_or(u64::MAX));
         Ok(Control::Renewed {
-            expires: self.expires,
+            expires: session.expires,
             renewal_nonce: nonce,
         })
     }

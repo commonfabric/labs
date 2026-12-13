@@ -1,0 +1,742 @@
+//! Live principal-only sockets and the row-specific checks for scoped hosts.
+
+#![cfg(not(target_arch = "wasm32"))]
+
+#[allow(dead_code)]
+#[path = "../../tests/browser/fixture.rs"]
+mod fixture;
+#[allow(dead_code)]
+#[path = "support/socket.rs"]
+mod socket;
+
+use commonfabric_core_abi::{Core, session::*};
+use commonfabric_core_exec::roles::{Role, SpaceRoles};
+use commonfabric_core_identity::{
+    Covered, Delegation, DelegationId, Kind, MlDsa65Did, Revocation, Role as Ceiling, Scope,
+    Target, verify_principal_signature,
+};
+use commonfabric_core_ir::plan::{encode_executable, executable_hash};
+use commonfabric_core_kernel::{Atom, Label};
+use commonfabric_core_server::{
+    HostResult,
+    auth::{Auth, PROTOCOL},
+    exec_core::ExecSpaceCore,
+    http::{HttpConfig, PlanAssets, serve},
+    lifecycle::{SessionConfig, Sessions, chain::*, open_bytes, renew_bytes, welcome_bytes},
+    protocol::{ReasonClass, ServerMessage},
+    queue::{Space, SpaceConfig},
+};
+use commonfabric_core_store::{
+    binding::Store,
+    events::{Admission, EventAdmission, EventOutcome, EventTarget, PrincipalId},
+};
+use futures_util::{SinkExt, StreamExt};
+use socket::{LIMIT, Socket, get_with_bearer, hex, key};
+use std::{
+    collections::BTreeSet,
+    fs,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+
+#[derive(Default)]
+struct Records(Mutex<BTreeSet<(MlDsa65Did, Target)>>);
+
+impl Revocations for Records {
+    fn revoked(
+        &self,
+        issuer: &MlDsa65Did,
+        id: DelegationId,
+        delegate: &MlDsa65Did,
+    ) -> Option<bool> {
+        let records = self.0.lock().ok()?;
+        Some(
+            records.contains(&(issuer.clone(), Target::Id(id)))
+                || records.contains(&(issuer.clone(), Target::Delegate(delegate.clone()))),
+        )
+    }
+    fn record(&self, issuer: &MlDsa65Did, target: &Target) -> HostResult<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .insert((issuer.clone(), target.clone()));
+        Ok(())
+    }
+}
+
+fn policy() -> Policy {
+    Policy {
+        represents_ms: 120_000,
+        acts_for_ms: 60_000,
+        revocations: Arc::new(Records::default()),
+    }
+}
+
+fn did(n: u8) -> MlDsa65Did {
+    key(n).did().clone()
+}
+fn id(n: u8) -> PrincipalId {
+    PrincipalId(did(n).digest())
+}
+
+fn issue(a: u8, b: u8, kind: Kind, scope: Scope, start: u64, end: Option<u64>) -> Delegation {
+    Delegation::issue(&key(a), did(b), kind, scope, start, end).unwrap()
+}
+
+fn open(signer: u8, links: &[Delegation], scope: Option<Scope>, challenge: &[u8]) -> Open {
+    Open {
+        kind: ClientKind::Row,
+        understands: vec!["base".into()],
+        requires: vec![],
+        client_nonce: [7; 16],
+        signing_key: did(signer).to_string(),
+        signature: key(signer).try_sign(challenge).unwrap().to_vec(),
+        chain: links.iter().map(|link| link.encode().unwrap()).collect(),
+        scope: scope.map(|s| s.encode().unwrap()),
+        client: None,
+    }
+}
+
+fn event() -> Event<'static> {
+    Event {
+        lineage: [4; 32],
+        export: "edit",
+        requires: Role::Writer,
+        reviewed: false,
+        evidence: None,
+    }
+}
+
+#[test]
+fn t_ident_2_checks_link_caps_keys_time_and_open_proofs() {
+    let policy = policy();
+    let valid = issue(1, 2, Kind::Represents, Scope::ALL, 10, Some(120010));
+    let mut request = open(2, std::slice::from_ref(&valid), None, b"nonce");
+    let refused = |m: &Open, time| {
+        assert!(matches!(
+            verify_open(m, b"nonce", Some(&policy), time),
+            Err(Refused::Authentication)
+        ))
+    };
+    assert!(verify_open(&request, b"nonce", None, 10).is_err());
+    assert!(verify_open(&request, b"nonce", Some(&policy), 10).is_ok());
+    refused(&request, 9);
+    refused(&request, 120010);
+    for link in [
+        issue(1, 2, Kind::Represents, Scope::ALL, 10, Some(120011)),
+        issue(1, 2, Kind::ActsFor, Scope::ALL, 10, Some(60011)),
+        issue(1, 3, Kind::Represents, Scope::ALL, 10, Some(100)),
+    ] {
+        refused(&open(2, &[link], None, b"nonce"), 10);
+    }
+    let mut bad = request.clone();
+    bad.chain[0][20] ^= 1;
+    refused(&bad, 10);
+    request.scope = Some(vec![1]);
+    refused(&request, 10);
+    request.scope = None;
+    for size in [64, 5325, 5261] {
+        request.signature = vec![0; size];
+        refused(&request, 10);
+    }
+}
+
+#[test]
+fn t_ident_3_and_13_gesture_is_bound_to_the_authenticated_device() {
+    let link = issue(1, 2, Kind::Represents, Scope::ALL, 0, Some(500));
+    let session = verify_open(&open(2, &[link], None, b"c"), b"c", Some(&policy()), 1).unwrap();
+    let review = |proof: &[u8]| {
+        session.event(
+            1,
+            &did(8),
+            &SpaceRoles::home(id(1)),
+            &Event {
+                reviewed: true,
+                evidence: Some(Gesture {
+                    payload: b"review",
+                    proof,
+                }),
+                ..event()
+            },
+        )
+    };
+    assert_eq!(review(&key(2).try_sign(b"review").unwrap()), Ok(None));
+    assert_eq!(
+        review(&key(1).try_sign(b"review").unwrap()),
+        Err(ReasonClass::Evidence)
+    );
+    assert_eq!(review(&[0; 64]), Err(ReasonClass::Evidence));
+    assert_eq!(review(&[0; 5325]), Err(ReasonClass::Evidence));
+}
+
+#[test]
+fn t_ident_4_agent_uses_only_issuer_membership_partition_and_read_ceiling() {
+    let space = did(8);
+    let scope = Scope {
+        spaces: Covered::Only(vec![space.clone()]),
+        verbs: Covered::Only(vec![(event().lineage, "edit".into())]),
+        role: Ceiling::Writer,
+        reads: Some(vec![did(1)]),
+        further: false,
+    };
+    let link = issue(1, 2, Kind::ActsFor, scope, 0, Some(500));
+    let delegation = link.id;
+    let session = verify_open(&open(2, &[link], None, b"c"), b"c", Some(&policy()), 1).unwrap();
+    assert_eq!(session.principal(), &did(2));
+    assert_ne!(session.principal(), &did(1));
+    assert_eq!(session.access_principal(), id(1));
+    let private = |n| Label {
+        confidentiality: vec![vec![Atom::User(did(n).to_string())]],
+        ..Default::default()
+    };
+    let members = SpaceRoles::provisioned([id(1)]).with_owner(id(2));
+    let read = |space: &MlDsa65Did, label: &Label| {
+        session
+            .read(1, space, &members, label, |actor, _| actor == id(1))
+            .unwrap()
+    };
+    assert!(read(&space, &private(1)));
+    assert!(!read(&space, &private(2)));
+    assert!(!read(&did(9), &Label::default()));
+    assert!(
+        !session
+            .read(1, &space, &members, &Label::default(), |_, _| false)
+            .unwrap()
+    );
+    assert_eq!(
+        session.event(1, &space, &members, &event()),
+        Ok(Some(Provenance {
+            issuer: id(1),
+            delegations: vec![delegation]
+        }))
+    );
+    assert_eq!(
+        session.event(1, &did(9), &members, &event()),
+        Err(ReasonClass::NotFound)
+    );
+    assert_eq!(
+        session.event(1, &space, &SpaceRoles::home(id(2)), &event()),
+        Err(ReasonClass::NotFound)
+    );
+    for denied in [
+        Event {
+            requires: Role::Owner,
+            ..event()
+        },
+        Event {
+            export: "other",
+            ..event()
+        },
+        Event {
+            lineage: [0; 32],
+            ..event()
+        },
+    ] {
+        assert_eq!(
+            session.event(1, &space, &members, &denied),
+            Err(ReasonClass::Policy)
+        );
+    }
+}
+
+#[test]
+fn t_ident_5_no_reviewed_action_even_for_an_owner() {
+    let link = issue(1, 2, Kind::ActsFor, Scope::ALL, 0, Some(500));
+    let session = verify_open(&open(2, &[link], None, b"c"), b"c", Some(&policy()), 1).unwrap();
+    let members = SpaceRoles::home(id(1));
+    let copied = key(1).try_sign(b"review").unwrap();
+    let action = |e| session.event(1, &did(8), &members, &e);
+    assert_eq!(
+        action(Event {
+            evidence: Some(Gesture {
+                payload: b"review",
+                proof: &copied
+            }),
+            ..event()
+        }),
+        Err(ReasonClass::Evidence)
+    );
+    for export in ["grant", "delete", "invite", "revoke-delegation"] {
+        assert_eq!(
+            action(Event {
+                export,
+                reviewed: true,
+                ..event()
+            }),
+            Err(ReasonClass::Policy)
+        );
+    }
+    assert!(
+        action(Event {
+            export: "save",
+            requires: Role::Owner,
+            ..event()
+        })
+        .is_ok()
+    );
+}
+
+#[test]
+fn t_ident_7_and_8_profile_isolation_and_stated_scope() {
+    let control = issue(3, 1, Kind::Represents, Scope::ALL, 0, None);
+    let device = issue(1, 2, Kind::Represents, Scope::ALL, 0, Some(500));
+    let request = open(2, &[control, device], None, b"c");
+    let profile = verify_open(&request, b"c", Some(&policy()), 1).unwrap();
+    assert_eq!(profile.principal(), &did(3));
+    assert_eq!(profile.access_principal(), id(3));
+    let visible = |session: &Verified, n| {
+        session
+            .read(
+                1,
+                &did(n),
+                &SpaceRoles::home(id(n)),
+                &Label::default(),
+                |_, _| true,
+            )
+            .unwrap()
+    };
+    assert!(!visible(&profile, 1));
+    assert!(visible(&profile, 3));
+    let scope = Scope {
+        role: Ceiling::Reader,
+        reads: Some(vec![]),
+        ..Scope::ALL
+    };
+    let person = verify_open(&open(1, &[], Some(scope), b"c"), b"c", None, 1).unwrap();
+    assert!(visible(&person, 1));
+    assert!(!visible(&person, 3));
+    let home = SpaceRoles::home(id(1));
+    let secret = Label {
+        confidentiality: vec![vec![Atom::User(did(1).to_string())]],
+        ..Default::default()
+    };
+    assert!(
+        !person
+            .read(1, &did(1), &home, &secret, |_, _| true)
+            .unwrap()
+    );
+    assert_eq!(
+        person.event(1, &did(1), &home, &event()),
+        Err(ReasonClass::Policy)
+    );
+}
+
+#[test]
+fn t_ident_6_and_12_event_time_and_commit_order() {
+    let members = SpaceRoles::home(id(1));
+    for revoke_first in [true, false] {
+        let policy = policy();
+        let link = issue(1, 2, Kind::Represents, Scope::ALL, 10, Some(100));
+        let target = Target::Id(link.id);
+        let m = open(2, &[link], None, b"c");
+        let session = verify_open(&m, b"c", Some(&policy), 10).unwrap();
+        let check = |time| session.event(time, &did(8), &members, &event());
+        assert_eq!(check(10), Ok(None));
+        assert_eq!(check(100), Err(ReasonClass::Policy));
+        assert_eq!(session.live(100), Err(Closing::Authority));
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("events.sqlite")).unwrap();
+        let mut journal = EventAdmission::open(store, Default::default(), 0, |_| Ok(())).unwrap();
+        let submit = |journal: &mut EventAdmission<'_>, handler| {
+            journal
+                .admit(
+                    session.access_principal(),
+                    EventTarget {
+                        instance: [8; 32],
+                        handler,
+                        owning_row: None,
+                    },
+                    Some(vec![42]),
+                    10,
+                    10,
+                )
+                .unwrap()
+        };
+        let mut batch = Vec::new();
+        for handler in if revoke_first { [0, 1] } else { [1, 0] } {
+            let Admission::New(entry) = submit(&mut journal, handler) else {
+                panic!()
+            };
+            batch.push(entry);
+        }
+        let record = Revocation::sign(&key(1), did(1), target).unwrap();
+        record.verify(&[], 10, |_| false).unwrap();
+        let outcomes: Vec<_> = batch
+            .iter()
+            .map(|entry| {
+                let outcome: &[u8] = if entry.target().handler == 0 {
+                    policy
+                        .revocations
+                        .record(&record.issuer, &record.target)
+                        .unwrap();
+                    b"revoked"
+                } else {
+                    match check(10) {
+                        Ok(None) => b"committed",
+                        Err(ReasonClass::Policy) => b"policy",
+                        other => panic!("Unexpected result {other:?}"),
+                    }
+                };
+                EventOutcome {
+                    event: entry,
+                    outcome,
+                }
+            })
+            .collect();
+        journal.write_batch(1, &outcomes, |_| Ok(())).unwrap();
+        journal.clear_completed_retries();
+        let Admission::Redelivery { outcome, .. } = submit(&mut journal, 1) else {
+            panic!()
+        };
+        let expected: &[u8] = if revoke_first {
+            b"policy"
+        } else {
+            b"committed"
+        };
+        assert_eq!(outcome, expected);
+        assert_eq!(check(11), Err(ReasonClass::Policy));
+        assert!(verify_open(&m, b"c", Some(&policy), 11).is_err());
+    }
+}
+
+struct Server {
+    addr: SocketAddr,
+    sessions: Sessions,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<HostResult<()>>,
+    dir: tempfile::TempDir,
+}
+
+impl Server {
+    async fn start(policy: Policy, dir: tempfile::TempDir) -> Self {
+        let public = dir.path().join("public");
+        fs::create_dir_all(&public).unwrap();
+        let path = dir.path().join("view.plan");
+        fs::write(&path, encode_executable(&fixture::fixture()).unwrap()).unwrap();
+        let plans = Arc::new(PlanAssets::load(&[path]).unwrap());
+        let auth = Auth::new(did(99), [did(1), did(3)], 0, LIMIT, 4)
+            .unwrap()
+            .with_sessions(
+                key(99),
+                SessionConfig {
+                    delegations: Some(policy),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let sessions = auth.sessions().unwrap();
+        let space = Space::start(
+            SpaceConfig {
+                id: vec![1; 32],
+                database: dir.path().join("space.sqlite"),
+                limits: Default::default(),
+            },
+            ExecSpaceCore::new(plans.clone(), auth.principals(), Default::default()),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, done) = oneshot::channel();
+        let task = tokio::spawn(serve(
+            listener,
+            HttpConfig {
+                static_dir: public,
+                plans,
+                auth,
+            },
+            space,
+            async {
+                let _ = done.await;
+            },
+        ));
+        Self {
+            addr,
+            sessions,
+            stop,
+            task,
+            dir,
+        }
+    }
+
+    async fn shutdown(self) -> tempfile::TempDir {
+        self.stop.send(()).unwrap();
+        self.task.await.unwrap().unwrap();
+        self.dir
+    }
+
+    async fn connect(
+        &self,
+        signer: u8,
+        links: &[Delegation],
+        scope: Option<Scope>,
+    ) -> (Socket, Control) {
+        let mut request = format!("ws://{}/ws", self.addr)
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
+        let (inner, _) = connect_async(request).await.unwrap();
+        let mut socket = Socket {
+            inner,
+            instance: [0; 32],
+        };
+        let Control::Challenge {
+            nonce, identity, ..
+        } = receive(&mut socket).await
+        else {
+            panic!()
+        };
+        let m = open(
+            signer,
+            links,
+            scope,
+            &open_bytes(&nonce, &identity, &self.addr.to_string()),
+        );
+        send(&mut socket, Control::Open(m)).await;
+        let reply = receive(&mut socket).await;
+        if let Control::Welcome {
+            principal,
+            server_signature,
+            ..
+        } = &reply
+        {
+            verify_principal_signature(
+                &identity,
+                &welcome_bytes(&[7; 16], principal),
+                server_signature,
+            )
+            .unwrap();
+        }
+        (socket, reply)
+    }
+
+    async fn subscribe(&self, s: Socket, token: &[u8; 32]) -> (Socket, Vec<u8>) {
+        let (status, bytes) = get_with_bearer(self.addr, "/api/bootstrap", Some(&hex(token))).await;
+        assert_eq!(status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let instance = hex::decode(body["instances"][0]["instanceId"].as_str().unwrap()).unwrap();
+        let (s, mut first) =
+            socket::subscription(s, vec![1; 32], instance, false, fixture::VIEW.0).await;
+        // The public session identifier is freshly random for every connection.
+        bind_first_session(&mut first.dictionaries.identifiers, &[0; 32]).unwrap();
+        (s, ServerMessage::First(first).encode().unwrap())
+    }
+}
+
+async fn receive(socket: &mut Socket) -> Control {
+    let Message::Binary(bytes) = socket.next().await.unwrap().unwrap() else {
+        panic!()
+    };
+    Control::decode(&bytes).unwrap()
+}
+
+async fn send(socket: &mut Socket, m: Control) {
+    socket
+        .send(Message::Binary(m.encode().unwrap().into()))
+        .await
+        .unwrap();
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+async fn compare_deliveries(signer: u8, links: &[Delegation], expected: u8) {
+    let server = Server::start(policy(), tempfile::tempdir().unwrap()).await;
+    let (
+        root,
+        Control::Welcome {
+            token: root_token, ..
+        },
+    ) = server.connect(expected, &[], None).await
+    else {
+        panic!()
+    };
+    let (
+        other,
+        Control::Welcome {
+            token, principal, ..
+        },
+    ) = server.connect(signer, links, None).await
+    else {
+        panic!()
+    };
+    assert_eq!(principal, did(expected).as_str());
+    let (mut root, baseline) = server.subscribe(root, &root_token).await;
+    let (mut other, first) = server.subscribe(other, &token).await;
+    assert_eq!(first, baseline);
+    let event = socket::browser_event(
+        &other,
+        1,
+        executable_hash(&fixture::fixture()).unwrap(),
+        &[42],
+    );
+    let request = Message::Binary(Core::encode_event(&event).unwrap().into());
+    other.send(request.clone()).await.unwrap();
+    let ServerMessage::Frame(committed) = socket::receive(&mut other).await else {
+        panic!()
+    };
+    let ServerMessage::Frame(update) = socket::receive(&mut root).await else {
+        panic!()
+    };
+    assert_eq!(committed.deltas.len(), 1);
+    assert_eq!(committed.outcomes.len(), 1);
+    assert_eq!(committed.deltas, update.deltas);
+    assert_eq!(committed.dictionaries, update.dictionaries);
+    // Same retry key under the same acting principal finds the original receipt.
+    root.send(request).await.unwrap();
+    let ServerMessage::Frame(replay) = socket::receive(&mut root).await else {
+        panic!()
+    };
+    assert_eq!(committed.outcomes, replay.outcomes);
+    assert!(replay.deltas.is_empty());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn t_ident_3_and_7_device_and_profile_deliveries_match_their_principal() {
+    let device = issue(
+        1,
+        2,
+        Kind::Represents,
+        Scope::ALL,
+        now(),
+        Some(now() + 60000),
+    );
+    compare_deliveries(2, std::slice::from_ref(&device), 1).await;
+    let control = issue(3, 1, Kind::Represents, Scope::ALL, 0, None);
+    compare_deliveries(1, std::slice::from_ref(&control), 3).await;
+    compare_deliveries(2, &[control, device], 3).await;
+}
+
+#[tokio::test]
+async fn t_ident_6_and_11_four_links_renewal_revocation_and_restore() {
+    let policy = policy();
+    let original = Server::start(policy.clone(), tempfile::tempdir().unwrap()).await;
+    let dir = original.shutdown().await;
+    let backup = tempfile::tempdir().unwrap();
+    fs::copy(
+        dir.path().join("space.sqlite"),
+        backup.path().join("space.sqlite"),
+    )
+    .unwrap();
+    let server = Server::start(policy.clone(), dir).await;
+    let start = now();
+    let end = start + 60000;
+    let links = [
+        issue(3, 1, Kind::Represents, Scope::ALL, 0, None),
+        issue(1, 2, Kind::Represents, Scope::ALL, start, Some(end + 1000)),
+        issue(2, 4, Kind::Represents, Scope::ALL, start, Some(end)),
+        issue(4, 5, Kind::Represents, Scope::ALL, start, Some(end)),
+    ];
+    let (
+        s,
+        Control::Welcome {
+            principal,
+            token,
+            renewal_nonce,
+            expires,
+            ..
+        },
+    ) = server.connect(5, &links, None).await
+    else {
+        panic!()
+    };
+    assert_eq!(principal, did(3).as_str());
+    assert_eq!(expires, end);
+    let (mut s, _) = server.subscribe(s, &token).await;
+    send(
+        &mut s,
+        Control::Renew {
+            signature: key(5)
+                .try_sign(&renew_bytes(&renewal_nonce))
+                .unwrap()
+                .to_vec(),
+        },
+    )
+    .await;
+    assert!(matches!(receive(&mut s).await,Control::Renewed{expires,..} if expires==end));
+    let (
+        owner,
+        Control::Welcome {
+            token: owner_token, ..
+        },
+    ) = server.connect(1, &[], None).await
+    else {
+        panic!()
+    };
+    let record = Revocation::sign(&key(1), did(1), Target::Delegate(did(2))).unwrap();
+    assert!(server.sessions.revoke(&token, &record).is_err());
+    server.sessions.revoke(&owner_token, &record).unwrap();
+    assert!(matches!(
+        receive(&mut s).await,
+        Control::Closing {
+            reason: Closing::Authority,
+            ..
+        }
+    ));
+    assert_eq!(
+        get_with_bearer(server.addr, "/api/bootstrap", Some(&hex(&token)))
+            .await
+            .0,
+        401
+    );
+    assert!(matches!(
+        server.connect(5, &links, None).await.1,
+        Control::Refused {
+            reason: Refused::Authentication,
+            ..
+        }
+    ));
+    drop(owner);
+    let dir = server.shutdown().await;
+    // Reopen the worker, then replace its reversible state with an earlier
+    // backup. The home hook survives both independently of the worker.
+    for dir in [dir, backup] {
+        let restarted = Server::start(policy.clone(), dir).await;
+        assert!(matches!(
+            restarted.connect(5, &links, None).await.1,
+            Control::Refused {
+                reason: Refused::Authentication,
+                ..
+            }
+        ));
+        restarted.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn t_ident_8_principal_only_sockets_refuse_unenforceable_bounds() {
+    let server = Server::start(policy(), tempfile::tempdir().unwrap()).await;
+    let scope = Scope {
+        role: Ceiling::Reader,
+        ..Scope::ALL
+    };
+    assert!(matches!(
+        server.connect(1, &[], Some(scope)).await.1,
+        Control::Refused {
+            reason: Refused::Authentication,
+            ..
+        }
+    ));
+    let start = now();
+    let agent = issue(1, 2, Kind::ActsFor, Scope::ALL, start, Some(start + 60000));
+    assert!(matches!(
+        server.connect(2, &[agent], None).await.1,
+        Control::Refused {
+            reason: Refused::Authentication,
+            ..
+        }
+    ));
+    server.shutdown().await;
+}
