@@ -4,6 +4,8 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+#[path = "support/bundle.rs"]
+mod bundle;
 #[path = "support/compiler.rs"]
 mod compiler;
 #[allow(dead_code)]
@@ -41,6 +43,7 @@ use serde_json::json;
 use tokio::{net::TcpListener, sync::oneshot, time::timeout};
 use tokio_tungstenite::tungstenite::Message;
 
+use bundle::singleton_inputs;
 use socket::*;
 
 fn bundle() -> SourceBundle {
@@ -839,25 +842,6 @@ fn poll_rows(compiled: &CompiledPlan, plan: &ExecutablePlan) -> serde_json::Valu
             fields["name"].to_string(): "Alice"
         }}
     ])
-}
-
-fn singleton_inputs(lock: &PlanLock) -> Vec<[u32; 3]> {
-    // Bind both the value and state inputs of each singleton from the
-    // compiler's lock. The collection relations have their own row keys.
-    let mut inputs = Vec::new();
-    for (name, &relation) in &lock.relations.active {
-        if let Some((pattern, _)) = name.split_once('/')
-            && !pattern.contains('.')
-        {
-            for (name, &field) in &lock.fields[&relation].active {
-                for kind in ["input", "state"] {
-                    let input = lock.exports.active[&format!("{kind}:{pattern}.{name}")];
-                    inputs.push([input, relation, field]);
-                }
-            }
-        }
-    }
-    inputs
 }
 
 /// Saves the source with an isolated compiler, then restarts using its exact
@@ -2150,16 +2134,7 @@ async fn serve_bundle(
     oneshot::Sender<()>,
     tokio::task::JoinHandle<commonfabric_core_server::HostResult<()>>,
 ) {
-    let public = root.join("public");
-    fs::create_dir_all(&public).unwrap();
-    let config = serde_json::from_value(config).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stop, done) = oneshot::channel();
-    let task = tokio::spawn(serve_multi(listener, public, auth(), config, async {
-        let _ = done.await;
-    }));
-    (addr, stop, task)
+    bundle::serve(root, config, auth()).await
 }
 
 #[tokio::test]
