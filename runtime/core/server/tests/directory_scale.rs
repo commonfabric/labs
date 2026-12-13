@@ -399,14 +399,15 @@ async fn changes(s: &mut Socket, space: Space, ids: std::ops::Range<u8>) -> Vec<
     messages
 }
 
-fn p95(samples: &[(Duration, Duration)]) -> (Duration, Duration) {
-    let percentile = |mut times: Vec<Duration>| {
-        times.sort_unstable();
-        times[(times.len() * 95).div_ceil(100) - 1]
-    };
+fn percentile(mut times: Vec<Duration>, rank: usize) -> Duration {
+    times.sort_unstable();
+    times[(times.len() * rank).div_ceil(100) - 1]
+}
+
+fn p95(samples: &[Sample]) -> Sample {
     (
-        percentile(samples.iter().map(|t| t.0).collect()),
-        percentile(samples.iter().map(|t| t.1).collect()),
+        percentile(samples.iter().map(|t| t.0).collect(), 95),
+        percentile(samples.iter().map(|t| t.1).collect(), 95),
     )
 }
 
@@ -588,6 +589,116 @@ impl Client {
     }
 }
 
+async fn pattern_server(
+    path: &Path,
+    spaces: usize,
+) -> (Server, commonfabric_core_ir::plan::LineageId) {
+    let plan = contention_plan();
+    commonfabric_core_verify::verify_plan(&plan).unwrap();
+    let settings = json!({"creators": {(did(&id(1))): spaces}, "plans":["root.plan"]});
+    fs::write(path.join("creation.json"), settings.to_string()).unwrap();
+    fs::write(
+        path.join("root.plan"),
+        commonfabric_core_ir::plan::encode_executable(&plan).unwrap(),
+    )
+    .unwrap();
+    (Server::start(path, 99).await, plan.header.lineage)
+}
+
+// A single wake from idle must not compete with the 92 neighbor writers.
+#[cfg(not(debug_assertions))]
+static QUALIFICATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(all(not(debug_assertions), any(target_os = "macos", target_os = "linux")))]
+fn rss_kib() -> i64 {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+#[cfg(all(not(debug_assertions), any(target_os = "macos", target_os = "linux")))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_wake_among_a_hundred_parked_spaces() {
+    // Isolate the RSS delta from concurrent tests and their retained allocations.
+    const CHILD: &str = "ROW_WAKE_RSS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let _guard = QUALIFICATION.lock().await;
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("spaces");
+    fast_parking(&root);
+    let (server, lineage) = pattern_server(dir.path(), 100).await;
+    drop(server.connect(1).await);
+    let before = rss_kib();
+    let mut targets = Vec::new();
+    for n in 10..110 {
+        let mut client = Client::create(server.connect(1).await, server.addr, n, lineage).await;
+        client.measure().await;
+        targets.push((client.root, client.plan));
+    }
+    parked(&root, &targets.iter().map(|t| t.0).collect::<Vec<_>>()).await;
+    assert_eq!(handles(&root), (0, 0));
+    let after = rss_kib();
+    let mut samples = Vec::new();
+    for round in 1..=3 {
+        for &(target, plan) in &targets {
+            let mut socket = server.connect(1).await;
+            let start = Instant::now();
+            let first = subscribe(&mut socket, target, fixture::VIEW.0).await;
+            samples.push(start.elapsed());
+            assert_eq!(first.positions.space, round);
+            // Change the next baseline outside the timed read, then wait for
+            // the production sweep to release the store before another wake.
+            if round < 3 {
+                let mut client = Client {
+                    socket,
+                    root: target,
+                    plan,
+                    sequence: round,
+                };
+                client.measure().await;
+            } else {
+                drop(socket);
+            }
+            parked(&root, &[target]).await;
+        }
+    }
+    assert_eq!(handles(&root), (0, 0));
+    assert_eq!(samples.len(), 300);
+    let median = percentile(samples.clone(), 50);
+    let tail = percentile(samples, 95);
+    println!(
+        "{}",
+        json!({
+            "parked_spaces":100, "single_wake_samples":300, "median_us":median.as_micros(),
+            "p95_us":tail.as_micros(), "rss_before_kib":before, "rss_parked_kib":after,
+            "rss_delta_kib":after-before, "rss_delta_kib_per_space":(after-before) as f64 / 100.0,
+            "plan":"hand-built", "os_page_cache":"uncontrolled"
+        })
+    );
+    assert!(median <= Duration::from_millis(40));
+    assert!(tail <= Duration::from_millis(100));
+    server.stop().await;
+}
+
 type Sample = (Duration, Duration);
 
 /// Rotates burst positions equally in both arms. Early commits queue their
@@ -605,6 +716,8 @@ async fn rounds(neighbors: &mut [Client], samples: &mut [Vec<Sample>], count: us
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ninety_three_creation_spaces_bound_neighbor_p95_under_full_fuel_load() {
+    #[cfg(not(debug_assertions))]
+    let _guard = QUALIFICATION.lock().await;
     let dir = tempfile::tempdir().unwrap();
     // Keep all 93 stores open even during a long idle arm on slow disks.
     let root = dir.path().join("spaces");
@@ -614,22 +727,13 @@ async fn ninety_three_creation_spaces_bound_neighbor_p95_under_full_fuel_load() 
         json!({"idle_ms":u64::MAX, "sweep_ms":1000}).to_string(),
     )
     .unwrap();
-    let plan = contention_plan();
-    commonfabric_core_verify::verify_plan(&plan).unwrap();
-    let settings = json!({"creators": {(did(&id(1))): 93}, "plans":["root.plan"]});
-    fs::write(dir.path().join("creation.json"), settings.to_string()).unwrap();
-    fs::write(
-        dir.path().join("root.plan"),
-        commonfabric_core_ir::plan::encode_executable(&plan).unwrap(),
-    )
-    .unwrap();
-    let server = Server::start(dir.path(), 99).await;
+    let (server, lineage) = pattern_server(dir.path(), 93).await;
     let mut neighbors = join_all(
         clients(&server, 93)
             .await
             .into_iter()
             .zip(10..103u8)
-            .map(|(socket, n)| Client::create(socket, server.addr, n, plan.header.lineage)),
+            .map(|(socket, n)| Client::create(socket, server.addr, n, lineage)),
     )
     .await;
     let mut hot = neighbors.pop().unwrap();
@@ -683,8 +787,9 @@ async fn ninety_three_creation_spaces_bound_neighbor_p95_under_full_fuel_load() 
     }
     let count = blocks * size;
     assert!(burns >= blocks && writes >= blocks);
-    let pooled = |arm: &[Vec<Sample>]| {
-        let (commit, receipt) = p95(&arm.concat());
+    let pooled = |arm: &[Vec<Sample>], rank| {
+        let commit = percentile(arm.iter().flatten().map(|t| t.0).collect(), rank);
+        let receipt = percentile(arm.iter().flatten().map(|t| t.1).collect(), rank);
         json!({"commit_us":commit.as_micros(), "receipt_us":receipt.as_micros()})
     };
     let mut worst = [0.0_f64; 2];
@@ -700,7 +805,9 @@ async fn ninety_three_creation_spaces_bound_neighbor_p95_under_full_fuel_load() 
         json!({
             "spaces": 93, "samples_per_neighbor_per_arm": count,
             "full_fuel_events": burns, "hot_commits_with_receipts": writes,
-            "idle_p95": pooled(&idle), "loaded_p95": pooled(&loaded),
+            "idle_median": pooled(&idle, 50), "loaded_median": pooled(&loaded, 50),
+            "idle_p95": pooled(&idle, 95), "loaded_p95": pooled(&loaded, 95),
+            "plan":"hand-built",
             "worst_commit_ratio": worst[0], "worst_receipt_ratio": worst[1]
         })
     );
