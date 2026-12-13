@@ -1,6 +1,7 @@
 //! Checks effect overlays and turns sink outcomes into labeled internal events.
 
 pub mod derived;
+pub mod dialog;
 pub use derived::{DerivedRequestKey, DerivedRequests, DerivedState, PayerConfig};
 
 use std::{cell::RefCell, collections::BTreeMap};
