@@ -15,10 +15,11 @@ import {
 
 function decoder(direction: string) {
   return (bytes: Uint8Array<ArrayBuffer>) => {
-    if (bytes[5] >= 13 && bytes[5] <= 19) {
+    if (bytes[5] === 30 || bytes[5] >= 13 && bytes[5] <= 19) {
       const message = decodeControl(bytes);
       if (
-        (message.kind === "open" || message.kind === "renew") !==
+        (message.kind === "open" || message.kind === "renew" ||
+          message.kind === "further") !==
           (direction === "client")
       ) throw new TypeError("Invalid control direction");
       return { message, canonical: encodeControl(message) };
@@ -61,6 +62,26 @@ function check(vector: {
 }
 
 describe("T-CONN-1", () => {
+  it("preserves session numbers across unknown extensions", () => {
+    for (const v of vectors.sessions.accepted) {
+      const bytes = Uint8Array.fromHex(v.hex);
+      const direction = [0, 2, 3, 8, 30].includes(bytes[5])
+        ? "client"
+        : "server";
+      const { message, canonical } = decoder(direction)(bytes);
+      if (message.kind === "unknown") throw new Error("Missing decoder");
+      expect(message.kind).toBe(v.kind);
+      expect(message.session ?? 0).toBe(v.session);
+      if (message.kind === "welcome") {
+        expect(message.maxSessions).toBe(v.maxSessions);
+      }
+      expect(canonical?.toHex()).toBe(v.canonical ?? v.hex);
+    }
+    for (const bad of vectors.sessions.refused) {
+      expect(() => decodeClientMessage(Uint8Array.fromHex(bad))).toThrow();
+    }
+  });
+
   it("decodes and re-encodes every accepted message", () => {
     for (const vector of vectors.accepted) check(vector);
   });

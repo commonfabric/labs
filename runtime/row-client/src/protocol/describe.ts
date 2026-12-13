@@ -5,11 +5,12 @@ import {
   FrameReader,
   FrameWriter,
   readEnvelope,
+  type Session,
 } from "./binary.ts";
 import { branchField, readBranch, writeHash } from "./source.ts";
 
 /** Requests the interface of an instance known to the session. */
-export interface Describe {
+export interface Describe extends Session {
   readonly kind: "describe";
   readonly branch?: bigint;
   readonly requestId: number;
@@ -68,7 +69,7 @@ export type InterfaceExport =
   });
 
 /** The interface at a specific executable hash. */
-export interface Described {
+export interface Described extends Session {
   readonly kind: "described";
   readonly seq: bigint;
   readonly requestId: number;
@@ -251,7 +252,7 @@ export function encodeDescription(m: Describe | Described): Bytes {
     });
     fields.push([4, body.finish()]);
   }
-  return w.finishMessage(fields);
+  return w.finishMessage(fields, m.session);
 }
 
 /** Checks all required fields and skips unknown tagged extensions. */
@@ -264,7 +265,7 @@ export function decodeDescription(bytes: Bytes): Describe | Described {
   const seq = kind === 23 ? r.u64() : undefined;
   const fields = new Map<number, Bytes>();
   let branch: bigint | undefined;
-  r.endMessage((tag, b) => {
+  const route = r.endMessage((tag, b) => {
     if (kind === 22 && tag === 6) branch = readBranch(b, branch);
     if (tag < 1 || tag > (kind === 23 ? 4 : 3)) return;
     if (fields.has(tag)) throw new TypeError("Duplicate interface field");
@@ -280,6 +281,7 @@ export function decodeDescription(bytes: Bytes): Describe | Described {
   }
   if (seq === undefined) {
     return {
+      ...route,
       kind: "describe",
       ...(branch !== undefined && { branch }),
       requestId,
@@ -293,6 +295,7 @@ export function decodeDescription(bytes: Bytes): Describe | Described {
   const exports = unique(entries.list(() => readExport(entries)), exportKey);
   entries.end();
   return {
+    ...route,
     kind: "described",
     requestId,
     seq,

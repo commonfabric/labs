@@ -22,19 +22,41 @@ Each binary session frame contains exactly one message. After the five-byte
 `CRAB 01` header come a one-byte kind and a little-endian u32 body length. The
 body contains the kind's required payload followed by a u32 count of tagged
 fields. Each field contains a one-byte tag, a u32 byte length, and exactly that
-many bytes. Senders write a count of zero. The body length includes the count
-and all fields. The complete frame is limited to 16 MiB plus 64 bytes.
+many bytes. An empty list has count zero. The body length includes the count and
+all fields. The complete frame is limited to 16 MiB plus 64 bytes.
 
 Readers check the body length against the frame even for an unknown kind, whose
 body they skip whole. For a known kind they skip unknown fields by length and
 require the list to end exactly at the body boundary. The session sequence of a
-server message starts at byte offset ten. The browser host dispatches only
+sequenced delivery starts at byte offset ten. The browser host dispatches only
 recognized view messages to the core.
 
 The [view and event vectors](../server/tests/protocol-vectors.hex) cover
 subscribe (0), window (1), unsubscribe (2), event (3), first (4), frame (5),
 refusal (6), stream (7), and designateRoot (12). The
 [source vectors](tests/source.hex) cover the four kinds below.
+
+### Several sessions on one connection (CONN-24)
+
+A `welcome` may state the positive u32 session limit in tag 8. Without it the
+client uses one session. To open another session, send `further` (kind 30, empty
+field list, `43524142011e0400000000000000`). Only one handshake can be pending.
+The challenge and open carry fresh proofs as for the first session. Open tag 11
+holds the encoded `reads-for` grant separately from the acting chain in tag 7. A
+refusal ends only the pending handshake.
+
+Tag 13 carries the connection-local session number as a four-byte little-endian
+u32. The first session uses no tag. A further welcome assigns a nonzero number.
+Each session message repeats its number, including renewals, closings and
+sequenced deliveries. A frame's deltas, refusals and outcomes share its session.
+The tag occurs at most once and follows the other known fields in canonical
+order. An explicit zero is invalid.
+
+Rust callers use `session::Further` for the connection request and
+`session::Routing` to read or attach these fields alongside the payload codecs.
+The TypeScript codecs expose `session`, `maxSessions` and `readsFor` on the
+corresponding messages. The [shared vectors](vectors/messages.json) include the
+canonical envelopes.
 
 ## Requests and replies
 

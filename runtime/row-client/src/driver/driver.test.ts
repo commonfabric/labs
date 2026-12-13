@@ -3,6 +3,8 @@ import { fromFileUrl, join } from "@std/path";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { withServer } from "../../integration/browser.ts";
+import { createSpace, instantiate } from "../../integration/directory.ts";
 import { buildFixture } from "../../scripts/native-fixture.ts";
 import { SigningKey } from "../identity/mod.ts";
 import {
@@ -34,14 +36,16 @@ async function runServer(
     new URL("../../../core/server/tests/driver.rs", import.meta.url),
   );
   const { fixture, server } = await buildFixture(dir, source);
-  const written = await new Deno.Command(fixture, { cwd: dir }).output();
-  expect(written.success).toBe(true);
   const key = new SigningKey();
   const seed = crypto.getRandomValues(new Uint8Array(32));
   const serverDid = new SigningKey(seed).did;
   const file = join(dir, "deployment.seed");
   await Deno.writeFile(file, seed, { mode: 0o600 });
-  const space = "01".repeat(32);
+  const lineage = "01".repeat(32);
+  await Deno.writeTextFile(
+    join(dir, "creation.json"),
+    JSON.stringify({ creators: { [key.did]: 1 } }),
+  );
   await Deno.mkdir(join(dir, "public"));
   const config = join(dir, "server.json");
   await Deno.writeTextFile(
@@ -49,56 +53,50 @@ async function runServer(
     JSON.stringify({
       listen: "127.0.0.1:0",
       server: serverDid,
-      principals: [key.did],
-      pattern_owners: { [space]: key.did },
+      data_dir: dir,
       static_dir: join(dir, "public"),
-      database: join(dir, "space.sqlite"),
-      space,
-      plans: [join(dir, "root.plan")],
     }),
   );
-  const child = new Deno.Command(server, {
-    env: { CF_ROW_SIGNING_SEED_FILE: file },
-    args: ["--compile-mode", "in-process", config],
-    stderr: "piped",
-  }).spawn();
-  const listening = Promise.withResolvers<string>();
-  let log = "";
-  const logs = child.stderr.pipeThrough(new TextDecoderStream())
-    .pipeTo(
-      new WritableStream({
-        write(chunk) {
-          log += chunk;
-          const address =
-            /^Compiled-row server listening on (127\.0\.0\.1:\d+)\n/m.exec(log);
-          if (address) listening.resolve("http://" + address[1]);
-        },
-        close() {
-          listening.reject(new Error("Server exited before listening\n" + log));
-        },
-      }),
+  const serve = (visit: (url: string) => Promise<void>) =>
+    withServer(
+      server,
+      ["--compile-mode", "in-process", config],
+      (host) => visit("http://" + host),
+      { CF_ROW_SIGNING_SEED_FILE: file },
     );
-  const drivers: RowDriver[] = [];
-  try {
-    const url = await listening.promise;
-    await run(async () => {
-      const driver = await RowDriver.connect(url, key, serverDid);
-      drivers.push(driver);
-      return driver;
-    });
-  } finally {
-    await Promise.all(drivers.map((driver) => driver.close()));
-    stopServer(child);
-    await Promise.all([child.status, logs]);
-  }
-}
-
-function stopServer(child: Deno.ChildProcess) {
-  try {
-    child.kill("SIGTERM");
-  } catch (error) {
-    if (!(error instanceof Deno.errors.NotFound)) throw error;
-  }
+  // The hand-authored plan is installed into the stopped space, then
+  // instantiated by its owner through the permanent space instance.
+  let space = "";
+  await serve(async (url) => {
+    ({ space } = await createSpace(url, serverDid, key, lineage));
+  });
+  const written = await new Deno.Command(fixture, {
+    cwd: dir,
+    args: [join(dir, "spaces", "data", space, "space.sqlite")],
+  }).output();
+  expect(written.success).toBe(true);
+  await serve(async (url) => {
+    const owner = await RowDriver.connectDirectory(url, key, serverDid, space);
+    try {
+      await instantiate(owner, lineage);
+    } finally {
+      await owner.close();
+    }
+    const drivers: RowDriver[] = [];
+    try {
+      await run(async () => {
+        const driver = await RowDriver.connect(
+          url + "/spaces/" + space,
+          key,
+          serverDid,
+        );
+        drivers.push(driver);
+        return driver;
+      });
+    } finally {
+      await Promise.all(drivers.map((driver) => driver.close()));
+    }
+  });
 }
 
 describe("RowDriver", () => {
@@ -236,7 +234,7 @@ describe("RowDriver", () => {
             .kind,
         ).toBe("frame");
         expect((await driver.source()).result.kind).toBe("no-source");
-        const event = driver.event(0, argumentsForAdd(), "42");
+        const event = driver.event(0, argumentsForAdd(), "42".repeat(32));
         const result = await driver.invoke(event);
         if (result.kind !== "committed") throw new Error(result.kind);
         expect(result.minted.length).toBe(1);
@@ -270,12 +268,12 @@ describe("RowDriver", () => {
         const retry = await connect();
         expect(retry.root).toEqual(driver.root);
         const resumed = await retry.subscribe(1, first.positions);
-        if (resumed.kind !== "frame") {
-          throw new Error("Expected a resume delta");
+        if (resumed.kind !== "first") {
+          throw new Error("Expected a replacement baseline");
         }
         expect(resumed.seq).toBe(1n);
-        expect(resumed.deltas[0].positions.space).toBe(result.positions.space);
-        expect(resumed.deltas[0].delta.length).toBeGreaterThan(0);
+        expect(resumed.positions.space).toBe(result.positions.space);
+        expect(resumed.rows.length).toBeGreaterThan(0);
         expect(await retry.invoke(event)).toEqual(result);
 
         const entry = "main.tsx";

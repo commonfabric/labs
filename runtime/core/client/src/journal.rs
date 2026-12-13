@@ -303,13 +303,7 @@ impl Client {
                     || e.is::<tokio_tungstenite::tungstenite::Error>()
                     || e.is::<tokio::time::error::Elapsed>() =>
             {
-                let mut next = Self::connect(
-                    &self.endpoint,
-                    self.credentials.clone(),
-                    self.journal.clone(),
-                    self.branch,
-                )
-                .await?;
+                let mut next = self.reconnect().await?;
                 if next.deployment != self.deployment
                     || next.principal != self.principal
                     || now().saturating_sub(entry.timestamp) >= next.retry_window_ms

@@ -7,6 +7,33 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
+mod routing;
+pub use routing::Routing;
+
+/// Requests one more challenge on an authenticated connection.
+pub const FURTHER: u8 = 30;
+
+/// Connection-level request, outside the exhaustive session control enum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Further;
+
+impl Further {
+    pub fn encode(self) -> Vec<u8> {
+        Writer::message(FURTHER)
+            .finish_message()
+            .expect("empty control")
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        (kind(bytes)? == FURTHER && Routing::decode(bytes).is_some()).then_some(Self)
+    }
+}
+
+/// Checks the envelope length even for a kind the receiver will skip.
+pub fn kind(bytes: &[u8]) -> Option<u8> {
+    Reader::message(bytes).ok().map(|(kind, _)| kind)
+}
+
 /// Space workers mint local session identifiers. A deployment exposes a
 /// single public identifier on all baselines, separate from the bearer token.
 pub fn bind_first_session(identifiers: &mut [u8], id: &[u8; 32]) -> Option<()> {
@@ -184,7 +211,9 @@ impl<'a> Fields<'a> {
 impl Control {
     /// Decodes one known kind, rejecting duplicate fields and trailing bytes.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        Self::parse(bytes).ok()
+        let message = Self::parse(bytes).ok()?;
+        Routing::decode(bytes)?;
+        Some(message)
     }
 
     fn parse(bytes: &[u8]) -> Result<Self> {

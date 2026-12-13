@@ -1,20 +1,11 @@
 /** A signed row session for driving a live server without prediction. */
 
-import {
-  authenticateSocket,
-  discontinuity,
-  sessionSocket,
-} from "../host/transport.ts";
+import { discontinuity, sessionSocket } from "../host/transport.ts";
 import { didFromDigest, type SigningKey } from "../identity/mod.ts";
 import {
   type Bytes,
   type Column,
-  decodeDescription,
-  decodeResolution,
   decodeRows,
-  decodeServerMessage,
-  decodeSettled,
-  decodeSpaceMessage,
   type Describe,
   type Described,
   encodeDescription,
@@ -26,41 +17,37 @@ import {
   type FrameMessage,
   FrameReader,
   type KnownClientMessage,
-  type KnownServerMessage,
   type LockMode,
   type OutcomeQuery,
   outcomeQuery,
   type Positions,
   type Resolve,
-  type ResolvedMessage,
   type ResultValue,
   type SavePattern,
-  SETTLED,
-  type Settled,
   type SourceBundle,
   spacePosition,
-  type SpaceReply,
   type SpaceRequest,
   spaceReviewEvidence,
   spaceReviewSigningBytes,
   spaceVerbs,
   type SubscribeMessage,
   type ViewWindow,
+  type Welcome,
 } from "../protocol/mod.ts";
+
+import {
+  Connection,
+  type Delivery,
+  type SessionOptions,
+} from "./connection.ts";
+
+export type { SessionOptions } from "./connection.ts";
 
 interface Root {
   instanceId: string;
   planHash: string;
   rootViewId: number;
 }
-
-/** Deliveries recorded in the authenticated session transcript. */
-type Delivery =
-  | KnownServerMessage
-  | Settled
-  | ResolvedMessage
-  | Described
-  | SpaceReply;
 
 /** Outgoing messages on one authenticated connection. */
 type Request =
@@ -101,23 +88,6 @@ export type ConfirmRecovery = (
   space: string,
   position: bigint,
 ) => boolean | Promise<boolean>;
-
-/** Dispatches extension envelopes that have their own codecs. */
-function decodeDelivery(bytes: Bytes) {
-  switch (bytes[5]) {
-    case SETTLED:
-      return decodeSettled(bytes);
-    case 21:
-      return decodeResolution(bytes);
-    case 23:
-      return decodeDescription(bytes);
-    case 27:
-    case 29:
-      return decodeSpaceMessage(bytes);
-    default:
-      return decodeServerMessage(bytes);
-  }
-}
 
 /** Keeps extension requests on the same sequence as subscriptions. */
 function encodeRequest(request: Request) {
@@ -173,64 +143,65 @@ async function bootstrap(base: string, token: string, planHash?: string) {
 
 /** One space connection and its transcript in CLIENT-14 order. */
 export class RowDriver {
-  readonly #socket: WebSocket;
+  readonly #connection: Connection;
+  readonly #welcome?: Welcome;
   readonly #space: string;
   readonly #root?: Root;
   readonly #key: SigningKey;
   #reserved?: string;
   readonly #messages: Delivery[] = [];
   readonly #listeners = new Set<(frame: FrameMessage) => void>();
-  readonly #closed = Promise.withResolvers<void>();
   #changed = Promise.withResolvers<void>();
   #failure?: Error;
   #request = 0;
 
   private constructor(
-    socket: WebSocket,
+    connection: Connection,
     space: string,
     key: SigningKey,
+    welcome?: Welcome,
     root?: Root,
   ) {
     this.#key = key;
-    this.#socket = socket;
+    this.#connection = connection;
+    this.#welcome = welcome;
     this.#space = space;
     this.#root = root;
-    socket.onclose = () => {
-      this.#listeners.clear();
-      this.#failure ??= new Error("Row session closed");
+    connection.bind(this.session, (message) => {
+      if (message.seq !== BigInt(this.#messages.length + 1)) {
+        throw new Error("Unexpected session sequence " + message.seq);
+      }
+      this.#messages.push(message);
       this.#changed.resolve();
-      this.#closed.resolve();
-    };
-    socket.onmessage = ({ data }) => {
-      try {
-        if (!(data instanceof ArrayBuffer)) {
-          throw new Error("Expected binary reply");
-        }
-        const bytes = new Uint8Array(data);
-        const message = decodeDelivery(bytes);
-        if (!("seq" in message)) return;
-        if (message.seq !== BigInt(this.#messages.length + 1)) {
-          throw new Error("Unexpected session sequence " + message.seq);
-        }
-        this.#messages.push(message);
-        this.#changed.resolve();
-        this.#changed = Promise.withResolvers<void>();
-      } catch (error) {
-        this.#failure = new Error("Invalid row delivery", { cause: error });
-        this.#changed.resolve();
-        socket.close();
-        return;
+      this.#changed = Promise.withResolvers<void>();
+      if (message.kind === "frame") {
+        for (const listener of this.#listeners) listener(message);
       }
-      const frame = this.#messages.at(-1);
-      if (frame?.kind === "frame") {
-        for (const listener of this.#listeners) listener(frame);
-      }
-    };
+    }, (error) => {
+      this.#listeners.clear();
+      this.#failure = error;
+      this.#changed.resolve();
+    });
   }
 
   //
   // Instance members
   //
+
+  /** Connection-local number assigned to this transcript. */
+  get session() {
+    return this.#welcome?.session ?? 0;
+  }
+
+  /** Maximum number of simultaneous sessions advertised by the deployment. */
+  get maxSessions() {
+    return this.#connection.maxSessions;
+  }
+
+  /** Acting principal verified against the deployment's welcome. */
+  get principal() {
+    return this.#welcome?.principal ?? this.#key.did;
+  }
 
   /** The selected root and the executable currently installed there. */
   get root(): Readonly<Root> {
@@ -241,6 +212,18 @@ export class RowDriver {
   /** All known deliveries, including streams and unrelated deltas. */
   get messages(): readonly Delivery[] {
     return this.#messages;
+  }
+
+  /** Opens a directory session with explicit instance coordinates on the same socket. */
+  async openFurtherSession(key: SigningKey, options: SessionOptions = {}) {
+    if (this.#failure) throw this.#failure;
+    const welcome = await this.#connection.open(key, options);
+    return new RowDriver(
+      this.#connection,
+      this.#space,
+      key,
+      welcome,
+    );
   }
 
   /** Observes new frames, including changes committed by another session. */
@@ -313,7 +296,7 @@ export class RowDriver {
     if (this.#reserved) return this.#reserved;
     const did = didFromDigest(Uint8Array.fromHex(this.#space));
     const target = await this.resolve(
-      `cf://${new URL(this.#socket.url).host}/${did}/~space`,
+      `cf://${this.#connection.authority}/${did}/~space`,
     );
     if (target.kind === "unavailable") throw new Error("Directory busy");
     if (
@@ -486,6 +469,7 @@ export class RowDriver {
     options: CallOptions = {},
   ): EventMessage {
     return {
+      ...(this.session && { session: this.session }),
       kind: "event",
       clientEventId,
       space: this.#space,
@@ -617,10 +601,9 @@ export class RowDriver {
     return this.#messages[index];
   }
 
-  /** Waits for the socket to finish closing. */
+  /** Closes the shared socket and all its sessions. */
   close() {
-    this.#socket.close();
-    return this.#closed.promise;
+    return this.#connection.close();
   }
 
   /** Reads complete windows in server order, advancing by the last row ID. */
@@ -679,10 +662,10 @@ export class RowDriver {
 
   #send(request: Request) {
     if (this.#failure) throw this.#failure;
-    if (this.#socket.readyState !== WebSocket.OPEN) {
-      throw new Error("Row session closed");
-    }
-    this.#socket.send(encodeRequest(request));
+    this.#connection.send(
+      encodeRequest({ ...request, session: this.session }),
+      this.#welcome,
+    );
   }
 
   /** Matches window and resume deltas by both subscription and request. */
@@ -731,7 +714,20 @@ export class RowDriver {
   /** Takes ownership of a freshly authenticated directory socket. */
   static directory(socket: WebSocket, space: string, key: SigningKey) {
     if (!digest.test(space)) throw new TypeError("Invalid space ID");
-    return new RowDriver(socket, space, key);
+    return new RowDriver(new Connection(socket), space, key);
+  }
+
+  /** Authenticates a fresh socket against a pinned deployment. */
+  static async authenticate(
+    socket: WebSocket,
+    space: string,
+    key: SigningKey,
+    server: string,
+  ) {
+    if (!digest.test(space)) throw new TypeError("Invalid space ID");
+    const connection = new Connection(socket, server);
+    const welcome = await connection.open(key);
+    return new RowDriver(connection, space, key, welcome);
   }
 
   /** Opens a signed directory session with explicit instance coordinates. */
@@ -743,8 +739,7 @@ export class RowDriver {
   ) {
     const socket = await sessionSocket(url, server);
     try {
-      await authenticateSocket(socket, { key, identity: server });
-      return RowDriver.directory(socket, space, key);
+      return await RowDriver.authenticate(socket, space, key, server);
     } catch (error) {
       socket.close();
       throw error;
@@ -761,10 +756,8 @@ export class RowDriver {
     const base = url.replace(/\/$/, "");
     const socket = await sessionSocket(base, server);
     try {
-      const welcome = await authenticateSocket(socket, {
-        key,
-        identity: server,
-      });
+      const connection = new Connection(socket, server);
+      const welcome = await connection.open(key);
       const { spaceId, root } = await bootstrap(
         base,
         welcome.token.toHex(),
@@ -773,7 +766,7 @@ export class RowDriver {
       if (socket.readyState !== WebSocket.OPEN) {
         throw new Error("Row session closed during bootstrap");
       }
-      return new RowDriver(socket, spaceId, key, root);
+      return new RowDriver(connection, spaceId, key, welcome, root);
     } catch (error) {
       socket.close();
       throw error;

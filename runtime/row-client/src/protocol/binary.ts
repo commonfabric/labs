@@ -14,6 +14,14 @@ const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 /** A complete frame or slice of an owned frame. */
 export type Bytes = Uint8Array<ArrayBuffer>;
 
+/** Connection-local address shared by a message and all its nested deltas. */
+export interface Session {
+  /** Assigned by the welcome. Absence denotes session zero. */
+  readonly session?: number;
+}
+
+const sessionTag = 13;
+
 /** Reads fixed-width little-endian values and bounded length-prefixed fields. */
 export class FrameReader {
   readonly #bytes: Bytes;
@@ -100,15 +108,23 @@ export class FrameReader {
   }
 
   /** Consumes the bounded list of tagged fields at the end of a message. */
-  endMessage(field?: (tag: number, bytes: Bytes) => void): void {
+  endMessage(field?: (tag: number, bytes: Bytes) => void): Session {
+    let session: number | undefined;
     const count = this.u32();
     if (count > maxCollection) throw new RangeError("Oversized field list");
     for (let i = 0; i < count; i++) {
       const tag = this.u8();
-      if (field) field(tag, this.blob());
+      if (tag === sessionTag) {
+        if (session !== undefined || this.u32() !== 4) {
+          throw new TypeError("Invalid session field");
+        }
+        session = this.u32();
+        if (!session) throw new TypeError("Expected a nonzero session");
+      } else if (field) field(tag, this.blob());
       else this.#take(this.u32());
     }
     this.end();
+    return session === undefined ? {} : { session };
   }
 
   /** Returns the rest of the frame. */
@@ -232,7 +248,15 @@ export class FrameWriter {
   }
 
   /** Appends tagged fields and records the complete body length. */
-  finishMessage(fields: readonly (readonly [number, Bytes])[] = []): Bytes {
+  finishMessage(
+    fields: readonly (readonly [number, Bytes])[] = [],
+    session = 0,
+  ): Bytes {
+    if (session !== 0) {
+      const number = new FrameWriter("payload");
+      number.u32(session);
+      fields = [...fields, [sessionTag, number.finish()]];
+    }
     this.list(fields, ([tag, bytes]) => {
       this.u8(tag);
       this.blob(bytes);

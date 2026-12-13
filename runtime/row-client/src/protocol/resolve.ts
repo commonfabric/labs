@@ -6,11 +6,12 @@ import {
   FrameReader,
   FrameWriter,
   readEnvelope,
+  type Session,
 } from "./binary.ts";
 import { branchField, readBranch, writeHash } from "./source.ts";
 
 /** A canonical designation at the session's deployment. */
-export interface Resolve {
+export interface Resolve extends Session {
   readonly kind: "resolve";
   readonly branch?: bigint;
   readonly requestId: number;
@@ -36,7 +37,7 @@ export type Designation =
   | { readonly kind: "field"; readonly path: readonly number[] };
 
 /** One sequenced response, correlated by the client's request number. */
-export interface ResolvedMessage {
+export interface ResolvedMessage extends Session {
   readonly kind: "resolved";
   readonly seq: bigint;
   readonly requestId: number;
@@ -155,7 +156,7 @@ export function encodeResolution(message: Resolve | ResolvedMessage): Bytes {
   if (message.kind === "resolve" && message.branch !== undefined) {
     fields.push(branchField(message.branch));
   }
-  return w.finishMessage(fields);
+  return w.finishMessage(fields, message.session);
 }
 
 /** Reads known fields once each and skips bounded extensions in any order. */
@@ -166,7 +167,7 @@ function readResolution(
   const seq = tag === 21 ? r.u64() : undefined;
   const fields = new Map<number, Bytes>();
   let branch: bigint | undefined;
-  r.endMessage((key, value) => {
+  const route = r.endMessage((key, value) => {
     if (tag === 20 && key === 6) branch = readBranch(value, branch);
     if (key !== 1 && key !== 2) return;
     if (fields.has(key)) throw new TypeError("Duplicate resolution field");
@@ -183,6 +184,7 @@ function readResolution(
   }
   if (seq === undefined) {
     return {
+      ...route,
       kind: "resolve",
       ...(branch !== undefined && { branch }),
       requestId,
@@ -211,7 +213,7 @@ function readResolution(
       throw new TypeError("Invalid resolution");
   }
   body.end();
-  return { kind: "resolved", seq, requestId, result };
+  return { ...route, kind: "resolved", seq, requestId, result };
 }
 
 /** Decodes one complete resolution request or reply. */

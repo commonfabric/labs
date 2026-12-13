@@ -7,6 +7,7 @@ import {
   FrameReader,
   FrameWriter,
   readEnvelope,
+  type Session,
 } from "./binary.ts";
 import { queryFields, readQueryFields } from "./codec.ts";
 import { readValue, type ResultValue, writeValue } from "./outcome.ts";
@@ -26,41 +27,47 @@ export type ReviewedVerb = 1 | 2 | 4 | 5 | 6;
 
 /** A space creation or nonce request carries no session authority of its own. */
 export type SpaceRequest =
-  | {
-    readonly kind: "create";
-    readonly requestId: number;
-    readonly genesis: Genesis;
-  }
-  | {
-    readonly kind: "review";
-    readonly requestId: number;
-    readonly space: string;
-    readonly verbId: ReviewedVerb;
-  };
+  & Session
+  & (
+    | {
+      readonly kind: "create";
+      readonly requestId: number;
+      readonly genesis: Genesis;
+    }
+    | {
+      readonly kind: "review";
+      readonly requestId: number;
+      readonly space: string;
+      readonly verbId: ReviewedVerb;
+    }
+  );
 
-/** Replies share the delivery sequence of all spaces on the socket. */
+/** Replies share the delivery sequence of all spaces in the session. */
 export type SpaceReply =
-  | {
-    readonly kind: "created";
-    readonly seq: bigint;
-    readonly requestId: number;
-    readonly result:
-      | {
-        readonly kind: "created";
-        readonly space: string;
-        readonly generation: bigint;
-        readonly spaceInstance: string;
-      }
-      | { readonly kind: "refused" }
-      | { readonly kind: "busy"; readonly retryAfterMs: number };
-  }
-  | {
-    readonly kind: "nonce";
-    readonly seq: bigint;
-    readonly requestId: number;
-    readonly nonce: string;
-    readonly expiresAtMs: bigint;
-  };
+  & Session
+  & (
+    | {
+      readonly kind: "created";
+      readonly seq: bigint;
+      readonly requestId: number;
+      readonly result:
+        | {
+          readonly kind: "created";
+          readonly space: string;
+          readonly generation: bigint;
+          readonly spaceInstance: string;
+        }
+        | { readonly kind: "refused" }
+        | { readonly kind: "busy"; readonly retryAfterMs: number };
+    }
+    | {
+      readonly kind: "nonce";
+      readonly seq: bigint;
+      readonly requestId: number;
+      readonly nonce: string;
+      readonly expiresAtMs: bigint;
+    }
+  );
 
 const kinds = { create: 26, created: 27, review: 28, nonce: 29 };
 const proofLength = 5261;
@@ -149,7 +156,7 @@ export function encodeSpaceMessage(m: SpaceRequest | SpaceReply): Bytes {
       ) {
         throw new TypeError("Invalid genesis signature");
       }
-      return queryFields(w, m.requestId, [
+      return queryFields(w, m, [
         hash(g.space),
         hash(g.firstOwner),
         g.root === undefined ? new Uint8Array() : hash(g.root),
@@ -159,7 +166,7 @@ export function encodeSpaceMessage(m: SpaceRequest | SpaceReply): Bytes {
     }
     case "created": {
       const result = m.result;
-      return queryFields(w, m.requestId, [field((v) => {
+      return queryFields(w, m, [field((v) => {
         switch (result.kind) {
           case "created":
             v.u8(0);
@@ -178,12 +185,12 @@ export function encodeSpaceMessage(m: SpaceRequest | SpaceReply): Bytes {
       })]);
     }
     case "review":
-      return queryFields(w, m.requestId, [
+      return queryFields(w, m, [
         hash(m.space),
         field((v) => v.u32(verb(m.verbId))),
       ]);
     case "nonce":
-      return queryFields(w, m.requestId, [
+      return queryFields(w, m, [
         hash(m.nonce),
         field((v) => v.u64(m.expiresAtMs)),
       ]);
@@ -198,7 +205,7 @@ export function decodeSpaceMessage(bytes: Bytes): SpaceRequest | SpaceReply {
     ? r.u64()
     : undefined;
   if (seq === 0n) throw new TypeError("Invalid delivery sequence");
-  const { requestId, fields } = readQueryFields(
+  const { requestId, fields, route } = readQueryFields(
     r,
     kind === kinds.create ? 6 : kind === kinds.created ? 2 : 3,
   );
@@ -210,6 +217,7 @@ export function decodeSpaceMessage(bytes: Bytes): SpaceRequest | SpaceReply {
   const time = (tag: number) => new FrameReader(fixed(tag, 8), "payload").u64();
   if (kind === kinds.create) {
     return {
+      ...route,
       kind: "create",
       requestId,
       genesis: {
@@ -223,6 +231,7 @@ export function decodeSpaceMessage(bytes: Bytes): SpaceRequest | SpaceReply {
   }
   if (kind === kinds.review) {
     return {
+      ...route,
       kind: "review",
       requestId,
       space: fixed(2).toHex(),
@@ -232,6 +241,7 @@ export function decodeSpaceMessage(bytes: Bytes): SpaceRequest | SpaceReply {
   if (seq === undefined) throw new TypeError("Unknown space message");
   if (kind === kinds.nonce) {
     return {
+      ...route,
       kind: "nonce",
       seq,
       requestId,
@@ -260,7 +270,7 @@ export function decodeSpaceMessage(bytes: Bytes): SpaceRequest | SpaceReply {
       throw new TypeError("Invalid creation result");
   }
   v.end();
-  return { kind: "created", seq, requestId, result };
+  return { ...route, kind: "created", seq, requestId, result };
 }
 
 /** Permanent identifiers used in reserved events and views. */

@@ -107,6 +107,8 @@ describe("codec", () => {
     it("preserves the signed facts and canonical tags across Rust and TypeScript", () => {
       for (const v of [...corpus.spaces.accepted, ...corpus.spaces.skipped]) {
         const m = decodeSpaceMessage(Uint8Array.fromHex(v.hex));
+        const tagged = { ...m, session: 42 };
+        expect(decodeSpaceMessage(encodeSpaceMessage(tagged))).toEqual(tagged);
         expect(
           JSON.parse(
             JSON.stringify(m, (_, x) => typeof x === "bigint" ? String(x) : x),
@@ -218,6 +220,10 @@ describe("codec", () => {
         sessionValues: new Uint8Array(),
       } as const;
       const query = await outcomeQuery(9, event);
+      expect(await outcomeQuery(9, { ...event, session: 42 })).toEqual({
+        ...query,
+        session: 42,
+      });
       expect(query.target).toBe(
         "5bca61d3f5e4a179825691c11264072beb2aec6a766326d95e049e968c1bda65",
       );
@@ -241,6 +247,12 @@ describe("codec", () => {
         const m = bytes[5] === 24
           ? decodeOutcomeQuery(bytes)
           : decodeSettled(bytes);
+        const tagged = { ...m, session: 42 };
+        expect(
+          tagged.kind === "outcome"
+            ? decodeOutcomeQuery(encodeOutcomeQuery(tagged))
+            : decodeSettled(encodeSettled(tagged)),
+        ).toEqual(tagged);
         const encoded = m.kind === "outcome"
           ? encodeOutcomeQuery(m)
           : encodeSettled(m);
@@ -307,6 +319,9 @@ describe("codec", () => {
           frame.length - 10,
         );
         expect(encodeMessage(message)).toEqual(frame);
+        expect(encodeMessage({ ...message, session: 0 })).toEqual(frame);
+        const tagged = { ...message, session: 0xffff_ffff };
+        expect(decodeMessage(encodeMessage(tagged))).toEqual(tagged);
         if (message.kind === "subscribe" || message.kind === "event") {
           const scoped = { ...message, branch: 1n << 63n };
           expect(decodeClientMessage(encodeMessage(scoped))).toEqual(scoped);
