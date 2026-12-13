@@ -23,6 +23,7 @@ use super::{SpaceId, routing::Subscriber};
 use crate::{
     HostResult,
     auth::{decode_hex, did, hex},
+    connectors::{OutboxDispatcher, Registry as Effects},
     http::PlanAssets,
     resolve::space_instance,
 };
@@ -345,7 +346,16 @@ pub struct Directory {
     pub(crate) shared: Arc<Shared>,
 }
 
+impl Drop for Directory {
+    fn drop(&mut self) {
+        self.shared.stop.cancel();
+    }
+}
+
 pub(crate) struct Shared {
+    pub(super) effects: Arc<Effects>,
+    pub(super) stop: tokio_util::sync::CancellationToken,
+    pub(super) deliveries: Arc<tokio::sync::Semaphore>,
     root: PathBuf,
     pub(super) policy: CreationPolicy,
     plans: PlanAssets,
@@ -397,7 +407,10 @@ impl Directory {
         }
         File::open(&root)?.sync_all()?;
         let mut registry = Registry::default();
-        let records = fs::read_dir(root.join("records"))?.collect::<std::io::Result<Vec<_>>>()?;
+        let mut records =
+            fs::read_dir(root.join("records"))?.collect::<std::io::Result<Vec<_>>>()?;
+        records.sort_unstable_by_key(|entry| entry.file_name());
+        let mut slots = Vec::with_capacity(records.len());
         for entry in records {
             let name = entry.file_name();
             let name = name.to_str().ok_or("Invalid directory record")?;
@@ -409,16 +422,14 @@ impl Directory {
                 return Err("Invalid directory entry".into());
             }
             let record = serde_json::from_slice(&fs::read(entry.path())?)?;
-            let mut slot = SpaceSlot::new(record);
+            slots.push((id, SpaceSlot::new(record)));
+        }
+
+        let effects = crate::config::directory_effects(&root);
+        let resume = reconcile(&root, &policy, &effects, &mut slots)?;
+        for (id, slot) in slots {
             if let Registration::Active { owner, .. } = slot.record {
-                // Reconcile one store at a time, including an interrupted delete.
-                if let Some(live) = slot.open(&root, &policy, id)? {
-                    live.park()?;
-                    *registry.counts.entry(owner).or_default() += 1;
-                } else {
-                    slot.record = Registration::Deleted;
-                    publish(&root, id, &slot.record)?.sync_all()?;
-                }
+                *registry.counts.entry(owner).or_default() += 1;
             }
             registry.slots.insert(id, Arc::new(SpaceMutex::new(slot)));
         }
@@ -435,16 +446,23 @@ impl Directory {
         }
         let registry = Arc::new(Mutex::new(registry));
         let sweeper = Sweeper::start(&root, registry.clone())?;
-        Ok(Self {
-            shared: Arc::new(Shared {
-                root,
-                policy,
-                plans,
-                registry,
-                _sweeper: sweeper,
-                _lock: lock,
-            }),
-        })
+        let shared = Arc::new(Shared {
+            effects,
+            stop: Default::default(),
+            deliveries: Arc::new(tokio::sync::Semaphore::new(8)),
+            root,
+            policy,
+            plans,
+            registry,
+            _sweeper: sweeper,
+            _lock: lock,
+        });
+        for id in resume {
+            let slot = shared.registry.lock().expect("directory registry").slots[&id].clone();
+            let turn = Turn::new(id, slot.try_lock_owned().unwrap(), shared.registry.clone());
+            shared.deliver(turn);
+        }
+        Ok(Self { shared })
     }
 
     /// Parks unsubscribed spaces that have been idle for at least `idle_after`.
@@ -488,6 +506,58 @@ impl Directory {
     }
 }
 
+// Bound simultaneous SQLite writers and their sidecars. Contiguous sorted
+// ranges and ordered joins select the same first failure on every startup.
+// The caller publishes counts and removes orphans only after all workers exit.
+fn reconcile(
+    root: &Path,
+    policy: &CreationPolicy,
+    effects: &Effects,
+    slots: &mut [(SpaceId, SpaceSlot)],
+) -> HostResult<Vec<SpaceId>> {
+    let range = |chunk: &mut [(SpaceId, SpaceSlot)]| -> HostResult<Vec<SpaceId>> {
+        let mut resume = Vec::new();
+        for (id, slot) in chunk {
+            if !matches!(slot.record, Registration::Active { .. }) {
+                continue;
+            }
+            if let Some(live) = slot.open(root, policy, *id, effects)? {
+                if live.application.pending {
+                    resume.push(*id);
+                }
+                live.park()?;
+            } else {
+                slot.record = Registration::Deleted;
+                publish(root, *id, &slot.record)?.sync_all()?;
+            }
+        }
+        Ok(resume)
+    };
+    let workers = thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    if slots.len() < 2 || workers == 1 {
+        return range(slots);
+    }
+    let width = slots.len().div_ceil(workers);
+    thread::scope(|scope| {
+        let jobs = slots
+            .chunks_mut(width)
+            .map(|chunk| {
+                thread::Builder::new()
+                    .name("directory-reconcile".into())
+                    .spawn_scoped(scope, move || range(chunk))
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let mut resume = Vec::new();
+        for job in jobs {
+            resume.extend(
+                job.join()
+                    .map_err(|_| "Directory reconciliation failed")??,
+            );
+        }
+        Ok(resume)
+    })
+}
+
 fn publish(root: &Path, id: SpaceId, record: &Registration) -> HostResult<File> {
     persist(
         &root.join("records").join(hex(&id)),
@@ -502,7 +572,13 @@ fn remove_data(root: &Path, id: SpaceId) -> HostResult<()> {
 }
 
 impl SpaceSlot {
-    fn open(&self, root: &Path, policy: &CreationPolicy, id: SpaceId) -> HostResult<Option<Live>> {
+    fn open(
+        &self,
+        root: &Path,
+        policy: &CreationPolicy,
+        id: SpaceId,
+        effects: &Effects,
+    ) -> HostResult<Option<Live>> {
         let (instance, generation) = match self.record {
             Registration::Active {
                 instance,
@@ -529,8 +605,16 @@ impl SpaceSlot {
             return Err("Space identity or generation mismatch".into());
         }
         let journal = space_instance::journal_path(&store);
-        let reader = store.reader()?;
-        let application = super::application::Worker::new(&mut store)?;
+        let mut reader = store.reader()?;
+        let mut application = super::application::Worker::new(&mut store)?;
+        if !effects.specs().is_empty() {
+            let dispatcher = OutboxDispatcher::open(store, effects.specs().clone())?;
+            application.pending = !dispatcher.outbox().ready()?.is_empty()
+                || !reader
+                    .read(commonfabric_core_store::events::pending_internal)?
+                    .is_empty();
+            store = dispatcher.into_store();
+        }
         let mut core = SpaceInstance::open(store, policy.sender_role)?;
         policy.configure(&mut core);
         if core.space_id() != id {
@@ -548,7 +632,7 @@ impl SpaceSlot {
     pub(super) fn wake(&mut self, directory: &Shared, id: SpaceId) -> HostResult<()> {
         if self.live.is_none() {
             self.live = self
-                .open(&directory.root, &directory.policy, id)?
+                .open(&directory.root, &directory.policy, id, &directory.effects)?
                 .map(Box::new);
         }
         Ok(())

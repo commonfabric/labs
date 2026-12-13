@@ -149,9 +149,6 @@ mod native {
             }
             config.effects = serde_json::from_slice(&fs::read(path)?)?;
         }
-        if !config.effects.is_empty() && matches!(config.mode, Mode::Multi(_)) {
-            return Err("Effect bindings require a single-space configuration".into());
-        }
         let static_dir = config.static_dir.canonicalize()?;
         if config
             .effects
@@ -208,6 +205,9 @@ mod native {
         let result = async {
             let config = match config.mode {
                 Mode::Multi(mut multi) => {
+                    if let Some(registry) = registry {
+                        multi.bind_effects(registry)?;
+                    }
                     for entry in &mut multi.spaces {
                         entry.space_id =
                             hex(&space_digest(&entry.space_id).ok_or("Invalid space identifier")?);

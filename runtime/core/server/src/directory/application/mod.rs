@@ -38,6 +38,7 @@ pub(super) struct Worker {
     admission: ReadAdmission,
     public: u32,
     pub receipts: Receipts,
+    pub pending: bool,
 }
 
 impl Worker {
@@ -55,6 +56,7 @@ impl Worker {
         Ok(Self {
             identity: store.space_identity()?,
             receipts,
+            pending: false,
             admission: admission(store)?,
             public,
         })
@@ -87,8 +89,18 @@ impl Live {
         instance: [u8; 32],
         installed: &InstancePlan,
     ) -> Option<Projection> {
+        self.project_for(peer.session.principal, Some(peer), instance, installed)
+    }
+
+    fn project_for(
+        &self,
+        actor: commonfabric_core_store::events::PrincipalId,
+        peer: Option<&Peer>,
+        instance: [u8; 32],
+        installed: &InstancePlan,
+    ) -> Option<Projection> {
         let plan = &installed.plan;
-        let principal = peer.session.principal.0;
+        let principal = actor.0;
         let partition = u32::from_le_bytes(principal[..4].try_into().ok()?).max(1);
         let mut reader = self.reader.borrow_mut();
         let (store, head) = reader
@@ -158,21 +170,17 @@ impl Live {
                     id,
                 ))
             }));
-            let clearance = crate::describe::clearance(peer.session.principal, &store);
+            let clearance = crate::describe::clearance(actor, &store);
             for (key, row) in self
                 .core
-                .branch_rows(peer.session.principal, view.branch_id, &clearance, keys)
+                .branch_rows(actor, view.branch_id, &clearance, keys)
                 .ok()?
             {
                 collect(key, row);
             }
             let bindings = self
                 .core
-                .bindings_at(
-                    peer.session.principal,
-                    Id::from_bytes(instance),
-                    view.base_batch,
-                )
+                .bindings_at(actor, Id::from_bytes(instance), view.base_batch)
                 .ok()?;
             let position = view.event_count as u64;
             (
@@ -216,7 +224,7 @@ impl Live {
             ..Default::default()
         };
         let mut labels = LabelDictionary::new();
-        let clearance = crate::describe::clearance(peer.session.principal, &store);
+        let clearance = crate::describe::clearance(actor, &store);
         for binding in bindings.values() {
             let Source::Value(value) = &binding.source else {
                 return None;
@@ -250,7 +258,8 @@ impl Live {
                         confidentiality: shape.confidentiality().to_vec(),
                         integrity: shape.integrity().to_vec(),
                     };
-                    if id == 0 && label != Default::default() || !peer.verified.admits_label(&label)
+                    if id == 0 && label != Default::default()
+                        || peer.is_some_and(|p| !p.verified.admits_label(&label))
                     {
                         return None;
                     }
@@ -266,7 +275,7 @@ impl Live {
             classes: store,
             session: BrowserSession {
                 principal: did(&principal),
-                id: peer.id.to_vec(),
+                id: peer.map_or_else(Vec::new, |p| p.id.to_vec()),
             },
             positions,
         })

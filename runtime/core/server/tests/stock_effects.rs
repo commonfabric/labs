@@ -48,7 +48,7 @@ use commonfabric_core_store::{
     outbox::OutboxResponse,
     schema::{RelationKey, Value as Stored},
 };
-use futures_util::{FutureExt, SinkExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::json;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -241,9 +241,15 @@ fn provision_plan(root: &Path, p: &ExecutablePlan, grant: bool) -> PlanHash {
     store
         .set_member(Subject::Principal(principal()), Some(Role::Owner))
         .unwrap();
-    LabelStore::open(&store)
+    install_grant(&mut store, grant);
+    store.park().unwrap();
+    hash
+}
+
+fn install_grant(store: &mut Store, grant: bool) {
+    LabelStore::open(store)
         .unwrap()
-        .write(&mut store, |tx| {
+        .write(store, |tx| {
             tx.intern_class(Label::default())?;
             if grant {
                 tx.record_grant(Grant {
@@ -257,8 +263,6 @@ fn provision_plan(root: &Path, p: &ExecutablePlan, grant: bool) -> PlanHash {
             Ok(())
         })
         .unwrap();
-    store.park().unwrap();
-    hash
 }
 
 fn spec() -> SinkSpec {
@@ -626,6 +630,10 @@ async fn missing_grant_refuses_both_writes() {
     drop(socket);
     assert_eq!(stock.calls.load(Ordering::SeqCst), 0);
     stock.stop().await;
+    verify_refused(root);
+}
+
+fn verify_refused(root: &Path) {
     let store = Store::open(root.join("space.sqlite")).unwrap();
     store
         .reader()
@@ -681,20 +689,18 @@ impl Drop for ServerProcess {
     }
 }
 
-fn configure(root: &Path, addr: SocketAddr, hash: PlanHash, derived: Option<(EffectId, SiteId)>) {
+fn effect_config(
+    addr: SocketAddr,
+    hash: PlanHash,
+    derived: Option<(EffectId, SiteId)>,
+) -> serde_json::Value {
     let (effect, site) = derived.unwrap_or((EffectId(1), SITE));
-    let mut config = json!({
-        "listen":"127.0.0.1:0", "static_dir":root.join("public"),
-        "server":key(99).did().as_str(), "principals":[key(1).did().as_str()],
-        "database":root.join("space.sqlite"), "space":hex(&SPACE),
-        "plans":[root.join(format!("{}.plan", hex(&hash.0)))],
-    });
     let connector = if derived.is_some() {
         json!({"post":{"path":"/write"}})
     } else {
         json!({"http":{"methods":["POST"]}})
     };
-    let effects = json!([{
+    json!([{
         "url":format!("http://{addr}/"), "sink_id":hex(&SINK),
         "connector":connector, "timeout_ms":30_000, "max_response_bytes":4096,
         "idempotent":true, "repeatable":true,
@@ -703,7 +709,17 @@ fn configure(root: &Path, addr: SocketAddr, hash: PlanHash, derived: Option<(Eff
             "site":hex(&site.0), "grant":hex(&GRANT), "lifetime_ms":60_000,
             "demand_installer":derived.map(|_| key(1).did().to_string())
         }]
-    }]);
+    }])
+}
+
+fn configure(root: &Path, addr: SocketAddr, hash: PlanHash, derived: Option<(EffectId, SiteId)>) {
+    let mut config = json!({
+        "listen":"127.0.0.1:0", "static_dir":root.join("public"),
+        "server":key(99).did().as_str(), "principals":[key(1).did().as_str()],
+        "database":root.join("space.sqlite"), "space":hex(&SPACE),
+        "plans":[root.join(format!("{}.plan", hex(&hash.0)))],
+    });
+    let effects = effect_config(addr, hash, derived);
     if derived.is_some() {
         config["principals"] = json!([key(1).did().as_str(), key(2).did().as_str()]);
         Store::open(root.join("space.sqlite"))
@@ -723,6 +739,9 @@ fn configure(root: &Path, addr: SocketAddr, hash: PlanHash, derived: Option<(Eff
 async fn binary(root: &Path) -> (ServerProcess, SocketAddr) {
     use std::io::{BufRead, BufReader};
     let mut command = Command::new(env!("CARGO_BIN_EXE_commonfabric-row-server"));
+    if root.join("seed").exists() {
+        command.env("CF_ROW_SIGNING_SEED_FILE", root.join("seed"));
+    }
     if root.join("effects.json").exists() {
         command.arg("--effects").arg(root.join("effects.json"));
     }
@@ -1065,6 +1084,249 @@ async fn browser_ingress_rollover_preserves_a_live_non_idempotent_attempt() {
         stock.stop().await;
         let id = verify(root, &sink, 0);
         assert!(delta.windows(32).any(|v| v == id));
+    })
+    .await
+    .unwrap();
+}
+
+async fn signed_socket(addr: SocketAddr, signer: u8) -> Socket {
+    use commonfabric_core_abi::session::{ClientKind, Control, Open};
+    use commonfabric_core_server::{auth::PROTOCOL, lifecycle::open_bytes};
+    use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
+
+    let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
+    let (inner, _) = connect_async(request).await.unwrap();
+    let mut socket = Socket {
+        inner,
+        instance: [0; 32],
+    };
+    let challenge = socket.next().await.unwrap().unwrap().into_data();
+    let Control::Challenge {
+        identity, nonce, ..
+    } = Control::decode(&challenge).unwrap()
+    else {
+        panic!("Expected challenge");
+    };
+    assert_eq!(identity, key(99).did().as_str());
+    let open = Control::Open(Open {
+        kind: ClientKind::Row,
+        understands: vec!["base".into()],
+        requires: vec![],
+        client_nonce: [8; 16],
+        signing_key: key(signer).did().to_string(),
+        signature: key(signer)
+            .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
+            .unwrap()
+            .to_vec(),
+        chain: vec![],
+        scope: None,
+        client: None,
+    });
+    let reply = exchange(&mut socket, open.encode().unwrap()).await;
+    assert!(matches!(
+        Control::decode(&reply).unwrap(),
+        Control::Welcome { .. }
+    ));
+    socket
+}
+
+async fn exchange(socket: &mut Socket, bytes: Vec<u8>) -> Vec<u8> {
+    socket.send(Message::Binary(bytes.into())).await.unwrap();
+    socket.next().await.unwrap().unwrap().into_data().to_vec()
+}
+
+fn directory_config(root: &Path, sink: &Sink) -> PlanHash {
+    let plan = application(false);
+    let hash = executable_hash(&plan).unwrap();
+    fs::create_dir(root.join("public")).unwrap();
+    fs::write(root.join("root.plan"), encode_executable(&plan).unwrap()).unwrap();
+    fs::write(root.join("seed"), [99; 32]).unwrap();
+    let effects = effect_config(sink.listener.local_addr().unwrap(), hash, None);
+    fs::write(root.join("effects.json"), effects.to_string()).unwrap();
+    let config = json!({
+        "listen":"127.0.0.1:0", "static_dir":root.join("public"),
+        "server":key(99).did().as_str(), "principals":[key(1).did().as_str(),key(2).did().as_str()],
+        "spaces":[], "plans_dir":root,
+    });
+    fs::write(root.join("server.json"), config.to_string()).unwrap();
+    let policy = json!({
+        "creators":{(key(1).did().as_str()):2}, "plans":["root.plan"]
+    });
+    fs::write(root.join("creation.json"), policy.to_string()).unwrap();
+    hash
+}
+
+async fn create_root(addr: SocketAddr, signer: u8) -> ([u8; 32], [u8; 32]) {
+    use commonfabric_core_abi::{
+        resolve::{Resolve, Resolved, ResolvedMessage},
+        space::{Create, CreateResult, Created, Genesis},
+    };
+    let mut owner = signed_socket(addr, 1).await;
+    let space = key(signer).did().digest();
+    let mut genesis = Genesis {
+        space_id: space,
+        first_owner: principal().0,
+        created_at_ms: 7,
+        root: Some(application(false).header.lineage),
+        signature: vec![],
+    };
+    genesis.signature = key(signer)
+        .try_sign(&genesis.signing_bytes())
+        .unwrap()
+        .to_vec();
+    let create = Create {
+        request_id: 1,
+        genesis,
+    };
+    let created = exchange(&mut owner, create.encode().unwrap()).await;
+    assert!(
+        matches!(Created::decode(&created).unwrap().result, CreateResult::Created {space_id,..} if space_id == space)
+    );
+    let resolve = Resolve {
+        request_id: 2,
+        address: format!("cf://{addr}/{}/~root", key(signer).did().as_str()),
+    };
+    let bytes = exchange(&mut owner, resolve.encode().unwrap()).await;
+    let Resolved::Found { entity, .. } = ResolvedMessage::decode(&bytes).unwrap().result else {
+        panic!("Missing installed root");
+    };
+    (space, entity)
+}
+
+async fn directory_event(
+    addr: SocketAddr,
+    space: [u8; 32],
+    entity: [u8; 32],
+    hash: PlanHash,
+    granted: bool,
+) -> Socket {
+    let (mut owner, _) = subscription(
+        signed_socket(addr, 1).await,
+        space.to_vec(),
+        entity.to_vec(),
+        false,
+        fixture::VIEW.0,
+    )
+    .await;
+    let mut event = browser_event(&owner, 1, hash, &[7; 32]);
+    event.space = space.to_vec();
+    let bytes = exchange(
+        &mut owner,
+        commonfabric_core_abi::Core::encode_event(&event).unwrap(),
+    )
+    .await;
+    let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
+        panic!("Missing event receipt")
+    };
+    assert_eq!(frame.outcomes.len(), 1);
+    match &frame.outcomes[0].kind {
+        Outcome::Committed { .. } if granted => assert_eq!(frame.deltas.len(), 1),
+        Outcome::Refused { reason } if !granted => {
+            assert_eq!(reason.class(), ReasonClass::Policy);
+            assert!(frame.deltas.is_empty());
+        }
+        other => panic!("Unexpected directory event outcome {other:?}"),
+    }
+    owner
+}
+
+#[tokio::test]
+async fn signed_directory_recovers_one_logical_delivery_and_releases_the_receiver_row() {
+    timeout(LIMIT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut sink = Sink::new().await;
+        let hash = directory_config(root, &sink);
+        let (child, addr) = binary(root).await;
+        let (space, entity) = create_root(addr, 10).await;
+        let (neighbor, other) = create_root(addr, 11).await;
+        drop(child);
+
+        // A connector names an existing grant. Provision it under the
+        // exclusive writer lock, independently of the signed genesis.
+        let data = root.join("spaces/data").join(hex(&space));
+        let mut store = Store::open(data.join("space.sqlite")).unwrap();
+        install_grant(&mut store, true);
+        store.park().unwrap();
+
+        let (child, addr) = binary(root).await;
+        let refused = directory_event(addr, neighbor, other, hash, false).await;
+        let owner = directory_event(addr, space, entity, hash, true).await;
+        let held = sink.accept().await;
+        drop(child);
+        drop((owner, refused, held));
+
+        let (child, addr) = binary(root).await;
+        let retry = sink.accept().await;
+        assert_eq!(sink.attempts.len(), 2);
+        assert_eq!(sink.attempts[0], sink.attempts[1]);
+        assert_eq!(sink.keys.len(), 1);
+        Sink::reply(retry).await;
+        let (owner, first) = subscription(
+            signed_socket(addr, 1).await,
+            space.to_vec(),
+            entity.to_vec(),
+            false,
+            fixture::VIEW.0,
+        )
+        .await;
+        drop((owner, child));
+        let row = verify(&data, &sink, 0);
+        assert!(first.rows.windows(32).any(|v| v == row));
+        let denied = root.join("spaces/data").join(hex(&neighbor));
+        verify_refused(&denied);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn directory_publishes_a_live_reply_and_parks_before_the_next_read() {
+    timeout(LIMIT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut sink = Sink::new().await;
+        let hash = directory_config(root, &sink);
+        let (child, addr) = binary(root).await;
+        let (space, entity) = create_root(addr, 10).await;
+        drop(child);
+        let data = root.join("spaces/data").join(hex(&space));
+        let mut store = Store::open(data.join("space.sqlite")).unwrap();
+        install_grant(&mut store, true);
+        store.park().unwrap();
+        fs::write(
+            root.join("spaces/parking.json"),
+            r#"{"idle_ms":0,"sweep_ms":10}"#,
+        )
+        .unwrap();
+
+        let (child, addr) = binary(root).await;
+        let mut owner = directory_event(addr, space, entity, hash, true).await;
+        Sink::reply(sink.accept().await).await;
+        let delta = settled(&mut owner).await;
+        drop(owner);
+
+        // The writer releases this lock only after its readers have closed.
+        let lock = fs::File::open(data.join("space.sqlite-lock")).unwrap();
+        tokio::task::spawn_blocking(move || lock.lock())
+            .await
+            .unwrap()
+            .unwrap();
+        let (owner, first) = subscription(
+            signed_socket(addr, 1).await,
+            space.to_vec(),
+            entity.to_vec(),
+            false,
+            fixture::VIEW.0,
+        )
+        .await;
+        drop((owner, child));
+        let row = verify(&data, &sink, 0);
+        assert!(delta.windows(32).any(|v| v == row));
+        assert!(first.rows.windows(32).any(|v| v == row));
     })
     .await
     .unwrap();

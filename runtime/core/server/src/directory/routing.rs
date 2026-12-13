@@ -179,7 +179,7 @@ impl Shared {
     }
 
     pub(crate) fn dispatch(
-        &self,
+        self: &Arc<Self>,
         turn: Option<Turn>,
         peer: &Arc<Peer>,
         request: Request,
@@ -220,7 +220,45 @@ impl Shared {
         slot.wake(self, id)?;
         let result = self.serve(slot, peer, request, extensions, compiler);
         slot.last_activity = std::time::Instant::now();
+        if slot.live.as_ref().is_some_and(|l| l.application.pending) {
+            self.deliver(turn);
+        }
         result
+    }
+
+    // The dispatcher takes over the exclusive writer until all outstanding
+    // attempts settle. Sweeps skip this slot while the turn is held.
+    pub(super) fn deliver(self: &Arc<Self>, turn: Turn) {
+        let shared = self.clone();
+        tokio::spawn(async move {
+            let permit = tokio::select! {
+                biased;
+                _ = shared.stop.cancelled() => return,
+                permit = shared.deliveries.clone().acquire_owned() => permit.expect("delivery pool"),
+            };
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                if let Err(error) = shared.drain(turn)
+                    && !shared.stop.is_cancelled()
+                {
+                    eprintln!("Directory effect delivery failed: {error}");
+                }
+            });
+        });
+    }
+
+    fn drain(&self, mut turn: Turn) -> HostResult<()> {
+        turn.slot.wake(self, turn.id)?;
+        while turn
+            .slot
+            .live
+            .as_ref()
+            .is_some_and(|l| l.application.pending)
+        {
+            turn.slot
+                .update(|live| live.deliver(&self.policy, &self.effects, &self.stop))?;
+        }
+        Ok(())
     }
 
     fn serve(
@@ -468,7 +506,7 @@ impl Shared {
                 };
                 return slot.update(|live| {
                     let (mut live, kind, changed) =
-                        live.application_event(peer, m, &self.policy, branch)?;
+                        live.application_event(peer, m, &self.policy, &self.effects, branch)?;
                     if let crate::protocol::Outcome::Receipt(r) = &kind
                         && let crate::protocol::Disposition::Committed { positions, .. } =
                             &r.disposition
@@ -562,10 +600,29 @@ impl Live {
         pos
     }
 
+    pub(super) fn publish_response(&mut self, instance: SpaceId) -> HostResult<()> {
+        self.release(None, true, None, Publication::Application(instance))
+    }
+
     fn publish(
         &mut self,
         caller: &Peer,
-        mut reply: Option<EventOutcome>,
+        reply: Option<EventOutcome>,
+        changed: bool,
+        branch: Option<u64>,
+        publication: Publication,
+    ) -> HostResult<()> {
+        self.release(
+            reply.map(|event| (caller, event)),
+            changed,
+            branch,
+            publication,
+        )
+    }
+
+    fn release(
+        &mut self,
+        mut reply: Option<(&Peer, EventOutcome)>,
         changed: bool,
         branch: Option<u64>,
         publication: Publication,
@@ -628,8 +685,8 @@ impl Live {
                         false
                     }
                 });
-                if id == caller.id {
-                    batch.outcomes.extend(reply.take());
+                if reply.as_ref().is_some_and(|(caller, _)| id == caller.id) {
+                    batch.outcomes.extend(reply.take().map(|(_, event)| event));
                 }
                 if batch.outcomes.is_empty() && batch.deltas.is_empty() && ended.is_empty() {
                     return !subscriber.demands.is_empty();
@@ -648,7 +705,7 @@ impl Live {
             });
             self.subscribers = subscribers;
         }
-        if let Some(event) = reply {
+        if let Some((caller, event)) = reply {
             let mut batch = frame();
             batch.outcomes.push(event);
             caller.send(batch.encode_batch(self.generation, &[])?);
