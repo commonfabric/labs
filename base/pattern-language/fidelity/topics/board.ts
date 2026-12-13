@@ -128,27 +128,18 @@ interface Mention {
 
 /** State advanced together at filing. */
 interface Filing {
-  /** Members in filing order. */
-  topics: PerSpace<Default<Topic[], []>>;
+  /** Members in filing order. Only filing can grow the board. */
+  topics: PerSpace<WriteAuthorizedBy<Default<Topic[], []>, typeof file>>;
 
-  /** Highest assigned number. */
-  lastNumber: PerSpace<Default<number, 0>>;
+  /** Sequence allocator. */
+  lastNumber: PerSpace<WriteAuthorizedBy<Default<number, 0>, typeof file>>;
 
-  /** Published count independent of the window. */
-  topicCount: PerSpace<Default<number, 0>>;
+  /** Published count independent of the window. Advances once per successful filing. */
+  topicCount: PerSpace<WriteAuthorizedBy<Default<number, 0>, typeof file>>;
 }
 
 /** Shared records and independently scoped view controls. */
 export interface Board extends Filing {
-  /** Only filing can grow the board. */
-  topics: WriteAuthorizedBy<Filing["topics"], typeof file>;
-
-  /** Sequence allocator. */
-  lastNumber: WriteAuthorizedBy<Filing["lastNumber"], typeof file>;
-
-  /** Advances once per successful filing. */
-  topicCount: WriteAuthorizedBy<Filing["topicCount"], typeof file>;
-
   /** All threads in posting order. */
   comments: PerSpace<Default<Reply[], []>>;
 
