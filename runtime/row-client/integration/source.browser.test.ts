@@ -234,16 +234,30 @@ describe("source", { ignore: unitOnly }, () => {
 
         const offset = cold.traffic().outbound.length;
         const saved = await savePattern(owner, source, lock);
+        if (
+          saved.kind !== "accepted" || saved.outcome.kind !== "committed" ||
+          saved.outcome.result.kind !== "value" ||
+          saved.outcome.result.value.kind !== "bytes"
+        ) throw new Error("Expected a committed installation digest");
+        expect(saved.outcome.result.value.value).toHaveLength(32);
         expect(saved).toEqual({
           kind: "accepted",
           planHash,
           lock,
           diagnostics: [],
           subPlanHashes: [],
+          outcome: {
+            kind: "committed",
+            requestId: expect.any(Number),
+            generation: 0n,
+            positions: { space: 0n },
+            minted: [],
+            result: {
+              kind: "value",
+              value: { kind: "bytes", value: expect.any(Uint8Array) },
+            },
+          },
         });
-        if (saved.kind !== "accepted") {
-          throw new Error("Expected accepted save");
-        }
         const request = cold.traffic().outbound.subarray(offset);
         // FIN and RSV1 on a binary message prove compression on the wire.
         expect(cold.requests.at(-1)).toBe("save");

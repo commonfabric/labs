@@ -93,6 +93,34 @@ interface HoleWriter {
   readonly write: (value: unknown) => boolean;
 }
 
+/** One mounted editor's most recent local edit. */
+interface Editor {
+  /** Local revision, including edits that repeat a value. */
+  revision: number;
+}
+
+// Keep the originating editor off the wire. A submit and its immediate
+// value echoes share this record only for the lifetime of those objects.
+const edits = new WeakMap<RenderEvent | Change, {
+  editor: Editor;
+  revision: number;
+  value: string;
+}>();
+
+/** Associates a gesture's own value echoes with the editor that sent it. */
+export function trackEditReply(
+  gesture: RenderEvent,
+  changes: readonly Change[],
+) {
+  const edit = edits.get(gesture);
+  if (!edit || edit.revision === edit.editor.revision) return;
+  for (const change of changes) {
+    if (change.kind === "SetHole" && change.value === edit.value) {
+      edits.set(change, edit);
+    }
+  }
+}
+
 /** A write suspended until the editing control finishes composing. */
 interface DeferredWrite {
   /** Latest core value for the writer, including resets. */
@@ -136,6 +164,7 @@ export class Renderer {
   readonly #instances = new Map<InstanceId, Mounted>();
   readonly #roots = new Set<Mounted>();
   readonly #deferredWrites = new Map<HoleWriter, DeferredWrite>();
+  readonly #editors = new WeakMap<DomNode, Editor>();
   readonly #startComposition: EventListener;
   readonly #endComposition: EventListener;
   #composing: DomNode | null = null;
@@ -264,8 +293,7 @@ export class Renderer {
         }
         return this.#setHole(
           mounted,
-          change.hole,
-          change.value,
+          change,
           changeIndex,
           report,
         );
@@ -424,6 +452,7 @@ export class Renderer {
         .entries()
     ) {
       const element = atPath(fragment, path) as DomElement;
+      const editor = this.#bindEditor(element, eventType, cleanups);
       const listener: EventListener = (event) => {
         this.#dispatch(
           instance,
@@ -432,6 +461,7 @@ export class Renderer {
           event,
           handles,
           payload,
+          editor,
         );
       };
       element.addEventListener(eventType, listener);
@@ -543,11 +573,12 @@ export class Renderer {
 
   #setHole(
     mounted: Mounted,
-    hole: HoleId,
-    value: unknown,
+    change: Extract<Change, { kind: "SetHole" }>,
     changeIndex: number,
     report: Report,
   ): Fault | undefined {
+    const { hole, value } = change;
+    const edit = edits.get(change);
     const writers = mounted.holes.get(hole);
     if (!writers) return "unknown-target";
     const issue = {
@@ -559,6 +590,10 @@ export class Renderer {
     let accepted = true;
     for (const writer of writers) {
       const { node, editingValue, write } = writer;
+      // Other destinations of this hole still need the prediction.
+      if (editingValue && edit && edit.editor === this.#editors.get(node)) {
+        continue;
+      }
       if (editingValue && this.#composing && node.contains(this.#composing)) {
         this.#deferredWrites.set(writer, { value, issue: deferredIssue });
         continue;
@@ -724,6 +759,28 @@ export class Renderer {
     restore?.();
   }
 
+  /** Shares a revision across the text gestures of one mounted control. */
+  #bindEditor(
+    element: DomElement,
+    eventType: string,
+    cleanups: (() => void)[],
+  ): Editor | undefined {
+    if (
+      (eventType !== "cf-input" && eventType !== "cf-change") ||
+      (element.localName !== "cf-input" && element.localName !== "cf-textarea")
+    ) return;
+    const editor = this.#editors.get(element) ?? { revision: 0 };
+    this.#editors.set(element, editor);
+    if (eventType === "cf-change") {
+      // A debounced change may still be buffered when a reply arrives.
+      // Capture native input before the component schedules its change.
+      const advance = () => editor.revision++;
+      element.addEventListener("input", advance, true);
+      cleanups.push(() => element.removeEventListener("input", advance, true));
+    }
+    return editor;
+  }
+
   #dispatch(
     instance: InstanceRef,
     element: DomElement,
@@ -731,6 +788,7 @@ export class Renderer {
     event: Event,
     handleNames: readonly string[],
     payloadNames: readonly string[],
+    editor: Editor | undefined,
   ): void {
     if (this.#disposed || this.#applying || !this.#root.contains(element)) {
       return;
@@ -770,13 +828,20 @@ export class Renderer {
       );
       return value === undefined ? [] : [[name, value] as const];
     }));
-    this.#options.onEvent?.({
+    const gesture: RenderEvent = {
       instance,
       bindingIndex,
       eventType: event.type,
       handles,
       ...(payloadNames.length > 0 ? { payload } : {}),
-    });
+    };
+    if (editor && Object.is(event.target, element)) {
+      const value = payload.value ?? payload.detail ?? handles.value;
+      if (typeof value === "string") {
+        edits.set(gesture, { editor, revision: ++editor.revision, value });
+      }
+    }
+    this.#options.onEvent?.(gesture);
   }
 }
 
