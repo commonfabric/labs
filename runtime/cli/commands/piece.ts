@@ -6204,10 +6204,12 @@ export const REVISION_UNSUPPORTED_EXIT_CODE = 5;
  * `revision-exists`: the source log holds the `--revision-id`.
  * `revision-unsupported`: the deployment takes neither revision flag.
  * `incompatible`: the candidate does not fit the piece's retained state (its
- * schemas or its stored argument), and no
- * `--dangerously-allow-incompatible-schema` was given.
+ * schemas or its stored argument), as `--check` would report.
  * `invalid-arguments`: the command's arguments were refused before anything
- * was sent, a slug's path once the slug was read. Those five wrote nothing.
+ * was sent, a slug's path once the slug was read.
+ * After any of those five the piece's source is unchanged; after
+ * `source-moved`, `revision-exists` or `incompatible` the candidate program
+ * may already be stored in the space.
  * `outcome-unknown`: any other failure, after which the command does not say
  * whether the source changed.
  */
