@@ -146,8 +146,19 @@ impl<'a> LockSnapshot<'a> {
         for id in plan.interface.verbs.keys() {
             self.name(LockScope::Export, id.0)?;
         }
-        for id in plan.interface.queries.keys() {
-            self.name(LockScope::Export, id.0)?;
+        for (id, export) in &plan.interface.queries {
+            // A template exposes its view number on the wire. The query
+            // behind that view carries the separate export reservation.
+            if let Some(view) = plan.views.get(&ViewId(id.0))
+                && let Some(template) = view.template
+                && view.query == export.query
+            {
+                self.name(LockScope::View, id.0)?;
+                self.name(LockScope::Template, template.0)?;
+                self.name(LockScope::Export, export.query.0)?;
+            } else {
+                self.name(LockScope::Export, id.0)?;
+            }
         }
         for id in plan.interface.outputs.keys() {
             self.name(LockScope::View, id.0)?;
