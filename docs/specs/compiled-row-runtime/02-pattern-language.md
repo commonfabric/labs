@@ -164,14 +164,17 @@ State is declared by TypeScript types, and by nothing else.
   `string`, a decimal, bytes, `Principal`, a `Vector` (SEARCH-6), a
   reference to an instance typed by an interface it exports (LANG-62), a
   pattern reference (LANG-86), a text field and an anchor (LANG-94), a
-  literal union, a record of
-  fields, an array
-  of values, a tagged union of records, another row type, an array of a row
-  type, or one of these wrapped in a scope, a default, or a policy type. A
-  row may hold nested records, tagged unions, and arrays of values, to any
-  depth, as `address: { street, city }` in a person's row. They are stored
-  in the row, and a nested field may declare a policy of its own
-  (DATA-68, LABEL-90).
+  literal union, a record of fields, an array of values, a tagged union
+  of records, another row type, an array of a row type, or one of these
+  wrapped in a scope, a default, or a policy type. The wrappers nest in
+  one order, from the outside in: a wish (LANG-113), the scope type,
+  `Writable`, the policy types, the default, and the field's own type.
+  Each is optional, and a field has at most one scope and one default.
+  Another order is a compile error that shows the field's type in this
+  order. A row may hold nested records, tagged unions, and arrays of
+  values, to any depth, as `address: { street, city }` in a person's
+  row. They are stored in the row, and a nested field may declare a
+  policy of its own (DATA-68, LABEL-90).
 - **LANG-81.** A `Principal` value names a person or an agent. It supports
   `===`, `!==`, and use as the key of a lookup or a join, such as a join to
   a profile for a name to show. No expression reads its text, builds one
@@ -217,6 +220,12 @@ State is declared by TypeScript types, and by nothing else.
   with `set(value)`. A pattern may pass a field it only reads itself, and
   whether a write through it is admitted is decided at commit
   ([Labels and policy](08-labels-and-policy.md#writes-through-a-reference)).
+  Where whoever applies the pattern binds no reference to such an input,
+  the field is the instance's own. It is stored in the scope its
+  declaration gives, and the reference names it. The pattern reads it
+  with `get()`, writes it with `set(value)`, and passes or returns the
+  reference, which is how a pattern exports a field that a reader may
+  write (LANG-85).
 - **LANG-17.** The types keep four things apart. A row that does not exist
   is `undefined` where a row was looked for. A field that holds no value is
   a field whose type includes `undefined`, and it reads as `undefined`. A
@@ -1179,7 +1188,8 @@ implementation plan sets out.
   one field two types; an object literal assigned to a field of a row
   type; a collection of one interface given where a collection of another
   with the same fields is expected; a record added to a collection of an
-  interface that declares a verb; a call of `pattern` with one type
+  interface that declares a verb; a field whose policy type is written
+  outside its scope type; a call of `pattern` with one type
   argument, and one whose function's first parameter has no written
   type; a parameter with no written type; an empty array literal that no
   expected type reaches; a function that calls itself with no written
