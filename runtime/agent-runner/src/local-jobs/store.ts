@@ -24,7 +24,8 @@
  * and the instructions given with a job or a message, which no consent covers.
  * So a job that outlives the process runs with no number to enter. Of a want's
  * grant words it keeps, while the want is live, only an HMAC under a key that
- * lives as long as the process, to tell them from words with another number.
+ * lives as long as the process, to tell them from words with another number, and
+ * of the latest requests and messages so, to tell one sent again from another.
  *
  * A job found `running` when the store opens was cut off by a stop or a
  * crash. It is ended `interrupted` and never run again: a job may already
@@ -429,6 +430,12 @@ export interface LocalJobEnding {
   report?: Record<string, unknown>;
 }
 
+/**
+ * How many requests and messages that held a payment card number the store
+ * can tell from others that end in the same digits, when sent again.
+ */
+const MAX_SENT = 1000;
+
 const PRAGMAS = `
   PRAGMA journal_mode = WAL;
   PRAGMA synchronous = FULL;
@@ -619,7 +626,7 @@ export class LocalJobStore {
   #words = new Map<string, PersonWords>();
 
   /**
-   * The HMAC, under {@link #grantKey}, of the latest words of each want's
+   * The HMAC, under {@link #hmacKey}, of the latest words of each want's
    * standing grant, by person and want, that as written hold a payment card
    * number, while the want is live and its grant gives them; the database
    * holds the words described. So a grant with another number that ends in
@@ -629,8 +636,22 @@ export class LocalJobStore {
   // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
   #grants = new Map<string, string>();
 
-  /** The key of {@link #grants}, which lives only as long as the process. */
-  #grantKey = crypto.getRandomValues(new Uint8Array(32));
+  /**
+   * The HMAC, under {@link #hmacKey}, of each request and message as it was
+   * sent, by its caller and key, that then held a payment card number: the
+   * latest {@link MAX_SENT} of them, whether or not their jobs have ended. So
+   * one sent again under its key is told apart from one with another number
+   * that ends in the same digits, while no copy of either number is kept.
+   */
+  // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+  #sent = new Map<string, string>();
+
+  /**
+   * The key of {@link #grants} and {@link #sent}, which lives only as long as
+   * the process and is never written: without it, an HMAC of a number could be
+   * reversed by trying every number.
+   */
+  #hmacKey = crypto.getRandomValues(new Uint8Array(32));
 
   /**
    * The words of each message, by its `seq`, that as written hold a payment
@@ -739,17 +760,15 @@ export class LocalJobStore {
       `).get({ caller, key: idempotencyKey }) as JobRow | undefined;
       if (existing !== undefined) {
         // The database keeps no card number, so requests are compared as
-        // their numbers are described, and as written too while the store
-        // holds the words, since two numbers can end in the same digits.
-        const held = this.#words.get(existing.id);
+        // their numbers are described, and by their HMAC too while the store
+        // holds it, since two numbers can end in the same digits.
         if (
           existing.profile !== profile ||
           hashStringOf(JSON.parse(existing.request_json)) !==
             hashOfRequest(
               describedAsStored(request, KEPT_AS_WRITTEN.request),
             ) ||
-          (held !== undefined &&
-            JSON.stringify(held) !== JSON.stringify(wordsOf(request)))
+          this.#sentOtherwise(caller, idempotencyKey, request)
         ) return conflict;
         return { id: existing.id, created: false };
       }
@@ -764,6 +783,7 @@ export class LocalJobStore {
         at,
         reads,
       );
+      this.#noteSent(caller, idempotencyKey, request);
       const person = directCommandPersonOf(request.context);
       if (reads && person !== undefined) {
         this.#database.prepare(
@@ -908,7 +928,7 @@ export class LocalJobStore {
       const key = JSON.stringify([person, want]);
       const kept = live && grant !== null &&
           grant !== describeCardNumbers(grant)
-        ? this.#grantDigestOf(grant)
+        ? this.#hmacOf(grant)
         : undefined;
       this.#afterCommit(() => {
         if (kept !== undefined) this.#grants.set(key, kept);
@@ -957,18 +977,19 @@ export class LocalJobStore {
   ):
     | { message: LocalJobMessage; job: LocalJob; created: boolean }
     | LocalJobMessageRefusal {
-    const attachmentsOf = (quotedContext: unknown) =>
-      JSON.stringify({
-        quotedContext,
-        imageAttachments: request.imageAttachments,
-        inputs: request.inputs,
-        foreignSpaces: request.foreignSpaces,
-      });
+    const attached: LocalJobAttachments = {
+      quotedContext: request.quotedContext,
+      imageAttachments: request.imageAttachments,
+      inputs: request.inputs,
+      foreignSpaces: request.foreignSpaces,
+    };
+    const sent = {
+      message: request.message,
+      instructions: request.instructions,
+      ...attached,
+    };
     const attachments = JSON.stringify(
-      describedAsStored(
-        JSON.parse(attachmentsOf(request.quotedContext)),
-        KEPT_AS_WRITTEN.request,
-      ),
+      describedAsStored(attached, KEPT_AS_WRITTEN.request),
     );
     const hasAttachments = attachments !== "{}";
     const result = this.#write(
@@ -989,8 +1010,8 @@ export class LocalJobStore {
           error: "The key already names another request.",
         };
         // The database keeps no card number, so messages are compared as
-        // their numbers are described, and as written too while the store
-        // holds the words, since two numbers can end in the same digits.
+        // their numbers are described, and by their HMAC too while the store
+        // holds it, since two numbers can end in the same digits.
         const described = {
           message: describeCardNumbers(message),
           instructions: instructions === undefined
@@ -999,13 +1020,10 @@ export class LocalJobStore {
         };
         const existing = this.#messageRow(caller, key);
         if (existing !== undefined) {
-          const held = this.#messages.get(existing.seq);
           return existing.target === target &&
               existing.message === described.message &&
               existing.instructions === described.instructions &&
-              (held === undefined ||
-                (held.message === message &&
-                  held.instructions === (instructions ?? null))) &&
+              !this.#sentOtherwise(caller, key, sent) &&
               // A retry must vouch as the first did. A message accepted
               // without reading consent vouched for nothing, so a retry of
               // it passes.
@@ -1095,6 +1113,7 @@ export class LocalJobStore {
             holder: head.id,
             after: head.cancel_requested_at === null ? 0 : 1,
           });
+        this.#noteSent(caller, key, sent);
         const written = { message, instructions: instructions ?? null };
         const row = this.#messageRow(caller, key)!;
         if (
@@ -1521,11 +1540,47 @@ export class LocalJobStore {
     });
   }
 
-  /** The HMAC of a want's grant words, `text`, under {@link #grantKey}. */
-  #grantDigestOf(text: string): string {
+  /** The HMAC of `text` under {@link #hmacKey}. */
+  #hmacOf(text: string): string {
     return encodeHex(
-      hmac(sha256Hash, this.#grantKey, new TextEncoder().encode(text)),
+      hmac(sha256Hash, this.#hmacKey, new TextEncoder().encode(text)),
     );
+  }
+
+  /**
+   * The HMAC of `request`, what a caller sent, or `undefined` when it holds no
+   * payment card number, and so is stored as it was sent.
+   */
+  #sentDigestOf(request: object): string | undefined {
+    const sent = hashOfRequest(request);
+    const stored = hashOfRequest(
+      describedAsStored(request, KEPT_AS_WRITTEN.request),
+    );
+    return sent === stored ? undefined : this.#hmacOf(sent);
+  }
+
+  /** Holds the HMAC of `request`, which `caller` sent under `key` ({@link #sent}). */
+  #noteSent(caller: string, key: string, request: object): void {
+    const digest = this.#sentDigestOf(request);
+    if (digest === undefined) return;
+    this.#afterCommit(() => {
+      this.#sent.set(JSON.stringify([caller, key]), digest);
+      for (const oldest of this.#sent.keys()) {
+        if (this.#sent.size <= MAX_SENT) break;
+        this.#sent.delete(oldest);
+      }
+    });
+  }
+
+  /**
+   * Whether `request`, sent again by `caller` under `key`, is known to hold
+   * another payment card number than what was first sent ({@link #sent}). It
+   * is not where either holds its numbers only as described.
+   */
+  #sentOtherwise(caller: string, key: string, request: object): boolean {
+    const first = this.#sent.get(JSON.stringify([caller, key]));
+    const digest = this.#sentDigestOf(request);
+    return first !== undefined && digest !== undefined && first !== digest;
   }
 
   /** `row`, with its words as written while the store holds them. */
@@ -1725,7 +1780,7 @@ export class LocalJobStore {
       (latest.live === 0 || latest.grant_text === null ||
         latest.grant_text !== describeCardNumbers(grant.text) ||
         (digest !== undefined && cardNumbersIn(grant.text).length > 0 &&
-          digest !== this.#grantDigestOf(grant.text)));
+          digest !== this.#hmacOf(grant.text)));
   }
 
   /**

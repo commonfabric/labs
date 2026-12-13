@@ -1632,7 +1632,7 @@ describe("local-jobs/store", () => {
         expect(store.get("job-3")?.request.quotedContext).toEqual({
           form: DESCRIBED,
         });
-        expect(alike).toMatchObject({ created: false });
+        expect(alike).toMatchObject({ code: "idempotency_conflict" });
         expect(same).toMatchObject({ created: false });
       } finally {
         store.close();
@@ -1812,6 +1812,79 @@ describe("local-jobs/store", () => {
           expect(store.standingGrantEnded(wanting(`pay ${ALIKE}`))).toBe(true);
         } finally {
           store.close();
+        }
+      });
+
+      it("takes a request or message with another number as another once its job has ended, its screen included, until a thousand others were sent after it", () => {
+        const store = openStore();
+        try {
+          const asking = (card: string) =>
+            store.enqueue("cfs:weaver", "ask", "a", paying(card));
+          const showing = (card: string) =>
+            store.enqueue("cfs:weaver", "ask", "s", {
+              ...request(),
+              quotedContext: { form: card },
+            });
+          const message = (card: string) =>
+            store.acceptMessage("job-1", {
+              caller: "cfs:weaver",
+              idempotencyKey: "m",
+              message: `use ${card}`,
+            });
+          asking(CARD);
+          store.claimNext();
+          message(CARD);
+          showing(CARD);
+          store.finish("job-1", { state: "completed" });
+          store.requestCancel("job-2");
+
+          expect(asking(ALIKE)).toHaveProperty("conflict");
+          expect(asking(CARD)).toMatchObject({ created: false });
+          expect(message(ALIKE)).toMatchObject({
+            code: "idempotency_conflict",
+          });
+          expect(message(CARD)).toMatchObject({ created: false });
+          expect(showing(ALIKE)).toHaveProperty("conflict");
+          expect(showing(CARD)).toMatchObject({ created: false });
+          // What the job API hands out of the first is taken as it.
+          expect(asking(DESCRIBED)).toMatchObject({ created: false });
+
+          for (let other = 0; other < 998; other++) {
+            store.enqueue("cfs:weaver", "ask", `other-${other}`, paying());
+          }
+          expect(asking(ALIKE)).toMatchObject({ created: false });
+          expect(message(ALIKE)).toMatchObject({
+            code: "idempotency_conflict",
+          });
+        } finally {
+          store.close();
+        }
+      });
+
+      it("writes nothing of a request's words to the database but as described, nor any digest of them", () => {
+        const path = Deno.makeTempFileSync({ suffix: ".sqlite" });
+        try {
+          const rows = [CARD, ALIKE].map((card) => {
+            const store = LocalJobStore.open(path, {
+              newId: () => "job-1",
+              now: () => new Date(0),
+            });
+            store.enqueue("cfs:weaver", "ask", "a", {
+              ...paying(card),
+              context: undefined,
+            });
+            store.close();
+            const database = new Database(path);
+            const held = database.prepare("SELECT * FROM jobs").all();
+            database.exec("DELETE FROM job_events; DELETE FROM jobs");
+            database.close();
+            return held;
+          });
+
+          expect(rows[0]).toHaveLength(1);
+          expect(rows[0]).toEqual(rows[1]);
+        } finally {
+          Deno.removeSync(path);
         }
       });
 

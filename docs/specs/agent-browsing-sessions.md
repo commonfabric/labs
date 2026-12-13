@@ -623,18 +623,21 @@ gains a source that a declassifier reports as missing today.
       outlives the process, queued or running across a restart, runs with no
       number to enter, so its card entry fails closed. An intent's digest is of
       the words with each number so described. A request or message sent again
-      is compared as written where the runner holds both sides so, since two
-      numbers can end in the same digits, and as described where it holds one
-      only so, as after a restart; a job's standing grant is compared with the
-      want's latest grant by their HMAC while the runner holds both so, and as
-      described otherwise. A listing of jobs by a value of their `context`
-      matches the value as given or as described, so two values shaped like card
-      numbers that end in the same four digits match the same jobs: the runner
-      describes a `context`, which models are shown as the person's screen, but
-      for the command host's ids. The job API hands out jobs, messages and
-      events as the database holds them, so it hands out no number. The browser
-      host's stream alone carries a number the person wrote, into the field it
-      is entered in.
+      is compared with the first as described, and, since two numbers can end in
+      the same digits, by the HMAC under the same key of the whole of what was
+      sent. The runner keeps that HMAC in memory for the latest thousand
+      requests and messages that held a number, after their jobs end too. Where
+      it has none, as after a restart, or where what is sent again holds its
+      numbers only as described, the first comparison decides. A job's standing
+      grant is compared with the want's latest grant by their HMAC while the
+      runner holds both so, and as described otherwise. A listing of jobs by a
+      value of their `context` matches the value as given or as described, so
+      two values shaped like card numbers that end in the same four digits match
+      the same jobs: the runner describes a `context`, which models are shown as
+      the person's screen, but for the command host's ids. The job API hands out
+      jobs, messages and events as the database holds them, so it hands out no
+      number. The browser host's stream alone carries a number the person wrote,
+      into the field it is entered in.
     - A continued run holds none of an earlier run's references, so the person
       writes the number again.
 
