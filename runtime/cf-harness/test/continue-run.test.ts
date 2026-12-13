@@ -636,6 +636,43 @@ describe("continue-run", () => {
     });
   }
 
+  it("goes on from a run only where its read ceiling admits the label of what that run read, refusing before any model request", async () => {
+    await attachmentCells();
+    const ceiling = [
+      "--fabric-api-url",
+      "http://toolshed.test",
+      "--fabric-identity",
+      "keys/agent.pkcs8",
+      "--fabric-space",
+      "space",
+      "--max-confidentiality",
+      JSON.stringify(["did:key:zPerson"]),
+    ];
+    const read = (confidentiality: string[]) => {
+      state.cfcModelContext = {
+        type: "cf-harness.cfc-model-context",
+        version: 1,
+        updatedAt: "2026-12-11T00:00:00.000Z",
+        label: { confidentiality },
+        observations: [],
+      };
+    };
+
+    read(["did:key:zSomeoneElse"]);
+    await save();
+    expect(await run(ceiling)).toBe(1);
+    expect(errors.join("")).toContain(
+      "holds what this run's read ceiling does not admit",
+    );
+    expect(requests).toHaveLength(0);
+    await unchanged();
+
+    read(["did:key:zPerson"]);
+    await save();
+    expect(await run(ceiling)).toBe(0);
+    expect(requests).toHaveLength(1);
+  });
+
   it("refuses a continuation without recorded system-prompt inputs before a model request", async () => {
     delete state.systemPromptInputs;
     await save();

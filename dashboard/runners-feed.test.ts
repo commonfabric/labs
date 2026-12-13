@@ -11,6 +11,7 @@ import {
 import { jobNewsOf, type News, recentKindsOf, runNewsOf } from "./runner-jobs.ts";
 import {
   dashboardRunnersGitHub,
+  type ListedRunner,
   RunnersFeed,
   type RunnersGitHub,
   type RunnersSocket,
@@ -117,7 +118,7 @@ class FakeGitHub implements RunnersGitHub {
   runs = new Map<string, unknown[]>();
   /** The jobs, by run. */
   jobsOf = new Map<number, unknown[]>();
-  runnerList: Runner[] = [];
+  runnerList: ListedRunner[] = [];
   largerList: LargerRunner[] = [];
   /** The repositories whose runs cannot be read, with why. */
   failingRepos = new Map<string, Error>();
@@ -182,7 +183,7 @@ class FakeGitHub implements RunnersGitHub {
     return Promise.resolve(this.jobsOf.get(run) ?? []);
   }
 
-  async runners(): Promise<readonly Runner[]> {
+  async runners(): Promise<readonly ListedRunner[]> {
     this.runnerReads++;
     const hold = this.holdRunners;
     this.holdRunners = undefined;
@@ -288,7 +289,7 @@ describe("runners-feed", () => {
         const directory = await Deno.makeTempDir();
         try {
           const file = `${directory}/recent.json`;
-          const writing = new RunnersFeed(github, relay.webhooks, VERSION, file);
+          const writing = new RunnersFeed(github, relay.webhooks, VERSION, { recent: file });
           await writing.accessForTestingOnly.loaded();
           await relay.open();
           const ran = { status: "completed", conclusion: "success", runner_group_name: "GitHub Actions" };
@@ -297,7 +298,7 @@ describe("runners-feed", () => {
           await relay.deliver("workflow_job", jobPayload(apiJob(12, 2, { labels: ["macos-latest"] })));
           await writing.accessForTestingOnly.saved();
 
-          const reading = new RunnersFeed(new FakeGitHub(), new FakeRelay().webhooks, VERSION, file);
+          const reading = new RunnersFeed(new FakeGitHub(), new FakeRelay().webhooks, VERSION, { recent: file });
           await reading.accessForTestingOnly.loaded();
           expect(reading.accessForTestingOnly.tracker.recent()).toEqual([
             { owner: "example", labels: ["ubuntu-latest"], runnerGroup: "GitHub Actions", at: NOW },
@@ -313,7 +314,7 @@ describe("runners-feed", () => {
         const directory = await Deno.makeTempDir();
         try {
           const file = `${directory}/later/recent.json`;
-          const writing = new RunnersFeed(github, relay.webhooks, VERSION, file);
+          const writing = new RunnersFeed(github, relay.webhooks, VERSION, { recent: file });
           await writing.accessForTestingOnly.loaded();
           await relay.open();
           using errors = stub(console, "error");
@@ -338,7 +339,7 @@ describe("runners-feed", () => {
         const directory = await Deno.makeTempDir();
         try {
           const file = `${directory}/later/recent.json`;
-          const writing = new RunnersFeed(github, relay.webhooks, VERSION, file);
+          const writing = new RunnersFeed(github, relay.webhooks, VERSION, { recent: file });
           await relay.open();
           using _errors = stub(console, "error");
           await relay.deliver("workflow_job", jobPayload(apiJob(11, 1, { status: "completed", runner_group_name: "x" })));
@@ -362,8 +363,8 @@ describe("runners-feed", () => {
           const file = `${directory}/recent.json`;
           const other = new FakeRelay();
           const ran = { status: "completed", conclusion: "success", runner_group_name: "GitHub Actions" };
-          const first = new RunnersFeed(github, relay.webhooks, VERSION, file);
-          const second = new RunnersFeed(new FakeGitHub(), other.webhooks, VERSION, file);
+          const first = new RunnersFeed(github, relay.webhooks, VERSION, { recent: file });
+          const second = new RunnersFeed(new FakeGitHub(), other.webhooks, VERSION, { recent: file });
           await first.accessForTestingOnly.loaded();
           await second.accessForTestingOnly.loaded();
           await relay.open();
@@ -385,7 +386,7 @@ describe("runners-feed", () => {
         try {
           const file = `${directory}/recent.json`;
           await Deno.writeTextFile(file, JSON.stringify([{ owner: "example", labels: ["linux"], runnerGroup: null, at: Date.now() }]));
-          const loading = new RunnersFeed(github, relay.webhooks, VERSION, file);
+          const loading = new RunnersFeed(github, relay.webhooks, VERSION, { recent: file });
           const socket = new FakeSocket();
           github.holdRepositories = Promise.withResolvers();
           github.holdRunners = Promise.withResolvers();
@@ -403,7 +404,7 @@ describe("runners-feed", () => {
         const directory = await Deno.makeTempDir();
         try {
           using errors = stub(console, "error");
-          const unreadable = new RunnersFeed(github, relay.webhooks, VERSION, directory);
+          const unreadable = new RunnersFeed(github, relay.webhooks, VERSION, { recent: directory });
           await unreadable.accessForTestingOnly.loaded();
 
           expect(unreadable.accessForTestingOnly.tracker.recent()).toEqual([]);
@@ -418,13 +419,13 @@ describe("runners-feed", () => {
       it("takes in no kinds of job from a file that is missing, that is not JSON, or that does not hold them", async () => {
         const directory = await Deno.makeTempDir();
         try {
-          const missing = new RunnersFeed(github, relay.webhooks, VERSION, `${directory}/missing.json`);
+          const missing = new RunnersFeed(github, relay.webhooks, VERSION, { recent: `${directory}/missing.json` });
           await Deno.writeTextFile(`${directory}/other.json`, JSON.stringify([{ owner: "example", labels: [1] }, 7]));
           await Deno.writeTextFile(`${directory}/broken.json`, "[{");
-          const broken = new RunnersFeed(github, relay.webhooks, VERSION, `${directory}/broken.json`);
+          const broken = new RunnersFeed(github, relay.webhooks, VERSION, { recent: `${directory}/broken.json` });
           await broken.accessForTestingOnly.loaded();
           expect(broken.accessForTestingOnly.tracker.recent()).toEqual([]);
-          const other = new RunnersFeed(github, relay.webhooks, VERSION, `${directory}/other.json`);
+          const other = new RunnersFeed(github, relay.webhooks, VERSION, { recent: `${directory}/other.json` });
           await missing.accessForTestingOnly.loaded();
           await other.accessForTestingOnly.loaded();
 
@@ -740,7 +741,7 @@ describe("runners-feed", () => {
         it("reads the jobs under way and the runners, and sends every page what it read", async () => {
           github.runs.set(REPO, [apiRun(1)]);
           github.jobsOf.set(1, [apiJob(11, 1), apiJob(12, 1, { status: "in_progress" })]);
-          const runner: Runner = { owner: "example", name: "mac-1", labels: ["mac"], online: true };
+          const runner: Runner = { owner: "example", name: "mac-1", labels: ["mac"], online: true, outOfService: false };
           const larger: LargerRunner = { owner: "example", name: "big", maximum: 4, cores: 8, memory: 32 };
           github.runnerList = [runner];
           github.largerList = [larger];
@@ -851,14 +852,15 @@ describe("runners-feed", () => {
 
         it("reuses a read of the runners for thirty seconds", async () => {
           using time = new FakeTime(NOW);
-          github.runnerList = [{ owner: "example", name: "mac-1", labels: [], online: true }];
+          const runner: Runner = { owner: "example", name: "mac-1", labels: [], online: true, outOfService: false };
+          github.runnerList = [runner];
           await feed.serve(new FakeSocket());
 
           time.tick(29_999);
           const reused = new FakeSocket();
           await feed.serve(reused);
           expect(github.runnerReads).toBe(1);
-          expect(reused.snapshots[0].runners).toEqual(github.runnerList);
+          expect(reused.snapshots[0].runners).toEqual([runner]);
           expect(reused.runnerUpdates).toEqual([]);
 
           time.tick(1);
@@ -886,7 +888,7 @@ describe("runners-feed", () => {
         it("keeps the runners it last read when they cannot be read again", async () => {
           using time = new FakeTime(NOW);
           await relay.open();
-          const runner: Runner = { owner: "example", name: "mac-1", labels: [], online: true };
+          const runner: Runner = { owner: "example", name: "mac-1", labels: [], online: true, outOfService: false };
           github.runnerList = [runner];
           await feed.serve(new FakeSocket());
 
@@ -902,6 +904,306 @@ describe("runners-feed", () => {
             runners: [runner],
             larger: [],
           }]);
+        });
+      });
+
+      describe("the labels of the runners", () => {
+        /** A runner of a Mac, with `labels` as well as those GitHub gives it. */
+        const mac = (...labels: string[]): ListedRunner => ({
+          owner: "example",
+          name: "ci-mac-02-1",
+          labels: ["self-hosted", "macOS", ...labels],
+          online: true,
+        });
+        /** A runner that never had labels of its own. */
+        const bare: ListedRunner = { owner: "example", name: "spare-1", labels: ["self-hosted", "Linux"], online: true };
+
+        /**
+         * Has `on` read `listed` as the runners, thirty seconds after its last
+         * read, and returns the runners it sends a page.
+         */
+        async function shown(on: RunnersFeed, time: FakeTime, listed: ListedRunner[]): Promise<readonly Runner[]> {
+          time.tick(30_000);
+          github.runnerList = listed;
+          const socket = new FakeSocket();
+          await on.serve(socket);
+          expect(socket.runnerUpdates).toHaveLength(1);
+          return socket.runnerUpdates[0].runners;
+        }
+
+        it("marks a runner that loses every label of its own out of service, with the labels it had, until it has some again", async () => {
+          using time = new FakeTime(NOW);
+          expect(await shown(feed, time, [mac("cf-mac", "ci-mac-02"), bare])).toEqual([
+            { ...mac("cf-mac", "ci-mac-02"), outOfService: false },
+            { ...bare, outOfService: false },
+          ]);
+          expect(await shown(feed, time, [mac(), bare])).toEqual([
+            { ...mac("cf-mac", "ci-mac-02"), outOfService: true },
+            { ...bare, outOfService: false },
+          ]);
+          expect(await shown(feed, time, [mac(), bare])).toEqual([
+            { ...mac("cf-mac", "ci-mac-02"), outOfService: true },
+            { ...bare, outOfService: false },
+          ]);
+          expect(await shown(feed, time, [mac("cf-mac-new")])).toEqual([{ ...mac("cf-mac-new"), outOfService: false }]);
+          expect(await shown(feed, time, [mac()])).toEqual([{ ...mac("cf-mac-new"), outOfService: true }]);
+        });
+
+        it("forgets the labels of a runner once two reads in turn do not list it, and not after one", async () => {
+          using time = new FakeTime(NOW);
+          await shown(feed, time, [mac("cf-mac")]);
+          expect(await shown(feed, time, [])).toEqual([]);
+          expect(await shown(feed, time, [mac()])).toEqual([{ ...mac("cf-mac"), outOfService: true }]);
+          expect(await shown(feed, time, [])).toEqual([]);
+          expect(await shown(feed, time, [])).toEqual([]);
+          expect(await shown(feed, time, [mac()])).toEqual([{ ...mac(), outOfService: false }]);
+        });
+
+        it("remembers the labels in the file it is given, which a feed started later takes in", async () => {
+          using time = new FakeTime(NOW);
+          const directory = await Deno.makeTempDir();
+          try {
+            const file = `${directory}/labels.json`;
+            const writing = new RunnersFeed(github, relay.webhooks, VERSION, { labels: file });
+            await shown(writing, time, [mac("cf-mac", "ci-mac-02"), bare]);
+            const runners = [["example/ci-mac-02-1", ["cf-mac", "ci-mac-02"]], ["example/spare-1", []]];
+            expect(JSON.parse(await Deno.readTextFile(file))).toEqual({ at: NOW + 30_000, runners, missed: [] });
+
+            const reading = new RunnersFeed(github, new FakeRelay().webhooks, VERSION, { labels: file });
+            expect(await shown(reading, time, [mac(), bare])).toEqual([
+              { ...mac("cf-mac", "ci-mac-02"), outOfService: true },
+              { ...bare, outOfService: false },
+            ]);
+            expect(JSON.parse(await Deno.readTextFile(file))).toEqual({ at: NOW + 60_000, runners, missed: [] });
+          } finally {
+            await Deno.remove(directory, { recursive: true });
+          }
+        });
+
+        /**
+         * Has a feed read `earlier` as the runners, starting before another
+         * feed sharing its file reads `later`, and finishing after it, and
+         * returns what the file then holds and what the first feed shows.
+         * Calls `meanwhile` between the two reads' ends.
+         */
+        async function raced(
+          time: { tick(ms: number): void },
+          earlier: ListedRunner[],
+          later: ListedRunner[],
+          meanwhile = () => time.tick(1_000),
+        ): Promise<{ file: unknown; shown: readonly Runner[] }> {
+          const directory = await Deno.makeTempDir();
+          try {
+            const file = `${directory}/labels.json`;
+            const slow = new FakeGitHub();
+            const fast = new FakeGitHub();
+            const first = new RunnersFeed(slow, relay.webhooks, VERSION, { labels: file });
+            const second = new RunnersFeed(fast, new FakeRelay().webhooks, VERSION, { labels: file });
+            const hold = Promise.withResolvers<void>();
+            slow.holdRunners = hold;
+            const page = new FakeSocket();
+            const reading = first.serve(page);
+            time.tick(1_000);
+            fast.runnerList = later;
+            await second.serve(new FakeSocket());
+            slow.runnerList = earlier;
+            meanwhile();
+            hold.resolve();
+            await reading;
+            return { file: JSON.parse(await Deno.readTextFile(file)), shown: page.runnerUpdates[0].runners };
+          } finally {
+            await Deno.remove(directory, { recursive: true });
+          }
+        }
+
+        it("keeps what a read that started later found, when one that started earlier writes after it", async () => {
+          using time = new FakeTime(NOW);
+          const added: ListedRunner = { ...bare, name: "spare-2", labels: ["self-hosted", "cf-spare"] };
+          expect((await raced(time, [mac("cf-mac")], [mac("cf-mac-new"), added])).file).toEqual({
+            at: NOW + 1_000,
+            runners: [["example/ci-mac-02-1", ["cf-mac-new"]], ["example/spare-2", ["cf-spare"]]],
+            missed: [],
+          });
+          expect((await raced(time, [mac("cf-mac")], [])).file).toEqual({ at: NOW + 3_000, runners: [], missed: [] });
+          expect(await raced(time, [mac()], [mac("cf-mac-new")])).toEqual({
+            file: { at: NOW + 5_000, runners: [["example/ci-mac-02-1", ["cf-mac-new"]]], missed: [] },
+            shown: [{ ...mac("cf-mac-new"), outOfService: true }],
+          });
+        });
+
+        it("keeps what its file holds when the clock is set back during the read", async () => {
+          // `FakeTime` cannot go backwards.
+          let now = NOW;
+          using _clock = stub(Date, "now", () => now);
+          const time = {
+            tick: (ms: number) => {
+              now += ms;
+            },
+          };
+          const setBack = () => time.tick(-3_600_000);
+          expect((await raced(time, [mac("cf-mac")], [mac("cf-mac-new")], setBack)).file).toEqual({
+            at: NOW + 1_000,
+            runners: [["example/ci-mac-02-1", ["cf-mac-new"]]],
+            missed: [],
+          });
+        });
+
+        it("keeps the labels a read that started earlier found, where the one that started later knew none", async () => {
+          using time = new FakeTime(NOW);
+          expect(await raced(time, [mac("cf-mac")], [mac()])).toEqual({
+            file: { at: NOW + 1_000, runners: [["example/ci-mac-02-1", ["cf-mac"]]], missed: [] },
+            shown: [{ ...mac("cf-mac"), outOfService: false }],
+          });
+          expect((await raced(time, [mac()], [mac()])).file).toEqual({
+            at: NOW + 3_000,
+            runners: [["example/ci-mac-02-1", []]],
+            missed: [],
+          });
+        });
+
+        it("remembers across a restart which runners a read did not list", async () => {
+          using time = new FakeTime(NOW);
+          const directory = await Deno.makeTempDir();
+          try {
+            const file = `${directory}/labels.json`;
+            const feeds = () => new RunnersFeed(github, new FakeRelay().webhooks, VERSION, { labels: file });
+            await shown(feeds(), time, [mac("cf-mac")]);
+            await shown(feeds(), time, []);
+            expect(JSON.parse(await Deno.readTextFile(file)).missed).toEqual(["example/ci-mac-02-1"]);
+            await shown(feeds(), time, []);
+            expect(await shown(feeds(), time, [mac()])).toEqual([{ ...mac(), outOfService: false }]);
+          } finally {
+            await Deno.remove(directory, { recursive: true });
+          }
+        });
+
+        it("takes in no labels from a file that is not JSON, or from its entries that do not hold them", async () => {
+          using time = new FakeTime(NOW);
+          const directory = await Deno.makeTempDir();
+          try {
+            using errors = stub(console, "error");
+            const other = `${directory}/other.json`;
+            await Deno.writeTextFile(
+              other,
+              JSON.stringify({
+                at: NOW,
+                runners: [
+                  ["example/ci-mac-02-1", ["cf-mac"]],
+                  ["example/spare-1", ["spare", 1]],
+                  ["example/spare-1", ["self-hosted"]],
+                  ["example/spare-2", ["self-hosted", "cf-spare"]],
+                  ["example/spare-1"],
+                  7,
+                ],
+              }),
+            );
+            const reading = new RunnersFeed(github, relay.webhooks, VERSION, { labels: other });
+            const spare = { ...bare, name: "spare-2" };
+            expect(await shown(reading, time, [mac(), bare, spare])).toEqual([
+              { ...mac("cf-mac"), outOfService: true },
+              { ...bare, outOfService: false },
+              { ...spare, labels: [...spare.labels, "cf-spare"], outOfService: true },
+            ]);
+            await Deno.writeTextFile(`${directory}/broken.json`, "[[");
+            const broken = new RunnersFeed(github, relay.webhooks, VERSION, { labels: `${directory}/broken.json` });
+            expect(await shown(broken, time, [mac()])).toEqual([{ ...mac(), outOfService: false }]);
+            expect(errors.calls.map((call) => call.args[0])).toEqual([
+              "runners page: the file of the runners' labels is not JSON:",
+            ]);
+          } finally {
+            await Deno.remove(directory, { recursive: true });
+          }
+        });
+
+        it("takes in the labels from a file that holds no time, and none from one that is not an object", async () => {
+          using time = new FakeTime(NOW);
+          const directory = await Deno.makeTempDir();
+          try {
+            const timeless = `${directory}/timeless.json`;
+            await Deno.writeTextFile(timeless, JSON.stringify({ runners: [["example/ci-mac-02-1", ["cf-mac"]]] }));
+            const reading = new RunnersFeed(github, relay.webhooks, VERSION, { labels: timeless });
+            expect(await shown(reading, time, [mac()])).toEqual([{ ...mac("cf-mac"), outOfService: true }]);
+            expect(JSON.parse(await Deno.readTextFile(timeless)).at).toBe(NOW + 30_000);
+            const list = `${directory}/list.json`;
+            await Deno.writeTextFile(list, JSON.stringify([["example/ci-mac-02-1", ["cf-mac"]]]));
+            const other = new RunnersFeed(github, relay.webhooks, VERSION, { labels: list });
+            expect(await shown(other, time, [mac()])).toEqual([{ ...mac(), outOfService: false }]);
+          } finally {
+            await Deno.remove(directory, { recursive: true });
+          }
+        });
+
+        it("keeps the labels its file holds across a restart after the clock is set back", async () => {
+          using time = new FakeTime(NOW);
+          const directory = await Deno.makeTempDir();
+          try {
+            const file = `${directory}/labels.json`;
+            await Deno.writeTextFile(file, JSON.stringify({ at: NOW + 3_600_000, runners: [["example/ci-mac-02-1", ["cf-mac"]]] }));
+            const restarted = new RunnersFeed(github, relay.webhooks, VERSION, { labels: file });
+            expect(await shown(restarted, time, [mac()])).toEqual([{ ...mac("cf-mac"), outOfService: true }]);
+            expect(JSON.parse(await Deno.readTextFile(file)).at).toBe(NOW + 30_000);
+          } finally {
+            await Deno.remove(directory, { recursive: true });
+          }
+        });
+
+        it("starts from what it found itself rather than from a file that says it was written in the future", async () => {
+          using time = new FakeTime(NOW);
+          const directory = await Deno.makeTempDir();
+          try {
+            const file = `${directory}/labels.json`;
+            const reading = new RunnersFeed(github, relay.webhooks, VERSION, { labels: file });
+            await shown(reading, time, [mac("cf-mac")]);
+            const future = { at: NOW + 86_400_000, runners: [["example/ci-mac-02-1", ["old"]]] };
+            await Deno.writeTextFile(file, JSON.stringify(future));
+            expect(await shown(reading, time, [mac()])).toEqual([{ ...mac("cf-mac"), outOfService: true }]);
+            expect(JSON.parse(await Deno.readTextFile(file))).toEqual({
+              at: NOW + 60_000,
+              runners: [["example/ci-mac-02-1", ["cf-mac"]]],
+              missed: [],
+            });
+          } finally {
+            await Deno.remove(directory, { recursive: true });
+          }
+        });
+
+        it("remembers the labels while it runs, and says so, when its file can be read but not written", async () => {
+          using time = new FakeTime(NOW);
+          const directory = await Deno.makeTempDir();
+          try {
+            using errors = stub(console, "error");
+            const file = `${directory}/labels.json`;
+            await Deno.writeTextFile(file, JSON.stringify({ at: 0, runners: [] }));
+            await Deno.writeTextFile(`${file}.lock`, "");
+            await Deno.chmod(directory, 0o555);
+            const unwritable = new RunnersFeed(github, relay.webhooks, VERSION, { labels: file });
+            await shown(unwritable, time, [mac("cf-mac")]);
+            expect(await shown(unwritable, time, [mac()])).toEqual([{ ...mac("cf-mac"), outOfService: true }]);
+            expect(errors.calls.map((call) => call.args[0])).toEqual([
+              "runners page: remembering the runners' labels failed:",
+              "runners page: remembering the runners' labels failed:",
+            ]);
+          } finally {
+            await Deno.chmod(directory, 0o755);
+            await Deno.remove(directory, { recursive: true });
+          }
+        });
+
+        it("remembers the labels while it runs, and says so, when its file cannot be written", async () => {
+          using time = new FakeTime(NOW);
+          const directory = await Deno.makeTempDir();
+          try {
+            using errors = stub(console, "error");
+            const unwritable = new RunnersFeed(github, relay.webhooks, VERSION, { labels: `${directory}/missing/labels.json` });
+            await shown(unwritable, time, [mac("cf-mac")]);
+            expect(await shown(unwritable, time, [mac()])).toEqual([{ ...mac("cf-mac"), outOfService: true }]);
+            expect(errors.calls.map((call) => call.args[0])).toEqual([
+              "runners page: remembering the runners' labels failed:",
+              "runners page: remembering the runners' labels failed:",
+            ]);
+          } finally {
+            await Deno.remove(directory, { recursive: true });
+          }
         });
       });
 

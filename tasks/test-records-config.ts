@@ -35,8 +35,17 @@ export const MINT_WORKFLOW_FILE = "test-records-mint.yml";
 /** The personal key file's name in the configuration directory. */
 export const KEY_FILE_NAME = "test-records-key.json";
 
-/** The delivery identity's name in the configuration directory. */
-export const IDENTITY_FILE_NAME = "test-records-identity.json";
+/**
+ * The name, in the configuration directory, of the delivery identity of a
+ * mint whose key is not installed yet. Installing the key deletes it.
+ */
+export const IDENTITY_FILE_NAME = "test-records-pending-identity.json";
+
+/**
+ * The name earlier versions of the key tool kept the delivery identity
+ * under, for as long as the key it was minted for.
+ */
+export const KEPT_IDENTITY_FILE_NAME = "test-records-identity.json";
 
 const CONFIG_DIR_NAME = "commonfabric";
 const LEGACY_CONFIG_DIR_NAME = "common-fabric";
@@ -62,6 +71,18 @@ export function configDir(
   env: Environment = Deno.env.get,
 ): string | undefined {
   return underConfigHome(CONFIG_DIR_NAME, env);
+}
+
+/**
+ * Where the key tool installs the personal key, and where a test run
+ * looks for it when CF_TEST_RECORDS_KEY_FILE is unset. Undefined when
+ * neither XDG_CONFIG_HOME nor HOME is set.
+ */
+export function keyFilePath(
+  env: Environment = Deno.env.get,
+): string | undefined {
+  const dir = configDir(env);
+  return dir === undefined ? undefined : join(dir, KEY_FILE_NAME);
 }
 
 /**
@@ -138,6 +159,32 @@ export interface PersonalKeyFile {
   private_key: string;
   token_uri: string;
   cf_username: string;
+
+  /** The key's id in IAM, which a mint replacing it names to revoke it. */
+  private_key_id?: string;
+}
+
+/**
+ * Which of an account's keys a mint revokes before it creates the new
+ * one: every key, none, or the one key with this id, which is the key
+ * the requesting machine holds and is replacing.
+ */
+export type Revocation = "all" | "none" | { keyId: string };
+
+/** Whether a string is an IAM service-account key id. */
+export function isKeyId(text: string): boolean {
+  return /^[0-9a-f]{40}$/.test(text);
+}
+
+/** Reads a revocation as the minting workflow's input spells it. */
+export function parseRevocation(text: string): Revocation | undefined {
+  if (text === "all" || text === "none") return text;
+  return isKeyId(text) ? { keyId: text } : undefined;
+}
+
+/** A revocation as the minting workflow's input spells it. */
+export function revocationInput(revocation: Revocation): string {
+  return typeof revocation === "string" ? revocation : revocation.keyId;
 }
 
 /**
@@ -178,5 +225,8 @@ export function parsePersonalKeyFile(
     private_key: key.private_key,
     token_uri: KEY_TOKEN_URI,
     cf_username: username as string,
+    ...(typeof key.private_key_id === "string" && isKeyId(key.private_key_id)
+      ? { private_key_id: key.private_key_id }
+      : {}),
   };
 }

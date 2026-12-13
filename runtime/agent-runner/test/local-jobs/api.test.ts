@@ -1420,6 +1420,163 @@ describe("local-jobs/api", () => {
       }
     });
 
+    it("hands out no payment card number the person wrote, in a running job's view, a list, or its events, and other text as it is", async () => {
+      const { store, post, call } = apiWith();
+      try {
+        const card = "4111 1111 1111 1111";
+        const { job } = await (await post("/jobs", {
+          ...BODY,
+          task: `buy socks with ${card}`,
+          quotedContext: { form: [`card ${card}`] },
+        })).json();
+        await post("/jobs", {
+          ...BODY,
+          idempotencyKey: "weaver-ask:screen",
+          context: { screen: [`card ${card}`] },
+        });
+        store.claimNext();
+        store.report(job.id, "text", { turn: 1, text: `paid with ${card}` });
+        const described =
+          "[the payment card number the person wrote, ending 1111]";
+
+        const answers = [
+          await (await call(`/jobs/${job.id}`)).text(),
+          await (await call("/jobs?limit=5")).text(),
+          (await frames(await call(`/jobs/${job.id}/events`), 3)).join("\n"),
+        ];
+
+        expect(store.asWritten(store.get(job.id)!).request.task).toContain(
+          card,
+        );
+        for (const answer of answers) expect(answer).not.toMatch(/4111 ?1111/);
+        expect(answers[0]).toContain(`buy socks with ${described}`);
+        expect(answers[0]).toContain(`card ${described}`);
+        expect(answers[1]).toContain(
+          JSON.stringify({ screen: [`card ${described}`] }),
+        );
+        expect(answers[0]).toContain(BODY.instructions);
+        expect(answers[2]).toContain(`paid with ${described}`);
+      } finally {
+        store.close();
+      }
+    });
+
+    it("hands out an id, a token, an intent and a digest shaped like a payment card number as they are, and a number in the person's words, a context or a model's described", async () => {
+      const shaped = "4242424242424242";
+      const store = LocalJobStore.open(":memory:", {
+        newId: () => `job-${shaped}`,
+      });
+      const { post, call } = apiWith({ store });
+      try {
+        const card = "4111 1111 1111 1111";
+        const described =
+          "[the payment card number the person wrote, ending 1111]";
+        const { job } = await (await post("/jobs", {
+          ...BODY,
+          task: `buy socks with ${card}`,
+          context: { order: shaped },
+          quotedContext: { form: "socks" },
+        })).json();
+        store.claimNext();
+        const passage = { ref: `passage_${shaped}`, text: "socks" };
+        const receipt = {
+          consent: `intent_${shaped}`,
+          actionDigest: `${shaped}${shaped}`,
+        };
+        store.report(job.id, "passage", passage);
+        store.report(job.id, "receipt", receipt);
+        store.report(job.id, "text", { turn: 1, text: `paid with ${card}` });
+        store.finish(job.id, {
+          state: "completed",
+          result: { answer: `paid with ${card}` },
+        });
+
+        const snapshot = (await (await call(`/jobs/${job.id}`)).json()).job;
+        const events = (await frames(await call(`/jobs/${job.id}/events`)))
+          .join("\n");
+
+        expect(job.id).toBe(`job-${shaped}`);
+        expect(snapshot).toMatchObject({
+          id: `job-${shaped}`,
+          request: {
+            task: `buy socks with ${described}`,
+            context: {
+              order: "[the payment card number the person wrote, ending 4242]",
+            },
+          },
+          passages: [passage],
+          receipts: [receipt],
+          result: { answer: `paid with ${described}` },
+        });
+        expect(events).toContain(JSON.stringify(passage).slice(1, -1));
+        expect(events).toContain(JSON.stringify(receipt).slice(1, -1));
+        expect(events).toContain(`paid with ${described}`);
+        expect(events).not.toContain(card);
+      } finally {
+        store.close();
+      }
+    });
+
+    it("hands out a payment card number in a command's outputs and error and in the error a job ended with described, in its view and its events, and a child run's id shaped like one as it is", async () => {
+      const { store, post, call } = apiWith();
+      try {
+        const card = "4111 1111 1111 1111";
+        const shaped = "4242424242424242";
+        const described =
+          "[the payment card number the person wrote, ending 1111]";
+        const { job } = await (await post("/jobs", BODY)).json();
+        store.claimNext();
+        const child = { childRunId: `run-${shaped}`, depth: 1 };
+        store.report(job.id, "command", {
+          command: "loom.compose",
+          ok: true,
+          child,
+          outputs: { note: { text: `paid with ${card}` }, cards: [card] },
+        });
+        store.report(job.id, "command", {
+          command: "loom.compose",
+          ok: false,
+          code: "bad-args",
+          error: `no card ${card}`,
+        });
+        store.finish(job.id, {
+          state: "failed",
+          errorCode: "INVALID_RESULT",
+          errorDetail: `result names ${card}`,
+        });
+
+        const snapshot = (await (await call(`/jobs/${job.id}`)).json()).job;
+        const events = (await frames(await call(`/jobs/${job.id}/events`)))
+          .join("\n");
+
+        expect(snapshot.commands).toEqual([
+          {
+            command: "loom.compose",
+            ok: true,
+            child,
+            outputs: {
+              note: { text: `paid with ${described}` },
+              cards: [described],
+            },
+          },
+          {
+            command: "loom.compose",
+            ok: false,
+            code: "bad-args",
+            error: `no card ${described}`,
+          },
+        ]);
+        expect(snapshot.errorDetail).toBe(`result names ${described}`);
+        expect(events).toContain(`paid with ${described}`);
+        expect(events).toContain(`no card ${described}`);
+        expect(events).toContain(`result names ${described}`);
+        expect(events).toContain(`run-${shaped}`);
+        expect(events).not.toContain(card);
+      } finally {
+        store.close();
+      }
+    });
+
     it("returns the job, and 404 for one it does not hold", async () => {
       const { post, call } = apiWith();
       const { job } = await (await post("/jobs", BODY)).json();

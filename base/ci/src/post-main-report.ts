@@ -79,6 +79,7 @@ import {
   isNotFound,
   type IssueComment,
   type TokenOptions,
+  WORKFLOW_AUTHOR,
   type WorkflowRun,
 } from "./ci-check-lib.ts";
 import { claimsFor } from "./test-topology.ts";
@@ -566,9 +567,6 @@ export class GitHubRepository {
     );
   }
 }
-
-/** The login every comment a workflow token posts is written under. */
-const WORKFLOW_AUTHOR = "github-actions[bot]";
 
 /**
  * The unexpired coverage artifacts among `artifacts`, oldest upload first:

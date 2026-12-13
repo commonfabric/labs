@@ -5,12 +5,16 @@ import {
   BROWSER_HOST_SITE_OF_MAX_HOSTS,
   type BrowserHostPage,
   browserHostPageFitsSession,
+  browserHostQueueOf,
   type BrowserHostRequest,
   browserHostRequestProblem,
   isBrowserHostResult,
+  isBrowserHostScope,
   isBrowserHostSessionName,
   isBrowserHostSite,
+  scopedBrowserHost,
 } from "../../src/contracts/browser-host.ts";
+import { FakeBrowserHost } from "../browsing/fake-browser-host.ts";
 
 const SITE = "https://shop.example";
 
@@ -66,6 +70,94 @@ describe("browser-host", () => {
       for (const name of names) {
         expect(isBrowserHostSessionName(name)).toBe(false);
       }
+    });
+  });
+
+  describe("isBrowserHostScope", () => {
+    it("returns true for reading- and then 1 to 56 ASCII letters, digits, hyphens, and underscores", () => {
+      for (
+        const scope of [
+          "reading-a",
+          "reading-0_b-C",
+          `reading-${"x".repeat(56)}`,
+        ]
+      ) {
+        expect(isBrowserHostScope(scope)).toBe(true);
+      }
+    });
+
+    it("returns false for a scope the command host could name, and anything else", () => {
+      const scopes = [
+        "reading-",
+        `reading-${"x".repeat(57)}`,
+        "reading-a b",
+        "reading-a:b",
+        "scope-1",
+        "want-1",
+        "Reading-a",
+        7,
+        undefined,
+      ];
+      for (const scope of scopes) {
+        expect(isBrowserHostScope(scope)).toBe(false);
+      }
+    });
+  });
+
+  describe("scopedBrowserHost()", () => {
+    it("sends every request the scoped host is given in its scope, whose sessions the job's own scope does not list", async () => {
+      const host = new FakeBrowserHost();
+      const scoped = scopedBrowserHost(host, "reading-1");
+
+      const opened = await scoped.perform({
+        scope: "reading-other",
+        session: "s1",
+        operation: { action: "session-open", kind: "locked-down", url: SITE },
+      });
+      const listed = await scoped.perform({
+        operation: { action: "session-list" },
+      });
+      const unscoped = await host.perform({
+        operation: { action: "session-list" },
+      });
+
+      expect(opened.status).toBe("ok");
+      expect(host.requests.map((request) => request.scope)).toEqual([
+        "reading-1",
+        "reading-1",
+        undefined,
+      ]);
+      expect(listed).toMatchObject({ sessions: [{ name: "s1" }] });
+      expect(unscoped).toEqual({ status: "ok", sessions: [] });
+    });
+
+    it("throws for a scope the harness does not mint", () => {
+      const host = { perform: () => Promise.reject(new Error("not sent")) };
+      expect(() => scopedBrowserHost(host, "scope-1")).toThrow(
+        "not a browsing scope the harness mints: scope-1",
+      );
+    });
+  });
+
+  describe("browserHostQueueOf()", () => {
+    it("returns a session's queue, apart in each minted scope, and none for a request about the scope", () => {
+      expect(browserHostQueueOf(RELOAD)).toBe("s1");
+      expect(browserHostQueueOf({ operation: { action: "reload" } })).toBe("");
+      expect(browserHostQueueOf({ ...RELOAD, scope: "reading-1" })).toBe(
+        "reading-1:s1",
+      );
+      expect(
+        browserHostQueueOf({
+          scope: "reading-1",
+          operation: { action: "reload" },
+        }),
+      ).toBe("reading-1:");
+      expect(
+        browserHostQueueOf({
+          scope: "reading-1",
+          operation: { action: "session-list" },
+        }),
+      ).toBeUndefined();
     });
   });
 
@@ -170,6 +262,13 @@ describe("browser-host", () => {
             hosts: Array(BROWSER_HOST_SITE_OF_MAX_HOSTS).fill("shop.example"),
           },
         },
+        { ...RELOAD, scope: "reading-1" },
+        {
+          scope: "reading-1",
+          session: "s2",
+          operation: { action: "session-open", kind: "locked-down", url: SITE },
+        },
+        { scope: "reading-1", operation: { action: "session-list" } },
       ];
       for (const request of requests) {
         expect(browserHostRequestProblem(request)).toBeUndefined();
@@ -216,6 +315,19 @@ describe("browser-host", () => {
           operation: { action: "session-list" },
         }),
       ).toBe("`session-list` is sent with no session");
+    });
+
+    it("returns the problem with a scope the harness does not mint, and a read-only session opened in a minted scope", () => {
+      expect(browserHostRequestProblem({ ...RELOAD, scope: "scope-1" })).toBe(
+        "a scope is `reading-` and 1 to 56 ASCII letters, digits, hyphens, and underscores",
+      );
+      expect(
+        browserHostRequestProblem({
+          scope: "reading-1",
+          session: "s2",
+          operation: { action: "session-open", kind: "read-only", url: SITE },
+        }),
+      ).toBe("a minted scope holds only locked-down sessions");
     });
   });
 

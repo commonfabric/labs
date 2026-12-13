@@ -38,6 +38,7 @@ import {
   SHUFFLE_SEED_VARIABLE,
 } from "@commonfabric/test-support/shuffle";
 import {
+  keyFilePath,
   LABS_STORE,
   movedKeyPath,
   parsePersonalKeyFile,
@@ -156,19 +157,26 @@ function readKeyFile(path: string): string {
   }
 }
 
-/** Reads and parses the personal key file the environment names. */
+/**
+ * Reads and parses the personal key file: the one the environment names,
+ * and otherwise the one the key tool installs. A workstation with no key
+ * installed has not opted in, so its absence is silent; an empty name
+ * turns recording off with a key installed.
+ */
 export function readPersonalKey(
   env: Environment = Deno.env.get,
 ): PersonalKeyFile | undefined {
-  const path = readEnv(RECORDS_KEY_FILE_VARIABLE, env);
+  const named = readEnv(RECORDS_KEY_FILE_VARIABLE, env);
+  const path = named ?? keyFilePath(env);
   if (path === undefined || path.length === 0) return undefined;
   let text: string;
   try {
     text = readKeyFile(path);
   } catch (error) {
-    warnOnConsole(
-      `cannot read ${RECORDS_KEY_FILE_VARIABLE} at ${path}: ${error}`,
-    );
+    if (named === undefined && error instanceof Deno.errors.NotFound) {
+      return undefined;
+    }
+    warnOnConsole(`cannot read the reporting key at ${path}: ${error}`);
     return undefined;
   }
   const key = parsePersonalKeyFile(text);

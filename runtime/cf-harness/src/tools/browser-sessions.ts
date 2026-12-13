@@ -69,7 +69,8 @@ export type BrowserSessionsToolOutput =
 
     /**
      * For opening a locked-down session: the values the run's starter
-     * released to its site, each string as a value reference.
+     * released to its site, each string as a value reference, and `null` for
+     * a need read at a site that found none.
      */
     released?: { what?: string; value: unknown }[];
     signIn?: { handoff?: "done" | "declined" };
@@ -229,6 +230,15 @@ export const browserSessionsTool: HarnessToolDefinition<
       return refuse(`${extra} does not apply to ${action}`);
     }
     const { sessions } = access;
+    // A reading run works in the one session the harness opened for it.
+    if (
+      access.reading !== undefined && (action === "open" || action === "close")
+    ) {
+      return refuse(
+        "a reading run uses the one session the harness opened for it",
+        "not_allowed",
+      );
+    }
     const fits = (confidentiality: readonly CfcConfClause[]) =>
       sessions.admits(browsingCeilingOf("main"), confidentiality);
     // What the main agent may not observe it learns nothing of but that, which

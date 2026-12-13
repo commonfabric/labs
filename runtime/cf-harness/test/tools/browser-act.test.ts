@@ -12,7 +12,10 @@ import {
   type BrowsingAccess,
   BrowsingAnswerSlot,
 } from "../../src/browsing/access.ts";
-import type { RunBrowsingAgent } from "../../src/browsing/agents.ts";
+import {
+  consentChoicesOf,
+  type RunBrowsingAgent,
+} from "../../src/browsing/agents.ts";
 import { BrowsingSessions } from "../../src/browsing/sessions.ts";
 import {
   releasedToSiteAtom,
@@ -58,7 +61,11 @@ const checkers = (
   return Promise.resolve({
     id: "run-child",
     status: "answered",
-    value: goal ? serves : spec.role === "consent-checker",
+    value: goal
+      ? serves
+      : spec.role === "consent-checker"
+      ? consentChoicesOf(spec.consent)[0].name
+      : false,
     confidentiality: goal ? read : [],
   });
 };

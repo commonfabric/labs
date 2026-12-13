@@ -77,7 +77,7 @@ describe("starter", () => {
           );
 
           const token = words.match(/card-[0-9a-f-]+/)?.[0] ?? "no token";
-          expect(words).not.toContain("4111");
+          expect(words).not.toMatch(/4111 ?1111/);
           expect(sessions.cardRef(token)?.digits).toBe("4111111111111111");
           expect(starter.latestWords).toBe(words);
           expect(starter.givenMore).toBe(false);
@@ -110,7 +110,7 @@ describe("starter", () => {
           );
 
           expect(starter.words).toEqual(["find socks", second, third]);
-          expect(starter.words.join()).not.toContain("4111");
+          expect(starter.words.join()).not.toMatch(/4111 ?1111/);
         });
       });
 

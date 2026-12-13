@@ -8,10 +8,11 @@
  * context with a write token runs this.
  *
  * A pull request has at most one coverage comment: the one carrying
- * `COVERAGE_SUGGESTION_MARKER`. A `regressed` payload posts that comment, or
- * replaces its body. A `resolved` payload replaces its body where there is
- * one, and posts nothing where there is not, since a pull request the gate
- * never failed has nothing to be told. An absent or invalid payload is
+ * `COVERAGE_SUGGESTION_MARKER` that a workflow wrote. Another author's comment
+ * may quote the marker, and is never edited. A `regressed` payload posts that
+ * comment, or replaces its body. A `resolved` payload replaces its body where
+ * there is one, and posts nothing where there is not, since a pull request the
+ * gate never failed has nothing to be told. An absent or invalid payload is
  * reported and skipped. Posting is best-effort: a failure to reach GitHub is
  * logged rather than thrown, so the workflow stays green. A missing
  * `GITHUB_TOKEN` or `HEAD_SHA` is a misconfigured workflow rather than a
@@ -39,6 +40,7 @@ import {
   githubPatch,
   githubPost,
   hostRepository,
+  WORKFLOW_AUTHOR,
 } from "./ci-check-lib.ts";
 import type { RecordsRepository } from "./record-store.ts";
 
@@ -137,9 +139,11 @@ export async function main(
       );
       return 0;
     }
-    const marked = (await fetchIssueComments(repo, prNumber, { token })).find((
-      comment,
-    ) => comment.body.includes(COVERAGE_SUGGESTION_MARKER));
+    const marked = (await fetchIssueComments(repo, prNumber, { token })).find(
+      (comment) =>
+        comment.body.includes(COVERAGE_SUGGESTION_MARKER) &&
+        comment.author === WORKFLOW_AUTHOR,
+    );
     if (marked === undefined) {
       if (state === "resolved") {
         console.log(

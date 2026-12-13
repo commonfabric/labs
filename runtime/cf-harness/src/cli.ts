@@ -28,6 +28,7 @@ import {
   parseHarnessGatewayAuthMode,
   readCeilingsEqual,
 } from "./config.ts";
+import { cfcObservationFitsBound } from "./cfc-observation-policy.ts";
 import {
   createHarnessImageAttachment,
   parseImageAttachmentPaths,
@@ -3892,8 +3893,12 @@ export const runCfHarnessCli = async (
     // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
     // In a job that may browse, no model reads a payment card number the
     // person wrote: the prompt, which the person consented to, holds a
-    // reference to each instead, and the instructions, which no consent of the
-    // job covers, words that say what each was.
+    // reference to each instead, and the instructions and what the person's
+    // screen showed, which no consent of the job covers, words that say what
+    // each was.
+    const screen = access === undefined || quotedContext === undefined
+      ? quotedContext
+      : access.sessions.referenceCards(quotedContext, false);
     const words = access === undefined ? parsed : {
       ...parsed,
       ...(parsed.prompt !== undefined
@@ -3913,11 +3918,11 @@ export const runCfHarnessCli = async (
       : new BrowsingStarter({
         sessions: access.sessions,
         words: words.prompt,
-        // A result schema is the caller's text, and a continued run holds
-        // what it was given and read.
+        // A result schema is the caller's text, a preloaded skill its
+        // author's, and a continued run holds what it was given and read.
         givenMore: parsed.systemPrompt !== undefined ||
           quotedContext !== undefined || parsed.imageAttachments.length > 0 ||
-          parsed.inputCells.length > 0 ||
+          parsed.inputCells.length > 0 || parsed.skillNames.length > 0 ||
           parsed.structuredResult !== undefined ||
           parsed.continueRun !== undefined,
       });
@@ -4188,6 +4193,22 @@ export const runCfHarnessCli = async (
                   ),
               },
             );
+            // A run goes on from another with the label of all that run read
+            // (CFC §13.13.19.14), so only where its own read ceiling and
+            // observation policy admit that label.
+            // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+            const bound = continuedEngine.config.fabricSession;
+            if (
+              !cfcObservationFitsBound(
+                state.cfcModelContext?.label.confidentiality ?? [],
+                bound?.cfcReadMaxConfidentiality,
+                bound,
+              )
+            ) {
+              throw refuse(
+                `run ${artifacts.runState.runId} holds what this run's read ceiling does not admit`,
+              );
+            }
             activateEngine(continuedEngine);
             const explicit = parsed.inputCells.length > 0
               ? parsed.inputCells
@@ -4210,7 +4231,7 @@ export const runCfHarnessCli = async (
                   `fabric grants: unavailable (${describeFailure(error)})\n`,
                 ),
             });
-            if (quotedContext !== undefined) messages.push(quotedContext);
+            if (screen !== undefined) messages.push(screen);
             return { messages, runState: continuedEngine.getRunState() };
           },
         });
@@ -4440,7 +4461,7 @@ export const runCfHarnessCli = async (
           buildStructuredResultSchemaPrompt(effectiveStructuredResult),
         ].flatMap((layer) => layer === undefined ? [] : [layer]),
         contextMessages: orientContextMessages(contextMessages, shape),
-        turnContextMessage: quotedContext,
+        turnContextMessage: screen,
         model: parsed.model,
         maxModelTurns: parsed.maxModelTurns,
         promptSlotBinding,

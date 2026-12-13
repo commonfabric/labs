@@ -159,7 +159,6 @@ describe("harness-job continuation", () => {
       expect(first.outcome).toBe("completed");
       const prior = await readHarnessRunArtifacts(first.report!.runRef!);
       const priorPath = prior.runState.structuredResult!.path;
-      const before = await Deno.readTextFile(priorPath);
       const script = scriptedJob(() => answerReply("next"));
       const next = await run(
         {
@@ -210,12 +209,13 @@ describe("harness-job continuation", () => {
         "second",
       );
       expect(system).not.toContain(basename(priorPath));
-      expect(await Deno.readTextFile(priorPath)).toBe(before);
       expect(next.report?.usage?.totalTokens).toBe(12);
-      expect(
-        await Deno.readTextFile(nextArtifacts.runState.structuredResult!.path),
-      )
-        .toBe(JSON.stringify({ answer: "next" }, null, 2) + "\n");
+      // Each job removes its result file once it has read it.
+      for (
+        const path of [priorPath, nextArtifacts.runState.structuredResult!.path]
+      ) {
+        await expect(Deno.stat(path)).rejects.toThrow(Deno.errors.NotFound);
+      }
     });
   }
 
@@ -271,6 +271,64 @@ describe("harness-job continuation", () => {
       },
     );
   }
+
+  it("writes no file that holds a card number the person wrote or the model repeated, while its model reads the instructions as written, and a follow-up goes on from the described record", async () => {
+    const card = "4111 1111 1111 1111";
+    const described = "[the payment card number the person wrote, ending 1111]";
+    const workspace = join(root, "conversation");
+    const job: HarnessJobSpec = {
+      ...spec,
+      task: `pay with ${card}`,
+      instructions: `the person's card is ${card}`,
+      taskDelivery: "file",
+    };
+    const filesHolding = async (text: string): Promise<string[]> => {
+      const found: string[] = [];
+      const visit = async (directory: string) => {
+        for await (const entry of Deno.readDir(directory)) {
+          const path = join(directory, entry.name);
+          if (entry.isDirectory) await visit(path);
+          else if ((await Deno.readTextFile(path)).includes(text)) {
+            found.push(path.slice(root.length + 1));
+          }
+        }
+      };
+      await visit(root);
+      return found.sort();
+    };
+    const firstScript = scriptedJob(() => answerReply(`paid with ${card}`));
+    const first = await run(job, firstScript, "first", { workspace });
+    const nextScript = scriptedJob(() => answerReply("done"));
+    const next = await run(
+      {
+        ...job,
+        task: "now pay",
+        instructions: undefined,
+        continueFrom: { runRoot: first.report!.runRef! },
+      },
+      nextScript,
+      "second",
+      { workspace },
+    );
+    const seenBy = (script: ReturnType<typeof scriptedJob>) =>
+      JSON.stringify(script.requests[0].transcript);
+
+    expect(first).toMatchObject({
+      outcome: "completed",
+      structuredResult: { answer: `paid with ${card}` },
+    });
+    expect(next.outcome).toBe("completed");
+    expect(seenBy(firstScript)).toContain(`the person's card is ${card}`);
+    expect(seenBy(nextScript)).toContain(`the person's card is ${described}`);
+    expect(seenBy(nextScript)).not.toContain(card);
+    expect(await Deno.readTextFile(join(workspace, ".job-task"))).toBe(
+      `pay with ${described}`,
+    );
+    expect(await filesHolding(card)).toEqual([]);
+    expect(await filesHolding(`paid with ${described}`)).toEqual(
+      expect.arrayContaining([expect.stringMatching(/transcript\.json$/)]),
+    );
+  });
 
   it("reports a completed run as recorded", async () => {
     const result = await run(spec, scriptedJob(() => answerReply("done")));

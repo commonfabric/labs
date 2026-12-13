@@ -10,9 +10,13 @@
  * first heard, and GitHub does not promise to make every delivery, so the
  * jobs under way are read from GitHub's API afresh whenever the relay does
  * not vouch for what was last read: when a page opens, on a delivery, or on
- * the server's tick while a page is open, but at most every five minutes. The runners are read when a page opens, at most twice a minute,
- * and on the server's tick while a page is open, every five minutes, since
- * no delivery says when a runner comes, goes, or loses its connection.
+ * the server's tick while a page is open, but at most every five minutes.
+ * The runners are read when a page opens, at most twice a minute, and on the
+ * server's tick while a page is open, every five minutes, since no delivery
+ * says when a runner comes, goes, or loses its connection.
+ * The feed remembers the labels of its own each runner had, so that a runner
+ * whose labels are taken away, as a machine's are to take it out of service,
+ * is shown where it was, out of service.
  *
  * Pages are told how many requests to GitHub's API failed in the last
  * `FAILURE_WINDOW_MS` and whether the relay is silent, rather than each
@@ -21,7 +25,14 @@
 
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
-import { FAILURE_WINDOW_MS, type LargerRunner, type Runner, type RunnersMessage, type Trouble } from "./runner-board.ts";
+import {
+  FAILURE_WINDOW_MS,
+  isSystemLabel,
+  type LargerRunner,
+  type Runner,
+  type RunnersMessage,
+  type Trouble,
+} from "./runner-board.ts";
 import { jobNewsOf, JobTracker, type News, newsOf, type RecentKind, recentKindsOf, runNewsOf } from "./runner-jobs.ts";
 import { runById, type RunRequest, runsUnderWay } from "./github-runs.ts";
 import { CacheFile } from "./history-files.ts";
@@ -41,6 +52,9 @@ import {
 } from "./lib.ts";
 import { organizationRepos } from "./organization-repos.ts";
 
+/** A self-hosted runner as GitHub's API lists it, which says nothing of the labels it had. */
+export type ListedRunner = Omit<Runner, "outOfService">;
+
 /** What the feed reads from GitHub's API. */
 export interface RunnersGitHub {
   /** Returns the repositories whose jobs to read, as "owner/name". */
@@ -59,7 +73,7 @@ export interface RunnersGitHub {
   jobs(repo: string, run: number): Promise<readonly unknown[]>;
 
   /** Returns the organization's self-hosted runners. */
-  runners(): Promise<readonly Runner[]>;
+  runners(): Promise<readonly ListedRunner[]>;
 
   /** Returns the organization's larger runners. */
   largerRunners(): Promise<readonly LargerRunner[]>;
@@ -199,6 +213,47 @@ function decodeKinds(text: string): RecentKind[] {
 }
 
 /**
+ * The labels of its own each runner GitHub listed has, or last had, none
+ * when none are known, by its owner and name, and when the read of the
+ * runners that found them started, in milliseconds. A runner in `missed` is
+ * one the read did not list, as GitHub's list, read a page at a time, can
+ * leave out a runner while others come and go.
+ */
+interface RunnerLabels {
+  readonly at: number;
+  readonly labels: ReadonlyMap<string, readonly string[]>;
+  readonly missed: ReadonlySet<string>;
+}
+
+/**
+ * Returns the labels of its own each runner had that `text`, a file of them,
+ * holds, leaving out each entry that does not have that shape, or none, and
+ * says so, when it is not JSON.
+ */
+function decodeLabels(text: string): RunnerLabels {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch (error) {
+    console.error("runners page: the file of the runners' labels is not JSON:", describeFailure(error));
+    return { at: -Infinity, labels: new Map(), missed: new Set() };
+  }
+  const { at, runners, missed } = isObjectNotArray(value) ? value : {};
+  const labels = new Map<string, readonly string[]>();
+  for (const entry of Array.isArray(runners) ? runners : []) {
+    const [key, names] = Array.isArray(entry) ? entry : [];
+    if (typeof key !== "string" || !Array.isArray(names)) continue;
+    if (!names.every((name): name is string => typeof name === "string")) continue;
+    labels.set(key, names.filter((name) => !isSystemLabel(name)));
+  }
+  return {
+    at: typeof at === "number" ? at : -Infinity,
+    labels,
+    missed: new Set(Array.isArray(missed) ? missed.filter((key) => labels.has(key)) : []),
+  };
+}
+
+/**
  * The jobs and runners the runners page shows, and the sockets of the pages
  * open.
  */
@@ -212,6 +267,9 @@ export class RunnersFeed {
   #hidden = new Set<RunnersSocket>();
   #opening = 0;
   #runners: readonly Runner[] = [];
+  /** The labels of its own each runner GitHub lists has, or last had, by its owner and name. */
+  #labels: RunnerLabels = { at: -Infinity, labels: new Map(), missed: new Set() };
+  #labelsFile: CacheFile<RunnerLabels> | undefined;
   #larger: readonly LargerRunner[] = [];
   #runnersReadAt = -Infinity;
   #readingRunners: Promise<void> | undefined;
@@ -233,13 +291,21 @@ export class RunnersFeed {
   /**
    * Constructs an instance that reads from `github`, takes in what `webhooks`
    * delivers, and tells each page it serves `version`, so that a page served
-   * by another version reloads.
+   * by another version reloads. It keeps the kinds of job that ran lately in
+   * `files.recent`, and the labels of the runners in `files.labels`, when
+   * given.
    */
-  constructor(github: RunnersGitHub, webhooks: GitHubWebhooks, version: string, recentFile?: string) {
+  constructor(
+    github: RunnersGitHub,
+    webhooks: GitHubWebhooks,
+    version: string,
+    files: { readonly recent?: string; readonly labels?: string } = {},
+  ) {
     this.#github = github;
     this.#webhooks = webhooks;
     this.#version = version;
-    this.#recentFile = recentFile === undefined ? undefined : new CacheFile(recentFile);
+    this.#recentFile = files.recent === undefined ? undefined : new CacheFile(files.recent);
+    this.#labelsFile = files.labels === undefined ? undefined : new CacheFile(files.labels);
     webhooks.listen((delivery) => {
       this.#hear(newsOf(delivery.event, delivery.payload));
       // A delivery cannot arrive before it was made, so one that seems to,
@@ -591,7 +657,10 @@ export class RunnersFeed {
         }
       };
       const [runners, larger] = await Promise.all([
-        read("runners", () => this.#github.runners(), this.#runners),
+        read("runners", async () => {
+          const at = Date.now();
+          return await this.#mark(await this.#github.runners(), at);
+        }, this.#runners),
         read("larger runners", () => this.#github.largerRunners(), this.#larger),
       ]);
       this.#runners = runners;
@@ -604,6 +673,74 @@ export class RunnersFeed {
       this.#readingRunners = undefined;
     });
     return this.#readingRunners;
+  }
+
+  /**
+   * Helper for `#readRunners()`, which returns `listed`, the runners GitHub
+   * listed to a read that started at `at`, each marked whether it is out of
+   * service, having no labels of its own now but some before, and, when it
+   * is, given those it last had. Remembers the labels of its own each has,
+   * keeping those a runner had when it has none, and forgetting those of a
+   * runner once two reads in turn have not listed it. With a file of them,
+   * it holds the file's lock, and starts from what the file holds unless
+   * what it remembers itself was found later. Whichever was found by the
+   * read that started later stands, as one by another process sharing the
+   * file can be, but nothing found in the future does, as when the clock was
+   * set back, and nor does this read when the clock was set back during it;
+   * a runner that read listed with no labels known keeps those this read
+   * found. The file is written unless what stands is unchanged,
+   * so at nearly every read, since its time is what orders reads.
+   */
+  async #mark(listed: readonly ListedRunner[], at: number): Promise<Runner[]> {
+    const keyOf = (runner: ListedRunner) => `${runner.owner}/${runner.name}`;
+    const ownOf = (runner: ListedRunner) => runner.labels.filter((label) => !isSystemLabel(label));
+    // When what is held was found, with what was found in the future, as
+    // when the clock was set back, found before anything.
+    const when = (held: RunnerLabels) => held.at <= Date.now() ? held.at : -Infinity;
+    const update = (held: RunnerLabels): RunnerLabels => {
+      if (when(held) >= at || at > Date.now()) {
+        const found = listed.filter((runner) =>
+          held.labels.get(keyOf(runner))?.length === 0 && ownOf(runner).length > 0
+        );
+        if (found.length === 0) return held;
+        const labels = new Map(held.labels);
+        for (const runner of found) labels.set(keyOf(runner), ownOf(runner));
+        return { ...held, labels };
+      }
+      const labels = new Map<string, readonly string[]>();
+      for (const runner of listed) {
+        const own = ownOf(runner);
+        labels.set(keyOf(runner), own.length > 0 ? own : held.labels.get(keyOf(runner)) ?? []);
+      }
+      const missed = new Set<string>();
+      for (const [key, had] of held.labels) {
+        if (labels.has(key) || held.missed.has(key)) continue;
+        labels.set(key, had);
+        missed.add(key);
+      }
+      return { at, labels, missed };
+    };
+    const file = this.#labelsFile;
+    let updated = false;
+    try {
+      await file?.locked(async () => {
+        const stored = await file.read(decodeLabels);
+        const fromFile = stored !== undefined && when(stored) >= when(this.#labels);
+        const next = this.#labels = update(fromFile ? stored : this.#labels);
+        updated = true;
+        if (next !== stored) {
+          await file.write(JSON.stringify({ at: next.at, runners: [...next.labels], missed: [...next.missed] }), next);
+        }
+      });
+    } catch (error) {
+      console.error("runners page: remembering the runners' labels failed:", describeFailure(error));
+    }
+    if (!updated) this.#labels = update(this.#labels);
+    return listed.map((runner) => {
+      const had = this.#labels.labels.get(keyOf(runner)) ?? [];
+      const outOfService = ownOf(runner).length === 0 && had.length > 0;
+      return { ...runner, labels: outOfService ? [...runner.labels, ...had] : runner.labels, outOfService };
+    });
   }
 
   /**
