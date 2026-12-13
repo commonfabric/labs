@@ -358,7 +358,6 @@ pub fn run(samples: usize) {
 
 #[test]
 fn room_open_and_send_read_the_same_number_of_rows_at_scale() {
-    let _probe = io_probe_lock();
     let counts = [120, 10000].map(|n| {
         let mut db = seed(Rows, n, true);
         db.park();
@@ -383,7 +382,6 @@ fn room_open_and_send_read_the_same_number_of_rows_at_scale() {
 
 #[test]
 fn t_view_1_recompute_windows_counts_tallies_and_partitioned_state() {
-    let _probe = io_probe_lock();
     let mut db = seed(Rows, 120, true);
     let mut ada = SessionView::new("ada");
     let mut bea = SessionView::new("bea");
@@ -455,7 +453,6 @@ fn t_view_1_recompute_windows_counts_tallies_and_partitioned_state() {
 }
 #[test]
 fn missing_member_uses_only_the_declared_fallback() {
-    let _probe = io_probe_lock();
     for installed in [true, false] {
         let db = seed(Rows, 30, installed);
         let mut m = Sample::default();

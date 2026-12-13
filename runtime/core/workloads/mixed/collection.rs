@@ -333,7 +333,6 @@ pub fn run(samples: usize) {
 
 #[test]
 fn ten_thousand_member_plans_need_no_code_to_list_and_one_to_edit() {
-    let _probe = io_probe_lock();
     let mut c = Collection::new(Rows, true, 10000, 10000);
     let all = c.db.read(&mut Sample::default(), |l, s, _| l.scan(s, 0));
     let expected = recompute(
