@@ -6,6 +6,7 @@
   },
   "exports": {
     ".": "./src/mod.ts",
+    "./address": "./src/address/mod.ts",
     "./host": "./src/host/mod.ts",
     "./protocol": "./src/protocol/mod.ts",
     "./render": "./src/render/mod.ts",

@@ -1,15 +1,14 @@
 #!/usr/bin/env -S deno run --allow-read --allow-run=git
 
 /**
- * Fails when a document, a skill, or a source comment writes a cell address
- * the reference parser refuses.
+ * Fails when a document, a skill, or a source comment writes an address
+ * its runtime refuses.
  *
  * An address that stops parsing stops working, and nothing about changing the
  * grammar tells you that prose somewhere teaches the spelling it retired.
  *
- * `parseCellReference` in `runtime/runner/src/cell-reference.ts` is the judge,
- * so the tree's examples answer to the reader the fabric uses rather than to a
- * second copy of its rules. `cf` reaches that reader through
+ * The row client checks `cf://` addresses with `parseAddressStrict()`. Cell
+ * references go to the runner's `parseCellReference()`. The CLI reaches it via
  * `normalizeLLMFriendlyRef` in `runtime/cli/lib/llm-friendly-ref.ts`, which
  * parses with it and then adds what a command invocation needs: a piece
  * segment in the CLI's own vocabulary, and a space that agrees with the
@@ -20,9 +19,13 @@
  *
  * ## What counts as an address example
  *
- * A code span — a backtick, the run up to the next backtick, and that
- * backtick, in a Markdown file or inside a source comment — whose content is
- * all four of:
+ * A row address starts with `cf://` in any case and fills a code span or a
+ * line of Markdown, including a line in a fenced example. The scheme alone
+ * and abbreviated examples containing an ellipsis are fragments. Brackets
+ * can be part of a complete address because IP literals use them.
+ *
+ * A cell reference fills a code span in Markdown or a source comment. Its
+ * content has all four properties below.
  *
  * - **rooted**: it begins with `/`. `isReference` in the CLI's reference module
  *   is where a leading slash decides that a token is written as a reference; a
@@ -74,7 +77,9 @@
  */
 
 import { dirname, fromFileUrl } from "@std/path";
+
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
+import { parseAddressStrict } from "@commonfabric/row-client/address";
 import { parseCellReference } from "@commonfabric/runner/shared";
 
 import { repositoryFiles } from "./repository-files.ts";
@@ -104,6 +109,56 @@ export interface Exemption {
  * document can be a defect in another.
  */
 export const EXEMPTIONS: readonly Exemption[] = [
+  {
+    file: "docs/specs/cell-reference-grammar.md",
+    example: "cf://<host>/<space>/<ref>",
+    reason: "the grammar quotes the host-qualified pattern import syntax",
+  },
+  {
+    file: "docs/specs/pattern-imports/README.md",
+    example: "cf://host/space/ref",
+    reason: "a pattern import with a toolshed host and a named space",
+  },
+  {
+    file: "docs/specs/pattern-imports/implementation-plan.md",
+    example: "cf://<host>/<space>/<ref>",
+    reason: "the host-qualified pattern import grammar",
+  },
+  {
+    file: "docs/specs/pattern-imports/implementation-plan.md",
+    example: "cf://host.example/kitchen/todo-list",
+    reason: "a pattern import in the host routing table",
+  },
+  {
+    file: "docs/specs/pattern-imports/implementation-plan.md",
+    example: "cf://host.example:8000/kitchen/todo-list",
+    reason: "a pattern import with an explicit toolshed port",
+  },
+  {
+    file: "docs/specs/pattern-imports/implementation-plan.md",
+    example: "cf://host.example/todo-list",
+    reason: "the example of a refused pattern import missing its space",
+  },
+  {
+    file: "docs/specs/pattern-imports/pattern-updates.md",
+    example: "cf://toolshed/space/",
+    reason: "a pattern import using the default reference for a space",
+  },
+  {
+    file: "docs/specs/piece-source-lifecycle.md",
+    example: "cf://<authority>/<space-did>/<ref>",
+    reason: "the grammar of a host-qualified piece origin",
+  },
+  {
+    file: "docs/specs/piece-source-lifecycle.md",
+    example: "cf://toolshed.example/<space-did>/of:fid1:<piece-id>",
+    reason: "a piece source URL with a piece identifier",
+  },
+  {
+    file: "docs/specs/piece-source-lifecycle.md",
+    example: "cf://toolshed.example/<space-did>/pattern:<identity>",
+    reason: "a piece source URL with a pattern identity",
+  },
   {
     file: "docs/common/verbs/over-the-cli.md",
     example: "//space/piece@scope",
@@ -270,14 +325,11 @@ export interface CodeSpan {
 
 /**
  * Every code span in `text` that could hold an address example: a backtick
- * followed by `/`, the run up to the next backtick, and that backtick.
+ * followed by `/` or `cf://`, ending at the next backtick.
  *
- * Rooted and free of whitespace are conditions of the search as well as of the
- * rule, and that is what makes a span local: a stray backtick — one inside a
- * regular expression, a string, or an escape — shifts nothing, where pairing
- * each backtick with the next makes every span after such a character read as
- * ending somewhere it does not. `addressExample` is still what decides, and
- * holds every candidate to the whole rule.
+ * The prefix and whitespace checks keep each span local. A stray backtick in
+ * a regular expression, string, or escape leaves later spans intact.
+ * `addressExample()` holds every candidate to the whole rule.
  *
  * A line break continues a span only where the next line resumes the token, so
  * the walk is deterministic, never backtracks, and visits each character a
@@ -285,7 +337,9 @@ export interface CodeSpan {
  */
 export function* codeSpans(text: string): Generator<CodeSpan> {
   for (let at = text.indexOf("`"); at !== -1; at = text.indexOf("`", at + 1)) {
-    if (text[at + 1] !== "/") continue;
+    if (text[at + 1] !== "/" && !/^cf:\/\//i.test(text.slice(at + 1, at + 6))) {
+      continue;
+    }
     let content = "";
     for (let i = at + 1; i < text.length; i++) {
       const character = text[i];
@@ -316,12 +370,24 @@ export function addressExample(content: string): string | null {
   // A line break inside a span, and the `*` a block comment opens its
   // continuation lines with, are the wrapping rather than the string.
   const token = content.replace(/\n[ \t]*(?:\*[ \t]*)?/g, "").trim();
-  if (!token.startsWith("/")) return null;
-  if (/\s/.test(token)) return null;
-  if (/[\[\]]|…|\.\.\./.test(token)) return null;
+  if (/\s|…|\.\.\./.test(token)) return null;
+  if (/^cf:\/\//i.test(token)) return token.length > 5 ? token : null;
+  if (!token.startsWith("/") || /[\[\]]/.test(token)) return null;
   const segments = token.replace(/^\/\/?/, "").split("/");
   if (segments.filter((segment) => segment !== "").length < 2) return null;
   return token;
+}
+
+/** Includes standalone row addresses in Markdown examples such as code fences. */
+function* candidates(prose: string, kind: GovernedKind): Generator<CodeSpan> {
+  yield* codeSpans(prose);
+  if (kind === "markdown") {
+    for (
+      const match of prose.matchAll(/^[ \t]*(cf:\/\/[^\s`]+)[ \t]*\r?$/gim)
+    ) {
+      yield { content: match[1], at: match.index };
+    }
+  }
 }
 
 //
@@ -404,7 +470,7 @@ export function collectFindings(
   const used = new Set<string>();
   for (const { path, kind, text } of documents) {
     const prose = kind === "markdown" ? text : proseOf(text);
-    for (const span of codeSpans(prose)) {
+    for (const span of candidates(prose, kind)) {
       const example = addressExample(span.content);
       if (example === null) continue;
       const key = exemptionKey(path, example);
@@ -413,7 +479,8 @@ export function collectFindings(
         continue;
       }
       try {
-        parseCellReference(example);
+        if (example.startsWith("/")) parseCellReference(example);
+        else parseAddressStrict(example);
       } catch (error) {
         findings.push({
           file: path,
@@ -490,10 +557,8 @@ function reportFindings(findings: readonly Finding[]): void {
         `      ${finding.message}`,
       ]),
       "",
-      "`parseCellReference` in runtime/runner/src/cell-reference.ts is the",
-      "reader every address in the fabric answers to, and `cf` reaches it",
-      "through runtime/cli/lib/llm-friendly-ref.ts. A string it refuses is a",
-      "string a reader cannot paste into a command.",
+      "Row addresses must pass `parseAddressStrict()` in the row client.",
+      "Cell references must pass `parseCellReference()` in the runner.",
       "",
       "Write the address the way the parser reads it. Where the string is",
       "written on purpose — a retired form quoted as retired, a spelling of",

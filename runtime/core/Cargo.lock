@@ -181,6 +181,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonfabric-core-address"
+version = "0.0.0"
+dependencies = [
+ "commonfabric-core-identity",
+ "hex",
+ "percent-encoding",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "commonfabric-core-compiler"
 version = "0.0.0"
 dependencies = [
