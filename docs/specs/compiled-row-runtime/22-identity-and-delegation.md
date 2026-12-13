@@ -1,0 +1,395 @@
+# Identity and delegation
+
+Module 22 of [the compiled row runtime](README.md). It specifies what a
+principal is, how a device, a profile, an agent, and a service each come to
+act, what a delegation states, which principal a delegated session acts as,
+and how a delegation ends. Review it with knowledge of the identity
+package, of capability delegation, and of the Contextual Flow Control
+specification's rule that every operation has one acting principal.
+
+## Scope
+
+[Server host](11-server-host.md#transport-and-sessions) authenticates a
+session by a signature (SERVER-13), fixes its acting principal (SERVER-14),
+and says that a session acting for another principal presents a delegation
+(SERVER-15). [Labels and policy](08-labels-and-policy.md) takes the acting
+principal as given (LABEL-24). Nothing says what a delegation contains,
+whether a delegated session acts as the principal that issued it, or how a
+lost device stops working. This module says those things.
+
+It names no key type and no signature algorithm. Those are the identity
+library's, and the Contextual Flow Control specification states no model
+of identity or delegation. Every rule here about which principal acts is
+therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
+
+## Design
+
+### Principals
+
+- **IDENT-1.** A principal is an identifier of a public key, in the formats
+  of one identity library. The server, the core's hosts, and every client
+  this repository ships verify signatures and statements with that library
+  and with no other code. A space's identifier is such an identifier too
+  ([SPACE-1](21-spaces-and-membership.md#what-a-space-is)).
+- **IDENT-2.** A principal is a person, a profile, an agent, or a service.
+  The identifier does not say which, and no check reads the kind. The four
+  differ in how they come to act:
+
+  | Kind | Comes to act by |
+  | --- | --- |
+  | Person | Keys the person holds: a root key, and device keys the root key delegates to |
+  | Profile | Its person, through the profile's control statement (IDENT-11) |
+  | Agent | Its own key, with access a person or a profile delegates to it |
+  | Service | Its own key, with roles in member relations or access delegated to it |
+
+- **IDENT-3.** A device is not a principal. No label, no scope partition,
+  no member entry, and no integrity names a device's key.
+- **IDENT-4.** A session has a _signing key_, which SERVER-13
+  authenticates, and a _principal_. With no delegation presented, the
+  principal is the signing key's identifier. With a chain of delegations
+  presented, the principal is what IDENT-9 and IDENT-13 say. One session
+  has one principal for its whole life.
+
+### A delegation
+
+- **IDENT-5.** A _delegation_ is a signed statement with these parts and
+  no others:
+
+  | Part | Meaning |
+  | --- | --- |
+  | Identifier | 16 random bytes |
+  | Issuer | The principal whose access is delegated |
+  | Delegate | The identifier of the key that receives it |
+  | Kind | `represents` or `acts-for` |
+  | Scope | What the delegation covers (IDENT-6) |
+  | Not before, expires | The times between which it holds |
+  | Signature | By the issuer's key, or by a key that represents the issuer |
+
+- **IDENT-6.** A scope has these parts, and each bounds what the
+  delegation conveys:
+
+  | Part | Bounds |
+  | --- | --- |
+  | Spaces | Every space, or a list of space identifiers |
+  | Role | The highest role the delegate has in any covered space |
+  | Verbs | Every verb, or a list of verbs by lineage and export name |
+  | Reads | The most confidential label the delegate is sent, or no bound |
+  | Further delegation | Whether the delegate may issue a delegation under this one |
+
+- **IDENT-7.** A _chain_ is a list of delegations in which each one's
+  issuer is the delegate of the one before, and the last one's delegate is
+  the session's signing key. Every link after the first has a scope that
+  is within the scope before it in every part, an expiry no later, and a
+  predecessor that permits further delegation. A chain has at most four
+  links. A chain that breaks any of these conveys nothing.
+- **IDENT-8.** Every delegation expires, except a control statement
+  (IDENT-11). The deployment's configuration bounds the lifetime a server
+  accepts for each kind. A statement is tested against the time of the
+  event or the read it is used for
+  ([SERVER-16](11-server-host.md#transport-and-sessions)), not against
+  the time the session opened.
+
+```rust
+// Shown for illustration only.
+struct Delegation {
+    id: [u8; 16],
+    issuer: PrincipalId,
+    delegate: PrincipalId,
+    kind: Kind, // Represents or ActsFor
+    scope: Scope,
+    not_before: u64,
+    expires: Option<u64>, // None only in a control statement
+    signature: Signature,
+}
+
+struct Scope {
+    spaces: Covered<SpaceId>,
+    role: Role,
+    verbs: Covered<(LineageId, ExportName)>,
+    reads: Option<LabelBound>,
+    further: bool,
+}
+
+enum Covered<T> { All, Only(Vec<T>) }
+```
+
+### Representing a principal
+
+- **IDENT-9.** A session whose chain holds only `represents` links has, as
+  its principal, the issuer of the first link. Everything is decided as
+  for a session that principal's own key signed: its role in a space, what
+  labels admit, its user-scope partition, the integrity of its writes, and
+  every check on the space's owner. The scope of each link still bounds
+  the session (IDENT-14).
+- **IDENT-10.** A person's device holds a key of its own and a
+  `represents` delegation from the person. A client this repository ships
+  does not keep a person's root key in storage after the device has its
+  delegation. It asks for the root key, from a passkey, a recovery phrase,
+  or a key file, when it issues or revokes a delegation, and at no other
+  time.
+- **IDENT-11.** A profile is a principal with a _control statement_: a
+  `represents` delegation, issued by the profile's key to a person, with
+  every space and verb in scope, the `owner` role, further delegation
+  permitted, and no expiry. The profile's key signs it and is then
+  discarded. The person, and each device that represents the person,
+  opens a session as the profile by presenting the control statement at
+  the head of the chain. The identity library verifies a control statement
+  in the form this module defines and in the root form the identity
+  package already issues for a profile, and gives the server the same
+  verified value for both.
+- **IDENT-12.** A session is one principal and has no other principal's
+  access. A session open as a profile does not read what its person may
+  read, and a session open as the person does not read what the profile
+  may read. A client that acts as a person and as two of the person's
+  profiles holds three sessions. The chain is shown to the server and to
+  nobody else: no row, frame, outcome, or record that another principal
+  can read says which person controls a profile.
+
+### Acting for a principal
+
+- **IDENT-13.** A session whose chain holds an `acts-for` link has, as its
+  principal, the delegate of the last such link. It is that principal in
+  [LABEL-24](08-labels-and-policy.md#the-acting-principal-and-evidence):
+  its events run with it as the acting principal, and its writes carry its
+  integrity and not the issuer's. A field that requires the issuer's
+  authorship refuses its write.
+- **IDENT-14.** The access of a session with a chain is the access of the
+  chain's first issuer, narrowed by every link:
+
+  1. Its role in a space is the lesser of the first issuer's role and each
+     link's role, and it has no role in a space a link does not cover.
+  2. A read is admitted when the first issuer may make it and the label
+     of what is read is within each link's bound on reads.
+  3. An event is admitted when its verb is covered by each link.
+  4. Its user-scope partition is the first issuer's.
+
+  An entry for the delegate in a member relation adds nothing to such a
+  session. A principal that should have access of its own opens a session
+  with no chain.
+- **IDENT-15.** A session with an `acts-for` link carries no evidence of a
+  person's gesture. The server refuses an event from it that carries
+  evidence, with class `evidence`. It therefore takes no reviewed action:
+  it changes no membership
+  ([SPACE-18](21-spaces-and-membership.md#the-space-instance)), issues no
+  invitation that a gesture must review
+  ([SHARE-5](23-sharing-and-invitations.md#an-invitation)), and deletes no
+  space. It issues no delegation for its issuer and records no revocation
+  for it. Within its scope it may do everything else, which with the
+  `owner` role includes a save
+  ([LIFE-59](13-lifecycle-and-migration.md)).
+- **IDENT-16.** Every write of a session with an `acts-for` link records,
+  with the event, the first issuer and the identifier of each delegation
+  in the chain. The record is readable where the event's record is, and a
+  pattern may require in a policy that a write was made for a named
+  principal. It is not the issuer's integrity, and nothing treats it as
+  the issuer's authorship.
+- **IDENT-17.** A session may narrow itself. When it opens, a client may
+  state a scope for the session
+  ([CONN-8](17-connection-and-compatibility.md#opening-a-session)), and
+  the server applies it as IDENT-14 applies a link. A session that states
+  a bound on reads is sent nothing above it, and a session whose stated
+  scope the server cannot apply is refused when it opens.
+
+### Ending a delegation
+
+- **IDENT-18.** A _revocation_ names a delegation's identifier, or a
+  delegate's key to end every delegation to it. It is recorded by the verb
+  `revoke-delegation` of the space instance of the issuer's home space,
+  from a session whose principal is the issuer and whose chain has no
+  `acts-for` link. Revocations are part of the monotone plane of that
+  space ([LABEL-51](08-labels-and-policy.md#the-monotone-plane)). A
+  revoked delegation never holds again.
+- **IDENT-19.** A delegation is valid without being recorded anywhere.
+  The space instance of a home space has a verb `record-delegation` and a
+  view `delegations`, readable by the person, and a client this repository
+  ships records each delegation it issues, so a person can list devices
+  and agents and revoke one.
+- **IDENT-20.** The server checks a chain when a session opens and at each
+  use of what it conveys (SERVER-15): when an event is admitted, when it
+  commits, and when a read or a subscription is evaluated. A use after
+  the expiry, or after a revocation the server holds, is refused. A
+  session whose chain no longer holds receives `closing`
+  ([CONN-17](17-connection-and-compatibility.md#ending-a-session)) with
+  the reason `authority`, and its events in the queue are refused with
+  class `policy`.
+- **IDENT-21.** A server that does not hold the issuer's home space reads
+  its revocations through a mirror under a lease
+  ([XSPACE-17](12-across-spaces-and-servers.md)). A revocation takes
+  effect on such a server within the lease. A server that cannot renew
+  the lease treats every chain from that issuer as not holding.
+- **IDENT-22.** A client gives another program access only by a delegation
+  to a key that program made. It passes no private key to a page it
+  embeds, to a host that embeds it, or to a process it starts. A program
+  that receives messages from a client's worker acts through the requests
+  that worker accepts and holds no session of its own unless it has a
+  delegation.
+
+### Which principal acts
+
+The table states, for each way of acting, what this module proposes and
+the alternative it did not take.
+
+| Question | Device (`represents` from a person) | Profile (control statement) | Agent or service (`acts-for`) |
+| --- | --- | --- | --- |
+| Session's principal | The person | The profile | The agent |
+| Acting principal of its events | The person | The profile | The agent |
+| Role in a space | The person's | The profile's | The issuer's, within the scope |
+| Reads decided for | The person | The profile | The issuer, within the scope |
+| User-scope partition | The person's | The profile's | The issuer's |
+| Integrity of a write | The person's | The profile's | The agent's, with a record of whom it acted for |
+| Counts as the space's owner | Where the person is | Where the profile is | Where the issuer is and the scope's role is `owner` |
+| Evidence of a gesture | The person's | The profile's | Never |
+| Signing key appears in | The server's record of the session | The server's record of the session | The event's record |
+
+A device inherits the person's identity because a device is the person's
+own instrument, and a label that named the device would make data
+unreadable when a phone is replaced. An agent does not, because a person
+did not write what an agent writes, and a policy that asks for a person's
+authorship has to be able to tell. The alternative for an agent is that
+its writes carry the issuer's integrity as well, bounded by the scope.
+That would let an agent take any action a policy reserves for the person
+unless every scope excluded it, so it is not proposed. The alternative for
+a profile is that a profile's session acts as the person, as the store
+records it now. That would name the person in every label and row of a
+social space, and a profile exists so that it does not.
+
+## Failure modes this design rules out
+
+| Failure | Prevented by | Found by | Evidence |
+| --- | --- | --- | --- |
+| Every device holds a copy of the person's root key, so a lost device cannot be stopped without replacing the identity | IDENT-10, IDENT-18 | T-IDENT-3, T-IDENT-6 | E-061 |
+| An agent or a harness signs as the person, and its writes cannot be told from the person's | IDENT-13, IDENT-16 | T-IDENT-4 | E-064 |
+| An agent that acts for an owner takes an action that needs the owner's review | IDENT-15 | T-IDENT-5 | E-064 |
+| A delegation has no expiry and no revocation, so it holds as long as the key exists | IDENT-8, IDENT-18 | T-IDENT-6 | E-062 |
+| A delegation is checked when a session opens and never again, so a revoked device works until it disconnects | IDENT-20 | T-IDENT-6 | E-062 |
+| A link widens the scope it was given | IDENT-7 | T-IDENT-2 | E-062 |
+| A session open as a profile acts as the person, and members of a social space learn which person a profile belongs to | IDENT-9, IDENT-12 | T-IDENT-7 | E-063 |
+| A page or a host attached to a client's worker has the person's whole access | IDENT-22 | T-IDENT-9 | E-066 |
+| A harness cannot bound what a model is shown, because the bound is checked only in the client | IDENT-17 | T-IDENT-8 | E-064 |
+| A server that cannot reach the issuer's home goes on accepting a revoked delegation | IDENT-21 | T-IDENT-10 | E-062 |
+| Two implementations verify a statement differently | IDENT-1 | T-IDENT-1 | E-065 |
+| A profile whose key was discarded cannot be carried into this engine, or is carried by trusting an unverified mapping | IDENT-11 | T-IDENT-11 | E-062 |
+
+## Tests
+
+- **T-IDENT-1. Vectors.** A file of delegations, chains, control
+  statements in both forms, and revocations, each with the result a
+  verifier returns, is verified by the Rust library and by the TypeScript
+  library with equal results. Every refused vector differs from an
+  accepted one in one part.
+- **T-IDENT-2. Chains.** A chain is refused when a link has a wider list
+  of spaces, a higher role, a verb its predecessor lacks, a looser bound
+  on reads, a later expiry, a predecessor that forbids further delegation,
+  an issuer that is not its predecessor's delegate, a last delegate that
+  is not the signing key, or a fifth link. Each case gets the refusal an
+  unauthenticated session gets.
+- **T-IDENT-3. A device is the person.** One sequence of subscriptions and
+  events is run from a session the person's root key signed and from a
+  session a device key signed with a `represents` delegation. Rows,
+  labels, user-scope rows, outcomes, and frames are equal bytes, and no
+  stored row or label contains the device key's identifier.
+- **T-IDENT-4. An agent is not the person.** A session acts for a person
+  under a scope of one space and the `writer` role. It reads what the
+  person may read in that space, reads the person's user-scope rows, and
+  gets the refusal of a missing space for a second space the person is a
+  member of. Its write to a field that requires the person's authorship is
+  refused, and its write to a field that requires only the `writer` role
+  commits and records the person and the delegation. With a bound on
+  reads, a row above the bound is absent from its frames in two worlds
+  that differ only in that row. A member entry for the agent's own
+  principal changes none of these results.
+- **T-IDENT-5. No reviewed action.** A session with an `acts-for` link and
+  the widest scope sends an event with evidence copied from the person's
+  session, a `grant`, a `delete`, a `revoke-delegation`, and an invitation
+  that needs review: each is refused. The same session saves a pattern in
+  a space where its issuer is an owner, and the save commits.
+- **T-IDENT-6. Ending.** A device session holds a subscription and has an
+  event in the queue. The person revokes the delegation: the session
+  receives `closing` with the reason `authority`, the event is refused,
+  and a new session with the same chain is refused, before and after a
+  restart of the server and after a restore of a backup taken before the
+  revocation. A delegation that expires while its session is open stops
+  at the first use after the expiry, by the event's time.
+- **T-IDENT-7. A profile.** A person opens a session as a profile through
+  a device. The profile's rows are written and read, and the person's
+  user-scope rows and home space are not readable from that session. In
+  two worlds that differ only in which person controls the profile, every
+  frame, row, and outcome sent to any other member is equal bytes.
+- **T-IDENT-8. A session narrows itself.** A session opened with a stated
+  scope of read only sends an event and is refused. One with a bound on
+  reads receives nothing above the bound. One that states a scope with a
+  part the server does not know is refused when it opens.
+- **T-IDENT-9. No key leaves a client.** In the shell, a page embedded by
+  a pattern and a host that embeds the shell each send every message
+  their channel accepts: none returns key material, and none sends an
+  event with the person's evidence that the person did not make. The
+  shell's storage holds no root key after a device is linked.
+- **T-IDENT-10. Across servers.** The issuer's home space is on a second
+  server. A revocation there stops a session on the first server within
+  the lease. With the second server unreachable past the lease, a new
+  session with a chain from that issuer is refused, and a session with no
+  chain is not affected.
+- **T-IDENT-11. A profile from the earlier form.** A control statement in
+  the root form the identity package issues, with the vectors of that
+  package, opens a session as the profile. A statement in that form with
+  an expiry, with a policy, with a command other than the whole space, or
+  with an issuer that differs from its subject is refused.
+- **T-IDENT-12. Races.** A revocation and an event from the revoked
+  session are admitted to one batch in each order: the event commits only
+  when it precedes the revocation in the batch, and the outcome is the
+  same after a redelivery.
+
+## Interfaces to other modules
+
+- [Labels and policy](08-labels-and-policy.md) takes the session's
+  principal as the acting principal and evaluates labels for it.
+- [Effects and agents](10-effects-and-agents.md) runs an agent's requests.
+  A background worker for a person opens its session under IDENT-13.
+- [Server host](11-server-host.md) authenticates the signing key and
+  checks the chain at each use.
+- [Across spaces and servers](12-across-spaces-and-servers.md) carries
+  revocations to a server that does not hold the issuer's home space.
+- [Connection and compatibility](17-connection-and-compatibility.md)
+  carries the chain and a stated scope when a session opens.
+- [Spaces and membership](21-spaces-and-membership.md) gives a principal
+  its role and refuses reviewed changes from a session that acts for
+  another.
+- [Lifecycle and migration](13-lifecycle-and-migration.md#transition)
+  carries principals into this engine unchanged.
+
+## Rulings needed
+
+The Contextual Flow Control specification requires one authenticated
+acting principal per operation and defines no delegation between
+principals. Each item is a row of
+[Rulings needed](08-labels-and-policy.md#rulings-needed), built as
+proposed behind a marker that names the requirement.
+
+| Item | Proposed here | Alternatives |
+| --- | --- | --- |
+| The acting principal of a device's session | IDENT-9: the person | The device, linked to the person by a statement |
+| The acting principal of an agent's session | IDENT-13: the agent | The issuer, with the agent in an audit record only. Both, with reads where both may read |
+| Whose integrity an agent's write carries | IDENT-13, IDENT-16: the agent's, with a record of the issuer | The issuer's, bounded by the scope. Both |
+| The access of an agent's session | IDENT-14: the issuer's, narrowed | The agent's own entries only. A grant per job and no standing access |
+| A profile acts as itself | IDENT-11, IDENT-12 | The person acts, and the profile is a space the person owns |
+| Evidence of a gesture signed by a device's key | IDENT-9 counts it as the person's | Only a root key's signature counts |
+| When a revocation takes effect | IDENT-20: at the next use. IDENT-21: within the lease on another server | At acknowledgment by every server |
+| A session's stated bound on reads | IDENT-17: enforced by the server | A client-side filter |
+
+## Open questions
+
+- **Replacing a root key.** A person whose root key is lost or exposed
+  needs a new key under the same identifier, or a new identifier that
+  every member relation accepts in place of the old. The identity library
+  decides the form. Until it does, a person's identifier is one key.
+- **Keeping a profile's identifier.** IDENT-11 accepts the root form so
+  that a profile keeps its identifier and its contacts. The alternative
+  is that the transition tool gives every profile a new identifier and
+  maps the old one, and the engine verifies one form only.
+- **What an agent may be given.** IDENT-14 lets a person delegate
+  standing access. Whether an agent should instead hold access only for
+  the length of one request is a rule of
+  [Effects and agents](10-effects-and-agents.md#open-questions) and of the
+  specification.
+- **The lifetime a server accepts** for each kind of delegation is
+  configuration with no default.

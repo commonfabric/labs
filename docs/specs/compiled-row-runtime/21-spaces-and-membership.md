@@ -1,0 +1,398 @@
+# Spaces and membership
+
+Module 21 of [the compiled row runtime](README.md). It specifies how a space
+comes to exist, who its members are, what each role admits, what "the owner"
+means in every other module, how membership changes, and how a space ends.
+Review it with knowledge of access control, of the products that create
+spaces for people, and of the Contextual Flow Control specification's rules
+on spaces.
+
+## Scope
+
+[Server host](11-server-host.md) keeps a directory of the spaces a server
+holds. [Labels and policy](08-labels-and-policy.md#the-monotone-plane) puts
+the access-control list in the monotone plane. [Lifecycle and
+migration](13-lifecycle-and-migration.md) admits a save from "the space's
+owner". None of them says how a space is created, how its first owner is
+named, how a second member is added, or what happens when an owner leaves.
+This module says those things. Invitations, which add a member who is not
+yet known, are in [Sharing and invitations](23-sharing-and-invitations.md).
+What a principal is, and how one principal acts for another, is in
+[Identity and delegation](22-identity-and-delegation.md).
+
+This module adds one message, `create`, and no other. Every other act it
+specifies is an event sent to a verb, with the outcomes, the retries, and
+the retrieval of [Invocation and outcomes](20-invocation-and-outcomes.md).
+
+## Design
+
+### What a space is
+
+- **SPACE-1.** A space's identifier is the identifier of a key, in the
+  formats of [IDENT-1](22-identity-and-delegation.md#principals). A _home
+  space_ is the space whose identifier is a person's principal identifier.
+  Every other space has a key made for it. That key signs the space's
+  genesis and is then discarded, and no message is accepted afterwards
+  because that key signed it.
+- **SPACE-2.** The _genesis_ of a space is a signed statement with these
+  parts and no others:
+
+  | Part | Meaning |
+  | --- | --- |
+  | Space | The space's identifier |
+  | First owner | The principal that holds the `owner` role when the space starts |
+  | Root | The lineage of the pattern whose instance the space opens to, or none |
+  | Created | The time the client made the statement |
+  | Signature | By the key that names the space |
+
+  In a home space the first owner is the person the space is named for.
+  The root is fixed for the life of the space. The plan that runs for it
+  changes only as [Lifecycle and migration](13-lifecycle-and-migration.md)
+  upgrades a lineage.
+- **SPACE-3.** A space carries no kind beside its root. A client that has
+  to decide which product draws a space reads the root lineage from the
+  `space` view (SPACE-16), and a lineage cannot be claimed by a space that
+  does not run a plan of it.
+- **SPACE-4.** A space is created by the `create` message and by nothing
+  else. Opening, resolving, subscribing to, or sending an event to an
+  identifier that no space has creates nothing and returns the refusal of
+  [DATA-61](05-data-model.md#references). A server's configuration lists
+  no space into existence: the setup tool
+  ([LIFE-49](13-lifecycle-and-migration.md#tools)) sends `create` like any
+  client.
+- **SPACE-5.** `create` is sent on a session that is open with the server
+  and names no space
+  ([CONN-12](17-connection-and-compatibility.md#opening-a-session)). It
+  carries the genesis. The server admits it when all of these hold: the
+  signature verifies, the first owner is the session's principal, the
+  deployment's configuration lets that principal create a space on this
+  server and the principal is under its limit of spaces, and the directory
+  has no entry and no record of a deleted space under the identifier.
+- **SPACE-6.** An admitted `create` makes, in this order and durably, the
+  space's file with its mint secret, its member relation holding the first
+  owner, its space instance (SPACE-15), its generation
+  ([STORE-70](06-store-and-commit.md)), and last its directory entry. A
+  space with no directory entry does not exist to any message. A server
+  that stops before the entry is written removes the file when it starts,
+  so a second `create` finds nothing in its way.
+- **SPACE-7.** `create` is idempotent by the space's identifier. The same
+  genesis sent again, on any session of the first owner, returns `created`
+  with the same content and changes nothing. A different genesis for an
+  identifier that has a space, and any genesis from a principal that is
+  not its first owner, is refused with the refusal a principal with no
+  role gets. Two `create` messages with one genesis that arrive together
+  make one space.
+- **SPACE-8.** Exactly one server holds a space. A space's identifier does
+  not depend on which server that is, and
+  [Addresses](18-addresses.md#the-authority) says how a client finds it.
+
+```rust
+// Shown for illustration only.
+struct Genesis {
+    space: SpaceId,
+    first_owner: PrincipalId,
+    root: Option<LineageId>,
+    created_at_ms: u64,
+    signature: Signature,
+}
+
+enum CreateResult {
+    Created { space: SpaceId, generation: u64, space_instance: Id },
+    Refused,
+    Busy { retry_after_ms: u32 },
+}
+```
+
+### Members and roles
+
+- **SPACE-9.** A space's _member relation_ holds its members. Each entry
+  has a subject, which is one principal or `everyone`, and one role. A
+  subject has at most one entry. The relation is the access-control list of
+  [LABEL-51](08-labels-and-policy.md#the-monotone-plane): it is part of the
+  monotone plane, and no recovery, undo, restore, or upgrade reverts it.
+- **SPACE-10.** There are four roles, ordered `sender`, `reader`, `writer`,
+  `owner`. Each admits what the roles below it admit and this:
+
+  | Role | Admits |
+  | --- | --- |
+  | `sender` | Opening a session with the space, describing the verbs of an instance it holds an address for, and sending events. It reads its own outcomes and rows whose label names it, and nothing else |
+  | `reader` | Subscriptions and reads, each decided by labels. A label clause that names the space is satisfied by `reader` or higher |
+  | `writer` | Events whose writes are decided by integrity as any write is ([LABEL-46](08-labels-and-policy.md)), including the write that makes an instance ([DATA-72](05-data-model.md)) |
+  | `owner` | Every act this specification gives to the space's owner (SPACE-12), and the verbs of SPACE-17 |
+
+  A role admits a message. It never decides a read or a write that labels
+  decide. The `sender` role is proposed, behind the setting `sender_role`,
+  and is a row of [Rulings needed](#rulings-needed).
+- **SPACE-11.** A principal's role in a space is the greater of the role in
+  its own entry and the role in the `everyone` entry. A principal with
+  neither has no role, and every message it sends that names the space
+  gets the refusal a missing space gets
+  ([DATA-61](05-data-model.md#references)), except a redemption and a
+  preview of an invitation
+  ([SHARE-8](23-sharing-and-invitations.md#redemption)). `everyone` covers
+  every authenticated principal, holds at most `writer`, and never holds
+  `owner`.
+- **SPACE-12.** Wherever a module of this specification says "the space's
+  owner" or "the owner", it means any principal that holds the `owner`
+  role in the space's member relation at the moment of the check. That
+  covers a save and an upgrade
+  ([LIFE-59](13-lifecycle-and-migration.md)), a recovery
+  ([LIFE-24](13-lifecycle-and-migration.md)), the removal of another
+  issuer's statement ([DATA-57](05-data-model.md)), and the reading of a
+  plan's source where [LABEL-96](08-labels-and-policy.md) names the owner.
+  Owners are equal: nothing one owner may do is refused to another.
+- **SPACE-13.** A space has at least one owner at every position. An event
+  that would leave the member relation with no `owner` entry is refused
+  with class `guard` and changes nothing. In a home space the person the
+  space is named for is an owner for the life of the space, no other
+  principal holds `owner`, and no other subject holds more than `sender`.
+- **SPACE-14.** No principal has a role in a space except through that
+  space's member relation. A server's configuration, the operator's
+  principal, a service's principal, and the key that names a space give no
+  role. What an operator does to a space (backing it up, restoring it,
+  moving it, limiting it) is a host operation of
+  [Server host](11-server-host.md#configuration-deployment-and-backup)
+  that reads and writes no row through the protocol.
+- **SPACE-15.** A role is checked at each use and never remembered: when a
+  session names the space, when an event is admitted and again when it
+  commits, and when a read or a subscription is evaluated
+  ([LABEL-52](08-labels-and-policy.md)). A session whose principal's role
+  falls below what a subscription needs receives a `refusal` for that
+  subscription in the frame of the batch that changed the role, and no
+  later frame carries the space's rows to it. A session whose principal's
+  role rises needs no new connection.
+
+```rust
+// Shown for illustration only.
+enum Subject { Principal(PrincipalId), Everyone }
+enum Role { Sender, Reader, Writer, Owner }
+
+struct Member { subject: Subject, role: Role, changed_at: Position }
+
+struct MembershipChange {
+    at: Position,
+    by: PrincipalId,
+    subject: Subject,
+    before: Option<Role>,
+    after: Option<Role>,
+    cause: ChangeCause, // Genesis, Grant, Revoke, Leave, or Redemption(invitation)
+    evidence_digest: Option<[u8; 32]>,
+}
+```
+
+### The space instance
+
+- **SPACE-16.** Every space has one _space instance_, made at creation,
+  with the reserved name `space`
+  ([ADDR-9](18-addresses.md#instances-exports-and-rows)). Its interface is
+  fixed by this module and by the modules that add to it, and the core
+  implements it: no plan a space stores exports these names, and no
+  handler of a stored plan writes the relations behind them. It is
+  described, read, subscribed to, and called like any instance
+  ([Interface and reads](19-interface-and-reads.md)). Its views:
+
+  | View | Rows | Readable by |
+  | --- | --- | --- |
+  | `me` | The caller's role, and whether it comes from the caller's own entry | Any principal with a role |
+  | `space` | The space's identifier, root lineage, creation time, and generation | `reader` and higher |
+  | `members` | Every entry of the member relation | Owners |
+  | `changes` | Every membership change (SPACE-20) | Owners |
+
+  [Sharing and invitations](23-sharing-and-invitations.md) adds
+  `invitations` and `redemptions`, and
+  [Lifecycle and migration](13-lifecycle-and-migration.md#administration)
+  adds `lineages` and `instances`.
+- **SPACE-17.** The space instance exports these verbs. Each is admitted
+  only from an owner, except `leave`:
+
+  | Verb | Arguments | Effect |
+  | --- | --- | --- |
+  | `grant` | Subject, role | Sets the subject's entry to the role, adding the entry when there is none |
+  | `revoke` | Subject | Removes the subject's entry |
+  | `leave` | None | Removes the acting principal's own entry |
+  | `delete` | The space's identifier | Ends the space (SPACE-22) |
+
+- **SPACE-18.** `grant`, `revoke`, and `delete` are reviewed actions. Each
+  is admitted only with evidence of a person's gesture
+  ([LABEL-25](08-labels-and-policy.md#the-acting-principal-and-evidence))
+  on a surface that showed the subject and the role, or for `delete` the
+  space. For a `grant` that adds an entry or raises one, the surface also
+  showed that the subject will be able to read what the space's members
+  can read. A session that acts for another principal
+  ([IDENT-13](22-identity-and-delegation.md#acting-for-a-principal)) never
+  carries such evidence, so an agent or a service changes no membership.
+  An invitation's redemption
+  ([SHARE-9](23-sharing-and-invitations.md#redemption)) is the one other
+  way an entry is added.
+- **SPACE-19.** `leave` is admitted from any principal that has an entry
+  of its own, with no evidence. It removes that entry and leaves the
+  `everyone` entry as it is, so a principal that leaves a space that
+  admits everyone keeps the role everyone has.
+- **SPACE-20.** Every change to the member relation is recorded in the
+  same transaction as the change: the position, the acting principal, the
+  subject, the roles before and after, the cause, and the digest of the
+  evidence. The record is part of the monotone plane. A redelivered event
+  records nothing a second time
+  ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)).
+- **SPACE-21.** A stored plan learns nothing from the member relation
+  except through labels: a policy that names the space, and the acting
+  principal's own role where a declared policy tests it. No pattern reads
+  the list of members. A pattern that shows who is in a room keeps its own
+  rows for that, and those rows are data with the pattern's labels.
+
+### The end of a space
+
+- **SPACE-22.** `delete` is admitted when its acting principal is the only
+  entry with the `owner` role and its argument equals the space's
+  identifier. It commits a last batch that marks the space deleted. The
+  server then closes every subscription to the space, records the
+  identifier as deleted in the directory, and removes the file and its
+  backups within the deployment's retention time.
+- **SPACE-23.** A deleted space's identifier is never used again. A
+  `create` with its genesis is refused, on this server and on any server
+  the deployment later moves the directory to. Every other message that
+  names a deleted space gets the refusal a missing space gets, for every
+  principal, including its former owner.
+- **SPACE-24.** No message lists the spaces a server holds, the spaces a
+  principal has a role in, or the spaces a principal created. A person's
+  list of spaces is rows in the person's home space, written by the
+  clients and products that create a space or redeem an invitation for
+  that person.
+
+## Failure modes this design rules out
+
+| Failure | Prevented by | Found by | Evidence |
+| --- | --- | --- | --- |
+| Opening an address that no space has creates a space, so a mistyped address makes state | SPACE-4 | T-SPACE-2 | E-054 |
+| A space exists only because an operator's file lists it, so no client and no product can make one | SPACE-4, SPACE-5 | T-SPACE-1 | E-054 |
+| Two clients that create the same space at once make two files, or the second overwrites the first's owner | SPACE-6, SPACE-7 | T-SPACE-1 | E-054 |
+| A service's principal or the space's own key is an owner of every space without an entry | SPACE-1, SPACE-14 | T-SPACE-4 | E-051 |
+| "The owner" is read as one configured principal, so a second administrator cannot save a pattern and a lost key ends administration | SPACE-12, SPACE-13 | T-SPACE-5 | E-051, E-053 |
+| A principal's own entry replaces the `everyone` entry, so a member cannot leave a space that admits everyone | SPACE-11, SPACE-19 | T-SPACE-3 | E-052 |
+| The last owner leaves and nobody can administer the space | SPACE-13 | T-SPACE-5 | E-053 |
+| A removed member keeps reading on a session it already had | SPACE-15 | T-SPACE-6 | E-055 |
+| A change of the access-control list ends every session of the space, including the session of the owner who made it | SPACE-15 | T-SPACE-6 | E-055 |
+| A recovery or a restore brings back a member who was removed | SPACE-9, SPACE-20 | T-SPACE-8 | E-056 |
+| An agent that acts for an owner adds a member the owner never saw | SPACE-18 | T-SPACE-7 | E-064 |
+| A member added to a space reads what was shared there earlier, and nobody who shared it was told | SPACE-18 | T-SPACE-7 | E-057 |
+| A deleted space is told apart from a missing one by a principal with no role, or its identifier is taken by a new space | SPACE-23 | T-SPACE-9 | E-026 |
+| A server lists its spaces or a principal's spaces to a caller | SPACE-24 | T-SPACE-10 | E-043 |
+
+## Tests
+
+- **T-SPACE-1. Creation.** A `create` makes a space whose first owner
+  opens it and whose `me` view returns `owner`. The same genesis sent
+  again, from a second session, and after a restart of the server, returns
+  the same result and the directory holds one entry. Two sessions send one
+  genesis at the same time: one space exists. A genesis with a wrong
+  signature, with a first owner that is not the session's principal, from
+  a principal over its limit, and for an identifier that has a space, is
+  each refused, and the refusals of the last case and of a principal with
+  no role are equal bytes. The server is stopped between the file and the
+  directory entry: after a restart no file remains and a `create`
+  succeeds.
+- **T-SPACE-2. Nothing else creates.** A subscribe, a resolve, a describe,
+  an event, and an `outcome` query, each naming an identifier with no
+  space, return the refusal of DATA-61, and the directory and the data
+  directory are unchanged.
+- **T-SPACE-3. Roles.** For each role and for no role, each message kind
+  is sent and the result is compared with the table of SPACE-10. A
+  principal with an own entry of `reader` in a space where `everyone` is
+  `writer` writes. After `leave` it still writes, and its own entry is
+  gone. `everyone` is refused the `owner` role. In two worlds that differ
+  only in whether a space exists, a principal with no role receives equal
+  bytes for every message kind.
+- **T-SPACE-4. No role from outside the relation.** The operator's
+  principal, a principal the configuration names for any purpose, and a
+  session authenticated with a retained copy of the key that names a
+  space each have no role in a space whose member relation does not list
+  them.
+- **T-SPACE-5. Owners.** A second principal granted `owner` saves a
+  pattern, runs a recovery, and removes another issuer's statement. With
+  two owners, each sends `leave` in one batch: one is refused with class
+  `guard` and one owner remains, in either order. A `revoke` of the only
+  owner is refused. In a home space, a `grant` of `owner` or of `reader`
+  to another principal is refused, and the person's `leave` is refused.
+- **T-SPACE-6. A change takes effect at the next check.** A reader holds a
+  subscription. An owner revokes it: the frame of that batch carries a
+  `refusal` for the subscription, later batches send it nothing, and an
+  event it had in the queue is refused at commit. The owner's own session
+  and a third member's session keep their subscriptions and receive the
+  batch. The reader is granted again and subscribes on the same
+  connection. The same sequence holds for a role held through `everyone`.
+- **T-SPACE-7. Reviewed changes.** `grant`, `revoke`, and `delete` without
+  evidence are refused. A `grant` whose evidence names another subject or
+  a lower role than the event asks for is refused. A session that acts
+  for an owner under a delegation with the widest scope sends a `grant`
+  and is refused. Evidence used once is refused a second time
+  (LABEL-77), and a redelivery of the first event returns its recorded
+  outcome.
+- **T-SPACE-8. The record survives.** After grants, a revocation, a
+  recovery to a position before them, and a restore of a backup taken
+  before them, the member relation and the `changes` view equal what they
+  were before the recovery and the restore.
+- **T-SPACE-9. Deletion.** `delete` with a second owner present is
+  refused. With one owner it commits, subscriptions end, and after a
+  restart every message kind from the former owner, from a former reader,
+  and from a principal that never had a role returns equal bytes, which
+  are the bytes for an identifier that never had a space. A `create` with
+  the original genesis is refused. A second server given the directory
+  refuses it too.
+- **T-SPACE-10. No listing.** Every message kind and every route of the
+  server is called by a principal with roles in two spaces: no response
+  contains the identifier of a space the request did not name.
+- **T-SPACE-11. Across servers.** A space on one server holds a mirror of
+  rows from a space on another. The principal's role in the source space
+  is revoked: the mirror stops serving that principal within the lease
+  ([XSPACE-17](12-across-spaces-and-servers.md)), and a commit that
+  depends on the mirror is refused after the fence.
+
+## Interfaces to other modules
+
+- [Data model](05-data-model.md) defines the refusal a missing row and a
+  missing space share.
+- [Store and commit](06-store-and-commit.md) holds the member relation in
+  the monotone plane and gives each space its generation.
+- [Labels and policy](08-labels-and-policy.md) decides every read and
+  write, and reads a principal's role where a label names the space.
+- [Server host](11-server-host.md) keeps the directory and performs host
+  operations.
+- [Lifecycle and migration](13-lifecycle-and-migration.md) uses the
+  `owner` role for saves, upgrades, and recoveries, and adds views to the
+  space instance.
+- [Connection and compatibility](17-connection-and-compatibility.md)
+  opens the session that `create` is sent on.
+- [Identity and delegation](22-identity-and-delegation.md) defines
+  principals and what a delegated session may not do here.
+- [Sharing and invitations](23-sharing-and-invitations.md) adds a member
+  by redemption.
+
+## Rulings needed
+
+Membership is a subject of the Contextual Flow Control specification,
+which defines an access record per space with the capabilities read,
+write, and owner, and leaves the items below unstated. Each is a row of
+[Rulings needed](08-labels-and-policy.md#rulings-needed), and each is
+built as this module proposes behind a marker that names the requirement.
+
+| Item | Proposed here | Why it needs a ruling |
+| --- | --- | --- |
+| A role below read | SPACE-10 adds `sender`, off unless `sender_role` is set | The specification orders three capabilities and has none that admits a write without a read |
+| A principal's role with an `everyone` entry | SPACE-11 takes the greater of the two | The specification says the `everyone` entry applies to every principal and does not say how it combines with a principal's own |
+| Several owners, and the last one | SPACE-12, SPACE-13 | Not stated |
+| No owner by configuration | SPACE-14 gives no role to a service principal or to the space's key | The specification gives the owner capability to service principals without defining them |
+| Adding a member as a release | SPACE-18 requires a gesture that showed what the member will read | The specification says a new member reads existing data, and also that a wider audience is a new release judgment |
+| Removal | SPACE-15 applies it at the next check and rewrites no label | Not stated |
+| Who reads the member list | SPACE-16 gives it to owners, and each member its own role | Not stated |
+| A deleted space | SPACE-23 makes it equal to a missing one for every principal | Not stated |
+| A home space's members | SPACE-13 fixes its owner and admits no reader or writer | The specification says a personal space has fixed membership and also that it can be converted |
+
+## Open questions
+
+- **A space whose owners have all lost their keys** cannot be
+  administered. Whether the operator of the server may name a new owner,
+  and what record that leaves, is the owner's to decide.
+- **Moving a space to another server** changes where its address
+  resolves and nothing else here. The procedure is a host operation that
+  [Server host](11-server-host.md#open-questions) leaves open.
+- **A limit of spaces per principal** is configuration with no default.
