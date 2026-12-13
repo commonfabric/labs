@@ -1,6 +1,6 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { expandGlob } from "@std/fs";
-import { dirname, fromFileUrl, relative } from "@std/path";
+import { dirname, fromFileUrl, relative, resolve } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
 import { getBinary } from "@astral/astral";
 import { COVERAGE_ARTIFACT } from "@commonfabric/test-support/records";
@@ -1244,6 +1244,42 @@ test("Status judges the coverage gates of every run", async () => {
   const comment = namedStep(status, "📤 Upload coverage comment");
   assertEquals(comment.with?.name, "coverage-comment");
   assertEquals(comment.with?.path, "coverage-comment.json");
+});
+
+test("no artifact is unpacked over the checkout", async () => {
+  // A download that names no directory unpacks into the checkout, where an
+  // artifact can replace a file that a later step of the job runs.
+  const places: string[] = [];
+  for await (const path of githubYamlPaths()) {
+    const { jobs = {}, runs } = parseYaml(await Deno.readTextFile(path)) as
+      & Partial<Workflow>
+      & { runs?: Job };
+    for (const { steps = [] } of [...Object.values(jobs), runs ?? {}]) {
+      for (const { uses, with: inputs } of steps) {
+        if (!uses?.startsWith("actions/download-artifact@")) continue;
+        const place = `${inputs?.path ?? ""}`
+          .replace("${{ github.workspace }}", "/checkout")
+          .replace("${{ runner.temp }}", "/temp");
+        places.push(resolve("/checkout", place));
+      }
+    }
+  }
+  assertEquals(places.filter((place) => place === "/checkout"), []);
+  assert(places.includes("/temp/coverage-comment"), "a download is not read");
+});
+
+test("the coverage comment a pull request wrote is read from outside the checkout", async () => {
+  // This job runs the checkout's code with a token that writes to pull
+  // requests, and a pull request chooses everything its artifact holds.
+  const job = (await parsedWorkflow("pull-request-comments.yml"))
+    .jobs["post-coverage-comment"]!;
+  const at = namedStep(job, "📥 Download coverage comment artifact").with?.path;
+  assertEquals(at, "${{ runner.temp }}/coverage-comment");
+  // The name the gate's own job uploads the comment under.
+  assertEquals(
+    namedStep(job, "💬 Post coverage comment").env?.COVERAGE_COMMENT_FILE,
+    `${at}/coverage-comment.json`,
+  );
 });
 
 test("Status ships its gates' records from every run, and the run's coverage from a push", async () => {

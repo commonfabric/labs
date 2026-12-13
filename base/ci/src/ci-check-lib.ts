@@ -112,6 +112,9 @@ interface ArtifactsResponse {
   artifacts: Artifact[];
 }
 
+/** The login every comment a workflow token posts is written under. */
+export const WORKFLOW_AUTHOR = "github-actions[bot]";
+
 export interface IssueComment {
   id: number;
   body: string;

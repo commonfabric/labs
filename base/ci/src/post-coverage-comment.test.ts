@@ -38,6 +38,9 @@ interface RunOptions {
   /** The bodies of the comments already on the pull request. */
   existing?: readonly string[];
 
+  /** The login those comments are written under; a workflow's by default. */
+  author?: string;
+
   /** The status the comment listing answers with. */
   listingStatus?: number;
 
@@ -65,6 +68,7 @@ async function run(
   contents: string | undefined,
   {
     existing = [],
+    author = "github-actions[bot]",
     listingStatus = 200,
     head = TESTED,
     tested = TESTED,
@@ -121,7 +125,11 @@ async function run(
     if (listingStatus !== 200) {
       return Promise.resolve(new Response("nope", { status: listingStatus }));
     }
-    const comments = existing.map((body, index) => ({ id: index + 1, body }));
+    const comments = existing.map((body, index) => ({
+      id: index + 1,
+      body,
+      user: { login: author },
+    }));
     return Promise.resolve(
       new Response(JSON.stringify(comments), { status: 200 }),
     );
@@ -267,6 +275,21 @@ describe("post-coverage-comment", () => {
         url: `https://api.github.com/repos/${BAKERY}/issues/comments/2`,
         body: regressed.body,
       }]);
+    });
+
+    it("never edits a comment somebody else wrote, though it quotes the marker", async () => {
+      const existing = [
+        `> ${COVERAGE_SUGGESTION_MARKER}\nwhat does this mean?`,
+      ];
+      for (const author of ["octocat", "review-app[bot]"]) {
+        const posted = await run(JSON.stringify(regressed), {
+          existing,
+          author,
+        });
+        expect(posted.writes.map((write) => write.method)).toEqual(["POST"]);
+        const left = await run(JSON.stringify(resolved), { existing, author });
+        expect(left.writes).toEqual([]);
+      }
     });
 
     it("leaves a marked comment that already says the same untouched", async () => {
