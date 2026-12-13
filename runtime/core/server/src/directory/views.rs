@@ -9,7 +9,9 @@ use commonfabric_core_abi::{
 use commonfabric_core_address::{Address, Entity};
 use commonfabric_core_exec::{
     client::views::{self, Image, Output, Row},
-    space_instance::{PrincipalId, Role, SPACE_VERBS, SPACE_VIEWS, SpaceVerbId, Subject},
+    space_instance::{
+        ChangeCause, PrincipalId, Role, SPACE_VERBS, SPACE_VIEWS, SpaceVerbId, Subject,
+    },
 };
 use commonfabric_core_ir::{
     bundle::content_hash,
@@ -97,14 +99,23 @@ pub(super) fn describe(request_id: u32, role: Role) -> Described {
     let mut exports = Vec::new();
     for (index, name) in SPACE_VIEWS.iter().enumerate() {
         let id = index as u32 + 1;
+        let Some(cols) = columns(id) else {
+            continue;
+        };
         if !role.can_read() || (id > 2 && !role.is_owner()) {
             continue;
         }
         let mut e = export(id, name, ExportKind::View);
-        e.rows = Some(fields(columns(id).unwrap()));
+        e.rows = Some(fields(cols));
         exports.push(e);
     }
     for (name, verb) in SPACE_VERBS {
+        if !matches!(
+            verb,
+            SpaceVerbId::Grant | SpaceVerbId::Revoke | SpaceVerbId::Leave | SpaceVerbId::Delete
+        ) {
+            continue;
+        }
         if !role.can_read() && verb != SpaceVerbId::Leave {
             continue;
         }
@@ -216,6 +227,16 @@ fn subject(s: Subject) -> Value {
 
 fn role(r: Role) -> Value {
     Value::Enum(r as u32)
+}
+
+fn cause(c: ChangeCause) -> Value {
+    Value::Enum(match c {
+        ChangeCause::Genesis => 0,
+        ChangeCause::Grant => 1,
+        ChangeCause::Revoke => 2,
+        ChangeCause::Leave => 3,
+        ChangeCause::Redemption(_) => 4,
+    })
 }
 
 pub(super) struct Demand {
@@ -344,7 +365,7 @@ impl Demand {
                             Some(subject(c.subject)),
                             c.before.map(role),
                             c.after.map(role),
-                            Some(Value::Enum(c.cause as u32)),
+                            Some(cause(c.cause)),
                             c.evidence_digest.map(|b| Value::Bytes(b.to_vec())),
                             c.surface.map(|s| Value::Enum(s as u32)),
                         ],

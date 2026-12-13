@@ -275,7 +275,7 @@ mod event {
     }
 
     /// Only canonical ABI arguments may reach a verb that recomputes their digest.
-    pub fn space_verb(handler: u32, bytes: &[u8]) -> Option<SpaceVerb> {
+    pub fn space_verb(handler: u32, bytes: &[u8]) -> Option<SpaceVerb<'_>> {
         let mut r = Reader::payload(bytes);
         let count = r.u32().ok()?;
         let verb = if handler == SpaceVerbId::Leave as u32 {

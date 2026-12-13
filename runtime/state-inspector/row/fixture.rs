@@ -3,20 +3,41 @@
 #[allow(dead_code)]
 #[path = "../../core/tests/browser/fixture.rs"]
 mod fixture;
-use commonfabric_core_exec::space_instance::{Genesis, PrincipalId, Role, SpaceInstance};
-use commonfabric_core_ir::plan::executable_hash;
-use commonfabric_core_kernel::Label;
+use commonfabric_core_exec::space_instance::{
+    space_review_signing_bytes, Genesis, InvitationSettings, Invite, PrincipalId, Review,
+    ReviewEvidence, ReviewSurface, Role, Session, SpaceInstance, SpaceVerb,
+};
+use commonfabric_core_ir::{bundle::content_hash, plan::executable_hash};
+use commonfabric_core_kernel::{
+    trusted::{Evidence, SessionCrypto, Values},
+    Label,
+};
 use commonfabric_core_store::{
     binding::{Row, RowLabels, SourceFiles, SourcePlan, Store},
     history::Branch,
     instances::{Binding, Instance, Labeled, Link, Source},
-    invitations::*,
     labels::LabelStore,
     log::EventOutcome,
     outbox,
     schema::{RelationKey, Value},
     sequencer::*,
 };
+
+struct Crypto;
+
+impl SessionCrypto for Crypto {
+    fn verify_principal(&self, key: &[u8; 32], bytes: &[u8], signature: &[u8]) -> bool {
+        signature == content_hash(&[key.as_slice(), bytes].concat())
+    }
+
+    fn decode(&self, _: &str) -> Option<Evidence> {
+        None
+    }
+
+    fn disclosure_digest(&self, _: &Values) -> String {
+        String::new()
+    }
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let file = std::env::args().nth(1).unwrap();
@@ -104,44 +125,69 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         )
     })?;
-    let args = Issue {
-        issuer: owner,
-        acts_for: false,
+    let secret = [6; 32];
+    let mut space_instance = SpaceInstance::open(store, true)?;
+    space_instance.set_invitation_settings(InvitationSettings {
+        invitation_by_secret: true,
+        max_lifetime_ms: 200,
+    });
+    let invite_args = Invite {
         id: [8; 16],
         role: Role::Reader,
         addressee: None,
         max_uses: 1,
         expires_at_ms: 110,
-        note: "audit".into(),
-        reviewed: Some(Review {
-            role: Role::Reader,
-            addressee: None,
-            max_uses: 1,
-            expires_at_ms: 110,
-            shows_member_access: true,
-        }),
+        note: "audit",
+        secret: Some(&secret),
     };
-    let secret = [6; 32];
-    issue_invitation(
-        &mut store,
-        space,
-        (args, Some(&secret)),
-        Settings {
-            invitation_by_secret: true,
-            max_lifetime_ms: 200,
-        },
-        20,
-    )?;
-    redeem_invitation(
-        &mut store,
-        space,
-        PrincipalId([2; 32]),
-        false,
-        [8; 16],
-        Some(&secret),
-        30,
-    )
-    .unwrap();
+    let verb = SpaceVerb::Invite(invite_args);
+    let nonce = space_instance
+        .reviews()
+        .issue_nonce(space, verb.id(), owner, false, 15, 60)
+        .unwrap()
+        .nonce;
+    let review = Review {
+        space_id: space,
+        verb_id: verb.id(),
+        args_digest: verb.args_digest(),
+        nonce,
+        gesture_time_ms: 18,
+        surface: ReviewSurface::Terminal,
+    };
+    let evidence = ReviewEvidence {
+        review,
+        signature: content_hash(&[owner.0.to_vec(), space_review_signing_bytes(&review)].concat())
+            .to_vec(),
+    };
+    space_instance
+        .invite(
+            &Crypto,
+            Session {
+                principal: owner,
+                session_signing_key: owner.0,
+                acts_for: false,
+            },
+            &[1; 16],
+            invite_args,
+            Some(&evidence),
+            20,
+        )
+        .unwrap();
+    let reader = PrincipalId([2; 32]);
+    space_instance
+        .redeem(
+            Session {
+                principal: reader,
+                session_signing_key: reader.0,
+                acts_for: false,
+            },
+            &[2; 16],
+            [8; 16],
+            Some(&secret),
+            30,
+        )
+        .unwrap();
+    let mut store = space_instance.into_store()?;
     Branch::fork(&mut store, owner, 15, 0)?;
     let event = QueuedEvent {
         ingress: 1,

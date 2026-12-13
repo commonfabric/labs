@@ -322,7 +322,13 @@ fn event(
     }
 }
 
-async fn signed(s: &mut Socket, target: Space, n: u8, verb: SpaceVerb, signer: u8) -> EventMessage {
+async fn signed(
+    s: &mut Socket,
+    target: Space,
+    n: u8,
+    verb: SpaceVerb<'_>,
+    signer: u8,
+) -> EventMessage {
     let proof = if verb == SpaceVerb::Leave {
         None
     } else {
@@ -344,7 +350,7 @@ async fn invoke(s: &mut Socket, m: EventMessage) -> FrameMessage {
     assert_eq!(frame.outcomes[0].client_event_id, m.client_event_id);
     frame
 }
-async fn commit(s: &mut Socket, target: Space, n: u8, verb: SpaceVerb) -> FrameMessage {
+async fn commit(s: &mut Socket, target: Space, n: u8, verb: SpaceVerb<'_>) -> FrameMessage {
     let m = signed(s, target, n, verb, 1).await;
     let f = invoke(s, m).await;
     assert!(
@@ -845,7 +851,7 @@ async fn t_space_10_only_the_requested_space_is_disclosed() {
     server.stop().await;
 }
 
-fn grant() -> SpaceVerb {
+fn grant() -> SpaceVerb<'static> {
     SpaceVerb::Grant(person(3), Role::Reader)
 }
 
