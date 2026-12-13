@@ -12,6 +12,7 @@ use backend::Backend;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
+    path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
         mpsc::{self, Receiver, Sender},
@@ -140,6 +141,8 @@ struct Job<R, L> {
 
 struct State<R, L> {
     syncing: VecDeque<Job<R, L>>,
+    marking: BTreeMap<PathBuf, Vec<Job<R, L>>>,
+    marked: VecDeque<Job<R, L>>,
     draining: bool,
     idle_at: BTreeSet<(SystemTime, SpaceId)>,
     directory: SpaceDirectory,
@@ -239,6 +242,8 @@ impl<C: Backend> SpaceRuntime<C> {
                 lanes: BTreeMap::new(),
                 ready: VecDeque::new(),
                 syncing: VecDeque::new(),
+                marking: BTreeMap::new(),
+                marked: VecDeque::new(),
                 draining: false,
                 reads: VecDeque::new(),
                 stopping: false,
@@ -618,10 +623,56 @@ impl<C: Backend> Shared<C> {
         }
     }
 
-    fn worker(&self) {
+    /// Shares a directory barrier across marks installed before it starts.
+    /// Arrivals during the sync join the next group. Each lane stays active
+    /// until a worker opens the store or reports the failed barrier.
+    fn sync_marks(&self, parent: PathBuf, job: Job<C::Root, C::Writer>) {
+        {
+            let mut state = self.state.lock().unwrap();
+            if let Some(waiting) = state.marking.get_mut(&parent) {
+                waiting.push(job);
+                return;
+            }
+            state.marking.insert(parent.clone(), Vec::new());
+        }
+        let mut group = vec![job];
         loop {
+            group.retain_mut(|job| {
+                if let Err(error) = job.record.mark_open() {
+                    self.fail(job.record.space_id, Turn::Wake, error.to_string());
+                    return false;
+                }
+                true
+            });
+            let result = std::fs::File::open(&parent).and_then(|dir| dir.sync_all());
+            if let Err(error) = result {
+                for job in group.drain(..) {
+                    self.fail(job.record.space_id, job.turn, error.to_string());
+                }
+            }
+            let mut state = self.state.lock().unwrap();
+            if !group.is_empty() {
+                state.marked.extend(group.drain(..));
+                self.work.notify_all();
+            }
+            let waiting = state.marking.get_mut(&parent).unwrap();
+            if waiting.is_empty() {
+                state.marking.remove(&parent);
+                return;
+            }
+            std::mem::swap(&mut group, waiting);
+        }
+    }
+
+    fn worker(&self) {
+        'worker: loop {
             let mut state = self.state.lock().unwrap();
             let id = loop {
+                if let Some(job) = state.marked.pop_front() {
+                    drop(state);
+                    self.execute(job, &mut Default::default());
+                    continue 'worker;
+                }
                 if let Some(id) = state.ready.pop_front() {
                     break id;
                 }
@@ -656,7 +707,18 @@ impl<C: Backend> Shared<C> {
             // Freeze browser inputs outside the scheduler lock. New arrivals
             // set the service bit for the next turn while this lane is active.
             let durable = match job.turn {
-                Turn::Wake => false,
+                Turn::Wake => {
+                    if let Some(parent) = job.record.wake_directory() {
+                        self.sync_marks(parent.to_owned(), job);
+                        continue;
+                    }
+                    job.record.open_mark = true;
+                    if let Err(error) = job.record.save() {
+                        self.fail(id, job.turn, error.to_string());
+                        continue;
+                    }
+                    false
+                }
                 Turn::Batch(..) | Turn::Due(_) => true,
                 Turn::Service => match catch_unwind(AssertUnwindSafe(|| {
                     self.core.take_service(job.live.as_mut().unwrap())
@@ -725,8 +787,7 @@ impl<C: Backend> Shared<C> {
         let mut more = false;
         let result = catch_unwind(AssertUnwindSafe(|| -> HostResult<_> {
             if live.is_none() {
-                record.open_mark = true;
-                record.save()?;
+                debug_assert!(record.open_mark);
                 live = Some(self.core.open(&record, &self.limits)?);
             }
 

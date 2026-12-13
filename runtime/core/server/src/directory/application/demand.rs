@@ -230,6 +230,7 @@ impl Live {
     ) -> HostResult<Self> {
         let target = call.site.target();
         let time = call.time;
+        self = self.with_ingress(settings)?;
         let Some(Admission::New(entry)) =
             self.application
                 .admission

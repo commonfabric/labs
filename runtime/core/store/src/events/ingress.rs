@@ -18,6 +18,9 @@ pub struct IngressReservations<'a> {
 }
 
 /// Ingress identifiers reserved durably for one admission queue.
+/// The default block is empty, so a reader can look up retries before
+/// the writer reserves the first identifier.
+#[derive(Default)]
 pub struct IngressBlock {
     cursor: IngressId,
     bound: IngressId,

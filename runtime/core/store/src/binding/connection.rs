@@ -90,10 +90,6 @@ impl Database {
                 }
             }
             uri.extend_from_slice(b"?readonly_shm=1");
-            // The first pragma parses the schema. Simultaneous parses contend
-            // on SQLite's process-wide allocator mutex at every allocation.
-            static SCHEMA: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let _guard = SCHEMA.lock().unwrap_or_else(|error| error.into_inner());
             return Self::open(
                 Path::new(&std::ffi::OsString::from_vec(uri)),
                 flags | OpenFlags::SQLITE_OPEN_URI,

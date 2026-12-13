@@ -158,7 +158,9 @@ impl Live {
             0
         };
         let journal = self.journal.clone();
-        let space = self.lifecycle.open_for_read(bound, move |high| {
+        // The exclusive wake turn reads the clock and builds the root on
+        // the validated lease. The next mutable turn claims the writer epoch.
+        let space = self.lifecycle.open_space(bound, move |high| {
             let parent = journal
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())

@@ -374,6 +374,11 @@ pub(super) fn replace(path: &Path, bytes: &[u8]) -> HostResult<()> {
 // moved into place, a failed directory sync leaves publication uncertain.
 fn persist(path: &Path, bytes: &[u8]) -> HostResult<File> {
     let parent = path.parent().ok_or("Missing directory parent")?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     let directory = File::open(parent)?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(bytes)?;
@@ -596,16 +601,13 @@ impl SpaceSlot {
             return Err("Missing published space".into());
         }
         let mut store = Store::open(file)?;
+        let mut reader = store.reader()?;
         if space_instance(&store)?.as_bytes() != &instance
-            || store
-                .reader()?
-                .read(|s| Ok(s.image_positions()?.generation))?
-                != generation
+            || reader.read(|s| Ok(s.image_positions()?.generation))? != generation
         {
             return Err("Space identity or generation mismatch".into());
         }
         let journal = space_instance::journal_path(&store);
-        let mut reader = store.reader()?;
         let mut application = super::application::Worker::new(&mut store)?;
         if !effects.specs().is_empty() {
             let dispatcher = OutboxDispatcher::open(store, effects.specs().clone())?;
