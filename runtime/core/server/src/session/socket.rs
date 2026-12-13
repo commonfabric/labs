@@ -163,6 +163,7 @@ pub(super) async fn handshake(
 pub(crate) enum Request {
     Create(Create),
     Review(Review),
+    PatternReview(Review, [u8; 32]),
     Outcome(OutcomeQuery),
     Resolve(Resolve, Option<Address>),
     Describe(Describe),
@@ -173,7 +174,7 @@ pub(crate) enum Request {
 impl Request {
     pub(crate) fn space(&self, subs: &BTreeMap<u32, Vec<u8>>) -> Option<Vec<u8>> {
         Some(match self {
-            Self::Review(m) => m.space_id.to_vec(),
+            Self::Review(m) | Self::PatternReview(m, _) => m.space_id.to_vec(),
             Self::Outcome(m) => m.space_id.to_vec(),
             Self::Describe(m) => m.space.to_vec(),
             Self::Resolve(_, address) => crate::auth::parse_did(address.as_ref()?.space()?)?
@@ -204,6 +205,7 @@ impl Request {
                 .encode();
             }
             Self::Review(Review { request_id, .. })
+            | Self::PatternReview(Review { request_id, .. }, _)
             | Self::Outcome(OutcomeQuery { request_id, .. })
             | Self::Describe(Describe { request_id, .. }) => {
                 return ServerMessage::Refusal(RefusalMessage {
@@ -298,6 +300,10 @@ impl Routing {
     ) -> Result<(), Closing> {
         let directory = state.directory.shared.clone();
         let peer = self.peer.clone();
+        let mut request = request;
+        let Some(admission) = directory.admit(&peer, &mut request) else {
+            return Ok(());
+        };
         let turn = directory.route(&peer, &request).await;
         let sessions = state.auth.sessions();
         let token = lease.token;
@@ -312,7 +318,7 @@ impl Routing {
                     return Err(Closing::Authority);
                 }
                 directory
-                    .dispatch(turn, &peer, request, extensions, &compiler)
+                    .dispatch(turn, admission, &peer, request, extensions, &compiler)
                     .map_err(|_| Closing::Restart)
             })
             .await
@@ -328,13 +334,51 @@ impl Routing {
     }
 }
 
+// A pattern review has a fourth field naming the instance. Require the
+// canonical tagged layout so it cannot be confused with a space review.
+fn pattern_review(bytes: &[u8]) -> Option<Request> {
+    if bytes.len() != 106
+        || &bytes[..5] != b"CRAB\x01"
+        || bytes[5] != REVIEW
+        || bytes[6..10] != 96u32.to_le_bytes()
+        || bytes[10..14] != 4u32.to_le_bytes()
+        || bytes[14..19] != [1, 4, 0, 0, 0]
+        || bytes[23..28] != [2, 32, 0, 0, 0]
+        || bytes[60..65] != [3, 4, 0, 0, 0]
+        || bytes[69..74] != [4, 32, 0, 0, 0]
+    {
+        return None;
+    }
+    let request_id = u32::from_le_bytes(bytes[19..23].try_into().ok()?);
+    let verb_id = u32::from_le_bytes(bytes[65..69].try_into().ok()?);
+    let space_id = bytes[28..60].try_into().ok()?;
+    let instance = bytes[74..].try_into().ok()?;
+    (request_id != 0).then_some(Request::PatternReview(
+        Review {
+            request_id,
+            verb_id,
+            space_id,
+        },
+        instance,
+    ))
+}
+
+enum End {
+    Session(Closing),
+    Protocol,
+}
+impl From<Closing> for End {
+    fn from(reason: Closing) -> Self {
+        Self::Session(reason)
+    }
+}
 async fn exchange(
     state: &Arc<HttpState>,
     socket: &mut WebSocket,
     lease: &mut Lease,
     routing: &mut Routing,
     seq: &mut u64,
-) -> Result<bool, Closing> {
+) -> Result<bool, End> {
     let incoming = tokio::select! {
         packet=routing.next_packet()=>Ok(packet?),
         msg=socket.recv()=>Err(msg),
@@ -350,7 +394,7 @@ async fn exchange(
             match bytes.get(5) {
                 Some(17) => {
                     let Some(Control::Renew { signature }) = Control::decode(&bytes) else {
-                        return Err(Closing::Authority);
+                        return Err(End::Protocol);
                     };
                     let config = &state.auth.deployment.config;
                     let renewed = lease.renew(&signature, config.lifetime_ms)?;
@@ -369,21 +413,21 @@ async fn exchange(
                     Request::View(m, options)
                 }
                 Err(DecodeError::Unknown { kind: CREATE }) => {
-                    Request::Create(Create::decode(&bytes).ok_or(Closing::Authority)?)
+                    Request::Create(Create::decode(&bytes).ok_or(End::Protocol)?)
                 }
-                Err(DecodeError::Unknown { kind: REVIEW }) => {
-                    Request::Review(Review::decode(&bytes).ok_or(Closing::Authority)?)
-                }
+                Err(DecodeError::Unknown { kind: REVIEW }) => pattern_review(&bytes)
+                    .or_else(|| Review::decode(&bytes).map(Request::Review))
+                    .ok_or(End::Protocol)?,
                 Err(DecodeError::Unknown { kind: OUTCOME }) => {
-                    Request::Outcome(OutcomeQuery::decode(&bytes).ok_or(Closing::Authority)?)
+                    Request::Outcome(OutcomeQuery::decode(&bytes).ok_or(End::Protocol)?)
                 }
                 Err(DecodeError::Unknown { kind: DESCRIBE }) => {
-                    extensions.branch = administration::branch(&bytes).ok_or(Closing::Authority)?;
-                    Request::Describe(Describe::decode(&bytes).ok_or(Closing::Authority)?)
+                    extensions.branch = administration::branch(&bytes).ok_or(End::Protocol)?;
+                    Request::Describe(Describe::decode(&bytes).ok_or(End::Protocol)?)
                 }
                 Err(DecodeError::Unknown { kind: RESOLVE }) => {
-                    extensions.branch = administration::branch(&bytes).ok_or(Closing::Authority)?;
-                    let m = Resolve::decode(&bytes).ok_or(Closing::Authority)?;
+                    extensions.branch = administration::branch(&bytes).ok_or(End::Protocol)?;
+                    let m = Resolve::decode(&bytes).ok_or(End::Protocol)?;
                     let expected = &lease.authority;
                     let address = parse_strict(&m.address)
                         .ok()
@@ -392,18 +436,19 @@ async fn exchange(
                 }
                 Err(DecodeError::Unknown {
                     kind: RESOLVED | DESCRIBED | SETTLED | CREATED | NONCE,
-                }) => return Err(Closing::Authority),
+                }) => return Err(End::Protocol),
                 Err(DecodeError::Unknown { kind }) if kind > NONCE => return Ok(true),
                 Err(_) => {
-                    let (message, o) =
-                        SourceMessage::decode_with(&bytes).ok_or(Closing::Authority)?;
+                    let (message, o) = SourceMessage::decode_with(&bytes).ok_or(End::Protocol)?;
                     extensions = o;
                     Request::Source(message)
                 }
             };
+            drop(bytes);
             routing.dispatch(state, lease, request, extensions).await?;
             return Ok(true);
         }
+        Err(Some(Ok(Message::Text(_)))) => return Err(End::Protocol),
         _ => return Ok(false),
     };
     *seq = seq.checked_add(1).ok_or(Closing::Restart)?;
@@ -419,7 +464,13 @@ async fn serve_session(
     welcome: Control,
 ) -> Option<Closing> {
     let (peer, output) = Peer::channel(
-        lease.public_id,
+        (
+            lease.public_id,
+            parse_strict(&format!("cf://{}", lease.authority))
+                .ok()?
+                .authority()
+                .clone(),
+        ),
         lease.engine,
         state.auth.deployment.config.limits.clone(),
         session.0,
@@ -449,7 +500,19 @@ async fn serve_session(
         match result {
             Ok(true) => {}
             Ok(false) => return None,
-            Err(reason) => return Some(reason),
+            Err(End::Session(reason)) => return Some(reason),
+            Err(End::Protocol) => {
+                // CONN-17 assigns the next closing reason after features.
+                // The shared session enum currently ends at features.
+                let mut bytes = Control::Closing {
+                    reason: Closing::Features,
+                    retry_after_ms: None,
+                }
+                .encode()?;
+                *bytes.last_mut()? = 4;
+                let _ = timeout(WRITE_DEADLINE, socket.send(Message::Binary(bytes.into()))).await;
+                return None;
+            }
         }
     }
 }

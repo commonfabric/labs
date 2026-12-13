@@ -37,27 +37,108 @@ fn fixed<const N: usize>(v: &Value) -> Result<[u8; N]> {
     bytes(v)?.try_into().map_err(|_| invalid())
 }
 
-fn binding(v: &Value) -> Result<Binding> {
-    match v {
-        Value::Bool(_)
-        | Value::Int(_)
-        | Value::Text(_)
-        | Value::Bytes(_)
-        | Value::Enum(_)
-        | Value::Number(_)
-        | Value::Unit => Ok(Binding {
-            source: Source::Value(Labeled {
-                value: v.clone(),
-                label: 0,
-            }),
-            fields: BTreeMap::new(),
-            allow_skip: false,
-        }),
-        _ => Err(invalid()),
-    }
+fn number(v: &Value) -> Result<u32> {
+    let Value::Int(n) = v else {
+        return Err(invalid());
+    };
+    (*n).try_into().map_err(|_| invalid())
 }
 
 impl Live {
+    /// Labeled inputs use a value and a label class. A row link also names
+    /// the provider, relation, field and structural field mapping.
+    fn binding(&self, peer: &Peer, v: &Value) -> Result<Binding> {
+        let mut fields = BTreeMap::new();
+        let source = if let Value::Record(record) = v
+            && record.contains_key(&1)
+            && record.contains_key(&2)
+        {
+            let get = |id| record.get(&id).ok_or_else(invalid);
+            let label = number(get(2)?)?;
+            let classes = commonfabric_core_store::labels::LabelStore::open(self.core.store())
+                .map_err(|_| invalid())?;
+            let shape = classes.class_shape(label).ok_or_else(invalid)?;
+            if !shape.integrity().is_empty()
+                || !shape.exchange_units().is_empty()
+                || !crate::describe::clearance(peer.session.principal, &classes).allows(shape)
+            {
+                return Err(ReasonClass::Policy.into());
+            }
+            match get(1)? {
+                Value::Ref(row) if record.len() == 6 => {
+                    let instance = fixed(get(3)?)?;
+                    let relation = number(get(4)?)?;
+                    let field = number(get(5)?)?;
+                    let Value::Record(map) = get(6)? else {
+                        return Err(invalid());
+                    };
+                    let installed = self
+                        .instance_plan(peer, instance, None)
+                        .ok_or(ReasonClass::NotFound)?;
+                    let key = commonfabric_core_store::schema::RelationKey {
+                        lineage: installed.plan.header.lineage,
+                        relation: commonfabric_core_ir::plan::RelationId(relation),
+                    };
+                    let stored = self
+                        .reader
+                        .borrow_mut()
+                        .read(|s| s.get(key, row))?
+                        .ok_or(ReasonClass::NotFound)?;
+                    let roles =
+                        commonfabric_core_exec::roles::SpaceRoles::new(self.core.store().members());
+                    let resolver = crate::resolve::Resolver {
+                        authority: &peer.authority,
+                        space: self.core.space_id(),
+                        actor: peer.session.principal,
+                        roles: &roles,
+                    };
+                    let visible = resolver
+                        .row(
+                            self.core.store(),
+                            &peer.ids.lock().unwrap(),
+                            self.instance,
+                            *row,
+                        )
+                        .ok_or(ReasonClass::NotFound)?;
+                    if stored.owner != instance || !visible.fields.contains_key(&field) {
+                        return Err(ReasonClass::NotFound.into());
+                    }
+                    for (&local, provider) in map {
+                        let column = number(provider)?;
+                        if !visible.fields.contains_key(&column) {
+                            return Err(ReasonClass::NotFound.into());
+                        }
+                        fields.insert(local, column);
+                    }
+                    Source::Reference(commonfabric_core_store::instances::Link {
+                        instance,
+                        relation,
+                        row: *row,
+                        field,
+                        label,
+                        supplier: 0,
+                        writable: false,
+                    })
+                }
+                value if record.len() == 2 => Source::Value(Labeled {
+                    value: value.clone(),
+                    label,
+                }),
+                _ => return Err(invalid()),
+            }
+        } else {
+            Source::Value(Labeled {
+                value: v.clone(),
+                label: 0,
+            })
+        };
+        Ok(Binding {
+            source,
+            fields,
+            allow_skip: false,
+        })
+    }
+
     pub(super) fn admin(
         &mut self,
         peer: &Peer,
@@ -80,7 +161,7 @@ impl Live {
                 return Err(ReasonClass::Policy.into());
             }
             let instance = Id::from_bytes(fixed(first)?);
-            let mut image = super::branch::Image::load(self, view)?;
+            let image = super::branch::Image::load(self, view)?;
             if image.removed.contains(instance.as_bytes()) {
                 return Err(ReasonClass::NotFound.into());
             }
@@ -93,7 +174,7 @@ impl Live {
                 return Err(ReasonClass::NotFound.into());
             }
             let event = QueuedEvent {
-                ingress: view.event_count as u64 + 1,
+                ingress: self.core.branch_ingress(actor)?,
                 principal: actor.0,
                 target: b"cf-space/remove".to_vec(),
                 retry_key: None,
@@ -110,10 +191,24 @@ impl Live {
                 session,
                 id,
                 event,
-                EventOverlay::new(EventOutcome::Accepted(vec![])),
+                EventOverlay::new(EventOutcome::Invocation {
+                    applied: true,
+                    receipt: Box::new(crate::protocol::call::Outcome {
+                        generation: self.generation,
+                        event: Some(m.client_event_id.clone()),
+                        request: None,
+                        disposition: crate::protocol::Disposition::Committed {
+                            positions: crate::protocol::call::Positions {
+                                space: view.event_count as u64 + 1,
+                                user: None,
+                            },
+                            result: crate::protocol::Shown::Value(Value::Unit),
+                            minted: vec![],
+                        },
+                    }),
+                }),
             )?;
-            image.remove(*instance.as_bytes());
-            image.save(self, id)?;
+
             return Ok(Value::Unit);
         }
         if matches!(m.handler, 10 | 11)
@@ -129,8 +224,12 @@ impl Live {
         match (m.handler, args.len()) {
             (6, 1) => {
                 let proof = m.evidence.as_deref().and_then(decode_evidence);
-                self.core
-                    .recover(&ReviewCrypto, session, n()?, proof.as_ref(), time)?;
+                let report =
+                    self.core
+                        .recover(&ReviewCrypto, session, n()?, proof.as_ref(), time)?;
+                return Ok(commonfabric_core_exec::space_instance::recovery_result(
+                    &report,
+                ));
             }
             (9, 3) => {
                 let Value::Record(inputs) = arg(2)? else {
@@ -144,7 +243,7 @@ impl Live {
                 }
                 let bindings = inputs
                     .iter()
-                    .map(|(id, v)| Ok((InputId(*id), binding(v)?)))
+                    .map(|(id, v)| Ok((InputId(*id), self.binding(peer, v)?)))
                     .collect::<Result<_>>()?;
                 let instance = self.core.instantiate_event(
                     session,
@@ -164,7 +263,7 @@ impl Live {
                     session,
                     Id::from_bytes(fixed(first)?),
                     InputId((*input).try_into().map_err(|_| invalid())?),
-                    &binding(arg(3)?)?,
+                    &self.binding(peer, arg(3)?)?,
                     time,
                 )?;
             }
@@ -174,8 +273,12 @@ impl Live {
             (12, 1) => self.core.forget(session, LineageId(fixed(first)?), time)?,
             (13, 1) => {
                 let image = super::branch::Image::fork(self, actor)?;
-                let id = self.core.branch(session, n()?)?;
-                image.save(self, id)?;
+                let id = self.core.fork(
+                    session,
+                    n()?,
+                    serde_json::to_vec(&image).map_err(|_| invalid())?,
+                    time,
+                )?;
                 return Ok(Value::Bytes(id.to_le_bytes().to_vec()));
             }
             (14, 1) => {
@@ -187,7 +290,7 @@ impl Live {
                     session,
                     id,
                     time,
-                    Some((&m.client_event_id, self.position + 1)),
+                    |report| merge_value(&report.outcomes),
                     |input| match input {
                         Replay::Save(save) => {
                             super::source::replay(save, pool, peer, &mut previous)
@@ -209,7 +312,8 @@ impl Live {
                 if sender != actor && !peer.access(self).is_some_and(|r| r.is_owner()) {
                     return Err(ReasonClass::Policy.into());
                 }
-                self.core.undo(session, sender, bytes(first)?, time)?;
+                let report = self.core.undo(session, sender, bytes(first)?, time)?;
+                return Ok(commonfabric_core_exec::space_instance::undo_result(&report));
             }
             _ => return Err(invalid()),
         }

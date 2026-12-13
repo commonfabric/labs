@@ -1739,7 +1739,7 @@ impl Bindings for BrowserBindings {
                 Role::Writer
             };
             if role(actor.principal, &roles).is_none_or(|r| r < required) {
-                return Err(ReasonClass::Policy);
+                return Err(ReasonClass::NotFound);
             }
             let &lineage = targets
                 .get(message.instance.as_slice())
@@ -2474,7 +2474,7 @@ fn logged_key(event: &commonfabric_core_store::log::LoggedEvent) -> Option<Retry
 struct ReceiptIndex {
     through: u64,
     floor: u64,
-    time: i64,
+    retained_from_ms: i64,
     batches: BTreeMap<Retry, u64>,
 }
 
@@ -2492,6 +2492,13 @@ impl ReceiptIndex {
         }
         let floor = log::history_floor(snapshot)?.max(1);
         if floor > self.floor {
+            // The first retained batch bounds the admission time of all
+            // removed events. A quiet space must not advance its trim time.
+            if floor > 1 {
+                let first = log::read_batch(snapshot, generation, floor)?
+                    .ok_or(binding::Error::Format("Missing retained batch"))?;
+                self.retained_from_ms = first.header.coarse_time_ms;
+            }
             self.batches.retain(|_, batch| *batch >= floor);
             self.floor = floor;
         }
@@ -2501,7 +2508,6 @@ impl ReceiptIndex {
         };
         for batch in self.through.saturating_add(1).max(floor)..=head.batch {
             let record = read(batch)?;
-            self.time = self.time.max(record.header.coarse_time_ms);
             for event in &record.events {
                 if let Some(key) = logged_key(event) {
                     self.batches.insert(key, batch);
@@ -2524,14 +2530,23 @@ impl ReceiptIndex {
 
 /// A policy in the target's lineage and an optional read grant on the target.
 /// Both must still be available when the server releases this observation.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Observation {
+    #[serde(deserialize_with = "deserialize_policy")]
     pub policy: Option<PolicyId>,
     pub grant: Option<commonfabric_core_store::labels::GrantId>,
 }
 
+fn deserialize_policy<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PolicyId>, D::Error> {
+    <Option<u32> as serde::Deserialize>::deserialize(deserializer).map(|v| v.map(PolicyId))
+}
+
 /// Independent ceilings for the verdict and its value or refusal detail.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct OutcomePolicy {
     pub disposition: Observation,
     pub detail: Observation,
@@ -2559,6 +2574,7 @@ impl Drop for ReceiptOwner {
 }
 
 pub(crate) struct Receipts {
+    pub(crate) clock_lead_ms: u64,
     generation: u64,
     policies: BTreeMap<[u8; 32], OutcomePolicy>,
     pending: Admissions,
@@ -2586,6 +2602,7 @@ impl Receipts {
             *slot = Some(Self {
                 generation,
                 index: ReceiptIndex::default(),
+                clock_lead_ms: 60_000,
                 pending: core.receipts.pending.clone(),
                 policies: core.receipts.policies.clone(),
                 reader,
@@ -2598,7 +2615,6 @@ impl Receipts {
 
     pub(crate) fn query(&mut self, key: Retry) -> HostResult<crate::protocol::SettledState> {
         use crate::protocol::SettledState;
-        use commonfabric_core_store::events::AdmissionConfig;
         let pending = self
             .pending
             .lock()
@@ -2625,9 +2641,16 @@ impl Receipts {
                 )
                 .map(|()| SettledState::Found(*receipt)));
             }
-            let now = (crate::lifecycle::now() as i64 / 1000 * 1000).max(self.index.time);
-            let trimmed_before_ms =
-                now.saturating_sub_unsigned(AdmissionConfig::default().retry_window_ms);
+            let trimmed_before_ms = if self.index.floor <= 1 {
+                0
+            } else {
+                // CALL-18 speaks in client creation times, which may lead
+                // the server clock by the configured admission tolerance.
+                self.index
+                    .retained_from_ms
+                    .saturating_add_unsigned(self.clock_lead_ms)
+                    .saturating_add(1)
+            };
             Ok(Ok(if pending {
                 SettledState::Admitted
             } else {
@@ -2725,7 +2748,14 @@ fn check_delivery(
             let Some(row) = snapshot.get(key, id)? else {
                 continue;
             };
-            if row.partition != 0 && (row.owner != actor.0 || row.partition != partition(actor)) {
+            if row.partition != 0
+                && ((row.owner != actor.0
+                    && row.owner
+                        != commonfabric_core_ir::bundle::content_hash(
+                            &[*instance.as_bytes(), actor.0].concat(),
+                        ))
+                    || row.partition != partition(actor))
+            {
                 return Ok(false);
             }
             let existence = labels.row_label(snapshot, key, &row, LabelPosition::RowExistence)?;

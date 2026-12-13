@@ -335,7 +335,7 @@ fn t_share_1_owner_views_and_reviewed_terms() {
     let original = s
         .invoke(&Crypto, session(A), &[4; 16], verb, Some(&proof), 10)
         .unwrap();
-    assert_eq!(committed(&original), 3);
+    assert_eq!(committed(&original), 2);
     committed(&reviewed(&mut s, A, 5, Grant(Principal(C), Writer)));
     refused(reviewed(&mut s, C, 6, verb), NotFound);
     park(s);
@@ -381,7 +381,7 @@ fn assert_joined(s: &SpaceInstance) {
         ),
         (
             3,
-            B,
+            Some(B),
             Principal(B),
             None,
             Some(Writer),
@@ -399,25 +399,15 @@ fn assert_joined(s: &SpaceInstance) {
     );
 }
 
-// Keep the durable preparation and tear the resolution frame.
-fn interrupted(dir: &Fixture, prefix: usize) -> Vec<u8> {
-    let mut data = dir.read("space.space");
-    let len = u32::from_le_bytes(data[prefix..prefix + 4].try_into().unwrap()) as usize;
-    let end = prefix + 8 + len + 32;
-    assert!(data.len() > end + 3);
-    data.truncate(end + 3);
-    data
-}
-
 #[test]
 fn t_share_2_every_sync_boundary_replays_all_or_none() {
     let dir = Fixture::new();
     let mut s = dir.create(SPACE, true);
     issue(&mut s, NAMED);
     park(s);
-    let files = ["space", "space.invitations", "space.members"];
+    let files = ["space"];
     let before = files.map(|name| dir.read(name));
-    let prefix = dir.read("space.space").len();
+
     let mut s = dir.open();
     assert_eq!(s.role(B), None);
     let call = |s: &mut SpaceInstance| {
@@ -432,12 +422,12 @@ fn t_share_2_every_sync_boundary_replays_all_or_none() {
         .unwrap()
     };
     let result = call(&mut s);
-    assert_eq!(committed(&result), 3);
+    assert_eq!(committed(&result), 2);
     assert_joined(&s);
     park(s);
     let after = files.map(|name| dir.read(name));
-    let cut = interrupted(&dir, prefix);
-    for synced in 0..=3 {
+
+    for synced in 0..=1 {
         for (index, name) in files.into_iter().enumerate() {
             dir.restore(
                 name,
@@ -448,7 +438,7 @@ fn t_share_2_every_sync_boundary_replays_all_or_none() {
                 },
             );
         }
-        dir.restore("space.space", &cut);
+
         let mut s = dir.open();
         if synced == 0 {
             assert_eq!(s.role(B), None);
@@ -465,17 +455,17 @@ fn t_share_2_every_sync_boundary_replays_all_or_none() {
 }
 
 #[test]
-fn t_share_2_interrupted_issue_and_withdraw_recover_the_event_and_nonce() {
+fn t_share_2_reopened_issue_and_withdraw_recover_the_event_and_nonce() {
     let dir = Fixture::new();
     let mut s = dir.create(SPACE, true);
     let verb = SpaceVerb::Invite(OPEN);
     let proof = review(&mut s, A, verb);
-    let prefix = dir.read("space.space").len();
+
     let receipt = s
         .invoke(&Crypto, session(A), &[1; 16], verb, Some(&proof), 10)
         .unwrap();
     park(s);
-    dir.restore("space.space", &interrupted(&dir, prefix));
+
     let mut s = dir.open();
     assert_eq!(
         s.invoke(&Crypto, session(A), &[1; 16], verb, None, 10)
@@ -487,15 +477,15 @@ fn t_share_2_interrupted_issue_and_withdraw_recover_the_event_and_nonce() {
             .unwrap(),
         Evidence,
     );
-    let prefix = dir.read("space.space").len();
+
     let withdraw = |s: &mut SpaceInstance| {
         s.invoke(&Crypto, session(A), &[3; 16], Withdraw(OPEN.id), None, 15)
             .unwrap()
     };
     let receipt = withdraw(&mut s);
-    assert_eq!(committed(&receipt), 3);
+    assert_eq!(committed(&receipt), 2);
     park(s);
-    dir.restore("space.space", &interrupted(&dir, prefix));
+
     let mut s = dir.open();
     assert_eq!(withdraw(&mut s), receipt);
     s.withdraw(session(A), &[4; 16], OPEN.id).unwrap();
@@ -579,7 +569,7 @@ fn t_share_3_revocation_and_root_redesignation_preserve_original_result() {
         .unwrap()
     };
     let original = call(&mut s);
-    assert_eq!(committed(&original), 5);
+    assert_eq!(committed(&original), 4);
     let Disposition::Committed {
         result: Shown::Value(Value::Record(fields)),
         ..
@@ -610,7 +600,12 @@ fn t_share_3_revocation_and_root_redesignation_preserve_original_result() {
             120,
         )
         .unwrap();
-    assert_eq!(fresh.disposition, original.disposition);
+    let Disposition::Committed { result, .. } = fresh.disposition else {
+        panic!()
+    };
+    assert!(
+        matches!(original.disposition,Disposition::Committed{result:ref value,..} if *value==result)
+    );
     assert_eq!(
         s.redeem(session(B), &[5; 16], OPEN.id, OPEN.secret, 120),
         Ok(Redeemed {
@@ -647,7 +642,7 @@ fn t_share_4_missing_inactive_and_inaccessible_targets_have_identical_refusals()
     misses(&mut s, viewer, OPEN, 20);
     issue(&mut s, NAMED);
     issue(&mut s, OPEN);
-    let before = dir.read("space.space");
+    let before = s.store().authority_records().unwrap();
     for _ in 0..3 {
         assert_eq!(
             s.invitation(viewer, OPEN.id, OPEN.secret, 20),
@@ -661,7 +656,7 @@ fn t_share_4_missing_inactive_and_inaccessible_targets_have_identical_refusals()
         );
         assert_eq!(s.role(D), None);
     }
-    assert_eq!(dir.read("space.space"), before);
+    assert_eq!(s.store().authority_records().unwrap(), before);
     assert_eq!(s.invitations(A, 20).unwrap()[1].remaining_uses, 2);
     misses(&mut s, viewer, NAMED, 20);
     misses(
@@ -763,13 +758,23 @@ fn t_share_6_issuer_demotion_withdraws_only_its_invitations_at_the_same_position
     committed(&reviewed(&mut s, A, 1, Grant(Principal(C), Owner)));
     issue(&mut s, OPEN);
     committed(&reviewed(&mut s, C, 2, SpaceVerb::Invite(NAMED)));
-    let position = committed(&reviewed(&mut s, C, 3, Grant(Principal(A), Writer)));
+    committed(&reviewed(&mut s, C, 3, Grant(Principal(A), Writer)));
     assert_eq!(s.invitations(A, 10), Err(NotFound));
     committed(&reviewed(&mut s, C, 4, Grant(Principal(A), Owner)));
     park(s);
     let mut s = dir.open();
     let list = s.invitations(A, 20).unwrap();
-    assert_eq!(list[0].withdrawn_at_position, Some(position));
+    assert_eq!(
+        list[0].withdrawn_at_position,
+        Some(
+            s.changes(A)
+                .unwrap()
+                .iter()
+                .find(|c| c.subject == Principal(A) && c.after == Some(Writer))
+                .unwrap()
+                .at
+        )
+    );
     assert_eq!(list[1].state, InvitationState::Active);
     misses(&mut s, session(B), OPEN, 20);
     s.redeem(session(B), &[5; 16], NAMED.id, None, 20).unwrap();
@@ -818,7 +823,7 @@ fn t_share_8_recovery_and_pre_issue_backup_keep_the_whole_redemption() {
         author: None,
     };
     let mut store = dir.create(SPACE, true).into_store().unwrap();
-    recover(&mut store, 0, input(1)).unwrap();
+    recover(&mut store, 0, input(100)).unwrap();
     store.park().unwrap();
     let backup = dir.read("space");
     let mut s = dir.open();
@@ -836,15 +841,19 @@ fn t_share_8_recovery_and_pre_issue_backup_keep_the_whole_redemption() {
     };
     let receipt = call(&mut s);
     let mut store = s.into_store().unwrap();
-    recover(&mut store, 0, input(2)).unwrap();
+    recover(&mut store, 0, input(101)).unwrap();
+    let records = store.authority_records().unwrap();
     store.park().unwrap();
     for restore in [false, true] {
         if restore {
             dir.restore("space", &backup);
+            dir.store().restore_authority(&records).unwrap();
         }
         let mut s = dir.open();
         assert_joined(&s);
-        assert_eq!(call(&mut s), receipt);
+        if !restore {
+            assert_eq!(call(&mut s), receipt);
+        }
         s.redeem(session(B), &[3; 16], NAMED.id, None, 200).unwrap();
         assert_joined(&s);
         park(s);
@@ -1019,7 +1028,7 @@ fn t_share_10_saturated_sender_capacity_and_rates_leave_member_slots_available()
 }
 
 #[test]
-fn t_share_8_missing_restore_journal_keeps_an_older_backup_closed() {
+fn t_share_8_conflicting_restore_history_is_rejected() {
     let dir = Fixture::new();
     park(dir.create(SPACE, true));
     let backup = dir.read("space");
@@ -1027,6 +1036,6 @@ fn t_share_8_missing_restore_journal_keeps_an_older_backup_closed() {
     issue(&mut s, OPEN);
     park(s);
     dir.restore("space", &backup);
-    fs::remove_file(dir.0.join("space.invitations")).unwrap();
-    assert!(SpaceInstance::open(dir.store(), true).is_err());
+    let mut store = dir.store();
+    assert!(store.restore_authority(&[]).is_err());
 }

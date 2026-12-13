@@ -309,8 +309,7 @@ async fn t_server_18_stale_or_unretained_position_falls_back_to_full_window() {
     server.commit(&mut writer, 12, 128).await;
     let dir = server.stop().await;
     let mut store = Store::open(installed::path(dir.path(), 1)).unwrap();
-    assert_eq!(trim_batch_log(&mut store, 2).unwrap(), 1);
-    assert_eq!(trim_batch_log(&mut store, 2).unwrap(), 2);
+    assert_eq!(trim_batch_log(&mut store, 3).unwrap(), 3);
     store.park().unwrap();
     let server = Server::open(dir).await;
     let (_, fresh) = server.first(1).await;
@@ -351,6 +350,7 @@ async fn t_server_6_slow_session_resyncs_without_closing_or_stalling_peers() {
 async fn slow_session() {
     let server = Server::start().await;
     let (mut slow, initial) = server.first(1).await;
+    let base = initial.positions.space;
     let mut client = Core::default();
     apply(&mut client, ServerMessage::First(initial));
     let (mut writer, _) = server.first(2).await;
@@ -362,12 +362,12 @@ async fn slow_session() {
         let frame = server.commit(&mut writer, id, 192 * 1024).await;
         worst = worst.max(start.elapsed());
         assert_eq!(frame.seq, u64::from(id) + 1);
-        assert_eq!(frame.deltas[0].positions.space, u64::from(id));
+        assert_eq!(frame.deltas[0].positions.space, base + u64::from(id));
         head = Some(frame.deltas[0].positions);
     }
     eprintln!("{BATCHES} peer commits, longest round trip {worst:?}");
     let mut seq = 1;
-    let mut previous = 0;
+    let mut previous = base;
     let mut skipped = 0;
     loop {
         seq += 1;
@@ -380,7 +380,7 @@ async fn slow_session() {
                 skipped += current - previous - 1;
                 assert_eq!(delta.request_id, None);
                 for id in previous + 1..=current {
-                    let marker = [id as u8; 64];
+                    let marker = [(id - base) as u8; 64];
                     assert!(delta.delta.chunks(64).any(|chunk| chunk == marker));
                 }
                 previous = current;
@@ -399,7 +399,7 @@ async fn slow_session() {
             _ => panic!("Unexpected slow session reply"),
         }
         apply(&mut client, delivery);
-        if previous == u64::from(BATCHES) && skipped == 0 {
+        if previous == base + u64::from(BATCHES) && skipped == 0 {
             break;
         }
     }

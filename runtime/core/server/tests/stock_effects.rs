@@ -700,10 +700,10 @@ async fn signed_directory_recovers_one_logical_delivery_and_releases_the_receive
         )
         .await;
         drop((owner, child));
-        let row = verify(&data, &sink, 0);
+        let row = verify(&data, &sink, 0, false);
         assert!(first.rows.windows(32).any(|v| v == row));
         let denied = root.join("spaces/data").join(hex(&neighbor));
-        verify_refused(&denied);
+        verify_refused(&denied, false);
     })
     .await
     .unwrap();
@@ -745,7 +745,7 @@ async fn directory_publishes_a_live_reply_and_parks_before_the_next_read() {
         )
         .await;
         drop((owner, child));
-        let row = verify(&data, &sink, 0);
+        let row = verify(&data, &sink, 0, false);
         assert!(delta.windows(32).any(|v| v == row));
         assert!(first.rows.windows(32).any(|v| v == row));
     })
@@ -899,7 +899,10 @@ async fn branch_effect(granted: bool) {
             instance: admin.as_bytes().to_vec(),
             plan: None,
             handler: verb as u32,
-            created_at_ms: 0.,
+            created_at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as f64,
             owning_row: None,
             arguments: arguments(&[(1, Stored::Bytes(n.to_le_bytes().to_vec()))].into()).unwrap(),
             session_values: vec![],
@@ -982,7 +985,7 @@ async fn branch_effect(granted: bool) {
         assert_eq!(fields[&2], Stored::text(&"refused".into()));
         assert_eq!(fields[&3], Stored::Enum(ReasonClass::Policy as u32));
         drop((owner, child));
-        verify_refused(&data);
+        verify_refused(&data, true);
         assert!(sink.listener.accept().now_or_never().is_none());
         return;
     }
@@ -994,7 +997,7 @@ async fn branch_effect(granted: bool) {
     Sink::reply(sink.accept().await).await;
     let delta = settled(&mut owner).await;
     drop((owner, child));
-    let row = verify(&data, &sink, 0);
+    let row = verify(&data, &sink, 0, true);
     assert!(delta.windows(32).any(|v| v == row));
 }
 async fn settled(socket: &mut Socket) -> Vec<u8> {
@@ -1010,7 +1013,7 @@ async fn settled(socket: &mut Socket) -> Vec<u8> {
     delta.delta
 }
 
-fn verify(root: &Path, sink: &Sink, status: i64) -> [u8; 32] {
+fn verify(root: &Path, sink: &Sink, status: i64, merged: bool) -> [u8; 32] {
     let store = Store::open(root.join("space.sqlite")).unwrap();
     let relation = RelationKey {
         lineage: LineageId([1; 32]),
@@ -1021,9 +1024,10 @@ fn verify(root: &Path, sink: &Sink, status: i64) -> [u8; 32] {
         .unwrap()
         .read(|s| {
             let head = s.image_positions()?;
-            assert_eq!(head.batch, 2);
-            let first = read_batch(s, head.generation, 1)?.unwrap();
-            let second = read_batch(s, head.generation, 2)?.unwrap();
+            // The fork precedes replay and the merge receipt precedes egress.
+            assert_eq!(head.batch, if merged { 4 } else { 2 });
+            let first = read_batch(s, head.generation, if merged { 2 } else { 1 })?.unwrap();
+            let second = read_batch(s, head.generation, head.batch)?.unwrap();
             assert_eq!((first.events.len(), second.events.len()), (1, 1));
             assert!(first.events[0].outcome.applied() && second.events[0].outcome.applied());
             assert!(pending_internal(s)?.is_empty());
@@ -1046,7 +1050,7 @@ fn verify(root: &Path, sink: &Sink, status: i64) -> [u8; 32] {
     let dispatcher = OutboxDispatcher::open(store, [(SINK, spec())].into()).unwrap();
     let outbox = dispatcher.outbox();
     let request = outbox.request(key).unwrap().unwrap();
-    assert_eq!(request.batch, 1);
+    assert_eq!(request.batch, if merged { 2 } else { 1 });
     assert_eq!(request.state, State::Completed);
     assert_eq!(request.attempt, 1);
     assert_eq!(request.principal, principal());
@@ -1065,14 +1069,14 @@ fn verify(root: &Path, sink: &Sink, status: i64) -> [u8; 32] {
     id
 }
 
-fn verify_refused(root: &Path) {
+fn verify_refused(root: &Path, merged: bool) {
     let store = Store::open(root.join("space.sqlite")).unwrap();
     store
         .reader()
         .unwrap()
         .read(|s| {
             let head = s.image_positions()?;
-            let batch = read_batch(s, head.generation, head.batch)?.unwrap();
+            let batch = read_batch(s, head.generation, head.batch - u64::from(merged))?.unwrap();
             assert!(!batch.events[0].outcome.applied());
             assert!(
                 s.scan_relation(RelationKey {
@@ -1089,9 +1093,8 @@ fn verify_refused(root: &Path) {
 }
 
 async fn wait_for_park(root: &Path) {
-    let lock = fs::File::open(root.join("space.sqlite-lock")).unwrap();
-    tokio::task::spawn_blocking(move || lock.lock())
+    let path = root.join("space.sqlite");
+    tokio::task::spawn_blocking(move || installed::wait_for_park(path))
         .await
-        .unwrap()
         .unwrap();
 }

@@ -6,7 +6,7 @@ use crate::{
     HostResult,
     auth::did,
     connectors::{OutboxDispatcher, Registry},
-    describe::verb_roles,
+    describe::verb_role,
     directory::{CreationPolicy, views::InstancePlan},
     lifecycle::now,
     protocol::{Disposition, EventMessage, Outcome, ReasonClass, call},
@@ -50,7 +50,7 @@ impl Live {
         let actor = peer.session.principal;
         let Some((instance, installed, handler, required)) = self.authorize(peer, message, branch)
         else {
-            return Ok((self, rejected(ReasonClass::Policy), false));
+            return Ok((self, rejected(ReasonClass::NotFound), false));
         };
         if !matches!(message.session_values.as_slice(), [] | [0, 0, 0, 0])
             || message.owning_row.is_some()
@@ -102,6 +102,35 @@ impl Live {
             Admission::New(entry) => {
                 let mut seed = [0; 32];
                 getrandom::fill(&mut seed)?;
+                let compatible = message.plan.is_none_or(|hash| {
+                    hash == installed.hash.0
+                        || self
+                            .reader
+                            .borrow_mut()
+                            .read(|s| s.plan_bytes(PlanHash(hash)))
+                            .ok()
+                            .flatten()
+                            .and_then(|b| decode_executable(&b).ok())
+                            .is_some_and(|old| {
+                                crate::describe::same_call(
+                                    &old,
+                                    &installed.plan,
+                                    VerbId(message.handler),
+                                )
+                            })
+                });
+                let resolved = if compatible {
+                    self.resolve_arguments(peer, message, &installed, handler)
+                } else {
+                    Ok(message.clone())
+                };
+                let message = match &resolved {
+                    Ok(message) => message,
+                    Err(class) => {
+                        self.application.admission.release(&entry);
+                        return Ok((self, rejected(*class), false));
+                    }
+                };
                 let queued = entry.queue(
                     installed.hash.0,
                     vec![LoggedArgument {
@@ -113,8 +142,16 @@ impl Live {
                     seed,
                 );
                 let limits = BatchLimits::default();
+                let surface = settings
+                    .reviewed_actions
+                    .iter()
+                    .find(|a| a.matches(installed.hash, message.handler));
                 let prepared = if queued.byte_len() > limits.max_bytes {
                     Err(ReasonClass::Budget)
+                } else if (branch.is_some() && (surface.is_some() || message.evidence.is_some()))
+                    || self.verify_gesture(peer, message, surface).is_err()
+                {
+                    Err(ReasonClass::Evidence)
                 } else {
                     self.execution().run(
                         Input::Verb(peer, message, required),
@@ -125,6 +162,21 @@ impl Live {
                         registry,
                     )
                 };
+                let prepared = match prepared {
+                    Err(class @ (ReasonClass::Invalid | ReasonClass::NotFound)) => Err(class),
+                    Err(class) => Ok((
+                        EventOverlay::new(invocation(
+                            self.generation,
+                            message,
+                            Disposition::Refused {
+                                reason: call::Reason::new(class),
+                            },
+                            false,
+                        )),
+                        vec![],
+                    )),
+                    ok => ok,
+                };
                 // Each admission consumes one ingress. Both writers replenish
                 // the same reservation only after the durable decision.
                 let (mut store, outcome) = match (prepared, installed.branch) {
@@ -132,12 +184,18 @@ impl Live {
                     (Ok(_), Some(_)) if !peer.active() => {
                         (self.core.into_store()?, rejected(ReasonClass::Policy))
                     }
-                    (Ok((overlay, _)), Some((view, mut image))) => {
+                    (Ok((overlay, _)), Some((view, _))) => {
                         let id = view.branch_id;
-                        image.stage(&overlay);
-                        image
-                            .save(&self, id)
-                            .map_err(|_| "Branch index write failed")?;
+                        let mut queued = queued;
+                        let candidates = overlay
+                            .upserts
+                            .iter()
+                            .map(|(key, row)| (row.owner, key.relation.0, row.id))
+                            .collect::<Vec<_>>();
+                        queued.arguments.push(LoggedArgument {
+                            value: serde_json::to_vec(&candidates)?,
+                            label: 0,
+                        });
                         self.core
                             .branch_event(peer.session, id, queued, overlay)
                             .map_err(|_| "Branch commit failed")?;
@@ -179,6 +237,73 @@ impl Live {
         Ok((self, outcome, changed))
     }
 
+    fn resolve_arguments(
+        &self,
+        peer: &Peer,
+        m: &EventMessage,
+        p: &InstancePlan,
+        handler: HandlerId,
+    ) -> Result<EventMessage, ReasonClass> {
+        let mut message = m.clone();
+        message.plan = Some(p.hash.0);
+        if m.arguments.is_empty() {
+            return Err(ReasonClass::Invalid);
+        }
+        if p.branch.is_some() {
+            return Ok(message);
+        }
+        let store = self.core.store();
+        let roles = commonfabric_core_exec::roles::SpaceRoles::new(store.members());
+        let resolver = crate::resolve::Resolver {
+            authority: &peer.authority,
+            space: self.core.space_id(),
+            actor: peer.session.principal,
+            roles: &roles,
+        };
+        let ids = peer.ids.lock().unwrap();
+        message.handler = handler.0;
+        let input = if ids.contains(
+            resolver.space,
+            m.instance
+                .as_slice()
+                .try_into()
+                .map_err(|_| ReasonClass::Invalid)?,
+        ) {
+            resolver.event_arguments(store, &ids, &message)?
+        } else {
+            resolver.checked_arguments(store, &ids, &message, true)?
+        };
+        let Value::Record(fields) = &*input.value else {
+            return Err(ReasonClass::Invalid);
+        };
+        // Store permanent row IDs even if the caller used a mutable name.
+        let event = client::Event {
+            subscription: 0,
+            id: m.client_event_id.clone(),
+            space: m.space.clone(),
+            instance: m.instance.clone(),
+            plan: p.hash,
+            handler,
+            target: None,
+            causes: Default::default(),
+            session_values: Default::default(),
+            created_at: m.created_at_ms,
+            owning_row: None,
+            arguments: fields.clone(),
+            dependencies: vec![],
+        };
+        let encoded =
+            commonfabric_core_abi::Core::encode_event(&event).ok_or(ReasonClass::Invalid)?;
+        let Ok(crate::protocol::ClientMessage::Event(encoded)) =
+            crate::protocol::ClientMessage::decode(&encoded)
+        else {
+            return Err(ReasonClass::Invalid);
+        };
+        message.arguments = encoded.arguments;
+        message.handler = m.handler;
+        Ok(message)
+    }
+
     fn filter_receipt(
         &mut self,
         actor: PrincipalId,
@@ -209,7 +334,6 @@ impl Live {
             || !self
                 .core
                 .admits_verb(peer.session.principal, Some(required))
-            || (peer.session.acts_for && m.evidence.is_some())
         {
             return None;
         }
@@ -221,10 +345,7 @@ fn verb_access(peer: &Peer, handler: u32, plan: &ExecutablePlan) -> Option<(Hand
     let verb = VerbId(handler);
     let export = plan.interface.verbs.get(&verb)?;
     let handler = export.handler;
-    let required = verb_roles(plan)?
-        .get(&verb)
-        .copied()
-        .unwrap_or(Role::Writer);
+    let required = verb_role(plan, handler);
     if peer.verified.bounded()
         || plan.handlers.get(&handler)?.exported_verb != Some(verb)
         || !peer.verified.permits(
@@ -267,11 +388,6 @@ impl Execution<'_> {
                     .ok_or(ReasonClass::NotFound)?;
                 if m.plan.is_some_and(|hash| hash != installed.hash.0) {
                     return declined(Disposition::PlanChanged);
-                }
-                if m.evidence.is_some() {
-                    return declined(Disposition::Refused {
-                        reason: call::Reason::new(ReasonClass::Evidence),
-                    });
                 }
                 (Some(peer), definition, required)
             }
@@ -912,10 +1028,20 @@ fn commit(
         sinks: registry.specs(),
         subject: did,
     };
+    let ingress = queued.ingress;
+    let proof = caller.and_then(|(peer, _, _)| peer.provenance());
     check.submit(
         &mut sequencer,
         vec![queued],
         BatchOptions {
+            write_plane: proof.map(|proof| {
+                Box::new(
+                    move |writer: &commonfabric_core_store::binding::Writer<'_>,
+                          _: &[commonfabric_core_store::log::PlaneRecord]| {
+                        writer.record_provenance(ingress, &proof)
+                    },
+                ) as commonfabric_core_store::sequencer::PlaneWriter<'_>
+            }),
             coarse_time_ms: time,
             ..Default::default()
         },
@@ -956,7 +1082,7 @@ impl super::Worker {
         let Some((&instance, verb)) = event.target.split_first_chunk::<32>() else {
             return Err(ReasonClass::Invalid.into());
         };
-        let [argument] = event.arguments.as_slice() else {
+        let Some(argument) = event.arguments.first() else {
             return Err(ReasonClass::Invalid.into());
         };
         let EventOutcome::Invocation { receipt, .. } = &event.outcome else {
@@ -1021,7 +1147,7 @@ impl super::Worker {
         };
         let queued = entry.queue(
             hash.0,
-            event.arguments.clone(),
+            vec![argument.clone()],
             event.evidence.clone(),
             time,
             event.random_seed,

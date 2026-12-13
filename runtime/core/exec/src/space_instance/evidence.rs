@@ -12,7 +12,7 @@ use commonfabric_core_store::{
     schema::outcome::{Detail, Reason, ReasonClass},
 };
 
-use super::{PrincipalId, Record, Session, SpaceInstance};
+use super::{PrincipalId, Session, SpaceInstance};
 
 /// Permanent handler identifiers within the reserved instance.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -34,15 +34,11 @@ pub enum SpaceVerbId {
     Merge = 14,
     Discard = 15,
     Undo = 16,
+    Name = 17,
+    Unname = 18,
 }
 
-/// Surface on which the person reviewed the complete arguments.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum ReviewSurface {
-    Shell = 1,
-    Terminal = 2,
-}
+pub use commonfabric_core_store::space::Surface as ReviewSurface;
 
 /// Client-supplied fields covered by the session signature.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -94,16 +90,6 @@ impl From<Error> for ReviewError {
     }
 }
 
-/// Facts bound to a nonce in this space's journal. A consumption record
-/// removes it from the live index on every replay.
-#[derive(Clone, Copy)]
-pub(super) struct Issued {
-    pub principal: PrincipalId,
-    pub verb: SpaceVerbId,
-    pub issued_at_ms: i64,
-    pub expires_at_ms: i64,
-}
-
 /// Observations recorded on a reviewed change.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VerifiedReview {
@@ -112,7 +98,19 @@ pub struct VerifiedReview {
     pub surface: ReviewSurface,
 }
 
-/// Exclusive access to the review journal of a single open space.
+impl From<VerifiedReview> for commonfabric_core_store::space::VerifiedReview {
+    fn from(proof: VerifiedReview) -> Self {
+        Self {
+            nonce: proof.nonce,
+            evidence: commonfabric_core_store::members::Evidence {
+                digest: proof.digest,
+                surface: proof.surface,
+            },
+        }
+    }
+}
+
+/// Exclusive access to the review service of one open space.
 pub struct ReviewNonceStore<'a>(&'a mut SpaceInstance);
 
 impl SpaceVerbId {
@@ -165,14 +163,20 @@ impl SpaceInstance {
         if review.args_digest != args_digest {
             return Err(field(3));
         }
-        let issued = self.nonces.get(&review.nonce).ok_or_else(|| field(4))?;
+        let issued = self
+            .store
+            .review_nonce(review.nonce, now_ms)
+            .map_err(|_| Reason::new(ReasonClass::Unavailable))?
+            .ok_or_else(|| field(4))?;
         if issued.principal != session.principal
-            || issued.verb != verb
+            || issued.verb != verb as u32
             || now_ms > issued.expires_at_ms
         {
             return Err(field(4));
         }
-        if !(issued.issued_at_ms..=now_ms).contains(&review.gesture_time_ms) {
+        if !(i64::from_le_bytes(review.nonce[..8].try_into().unwrap())..=now_ms)
+            .contains(&review.gesture_time_ms)
+        {
             return Err(field(5));
         }
         bytes.extend_from_slice(&evidence.signature);
@@ -207,26 +211,28 @@ impl ReviewNonceStore<'_> {
             .checked_add(ttl_ms)
             .filter(|&end| end > now_ms)
             .ok_or_else(|| refuse(ReasonClass::Invalid))?;
-        // The byte position increases for every durable issue, including
-        // after a restore. The space mint keeps future challenges private.
+        // The embedded issue time is authenticated by the full nonce lookup.
+        let ingress = space.admission(principal)?.ingress();
         let id = mint(
             &space.store.space_identity()?,
             &Cause::Created {
-                ingress: space.journal.position()?,
+                ingress,
                 site: SiteId(content_hash(b"cf-space-review-nonce/v1")),
                 ordinal: 0,
             },
         );
-        let nonce = *id.as_bytes();
-        space.commit(Record::Issue(
-            nonce,
-            Issued {
+        let mut nonce = *id.as_bytes();
+        nonce[..8].copy_from_slice(&now_ms.to_le_bytes());
+        space.store.issue_review_nonce(
+            commonfabric_core_store::space::ReviewNonce {
+                nonce,
+                space: space_id,
                 principal,
-                verb: verb_id,
-                issued_at_ms: now_ms,
+                verb: verb_id as u32,
                 expires_at_ms,
             },
-        ))?;
+            now_ms,
+        )?;
         Ok(ReviewNonce {
             nonce,
             expires_at_ms,
@@ -234,7 +240,7 @@ impl ReviewNonceStore<'_> {
     }
 
     /// Commits a standalone review claim. Membership verbs use `invoke`
-    /// to include the change and outcome in the same journal record.
+    /// to include the change and outcome in the same transaction.
     pub fn verify_and_consume_evidence(
         &mut self,
         crypto: &dyn SessionCrypto,
@@ -251,7 +257,12 @@ impl ReviewNonceStore<'_> {
             .0
             .verify(crypto, session, verb, args_digest, evidence, now_ms)
             .map_err(ReviewError::Refused)?;
-        self.0.commit(Record::Consume(proof.nonce))?;
+        let input = self
+            .0
+            .invocation(session.principal, verb, None, args_digest, now_ms)?;
+        input.submit(&mut self.0.store, Some(proof.into()), None, |_| {
+            Ok(commonfabric_core_store::schema::Value::Unit)
+        })?;
         Ok(proof)
     }
 }

@@ -280,10 +280,7 @@ async fn exercise() {
     drop(peers);
     // Parking releases the writer lock after the last SQLite handle.
     for n in 0..100 {
-        fs::File::open(installed::path(&root, n).with_extension("sqlite-lock"))
-            .unwrap()
-            .lock()
-            .unwrap();
+        installed::wait_for_park(installed::path(&root, n));
     }
     let parked = resources(&root, 0);
     assert!(parked.1 <= baseline.1 + 4);

@@ -7,12 +7,12 @@ use commonfabric_core_store::{
     binding,
     schema::{
         Value,
-        outcome::{Disposition, Outcome, Positions, Reason, ReasonClass, Shown},
+        outcome::{Disposition, Outcome, Reason, ReasonClass},
     },
 };
 
 use super::{
-    ChangeCause, InvitationId, Invite, MembershipChange, Record, ReviewEvidence, Role, Session,
+    ChangeCause, InvitationId, Invite, MembershipChange, ReviewEvidence, Role, Session,
     SpaceInstance, SpaceVerbId, Subject, VerifiedReview,
 };
 
@@ -105,75 +105,111 @@ impl SpaceInstance {
         evidence: Option<&ReviewEvidence>,
         now_ms: i64,
     ) -> binding::Result<Outcome> {
-        if matches!(
-            verb,
-            SpaceVerb::Invite(_) | SpaceVerb::Withdraw(_) | SpaceVerb::Redeem(..)
-        ) {
-            return self.invoke_invitation(
-                crypto,
+        use commonfabric_core_store::{events::EventTarget, space::AdminChange};
+        let actor = session.principal;
+        let id = verb.id();
+        if let SpaceVerb::Redeem(i, secret) = verb {
+            let presented = secret.and_then(|s| super::Presentation::new(self.space_id(), i, s));
+            if secret.is_some() && presented.is_none() {
+                return Ok(not_found(client_event_id));
+            }
+            return self.redeem_digest(
                 session,
                 client_event_id,
-                verb,
-                evidence,
+                i,
+                presented,
+                verb.args_digest(),
                 now_ms,
             );
         }
-        let actor = session.principal;
         let Some(role) = self.role(actor) else {
             return Ok(not_found(client_event_id));
         };
-        let mut receipt = Outcome {
-            event: Some(client_event_id.to_vec()),
-            request: None,
-            generation: self.metadata.generation,
-            disposition: Disposition::Refused {
-                reason: Reason::new(ReasonClass::Invalid),
-            },
-        };
         if !(16..=crate::client::MAX_IDENTIFIER_BYTES).contains(&client_event_id.len()) {
-            return Ok(receipt);
+            let mut out = not_found(client_event_id);
+            out.disposition = Disposition::Refused {
+                reason: Reason::new(ReasonClass::Invalid),
+            };
+            return Ok(out);
         }
-        let id = verb.id();
-        if let Some(previous) = self.receipts.get(&(actor, id, client_event_id.to_vec())) {
-            return Ok(previous.clone());
+        if session.acts_for {
+            let mut out = not_found(client_event_id);
+            out.disposition = Disposition::Refused {
+                reason: Reason::new(ReasonClass::Evidence),
+            };
+            return Ok(out);
         }
-        let decision = if session.acts_for {
-            Err(Reason::new(ReasonClass::Evidence))
-        } else if verb == SpaceVerb::Leave {
-            self.check(session, verb, None)
+        if matches!(verb, SpaceVerb::Invite(_) | SpaceVerb::Withdraw(_)) && !role.is_owner() {
+            return Ok(not_found(client_event_id));
+        }
+        let instance = self.call.as_ref().map_or_else(
+            || content_hash(super::SPACE_INSTANCE.as_bytes()),
+            |c| c.instance,
+        );
+        let target = EventTarget {
+            instance,
+            handler: id as u32,
+            owning_row: None,
+        };
+        if let Some(previous) = self.store.space_receipt(actor, target, client_event_id)? {
+            return Ok(previous);
+        }
+        let digest = verb.args_digest();
+        let call = self.invocation(actor, id, Some(client_event_id), digest, now_ms)?;
+        let decision = if verb == SpaceVerb::Leave {
+            self.check(session, verb, None).map(|_| None)
         } else if !role.is_owner() {
             Err(Reason::new(ReasonClass::Policy))
+        } else if matches!(verb, SpaceVerb::Withdraw(_)) {
+            Ok(None)
         } else {
-            self.verify(crypto, session, id, verb.args_digest(), evidence, now_ms)
-                .and_then(|proof| self.check(session, verb, Some(proof)))
+            self.verify(crypto, session, id, digest, evidence, now_ms)
+                .and_then(|proof| {
+                    if !matches!(verb, SpaceVerb::Invite(_)) {
+                        self.check(session, verb, Some(proof))?;
+                    }
+                    Ok(Some(proof.into()))
+                })
         };
-        let (proof, change) = match decision {
-            Ok((proof, change)) => {
-                let position =
-                    self.position + u64::from(change.is_some() || id == SpaceVerbId::Delete);
-                receipt.disposition = Disposition::Committed {
-                    positions: Positions {
-                        space: position,
-                        user: None,
-                    },
-                    result: Shown::Value(Value::Unit),
-                    minted: vec![],
-                };
-                (proof, change)
-            }
+        let review = match decision {
+            Ok(r) => r,
             Err(reason) => {
-                receipt.disposition = Disposition::Refused { reason };
-                (None, None)
+                return call.submit(
+                    &mut self.store,
+                    None,
+                    Some(reason.class()),
+                    |_| unreachable!(),
+                );
             }
         };
-        self.commit(Record::Settlement {
-            actor,
-            verb: id,
-            receipt: Box::new(receipt.clone()),
-            proof,
-            change,
-        })?;
-        Ok(receipt)
+        if let SpaceVerb::Invite(args) = verb {
+            return self.issue(&call, actor, args, review);
+        }
+        let result = call.submit(&mut self.store, review, None, |tx| {
+            match verb {
+                SpaceVerb::Grant(s, r) => tx.set_member(s, Some(r))?,
+                SpaceVerb::Revoke(s) => tx.set_member(s, None)?,
+                SpaceVerb::Leave => tx.leave()?,
+                SpaceVerb::Delete(_) => tx.record_admin(AdminChange::Delete)?,
+                SpaceVerb::Withdraw(i) => tx.withdraw(i)?,
+                _ => unreachable!(),
+            }
+            Ok(Value::Unit)
+        });
+        match result {
+            Err(binding::Error::Format(_)) if id == SpaceVerbId::Withdraw => call.submit(
+                &mut self.store,
+                None,
+                Some(ReasonClass::Guard),
+                |_| unreachable!(),
+            ),
+            Ok(outcome) => {
+                self.refresh_members()?;
+                self.metadata.deleted = id == SpaceVerbId::Delete;
+                Ok(outcome)
+            }
+            err => err,
+        }
     }
 
     pub(super) fn owners(&self) -> impl Iterator<Item = super::PrincipalId> + '_ {
@@ -235,7 +271,7 @@ impl SpaceInstance {
         }
         let change = (before != after).then_some(MembershipChange {
             at: self.position + 1,
-            by: actor,
+            by: Some(actor),
             subject,
             before,
             after,

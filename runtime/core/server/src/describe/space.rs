@@ -17,7 +17,7 @@ use commonfabric_core_store::{
 };
 use std::collections::BTreeMap;
 
-pub const ROW: u32 = 4;
+pub const ROW: u32 = 13;
 
 /// The result contains no storage metadata, versions, indexes or owner keys.
 #[derive(Debug, PartialEq, Eq)]
@@ -182,9 +182,10 @@ impl Resolver<'_> {
         }
         let def = plan.relations.get(&key.relation)?;
         match def.scope {
-            Scope::PerSpace if row.partition == 0 => {}
+            Scope::PerSpace
+                if row.partition == 0 && self.active_owner(store, row.owner).ok()? => {}
             Scope::PerUser
-                if row.owner == self.actor.0
+                if self.owns_user_row(store, key, row.owner).ok()?
                     && row.partition
                         == u32::from_le_bytes(self.actor.0[..4].try_into().ok()?).max(1) => {}
             _ => return None,
@@ -243,5 +244,64 @@ impl Resolver<'_> {
             existence,
             fields,
         })
+    }
+}
+
+impl ReferencedRow {
+    /// A one-shot row has a single place and update. Keep the actual label
+    /// dictionary in the projection, including a sender's personal clause.
+    pub(crate) fn encode(&self) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        let mut labels = Vec::new();
+        let mut label = |out: &mut Vec<u8>, l: &Label| -> Option<()> {
+            if let Some(n) = labels.iter().position(|v| v == l) {
+                out.extend((n as u32).to_le_bytes());
+                return Some(());
+            }
+            out.extend((labels.len() as u32).to_le_bytes());
+            labels.push(l.clone());
+            let mut body = Vec::new();
+            if !l.integrity.is_empty() {
+                return None;
+            }
+            {
+                let clauses = &l.confidentiality;
+                body.extend((clauses.len() as u32).to_le_bytes());
+                for clause in clauses {
+                    body.extend((clause.len() as u32).to_le_bytes());
+                    for atom in clause {
+                        let Atom::User(user) = atom else { return None };
+                        body.push(0);
+                        body.extend((user.encode_utf16().count() as u32).to_le_bytes());
+                        body.extend(user.encode_utf16().flat_map(u16::to_le_bytes));
+                    }
+                }
+            }
+            body.extend(0u32.to_le_bytes());
+            out.extend((body.len() as u32).to_le_bytes());
+            out.extend(body);
+            Some(())
+        };
+        bytes.extend([0, 1, ROW, 0, 3].into_iter().flat_map(u32::to_le_bytes));
+        bytes.push(3);
+        label(&mut bytes, &self.existence)?;
+        bytes.push(1);
+        bytes.extend(self.id);
+        bytes.extend(0u32.to_le_bytes());
+        bytes.push(2);
+        bytes.extend(self.id);
+        bytes.push(1);
+        label(&mut bytes, &self.existence)?;
+        bytes.extend((self.fields.len() as u32).to_le_bytes());
+        for (&id, (value, l)) in &self.fields {
+            bytes.extend(id.to_le_bytes());
+            bytes.extend([1, 0, 1]);
+            let encoded = commonfabric_core_abi::space::arguments(&[(id, value.clone())].into())?;
+            bytes.extend(&encoded[8..]);
+            bytes.extend(1u32.to_le_bytes());
+            label(&mut bytes, l)?;
+            bytes.extend(0u32.to_le_bytes());
+        }
+        Some(bytes)
     }
 }

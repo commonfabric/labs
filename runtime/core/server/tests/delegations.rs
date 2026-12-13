@@ -527,7 +527,12 @@ impl Server {
         // The public session identifier is freshly random for engine connections;
         // C.6 plan-free Row deliveries use the deterministic 73-byte header.
         if first.dictionaries.identifiers.len() != 73 {
-            bind_first_session(&mut first.dictionaries.identifiers, &[0; 32]).unwrap();
+            let ids = &mut first.dictionaries.identifiers;
+            bind_first_session(ids, &[0; 32]).unwrap();
+            // Two authenticated reads can fall on opposite sides of a clock tick.
+            let units = u32::from_le_bytes(ids[36..40].try_into().unwrap()) as usize;
+            let clock = 40 + 2 * units + 118 + 16;
+            ids[clock..clock + 8].fill(0);
         }
         (s, ServerMessage::First(first).encode().unwrap())
     }

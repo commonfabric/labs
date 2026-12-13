@@ -366,7 +366,14 @@ impl RowDriver {
             lock_mode,
             expected_plan_hash,
         };
-        self.exchange(message.encode().unwrap(), |delivery| match delivery {
+        use commonfabric_core_abi::administration::{Condition, Options};
+        let bytes = message
+            .encode_with(&Options {
+                condition: Some(Condition::First),
+                ..Default::default()
+            })
+            .unwrap();
+        self.exchange(bytes, |delivery| match delivery {
             Delivery::Source(reply @ SourceMessage::SavePatternResult { request_id, .. })
                 if *request_id == request =>
             {

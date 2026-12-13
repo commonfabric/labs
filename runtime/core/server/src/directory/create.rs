@@ -1,5 +1,5 @@
 //! A directory record is the publication point for a signed space. Each
-//! space owns a private subtree so crash cleanup includes every sidecar.
+//! space owns one database. Only the directory retains restore authority.
 
 use std::{
     collections::BTreeMap,
@@ -19,6 +19,7 @@ use commonfabric_core_store::binding::Store;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as SpaceMutex, OwnedMutexGuard};
 
+use super::restore::{Restore, read_restore, record_bound};
 use super::{SpaceId, routing::Subscriber};
 use crate::{
     HostResult,
@@ -40,6 +41,17 @@ pub struct CreationPolicy {
     pub invitation_by_secret: bool,
     #[serde(default)]
     pub invitation_lifetime_ms: i64,
+    #[serde(default)]
+    pub clock_lead_ms: Option<u64>,
+    #[serde(default)]
+    pub sender_rate: Option<u32>,
+    #[serde(default)]
+    pub preview_rate: Option<u32>,
+    #[serde(default)]
+    pub reviewed_actions: Vec<super::Surface>,
+    /// CALL-15 ceilings keyed by the hex-encoded invocation target.
+    #[serde(default)]
+    pub outcome_policies: BTreeMap<String, crate::exec_core::OutcomePolicy>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -61,7 +73,7 @@ pub(super) struct Live {
     pub engine: Option<super::engine::Engine>,
     pub core: SpaceInstance,
     pub application: super::application::Worker,
-    pub journal: PathBuf,
+
     pub reader: std::cell::RefCell<commonfabric_core_store::binding::Reader>,
     pub instance: SpaceId,
     pub generation: u64,
@@ -71,6 +83,7 @@ pub(super) struct Live {
 
 impl CreationPolicy {
     pub(super) fn configure(&self, core: &mut SpaceInstance) {
+        core.set_ingress_journal(record_bound);
         core.set_invitation_settings(space_instance::InvitationSettings {
             invitation_by_secret: self.invitation_by_secret,
             max_lifetime_ms: self.invitation_lifetime_ms,
@@ -82,7 +95,7 @@ impl Live {
     fn new(
         core: SpaceInstance,
         application: super::application::Worker,
-        journal: PathBuf,
+
         reader: commonfabric_core_store::binding::Reader,
         instance: SpaceId,
         generation: u64,
@@ -90,7 +103,7 @@ impl Live {
         Self {
             core,
             application,
-            journal,
+
             reader: std::cell::RefCell::new(reader),
             instance,
             generation,
@@ -113,6 +126,7 @@ impl Live {
 pub(crate) struct SpaceSlot {
     record: Registration,
     pub(super) live: Option<Box<Live>>,
+    queue: Option<super::routing::Ingress>,
     pub(super) last_activity: Instant,
 }
 
@@ -121,6 +135,7 @@ impl SpaceSlot {
         Self {
             record,
             live: None,
+            queue: None,
             last_activity: Instant::now(),
         }
     }
@@ -355,8 +370,10 @@ pub(crate) struct Shared {
     pub(super) effects: Arc<Effects>,
     pub(super) stop: tokio_util::sync::CancellationToken,
     pub(super) deliveries: Arc<tokio::sync::Semaphore>,
-    root: PathBuf,
+    pub(super) root: PathBuf,
     pub(super) policy: CreationPolicy,
+    pub(super) previews: Mutex<space_instance::SenderQueueQuota>,
+    pub(super) ingress: Mutex<BTreeMap<SpaceId, super::routing::Ingress>>,
     registry: Arc<Mutex<Registry>>,
     // Join the timer and close all stores before releasing the file lock.
     _sweeper: Sweeper,
@@ -397,6 +414,32 @@ impl Directory {
         policy: CreationPolicy,
         effects: Arc<Effects>,
     ) -> HostResult<Self> {
+        let mut actions = std::collections::BTreeSet::new();
+        for surface in &policy.reviewed_actions {
+            if decode_hex::<32>(&surface.plan).is_none_or(|hash| hex(&hash) != surface.plan)
+                || decode_hex::<32>(&surface.template)
+                    .is_none_or(|hash| hex(&hash) != surface.template)
+                || surface.action.is_empty()
+                || surface.purpose.is_empty()
+                || !actions.insert((&surface.plan, surface.verb))
+                || surface.inputs.values().any(String::is_empty)
+                || surface
+                    .inputs
+                    .values()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    != surface.inputs.len()
+            {
+                return Err("Invalid reviewed action".into());
+            }
+        }
+        if policy
+            .outcome_policies
+            .keys()
+            .any(|k| decode_hex::<32>(k).is_none())
+        {
+            return Err("Invalid outcome target".into());
+        }
         if policy
             .creators
             .keys()
@@ -415,7 +458,7 @@ impl Directory {
         if root.join("data").try_exists()? && !root.join("records").try_exists()? {
             return Err("Missing directory records".into());
         }
-        for name in ["records", "data"] {
+        for name in ["records", "data", "restore"] {
             let dir = root.join(name);
             fs::create_dir_all(&dir)?;
             if !dir.symlink_metadata()?.is_dir() {
@@ -442,9 +485,19 @@ impl Directory {
             slots.push((id, SpaceSlot::new(record)));
         }
 
+        let mut ingress = BTreeMap::new();
         let resume = reconcile(&root, &policy, &effects, &mut slots)?;
-        for (id, slot) in slots {
-            if let Registration::Active { owner, .. } = slot.record {
+        for (id, mut slot) in slots {
+            if let Registration::Active {
+                owner, instance, ..
+            } = slot.record
+            {
+                ingress.insert(
+                    id,
+                    slot.queue
+                        .take()
+                        .unwrap_or_else(|| super::routing::Ingress::new(instance, &policy)),
+                );
                 *registry.counts.entry(owner).or_default() += 1;
             }
             registry.slots.insert(id, Arc::new(SpaceMutex::new(slot)));
@@ -466,9 +519,11 @@ impl Directory {
             effects,
             stop: Default::default(),
             deliveries: Arc::new(tokio::sync::Semaphore::new(8)),
+            previews: Mutex::new(super::routing::preview_quota(&policy)),
             root,
             policy,
             registry,
+            ingress: Mutex::new(ingress),
             _sweeper: sweeper,
             _lock: lock,
         });
@@ -540,6 +595,9 @@ fn reconcile(
                 if live.application.pending {
                     resume.push(*id);
                 }
+                let mut q = super::routing::Ingress::new(live.instance, policy);
+                q.refresh(&live);
+                slot.queue = Some(q);
                 live.park()?;
             } else {
                 slot.record = Registration::Deleted;
@@ -571,6 +629,17 @@ fn reconcile(
         }
         Ok(resume)
     })
+}
+
+pub(super) fn checkpoint(root: &Path, id: SpaceId, store: &Store) -> HostResult<()> {
+    let path = root.join("restore").join(hex(&id));
+    let mut state = if path.try_exists()? {
+        read_restore(&path)?
+    } else {
+        Restore::default()
+    };
+    state.authority = store.authority_records()?;
+    replace(&path, &serde_json::to_vec(&state)?)
 }
 
 fn publish(root: &Path, id: SpaceId, record: &Registration) -> HostResult<File> {
@@ -610,15 +679,35 @@ impl SpaceSlot {
         if !path.symlink_metadata()?.is_dir() || !file.symlink_metadata()?.is_file() {
             return Err("Missing published space".into());
         }
-        let mut store = Store::open(file)?;
+        let mut store = Store::open(&file)?;
         let mut reader = store.reader()?;
         if space_instance(&store)?.as_bytes() != &instance
             || reader.read(|s| Ok(s.image_positions()?.generation))? != generation
         {
             return Err("Space identity or generation mismatch".into());
         }
-        let journal = space_instance::journal_path(&store);
-        let mut application = super::application::Worker::new(&mut store)?;
+
+        let journal = root.join("restore").join(hex(&id));
+        let Restore {
+            authority: records,
+            ingress,
+            ..
+        } = read_restore(&journal)?;
+        commonfabric_core_store::events::IngressReservations::open(
+            &mut store,
+            1.try_into().unwrap(),
+            ingress,
+            |bound| record_bound(&file, bound),
+        )?;
+        let current = store.authority_records()?;
+        if current.len() < records.len() {
+            store.restore_authority(&records)?;
+        } else if !current.starts_with(&records) || records.is_empty() {
+            return Err("Conflicting restore journal".into());
+        } else if current.len() > records.len() {
+            checkpoint(root, id, &store)?;
+        }
+        let mut application = super::application::Worker::new(&mut store, policy)?;
         if !effects.specs().is_empty() {
             let dispatcher = OutboxDispatcher::open(store, effects.specs().clone())?;
             application.pending = !dispatcher.outbox().ready()?.is_empty()
@@ -630,14 +719,18 @@ impl SpaceSlot {
         let mut core = SpaceInstance::open(store, policy.sender_role)?;
         policy.configure(&mut core);
         if core.space_id() != id {
-            return Err("Space journal mismatch".into());
+            return Err("Space identifier mismatch".into());
         }
 
         if core.deleted() {
             return Ok(None);
         }
-        let mut live = Live::new(core, application, journal, reader, instance, generation);
-        live.recover(&path)?;
+        let mut live = Live::new(core, application, reader, instance, generation);
+        live.position = live
+            .core
+            .store()
+            .reader()?
+            .read(|s| Ok(s.image_positions()?.space_position + 1))?;
         Ok(Some(live))
     }
 
@@ -738,6 +831,9 @@ impl Shared {
         };
         slot.fence();
         directory.sync_all()?;
+        let mut q = super::routing::Ingress::new(live.instance, &self.policy);
+        q.refresh(&live);
+        self.ingress.lock().unwrap().insert(id, q);
         slot.record = record;
         slot.live = Some(Box::new(live));
         slot.last_activity = Instant::now();
@@ -761,9 +857,9 @@ impl Shared {
         fs::create_dir(&path)?;
         let mut store = Store::open(path.join("space.sqlite"))?;
         let instance = *space_instance(&store)?.as_bytes();
-        let journal = space_instance::journal_path(&store);
+
         let reader = store.reader()?;
-        let application = super::application::Worker::new(&mut store)?;
+        let application = super::application::Worker::new(&mut store, &self.policy)?;
         let mut core = SpaceInstance::create(
             store,
             space_instance::Genesis {
@@ -775,6 +871,7 @@ impl Shared {
             self.policy.sender_role,
         )?;
         self.policy.configure(&mut core);
+        checkpoint(&self.root, id, core.store())?;
         let generation = core
             .space(actor)
             .map_err(|_| "Genesis owner unavailable")?
@@ -788,7 +885,7 @@ impl Shared {
                 instance,
                 generation,
             },
-            Live::new(core, application, journal, reader, instance, generation),
+            Live::new(core, application, reader, instance, generation),
         )))
     }
 }

@@ -291,7 +291,7 @@ async fn t_call_2_3_8_principal_target_restart_and_responses() {
     .await
     .unwrap();
     assert!(
-        matches!(Settled::decode(&a).unwrap().state, SettledState::NotRecorded { trimmed_before_ms } if event.created_at_ms > trimmed_before_ms as f64)
+        matches!(Settled::decode(&a).unwrap().state, SettledState::NotRecorded { trimmed_before_ms } if trimmed_before_ms == 0)
     );
     let mut target = event.clone();
     target.handler += 1;
@@ -483,8 +483,9 @@ async fn t_call_7_trimmed_retry_is_unknown_and_too_old_to_resend() {
     let SettledState::NotRecorded { trimmed_before_ms } = lookup(&mut s, &old).await else {
         panic!()
     };
-    // Move the client's timestamp by the same interval as the maintenance clock.
-    old.created_at_ms = (trimmed_before_ms - 1) as f64;
+    assert!(trimmed_before_ms as f64 > old.created_at_ms);
+    // Move creation time by the same interval as the maintenance clock.
+    old.created_at_ms -= AdmissionConfig::default().retry_window_ms as f64 + 60_000.;
     rejected(invoke(&mut s, &old).await, ReasonClass::Expired);
     drop(s);
     server.stop().await;

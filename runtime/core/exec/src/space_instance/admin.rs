@@ -1,6 +1,6 @@
 //! Native administration of the reserved space instance (LIFE-63 through LIFE-72).
 //! The space writer serializes the condition, the installing batch and publication
-//! of its receipt. A pending journal entry is resolved from that batch on reopen.
+//! of its receipt.
 
 #![forbid(unsafe_code)]
 
@@ -19,21 +19,15 @@ use commonfabric_core_store::{
     binding::{
         self, Error, Row, SourceFiles, SourceInstall, SourcePlan, Store, StoredSourceBundle, Writer,
     },
-    events::{
-        Admission, AdmissionConfig, AdmittedEvent, EventTarget, IngressReservations, ReadAdmission,
-    },
+    events::{Admission, AdmittedEvent, EventTarget},
     history::{self, Branch, BranchEvent, MergeReport, RecoveryReport, UndoReport},
     instances::{Binding, Instance, Labeled, Source, mint_instance},
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
     schema::{
         RelationKey, Value,
-        key::Kind,
         outcome::{Disposition, ReasonClass},
-        packed::Layout,
     },
-    sequencer::{
-        BatchLimits, BatchOptions, EventOverlay, OverlayView, QueuedEvent, RowId, Sequencer,
-    },
+    sequencer::{BatchLimits, EventOverlay, QueuedEvent, RowId, Sequencer},
 };
 use commonfabric_core_verify::{
     upgrade::{
@@ -44,10 +38,11 @@ use commonfabric_core_verify::{
 };
 
 use super::{
-    PrincipalId, Record, ReviewEvidence, Role, Session, SpaceInstance, SpaceVerbId, VerifiedReview,
-    journal::{byte, read_proof, take, write_proof},
+    PrincipalId, ReviewEvidence, Role, Session, SpaceInstance, SpaceVerbId, projection,
+    transaction::Invocation,
 };
 use crate::upgrade::{Succession, can_upgrade_plan};
+use commonfabric_core_store::space::AdminChange;
 
 type Hash = [u8; 32];
 const INVALID: Error = Error::Format("Inconsistent space administration journal");
@@ -192,8 +187,6 @@ pub struct BranchView {
 
 #[derive(Default)]
 pub(super) struct Administration {
-    bound: u64,
-    pending: Option<Pending>,
     versions: BTreeMap<LineageId, Vec<(u64, Option<Saved>)>>,
     receipts: HashMap<(PrincipalId, Hash), std::result::Result<Saved, SaveRefusal>>,
     creations: HashMap<(PrincipalId, Hash), (InstanceView, u64)>,
@@ -202,25 +195,6 @@ pub(super) struct Administration {
     removed: HashSet<Id>,
     root_made: bool,
     branches: BTreeMap<u64, PrincipalId>,
-    replaying: Option<ReplayStep>,
-    progress: BTreeMap<u64, Vec<(u64, EventOutcome)>>,
-    // The directory publishes its pending receipt before admitting another
-    // merge, so only the latest completion needs an in-memory projection.
-    last_merge: Option<CompletedMerge>,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct ReplayStep {
-    branch: u64,
-    ingress: u64,
-    batch: u64,
-}
-
-struct CompletedMerge {
-    actor: PrincipalId,
-    key: Hash,
-    position: u64,
-    outcomes: Vec<(u64, EventOutcome)>,
 }
 
 #[derive(Clone, Copy)]
@@ -231,186 +205,14 @@ pub(super) enum Change {
     Bind(Id, InputId),
     Remove(Id),
     Forget(LineageId),
-    Recover(VerifiedReview),
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Pending {
+struct Pending {
     actor: PrincipalId,
     batch: u64,
     ingress: u64,
     change: Change,
-}
-
-pub(super) enum Entry {
-    Bound(u64),
-    Prepare(Pending),
-    Finish(bool),
-    Fork(u64, PrincipalId, u64),
-    Discard(u64),
-    Replay(ReplayStep),
-    Verdict(Vec<u8>),
-    Merged(u64, PrincipalId, Hash, u64),
-}
-
-impl Entry {
-    pub(super) fn encode(&self, data: &mut Vec<u8>) {
-        match *self {
-            Self::Bound(n) => {
-                data.push(0);
-                data.extend(n.to_le_bytes());
-            }
-            Self::Finish(applied) => data.push(1 + u8::from(applied)),
-            Self::Fork(id, actor, generation) => {
-                data.push(3);
-                data.extend(id.to_le_bytes());
-                data.extend(actor.0);
-                data.extend(generation.to_le_bytes());
-            }
-            Self::Discard(id) => {
-                data.push(4);
-                data.extend(id.to_le_bytes());
-            }
-            Self::Replay(step) => {
-                data.push(6);
-                data.extend(step.branch.to_le_bytes());
-                data.extend(step.ingress.to_le_bytes());
-                data.extend(step.batch.to_le_bytes());
-            }
-            Self::Verdict(ref bytes) => {
-                data.push(7);
-                data.extend(bytes);
-            }
-            Self::Merged(id, actor, key, position) => {
-                data.push(8);
-                data.extend(id.to_le_bytes());
-                data.extend(actor.0);
-                data.extend(key);
-                data.extend(position.to_le_bytes());
-            }
-            Self::Prepare(p) => {
-                data.push(5);
-                data.extend(p.actor.0);
-                data.extend(p.batch.to_le_bytes());
-                data.extend(p.ingress.to_le_bytes());
-                match p.change {
-                    Change::Install(lineage, plan, bundle, event) => {
-                        data.push(0);
-                        data.extend(lineage.0);
-                        data.extend(plan.0);
-                        for value in [bundle, event] {
-                            data.push(u8::from(value.is_some()));
-                            if let Some(bytes) = value {
-                                data.extend(bytes);
-                            }
-                        }
-                    }
-                    Change::Guard(lineage, event) => {
-                        data.push(1);
-                        data.extend(lineage.0);
-                        data.extend(event);
-                    }
-                    Change::Create(id, lineage, root, operation) => {
-                        // Tag 2 remains the format for unkeyed and adopted instances.
-                        data.push(if operation.is_some() { 7 } else { 2 });
-                        data.extend(id.as_bytes());
-                        data.extend(lineage.0);
-                        data.push(root.into());
-                        if let Some((key, position)) = operation {
-                            data.extend(key);
-                            data.extend(position.to_le_bytes());
-                        }
-                    }
-                    Change::Bind(id, input) => {
-                        data.push(3);
-                        data.extend(id.as_bytes());
-                        data.extend(input.0.to_le_bytes());
-                    }
-                    Change::Remove(id) => {
-                        data.push(4);
-                        data.extend(id.as_bytes());
-                    }
-                    Change::Forget(lineage) => {
-                        data.push(5);
-                        data.extend(lineage.0);
-                    }
-                    Change::Recover(proof) => {
-                        data.push(6);
-                        write_proof(data, Some(proof));
-                    }
-                }
-            }
-        }
-    }
-
-    pub(super) fn decode(data: &mut &[u8]) -> binding::Result<Self> {
-        fn number(data: &mut &[u8]) -> binding::Result<u64> {
-            Ok(u64::from_le_bytes(take(data)?))
-        }
-        fn optional(data: &mut &[u8]) -> binding::Result<Option<Hash>> {
-            match byte(data)? {
-                0 => Ok(None),
-                1 => Ok(Some(take(data)?)),
-                _ => Err(INVALID),
-            }
-        }
-        Ok(match byte(data)? {
-            0 => Self::Bound(number(data)?),
-            1 => Self::Finish(false),
-            2 => Self::Finish(true),
-            3 => Self::Fork(number(data)?, PrincipalId(take(data)?), number(data)?),
-            4 => Self::Discard(number(data)?),
-            6 => Self::Replay(ReplayStep {
-                branch: number(data)?,
-                ingress: number(data)?,
-                batch: number(data)?,
-            }),
-            7 => Self::Verdict(std::mem::take(data).to_vec()),
-            8 => Self::Merged(
-                number(data)?,
-                PrincipalId(take(data)?),
-                take(data)?,
-                number(data)?,
-            ),
-            5 => Self::Prepare(Pending {
-                actor: PrincipalId(take(data)?),
-                batch: number(data)?,
-                ingress: number(data)?,
-                change: match byte(data)? {
-                    0 => Change::Install(
-                        LineageId(take(data)?),
-                        PlanHash(take(data)?),
-                        optional(data)?,
-                        optional(data)?,
-                    ),
-                    1 => Change::Guard(LineageId(take(data)?), take(data)?),
-                    tag @ (2 | 7) => Change::Create(
-                        Id::from_bytes(take(data)?),
-                        LineageId(take(data)?),
-                        match byte(data)? {
-                            0 => false,
-                            1 => true,
-                            _ => return Err(INVALID),
-                        },
-                        if tag == 7 {
-                            Some((take(data)?, number(data)?))
-                        } else {
-                            None
-                        },
-                    ),
-                    3 => Change::Bind(
-                        Id::from_bytes(take(data)?),
-                        InputId(u32::from_le_bytes(take(data)?)),
-                    ),
-                    4 => Change::Remove(Id::from_bytes(take(data)?)),
-                    5 => Change::Forget(LineageId(take(data)?)),
-                    6 => Change::Recover(read_proof(data)?.ok_or(INVALID)?),
-                    _ => return Err(INVALID),
-                },
-            }),
-            _ => return Err(INVALID),
-        })
-    }
 }
 
 impl Administration {
@@ -481,118 +283,121 @@ impl Administration {
                     .push((p.batch, actor));
             }
             Change::Remove(id) => {
-                self.instances.remove(&id).ok_or(INVALID)?;
+                self.instances.remove(&id);
                 self.removed.insert(id);
                 self.binders.retain(|(key, _), _| *key != id);
             }
-            Change::Forget(lineage) => self
-                .versions
-                .entry(lineage)
-                .or_default()
-                .push((p.batch, None)),
-            Change::Recover(_) => {}
+            Change::Forget(lineage) => {
+                self.receipts
+                    .retain(|_, result| !matches!(result, Ok(saved) if saved.lineage==lineage));
+                self.versions
+                    .entry(lineage)
+                    .or_default()
+                    .push((p.batch, None));
+            }
         }
         Ok(())
     }
 }
 
 impl SpaceInstance {
-    pub(super) fn index_admin(&mut self, entry: Entry) -> binding::Result<()> {
-        match entry {
-            Entry::Bound(bound) => self.admin.bound = bound,
-            Entry::Prepare(p) => {
-                if self.admin.pending.replace(p).is_some() {
-                    return Err(INVALID);
-                }
-            }
-            Entry::Finish(applied) => {
-                let p = self.admin.pending.take().ok_or(INVALID)?;
-                if applied {
-                    if let Change::Recover(proof) = p.change {
-                        self.consume(proof.nonce)?;
-                    }
-                    self.admin.apply(p)?;
-                }
-            }
-            Entry::Fork(id, actor, generation) => {
-                if generation == self.metadata.generation {
-                    self.admin.branches.insert(id, actor);
-                }
-            }
-            Entry::Replay(step) => {
-                if self.admin.replaying.replace(step).is_some() {
-                    return Err(INVALID);
-                }
-            }
-            Entry::Verdict(bytes) => {
-                let step = self.admin.replaying.take().ok_or(INVALID)?;
-                if !bytes.is_empty() && self.admin.branches.contains_key(&step.branch) {
-                    let outcome = EventOutcome::decode(&bytes)?;
-                    self.admin
-                        .progress
-                        .entry(step.branch)
-                        .or_default()
-                        .push((step.ingress, outcome));
-                }
-            }
-            Entry::Merged(id, actor, key, position) => {
-                if self.admin.branches.remove(&id).is_some() {
-                    self.admin.last_merge = Some(CompletedMerge {
-                        actor,
-                        key,
-                        position,
-                        outcomes: self.admin.progress.remove(&id).unwrap_or_default(),
-                    });
-                }
-            }
-            Entry::Discard(id) => {
-                self.admin.branches.remove(&id);
-                self.admin.progress.remove(&id);
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn open_admin(&mut self) -> binding::Result<()> {
+        let mut changes = BTreeMap::new();
+        let (head, floor) = self
+            .store
+            .reader()?
+            .read(|s| Ok((s.image_positions()?, log::history_floor(s)?)))?;
+        for (batch, actor, c) in self.store.admin_changes(0)? {
+            let change = match c {
+                AdminChange::Instantiate { id, lineage, root } => {
+                    Change::Create(Id::from_bytes(id), LineageId(lineage), root, None)
+                }
+                AdminChange::Bind { instance, input } => {
+                    Change::Bind(Id::from_bytes(instance), InputId(input))
+                }
+                AdminChange::Remove(id) => Change::Remove(Id::from_bytes(id)),
+                AdminChange::Forget(id) => Change::Forget(LineageId(id)),
+                AdminChange::Branch { id, .. } => {
+                    self.admin.branches.insert(id, actor);
+                    continue;
+                }
+                AdminChange::Merge(id) | AdminChange::Discard(id) => {
+                    self.admin.branches.remove(&id);
+                    continue;
+                }
+                AdminChange::Delete => {
+                    self.metadata.deleted = true;
+                    continue;
+                }
+                AdminChange::Install {
+                    lineage,
+                    plan,
+                    bundle,
+                } => Change::Install(LineageId(lineage), PlanHash(plan), bundle, None),
+            };
+            changes.insert(
+                batch,
+                Pending {
+                    actor,
+                    batch,
+                    change,
+                    ingress: 0,
+                },
+            );
+        }
+        for row in projection::load(&self.store, projection::SAVES)?.into_values() {
+            let batch = row.position;
+            let Some(Value::Bytes(data)) = row.fields.get(&1) else {
+                return Err(INVALID);
+            };
+            let mut data = data.as_slice();
+            let mut take = || {
+                let (v, rest) = data.split_first_chunk::<32>().ok_or(INVALID)?;
+                data = rest;
+                Ok::<_, Error>(*v)
+            };
+            let actor = PrincipalId(take()?);
+            let lineage = LineageId(take()?);
+            let key = take()?;
+            let hash = PlanHash(take()?);
+            let bundle = take()?;
+            let ingress = u64::from_le_bytes(data.try_into().map_err(|_| INVALID)?);
+            if batch > head.batch {
+                continue;
+            }
+            if batch >= floor
+                && !self.store.reader()?.read(|s| {
+                    Ok(
+                        log::read_batch(s, head.generation, batch)?.is_some_and(|b| {
+                            b.events
+                                .iter()
+                                .any(|e| e.ingress == ingress && e.principal == actor.0)
+                        }),
+                    )
+                })?
+            {
+                continue;
+            }
+            let change = if hash.0 == [0; 32] {
+                Change::Guard(lineage, key)
+            } else {
+                Change::Install(lineage, hash, Some(bundle), (batch >= floor).then_some(key))
+            };
+            changes.insert(
+                batch,
+                Pending {
+                    actor,
+                    batch,
+                    change,
+                    ingress,
+                },
+            );
+        }
+        for p in changes.into_values() {
+            self.admin.apply(p)?;
+        }
         if self.deleted() {
             return Ok(());
-        }
-        if let Some(p) = self.admin.pending {
-            let committed = p.batch == 0
-                || self.store.reader()?.read(|s| {
-                    if s.image_positions()?.batch < p.batch {
-                        return Ok(false);
-                    }
-                    let batch =
-                        log::read_batch(s, self.metadata.generation, p.batch)?.ok_or(INVALID)?;
-                    Ok(batch.events.iter().any(|e| {
-                        e.ingress == p.ingress
-                            && e.principal == p.actor.0
-                            && (e.outcome.applied() || matches!(p.change, Change::Guard(..)))
-                    }))
-                })?;
-            self.commit(Record::Admin(Entry::Finish(committed)))?;
-        }
-        // The exclusive writer admits at most one batch per replay step.
-        // Resolve the gap between that batch and its verdict before another
-        // writer can use the same position. A missing batch leaves the input
-        // available for re-admission with a live session.
-        if let Some(step) = self.admin.replaying {
-            let outcome = self.store.reader()?.read(|s| {
-                let head = s.image_positions()?;
-                if !self.admin.branches.contains_key(&step.branch) || head.batch < step.batch {
-                    return Ok(None);
-                }
-                if head.batch != step.batch {
-                    return Err(INVALID);
-                }
-                let batch = log::read_batch(s, head.generation, step.batch)?.ok_or(INVALID)?;
-                let [event] = batch.events.as_slice() else {
-                    return Err(INVALID);
-                };
-                Ok(Some(MergeVerdict::from(&event.outcome)))
-            })?;
-            self.record_verdict(outcome)?;
         }
         self.store.prepare_instances()?;
         // Adopt a store populated before its first administration turn.
@@ -617,18 +422,17 @@ impl SpaceInstance {
         for (lineage, versions) in held {
             for (hash, bundle) in versions {
                 let p = Pending {
-                    actor: self.changes[0].by,
+                    actor: self.founder,
                     ingress: 0,
                     batch: 0,
                     change: Change::Install(lineage, hash, bundle, None),
                 };
-                self.commit(Record::Admin(Entry::Prepare(p)))?;
-                self.commit(Record::Admin(Entry::Finish(true)))?;
+                self.admin.apply(p)?;
             }
         }
         // Configured applications and an existing designation are genesis
         // instances. An explicit removal takes precedence on every reopen.
-        let founder = self.store.root_founder()?.unwrap_or(self.changes[0].by);
+        let founder = self.store.root_founder()?.unwrap_or(self.founder);
         let configured = self
             .admin
             .versions
@@ -659,8 +463,7 @@ impl SpaceInstance {
                 batch: 0,
                 change: Change::Create(instance.id, instance.lineage, Some(instance) == root, None),
             };
-            self.commit(Record::Admin(Entry::Prepare(p)))?;
-            self.commit(Record::Admin(Entry::Finish(true)))?;
+            self.admin.apply(p)?;
         }
         Ok(())
     }
@@ -671,44 +474,13 @@ impl SpaceInstance {
         !self.fenced && !self.deleted() && self.admin.instances.contains_key(&id)
     }
 
-    fn admission(&mut self, actor: PrincipalId) -> binding::Result<AdmittedEvent> {
-        self.admit_admin(actor, None, 0)
-    }
-
-    fn admit_admin(
-        &mut self,
-        actor: PrincipalId,
-        event: Option<&[u8]>,
-        time: i64,
-    ) -> binding::Result<AdmittedEvent> {
-        let config = AdmissionConfig {
-            block_size: 1.try_into().unwrap(),
-            ..Default::default()
-        };
-        let mut bound = self.admin.bound;
-        self.fenced = true;
-        let block = {
-            let mut reservations =
-                IngressReservations::open(&mut self.store, config.block_size, bound, |n| {
-                    self.journal.append(&Record::Admin(Entry::Bound(n)))?;
-                    bound = n;
-                    Ok(())
-                })?;
-            reservations.take_block(&mut self.store)?
-        };
-        self.admin.bound = bound;
-        self.fenced = false;
+    pub(super) fn admission(&mut self, actor: PrincipalId) -> binding::Result<AdmittedEvent> {
         let target = EventTarget {
             instance: content_hash(super::SPACE_INSTANCE.as_bytes()),
-            handler: if event.is_some() {
-                SpaceVerbId::Instantiate as u32
-            } else {
-                0
-            },
+            handler: 0,
             owning_row: None,
         };
-        let mut queue = ReadAdmission::open(&self.store, config, block)?;
-        match queue.admit(actor, target, event.map(<[u8]>::to_vec), time, time)? {
+        match self.reserve()?.admit(actor, target, None, 0, 0)? {
             Some(Admission::New(event)) => Ok(event),
             _ => Err(INVALID),
         }
@@ -720,83 +492,98 @@ impl SpaceInstance {
             .read(|s| s.image_positions()?.batch.checked_add(1).ok_or(INVALID))
     }
 
-    // Only the writer can advance the batch between these two frames.
-    // A failed sync leaves the writer fenced until reopen resolves it.
-    fn transact<T>(
+    // A source installation has its own sequencer format. Index the reserved
+    // ingress before submission and require a matching committed batch on wake.
+    fn stage_save(
         &mut self,
-        pending: Pending,
-        run: impl FnOnce(&mut Store) -> Result<T>,
-    ) -> Result<T> {
-        self.commit(Record::Admin(Entry::Prepare(pending)))?;
-        self.fenced = true;
-        let result = run(&mut self.store);
-        if matches!(
-            result,
-            Err(AdminError::Store(Error::CommitOutcomeIndeterminate)
-                | AdminError::History(history::Error::Store(Error::CommitOutcomeIndeterminate)))
-        ) {
-            return result;
+        p: Pending,
+        lock: &[u8],
+        imports: &[SourcePlan],
+    ) -> binding::Result<()> {
+        let (lineage, hash, bundle, key) = match p.change {
+            Change::Install(l, h, Some(b), Some(k)) => (l, h.0, b, k),
+            Change::Guard(l, k) => (l, [0; 32], [0; 32], k),
+            _ => return Err(INVALID),
+        };
+        let mut bytes = [p.actor.0, lineage.0, key, hash, bundle].concat();
+        bytes.extend(p.ingress.to_le_bytes());
+        let id = content_hash(&p.batch.to_le_bytes());
+        let mut rows = projection::load(&self.store, projection::SAVES)?;
+        let mut row = projection::row(id, p.batch, Value::Bytes(bytes));
+        row.fields.insert(2, Value::Bytes(lock.to_vec()));
+        let mut hashes = Vec::new();
+        for import in imports {
+            hashes.extend(executable_hash(import.plan)?.0)
         }
-        self.fenced = false;
-        self.commit(Record::Admin(Entry::Finish(result.is_ok())))?;
-        result
+        row.fields.insert(3, Value::Bytes(hashes));
+        rows.insert(id, row);
+        self.store
+            .write(|w| projection::publish(w, projection::SAVES, rows))
+    }
+
+    /// A later edit can reuse the executable hash with different source.
+    /// Return the lock and dependencies at the original save position.
+    pub fn save_files(&self, actor: PrincipalId, saved: Saved) -> Result<(Vec<u8>, Vec<[u8; 32]>)> {
+        self.owner(actor)?;
+        let row = projection::get(
+            &self.store,
+            projection::SAVES,
+            content_hash(&saved.position.to_le_bytes()),
+        )?
+        .ok_or(INVALID)?;
+        let (Some(Value::Bytes(lock)), Some(Value::Bytes(hashes))) =
+            (row.fields.get(&2), row.fields.get(&3))
+        else {
+            return Err(INVALID.into());
+        };
+        Ok((
+            lock.clone(),
+            hashes
+                .chunks_exact(32)
+                .map(|v| v.try_into().unwrap())
+                .collect(),
+        ))
     }
 
     fn write_admin(
         &mut self,
-        actor: PrincipalId,
-        now_ms: i64,
+        call: Invocation,
         change: Change,
-        write: impl FnOnce(&Writer<'_>) -> binding::Result<()>,
-    ) -> Result<()> {
-        let admission = self.admission(actor)?;
-        self.write_admitted(admission, now_ms, change, vec![], write)
-    }
-
-    fn write_admitted(
-        &mut self,
-        admission: AdmittedEvent,
-        now_ms: i64,
-        change: Change,
-        arguments: Vec<LoggedArgument>,
         write: impl FnOnce(&Writer<'_>) -> binding::Result<()>,
     ) -> Result<()> {
         let pending = Pending {
-            actor: admission.principal(),
+            actor: call.entry.principal(),
             batch: self.next_batch()?,
-            ingress: admission.ingress(),
+            ingress: call.entry.ingress(),
             change,
         };
-        let mut input = Vec::new();
-        Entry::Prepare(pending).encode(&mut input);
-        self.transact(pending, |store| {
-            let mut sequencer = Sequencer::open(store, BatchLimits::default())?;
-            let now = now_ms.max(sequencer.coarse_time_ms());
-            let mut event = admission.queue([0; 32], arguments, Some(input), now, [0; 32]);
-            if event.retry_key.is_none() {
-                event.target = b"CF/admin/1".to_vec();
-            }
-            let verdict = if matches!(change, Change::Guard(..)) {
-                EventOutcome::Refused(RefusalReason::class(ReasonClass::Guard))
-            } else if let Change::Create(id, _, _, Some(_)) = change {
-                EventOutcome::Accepted(id.as_bytes().to_vec())
-            } else {
-                EventOutcome::Accepted(vec![])
-            };
-            let options = BatchOptions {
-                coarse_time_ms: now,
-                write_plane: Some(Box::new(move |writer, _| write(writer))),
-                ..Default::default()
-            };
-            sequencer.submit(
-                vec![event],
-                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
-                    Ok(EventOverlay::new(verdict.clone()))
+        let (record, result) = match change {
+            Change::Create(id, l, root, _) => (
+                AdminChange::Instantiate {
+                    id: *id.as_bytes(),
+                    lineage: l.0,
+                    root,
                 },
-                options,
-            )?;
-            Ok(())
-        })
+                Value::Bytes(id.as_bytes().to_vec()),
+            ),
+            Change::Bind(id, input) => (
+                AdminChange::Bind {
+                    instance: *id.as_bytes(),
+                    input: input.0,
+                },
+                Value::Unit,
+            ),
+            Change::Remove(id) => (AdminChange::Remove(*id.as_bytes()), Value::Unit),
+            Change::Forget(l) => (AdminChange::Forget(l.0), Value::Unit),
+            _ => return Err(INVALID.into()),
+        };
+        call.submit(&mut self.store, None, None, |tx| {
+            write(tx.writer)?;
+            tx.record_admin(record)?;
+            Ok(result)
+        })?;
+        self.admin.apply(pending)?;
+        Ok(())
     }
 
     pub fn lineages(&self, actor: PrincipalId) -> Result<Vec<LineageView>> {
@@ -1126,9 +913,22 @@ impl SpaceInstance {
         }
         if let Some(reason) = refusal {
             if !matches && branch.is_none() {
-                self.write_admin(actor, request.now_ms, Change::Guard(lineage, key), |_| {
-                    Ok(())
-                })?;
+                let call =
+                    self.invocation(actor, SpaceVerbId::Forget, None, key, request.now_ms)?;
+                let p = Pending {
+                    actor,
+                    batch: self.next_batch()?,
+                    ingress: call.entry.ingress(),
+                    change: Change::Guard(lineage, key),
+                };
+                self.stage_save(p, &[], &[])?;
+                call.submit(
+                    &mut self.store,
+                    None,
+                    Some(ReasonClass::Guard),
+                    |_| unreachable!(),
+                )?;
+                self.admin.apply(p)?;
             }
             return Err(AdminError::Save(reason));
         }
@@ -1187,21 +987,22 @@ impl SpaceInstance {
             ingress: admission.ingress(),
             change: Change::Install(lineage, plan_hash, Some(source.bundle_hash), Some(key)),
         };
-        self.transact(pending, |store| {
-            let mut sequencer = Sequencer::open(store, BatchLimits::default())?;
+        self.stage_save(pending, &compiled.files.lock, imports)?;
+        {
+            let mut sequencer = Sequencer::open(&mut self.store, BatchLimits::default())?;
             let time = request.now_ms.max(sequencer.coarse_time_ms());
             let install =
                 SourceInstall::new(admission, time, compiled.plans, &source, compiled.files)?;
             sequencer.save_source(install, None)?;
-            Ok(())
-        })?;
+        }
+        self.admin.apply(pending)?;
         Ok(SaveResult::Saved(
             self.admin.current(lineage).ok_or(INVALID)?,
         ))
     }
 }
 
-fn rehearsal(event: &BranchEvent, index: usize) -> binding::Result<(Saved, ExecutablePlan)> {
+pub fn rehearsal(event: &BranchEvent, index: usize) -> binding::Result<(Saved, ExecutablePlan)> {
     let [plan, bundle, _, _] = event.arguments.as_slice() else {
         return Err(INVALID);
     };
@@ -1258,12 +1059,6 @@ fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Binding) -> bool
         (InputKind::Query { .. }, Source::Query { .. }) => true,
         _ => false,
     }
-}
-
-// The first rebind after a branch base holds the value at that base.
-// Keep its class alongside the packed record in the same retained batch.
-fn prior_input() -> Layout {
-    Layout::new(1, [(0, Kind::Compound)].into())
 }
 
 impl SpaceInstance {
@@ -1340,10 +1135,16 @@ impl SpaceInstance {
         {
             return Err(ReasonClass::Invalid.into());
         }
-        let admission = self.admit_admin(actor, operation.map(|(event, _)| event), now_ms)?;
+        let call = self.invocation(
+            actor,
+            SpaceVerbId::Instantiate,
+            operation.map(|v| v.0),
+            lineage.0,
+            now_ms,
+        )?;
         let id = mint_instance(
             &self.store.space_identity()?,
-            admission.ingress(),
+            call.entry.ingress(),
             SiteId(content_hash(b"CF/admin/instance")),
             0,
         );
@@ -1353,17 +1154,15 @@ impl SpaceInstance {
             lineage,
             plan: saved.plan_hash,
         };
-        let founder = self.changes[0].by;
-        self.write_admitted(
-            admission,
-            now_ms,
+        let founder = self.founder;
+        self.write_admin(
+            call,
             Change::Create(
                 id,
                 lineage,
                 is_root,
                 operation.map(|(event, pos)| (content_hash(event), pos)),
             ),
-            vec![],
             |writer| {
                 writer.create_instance(instance, bindings)?;
                 if is_root {
@@ -1414,24 +1213,19 @@ impl SpaceInstance {
             .reader()?
             .read(|s| Ok(s.bindings(id)?.remove(&input)))?
             .ok_or(ReasonClass::Invalid)?;
-        let mut arguments = vec![];
+        let call = self.invocation(actor, SpaceVerbId::Bind, None, [0; 32], now_ms)?;
+        let batch = self.next_batch()?;
+        let mut rows = projection::load(&self.store, projection::BINDINGS)?;
+        let key = content_hash(&batch.to_le_bytes());
         if let Source::Value(value) = prior.source {
-            let record = Value::Record([(input.0, value.value)].into());
-            arguments.push(LoggedArgument {
-                value: prior_input()
-                    .encode(&[(0, record)].into(), |_| None)
-                    .map_err(|_| INVALID)?,
-                label: value.label,
-            });
+            let mut row = projection::row(key, batch, value.value);
+            row.existence = value.label;
+            rows.insert(key, row);
         }
-        let admission = self.admission(actor)?;
-        self.write_admitted(
-            admission,
-            now_ms,
-            Change::Bind(id, input),
-            arguments,
-            |writer| writer.rebind(id, input, binding),
-        )
+        self.write_admin(call, Change::Bind(id, input), |writer| {
+            writer.rebind(id, input, binding)?;
+            projection::publish(writer, projection::BINDINGS, rows)
+        })
     }
 
     /// Restores the scalar bindings visible at a retained branch base.
@@ -1462,24 +1256,15 @@ impl SpaceInstance {
                 else {
                     continue;
                 };
-                let record =
-                    log::read_batch(snapshot, self.metadata.generation, batch)?.ok_or(INVALID)?;
-                let [event] = record.events.as_slice() else {
-                    return Err(INVALID);
-                };
-                let [prior] = event.arguments.as_slice() else {
-                    return Err(INVALID);
-                };
-                let Some(Value::Record(mut fields)) = prior_input()
-                    .decode(&prior.value, |_| None)
-                    .map_err(|_| INVALID)?
-                    .remove(&0)
-                else {
-                    return Err(INVALID);
-                };
+                let prior = projection::get(
+                    &self.store,
+                    projection::BINDINGS,
+                    content_hash(&batch.to_le_bytes()),
+                )?
+                .ok_or(INVALID)?;
                 binding.source = Source::Value(Labeled {
-                    value: fields.remove(&input.0).ok_or(INVALID)?,
-                    label: prior.label,
+                    value: prior.fields[&1].clone(),
+                    label: prior.existence,
                 });
             }
             Ok(bindings)
@@ -1504,16 +1289,31 @@ impl SpaceInstance {
             .map_or(instance.created_by, |&(_, actor)| actor))
     }
 
-    /// The journal tombstones the top-level identity. The store removes
+    /// The administration log tombstones the top-level identity. The store removes
     /// its owned state and descendants in the same batch as the event.
     pub fn remove(&mut self, session: Session, id: Id, now_ms: i64) -> Result<()> {
+        self.remove_as(session, id, now_ms, None)
+    }
+
+    fn remove_as(
+        &mut self,
+        session: Session,
+        id: Id,
+        now_ms: i64,
+        step: Option<(u64, u64)>,
+    ) -> Result<()> {
         let actor = session.principal;
         let instance = self.editable(actor, id)?;
-        self.write_admin(actor, now_ms, Change::Remove(id), |writer| {
+        let call = self.invocation(actor, SpaceVerbId::Remove, None, *id.as_bytes(), now_ms)?;
+        self.write_admin(call, Change::Remove(id), |writer| {
             if instance.is_root {
                 writer.set_root(None)?;
             }
-            writer.remove_owned(id)
+            writer.remove_owned(id)?;
+            if let Some((branch, ingress)) = step {
+                writer.record_merge_replay(branch, ingress, &EventOutcome::Accepted(vec![]))?
+            }
+            Ok(())
         })
     }
 
@@ -1525,8 +1325,25 @@ impl SpaceInstance {
         if self.admin.instances.values().any(|i| i.lineage == lineage) {
             return Err(ReasonClass::Guard.into());
         }
-        self.write_admin(session.principal, now_ms, Change::Forget(lineage), |_| {
-            Ok(())
+        let call = self.invocation(
+            session.principal,
+            SpaceVerbId::Forget,
+            None,
+            lineage.0,
+            now_ms,
+        )?;
+        let mut saves = projection::load(&self.store, projection::SAVES)?;
+        for row in saves.values_mut() {
+            if matches!(row.fields.get(&1),Some(Value::Bytes(bytes)) if bytes.get(32..64)==Some(lineage.0.as_slice()))
+            {
+                // Keep the revision sequence. Drop lock files and import
+                // lists from the retry projection in the forget transaction.
+                row.fields.remove(&2);
+                row.fields.remove(&3);
+            }
+        }
+        self.write_admin(call, Change::Forget(lineage), |writer| {
+            projection::publish(writer, projection::SAVES, saves)
         })
     }
 
@@ -1564,14 +1381,47 @@ impl SpaceInstance {
     pub fn branch(&mut self, session: Session, base_position: u64) -> Result<u64> {
         let actor = session.principal;
         self.owner(actor)?;
-        let id = self.admission(actor)?.ingress();
-        Branch::fork(&mut self.store, actor, id, base_position)?;
-        self.commit(Record::Admin(Entry::Fork(
-            id,
-            actor,
-            self.metadata.generation,
-        )))?;
+        self.fork(session, base_position, vec![], 0)
+    }
+
+    /// Publishes the branch snapshot with its creation receipt.
+    pub fn fork(&mut self, session: Session, base: u64, image: Vec<u8>, time: i64) -> Result<u64> {
+        let actor = session.principal;
+        self.owner(actor)?;
+        if !self
+            .store
+            .reader()?
+            .read(|s| Ok((log::history_floor(s)?..=s.image_positions()?.batch).contains(&base)))?
+        {
+            return Err(ReasonClass::NotFound.into());
+        }
+        let call = self.invocation(actor, SpaceVerbId::Branch, None, [0; 32], time)?;
+        let id = call.entry.ingress();
+        let mut rows = projection::load(&self.store, projection::BRANCHES)?;
+        let key = content_hash(&id.to_le_bytes());
+        rows.insert(key, projection::row(key, base, Value::Bytes(image)));
+        call.submit(&mut self.store, None, None, |tx| {
+            tx.writer.fork_branch(id, base)?;
+            projection::publish(tx.writer, projection::BRANCHES, rows)?;
+            tx.record_admin(AdminChange::Branch { id, base })?;
+            Ok(Value::Bytes(id.to_le_bytes().to_vec()))
+        })?;
+        self.admin.branches.insert(id, actor);
         Ok(id)
+    }
+
+    pub fn branch_ingress(&mut self, actor: PrincipalId) -> binding::Result<u64> {
+        Ok(self.admission(actor)?.ingress())
+    }
+
+    pub fn branch_image(&self, actor: PrincipalId, id: u64) -> Result<(Vec<u8>, Vec<BranchEvent>)> {
+        self.owner(actor)?;
+        let key = content_hash(&id.to_le_bytes());
+        let mut row = projection::get(&self.store, projection::BRANCHES, key)?.ok_or(INVALID)?;
+        let Some(Value::Bytes(image)) = row.fields.remove(&1) else {
+            return Err(INVALID.into());
+        };
+        Ok((image, self.open_branch(actor, id)?.events().to_vec()))
     }
 
     pub fn branch_row(
@@ -1614,7 +1464,7 @@ impl SpaceInstance {
         id: u64,
         target: EventTarget,
         key: &[u8],
-    ) -> Result<Option<Box<super::Outcome>>> {
+    ) -> Result<Option<Box<commonfabric_core_store::schema::outcome::Outcome>>> {
         let branch = self.open_branch(actor, id)?;
         let target = target.encode();
         Ok(branch.events().iter().find_map(|event| {
@@ -1660,28 +1510,17 @@ impl SpaceInstance {
         now_ms: i64,
         execute: impl FnMut(Replay<'_>) -> Result<EventOutcome>,
     ) -> Result<MergeReport> {
-        self.merge_branch_event(session, id, now_ms, None, execute)
+        self.merge_branch_event(session, id, now_ms, |_| Value::Unit, execute)
     }
 
-    /// Returns the last discarded merge while its host index catches up.
-    pub fn merge_receipt(
-        &self,
-        actor: PrincipalId,
-        event: &[u8],
-    ) -> Option<(u64, &[(u64, EventOutcome)])> {
-        let merge = self.admin.last_merge.as_ref()?;
-        (merge.actor == actor && merge.key == content_hash(event))
-            .then_some((merge.position, &merge.outcomes))
-    }
-
-    /// Journals each public verdict and publishes the retry key in the
-    /// same frame that discards the branch.
+    /// Replays steps under their own retry scopes, then discards the branch
+    /// and returns all decisions in one final client transaction.
     pub fn merge_branch_event(
         &mut self,
         session: Session,
         id: u64,
         now_ms: i64,
-        operation: Option<(&[u8], u64)>,
+        release: impl FnOnce(&MergeReport) -> Value,
         mut execute: impl FnMut(Replay<'_>) -> Result<EventOutcome>,
     ) -> Result<MergeReport> {
         let actor = session.principal;
@@ -1693,24 +1532,16 @@ impl SpaceInstance {
         let mut report = history::merge_branch(&mut self.store, &branch, input, |_, _| {
             Ok(EventOutcome::Accepted(vec![]))
         })?;
-        for (index, (event, (ingress, outcome))) in
-            branch.events().iter().zip(&mut report.outcomes).enumerate()
-        {
-            if let Some((prior, verdict)) = self.admin.progress.get(&id).and_then(|v| v.get(index))
-            {
-                if prior != ingress {
-                    return Err(INVALID.into());
-                }
-                *outcome = verdict.clone();
+        for (event, (ingress, outcome)) in branch.events().iter().zip(&mut report.outcomes) {
+            if let Some(verdict) = self.store.merge_replay(id, *ingress)? {
+                *outcome = verdict;
                 continue;
             }
-            self.commit(Record::Admin(Entry::Replay(ReplayStep {
-                branch: id,
-                ingress: *ingress,
-                batch: self.next_batch()?,
-            })))?;
             if outcome.applied() {
-                *outcome = match self.replay_input(session, event, now_ms, &mut execute) {
+                let outer = self.call.take();
+                let replay = self.replay_input(session, id, event, now_ms, &mut execute);
+                self.call = outer;
+                *outcome = match replay {
                     Ok(outcome) => outcome,
                     Err(AdminError::Refused(class)) => {
                         EventOutcome::Refused(RefusalReason::class(class))
@@ -1724,38 +1555,19 @@ impl SpaceInstance {
                     }
                 };
             }
-            self.record_verdict(Some(MergeVerdict::from(&*outcome)))?;
+            if self.store.merge_replay(id, *ingress)?.is_none() {
+                self.store
+                    .write(|w| w.record_merge_replay(id, *ingress, outcome))?;
+            }
         }
-        if let Some((event, position)) = operation {
-            self.commit(Record::Admin(Entry::Merged(
-                id,
-                actor,
-                content_hash(event),
-                position,
-            )))?;
-        } else {
-            self.discard_branch(session, id)?;
-        }
+        self.close_branch(actor, id, SpaceVerbId::Merge, release(&report), now_ms)?;
         Ok(report)
-    }
-
-    fn record_verdict(&mut self, verdict: Option<MergeVerdict>) -> binding::Result<()> {
-        let bytes = match verdict {
-            None => vec![],
-            Some(MergeVerdict::Committed) => EventOutcome::Accepted(vec![]).encode()?,
-            Some(MergeVerdict::Refused(class)) => {
-                EventOutcome::Refused(RefusalReason::class(class)).encode()?
-            }
-            Some(MergeVerdict::Undisclosed) => {
-                EventOutcome::Refused(RefusalReason::Undisclosed).encode()?
-            }
-        };
-        self.commit(Record::Admin(Entry::Verdict(bytes)))
     }
 
     fn replay_input(
         &mut self,
         session: Session,
+        branch: u64,
         event: &BranchEvent,
         now_ms: i64,
         execute: &mut impl FnMut(Replay<'_>) -> Result<EventOutcome>,
@@ -1780,7 +1592,7 @@ impl SpaceInstance {
                     .try_into()
                     .map_err(|_| ReasonClass::Invalid)?,
             );
-            self.remove(session, id, now_ms)?;
+            self.remove_as(session, id, now_ms, Some((branch, event.ingress)))?;
             return Ok(EventOutcome::Accepted(vec![]));
         }
         let replay = if event.target == REHEARSAL {
@@ -1827,7 +1639,37 @@ impl SpaceInstance {
         if !self.admin.branches.contains_key(&id) {
             return Err(ReasonClass::NotFound.into());
         }
-        self.commit(Record::Admin(Entry::Discard(id)))?;
+        self.close_branch(
+            session.principal,
+            id,
+            SpaceVerbId::Discard,
+            Value::Unit,
+            self.call.as_ref().map_or(0, |c| c.created),
+        )
+    }
+
+    fn close_branch(
+        &mut self,
+        actor: PrincipalId,
+        id: u64,
+        verb: SpaceVerbId,
+        result: Value,
+        time: i64,
+    ) -> Result<()> {
+        let call = self.invocation(actor, verb, None, [0; 32], time)?;
+        let mut rows = projection::load(&self.store, projection::BRANCHES)?;
+        rows.remove(&content_hash(&id.to_le_bytes()));
+        call.submit(&mut self.store, None, None, |tx| {
+            tx.writer.discard_branch(id)?;
+            projection::publish(tx.writer, projection::BRANCHES, rows)?;
+            tx.record_admin(if verb == SpaceVerbId::Merge {
+                AdminChange::Merge(id)
+            } else {
+                AdminChange::Discard(id)
+            })?;
+            Ok(result)
+        })?;
+        self.admin.branches.remove(&id);
         Ok(())
     }
 
@@ -1868,8 +1710,19 @@ impl SpaceInstance {
         if target.1 != 1 {
             return Err(ReasonClass::Guard.into());
         }
-        let input = self.history_input(actor, now_ms)?;
-        Ok(history::undo(&mut self.store, target.0, input)?)
+        let call = self.invocation(
+            actor,
+            SpaceVerbId::Undo,
+            None,
+            content_hash(event_id),
+            now_ms,
+        )?;
+        Ok(history::undo_event(
+            &mut self.store,
+            target.0,
+            &call.event(None),
+            |report| undo_result(report).into(),
+        )?)
     }
 
     /// SPACE-25 binds the gesture to the exact little-endian batch number.
@@ -1893,15 +1746,74 @@ impl SpaceInstance {
                 now_ms,
             )
             .map_err(|r| r.class())?;
-        let input = self.history_input(actor, now_ms)?;
-        let pending = Pending {
+        let call = self.invocation(
             actor,
-            ingress: input.ingress,
-            batch: self.next_batch()?,
-            change: Change::Recover(proof),
-        };
-        self.transact(pending, |store| Ok(history::recover(store, target, input)?))
+            SpaceVerbId::Recover,
+            None,
+            recovery_digest(target),
+            now_ms,
+        )?;
+        Ok(history::recover_event(
+            &mut self.store,
+            target,
+            &call.event(Some(proof.into())),
+            |report| recovery_result(report).into(),
+        )?)
     }
+}
+
+fn location(l: &history::Location) -> Value {
+    let mut fields = BTreeMap::from([
+        (1, Value::Bytes(l.relation.lineage.0.to_vec())),
+        (2, Value::Int(l.relation.relation.0.into())),
+        (3, Value::Bytes(l.id.to_vec())),
+    ]);
+    if let Some(field) = l.field {
+        fields.insert(4, Value::Int(field.into()));
+    }
+    Value::Record(fields)
+}
+
+/// Encodes restored fields and conflicts at the undo batch.
+pub fn undo_result(report: &UndoReport) -> Value {
+    let restored = Value::Array(report.restored.iter().map(|l| Some(location(l))).collect());
+    let skipped = Value::Array(
+        report
+            .skipped
+            .iter()
+            .map(|(l, reason)| {
+                let mut fields = BTreeMap::from([(1, location(l))]);
+                if let history::SkipReason::ModifiedSince { by_batch } = reason {
+                    fields.insert(2, Value::Bytes(by_batch.to_le_bytes().to_vec()));
+                }
+                Some(Value::Record(fields))
+            })
+            .collect(),
+    );
+    Value::Record(
+        [
+            (1, Value::Bytes(report.batch.to_le_bytes().to_vec())),
+            (2, restored),
+            (3, skipped),
+        ]
+        .into(),
+    )
+}
+
+/// Encodes the recovery counts and expired locations from the executor.
+pub fn recovery_result(report: &RecoveryReport) -> Value {
+    Value::Record(
+        [
+            (1, Value::Bytes(report.batch.to_le_bytes().to_vec())),
+            (2, Value::Int(report.restored as i64)),
+            (3, Value::Int(report.removed as i64)),
+            (
+                4,
+                Value::Array(report.expired.iter().map(|l| Some(location(l))).collect()),
+            ),
+        ]
+        .into(),
+    )
 }
 
 /// SPACE-25 event record with one bytes field. The fixed eight-byte

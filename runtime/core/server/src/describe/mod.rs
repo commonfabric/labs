@@ -1,8 +1,7 @@
 //! The public interface is a projection of the installed declarations.
 
 mod delivery;
-mod roles;
-pub(crate) use roles::verb_roles;
+
 mod space;
 use crate::resolve::SessionIds;
 use commonfabric_core_abi::describe::{
@@ -330,14 +329,21 @@ pub(crate) fn describe_plan(
             });
         }
     }
-    let roles = verb_roles(plan)?;
+
     for (&id, v) in &interface.verbs {
         let handler = plan.handlers.get(&v.handler)?;
         if handler.exported_verb != Some(id) {
             continue;
         }
-        let required = roles.get(&id).copied().unwrap_or(Role::Writer);
-        let mut requirements = vec![roles::role_name(required).into()];
+        let required = verb_role(plan, v.handler);
+        let mut requirements = vec![
+            if required == Role::Sender {
+                "sender"
+            } else {
+                "writer"
+            }
+            .into(),
+        ];
         if let Some(policy) = v.caller_requirements {
             requirements.push(format!("policy({})", policy.0));
         }
@@ -413,4 +419,176 @@ pub(crate) fn describe_plan(
         plan_hash: hash,
         exports,
     })
+}
+
+/// Only the checked interface can lower a verb's role requirement.
+pub(crate) fn verb_role(plan: &ExecutablePlan, handler: HandlerId) -> Role {
+    if plan.interface.sender_handlers.contains(&handler) {
+        Role::Sender
+    } else {
+        Role::Writer
+    }
+}
+
+/// CALL-8 compares the permanent verb's input and caller requirements across
+/// retained plans. A body, result type or display name can change independently.
+pub(crate) fn same_call(previous: &ExecutablePlan, current: &ExecutablePlan, id: VerbId) -> bool {
+    let (Some(a), Some(b)) = (
+        previous.interface.verbs.get(&id),
+        current.interface.verbs.get(&id),
+    ) else {
+        return false;
+    };
+    let same_policy = |a: Option<PolicyId>, b: Option<PolicyId>| match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => previous
+            .policies
+            .get(&a)
+            .is_some_and(|value| Some(value) == current.policies.get(&b)),
+        _ => false,
+    };
+    if previous.header.lineage != current.header.lineage
+        || !same_policy(a.caller_requirements, b.caller_requirements)
+        || verb_role(previous, a.handler) != verb_role(current, b.handler)
+    {
+        return false;
+    }
+    // Compare the type graph directly. The public description intentionally
+    // presents sets as arrays and hides the distinction between reference kinds.
+    let mut pending = vec![(a.argument_row_type, b.argument_row_type)];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some((x, y)) = pending.pop() {
+        if !seen.insert((x, y)) {
+            continue;
+        }
+        if seen.len() > 65536 {
+            return false;
+        }
+        let (Some(x), Some(y)) = (
+            previous.types.get(x.0 as usize),
+            current.types.get(y.0 as usize),
+        ) else {
+            return false;
+        };
+        let mut field = |left: &FieldType, right: &FieldType| {
+            pending.push((left.ty, right.ty));
+            left.optional == right.optional
+                && same_policy(left.requires_integrity, right.requires_integrity)
+        };
+        match (x, y) {
+            (TypeDef::Row { fields: a }, TypeDef::Row { fields: b }) => {
+                if a.len() != b.len()
+                    || !a
+                        .iter()
+                        .all(|(id, f)| b.get(id).is_some_and(|g| field(f, g)))
+                {
+                    return false;
+                }
+            }
+            (TypeDef::Record { fields: a }, TypeDef::Record { fields: b }) => {
+                if a.len() != b.len()
+                    || !a
+                        .iter()
+                        .all(|(id, f)| b.get(id).is_some_and(|g| field(f, g)))
+                {
+                    return false;
+                }
+            }
+            (TypeDef::Array { element: a }, TypeDef::Array { element: b })
+            | (TypeDef::Set { element: a }, TypeDef::Set { element: b })
+            | (TypeDef::Optional { value: a }, TypeDef::Optional { value: b })
+            | (TypeDef::Available { value: a }, TypeDef::Available { value: b }) => {
+                pending.push((*a, *b))
+            }
+            (TypeDef::Map { key: a, value: u }, TypeDef::Map { key: b, value: v }) => {
+                pending.extend([(*a, *b), (*u, *v)])
+            }
+            (TypeDef::Union { cases: a }, TypeDef::Union { cases: b }) => {
+                if !a.keys().eq(b.keys()) {
+                    return false;
+                }
+                pending.extend(a.values().copied().zip(b.values().copied()));
+            }
+            (
+                TypeDef::Signature {
+                    parameters: a,
+                    result: u,
+                },
+                TypeDef::Signature {
+                    parameters: b,
+                    result: v,
+                },
+            ) => {
+                if a.len() != b.len() {
+                    return false;
+                }
+                pending.extend(a.iter().copied().zip(b.iter().copied()));
+                pending.push((*u, *v));
+            }
+            (TypeDef::Reference { kind: a }, TypeDef::Reference { kind: b }) => {
+                use RefKind::*;
+                match (a, b) {
+                    (RowRef { row_type: u }, RowRef { row_type: v })
+                    | (Collection { row_type: u }, Collection { row_type: v })
+                    | (Output { row_type: u }, Output { row_type: v })
+                    | (Query { signature: u }, Query { signature: v })
+                    | (Verb { signature: u }, Verb { signature: v }) => pending.push((*u, *v)),
+                    (
+                        FieldRef {
+                            row_type: u,
+                            field: a,
+                        },
+                        FieldRef {
+                            row_type: v,
+                            field: b,
+                        },
+                    )
+                    | (
+                        Writable {
+                            row_type: u,
+                            field: a,
+                        },
+                        Writable {
+                            row_type: v,
+                            field: b,
+                        },
+                    ) if a == b => pending.push((*u, *v)),
+                    (
+                        PerRowRef {
+                            interface: a,
+                            owner: u,
+                        },
+                        PerRowRef {
+                            interface: b,
+                            owner: v,
+                        },
+                    ) if a == b => pending.push((*u, *v)),
+                    _ if a == b => {}
+                    _ => return false,
+                }
+            }
+            _ if x == y => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// The debug frame has names and spans but no prose field. Only explicitly
+/// public export documentation in the entry module may cross READ-5.
+pub(crate) fn descriptions(description: &mut Described, text: &str) {
+    for line in text.lines() {
+        let Some(doc) = line.trim().strip_prefix("/// @description ") else {
+            continue;
+        };
+        let Some((name, body)) = doc.split_once(' ') else {
+            continue;
+        };
+        if body.is_empty() || body.len() > 2048 {
+            continue;
+        }
+        if let Some(export) = description.exports.iter_mut().find(|e| e.name == name) {
+            export.description = Some(body.into());
+        }
+    }
 }

@@ -379,6 +379,9 @@ impl Server {
     }
 
     async fn connect_kind(&self, kind: ClientKind) -> Socket {
+        self.connect_as(kind, 1).await
+    }
+    async fn connect_as(&self, kind: ClientKind, signer: u8) -> Socket {
         let mut request = format!("ws://{}/ws", self.addr)
             .into_client_request()
             .unwrap();
@@ -399,7 +402,7 @@ impl Server {
         else {
             panic!()
         };
-        let signature = key(1)
+        let signature = key(signer)
             .try_sign(&open_bytes(&nonce, &identity, &self.addr.to_string()))
             .unwrap()
             .to_vec();
@@ -408,7 +411,7 @@ impl Server {
             understands: requires,
             requires: vec!["base".into()],
             client_nonce: [1; 16],
-            signing_key: key(1).did().to_string(),
+            signing_key: key(signer).did().to_string(),
             signature,
             chain: vec![],
             scope: None,
@@ -476,11 +479,8 @@ fn once(fields: Option<Vec<u32>>) -> ReadOptions {
 async fn t_read_1_and_6_row_sessions_follow_the_interface_and_resume() {
     let server = Server::start(plan(), 1, None).await;
     let mut s = server.connect().await;
-    let denied = exchange(&mut s, server.describe()).await;
-    assert!(matches!(
-        ServerMessage::decode(&denied),
-        Ok(ServerMessage::Refusal(_))
-    ));
+    let before = Described::decode(&exchange(&mut s, server.describe()).await).unwrap();
+    assert_eq!(before.plan_hash, server.hash);
     let request = server.request(1);
     let bytes = exchange(&mut s, request.encode_read(&Default::default()).unwrap()).await;
     let ServerMessage::First(first) = ServerMessage::decode(&bytes).unwrap() else {
@@ -561,11 +561,12 @@ async fn t_read_1_and_6_row_sessions_follow_the_interface_and_resume() {
 async fn t_read_2_missing_and_unauthorized_descriptions_have_equal_bytes() {
     let server = Server::start(plan(), 1, None).await;
     let mut unknown = server.connect().await;
+    let mut stranger = server.connect_as(ClientKind::Row, 2).await;
     let mut existing = server.connect().await;
     let mut missing = Describe::decode(&server.describe()).unwrap();
     missing.instance = [99; 32];
     let absent = exchange(&mut unknown, missing.encode().unwrap()).await;
-    let denied = exchange(&mut existing, server.describe()).await;
+    let denied = exchange(&mut stranger, server.describe()).await;
     assert_eq!(absent, denied);
     assert!(matches!(
         ServerMessage::decode(&denied),
@@ -582,10 +583,7 @@ async fn t_read_2_missing_and_unauthorized_descriptions_have_equal_bytes() {
         .send(Message::Binary(unsubscribe.encode().unwrap().into()))
         .await
         .unwrap();
-    assert!(matches!(
-        ServerMessage::decode(&exchange(&mut existing, server.describe()).await),
-        Ok(ServerMessage::Refusal(_))
-    ));
+    assert!(Described::decode(&exchange(&mut existing, server.describe()).await).is_some());
     server.stop().await;
 }
 
@@ -598,10 +596,9 @@ async fn t_read_3_one_thousand_ephemeral_reads_leave_no_subscription() {
         server.request(1).encode_read(&Default::default()).unwrap(),
     )
     .await;
-    assert!(matches!(
-        ServerMessage::decode(&first),
-        Ok(ServerMessage::First(_))
-    ));
+    let ServerMessage::First(first) = ServerMessage::decode(&first).unwrap() else {
+        panic!()
+    };
     let mut baseline = None;
     for i in 2..1002 {
         let mut desc = Described::decode(&exchange(&mut s, server.describe()).await).unwrap();
@@ -611,7 +608,7 @@ async fn t_read_3_one_thousand_ephemeral_reads_leave_no_subscription() {
         let ServerMessage::First(read) = ServerMessage::decode(&bytes).unwrap() else {
             panic!()
         };
-        assert_eq!(read.positions, Positions::default());
+        assert_eq!(read.positions, first.positions);
     }
     let window = ClientMessage::Window(WindowMessage {
         sub_id: 1001,

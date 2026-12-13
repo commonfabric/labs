@@ -2,10 +2,10 @@
 //! a branch exists and admits its inputs. A projection at a different log
 //! position must never be served as the current branch.
 
-use super::create::{Live, replace};
+use super::create::Live;
 use commonfabric_core_exec::space_instance::{AdminError, BranchView, PrincipalId, Saved};
 use commonfabric_core_ir::plan::{LineageId, PlanHash};
-use commonfabric_core_store::{binding::Error, sequencer::EventOverlay};
+use commonfabric_core_store::binding::Error;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -30,8 +30,6 @@ pub(super) struct Image {
     pub removed: Vec<[u8; 32]>,
     #[serde(default)]
     pub candidates: BTreeSet<Candidate>,
-    #[serde(default)]
-    pending: Option<Vec<Candidate>>,
 }
 
 const INVALID: Error = Error::Format("Inconsistent directory branch projection");
@@ -63,7 +61,7 @@ impl Image {
         }
         Ok(Self {
             candidates: BTreeSet::new(),
-            pending: None,
+
             position: 0,
             versions,
             removed: vec![],
@@ -75,39 +73,48 @@ impl Image {
     }
 
     pub fn load(live: &Live, branch: BranchView) -> Result<Self, AdminError> {
-        let path = live
-            .journal
-            .with_extension(format!("branch-{}", branch.branch_id));
-        let bytes = std::fs::read(path).map_err(|_| INVALID)?;
+        let (bytes, events) = live
+            .core
+            .branch_image(branch.created_by, branch.branch_id)?;
         let mut image: Self = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
-        if let Some(keys) = image.pending.take()
-            && branch.event_count == image.position + 1
-        {
-            image.candidates.extend(keys);
-            image.position += 1;
+        for (index, event) in events.iter().enumerate() {
+            match event.target.as_slice() {
+                b"cf-space/remove" => image.remove(
+                    event
+                        .arguments
+                        .first()
+                        .ok_or(INVALID)?
+                        .value
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| INVALID)?,
+                ),
+                b"CF/branch/save/1" => {
+                    let saved = commonfabric_core_exec::space_instance::rehearsal(event, index)?.0;
+                    let bundle = commonfabric_core_ir::bundle::SourceBundle::decode(
+                        &event.arguments[1].value,
+                    )
+                    .map_err(|_| INVALID)?;
+                    image.install(
+                        saved,
+                        bundle.lock.ok_or(INVALID)?,
+                        event.arguments[0].value.clone(),
+                    );
+                }
+                _ => {
+                    if let Some(arg) = event.arguments.get(1) {
+                        let keys: Vec<Candidate> =
+                            serde_json::from_slice(&arg.value).map_err(|_| INVALID)?;
+                        image.candidates.extend(keys);
+                    }
+                    image.position += 1;
+                }
+            }
         }
         if image.position != branch.event_count {
             return Err(INVALID.into());
         }
         Ok(image)
-    }
-
-    pub fn save(&self, live: &Live, id: u64) -> Result<(), AdminError> {
-        let path = live.journal.with_extension(format!("branch-{id}"));
-        replace(&path, &serde_json::to_vec(self).map_err(|_| INVALID)?).map_err(|_| INVALID)?;
-        Ok(())
-    }
-
-    /// Stages only scan candidates. The branch log determines whether the
-    /// append committed and whether each key exists, including tombstones.
-    pub fn stage(&mut self, overlay: &EventOverlay) {
-        self.pending = Some(
-            overlay
-                .upserts
-                .iter()
-                .map(|(key, row)| (row.owner, key.relation.0, row.id))
-                .collect(),
-        );
     }
 
     pub fn remove(&mut self, id: [u8; 32]) {

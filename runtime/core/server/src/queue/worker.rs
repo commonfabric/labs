@@ -1089,6 +1089,19 @@ fn open_ingress(
 pub(crate) fn journal(
     store: &Store,
 ) -> HostResult<(u64, impl FnMut(u64) -> binding::Result<()> + Send + use<>)> {
+    // Directory spaces reserve their ingress bound in SQLite. A restored
+    // directory reconciles that bound with its SERVER-48 restore record.
+    let directory = store
+        .path()
+        .file_name()
+        .is_some_and(|f| f == "space.sqlite")
+        && store
+            .path()
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .is_some_and(|f| f == "data");
+    let database = store.path().to_owned();
     let journal = sidecar(store.path(), ".ingress");
     let bound = match fs::read(&journal) {
         Ok(bytes) => u64::from_le_bytes(bytes.try_into().map_err(|_| "Invalid ingress journal")?),
@@ -1097,6 +1110,9 @@ pub(crate) fn journal(
     };
     let parent = journal.parent().expect("absolute journal path").to_owned();
     Ok((bound, move |bound: u64| -> binding::Result<()> {
+        if directory {
+            return crate::directory::restore::record_bound(&database, bound);
+        }
         let mut next = tempfile::NamedTempFile::new_in(&parent)?;
         next.write_all(&bound.to_le_bytes())?;
         next.as_file().sync_all()?;

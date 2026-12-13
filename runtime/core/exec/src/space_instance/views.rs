@@ -55,6 +55,7 @@ pub fn admits_message(
 pub struct Me {
     pub role: Role,
     pub from_own_entry: bool,
+    pub entry_id: Option<[u8; 16]>,
 }
 
 /// Public space metadata at the current generation.
@@ -71,6 +72,7 @@ pub struct Space {
 /// Origin of a transition in the member relation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChangeCause {
+    Projection,
     Genesis,
     Grant,
     Revoke,
@@ -82,7 +84,7 @@ pub enum ChangeCause {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MembershipChange {
     pub at: u64,
-    pub by: PrincipalId,
+    pub by: Option<PrincipalId>,
     pub subject: Subject,
     pub before: Option<Role>,
     pub after: Option<Role>,
@@ -96,10 +98,15 @@ impl SpaceInstance {
     /// RULING-PENDING(SPACE-16).
     pub fn me(&self, actor: PrincipalId) -> Result<Me, ReasonClass> {
         let role = self.require_role(actor)?;
-        let own = self.store.members().get(Subject::Principal(actor));
+        let me = self
+            .store
+            .members()
+            .me(actor)
+            .ok_or(ReasonClass::NotFound)?;
         Ok(Me {
             role,
-            from_own_entry: own.is_some_and(|m| m.role == role),
+            from_own_entry: me.from_own_entry,
+            entry_id: me.personal.map(|e| e.id),
         })
     }
 
@@ -140,5 +147,14 @@ impl SpaceInstance {
     pub fn changes(&self, actor: PrincipalId) -> Result<&[MembershipChange], ReasonClass> {
         self.owner(actor)?;
         Ok(&self.changes)
+    }
+}
+
+impl SpaceInstance {
+    /// Supplies a membership snapshot solely for pre-admission queue selection.
+    pub fn queue_roles(&self) -> impl Iterator<Item = (Subject, Role)> + '_ {
+        self.subjects
+            .iter()
+            .filter_map(|s| Some((*s, self.store.members().get(*s)?.role)))
     }
 }
