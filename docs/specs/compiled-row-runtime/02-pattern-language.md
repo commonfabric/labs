@@ -625,7 +625,9 @@ ends.
   `home` differs for each person, so it takes no scope type, and it is
   evaluated as a field of the user scope is. A pattern applied with the
   input bound uses the binding, which is how a test, and a pattern that
-  composes another, supply the value themselves.
+  composes another, supply the value themselves. This type is the one
+  way a wish is written. The language has no `wish` function, and a wish
+  has no query.
 - **LANG-114.** A wished input is read as an input from another space is.
   An expression that uses no guard waits or propagates, and a guard tells
   apart a value that is pending, refused, or in error (LANG-92). An offer
@@ -1026,6 +1028,7 @@ Each exclusion has a replacement in the language or outside it.
 | Two interfaces for the rows of one collection, one with the policy types and one without, or an inherited field declared again with a policy type | A relation's policy is declared once (LANG-104) | One interface that holds the policy types, and the written type of the handler's `const` where TypeScript asks for it (LANG-102) |
 | `satisfies` on a pattern's result, with a type that lists the view | The view is not an output | `pattern<Input, Output>(fn)`, which checks the result against `Output` (LANG-58) |
 | Verbs returned in a nested record, or only on one path | A pattern's exports are one record | Verbs returned as properties of the result on every path, each making its own check of who acts |
+| A wish that searches by a tag, a type, or a text, or that is written as a call | A wish names one export (DATA-92) | `Wish<T, From, Name>` on an input; a collection that the root exports, which the wisher filters |
 | A loop, a `let`, or a changed local in a pattern function | Each `const` is one derived value (LANG-116) | A function at module scope that the pattern function calls; an aggregate written inside `map` |
 | A value a view computes, bound into a handler's state | Everything a client chooses is in the event's type | An argument of the event, in the arrow form (LANG-56) |
 | A handler exported for tests or repair only | Every verb is callable by a client | Seeding through the pattern's verbs; a migration |

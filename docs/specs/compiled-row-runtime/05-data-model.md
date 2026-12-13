@@ -323,6 +323,13 @@ core reads the wish from a _root instance_.
   and where the export fails the match, the input is unavailable with a
   reason (VIEW-79). It becomes available when a commit changes that, with
   nothing done by the wisher.
+- **DATA-95.** What a root offers may be a reference to a row or an
+  instance in another space, as a home offers a profile that is kept in
+  a space of its own. A reference that a handler takes from a wished
+  input and stores is a reference like any other. Each reader reads
+  through it as that reader (XSPACE-4) and is given every field, some
+  fields, or nothing, as the policy of the space it names decides. The
+  wish gave the wisher the reference and gives no reader anything.
 - **DATA-94.** A view that reads a wish depends on the designation of the
   source's root and on the export, as it depends on any row it reads. A
   person who changes what their home offers, such as which of their
@@ -775,9 +782,14 @@ they typed.
   an empty offer, and the third's becomes available when their home gets
   a root. The same plan applied with the input bound reads the binding
   and reads no home. A wish from `space` reads the root of the instance's
-  own space, and designating another root changes what it reads. After
-  the run, neither space holds a binding row for a wish. The suite runs
-  with every space on one server and with the homes on a second server.
+  own space, and designating another root changes what it reads. One
+  home offers a reference to an instance in a third space, and a
+  handler stores that reference in a shared row. A second person whom
+  the third space lets read one field sees that field and a refusal for
+  the others, and a person it lets read nothing sees a refusal, which a
+  guard tells apart from an empty value. After the run, neither space
+  holds a binding row for a wish. The suite runs with every space on one
+  server and with the homes on a second server.
 
 ## Interfaces to other modules
 
