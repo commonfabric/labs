@@ -20,6 +20,7 @@ import {
   type Declaration,
   guarded,
   type Integrity,
+  type Observer,
   readCopies,
   type SourceRow,
 } from "./source.ts";
@@ -57,7 +58,11 @@ export interface Options extends Inventory, Server {
   key: SigningKey;
   maps?: readonly CarryMap[];
   rehearsal?: boolean;
+  topicLimit?: number;
   viewers?: readonly SigningKey[];
+  onBusy?: (ms: number) => void;
+  onDocument?: Observer;
+  onPhase?: (phase: "scan" | "commit" | "compare") => void;
   onStep?: (step: "read" | "write" | "verify") => void;
 }
 
@@ -138,6 +143,7 @@ async function write(
     Map<string, Reference & { instance: string }>
   >();
   const items: Item[] = [];
+  let selectedTopics = 0;
   rows.sort((a, b) =>
     Number(!!maps.get(a.kind)?.afterTopics) -
     Number(!!maps.get(b.kind)?.afterTopics)
@@ -159,6 +165,13 @@ async function write(
     const map = maps.get(kind);
     if (!map || !options.carry.includes(kind)) {
       item.reason = "not-listed";
+      continue;
+    }
+    if (
+      kind === "topics" && options.topicLimit !== undefined &&
+      selectedTopics++ >= options.topicLimit
+    ) {
+      item.reason = "limit";
       continue;
     }
     const config = options.spaces[file];
@@ -230,7 +243,7 @@ async function write(
     item.clientEventId = event.clientEventId;
     item.instance = target.instance;
     item.planHash = target.planHash;
-    const outcome = await submit(session, event);
+    const outcome = await submit(session, event, options.onBusy);
     if (outcome.kind !== "committed") {
       item.status = "refused";
       item.reason = "reason" in outcome ? outcome.reason.class : outcome.kind;
@@ -270,11 +283,20 @@ export async function runTransition(options: Options): Promise<Report> {
       !Number.isSafeInteger(options.createdAtMs) || options.createdAtMs < 0 ||
       !options.carry.length || kinds.size !== maps.length ||
       options.viewers?.length === 0 ||
+      (options.topicLimit !== undefined &&
+        (!options.rehearsal || !Number.isSafeInteger(options.topicLimit) ||
+          options.topicLimit < 1)) ||
       options.carry.some((kind) =>
         maps.filter((m) => m.kind === kind && m.label === "public").length !== 1
       )
     ) throw new Error("Invalid carry selection or event time");
-    const { copies, principals } = readCopies(options, paths);
+    options.onPhase?.("scan");
+    const { copies, principals } = readCopies(
+      options,
+      paths,
+      options.onDocument,
+    );
+    options.onPhase?.("commit");
     options.onStep?.("read");
     const identities = await transitionIdentities(options, principals);
     const session = await connect(options, options.key);
@@ -289,6 +311,7 @@ export async function runTransition(options: Options): Promise<Report> {
     } finally {
       await session.close();
     }
+    options.onPhase?.("compare");
     const viewers = options.viewers
       ? await compareViews(options, paths, items, identities)
       : [];

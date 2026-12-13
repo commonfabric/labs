@@ -4,7 +4,7 @@
  */
 
 import { expect } from "@std/expect";
-import { dirname, fromFileUrl, join } from "@std/path";
+import { dirname, join } from "@std/path";
 // deno-lint-ignore no-import-prefix no-external-import -- Same SQLite pin as state-inspector.
 import { Database } from "jsr:@db/sqlite@0.13.0";
 
@@ -30,6 +30,7 @@ import {
   SigningKey,
   verifyControl,
 } from "../../row-client/src/identity/mod.ts";
+import { buildServer, serveNative } from "../src/native.ts";
 import { runCli } from "../cli.ts";
 import { connect, destination, readDelivery, readView } from "../src/target.ts";
 import {
@@ -42,17 +43,6 @@ import {
   verifyTransition,
 } from "../mod.ts";
 
-const app =
-  `import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
-import { type Board, file, comment, update } from "./board.ts";
-export const Topics = pattern((state: PatternState<Board>) => ({
-  topics: state.topics.map(t=>({title:t.title,body:t.body,author:t.filed.agent,issuer:t.filed.by,number:t.number})),
-  comments: state.comments.map(c=>({topic:c.topic,text:c.text,author:c.posted.agent,issuer:c.posted.by})),
-  file: file(state),
-  comment: comment(state),
-  update: update(state),
-  [UI]: <div>{state.topicCount}</div>
-}));`;
 const binding = {
   ...vectors.bindingStatements[0],
   publicKey: vectors.seeds[0].publicKey,
@@ -62,67 +52,6 @@ const space = "01".repeat(32);
 const title = "cf://example.org/row/looks-like-a-reference";
 const topic = { title, body: "After patch", createdBy: { name: "Pat" } };
 const legacy = vectors.seeds[0].ed25519Did;
-const root = fromFileUrl(new URL("../../../", import.meta.url));
-
-/** Builds both binaries outside the checkout with the workspace lock frozen. */
-async function buildServer(dir: string) {
-  const target = Deno.env.get("CARGO_TARGET_DIR") ?? join(dir, "target");
-  const cwd = join(root, "runtime/core");
-  const result = await new Deno.Command("cargo", {
-    cwd,
-    args: [
-      "build",
-      "--locked",
-      "--target-dir",
-      target,
-      "-p",
-      "commonfabric-core-server",
-      "-p",
-      "commonfabric-core-compiler",
-    ],
-  }).output();
-  if (!result.success) throw new Error(new TextDecoder().decode(result.stderr));
-  Deno.copyFileSync(
-    join(root, "base/pattern-language/fidelity/topics/board.ts"),
-    join(dir, "board.ts"),
-  );
-  Deno.writeTextFileSync(join(dir, "main.tsx"), app);
-  const compiled = await new Deno.Command(
-    join(target, "debug/commonfabric-compiler"),
-    {
-      cwd: dir,
-      args: [
-        "--compile",
-        "main.tsx",
-        "--out-dir",
-        "app",
-        "--init-lock",
-        "app.lock",
-      ],
-    },
-  ).output();
-  if (!compiled.success) {
-    throw new Error(new TextDecoder().decode(compiled.stderr));
-  }
-  const lock = JSON.parse(Deno.readTextFileSync(join(dir, "app.lock")));
-  const inputs: number[][] = [];
-  for (const scope of ["PerSpace", "PerUser", "PerSession"]) {
-    const relation = lock.relations.active["entry#Topics/" + scope];
-    const fields: Record<string, number> = lock.fields[relation].active;
-    for (const [name, field] of Object.entries(fields)) {
-      for (const prefix of ["state", "input"]) {
-        const id = lock.exports.active[prefix + ":entry#Topics." + name];
-        if (id !== undefined) inputs.push([id, relation, field]);
-      }
-    }
-  }
-  return {
-    binary: join(target, "debug/commonfabric-row-server"),
-    plan: join(dir, "app/root.plan"),
-    inputs,
-  };
-}
-
 /** Creates a memory v2 copy, including a patch over an older value. */
 function fixture(dir: string) {
   const file = join(dir, "board.sqlite");
@@ -226,15 +155,6 @@ function fixture(dir: string) {
   return { file, catalog };
 }
 
-/** A failed startup may have already terminated the child. */
-function stop(child: Deno.ChildProcess) {
-  try {
-    child.kill("SIGTERM");
-  } catch (error) {
-    if (!(error instanceof Deno.errors.NotFound)) throw error;
-  }
-}
-
 /** Starts a fresh native store and an unrelated signed client on each run. */
 async function setup(
   build: Awaited<ReturnType<typeof buildServer>>,
@@ -293,67 +213,45 @@ async function setup(
           bootstrap: { inputs: build.inputs },
         }),
       );
-      const child = new Deno.Command(build.binary, {
-        args: ["--compile-mode", "in-process", config],
-        env: { CF_ROW_SIGNING_SEED_FILE: privateFile },
-        stderr: "piped",
-      }).spawn();
-      const ready = Promise.withResolvers<string>();
-      let log = "";
-      const output = child.stderr.pipeThrough(new TextDecoderStream()).pipeTo(
-        new WritableStream({
-          write(text) {
-            log += text;
-            const address = log.match(
-              /Compiled-row server listening on (127\.0\.0\.1:\d+)/,
-            );
-            if (address) ready.resolve("http://" + address[1]);
-          },
-          close() {
-            ready.reject(new Error(log));
-          },
-        }),
-      );
       try {
-        const url = await ready.promise;
-        const driver = await RowDriver.connect(url, key, server);
-        try {
-          const installation = {
-            plan: build.plan,
-            instance: driver.root.instanceId,
-          };
-          await exercise(
-            {
-              url,
-              source,
-              key,
-              server,
-              bindings: [binding, second],
-              carry: ["topics", "comments"],
-              createdAtMs: Date.now(),
-              rehearsal: true,
-              spaces: {
-                "board.sqlite": {
-                  legacy,
-                  space,
-                  catalog,
-                  installations: {
-                    topics: installation,
-                    comments: installation,
+        await serveNative(build.binary, config, privateFile, async (url) => {
+          const driver = await RowDriver.connect(url, key, server);
+          try {
+            const installation = {
+              plan: build.plan,
+              instance: driver.root.instanceId,
+            };
+            await exercise(
+              {
+                url,
+                source,
+                key,
+                server,
+                bindings: [binding, second],
+                carry: ["topics", "comments"],
+                createdAtMs: Date.now(),
+                rehearsal: true,
+                spaces: {
+                  "board.sqlite": {
+                    legacy,
+                    space,
+                    catalog,
+                    installations: {
+                      topics: installation,
+                      comments: installation,
+                    },
                   },
                 },
+                viewers: [owner, member, new SigningKey()],
               },
-              viewers: [owner, member, new SigningKey()],
-            },
-            driver,
-            file,
-          );
-        } finally {
-          await driver.close();
-        }
+              driver,
+              file,
+            );
+          } finally {
+            await driver.close();
+          }
+        });
       } finally {
-        stop(child);
-        await Promise.all([child.status, output]);
         expect(sha256(Deno.readFileSync(file)).toHex()).toBe(original);
         expect(Array.from(Deno.readDirSync(source), (e) => e.name)).toEqual([
           "board.sqlite",

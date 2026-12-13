@@ -1,5 +1,7 @@
 /** Ordinary signed client calls against an operator-pinned installation. */
 
+import { delay } from "@std/async";
+
 import { sha256 } from "@commonfabric/content-hash";
 import { decodeExecutablePlan } from "@commonfabric/pattern-compiler";
 import {
@@ -135,9 +137,21 @@ export function eventFor(
   };
 }
 
-/** Returns the ordinary receipt without interpreting transport loss as refusal. */
-export function submit(session: CliRowSession, event: EventMessage) {
-  return session.invoke(encodeMessage(event), event.clientEventId);
+/**
+ * Resubmits the identical event once at the server's requested admission
+ * time. Persistent backpressure remains visible in the refusal totals.
+ */
+export async function submit(
+  session: Pick<CliRowSession, "invoke">,
+  event: EventMessage,
+  onBusy?: (ms: number) => void,
+) {
+  const wire = encodeMessage(event);
+  const outcome = await session.invoke(wire, event.clientEventId);
+  if (outcome.kind !== "busy") return outcome;
+  onBusy?.(outcome.retryAfterMs);
+  await delay(outcome.retryAfterMs);
+  return await session.invoke(wire, event.clientEventId);
 }
 
 /** The native stored-value codec delivers a principal as opaque UTF-8 bytes. */
@@ -154,17 +168,31 @@ function wireType(type: StructuralType): StructuralType {
   return type;
 }
 
-/** Checks that the complete delivery belongs to the pinned projection. */
+/** Requires an exhaustive projection for field comparison. */
 export async function readDelivery(
   session: CliRowSession,
   space: string,
   target: Destination,
 ) {
+  const delivery = await readWindow(session, space, target, 65536);
+  if (delivery.hasMore) {
+    throw new Error("Incomplete or mismatched verification view");
+  }
+  return delivery;
+}
+
+/** Reads and decodes a bounded window of the pinned projection. */
+export async function readWindow(
+  session: CliRowSession,
+  space: string,
+  target: Destination,
+  count: number,
+) {
   const { instance, planHash, view } = target;
   if (view === undefined) throw new Error("Missing verification view");
   const first = await session.subscribe(space, instance, view, {
     parameters: new Uint8Array(),
-    window: { cursor: new Uint8Array(), count: 65536 },
+    window: { cursor: new Uint8Array(), count },
   });
   const description = await session.describe(space, instance);
   const wire: Described = {
@@ -176,7 +204,7 @@ export async function readDelivery(
   const delivery = decodeRows(first, first.subId, wire);
   if (
     delivery.instance !== instance || delivery.planHash !== planHash ||
-    delivery.view !== view || delivery.hasMore
+    delivery.view !== view
   ) throw new Error("Incomplete or mismatched verification view");
   return delivery;
 }

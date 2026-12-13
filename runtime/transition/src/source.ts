@@ -84,6 +84,7 @@ function digest(path: string) {
 
 /** An immutable connection cannot recover uncheckpointed transactions. */
 function checkpointed(path: string) {
+  if (path.endsWith(".sqlite.gz")) checkpointed(path.slice(0, -3));
   for (const suffix of ["-wal", "-shm", "-journal"]) {
     try {
       Deno.lstatSync(path + suffix);
@@ -144,7 +145,7 @@ export async function guarded<T>(
  * Supplies the inspector's query interface with SQLITE_OPEN_URI and
  * SQLITE_OPEN_READONLY. Immutable mode suppresses even WAL index creation.
  */
-function immutable(path: string): SpaceDb {
+export function immutable(path: string): SpaceDb {
   const db = new sqlite.Database(
     toFileUrl(path).href + "?mode=ro&immutable=1",
     {
@@ -244,16 +245,24 @@ function classify(
   row.fingerprint = result.hash;
 }
 
+/** Observes current documents while the immutable reader is open. */
+export type Observer = (
+  row: Readonly<SourceRow>,
+  read: ReturnType<typeof spaceDocumentReader>,
+) => void;
+
 /** Reconstructs the default branch, keeping history separate from current values. */
 export function snapshot(
   path: string,
   sourceSpace: string,
   catalog: readonly Declaration[],
+  observe?: Observer,
 ) {
   const space = immutable(path);
   try {
     const file = basename(path);
     const rows: SourceRow[] = [];
+    const read = spaceDocumentReader(space);
     const aclId = aclDocId(sourceSpace);
     let acl;
     for (const { id, scope, revisions } of visibleRevisionRows(space)) {
@@ -270,6 +279,10 @@ export function snapshot(
         row.reason = "incompatible";
       }
       if (id === aclId && scope === "space") acl = row.document?.value;
+      observe?.(row, read);
+      // Excluded views and histories can occupy gigabytes. Only eligible
+      // values participate in projection and field comparison.
+      if (row.reason) delete row.document;
       rows.push(row);
     }
     return { rows, acl: isACL(acl) ? acl : undefined };
@@ -279,7 +292,11 @@ export function snapshot(
 }
 
 /** Reads the explicit list of spaces and all referenced scoped principals. */
-export function readCopies(options: Options, paths: string[]) {
+export function readCopies(
+  options: Options,
+  paths: string[],
+  observe?: Observer,
+) {
   const copies = new Map<string, ReturnType<typeof snapshot>>();
   const principals = new Set<string>();
   for (const path of paths) {
@@ -289,10 +306,8 @@ export function readCopies(options: Options, paths: string[]) {
       !Object.hasOwn(options.spaces, file) || !config.legacy ||
       !/^[0-9a-f]{64}$/.test(config.space)
     ) throw new Error("Missing or invalid space inventory for " + file);
-    const copy = snapshot(path, config.legacy, config.catalog);
-    copies.set(file, copy);
-    for (const id of Object.keys(copy.acl ?? {})) principals.add(id);
-    for (const row of copy.rows) {
+    const copy = snapshot(path, config.legacy, config.catalog, (row, read) => {
+      observe?.(row, read);
       const scope = parseScope(row.scope);
       if (scope.kind === "user" && scope.principal) {
         principals.add(scope.principal);
@@ -303,7 +318,9 @@ export function readCopies(options: Options, paths: string[]) {
         const id = getAtPath(row.document?.value, field.path);
         if (typeof id === "string") principals.add(id);
       }
-    }
+    });
+    copies.set(file, copy);
+    for (const id of Object.keys(copy.acl ?? {})) principals.add(id);
   }
   if (Object.keys(options.spaces).length !== copies.size) {
     throw new Error("Incomplete source inventory");
