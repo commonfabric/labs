@@ -6,7 +6,8 @@
 mod cutover;
 mod function;
 mod labels;
-mod migration;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod succession;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -29,25 +30,15 @@ use commonfabric_core_verify::{VerifiedPlan, upgrade::*, verify_plan};
 
 use crate::{Datum, Refusal, space_instance::role};
 pub use cutover::UpgradeSpace;
-pub use migration::UpgradeEngine;
-
-/// LIFE-59 and LIFE-60. Membership is scoped to the authenticated space.
-/// Successor publication and proof are unspecified. Admission of a proven
-/// successor by a non-owner belongs solely here once that proof is defined.
-pub fn can_upgrade_plan(
-    members: &Members,
-    actor: PrincipalId,
-    _space_id: [u8; 32],
-    _lineage: LineageId,
-    _candidate: &VerifiedPlan<'_>,
-) -> bool {
-    role(members, actor, false) == Some(Role::Owner)
-}
+pub use succession::{UpgradeEngine, can_upgrade_plan};
 
 /// Trusted diagnostics. A host applies its disclosure policy before release.
 #[derive(Debug)]
 pub enum Error {
     Unauthorized,
+    MissingSource,
+    InvalidSource,
+    InvalidSignature,
     Downgrade,
     StalePlan,
     Rejected(UpgradeRejection),

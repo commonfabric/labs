@@ -11,6 +11,13 @@ pub struct Endorsement<'a> {
     pub revoked: bool,
 }
 
+impl Endorsement<'_> {
+    /// RULING-PENDING(LABEL-97). Delegation belongs to this statement alone.
+    pub(crate) fn authorizes_successor(&self, signer: [u8; 32]) -> bool {
+        signer == self.issuer || self.succession_signers.contains(&signer)
+    }
+}
+
 /// RULING-PENDING(LABEL-97). A key authenticated over one canonical
 /// succession payload. The verifier binds that payload to a recorded hop.
 #[derive(Debug, Eq, PartialEq)]
@@ -72,9 +79,9 @@ impl PlanTrust<'_> {
                 return false;
             };
             !signers.is_empty()
-                && signers.iter().all(|signer| {
-                    signer.key() == e.issuer || e.succession_signers.contains(&signer.key())
-                })
+                && signers
+                    .iter()
+                    .all(|signer| e.authorizes_successor(signer.key()))
         })
     }
 }

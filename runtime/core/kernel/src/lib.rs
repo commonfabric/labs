@@ -16,6 +16,7 @@ mod integrity;
 #[cfg(any(target_arch = "wasm32", test))]
 mod order;
 pub mod ref_writes;
+pub mod succession;
 pub mod trusted;
 
 pub use clearance::Clearance;
