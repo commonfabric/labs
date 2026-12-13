@@ -8,14 +8,14 @@ use crate::{
     protocol::{EventMessage, ReasonClass},
 };
 use commonfabric_core_abi::space::{decode_evidence, read_arguments};
-use commonfabric_core_exec::space_instance::{AdminError, PrincipalId, Replay};
+use commonfabric_core_exec::space_instance::{AdminError, MergeVerdict, PrincipalId, Replay};
 use commonfabric_core_ir::{
     identity::Id,
     plan::{InputId, LineageId},
 };
 use commonfabric_core_store::{
     instances::{Binding, Labeled, Source},
-    log::{EventOutcome, LoggedArgument, RefusalReason},
+    log::{EventOutcome, LoggedArgument},
     schema::Value,
     sequencer::{EventOverlay, QueuedEvent},
 };
@@ -182,65 +182,22 @@ impl Live {
                 let id = n()?;
                 let view = self.branch(peer, id).ok_or(ReasonClass::NotFound)?;
                 super::branch::Image::load(self, view)?;
-                let mut live = self
-                    .core
-                    .instances(actor)?
-                    .into_iter()
-                    .map(|v| v.instance_id)
-                    .collect::<std::collections::BTreeSet<_>>();
-                let mut removals = vec![];
                 let mut previous = self.previous_locks(actor)?;
-                let mut result =
-                    self.core
-                        .merge_branch(session, id, time, |input| match input {
-                            Replay::Save(save) => {
-                                super::source::replay(save, pool, peer, &mut previous)
-                            }
-                            Replay::Event(_, e)
-                                if e.target == b"cf-space/remove" && e.principal == actor.0 =>
-                            {
-                                let [arg] = e.arguments.as_slice() else {
-                                    return Err(invalid());
-                                };
-                                let instance = Id::from_bytes(
-                                    arg.value.as_slice().try_into().map_err(|_| invalid())?,
-                                );
-                                if !live.remove(&instance) {
-                                    return Err(ReasonClass::NotFound.into());
-                                }
-                                removals.push((e.ingress, instance));
-                                Ok(EventOutcome::Accepted(vec![]))
-                            }
-                            Replay::Event(store, e) => {
-                                if !e
-                                    .target
-                                    .first_chunk::<32>()
-                                    .is_some_and(|v| live.contains(&Id::from_bytes(*v)))
-                                {
-                                    return Err(ReasonClass::NotFound.into());
-                                }
-                                self.application.replay(store, peer, e, id, self.generation)
-                            }
-                        })?;
-                for (ingress, instance) in removals {
-                    if let Err(error) = self.core.remove(session, instance, time) {
-                        let AdminError::Refused(class) = error else {
-                            return Err(error);
-                        };
-                        if let Some((_, outcome)) =
-                            result.outcomes.iter_mut().find(|(n, _)| *n == ingress)
-                        {
-                            *outcome = EventOutcome::Refused(RefusalReason::class(class));
+                let result = self.core.merge_branch_event(
+                    session,
+                    id,
+                    time,
+                    Some((&m.client_event_id, self.position + 1)),
+                    |input| match input {
+                        Replay::Save(save) => {
+                            super::source::replay(save, pool, peer, &mut previous)
                         }
-                    }
-                }
-                return Ok(Value::Array(
-                    result
-                        .outcomes
-                        .into_iter()
-                        .map(|(ingress, outcome)| Some(merge_outcome(ingress, outcome)))
-                        .collect(),
-                ));
+                        Replay::Event(store, e) => {
+                            self.application.replay(store, peer, e, id, self.generation)
+                        }
+                    },
+                )?;
+                return Ok(merge_value(&result.outcomes));
             }
             (15, 1) => self.core.discard_branch(session, n()?)?,
             (16, 1 | 2) => {
@@ -260,21 +217,20 @@ impl Live {
     }
 }
 
-/// Releases the ordered verdict and public reason without exposing a
-/// handler result or the private commit bit of an undisclosed invocation.
-fn merge_outcome(ingress: u64, outcome: EventOutcome) -> Value {
-    use crate::protocol::Disposition;
-    let disposition = match outcome {
-        EventOutcome::Accepted(_) => None,
-        EventOutcome::Refused(reason) => Some(reason.disposition()),
-        EventOutcome::Invocation { receipt, .. } => Some(receipt.disposition),
-    };
-    let (status, reason) = match disposition {
-        None | Some(Disposition::Committed { .. }) => ("committed", None),
-        Some(Disposition::Refused { reason }) => ("refused", Some(reason.class())),
-        Some(Disposition::Fault) => ("refused", Some(ReasonClass::Handler)),
-        Some(Disposition::PlanChanged) => ("refused", Some(ReasonClass::Guard)),
-        Some(Disposition::Undisclosed) => ("undisclosed", None),
+pub(super) fn merge_value(outcomes: &[(u64, EventOutcome)]) -> Value {
+    Value::Array(
+        outcomes
+            .iter()
+            .map(|(ingress, outcome)| Some(merge_outcome(*ingress, outcome)))
+            .collect(),
+    )
+}
+
+fn merge_outcome(ingress: u64, outcome: &EventOutcome) -> Value {
+    let (status, reason) = match MergeVerdict::from(outcome) {
+        MergeVerdict::Committed => ("committed", None),
+        MergeVerdict::Refused(class) => ("refused", Some(class)),
+        MergeVerdict::Undisclosed => ("undisclosed", None),
     };
     let mut fields = BTreeMap::from([
         (1, Value::Bytes(ingress.to_le_bytes().to_vec())),
