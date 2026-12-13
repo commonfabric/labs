@@ -229,8 +229,9 @@ struct Plan {
 - **PLAN-18.** Every event binding in a template names a handler that is in
   the plan, a verb reference among the view's values, or a field reference
   (LANG-56), with arguments whose types match the event type of what it
-  names. A binding to a handler that is not in the plan is a compile
-  error.
+  names. A binding may state a condition, a boolean value of the view, which
+  is how a conditional event attribute is emitted. A binding to a
+  handler that is not in the plan is a compile error.
 - **PLAN-97.** A handler's entry is marked _bound_ exactly when an event
   binding of the plan's templates, a `verb.bind` instruction, or an input
   binding of a sub-plan use names the handler (PLAN-98). The mark is separate

@@ -480,8 +480,16 @@ ends.
   reference takes, or as an arrow function whose body is one call of a
   verb reference, as `() => cast({ option, color })`. The call's arguments
   are expressions over the row, the view's values, and the arrow's
-  parameter, which is the component's event. An event attribute the
-  compiler cannot bind is a compile error.
+  parameter, which is the component's event. The attribute's value may
+  also be a conditional expression each of whose branches is one of
+  these forms or `undefined`, as `canMove ? move : undefined`. Where the
+  value is `undefined`, as it also is for an optional input typed
+  `Verb<Event>` that nothing binds, the element has no binding for that
+  event and sends none. The condition is a derived value of the view. It
+  decides what the view offers and admits nothing: the handler stays
+  bound (PLAN-97), a client can send it an event, and the handler makes
+  its own check (CORE-108). An event attribute the compiler cannot bind
+  is a compile error.
 - **LANG-93.** An action on one item of a list passes the item: the
   attribute's argument is the row, as in `onCheck={toggle({ item })}`,
   which the compiler passes as a reference (DATA-10). The handler then
@@ -1227,7 +1235,10 @@ implementation plan sets out.
   message for that participant. An event a client sends to the same input
   with other state in its arguments acts on the same message. An event
   attribute bound to an arrow function that calls a verb reference sends
-  the arguments the arrow computes. A verb reference as a field of a row
+  the arguments the arrow computes. An element whose event attribute is
+  `canMove ? move : undefined` sends no event while the condition is
+  false, and an event a client sends to that handler then is admitted
+  and refused by the handler's own check. A verb reference as a field of a row
   type, as part of an event's type, and called in a derived value each
   fail to compile, as do a handler applied in a view to a value the view
   computes and one applied to a spread of a local record.
