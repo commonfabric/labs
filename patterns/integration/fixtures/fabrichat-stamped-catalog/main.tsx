@@ -229,9 +229,6 @@ export interface MainOutput {
   /** Creates a group room from the person's manager. */
   createGroup: Stream<ManagerStreamEvent>;
 
-  /** Offers a room of the person's to a member added to it. */
-  offerRoom: Stream<ManagerStreamEvent>;
-
   /** Joins a room, listing it in the person's catalog. */
   joinRoom: Stream<ManagerStreamEvent>;
 
@@ -318,7 +315,6 @@ export default pattern<MainInput, MainOutput>((
     recordOffers: recordOffers({ inbox, requests }),
     openDirect: chats.openDirect,
     createGroup: chats.createGroup,
-    offerRoom: chats.offerRoom,
     joinRoom: chats.joinRoom,
     requests: chats.requests,
     startOutcomes: chats.startOutcomes,

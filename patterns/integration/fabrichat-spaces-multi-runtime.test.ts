@@ -7,8 +7,10 @@
  * Four sessions share the harness's space, where the manager lives: the
  * starter, who creates the rooms; a member of the access-test rooms; a
  * stranger, named in none; and an invited sender with a room of their own. A
- * room's space grants its members at creation, so its member reads it with
- * nothing more to do, and the stranger's read is refused.
+ * group's space grants its starter alone at creation, and the starter then
+ * grants the member, as offering them its space does; a direct room's space
+ * grants its counterpart at creation. Either way the member reads the room,
+ * and the stranger's read is refused.
  * `fabrichat-manager.test.ts` checks the access list each room's space holds.
  *
  * No toolshed or browser required (Deno workers + in-process storage server).
@@ -122,8 +124,9 @@ describe("fabrichat spaces across runtimes", () => {
     const room = await start("createGroup", {
       requestId: "g-1",
       title: "Team",
-      members: [member.identity.did()],
+      members: [],
     });
+    await starter.grantOwner(room.space, member.identity.did());
 
     expect(room.space).not.toBe(harness.spaceDid);
     expect(await member.read(["about", "title"], { piece: room }))
@@ -136,11 +139,12 @@ describe("fabrichat spaces across runtimes", () => {
     // The link is part of every manager handler's declared reads, so a room
     // started with one already listed shows that the link reaches nothing a
     // served handler may not read.
-    await start("createGroup", {
+    const counted = await start("createGroup", {
       requestId: "g-count",
       title: "Counted",
-      members: [member.identity.did()],
+      members: [],
     });
+    await starter.grantOwner(counted.space, member.identity.did());
 
     expect(
       await starter.read([
@@ -164,11 +168,12 @@ describe("fabrichat spaces across runtimes", () => {
         "count",
       ]),
     ).toBe(0);
-    await start("createGroup", {
+    const next = await start("createGroup", {
       requestId: "g-count-next",
       title: "Counted next",
-      members: [member.identity.did()],
+      members: [],
     });
+    await starter.grantOwner(next.space, member.identity.did());
     // And raw, through the room the member has read nothing of.
     expect(
       await member.readRaw([
@@ -186,14 +191,15 @@ describe("fabrichat spaces across runtimes", () => {
     const group = await start("createGroup", {
       requestId: "g-offer",
       title: "Offered team",
-      members: [member.identity.did()],
+      members: [],
     });
+    await starter.grantOwner(group.space, member.identity.did());
     const direct = await start("openDirect", {
       requestId: "d-offer",
       counterpart: member.identity.did(),
     });
 
-    // A member admitted at creation holds OWNER, so a group room's views say
+    // A member granted the group's space holds OWNER, so a group room's views say
     // they may offer its space to someone, and a direct room's, which keeps
     // its two members, say they may not.
     await harness.settleUntil(async () =>

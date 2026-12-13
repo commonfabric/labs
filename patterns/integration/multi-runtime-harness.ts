@@ -705,6 +705,41 @@ export class MultiRuntimeSession {
   }
 
   /**
+   * Offers `space` to `principal` through the profile at `profile`, as an
+   * OWNER of `space`, by this session's identity, by the space-level offer
+   * the shell's people panel and a service's share verbs make
+   * (`offerSocialSpace()`), as an offer to the person under the key `id` and
+   * `title`, and returns the outcome, without the inbox it names.
+   */
+  async offerSpace(
+    space: string,
+    principal: string,
+    profile: { id: string; space: string; path: readonly string[] },
+    id: string,
+    title: string,
+  ): Promise<Record<string, unknown>> {
+    return await this.#client.call("offerSpace", {
+      space,
+      principal,
+      profile: {
+        id: profile.id,
+        space: profile.space,
+        path: [...profile.path],
+      },
+      id,
+      title,
+    }) as Record<string, unknown>;
+  }
+
+  /**
+   * Grants `user`, a principal's DID, OWNER of `space`, as an OWNER of it, by
+   * this session's identity, as offering someone the space does.
+   */
+  async grantOwner(space: string, user: string): Promise<void> {
+    await this.#client.call("grantOwner", { space, user });
+  }
+
+  /**
    * Removes `user`, a principal's DID or `*`, from the access list of `space`,
    * as an OWNER of it, by this session's identity.
    */

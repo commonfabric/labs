@@ -1,0 +1,1 @@
+{"date":"2026-12-12","from":{"k":"integration","s":"patterns","n":"fabrichat-manager > creates each room in a space of its own that grants its members alone"},"to":{"k":"integration","s":"patterns","n":"fabrichat-manager > creates each room in a space of its own that grants its creator, and a direct room's counterpart, alone"}}

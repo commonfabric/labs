@@ -3,11 +3,10 @@
  * `PersonalSpace` label, as a pointer can come to carry its inbox's label.
  * Ada's Home stand-in lives in her home space, and her manager's profile lives
  * in a space of its own. A start reads only as much of her profile as tells
- * it she has one, and a group's create leaves the profiles it names that are
- * her own out before reading any inbox pointer, so a group with no other
- * members, a group naming her own profile, and a direct room with someone
- * named by principal each land in a space of its own that admits no such
- * label.
+ * it she has one, so a group with no other members and a direct room with
+ * someone named by principal each land in a space of its own that admits no
+ * such label, and a group naming a profile, her own included, is refused
+ * without reading its inbox pointer.
  *
  * No toolshed or browser required (Deno workers + in-process storage server).
  */
@@ -92,7 +91,7 @@ describe("fabrichat labeled own profile across runtimes", () => {
     expect(await ada.read(["about", "kind"], { piece: room })).toBe("group");
   });
 
-  it("creates a group naming one of her own profiles", async () => {
+  it("refuses a group naming one of her own profiles", async () => {
     const profile = await ada.link(["profiles", 0]);
     await ada.send("createGroup", {
       requestId: "g-own",
@@ -101,10 +100,11 @@ describe("fabrichat labeled own profile across runtimes", () => {
       profiles: [linkTo(profile)],
     }, START_ACTION);
     await harness.settle();
-    expect(await ada.read(["requests", "g-own", "status"])).toBe("done");
-
-    const room = await ada.link(["requests", "g-own", "entry", "room"]);
-    expect(await ada.read(["about", "kind"], { piece: room })).toBe("group");
+    expect(await ada.read(["requests", "g-own"])).toMatchObject({
+      status: "refused",
+      reason:
+        "This app can't start a group this way. Update the app, then create the group and add people to it.",
+    });
   });
 
   it("creates a direct room with someone named by principal", async () => {

@@ -266,13 +266,12 @@ names the ones it needs, and they are gathered here:
   space with a random DID whose genesis document grants only its creator
   (`{ [creator]: "OWNER" }`), or the grants `inSpace(name, { grants })` names
   as well ([random space identities](../random-space-identities.md)).
-- **Delivering a notice.** A room is offered to its recipient through the share
-  inbox their profile points at when the request that creates it names their
-  profile, as a group picked from the manager's people does. A member whose
-  profile the request doesn't name, or whose profile points at no inbox, is
-  reached by nothing but a notice, and nothing delivers a notice to a principal
-  who shares no space with the sender end to end (see
-  [`FabriChatManager.md`](FabriChatManager.md#first-contact)).
+- **Delivering a notice.** A direct room is offered to its counterpart through
+  the share inbox their profile points at when the `openDirect` that creates it
+  names their profile. A counterpart whose profile the request doesn't name, or
+  whose profile points at no inbox, is reached by nothing but a notice, and
+  nothing delivers a notice to a principal who shares no space with the sender
+  end to end (see [`FabriChatManager.md`](FabriChatManager.md#first-contact)).
 - **Native reviewed acts as trusted gestures.** A client that draws natively
   issues a reviewed act through the sanctioned path
   ([host embedding](../../features/host-embedding.md#10-native-reviewed-controls),
@@ -291,11 +290,12 @@ home pattern holds a manager, and `#chatManager` resolves to it (see
 [`HOME_SPACE`](../../common/conventions/HOME_SPACE.md#chat-manager)). Home's
 **Chats** tab renders the manager: the user's rooms, each a link that opens the
 room as a page of its own, the controls that start a direct or a group chat,
-and, when the session's latest start was refused, the reason. A group's members
-can be typed as chat addresses or picked from the people the user's rooms list,
-each shown by their profile. A refusal of text that isn't a principal also shows
-the text. Where the runtime lacks a prerequisite, the patterns depart from this
-design, as below.
+and, when the session's latest start was refused, the reason. A group is
+started with its title alone, and its creator adds people to it through its
+space, as the shell's people panel does
+([`private-inbox.md`](../../features/private-inbox.md#the-shells-people-panel)).
+A refusal of text that isn't a principal also shows the text. Where the runtime
+lacks a prerequisite, the patterns depart from this design, as below.
 
 ### Access and principals
 
@@ -325,7 +325,7 @@ design, as below.
   joins the space, through the root's own `addParticipant`.
 - **Principals.** A handler learns the principal it acts for
   (`currentPrincipal()`), so the manager refuses a direct room with the user
-  themself and leaves them out of a group's other members. The manager takes
+  themself. The manager takes
   principals as typed. A room offers a direct chat with each of its members
   who has a profile, except the viewer, by naming that profile to the
   `openDirect` of the viewer's manager, found with `#chatManager`, which reads
@@ -412,20 +412,21 @@ design, as below.
   ([`private-inbox.md`](../../features/private-inbox.md#the-share-intake)),
   where their manager lists it, and then sends the room to their manager's
   `accept`, with `keepArchived`, which records a direct room in their `direct`.
-  The sender adds to the room's participants each member it offers the room to,
-  and queues a notice only for a member offered nothing. An `openDirect` that
+  The sender adds the counterpart to the room's participants when it offers
+  them the room, and queues a notice only when it offers them nothing. An
+  `openDirect` that
   names `profile` and finds a direct room with a notice for its counterpart
   still waiting offers them the room then, unless its roster lists them, in
   which case it drops the notice. Any other notice whose
   recipient has joined, the one an offer adds them for included, is dropped
   when its sender's manager next joins the room, which reads the room's roster
-  only when it holds a notice of the room. A room is offered only
-  to someone the request names by profile, when the profile points at an inbox:
-  an `openDirect` naming `profile`, a participant's chip, whose click names
-  the participant's profile, or a `createGroup` naming `profiles`, as the
-  manager's group control does for each person picked from its `people`. The
-  manager's direct start control, and the chat addresses typed into its group
-  control, name members by principal.
+  only when it holds a notice of the room. The manager offers a room only to
+  a direct room's counterpart the request names by profile, when the profile
+  points at an inbox: an `openDirect` naming `profile`, as a participant's
+  chip, whose click names the participant's profile, sends. The manager's
+  direct start control names the counterpart by principal. A group's creator
+  offers its space to people through the space itself, and the manager offers
+  a group room to no one.
   Nothing delivers a notice yet (see
   [first contact](FabriChatManager.md#first-contact)), so the manager's
   rendering shows each queued notice with a link to its room, for the room's

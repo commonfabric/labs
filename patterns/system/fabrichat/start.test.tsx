@@ -73,12 +73,12 @@ export default pattern(() => {
       },
       {
         action: manager.createGroup,
-        event: { requestId: "g-1", title: "Team", members: [BOB] },
+        event: { requestId: "g-1", title: "Team", members: [] },
       },
       // From another reviewed surface.
       {
         action: manager.createGroup,
-        event: { requestId: "g-2", title: "Team", members: [BOB] },
+        event: { requestId: "g-2", title: "Team", members: [] },
         trustedUi: sendGesture,
       },
       {
@@ -97,12 +97,12 @@ export default pattern(() => {
       },
       {
         action: manager.createGroup,
-        event: { requestId: "g-3", title: "Team", members: [BOB] },
+        event: { requestId: "g-3", title: "Team", members: [] },
         trustedUi: startGesture,
       },
       {
         assertion: assert(() =>
-          manager.rooms.length === 2 && notices.get().length === 2 &&
+          manager.rooms.length === 2 && notices.get().length === 1 &&
           statusOf(requests, "d-2") === "done" &&
           statusOf(requests, "g-3") === "done"
         ),

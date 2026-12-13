@@ -11,7 +11,9 @@
  * authorship is verified against. A room of twelve members opens thirteen
  * spaces besides its own.
  *
- * The starter is on the room's roster from its creation. Every other member
+ * The starter is on the room's roster from its creation, which admits no one
+ * else; the starter then grants each other member OWNER of its space, as
+ * offering them the space does. Every other member
  * joins the room the way the shell joins them when they open its page, by a
  * visit (`joinVisitedSpaceOf()`), which lists the room in their Home and puts
  * them on its roster; a member left with nothing to write, in a room of fewer
@@ -43,7 +45,7 @@
 import type { DID } from "@commonfabric/identity";
 import { Identity } from "@commonfabric/identity";
 import { joinVisitedSpaceOf } from "@commonfabric/piece/ops";
-import type { Cell } from "@commonfabric/runner";
+import { ACLManager, type Cell } from "@commonfabric/runner";
 import {
   markRendererTrustedEvent,
   reviewedActionProvenance,
@@ -470,8 +472,9 @@ async function profileSpaceOf(member: MemberSession): Promise<DID> {
 }
 
 /**
- * Has the starter create the room from their manager, naming every other
- * member by address, and returns the room as the starter's runtime holds it.
+ * Has the starter create the room from their manager, and grant every other
+ * member OWNER of its space, and returns the room as the starter's runtime
+ * holds it.
  */
 export async function createRoom(
   starter: MemberSession,
@@ -482,7 +485,7 @@ export async function createRoom(
   await sendTrusted(starter.controller, manager.key("createGroup"), {
     requestId,
     title: ROOM_TITLE,
-    members: others.map((identity) => identity.did()),
+    members: [],
   }, CHAT_START);
   const outcome = await starter.waits.until(
     `${memberName(starter.index)}'s creation of the room`,
@@ -496,15 +499,18 @@ export async function createRoom(
       `The starter's manager refused the room: ${outcome.reason ?? "?"}`,
     );
   }
-  // The room's space and its grants exist on the server only once the
-  // starter's runtime has sent them there, and until then the other members
-  // may not read it.
+  // The room's space exists on the server only once the starter's runtime
+  // has sent it there, and until then no grant can be written to it.
   await starter.controller.runtime.idle();
   await starter.controller.synced();
   // The entry holds a link to the room, which only a schema marking the
   // position as a cell reads as one rather than as the room's value.
-  return await manager.key("requests").key(requestId).key("entry").key("room")
-    .asSchema<Cell<unknown>>({ asCell: ["cell"] }).pull();
+  const room = await manager.key("requests").key(requestId).key("entry")
+    .key("room").asSchema<Cell<unknown>>({ asCell: ["cell"] }).pull();
+  const acl = new ACLManager(starter.controller.runtime, room.space as DID);
+  for (const identity of others) await acl.set(identity.did(), "OWNER");
+  await starter.controller.synced();
+  return room;
 }
 
 /** Starts the room in `member`'s runtime, beside their Home. */

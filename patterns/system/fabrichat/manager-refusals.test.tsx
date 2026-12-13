@@ -1,8 +1,6 @@
 /**
- * What a FabriChat manager refuses. It offers no room on request, not even a
- * group room of its user's own to another principal, and queues no notice
- * for it: a room's space is offered through the space itself. It accepts no
- * room through a container that doesn't declare it. It forgets
+ * What a FabriChat manager refuses. It accepts no room through a container
+ * that doesn't declare it. It forgets
  * nothing that is no room, and no room whose entry another client has changed
  * since the list the request came from, whether it holds the room's
  * membership or lists the room from the catalog alone; the room stays listed.
@@ -45,9 +43,6 @@ type TestProfile = AddIntegrity<
 
 const startGesture = { surface: CHAT_START_SURFACE, action: CHAT_START_ACTION };
 
-// A stand-in for another principal, a base58btc key as a principal's is.
-const BOB = "did:key:z6MkBob";
-
 /** The catalog's entry for the space `room` lives in. */
 const entryOf = (
   catalog: Cell<SharedSpaceCatalogStorage>,
@@ -69,7 +64,6 @@ const reasonOf = (
 export default pattern(() => {
   const profile = Writable.of<TestProfile>({ name: "Tester" });
   const requests = Writable.of<Record<string, ChatRequestOutcome>>({});
-  const notices = Writable.of<ChatManagerNotice[]>([]);
   const catalog = Writable.of<SharedSpaceCatalogStorage>({
     entries: {},
     offers: {},
@@ -80,7 +74,7 @@ export default pattern(() => {
     sharedSpaceCatalog: catalog,
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),
     requests,
-    outgoingNotices: notices,
+    outgoingNotices: Writable.of<ChatManagerNotice[]>([]),
   });
   // Another manager of this user's, whose room the first lists from the
   // catalog alone, as one listed before memberships were recorded is.
@@ -105,14 +99,6 @@ export default pattern(() => {
       requests.key("g-1").key("entry").key("room").resolveAsCell(),
     )
   );
-  const action_offer_to_member = action(() =>
-    manager.offerRoom.send({
-      requestId: "o-member",
-      room: held.key("room").resolveAsCell(),
-      member: BOB,
-    })
-  );
-
   // An accept naming the room through a container that doesn't declare it.
   const action_accept_through_bare_container = action(() =>
     manager.accept.send({
@@ -180,14 +166,6 @@ export default pattern(() => {
       },
       { assertion: assert(() => reasonOf(requests, "g-1") === "done") },
       { action: action_hold },
-      { action: action_offer_to_member },
-      {
-        assertion: assert(() =>
-          reasonOf(requests, "o-member") ===
-            "A room is offered through its space's people." &&
-          (notices.get() ?? []).length === 0
-        ),
-      },
       { action: action_accept_through_bare_container },
       { action: action_forget_message_list_through_container },
       { action: action_leave_change_unfinished },

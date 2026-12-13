@@ -5,10 +5,10 @@
  * space, and a reader that space refuses can't read whose own the profile is,
  * so two members of a room derive the members' profiles differently. Two
  * sessions share the harness's space, where the manager lives: the starter,
- * who creates a group room, and a member, named in it, who joins it under a
- * profile in a space that admits the member alone. Each user reads the
- * members from an instance of their own, and once every runtime has caught up,
- * none of them commits anything more.
+ * who creates a group room and grants the member its space, and the member,
+ * who joins it under a profile in a space that admits the member alone. Each
+ * user reads the members from an instance of their own, and once every
+ * runtime has caught up, none of them commits anything more.
  *
  * Kept apart from `fabrichat-spaces-multi-runtime.test.ts`, whose test
  * selection record names that file's whole `describe()`, so that a lane
@@ -84,7 +84,7 @@ describe("fabrichat room members across runtimes", () => {
     await starter.send("createGroup", {
       requestId: "g-members",
       title: "Team",
-      members: [member.identity.did()],
+      members: [],
     }, START_ACTION);
     await harness.settle();
     expect(await starter.read(["requests", "g-members", "status"]))
@@ -95,6 +95,7 @@ describe("fabrichat room members across runtimes", () => {
       "entry",
       "room",
     ]);
+    await starter.grantOwner(room.space, member.identity.did());
     // Under server execution the starter's join is an event the served start
     // emits, which commits in a later wave than the start's own, so the wait
     // is for the room to list anyone.
