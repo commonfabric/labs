@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use commonfabric_core_ir::plan::SiteId;
+use commonfabric_core_ir::plan::{LineageId, RelationId, SiteId};
+use commonfabric_core_verify::upgrade::{LockScope, LockSnapshot};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::{Digest, Sha256};
 
@@ -229,6 +230,55 @@ impl PlanLock {
         Ok(SiteId(
             Sha256::digest(serde_json::to_vec(&("CRPL site v1", &self.lineage, id))?).into(),
         ))
+    }
+
+    /// Checks a repository or save baseline, including reservations no
+    /// longer visible in the source (LIFE-2, LIFE-56).
+    pub fn check_extends(&self, base: &PlanLock) -> Result<(), LockError> {
+        self.upgrade_snapshot()?
+            .check_extends(&base.upgrade_snapshot()?)
+            .map_err(|_| LockError::Invalid("lock does not extend the baseline".into()))
+    }
+
+    /// Projects the validated bundle lock into the verifier's native input.
+    pub fn upgrade_snapshot(&self) -> Result<LockSnapshot<'_>, LockError> {
+        self.clone().normalize()?;
+        let mut lineage = [0; 32];
+        for (index, byte) in lineage.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&self.lineage[2 * index..2 * index + 2], 16)
+                .map_err(|_| LockError::Invalid("invalid lineage".into()))?;
+        }
+        let scopes = [
+            (LockScope::Relation, &self.relations),
+            (LockScope::Site, &self.derived_sites),
+            (LockScope::Handler, &self.handlers),
+            (LockScope::View, &self.views),
+            (LockScope::Template, &self.templates),
+            (LockScope::Export, &self.exports),
+            (LockScope::Policy, &self.policies),
+        ];
+        let fields = self
+            .fields
+            .iter()
+            .map(|(&id, namespace)| (LockScope::Fields(RelationId(id)), namespace));
+        let entries = scopes
+            .into_iter()
+            .chain(fields)
+            .flat_map(|(scope, namespace)| {
+                namespace
+                    .active
+                    .iter()
+                    .map(move |(name, &id)| (id, scope, Some(name.as_str())))
+                    .chain(namespace.retired.iter().map(move |&id| (id, scope, None)))
+            });
+        let sites = self
+            .derived_sites
+            .active
+            .iter()
+            .map(|(name, &id)| Ok((id, self.site_id(name)?)))
+            .collect::<Result<_, LockError>>()?;
+        LockSnapshot::new(LineageId(lineage), entries, sites)
+            .map_err(|_| LockError::Invalid("invalid lock reservations".into()))
     }
 
     pub(crate) fn normalize(&mut self) -> Result<BTreeSet<u32>, LockError> {
