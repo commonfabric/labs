@@ -1,20 +1,8 @@
 /** Client steps for joining, leaving and offering a space across two commits. */
 
-import { createHasher } from "@commonfabric/content-hash";
+import { deriveProtocolEventId } from "./steps.ts";
 
-/** Derives a stable client event ID across devices and protocol retries. */
-export function deriveProtocolEventId(
-  subjectId: Uint8Array,
-  step: string,
-): Uint8Array {
-  const encoder = new TextEncoder();
-  const hash = createHasher();
-  // The length keeps the boundary unambiguous even for variable-size IDs.
-  hash.update(encoder.encode(`commonfabric/home/v1\0${subjectId.length}\0`));
-  hash.update(subjectId);
-  hash.update(encoder.encode(step));
-  return hash.digest();
-}
+export { deriveProtocolEventId };
 
 /** A user-approved join. Only redemption receives the optional secret. */
 export interface JoinRequest {
@@ -101,16 +89,29 @@ export interface LeaveClient {
   removeSpace(eventId: Uint8Array, row: { spaceId: string }): Promise<void>;
 }
 
-/** Repeats both steps so an interrupted leave finishes the Home cleanup. */
+/**
+ * Repeats both steps with the position that established this membership.
+ * Retain the original position across retries, including after removal.
+ */
 export async function runLeaveProtocol(
   client: LeaveClient,
   spaceId: Uint8Array,
+  membershipPosition: bigint,
 ): Promise<void> {
   const space = identifier(spaceId, 32);
-  await client.leave(space.slice(), deriveProtocolEventId(space, "leave"));
-  await client.removeSpace(deriveProtocolEventId(space, "remove-home-space"), {
-    spaceId: space.toHex(),
-  });
+  if (membershipPosition <= 0n || membershipPosition > 0xffff_ffff_ffff_ffffn) {
+    throw new RangeError("Invalid membership position.");
+  }
+  const membership = new Uint8Array(40);
+  membership.set(space);
+  new DataView(membership.buffer).setBigUint64(32, membershipPosition, true);
+  await client.leave(space.slice(), deriveProtocolEventId(membership, "leave"));
+  await client.removeSpace(
+    deriveProtocolEventId(membership, "remove-home-space"),
+    {
+      spaceId: space.toHex(),
+    },
+  );
 }
 
 /** Terms shown to the owner for a single-use addressed invitation. */

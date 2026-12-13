@@ -292,6 +292,11 @@ static int Open(sqlite3_vfs *wrapper, const char *path, sqlite3_file *file, int 
 }
 
 int cf_store_install_probe(void) {
+    // VFS lookup initializes SQLite. Disable process-wide allocation counters
+    // first so independent spaces avoid a shared mutex on every allocation.
+    // If another user initialized SQLite, keep its configuration.
+    int rc = sqlite3_config(SQLITE_CONFIG_MEMSTATUS, 0);
+    if (rc != SQLITE_OK && rc != SQLITE_MISUSE) return rc;
 #ifdef __APPLE__
     if (sqlite3_libversion_number() != SQLITE_VERSION_NUMBER) return SQLITE_ERROR;
     original_vfs = sqlite3_vfs_find("unix");
