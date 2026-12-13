@@ -1,6 +1,7 @@
 //! Executes directory instances at the space writer's durable prefix. Only
 //! checked projections and durable receipts cross the socket boundary.
 
+mod demand;
 mod event;
 mod read;
 
@@ -37,6 +38,7 @@ pub(super) struct Worker {
     identity: SpaceIdentity,
     admission: ReadAdmission,
     public: u32,
+    pub effects: std::sync::Arc<crate::connectors::Registry>,
     pub receipts: Receipts,
     pub pending: bool,
 }
@@ -57,6 +59,7 @@ impl Worker {
             identity: store.space_identity()?,
             receipts,
             pending: false,
+            effects: Default::default(),
             admission: admission(store)?,
             public,
         })
@@ -82,16 +85,37 @@ fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u8; 32] {
     }
 }
 
+/// During merge the sequencer owns the main writer. Only branch reads
+/// need the space journal in addition to the current committed snapshot.
+struct Execution<'a> {
+    core: Option<&'a commonfabric_core_exec::space_instance::SpaceInstance>,
+    reader: &'a std::cell::RefCell<commonfabric_core_store::binding::Reader>,
+    application: &'a Worker,
+    generation: u64,
+}
+
 impl Live {
+    fn execution(&self) -> Execution<'_> {
+        Execution {
+            core: Some(&self.core),
+            reader: &self.reader,
+            application: &self.application,
+            generation: self.generation,
+        }
+    }
+
     fn projection(
         &self,
         peer: &Peer,
         instance: [u8; 32],
         installed: &InstancePlan,
     ) -> Option<Projection> {
-        self.project_for(peer.session.principal, Some(peer), instance, installed)
+        self.execution()
+            .project_for(peer.session.principal, Some(peer), instance, installed)
     }
+}
 
+impl Execution<'_> {
     fn project_for(
         &self,
         actor: commonfabric_core_store::events::PrincipalId,
@@ -172,14 +196,14 @@ impl Live {
             }));
             let clearance = crate::describe::clearance(actor, &store);
             for (key, row) in self
-                .core
+                .core?
                 .branch_rows(actor, view.branch_id, &clearance, keys)
                 .ok()?
             {
                 collect(key, row);
             }
             let bindings = self
-                .core
+                .core?
                 .bindings_at(actor, Id::from_bytes(instance), view.base_batch)
                 .ok()?;
             let position = view.event_count as u64;
@@ -292,15 +316,22 @@ fn bind_inputs(
     public: &commonfabric_core_kernel::TimedLabel,
 ) -> Option<()> {
     let plan = &installed.plan;
+    // Configured plans can expose parameter-only views without a source
+    // lock. Leave their singleton inputs unresolved until a use needs them.
     if bindings.is_empty()
-        && !plan.inputs.values().any(|i| {
-            matches!(
-                plan.types[i.ty.0 as usize],
-                TypeDef::Reference {
-                    kind: RefKind::Writable { .. }
-                }
-            )
-        })
+        && ((installed.lock.is_none()
+            && plan
+                .rules
+                .values()
+                .any(|r| matches!(r.trigger, RuleTrigger::Demand { .. })))
+            || !plan.inputs.values().any(|i| {
+                matches!(
+                    plan.types[i.ty.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::Writable { .. }
+                    }
+                )
+            }))
     {
         return Some(());
     }

@@ -19,7 +19,10 @@ use commonfabric_core_ir::{identity::Id, plan::ViewId};
 use std::collections::BTreeMap;
 
 pub(crate) struct Read {
-    delivery: Delivery,
+    delivery: Option<Delivery>,
+    instance: [u8; 32],
+    hash: commonfabric_core_ir::plan::PlanHash,
+    pub(super) slot: ViewId,
     recipient: Recipient,
     pub positions: Positions,
 }
@@ -31,8 +34,23 @@ impl Read {
         request: &mut SubscribeMessage,
         options: &ReadOptions,
     ) -> Option<Self> {
-        let delivery = Delivery::new(plan.hash, &plan.plan, request, options)?;
+        let delivery = Delivery::new(plan.hash, &plan.plan, request, options);
+        // A compiler-generated demand view has no interface export. Only
+        // the verified request tuple is eligible for this subscription.
+        let instance = request.instance.as_slice().try_into().ok()?;
+        let slot = ViewId(request.view);
+        if delivery.is_none()
+            && (options.once
+                || options.projection.is_some()
+                || plan.branch.is_some()
+                || crate::describe::view(&plan.plan, request.view).is_some())
+        {
+            return None;
+        }
         Some(Self {
+            instance,
+            hash: plan.hash,
+            slot,
             delivery,
             recipient: Recipient::new(BrowserSession {
                 principal: did(&peer.session.principal.0),
@@ -43,15 +61,15 @@ impl Read {
     }
 
     pub fn instance(&self) -> [u8; 32] {
-        self.delivery.instance
+        self.instance
     }
 
     pub fn current(&self, live: &Live, peer: &Peer, branch: Option<u64>) -> Option<InstancePlan> {
         if !peer.access(live)?.can_read() {
             return None;
         }
-        live.instance_plan(peer, self.delivery.instance, branch)
-            .filter(|p| p.hash == self.delivery.hash)
+        live.instance_plan(peer, self.instance, branch)
+            .filter(|p| p.hash == self.hash)
     }
 
     pub fn release(
@@ -64,6 +82,9 @@ impl Read {
         delta: bool,
     ) -> Option<Vec<u8>> {
         let installed = self.current(live, peer, demand.branch)?;
+        if self.delivery.is_none() {
+            self.sponsor(live, &installed, crate::lifecycle::now() as i64)?;
+        }
         let verified = commonfabric_core_verify::verify_plan(&installed.plan).ok()?;
         let Projection {
             mut policy,
@@ -72,7 +93,7 @@ impl Read {
             mut labels,
             mut positions,
             ..
-        } = live.projection(peer, self.delivery.instance, &installed)?;
+        } = live.projection(peer, self.instance, &installed)?;
         let (caller, display) = policy.session(&session, 0, &labels).ok()?;
         let query_bindings = BTreeMap::new();
         let authority = BTreeMap::new();
@@ -89,7 +110,7 @@ impl Read {
             .iter()
             .map(|v| constant_datum(v, &labels.public()))
             .collect::<Vec<_>>();
-        let view = ViewId(self.delivery.slot);
+        let view = self.slot;
         let mut output = eval
             .read_view(
                 view,
@@ -137,7 +158,6 @@ impl Read {
             policy: &policy,
         };
         let (mut bytes, next) = if delta {
-            self.delivery.count = *count;
             let edits = views::diff(self.recipient.views(sub)?, &image);
             let frame = client::Frame {
                 sequence: 1,
@@ -176,7 +196,7 @@ impl Read {
                 subscription: client::BrowserSubscription {
                     id: sub,
                     space: live.core.space_id().to_vec(),
-                    instance: self.delivery.instance.to_vec(),
+                    instance: self.instance.to_vec(),
                     plan: installed.hash,
                     view,
                     params,
@@ -197,8 +217,27 @@ impl Read {
             next.admit(&checked).ok()?;
             (f.rows, next)
         };
-        self.delivery
-            .release(sub, &mut positions, &mut bytes, delta, tables)?;
+        if let Some(delivery) = &mut self.delivery {
+            if delta {
+                delivery.count = *count;
+            }
+            delivery.release(sub, &mut positions, &mut bytes, delta, tables)?;
+        } else {
+            let (projected, more) = commonfabric_core_abi::describe::project_rows(
+                &bytes,
+                delta,
+                view.0,
+                &[0, 1, 2].into(),
+                *count,
+            )?;
+            bytes = projected;
+            positions.user = None;
+            tables.identifiers.extend(sub.to_le_bytes());
+            tables.identifiers.extend(self.instance);
+            tables.identifiers.extend(self.hash.0);
+            tables.identifiers.extend(view.0.to_le_bytes());
+            tables.identifiers.push(more.into());
+        }
         self.positions = positions;
         self.recipient = next;
         Some(bytes)

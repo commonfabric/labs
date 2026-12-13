@@ -32,8 +32,6 @@ pub(super) struct Image {
     pub candidates: BTreeSet<Candidate>,
     #[serde(default)]
     pending: Option<Vec<Candidate>>,
-    #[serde(default)]
-    pub has_application_events: bool,
 }
 
 const INVALID: Error = Error::Format("Inconsistent directory branch projection");
@@ -66,7 +64,6 @@ impl Image {
         Ok(Self {
             candidates: BTreeSet::new(),
             pending: None,
-            has_application_events: false,
             position: 0,
             versions,
             removed: vec![],
@@ -87,7 +84,6 @@ impl Image {
             && branch.event_count == image.position + 1
         {
             image.candidates.extend(keys);
-            image.has_application_events = true;
             image.position += 1;
         }
         if image.position != branch.event_count {
