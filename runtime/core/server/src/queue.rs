@@ -26,8 +26,8 @@ use tokio::sync::{Semaphore, mpsc};
 use crate::{
     HostResult,
     protocol::{
-        ClientMessage, EventMessage, Identifier, MAX_FRAME_BYTES, Outcome, Refusal, RefusalMessage,
-        ServerMessage,
+        ClientMessage, EventMessage, Identifier, MAX_FRAME_BYTES, MAX_IDENTIFIER_BYTES, Outcome,
+        Refusal, RefusalMessage, ServerMessage,
     },
     session::{ActingSession, Outbound, Session, SessionId},
     source::{PatternCommand, SaveError},
@@ -147,7 +147,7 @@ impl Drop for Space {
 
 impl SpaceConfig {
     pub(crate) fn queue(&self, pooled: bool) -> HostResult<Arc<Queue>> {
-        if self.id.is_empty() || self.id.len() > 4096 {
+        if self.id.is_empty() || self.id.len() > MAX_IDENTIFIER_BYTES {
             return Err("Invalid space identifier".into());
         }
         self.limits.validate()?;

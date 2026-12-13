@@ -1129,7 +1129,10 @@ impl super::Succession {
     }
 
     /// Signs with the host's key for `signer`.
-    pub fn sign(self, sign: impl FnOnce(&[u8]) -> [u8; 64]) -> Result<super::SuccessionStatement> {
+    pub fn sign(
+        self,
+        sign: impl FnOnce(&[u8]) -> super::SuccessionSignature,
+    ) -> Result<super::SuccessionStatement> {
         let signature = sign(&self.signing_bytes()?);
         Ok(super::SuccessionStatement {
             claim: self,

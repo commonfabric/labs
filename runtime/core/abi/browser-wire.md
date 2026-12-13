@@ -10,7 +10,7 @@ envelope.
 Unsigned integers, signed 64-bit integers, and binary64 use little-endian bytes.
 A blob is a u32 byte length followed by its bytes. Text is a u32 count of UTF-16
 code units followed by those little-endian code units. An identifier is a blob
-of one to 4,096 bytes. A list has a u32 element count followed by its elements.
+of one to 65,536 bytes. A list has a u32 element count followed by its elements.
 An optional field has a flag byte and its value if the flag is one. Plan hashes
 and row identities are 32 raw bytes unless specified as blobs. Text is limited
 to 32,768 code units and lists to 65,536 elements. The value and instance codecs
@@ -177,7 +177,7 @@ and a list of u32 policy and integrity floor blob pairs. An access blob is a
 list of principal facts, a list of display facts, then a list of required
 integrity patterns. A floor is a list of patterns. A label is a list of clauses
 (each a list of atoms), then a list of integrity witnesses. Each evidence blob
-is limited to 4,096 bytes and consumes its entire payload.
+is limited to 65,536 bytes and consumes its entire payload.
 
 [The binary evidence codec](src/browser/evidence.rs) fixes field order and
 variant tags. Atom tags 0 through 5 are user text, service text, display user

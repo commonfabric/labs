@@ -43,6 +43,7 @@ serde_bytes = "0.11"
 cc = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+commonfabric-core-identity = { path = "../identity" }
 libc = "0.2"
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 tempfile = "3"

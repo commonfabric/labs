@@ -827,12 +827,15 @@ record! {
     }
 }
 
+/// ML-DSA-65 public key and signature on the portable succession wire.
+pub type SuccessionSignature = [u8; 5_261];
+
 record! {
     /// RULING-PENDING(LABEL-97). The signature covers the canonical claim
     /// including its domain. Decoding alone establishes no trust.
     SuccessionStatement {
         claim: Succession,
-        signature: [u8; 64],
+        signature: SuccessionSignature,
     }
 }
 

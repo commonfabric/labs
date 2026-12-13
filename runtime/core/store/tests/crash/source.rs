@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, fs, path::Path};
 
+use commonfabric_core_identity::{SigningKey, sign_as_principal_deterministic};
 use commonfabric_core_ir::bundle::{SourceBundle, SourceManifest};
 use commonfabric_core_ir::plan::{
     ExecutablePlan, LineageId, PlanHash, Succession, SuccessionStatement, encode_executable,
@@ -679,15 +680,16 @@ fn succession_is_ordered_by_install_and_adds_no_cold_wake_reads() {
         (hash(&next), source.bundle_hash)
     });
     assert_eq!(store.succession_history(lineage).unwrap(), versions);
+    let key = SigningKey::from_seed(&[7; 32]);
     let statement = |from: usize, to: usize| {
         Succession {
             lineage,
             predecessor_plan_hash: versions[from].0,
             successor_plan_hash: versions[to].0,
             bundle_hash: (versions[from].1 == versions[to].1).then_some(versions[from].1),
-            signer: [7; 32],
+            signer: key.did().digest(),
         }
-        .sign(|_| [to as u8; 64])
+        .sign(|bytes| sign_as_principal_deterministic(&key, bytes))
         .unwrap()
     };
     let links = [statement(0, 1), statement(1, 2)];
@@ -748,16 +750,16 @@ fn statements(versions: &[(ExecutablePlan, SourceBundleRecord); 4]) -> [Successi
     std::array::from_fn(|index| {
         let (prior, before) = &versions[index];
         let (next, after) = &versions[index + 1];
+        let key = SigningKey::from_seed(&[index as u8; 32]);
         Succession {
             lineage: prior.header.lineage,
             predecessor_plan_hash: hash(prior),
             successor_plan_hash: hash(next),
             bundle_hash: (before.bundle_hash == after.bundle_hash).then_some(before.bundle_hash),
-            signer: [index as u8; 32],
+            signer: key.did().digest(),
         }
-        // The host authenticates signatures. Bind the fixture bytes to the
-        // whole claim so a misplaced signature changes the expected record.
-        .sign(|bytes| sha2::Sha512::digest(bytes).into())
+        // The child and the recovery check must produce byte-identical proofs.
+        .sign(|bytes| sign_as_principal_deterministic(&key, bytes))
         .unwrap()
     })
 }

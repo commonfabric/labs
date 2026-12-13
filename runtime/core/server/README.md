@@ -16,9 +16,9 @@ cargo run -p commonfabric-core-server -- path/to/server.json
 | `listen`     | Socket address. Defaults to `127.0.0.1:8090`. Terminate TLS at the proxy in a remote deployment.                                                                                |
 | `database`   | SQLite path for the space. Put it outside the public asset directory. Keep the adjacent `.ingress` journal with the database.                                                   |
 | `static_dir` | Public directory containing `index.html`, the row-client bundle, and any assets it loads, including WebAssembly. The browser entry point chooses its space, instance, and view. |
-| `space`      | Space identifier in lowercase hex.                                                                                                                                              |
-| `server`     | Canonical Ed25519 `did:key` the client expects to reach. An ephemeral server identity is available when development signing is enabled.                                         |
-| `principals` | Array of authorized Ed25519 `did:key` values. Defaults to an empty array. Supply at least one principal for a remote deployment.                                                |
+| `space`      | Canonical ML-DSA-65 space DID or its 32-byte digest in lowercase hex.                                                                                                           |
+| `server`     | Canonical ML-DSA-65 `did:peer:3z…` the client expects to reach. An ephemeral server identity is available when development signing is enabled.                                  |
+| `principals` | Array of authorized ML-DSA-65 `did:peer:3z…` identifiers. Defaults to an empty array. Supply at least one principal for a remote deployment.                                    |
 | `plans`      | Array of compiled plan paths. Include the named imports of each plan. Defaults to an empty array.                                                                               |
 | `limits`     | Optional overrides for [`Limits`](src/queue.rs).                                                                                                                                |
 
@@ -65,12 +65,13 @@ reads occurrences and their projected fields at the parent query's snapshot.
 For pooled service, supply `plans_dir` and a `spaces` array in place of the
 single database, space and plan paths. Each registration gives a `space_id`,
 `sqlite_path`, root `plan_hash` and optional `libraries` array of provider
-hashes. Use lowercase hex and store each plan as `<hash>.plan`. If the root file
-is absent, the server reads the native compiler's `manifest.json` in
-`plans_dir`. The manifest root must match `plan_hash`. Its plan filenames must
-be local to that directory. The catalog follows hash imports recursively. A
-registration can also specify a `deadline` with `rule_id`, `installer` and
-`due_ms` for the initial scheduled wake.
+hashes. Use the same space ID format as for `space`. Use lowercase hex for plan
+hashes and store each plan as `<hash>.plan`. If the root file is absent, the
+server reads the native compiler's `manifest.json` in `plans_dir`. The manifest
+root must match `plan_hash`. Its plan filenames must be local to that directory.
+The catalog follows hash imports recursively. A registration can also specify a
+`deadline` with `rule_id`, `installer` and `due_ms` for the initial scheduled
+wake.
 
 Keep the adjacent `.directory` and `.ingress` files with each database. The
 directory records the path, space ID, generation, open mark and current
@@ -94,15 +95,17 @@ directory and plan files as public.
 
 Open `/ws` with the `cf-row-v1` subprotocol. The server's first WebSocket
 message is a JSON text frame with `server` and `nonce`. Check `server` against
-the expected Ed25519 DID. Sign the concatenation of the ASCII domain
-`commonfabric-row-session/v1` followed by a NUL byte, the server's 32-byte
-Ed25519 public key, and the 32-byte nonce decoded from hex.
+the expected ML-DSA-65 DID. Sign the concatenation of the ASCII domain
+`commonfabric-row-session/v1` followed by a NUL byte, the server's 32-byte DID
+digest, and the 32-byte nonce decoded from hex. Use the signer's full canonical
+DID as the ML-DSA-65 context.
 
-Send the following proof in a text frame on that WebSocket. Use the signer's
-`did:key` suffix beginning with `z` as the key token.
+Send the proof in a text frame on that WebSocket. Include the full signer DID
+and the lowercase hex encoding of the 1,952-byte public key followed by the
+3,309-byte signature.
 
 ```text
-cf-auth.<nonce hex>.<signer key token>.<signature hex>
+cf-auth.<nonce hex>.<signer DID>.<principal proof hex>
 ```
 
 Send binary application messages after the proof. The server verifies the proof
@@ -116,7 +119,7 @@ identify the phase, step, plan hash prefix, view when known, and error category.
 Row values and event arguments stay out of these diagnostics.
 
 For local tabs, pass `--dev-principals COUNT` before the configuration file. The
-server generates that many ephemeral Ed25519 keypairs and requires a loopback
+server generates that many ephemeral ML-DSA-65 keypairs and requires a loopback
 listen address. After receiving the WebSocket challenge, each tab can send it as
 the JSON body of a same-origin `POST /auth/dev/{index}`, with an index starting
 at zero. Send the returned `proof` over the same WebSocket for signature

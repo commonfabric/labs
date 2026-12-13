@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use commonfabric_core_exec::client::{
-    BrowserPolicy, ConfirmedRow, First, Frame, Outcome, PlanBytes, RowEdit,
+    BrowserPolicy, ConfirmedRow, First, Frame, MAX_IDENTIFIER_BYTES, Outcome, PlanBytes, RowEdit,
 };
 use commonfabric_core_ir::plan::Literal;
 use commonfabric_core_kernel::{Label, LabelDictionary};
@@ -21,7 +21,7 @@ fn count(write: &mut Writer, count: usize) -> Result<()> {
 }
 
 pub(super) fn identifier(write: &mut Writer, value: &[u8]) -> Result<()> {
-    if value.is_empty() || value.len() > 4096 {
+    if value.is_empty() || value.len() > MAX_IDENTIFIER_BYTES {
         return Err(Error::Arguments);
     }
     blob_out(write, value)

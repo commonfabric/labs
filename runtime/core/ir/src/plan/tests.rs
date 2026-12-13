@@ -1551,10 +1551,10 @@ fn t_life_15_succession_frames_pin_the_signed_bytes_for_both_bundle_cases() {
         let statement = succession(bundle)
             .sign(|message| {
                 assert_eq!(message, expected);
-                [6; 64]
+                [6; 5_261]
             })
             .unwrap();
-        expected.extend([6; 64]);
+        expected.extend([6; 5_261]);
         assert_eq!(statement.encode().unwrap(), expected);
         assert_eq!(SuccessionStatement::decode(&expected).unwrap(), statement);
     }
@@ -1563,7 +1563,7 @@ fn t_life_15_succession_frames_pin_the_signed_bytes_for_both_bundle_cases() {
 #[test]
 fn t_life_15_succession_rejects_noncanonical_frames() {
     let mut frame = succession(None)
-        .sign(|_| [0; 64])
+        .sign(|_| [0; 5_261])
         .unwrap()
         .encode()
         .unwrap();

@@ -3,7 +3,12 @@
 import { describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
 
-import { type Bytes, FrameWriter, MAX_FRAME_BYTES } from "./binary.ts";
+import {
+  type Bytes,
+  FrameReader,
+  FrameWriter,
+  MAX_FRAME_BYTES,
+} from "./binary.ts";
 import {
   decodeClientMessage,
   decodeMessage,
@@ -34,6 +39,24 @@ function withFields(frame: Bytes, count: number, fields: number[]): Bytes {
 }
 
 describe("codec", () => {
+  it("round-trips identifiers through the four-delegation open byte limit", () => {
+    for (const length of [5_261, 65_536]) {
+      const writer = new FrameWriter();
+      const id = "ab".repeat(length);
+      writer.identifier(id);
+      expect(new FrameReader(writer.finish()).identifier()).toBe(id);
+    }
+    const oversized = new Uint8Array(65_537);
+    const writer = new FrameWriter();
+    expect(() => writer.identifier(oversized.toHex())).toThrow(
+      "Invalid hex identifier",
+    );
+    writer.blob(oversized);
+    expect(() => new FrameReader(writer.finish()).identifier()).toThrow(
+      "Invalid identifier length",
+    );
+  });
+
   describe("T-CONN-1", () => {
     it("round-trips every Rust kind and skips unknown tagged fields", () => {
       const kinds = {
