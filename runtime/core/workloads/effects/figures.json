@@ -1,0 +1,102 @@
+{
+  "dialog": {
+    "author_only": "refused",
+    "confirmed": "authored",
+    "model_write": "accepted",
+    "private_prompt": "refused",
+    "proposal": {
+      "chunks_delivered": 0,
+      "commits_per_response": 6,
+      "durable_response_batches": 1,
+      "intermediate_commits": 0,
+      "outbox_reopen_transactions": 1,
+      "receiver_transactions": 2,
+      "terminal_dispatch_transactions": 3,
+      "ttfc_ms": null,
+      "unauthorized_frames": 0
+    },
+    "restart": {
+      "chunks_delivered": 500,
+      "commits_per_response": 6,
+      "durable_response_batches": 1,
+      "intermediate_commits": 0,
+      "outbox_reopen_transactions": 1,
+      "receiver_transactions": 2,
+      "terminal_dispatch_transactions": 3,
+      "ttfc_ms": 1.831958,
+      "unauthorized_frames": 0
+    },
+    "stream": {
+      "chunks_delivered": 500,
+      "commits_per_response": 6,
+      "durable_response_batches": 1,
+      "intermediate_commits": 0,
+      "outbox_reopen_transactions": 1,
+      "receiver_transactions": 2,
+      "terminal_dispatch_transactions": 3,
+      "ttfc_ms": 19.003125,
+      "unauthorized_frames": 0
+    },
+    "tool_calls": {
+      "chunks_delivered": 0,
+      "commits_per_response": 6,
+      "durable_response_batches": 1,
+      "intermediate_commits": 0,
+      "outbox_reopen_transactions": 1,
+      "receiver_transactions": 2,
+      "terminal_dispatch_transactions": 3,
+      "ttfc_ms": null,
+      "unauthorized_frames": 0
+    }
+  },
+  "generateObject": {
+    "fresh_bucket": {
+      "chunks_delivered": 0,
+      "commits_per_response": 6,
+      "durable_response_batches": 1,
+      "intermediate_commits": 0,
+      "outbox_reopen_transactions": 1,
+      "receiver_transactions": 2,
+      "terminal_dispatch_transactions": 3,
+      "ttfc_ms": null,
+      "unauthorized_frames": 0
+    },
+    "integrity": "model",
+    "private_demand": "refused",
+    "public": {
+      "chunks_delivered": 0,
+      "commits_per_response": 7,
+      "durable_response_batches": 1,
+      "intermediate_commits": 0,
+      "outbox_reopen_transactions": 1,
+      "receiver_transactions": 2,
+      "terminal_dispatch_transactions": 4,
+      "ttfc_ms": null,
+      "unauthorized_frames": 0
+    },
+    "team_retry": {
+      "chunks_delivered": 0,
+      "commits_per_response": 6,
+      "durable_response_batches": 1,
+      "intermediate_commits": 0,
+      "outbox_reopen_transactions": 1,
+      "receiver_transactions": 2,
+      "terminal_dispatch_transactions": 3,
+      "ttfc_ms": null,
+      "unauthorized_frames": 0
+    },
+    "tightened_ceiling": "refused"
+  },
+  "measurement": {
+    "commits_per_response": "space writer after dispatch through receive, including outbox reopen, excluding sidecar",
+    "durable_response_batches": "durable sequencer batch delta",
+    "ttfc_ms": "dispatch to first authorized BrowserCore SetHole"
+  },
+  "single_sqlite_commit": false,
+  "sink": {
+    "duplicate_effects": 0,
+    "http_attempts": 9,
+    "logical_effects": 7,
+    "over_ceiling_requests": 0
+  }
+}
