@@ -6,6 +6,7 @@ import {
   encodeMessage,
   type EventMessage,
   type EventOutcome,
+  type SettledState,
 } from "../protocol/mod.ts";
 
 /** Event identity and dependencies retained until settlement. */
@@ -37,6 +38,12 @@ interface Transmission {
   /** Whether the current send pass has transmitted the event. */
   sent: boolean;
 
+  /** A lookup is in flight on this connection. */
+  querying?: boolean;
+
+  /** A lookup left the action waiting for another status check. */
+  held?: boolean;
+
   /** Earliest time the server permits another attempt. */
   retryAt?: number;
 }
@@ -57,16 +64,18 @@ export class PendingEvents {
   }
 
   /** Imports an exact wire image, including fields unknown to this build. */
-  restore(action: UnconfirmedAction, bytes: Bytes): void {
+  restore(action: UnconfirmedAction & { held?: true }, bytes: Bytes): void {
     const event = decodeClientMessage(bytes);
     if (
       event.kind !== "event" || event.clientEventId !== action.clientEventId ||
       event.space !== action.space || event.instance !== action.instance ||
-      typeof action.label !== "string" || !action.label.trim()
+      typeof action.label !== "string" || !action.label.trim() ||
+      (action.held !== undefined && action.held !== true)
     ) {
       throw new TypeError("Invalid stored event");
     }
     this.#add(0, event, bytes, action.label);
+    if (action.held) this.hold(action.clientEventId, true);
   }
 
   /** Projects only unsettled wire images and their action labels. */
@@ -74,7 +83,11 @@ export class PendingEvents {
     const records = [];
     for (const { action, transmission } of this.#events.values()) {
       if (action && transmission) {
-        records.push({ ...action, bytes: transmission.bytes.slice() });
+        records.push({
+          ...action,
+          bytes: transmission.bytes.slice(),
+          ...(transmission.held ? { held: true as const } : {}),
+        });
       }
     }
     return records;
@@ -136,6 +149,30 @@ export class PendingEvents {
     return reload;
   }
 
+  /** Finds the journaled invocation without copying the rest of the queue. */
+  beginQuery(id: string) {
+    const attempt = this.#events.get(id)?.transmission;
+    if (!attempt || attempt.querying) return;
+    const event = decodeClientMessage(attempt.bytes.slice());
+    if (event.kind !== "event") throw new TypeError("Invalid pending event");
+    attempt.querying = true;
+    return {
+      event,
+      finish: () => {
+        attempt.querying = false;
+        return this.#events.get(id)?.transmission === attempt;
+      },
+    };
+  }
+
+  /** Pauses replay while the server may still hold an admission. */
+  hold(id: string, held: boolean): void {
+    const transmission = this.#events.get(id)?.transmission;
+    if (!transmission) return;
+    transmission.held = held;
+    transmission.sent = false;
+  }
+
   /** Marks all outstanding events for retransmission. */
   resend(): void {
     this.#replaying = true;
@@ -180,7 +217,12 @@ export class PendingEvents {
     let nextRetry: number | undefined;
     for (const pending of this.#events.values()) {
       const { space, transmission } = pending;
-      if (!transmission || transmission.sent || waiting.has(space)) continue;
+      if (!transmission || waiting.has(space)) continue;
+      if (transmission.held || transmission.querying) {
+        waiting.add(space);
+        continue;
+      }
+      if (transmission.sent) continue;
       if (pausedSpaces.has(space)) {
         if (this.#replaying) return nextRetry;
         continue;
@@ -337,6 +379,55 @@ export class PendingEventsStore {
     }
   }
 
+  /** Recovers an uncertain action from its exact journaled invocation. */
+  async recover(
+    id: string,
+    query: (
+      event: EventMessage,
+    ) => Promise<
+      SettledState | { kind: "rejected"; reason: { class: "not-found" } }
+    >,
+  ) {
+    this.load();
+    const queue = this.#restored.spaceFor(id) !== undefined
+      ? this.#restored
+      : this.#live;
+    const attempt = queue.beginQuery(id);
+    if (!attempt) return;
+    const { event } = attempt;
+    const hold = (held: boolean) => {
+      queue.hold(id, held);
+      if (queue === this.#restored || this.#saved) this.#saveQueue();
+    };
+    let state;
+    let current;
+    try {
+      state = await query(event);
+    } finally {
+      current = attempt.finish();
+    }
+    if (!current) return;
+    switch (state.kind) {
+      case "admitted":
+      case "rejected":
+        hold(true);
+        return state;
+      case "found":
+        if (state.outcome.clientEventId !== id) {
+          throw new TypeError("Mismatched receipt");
+        }
+        this.settle(state.outcome);
+        return state.outcome;
+      case "not-recorded":
+        if (event.createdAtMs > state.trimmedBeforeMs) {
+          hold(false);
+          return { kind: "not-applied" } as const;
+        }
+        hold(true);
+        return { kind: "outside-retry-window" } as const;
+    }
+  }
+
   /** Sends saved events once per connection and returns the next retry time. */
   replay(send: (bytes: Bytes) => boolean, now = Date.now()) {
     this.load();
@@ -356,11 +447,15 @@ export class PendingEventsStore {
     this.#live.settle([outcome], now);
     this.#restored.settle([outcome], now);
     if (outcome.kind !== "busy" && (restored || this.#saved)) {
-      this.#write([
-        ...this.#restored.snapshot(),
-        ...(this.#saved ? this.#live.snapshot() : []),
-      ]);
+      this.#saveQueue();
     }
+  }
+
+  #saveQueue() {
+    this.#write([
+      ...this.#restored.snapshot(),
+      ...(this.#saved ? this.#live.snapshot() : []),
+    ]);
   }
 
   #write(records: ReturnType<PendingEvents["snapshot"]>) {

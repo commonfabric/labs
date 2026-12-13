@@ -7,8 +7,15 @@ export {
 export {
   decodeClientMessage,
   decodeMessage,
+  decodeOutcomeQuery,
   decodeServerMessage,
+  decodeSettled,
   encodeMessage,
+  encodeOutcomeQuery,
+  encodeSettled,
+  outcomeQuery,
+  outcomeTarget,
+  SETTLED,
 } from "./codec.ts";
 export type {
   ClientMessage,
@@ -21,6 +28,7 @@ export type {
   KnownClientMessage,
   KnownServerMessage,
   LockMode,
+  OutcomeQuery,
   Positions,
   RefusalMessage,
   RowMessage,
@@ -28,6 +36,8 @@ export type {
   SavePatternResult,
   SaveResult,
   ServerMessage,
+  Settled,
+  SettledState,
   SourceBundle,
   SourceDiagnostic,
   SourceReply,

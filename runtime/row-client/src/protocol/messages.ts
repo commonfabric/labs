@@ -119,7 +119,7 @@ export type RefusalMessage =
     readonly requestId: number;
   }
   & (
-    | { readonly reason: "refused" }
+    | { readonly reason: "refused"; readonly code?: "not-found" }
     | { readonly reason: "busy"; readonly retryAfterMs: number }
   );
 
@@ -285,3 +285,32 @@ export type ServerMessage = KnownServerMessage | UnknownMessage;
 
 /** Messages the session encoder can send in either direction. */
 export type RowMessage = KnownClientMessage | KnownServerMessage;
+
+/** Read-only lookup scoped to the acting principal and invocation target. */
+export interface OutcomeQuery {
+  readonly kind: "outcome";
+  readonly requestId: number;
+  readonly space: string;
+
+  /** SHA-256 of the instance, little-endian handler and optional owner. */
+  readonly target: string;
+
+  readonly clientEventId: string;
+}
+
+/** A missing record is conclusive only inside the retry window. */
+export type SettledState =
+  | {
+    readonly kind: "found";
+    readonly outcome: Outcome & { readonly clientEventId: string };
+  }
+  | { readonly kind: "admitted" }
+  | { readonly kind: "not-recorded"; readonly trimmedBeforeMs: bigint };
+
+/** Query reply in the session's shared delivery sequence. */
+export interface Settled {
+  readonly kind: "settled";
+  readonly seq: bigint;
+  readonly requestId: number;
+  readonly state: SettledState;
+}
