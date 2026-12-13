@@ -24,6 +24,7 @@ struct Binding {
     plan: PlanHash,
     view: ViewId,
     index: SearchIndexId,
+    parameters: Vec<ParameterId>,
     scope: Scope,
     trust_sessions: bool,
 }
@@ -61,14 +62,12 @@ impl Drop for Watch {
 
 impl ExportSource {
     pub(super) fn new(config: PeerExport) -> HostResult<Self> {
-        if !config.parameters.is_empty() {
-            return Err("Live peer views require an unparameterized index".into());
-        }
         Ok(Self {
             binding: Arc::new(Binding {
                 plan: PlanHash(decode_hex(&config.plan_hash).ok_or("Invalid peer plan")?),
                 view: ViewId(config.view),
                 index: SearchIndexId(config.index),
+                parameters: config.parameters.into_iter().map(ParameterId).collect(),
                 trust_sessions: config.trust_sessions,
                 scope: Scope {
                     grantee: config.peer.parse::<MlDsa65Did>()?.digest(),
@@ -105,7 +104,7 @@ impl ExportSource {
             || q.resource != binding.scope.resource
             || q.stage.viewer_clearance != binding.scope.grant
             || q.stage.export_view != binding.view
-            || !q.stage.parameters.is_empty()
+            || q.stage.parameters.len() != binding.parameters.len()
             || q.stage.window > 65536
             || q.until_ms <= now()
         {
@@ -207,7 +206,7 @@ impl Binding {
             .map_err(invalid)?
             .filter(|r| r.plan == self.plan && r.owner.is_none())
             .ok_or(Refusal)?;
-        let shape = Source::shape(self.view, self.index, &[], plan, q)?;
+        let shape = Source::shape(self.view, self.index, &self.parameters, plan, q)?;
         Stage::bind(
             Export {
                 space: q.stage.source_space,
@@ -215,7 +214,7 @@ impl Binding {
                 plan: &verified,
                 view: self.view,
                 index: self.index,
-                parameters: vec![],
+                parameters: self.parameters.clone(),
             },
             &shape,
         )?;
@@ -242,8 +241,36 @@ impl Binding {
                 .values()
                 .any(|f| f.floor.is_some() || f.ty.requires_integrity.is_some())
             || !shape.fields.keys().eq(q.stage.projected_fields.iter())
+            || !shape.parameters.keys().eq(q.stage.parameters.keys())
         {
             return Err(Refusal);
+        }
+        // The export binds parameters in index order. The wire map is ordered
+        // by parameter ID, which can differ from the order of the keys.
+        let IndexDef::Ordered { keys } = &def.indexes[&self.index] else {
+            return Err(Refusal);
+        };
+        let public = Arc::new(FactoredLabel::try_from(Label::default()).map_err(invalid)?);
+        let mut dictionary = commonfabric_core_kernel::LabelDictionary::new();
+        let mut prefix = Vec::with_capacity(self.parameters.len());
+        for (parameter, key) in self.parameters.iter().zip(keys) {
+            let OrderColumn::Field { field } = key.column else {
+                return Err(Refusal);
+            };
+            let ty = &def.fields[&field].ty;
+            let argument = q.stage.parameters.get(parameter).ok_or(Refusal)?;
+            if argument.labels.iter().any(|label| *label != public)
+                || !argument.references.is_empty()
+            {
+                return Err(Refusal);
+            }
+            let value = argument.restore(plan, ty, &mut dictionary)?;
+            if !client::valid_input(plan, ty, &value) {
+                return Err(Refusal);
+            }
+            prefix.push(Some(
+                client::encode_field(plan, ty.ty, &value).map_err(invalid)?,
+            ));
         }
         let key = RelationKey {
             lineage: plan.header.lineage,
@@ -251,26 +278,24 @@ impl Binding {
         };
         let index = Index::Declared(self.index.0);
         let time = (issued / 1000) as i64;
-        let (head, classes, rows, expiry) = store
-            .reader()
-            .and_then(|mut r| {
-                r.read(|s| {
-                    let head = s.image_positions()?;
-                    let classes = s.live_classes(key, index, time)?;
-                    let expiry = s.next_expiry(key, time)?;
-                    let rows = s.ordered_page(
-                        key,
-                        commonfabric_core_store::binding::Window {
-                            index,
-                            class: 0,
-                            prefix: &[],
-                            reverse: false,
-                            limit: 65537,
-                        },
-                        None,
-                    )?;
-                    Ok((head, classes, rows, expiry))
-                })
+        let mut reader = store.reader().map_err(disconnected)?;
+        let (head, classes, rows, expiry) = reader
+            .read(|s| {
+                let head = s.image_positions()?;
+                let classes = s.live_classes(key, index, time)?;
+                let expiry = s.next_expiry(key, time)?;
+                let rows = s.ordered_page(
+                    key,
+                    commonfabric_core_store::binding::Window {
+                        index,
+                        class: 0,
+                        prefix: &prefix,
+                        reverse: false,
+                        limit: 65537,
+                    },
+                    None,
+                )?;
+                Ok((head, classes, rows, expiry))
             })
             .map_err(disconnected)?;
         if head.generation != q.stage.generation {
@@ -279,9 +304,7 @@ impl Binding {
         if classes.iter().any(|c| *c != 0) || rows.len() > 65536 {
             return Err(Refusal);
         }
-        let public = Arc::new(FactoredLabel::try_from(Label::default()).map_err(invalid)?);
         let mut projected = Vec::new();
-        let mut dictionary = commonfabric_core_kernel::LabelDictionary::new();
         for (_, _, row) in rows {
             if row.expiry.is_some_and(|end| end <= time) {
                 continue;
@@ -353,6 +376,13 @@ impl Binding {
             expires_at_ms: expires,
             skew_allowance_ms: SKEW_MS,
         };
+        // Keep store counters on the source, outside the peer protocol.
+        if std::env::var_os("CF_ROW_PEER_WORK").is_some() {
+            eprintln!(
+                "Peer stage rows_decoded={}",
+                reader.take_work().rows_decoded
+            );
+        }
         Ok((lease, image, *root.id.as_bytes()))
     }
 

@@ -14,7 +14,12 @@ use std::{
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use commonfabric_core_abi::session::{ClientKind, Closing, Control, Open, Refused};
@@ -158,6 +163,7 @@ struct Server {
     child: Child,
     socket: PathBuf,
     http: SocketAddr,
+    decoded: mpsc::Receiver<u64>,
 }
 
 impl Drop for Server {
@@ -179,10 +185,13 @@ impl Server {
             .arg("config.json")
             .env("CF_ROW_SIGNING_SEED_FILE", "seed")
             .env_remove("CF_ROW_AUTHORITY")
+            .env("CF_ROW_PEER_WORK", "1")
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        let (work, decoded) = mpsc::channel();
         let mut server = Self {
+            decoded,
             child,
             socket: PathBuf::new(),
             http: ([127, 0, 0, 1], 0).into(),
@@ -192,6 +201,10 @@ impl Server {
         std::thread::spawn(move || {
             let mut address = None;
             for line in BufReader::new(err).lines().map_while(Result::ok) {
+                if let Some(count) = line.strip_prefix("Peer stage rows_decoded=") {
+                    let _ = work.send(count.parse().unwrap());
+                    continue;
+                }
                 eprintln!("{line}");
                 if let Some(addr) = line.strip_prefix("Compiled-row server listening on ") {
                     let bound = addr.parse().unwrap();
@@ -266,14 +279,24 @@ fn signed(viewer: u8, source: u8) -> Vec<u8> {
 }
 
 fn signed_window(viewer: u8, source: u8, window: u32) -> Vec<u8> {
+    signed_parameter(viewer, source, window, ParameterId(1), Stored::Int(42))
+}
+
+fn signed_parameter(
+    viewer: u8,
+    source: u8,
+    window: u32,
+    id: ParameterId,
+    value: Stored,
+) -> Vec<u8> {
     let stage = RemoteStageRequest {
         source_space: SOURCE,
         generation: 0,
         export_view: fixture::VIEW,
         parameters: BTreeMap::from([(
-            ParameterId(1),
+            id,
             RemoteField {
-                value: Some(Stored::Int(42)),
+                value: Some(value),
                 labels: vec![FactoredLabel::try_from(Label::default()).unwrap().into()],
                 references: BTreeMap::new(),
                 wrapped: false,
@@ -642,17 +665,105 @@ mod application {
         plan
     }
 
+    fn parameterized_consumer() -> ExecutablePlan {
+        let mut plan = consumer_plan();
+        let signature = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Signature {
+            parameters: vec![fixture::INT],
+            result: fixture::ROW,
+        });
+        let input = InputId(0);
+        let binding = plan.inputs.get_mut(&input).unwrap();
+        plan.types[binding.ty.0 as usize] = TypeDef::Reference {
+            kind: RefKind::Query { signature },
+        };
+        let parameter = |id| Parameter {
+            id: ParameterId(id),
+            ty: fixture::INT,
+            source: ParameterSource::Caller,
+        };
+        binding.kind = InputKind::Query {
+            parameters: vec![parameter(1)],
+        };
+        plan.inputs.remove(&InputId(1));
+        let view = plan.views.get_mut(&fixture::VIEW).unwrap();
+        let query = plan.queries.get_mut(&view.query).unwrap();
+        query.parameters = vec![parameter(0)];
+        query.inputs = [ViewInput::Binding { input }].into();
+        view.inputs = query.inputs.clone();
+        query.nodes = vec![QueryNode {
+            row_type: fixture::ROW,
+            operator: Operator::Input {
+                input,
+                arguments: [(
+                    ParameterId(1),
+                    QueryArgument::Parameter { id: ParameterId(0) },
+                )]
+                .into(),
+            },
+        }];
+        query.output.node = NodeId(0);
+        plan
+    }
+
+    /// Seeds two fixed matches between unrelated keys in the declared index.
+    fn seed(store: &mut Store, plan: &ExecutablePlan, count: usize) {
+        let relation = RelationKey {
+            lineage: plan.header.lineage,
+            relation: fixture::REL,
+        };
+        store.install_plan(plan).unwrap();
+        for start in (0..count).step_by(100) {
+            store
+                .write(|w| {
+                    for i in start..count.min(start + 100) {
+                        let mut id = [0; 32];
+                        id[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+                        let value = match i {
+                            0 | 1 => 10007,
+                            n if n % 2 == 0 => -(n as i64),
+                            n => 20000 + n as i64,
+                        };
+                        w.upsert(
+                            relation,
+                            &Row {
+                                id,
+                                partition: 0,
+                                owner: [20; 32],
+                                issuer: None,
+                                labels: Default::default(),
+                                expiry: None,
+                                version: 0,
+                                occurrence: None,
+                                fields: [
+                                    (fixture::KEY.0, Stored::Int(value)),
+                                    (fixture::COUNT.0, Stored::Int(20007)),
+                                ]
+                                .into(),
+                                field_labels: Default::default(),
+                                reference_labels: Default::default(),
+                                visibility: [(Index::Owner, 0), (Index::Declared(1), 0)].into(),
+                            },
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+
     fn configure(
         root: &Path,
         server: u8,
         peer_addr: SocketAddr,
         addr: SocketAddr,
+        scale: Option<usize>,
     ) -> (PlanHash, Vec<Key>) {
         let other = 3 - server;
-        let plan = if server == 1 {
-            consumer_plan()
-        } else {
-            provider_plan()
+        let plan = match (server, scale) {
+            (1, Some(_)) => parameterized_consumer(),
+            (1, None) => consumer_plan(),
+            _ => provider_plan(),
         };
         let hash = executable_hash(&plan).unwrap();
         let bytes = encode_executable(&plan).unwrap();
@@ -672,6 +783,8 @@ mod application {
         let mut instances = vec![];
         for space in if server == 1 {
             vec![SPACE]
+        } else if scale.is_some() {
+            vec![SOURCE]
         } else {
             vec![SOURCE, SECOND]
         } {
@@ -708,15 +821,20 @@ mod application {
                         })
                     })
                     .unwrap();
+                if let Some(count) = scale {
+                    seed(&mut store, &plan, count);
+                }
                 config["peer_exports"].as_array_mut().unwrap().push(json!({
                     "space_id":hex(&space),"plan_hash":hex(&hash.0),"peer":key(1).did().to_string(),
+                    "parameters": if scale.is_some() {vec![1]} else {vec![]},
                     "view":0,"index":1,"resource":hex(&RESOURCE),"grant":hex(&GRANT),"trust_sessions":true
                 }));
             }
             store.park().unwrap();
         }
         if server == 1 {
-            for input in 0..4 {
+            config["peer_socket"] = json!(scale.is_some());
+            for input in 0..if scale.is_some() { 1 } else { 4 } {
                 let source = if input % 2 == 0 { SOURCE } else { SECOND };
                 config["peer_inputs"].as_array_mut().unwrap().push(json!({
                     "space_id":hex(&SPACE),"plan_hash":hex(&hash.0),"view":input/2,"input":input,
@@ -776,7 +894,7 @@ mod application {
     }
 
     fn subscribe(socket: &mut Socket, space: Key, instance: Key, view: u32) -> ServerMessage {
-        read(socket, space, instance, view, 1, false)
+        read(socket, space, instance, view, 1, false, vec![])
     }
 
     fn read(
@@ -786,6 +904,7 @@ mod application {
         view: u32,
         request_id: u32,
         once: bool,
+        parameters: Vec<u8>,
     ) -> ServerMessage {
         let message = SubscribeMessage {
             sub_id: 1,
@@ -793,7 +912,7 @@ mod application {
             space: space.to_vec(),
             instance: instance.to_vec(),
             view,
-            parameters: vec![],
+            parameters,
             window: ViewWindow {
                 cursor: vec![],
                 count: 64,
@@ -939,13 +1058,113 @@ mod application {
         assert_eq!(rows, want);
     }
 
+    /// Counts both directions of the stock connection, including framing and
+    /// authentication. A completed empty read separates setup from the sample.
+    fn meter(target: SocketAddr) -> (SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let counter = bytes.clone();
+        std::thread::spawn(move || {
+            let (a, _) = listener.accept().unwrap();
+            let b = std::net::TcpStream::connect(target).unwrap();
+            a.set_nodelay(true).unwrap();
+            b.set_nodelay(true).unwrap();
+            for (mut from, mut to) in [(a.try_clone().unwrap(), b.try_clone().unwrap()), (b, a)] {
+                let counter = counter.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0; 16384];
+                    while let Ok(n) = from.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        counter.fetch_add(n, Ordering::Relaxed);
+                        if to.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = to.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        });
+        (address, bytes)
+    }
+
+    #[test]
+    fn m10_3_stock_live_index_seeks_two_rows_at_both_scales() {
+        let mut baseline = None;
+        let query = signed_parameter(3, 2, 64, ParameterId(1), Stored::Int(10007));
+        for count in [100, 10_000] {
+            let a = tempfile::tempdir().unwrap();
+            let b = tempfile::tempdir().unwrap();
+            let aa = address();
+            let bb = address();
+            let (proxy, bytes) = meter(bb);
+            let (_, consumer) = configure(a.path(), 1, proxy, aa, Some(count));
+            let (hash, source) = configure(b.path(), 2, aa, bb, Some(count));
+            let provider = Server::launch(b.path(), &[], false);
+            let reader = Server::start(a.path(), &[]);
+            let (status, body) = reader.stage("read", &signed(3, 2));
+            assert_eq!(status, 200);
+            assert!(RemoteStageResponse::decode(&body).unwrap().rows.is_empty());
+            assert_eq!(provider.decoded.recv_timeout(LIMIT).unwrap(), 0);
+
+            bytes.store(0, Ordering::Relaxed);
+            let start = Instant::now();
+            let (status, body) = reader.stage("read", &query);
+            let elapsed = start.elapsed();
+            let wire_bytes = bytes.load(Ordering::Relaxed);
+            assert_eq!(status, 200);
+            let image = RemoteStageResponse::decode(&body).unwrap();
+            assert_eq!(image.rows.len(), 2);
+            for (i, row) in image.rows.iter().enumerate() {
+                assert_eq!(row.fields[&fixture::KEY].value, Some(Stored::Int(10007)));
+                assert_eq!(&row.id.as_bytes()[..8], &(i as u64 + 1).to_be_bytes());
+            }
+            let decoded = provider.decoded.recv_timeout(LIMIT).unwrap();
+            println!(
+                "{}",
+                json!({
+                    "milestone":"M10.3", "rows":count, "rows_decoded":decoded,
+                    "wire_bytes":wire_bytes, "elapsed_us":elapsed.as_micros(),
+                    "plan":"hand-built", "source":"seeded", "processes":2, "records":image.rows.len()
+                })
+            );
+            assert_eq!(decoded, 2);
+            assert!(wire_bytes > 0);
+            assert_eq!(*baseline.get_or_insert(wire_bytes), wire_bytes);
+            if count == 100 {
+                assert!(matches!(
+                    subscribe(&mut connect(&reader, 3), SPACE, consumer[0], 0),
+                    ServerMessage::Refusal(_)
+                ));
+                for invalid in [
+                    signed_parameter(3, 2, 64, ParameterId(0), Stored::Int(10007)),
+                    signed_parameter(3, 2, 64, ParameterId(1), Stored::Bool(true)),
+                ] {
+                    assert_eq!(reader.stage("read", &invalid).0, 403);
+                }
+                let mut socket = connect(&reader, 3);
+                let params =
+                    [1u32.to_le_bytes().as_slice(), &[2], &10007i64.to_le_bytes()].concat();
+                let first = read(&mut socket, SPACE, consumer[0], 0, 1, false, params);
+                rows(first, 1, false, &[7, 7]);
+                insert(&provider, SOURCE, source[0], hash, 8);
+                insert(&provider, SOURCE, source[0], hash, 7);
+                rows(next(&mut socket), 2, false, &[7]);
+            }
+            reader.stop();
+            provider.stop();
+        }
+    }
+
     #[test]
     fn one_stock_connection_serves_an_independent_read_while_a_space_wakes() {
         use commonfabric_core_server::peers::Peer;
 
         let dir = tempfile::tempdir().unwrap();
         let addr = address();
-        let (hash, instances) = configure(dir.path(), 2, address(), addr);
+        let (hash, instances) = configure(dir.path(), 2, address(), addr, None);
         let provider = Server::launch(dir.path(), &[], false);
         insert(&provider, SECOND, instances[1], hash, 7);
 
@@ -1032,8 +1251,8 @@ mod application {
         let b = tempfile::tempdir().unwrap();
         let aa = address();
         let bb = address();
-        let (_, consumer) = configure(a.path(), 1, bb, aa);
-        let (hash, source) = configure(b.path(), 2, aa, bb);
+        let (_, consumer) = configure(a.path(), 1, bb, aa, None);
+        let (hash, source) = configure(b.path(), 2, aa, bb, None);
         let provider = Server::launch(b.path(), &[], false);
         let reader = Server::launch(a.path(), &[], false);
         insert(&provider, SOURCE, source[0], hash, 1);
@@ -1072,7 +1291,7 @@ mod application {
         rows(next(&mut wide), 3, true, &[4]);
         // Reuse the released ID on the original socket. A late push from
         // either previous subscription would precede the next baseline.
-        let once = read(&mut narrow, SPACE, consumer[0], 0, 2, true);
+        let once = read(&mut narrow, SPACE, consumer[0], 0, 2, true, vec![]);
         assert!(matches!(once, ServerMessage::First(ref f) if f.request_id == 2));
         rows(once, 3, false, &[1, 2, 3, 4]);
         provider.stop();
@@ -1081,7 +1300,7 @@ mod application {
         rows(next(&mut wide), 4, true, &[5]);
         insert(&provider, SECOND, source[1], hash, 6);
         rows(next(&mut wide), 5, true, &[6]);
-        let again = read(&mut narrow, SPACE, consumer[0], 0, 3, true);
+        let again = read(&mut narrow, SPACE, consumer[0], 0, 3, true, vec![]);
         assert!(matches!(again, ServerMessage::First(ref f) if f.request_id == 3));
         rows(again, 4, false, &[1, 2, 3, 4, 5, 6]);
         drop((narrow, wide));

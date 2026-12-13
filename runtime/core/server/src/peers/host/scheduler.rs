@@ -12,14 +12,14 @@ use crate::{
     },
 };
 use commonfabric_core_exec::{
-    Datum, Value,
+    Datum, Refusal as EvalError, Value,
     client::{
         BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedDelta, First, Frame,
         release::{CheckedFrame, Recipient, Release},
         views,
     },
-    eval::{EvalCounters, Evaluator, OutputRow},
-    remote::RemoteStageRequest,
+    eval::{EvalCounters, Evaluator, OutputRow, QueryBindings, QueryOutput, constant_datum},
+    remote::{RemoteField, RemoteStageRequest},
     runtime::QueryOrder,
     subs::ViewWindow,
 };
@@ -305,6 +305,7 @@ struct View {
     generation: u64,
     projection: Option<Projection>,
     recipient: Recipient,
+    params: Vec<Literal>,
 }
 
 impl Job {
@@ -347,7 +348,6 @@ impl Job {
         let actor = self.pool.sessions.principal(&self.token).ok_or(Refusal)?;
         if !role(actor, &endpoint.roles).is_some_and(Role::can_read)
             || self.request.window.count > 65536
-            || !self.request.parameters.is_empty()
         {
             return Err(Refusal);
         }
@@ -400,6 +400,8 @@ impl Job {
             generation,
             projection,
             recipient: Recipient::new(self.browser.clone()),
+            params: commonfabric_core_abi::view_parameters(&self.request.parameters)
+                .ok_or(Refusal)?,
         };
         let wake = Arc::new(Notify::new());
         let mut handles = None;
@@ -413,7 +415,7 @@ impl Job {
                 return Err(Refusal);
             }
             if handles.is_none() {
-                match self.wave(plan, wake.clone()).await {
+                match self.wave(plan, &view.params, wake.clone()).await {
                     Ok(next) => {
                         // A reconnect may span an installation or a change of root.
                         state
@@ -503,10 +505,19 @@ impl Job {
     }
 
     /// Each pin gets one multiplexed wave of leased stage reads.
-    async fn wave(&self, plan: &ExecutablePlan, wake: Arc<Notify>) -> Outcome<Handles> {
+    async fn wave(
+        &self,
+        plan: &ExecutablePlan,
+        params: &[Literal],
+        wake: Arc<Notify>,
+    ) -> Outcome<Handles> {
         let view = plan.views.get(&ViewId(self.request.view)).ok_or(Refusal)?;
         let query = &plan.queries[&view.query];
-        if !query.parameters.is_empty()
+        if query.parameters.len() != params.len()
+            || query
+                .parameters
+                .iter()
+                .any(|p| p.source != ParameterSource::Caller)
             || query.inputs.iter().any(|i| {
                 !matches!(
                     i,
@@ -516,22 +527,39 @@ impl Job {
         {
             return Err(Refusal);
         }
+        let labels = LabelDictionary::new();
+        let mut caller = BTreeMap::new();
+        for (parameter, literal) in query.parameters.iter().zip(params) {
+            let ty = FieldType {
+                ty: parameter.ty,
+                optional: false,
+                requires_integrity: None,
+            };
+            let datum = constant_datum(literal, &labels.public());
+            caller.insert(parameter.id, RemoteField::pack(plan, &ty, &datum, &labels)?);
+        }
         let mut groups = BTreeMap::<_, Vec<_>>::new();
-        let mut seen = BTreeSet::new();
+        let mut seen = BTreeMap::new();
         for node in &query.nodes {
             let Operator::Input { input, arguments } = &node.operator else {
                 continue;
             };
             let binding = self.binding.slots.get(input).ok_or(Refusal)?;
             let def = &plan.inputs[input];
-            if !matches!(def.kind, InputKind::Reference { .. })
-                || !arguments.is_empty()
-                || def.requires_integrity.is_some()
+            if !matches!(
+                def.kind,
+                InputKind::Reference { .. } | InputKind::Query { .. }
+            ) || def.requires_integrity.is_some()
                 || def.wish.is_some()
             {
                 return Err(Refusal);
             }
-            if !seen.insert(*input) {
+            // Each input has one leased image. Two different bindings of the
+            // same input cannot share it.
+            if let Some(previous) = seen.insert(*input, arguments) {
+                if previous != arguments {
+                    return Err(Refusal);
+                }
                 continue;
             }
             let TypeDef::Row { fields } = &plan.types[node.row_type.0 as usize] else {
@@ -544,7 +572,7 @@ impl Job {
                 source_space: binding.space,
                 generation: binding.generation,
                 export_view: binding.view,
-                parameters: Default::default(),
+                parameters: bind_arguments(&caller, arguments)?,
                 projected_fields: fields.keys().copied().collect(),
                 window: 65536,
                 viewer_clearance: binding.grant,
@@ -605,6 +633,48 @@ impl Job {
     }
 }
 
+/// Resolves only direct caller arguments. Ambient values and computed
+/// arguments require their own evidence before they can cross a peer boundary.
+fn bind_arguments<T: Clone>(
+    caller: &BTreeMap<ParameterId, T>,
+    arguments: &BTreeMap<ParameterId, QueryArgument>,
+) -> Outcome<BTreeMap<ParameterId, T>> {
+    arguments
+        .iter()
+        .map(|(&target, argument)| {
+            let QueryArgument::Parameter { id } = argument else {
+                return Err(Refusal);
+            };
+            Ok((target, caller.get(id).ok_or(Refusal)?.clone()))
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct LeasedQueries(BTreeMap<InputId, (BTreeMap<ParameterId, Datum>, QueryOutput)>);
+
+impl QueryBindings for LeasedQueries {
+    fn input(
+        &self,
+        input: InputId,
+        parameters: &BTreeMap<ParameterId, Datum>,
+    ) -> Result<QueryOutput, EvalError> {
+        let (expected, output) = self.0.get(&input).ok_or(EvalError::Missing)?;
+        if expected != parameters {
+            return Err(EvalError::InvalidInput);
+        }
+        Ok(output.clone())
+    }
+
+    fn collection_point(&self, _: &FieldUse, _: &Datum) -> Result<QueryOutput, EvalError> {
+        Err(EvalError::Missing)
+    }
+
+    fn project(&self, _: &Operator, _: &[OutputRow]) -> Result<QueryOutput, EvalError> {
+        Err(EvalError::Missing)
+    }
+}
+
 impl View {
     /// Restores evidence in the consumer dictionary before the evaluator sees
     /// any input, including the existence label of an empty projection.
@@ -629,10 +699,22 @@ impl View {
         let (viewer, display) = policy.session(&job.browser, 0, &labels).map_err(invalid)?;
         let world = client::materialize(&policy, plan, [], &mut labels, &Default::default())
             .map_err(invalid)?;
+        let params: Vec<_> = self
+            .params
+            .iter()
+            .map(|p| constant_datum(p, &labels.public()))
+            .collect();
+        let caller = plan.queries[&query]
+            .parameters
+            .iter()
+            .zip(&params)
+            .map(|(param, value)| (param.id, value.clone()))
+            .collect();
         let mut bindings = BTreeMap::new();
+        let mut leased = LeasedQueries::default();
         let mut existence = labels.public();
         for node in &plan.queries[&query].nodes {
-            let Operator::Input { input, .. } = &node.operator else {
+            let Operator::Input { input, arguments } = &node.operator else {
                 continue;
             };
             let TypeDef::Row { fields } = &plan.types[node.row_type.0 as usize] else {
@@ -662,10 +744,25 @@ impl View {
                     order: Rc::new(QueryOrder::Ordinal(rows.len() as u64)),
                 });
             }
-            bindings.insert(*input, rows);
+            if arguments.is_empty() {
+                bindings.insert(*input, rows);
+            } else {
+                let expected = bind_arguments(&caller, arguments)?;
+                leased.0.insert(
+                    *input,
+                    (
+                        expected,
+                        QueryOutput {
+                            rows,
+                            existence: label,
+                            cursors: Default::default(),
+                        },
+                    ),
+                );
+            }
         }
         let authority = Default::default();
-        let evaluator = Evaluator::new(
+        let mut evaluator = Evaluator::new(
             &verified,
             &world,
             &viewer,
@@ -673,10 +770,11 @@ impl View {
             &bindings,
             &authority,
         );
+        evaluator.query_bindings = Some(&leased);
         let mut output = evaluator
             .query(
                 query,
-                &[],
+                &params,
                 &mut labels,
                 1_048_576,
                 &mut EvalCounters::default(),
@@ -755,7 +853,7 @@ impl View {
                     instance: request.instance.clone(),
                     plan: hash,
                     view,
-                    params: vec![],
+                    params: self.params.clone(),
                     window: slice,
                 },
                 space_position: 0,
