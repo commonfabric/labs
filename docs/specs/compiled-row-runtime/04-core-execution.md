@@ -212,10 +212,11 @@ that `abi` defines.
 - **CORE-109.** The core resolves a wish where it reads the input. It
   finds the source space, that space's root instance, and the export,
   checks the match (DATA-93), and reads through the reference. For
-  `home` it computes the home space from the principal the host attached
-  to the session (CORE-26). It takes no space identifier for a home from
-  an event, a subscription, or a plan, and no entry point resolves a
-  wish for a principal other than the one the read or the event runs as.
+  `home` it takes the home space from the principal the host attached
+  to the session (CORE-26, DATA-90). It takes no space identifier for a
+  home from an event, a subscription, or a plan, and no entry point
+  resolves a wish for a principal other than the one the read or the
+  event runs as.
 - **CORE-27.** On the server, `read` and `subscribe` may be called from any
   thread, and they read a snapshot without waiting for the sequencer.
   `submit`, `deliver`, and `park` for one space are called by that space's

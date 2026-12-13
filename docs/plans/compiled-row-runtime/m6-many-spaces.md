@@ -131,18 +131,15 @@ time. M6.7 needs M6.2. M6.6 needs all of them.
 
 ### M6.7 Root instances, home spaces, and wishes
 
-- [ ] **Goal.** A space designates a root instance, every principal has a
-      home space, and an input that states a wish reads a named export
-      of the root of its space or of a person's home.
+- [ ] **Goal.** An input that states a wish reads a named export of the
+      root instance of its space or of a person's home space.
 - **Needs.** M6.2.
 - **Read first.** Data model: "Root instances, home spaces, and wishes".
   Pattern language: LANG-113 to LANG-115. Compiler and plan: PLAN-99.
   Core execution: CORE-109. Server host: SERVER-56. Client and
   rendering: CLIENT-88. Labels and policy: LABEL-98 and the two ruled
   rows on wishes.
-- **Files owned.** `runtime/core/exec/src/wish/`, the home-space recipe
-  in `runtime/core/kernel/`, and the host's creation of a home space in
-  `runtime/core/server/`.
+- **Files owned.** `runtime/core/exec/src/wish/`.
 - **Rules.** A wish releases no label, and no release of a home's label
   is built (LABEL-98). The host's sources name no export (T-SERVER-11).
   Until the compiler lowers `Wish`, the tests state wishes in

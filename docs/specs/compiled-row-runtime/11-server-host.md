@@ -205,12 +205,12 @@ what the server's own process relies on.
   diagnostics to the session that sent the bundle and to no other, and it
   passes a plan to `install_plan` as it passes any plan.
 - **SERVER-56.** The host knows of a root instance, a home space, and a
-  wish what this specification says and nothing more. When a principal's
-  first session opens, the host creates the principal's home space and
-  designates as its root an instance of the plan that the deployment's
-  configuration names for new home spaces. It names no export, reads
-  none, and holds no code for a profile or for any other thing a home
-  offers (SERVER-6).
+  wish what this specification says and nothing more. It creates no home
+  space and makes no root instance: a person's client sends `create`
+  with a genesis that names the root lineage (SPACE-4, SPACE-5), and an
+  owner makes the root (LIFE-69). The host names no export, reads none,
+  and holds no code for a profile or for any other thing a home offers
+  (SERVER-6).
 
 ### The directory
 
@@ -417,10 +417,11 @@ relies on are taken outside the code they measure:
   messages are present and keep their identifiers.
 - **T-SERVER-11. No application names.** The check of SERVER-6 fails when a
   pattern's relation name, or the name of an export that a pattern
-  wishes for, is added to a host source file. A deployment whose
-  configuration names another plan for new home spaces gives a new
-  principal a home with that plan as its root, with no host source
-  changed.
+  wishes for, is added to a host source file. Two home spaces whose
+  geneses name different root lineages are both served, and a wish
+  reads each one's root, with no host source and no configuration
+  changed. A session of a person who has created no home space creates
+  none.
 - **T-SERVER-12. Setup.** A seed whose third handler is refused makes the
   setup tool exit with an error that names the event.
 - **T-SERVER-13. Reachability.** For each entry point and each message kind
