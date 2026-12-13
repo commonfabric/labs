@@ -123,10 +123,11 @@ M11.1's parity harness and M11.6's skill exist.
 - [ ] **Goal.** A tool reads copies of today's databases and writes the
       kinds on the carry list to the new engine, with a report.
 - **Needs.** [The contracts lane](contracts-lane.md): C.0 for the identity
-  library, C.2 for the session it opens, C.7 for the outcome of each event
-  it sends, C.8 for `create`, `grant`, `leave`, and evidence of the kind
-  `terminal`, C.9 for a profile's control statement, and C.11 for saving
-  the rewritten patterns.
+  library, C.2 for the session it opens, C.4 for the addresses it writes
+  for each person, C.7 for the outcome of each event it sends, C.8 for
+  `create`, `grant`, `leave`, and evidence of the kind `terminal`, C.9
+  for a profile's control statement, and C.11 for saving the rewritten
+  patterns.
 - **Read first.** Lifecycle and migration: "The transition".
   [The space clone rehearsal procedure](../../development/space-clone-rehearsal.md).
 - **Files owned.** `runtime/transition/`, a new package that M12.5 removes.
