@@ -9,6 +9,7 @@ import {
   ensureServiceAccount,
   isAccountNotVisible,
   isGitHubUsername,
+  KEYS_PER_ACCOUNT,
   mintKey,
   parseMintArgs,
   runMint,
@@ -16,7 +17,11 @@ import {
   usernameOfDisplayName,
 } from "./test-records-mint.ts";
 import { generateIdentity, open } from "./test-records-crypto.ts";
-import { LABS_STORE, parsePersonalKeyFile } from "./test-records-config.ts";
+import {
+  LABS_STORE,
+  parsePersonalKeyFile,
+  type Revocation,
+} from "./test-records-config.ts";
 import {
   afterEach,
   beforeEach,
@@ -349,6 +354,7 @@ describe("test-records-mint", () => {
         },
         "sa@x",
         "octocat",
+        "all",
       );
       expect(JSON.parse(keyFile).cf_username).toBe("octocat");
       expect(log[0]?.url).toContain("keyTypes=USER_MANAGED");
@@ -377,6 +383,7 @@ describe("test-records-mint", () => {
         },
         "sa@x",
         "octocat",
+        "all",
       );
       const deletes = log.filter((entry) => entry.method === "DELETE");
       expect(deletes.length).toBe(2);
@@ -390,6 +397,81 @@ describe("test-records-mint", () => {
         "DELETE",
         "POST",
       ]);
+    });
+
+    describe("with keys of several machines", () => {
+      const ID = "0123456789abcdef0123456789abcdef01234567";
+
+      /** The keys a mint revokes from an account holding `keys`. */
+      async function revoked(
+        keys: { name: string; validAfterTime?: string }[],
+        revocation: Revocation,
+      ): Promise<string[]> {
+        const log: { method: string; url: string; body?: string }[] = [];
+        const deletes = keys.map(() => ({ status: 200, json: {} }));
+        await mintKey(
+          {
+            token: "t",
+            awaitVisibility: noWait,
+            fetchImpl: ((input: URL | RequestInfo, init?: RequestInit) => {
+              const method = init?.method ?? "GET";
+              log.push({ method, url: String(input) });
+              const json = method === "GET"
+                ? { keys }
+                : method === "POST"
+                ? { privateKeyData: keyData }
+                : deletes.shift()?.json;
+              return Promise.resolve(
+                new Response(JSON.stringify(json), { status: 200 }),
+              );
+            }) as typeof fetch,
+          },
+          "sa@x",
+          "octocat",
+          revocation,
+        );
+        // Whatever goes, goes before the new key is made.
+        expect(log.at(-1)?.method).toBe("POST");
+        return log.filter((entry) => entry.method === "DELETE").map((entry) =>
+          entry.url.split("/keys/")[1]!
+        );
+      }
+
+      const key = (id: string, at = "2026-12-01T00:00:00Z") => ({
+        name: `projects/p/serviceAccounts/sa@x/keys/${id}`,
+        validAfterTime: at,
+      });
+
+      it("revokes only the key the machine is replacing", async () => {
+        expect(await revoked([key("other"), key(ID)], { keyId: ID }))
+          .toEqual([ID]);
+      });
+
+      it("revokes nothing for a machine with no key", async () => {
+        expect(await revoked([key("other"), key("another")], "none"))
+          .toEqual([]);
+      });
+
+      it("revokes every key when asked to", async () => {
+        expect(await revoked([key("other"), key(ID)], "all")).toEqual([
+          "other",
+          ID,
+        ]);
+      });
+
+      it("makes room in a full account by revoking its oldest keys", async () => {
+        const full = Array.from(
+          { length: KEYS_PER_ACCOUNT },
+          (_, index) =>
+            key(`k${index}`, `2026-12-${String(20 - index).padStart(2, "0")}`),
+        );
+        // The oldest is the last listed; the one being replaced goes too,
+        // which is room enough.
+        expect(await revoked(full, "none")).toEqual([
+          `k${KEYS_PER_ACCOUNT - 1}`,
+        ]);
+        expect(await revoked(full, { keyId: "k3" })).toEqual(["k3"]);
+      });
     });
 
     it("throws before minting when a key cannot be revoked", async () => {
@@ -410,6 +492,7 @@ describe("test-records-mint", () => {
         },
         "sa@x",
         "octocat",
+        "all",
       )).rejects.toThrow("revoking");
       // Nothing was created, so no key is left that nobody holds.
       expect(log.some((entry) => entry.method === "POST")).toBe(false);
@@ -432,6 +515,7 @@ describe("test-records-mint", () => {
         },
         "sa@x",
         "octocat",
+        "all",
       )).rejects.toThrow("iam.serviceAccountKeys.delete");
     });
 
@@ -463,6 +547,7 @@ describe("test-records-mint", () => {
         },
         "sa@x",
         "octocat",
+        "all",
       );
       expect(JSON.parse(keyFile).cf_username).toBe("octocat");
       expect(waits).toBe(1);
@@ -486,6 +571,7 @@ describe("test-records-mint", () => {
         },
         "sa@x",
         "octocat",
+        "all",
       )).rejects.toThrow("minting a key");
     });
   });
@@ -501,8 +587,8 @@ describe("test-records-mint", () => {
       await Deno.remove(out, { recursive: true }).catch(() => {});
     });
 
-    // A whole-run GCP stub: fresh account, fresh folder, no previous keys.
-    function mintFetch(log: string[]): typeof fetch {
+    // A whole-run GCP stub: fresh account and folder, holding `keys`.
+    function mintFetch(log: string[], keys: string[] = []): typeof fetch {
       const keyData = btoa(JSON.stringify({
         client_email: "test-records-gh-octocat@p.iam.gserviceaccount.com",
         private_key: "pem",
@@ -514,7 +600,14 @@ describe("test-records-mint", () => {
         log.push(`${method} ${decodeURIComponent(url)}`);
         if (url.includes("/keys?keyTypes=USER_MANAGED")) {
           return Promise.resolve(
-            new Response(JSON.stringify({ keys: [] }), { status: 200 }),
+            new Response(
+              JSON.stringify({
+                keys: keys.map((id) => ({
+                  name: `projects/p/serviceAccounts/sa/keys/${id}`,
+                })),
+              }),
+              { status: 200 },
+            ),
           );
         }
         if (url.endsWith("/keys") && method === "POST") {
@@ -545,6 +638,7 @@ describe("test-records-mint", () => {
       const githubOutput = join(out, "github-output.txt");
       const path = await runMint({
         recipient: identity.recipient,
+        revoke: "all",
         username: "OctoCat",
         out: join(out, "delivery"),
         client: {
@@ -568,10 +662,40 @@ describe("test-records-mint", () => {
       expect(log.some((line) => line.includes("OctoCat"))).toBe(false);
     });
 
+    describe("what it revokes", () => {
+      /** The keys a run revokes from an account holding two. */
+      async function revoked(
+        revoke: Revocation,
+      ): Promise<string[]> {
+        const identity = await generateIdentity();
+        const log: string[] = [];
+        await runMint({
+          recipient: identity.recipient,
+          revoke,
+          username: "octocat",
+          out: join(out, "delivery"),
+          client: {
+            token: "t",
+            awaitVisibility: noWait,
+            fetchImpl: mintFetch(log, ["laptop", "desktop"]),
+          },
+        });
+        return log.filter((line) => line.startsWith("DELETE")).map((line) =>
+          line.split("/keys/")[1]!
+        );
+      }
+
+      it("revokes what the dispatch asked for, and no more", async () => {
+        expect(await revoked("none")).toEqual([]);
+        expect(await revoked("all")).toEqual(["laptop", "desktop"]);
+      });
+    });
+
     it("refuses a malformed recipient before touching anything", async () => {
       const log: string[] = [];
       await expect(runMint({
         recipient: "age1notours",
+        revoke: "all",
         username: "octocat",
         out,
         client: {
@@ -583,11 +707,31 @@ describe("test-records-mint", () => {
       expect(log).toEqual([]);
     });
 
+    it("refuses a login with spaces around it before touching anything", async () => {
+      // The workflow's concurrency group takes the login as typed, so a
+      // trimmed one would mint outside its account's group.
+      const log: string[] = [];
+      const identity = await generateIdentity();
+      await expect(runMint({
+        recipient: identity.recipient,
+        revoke: "all",
+        username: " octocat",
+        out,
+        client: {
+          token: "t",
+          awaitVisibility: noWait,
+          fetchImpl: mintFetch(log),
+        },
+      })).rejects.toThrow("not a GitHub username");
+      expect(log).toEqual([]);
+    });
+
     it("refuses a malformed username before touching anything", async () => {
       const log: string[] = [];
       const identity = await generateIdentity();
       await expect(runMint({
         recipient: identity.recipient,
+        revoke: "all",
         username: "-bad-",
         out,
         client: {
@@ -660,6 +804,8 @@ describe("test-records-mint", () => {
           identity.recipient,
           "--username",
           "octocat",
+          "--revoke",
+          "all",
           "--out",
           join(out, "delivery"),
         ],
@@ -704,6 +850,8 @@ describe("test-records-mint", () => {
           identity.recipient,
           "--username",
           "octocat",
+          "--revoke",
+          "all",
           "--out",
           join(out, "delivery"),
         ],
@@ -736,14 +884,21 @@ describe("test-records-mint", () => {
     it("returns 2 and prints the usage for a command line that names no recipient", async () => {
       const requests: string[] = [];
       const code = await runMintCommand(
-        ["--username", "octocat", "--out", out],
+        [
+          "--username",
+          "octocat",
+          "--revoke",
+          "all",
+          "--out",
+          out,
+        ],
         () => "t",
         freshStore(requests),
       );
       expect(code).toBe(2);
       expect(errors).toEqual([
         "usage: test-records-mint.ts --recipient <string> " +
-        "--username <github-login> --out <dir>",
+        "--username <github-login> --revoke <all|none|key-id> --out <dir>",
       ]);
       expect(requests).toEqual([]);
     });
@@ -757,6 +912,8 @@ describe("test-records-mint", () => {
           identity.recipient,
           "--username",
           "octocat",
+          "--revoke",
+          "all",
           "--out",
           out,
         ],
@@ -784,25 +941,47 @@ describe("test-records-mint", () => {
       expect(result.code).toBe(2);
       expect(new TextDecoder().decode(result.stderr)).toBe(
         "usage: test-records-mint.ts --recipient <string> " +
-          "--username <github-login> --out <dir>\n",
+          "--username <github-login> --revoke <all|none|key-id> --out <dir>\n",
       );
     });
   });
 
   describe("parseMintArgs()", () => {
-    it("returns the trimmed inputs of a full command line", () => {
+    it("returns the inputs of a full command line, the recipient trimmed", () => {
       expect(parseMintArgs([
         "--recipient",
         " cfr1abc ",
         "--username",
         " octocat ",
+        "--revoke",
+        " none ",
         "--out",
         "delivery",
       ])).toEqual({
         recipient: "cfr1abc",
-        username: "octocat",
+        // A login with stray spaces is refused later, not mended here.
+        username: " octocat ",
+        revoke: "none",
         out: "delivery",
       });
+    });
+
+    it("reads a key id to revoke, and refuses anything else", () => {
+      const id = "0123456789abcdef0123456789abcdef01234567";
+      const line = (revoke: string) => [
+        "--recipient",
+        "cfr1abc",
+        "--username",
+        "octocat",
+        "--revoke",
+        revoke,
+        "--out",
+        "delivery",
+      ];
+      expect(parseMintArgs(line(id))?.revoke).toEqual({ keyId: id });
+      expect(parseMintArgs(line("all"))?.revoke).toBe("all");
+      expect(parseMintArgs(line("some"))).toBeUndefined();
+      expect(parseMintArgs(line("../keys/x"))).toBeUndefined();
     });
 
     it("returns undefined for malformed command lines", () => {
@@ -811,6 +990,16 @@ describe("test-records-mint", () => {
       expect(parseMintArgs(["--mystery", "x"])).toBeUndefined();
       expect(parseMintArgs(["--recipient", "r", "--out", "o"]))
         .toBeUndefined();
+      expect(
+        parseMintArgs([
+          "--recipient",
+          "r",
+          "--username",
+          "u",
+          "--out",
+          "o",
+        ]),
+      ).toBeUndefined();
     });
   });
 
@@ -919,6 +1108,7 @@ describe("test-records-mint", () => {
         },
         "sa@x",
         "octocat",
+        "all",
       )).rejects.toThrow("listing the keys");
       await expect(mintKey(
         {
@@ -931,6 +1121,7 @@ describe("test-records-mint", () => {
         },
         "sa@x",
         "octocat",
+        "all",
       )).rejects.toThrow("minting a key");
       await expect(mintKey(
         {
@@ -943,6 +1134,7 @@ describe("test-records-mint", () => {
         },
         "sa@x",
         "octocat",
+        "all",
       )).rejects.toThrow("no privateKeyData");
     });
   });

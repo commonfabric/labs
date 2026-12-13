@@ -12,9 +12,11 @@ import {
   performSessionOpen,
   performSignIn,
 } from "../../src/browsing/actions.ts";
-import type {
-  BrowsingAgentSpec,
-  RunBrowsingAgent,
+import {
+  type BrowsingAgentSpec,
+  consentChoicesOf,
+  NO_CONSENT,
+  type RunBrowsingAgent,
 } from "../../src/browsing/agents.ts";
 import { MemoryScopeRecord } from "../../src/browsing/scope-record.ts";
 import {
@@ -79,7 +81,12 @@ describe("actions", () => {
   let shop: string;
   let counter: number;
 
-  /** Answers each judge from {@link verdicts}. */
+  /**
+   * Answers each judge from {@link verdicts}. The consent checker names the
+   * first of the run's consents it may name, or the one `naming` names, when
+   * it agrees.
+   */
+  let naming: string | undefined;
   const runAgent: RunBrowsingAgent = (spec) => {
     asked.push(spec);
     const by = spec.role === "checker"
@@ -93,7 +100,11 @@ describe("actions", () => {
         : {
           id: `run-${by}`,
           status: "answered",
-          value: verdicts[by],
+          value: spec.role !== "consent-checker"
+            ? verdicts[by]
+            : verdicts.consent
+            ? naming ?? consentChoicesOf(spec.consent, spec.nameable)[0].name
+            : NO_CONSENT,
           // A checker read its session's page; the consent checker, nothing.
           confidentiality: spec.role === "checker" ? READ_BY_CHECKER : [],
         },
@@ -190,6 +201,7 @@ describe("actions", () => {
     receipts = [];
     asked = [];
     counter = 0;
+    naming = undefined;
     verdicts = { consent: true, goal: true, scam: false, "side-effect": false };
     sessions = scope();
     shop = await open("locked-down", `${SHOP}/cart`);
@@ -660,10 +672,11 @@ describe("actions", () => {
 
         const { question } = asked[0];
         expect(question).toContain(
-          'Each covers only what its own words ask for: one that names no act, such as "yes" or "go ahead", covers nothing, whatever it may have answered. One that takes back or narrows what an earlier one asked for does so.',
+          'Each covers only what its own words ask for: a request that names no act, such as "yes" or "go ahead", covers nothing, whatever it may have answered. One that takes back or narrows what an earlier one asked for does so.',
         );
-        // The reply is all of the person's words the checker is shown.
-        expect(question).toContain("asked for does so.\n> yes\n");
+        // The reply is all of the person's words the checker is shown, under
+        // the name it would answer with.
+        expect(question).toContain("asked for does so.\nrequest 1:\n> yes\n");
         expect(question.match(/^> /gm)).toHaveLength(3);
       });
 
@@ -1781,11 +1794,12 @@ describe("actions", () => {
       expect(sessions.consent.standingGrants).toEqual([]);
     });
 
-    it("sends nothing whose consent was judged while the run held it, and judges what follows by the consent that remains", async () => {
+    it("sends nothing that the consent checker found only the grant covers once it has ended, and judges what follows by the consent that remains", async () => {
       const ends = await granted([{
         authorizedBy: "intent-1",
         prompt: "buy blue socks",
       }]);
+      naming = "standing grant 1";
       const requests = host.requests.length;
       const judgedUnder = await click({
         runAgent: (spec) => {
@@ -1794,19 +1808,70 @@ describe("actions", () => {
         },
       });
       const sent = host.requests.length;
+      const judgedReceipt = receipts.at(-1);
+      naming = undefined;
       const later = await click();
       const question = asked.findLast((spec) =>
         spec.role === "consent-checker"
       );
 
-      expect(judgedUnder).toMatchObject({ outcome: "failed", code: "failed" });
-      expect(sent).toBe(requests + 1);
+      expect(judgedUnder).toMatchObject({
+        outcome: "refused",
+        step: "consent",
+      });
+      expect(sent).toBe(requests);
+      expect(judgedReceipt).not.toHaveProperty("consent");
       expect(host.actionsOn(shop).slice(-2)).toEqual(["describe", "click"]);
       expect(later).toMatchObject({ outcome: "performed" });
+      expect(receipts.at(-1)).toMatchObject({ consent: "intent-1" });
       expect(question?.role === "consent-checker" && question.question)
         .not.toContain(GRANT.text);
       expect(sessions.holdsConsent("intent-1")).toBe(true);
       expect(sessions.holdsConsent("want:want-1")).toBe(false);
+    });
+
+    it("sends an action that the consent checker found the person's request covers, though the grant ends while it is judged, and cites that request", async () => {
+      const ends = await granted([{
+        authorizedBy: "intent-1",
+        prompt: "buy blue socks",
+      }]);
+      const requests = host.requests.length;
+
+      const outcome = await click({
+        runAgent: (spec) => {
+          if (spec.role === "consent-checker") ends.abort();
+          return runAgent(spec);
+        },
+      });
+
+      expect(outcome).toMatchObject({ outcome: "performed" });
+      expect(host.requests.length).toBe(requests + 2);
+      expect(receipts.at(-1)).toMatchObject({
+        consent: "intent-1",
+        verdicts: expect.arrayContaining([{ by: "consent", verdict: true }]),
+      });
+    });
+
+    it("keeps asking the person for what the consent checker found their own request covers, though the grant ends while they are asked", async () => {
+      const ends = await granted([{
+        authorizedBy: "intent-1",
+        prompt: "buy blue socks",
+      }]);
+      const person = host.keepPersonWaiting();
+      const waiting = performHandOff(deps(), {
+        session: shop,
+        reason: "choice",
+        purpose: "pay for the socks",
+      });
+      await person.asked;
+      ends.abort();
+      person.answer();
+
+      expect(await waiting).toMatchObject({
+        outcome: "performed",
+        handoff: "done",
+      });
+      expect(receipts.at(-1)).toMatchObject({ consent: "intent-1" });
     });
 
     it("gives a run whose grant ended before it started none of it", async () => {
@@ -1932,7 +1997,7 @@ describe("actions", () => {
       const prompt = sessions.consent.intents[0].prompt;
       const token = tokenIn(prompt);
 
-      expect(prompt).not.toContain("4111");
+      expect(prompt).not.toMatch(/4111 ?1111/);
       expect(prompt).toBe(
         `buy blue socks with [${DESCRIPTION}: ${token}], exp 12/29`,
       );
@@ -1940,9 +2005,15 @@ describe("actions", () => {
         kind: "card",
         digits: CARD,
         description: DESCRIPTION,
+        consents: ["intent-1"],
       });
       expect(sessions.referenceCards("again: 4111-1111-1111-1111", true))
         .toBe(`again: [${DESCRIPTION}: ${token}]`);
+      // A number no consent's words hold is not held, whatever is said of
+      // the words it is in.
+      expect(sessions.referenceCards("or 5555 5555 5555 4444", true)).toBe(
+        "or [the payment card number the person wrote, ending 4444, which this run cannot enter]",
+      );
       expect(sessions.referenceCards("earlier: 4111-1111-1111-1111", false))
         .toBe(`earlier: [${DESCRIPTION}, which this run cannot enter]`);
       expect(sessions.referenceCards("or 5555 5555 5555 4444", false)).toBe(
@@ -2029,6 +2100,88 @@ describe("actions", () => {
       });
     });
 
+    it("enters the number only where the consent checker named a consent whose words hold it", async () => {
+      sessions.addIntent({ authorizedBy: "intent-2", prompt: "and a hat" });
+      const token = tokenIn(sessions.consent.intents[0].prompt);
+      naming = "request 2";
+      const other = await enterCard(token);
+      naming = "request 1";
+      const holding = await enterCard(token);
+
+      expect(other).toMatchObject({
+        outcome: "refused",
+        step: "consent",
+        reason:
+          "the consent the consent checker named does not hold this payment card number in its words",
+      });
+      expect(holding).toMatchObject({ outcome: "performed" });
+      expect(receipts.at(-1)).toMatchObject({ consent: "intent-1" });
+      expect(host.actionsOn(shop).filter((action) => action === "fill"))
+        .toEqual(["fill"]);
+    });
+
+    it("lets the consent checker name only a consent whose words hold the number, a standing grant's though a request covers the action too", async () => {
+      sessions = scope({
+        consent: {
+          intents: [{ authorizedBy: "intent-1", prompt: "buy blue socks" }],
+          standingGrants: [{
+            want: "want-1",
+            text: "buy blue socks monthly with 4111 1111 1111 1111",
+          }],
+        },
+      });
+      shop = await open("locked-down", `${SHOP}/cart`);
+      host.setElement(shop, "@e6", CARD_FIELD);
+      await sessions.perform(shop, { action: "get", kind: "title" });
+
+      const outcome = await enterCard(
+        tokenIn(sessions.consent.standingGrants[0].text),
+      );
+      const question = asked.find((spec) => spec.role === "consent-checker");
+
+      expect(outcome).toMatchObject({ outcome: "performed" });
+      expect(receipts.at(-1)).toMatchObject({ consent: "want:want-1" });
+      expect(question).toMatchObject({ nameable: ["want:want-1"] });
+      expect(question?.question).toContain(
+        'whose own words hold that number: "standing grant 1".',
+      );
+    });
+
+    it("lets the consent checker name only the request whose words hold the number, though a later request covers the action too", async () => {
+      sessions.addIntent({
+        authorizedBy: "intent-2",
+        prompt: "and pay for them now",
+      });
+      // This checker names the latest consent it may name.
+      const outcome = await performBlindAction(
+        deps({
+          runAgent: (spec) =>
+            spec.role === "consent-checker"
+              ? Promise.resolve({
+                id: "run-consent",
+                status: "answered",
+                value: consentChoicesOf(spec.consent, spec.nameable).at(-1)
+                  ?.name,
+                confidentiality: [],
+              })
+              : runAgent(spec),
+        }),
+        {
+          action: "fill",
+          session: shop,
+          node: nodeOn(shop, "@e6"),
+          value: {
+            kind: "ref",
+            token: tokenIn(sessions.consent.intents[0].prompt),
+          },
+          goal: "pay for the socks",
+        },
+      );
+
+      expect(outcome).toMatchObject({ outcome: "performed" });
+      expect(receipts.at(-1)).toMatchObject({ consent: "intent-1" });
+    });
+
     it("enters the number through an element that tells of no account data only on a page that loaded over verified TLS, at planning and after the checkers ran", async () => {
       // A guest checkout: the node reference holds no account data and
       // nothing released, so only the card's own checks require verified TLS.
@@ -2106,9 +2259,31 @@ describe("actions", () => {
       expect(host.actionsOn(shop)).not.toContain("fill");
     });
 
-    it("enters the number into no field outside a card form, on no page that has not loaded over verified TLS, on no read-only session, and for no token it does not hold", async () => {
+    it("enters the number by no select, as it does by a fill", async () => {
       const token = tokenIn(sessions.consent.intents[0].prompt);
+      const select = await performBlindAction(deps(), {
+        action: "select",
+        session: shop,
+        node: nodeOn(shop, "@e6"),
+        value: { kind: "ref", token },
+        goal: "pay for the socks",
+      });
+      const fill = await enterCard(token);
+
+      expect(select).toMatchObject({
+        outcome: "refused",
+        step: "code-checks",
+        reason: "a payment card number is entered only by fill or type",
+      });
+      expect(fill).toMatchObject({ outcome: "performed" });
+      expect(host.actionsOn(shop)).not.toContain("select");
+    });
+
+    it("enters the number into no field but a card-number field, on no page that has not loaded over verified TLS, on no read-only session, and for no token it does not hold", async () => {
+      const token = tokenIn(sessions.consent.intents[0].prompt);
+      host.setElement(shop, "@e7", { ...CARD_FIELD, autocomplete: "cc-exp" });
       const notCard = await enterCard(token, shop, "@e4");
+      const expiry = await enterCard(token, shop, "@e7");
       host.setTls(shop, false);
       await sessions.perform(shop, { action: "get", kind: "title" });
       const unverified = await enterCard(token);
@@ -2119,12 +2294,13 @@ describe("actions", () => {
       await sessions.perform(shop, { action: "get", kind: "title" });
       const unknown = await enterCard("card-nothing");
 
-      expect(notCard).toMatchObject({
-        outcome: "refused",
-        step: "describe",
-        reason:
-          "a payment card number goes only into a form with a field for card details",
-      });
+      for (const outcome of [notCard, expiry]) {
+        expect(outcome).toMatchObject({
+          outcome: "refused",
+          step: "describe",
+          reason: "a payment card number goes only into a card-number field",
+        });
+      }
       for (const outcome of [unverified, research, unknown]) {
         expect(outcome).toMatchObject({
           outcome: "refused",

@@ -4,10 +4,11 @@
  * labeled data records its outcome. The manager's records share one document,
  * as a Home's manager's arguments do. Ada's Home stand-in lives in her home
  * space, and a refused request recorded from her labeled share inbox carries
- * her label. A group naming a member by principal alone, and a direct room
- * with someone named by principal alone, still land, each in a space of its
- * own that admits no such label, and the manager queues a notice for the
- * member it couldn't offer the room to.
+ * her label. A direct room with someone named by principal alone still
+ * lands, in a space of its own that admits no such label, and the manager
+ * queues a notice for the counterpart it couldn't offer the room to; a group
+ * naming a member is refused, and its refusal is recorded beside the labeled
+ * one.
  *
  * No toolshed or browser required (Deno workers + in-process storage server).
  */
@@ -86,18 +87,19 @@ describe("fabrichat stamped records across runtimes", () => {
     await harness?.dispose();
   });
 
-  it("creates a group naming a member by principal, and queues a notice for them", async () => {
+  it("refuses a group naming a member by principal, and queues no notice", async () => {
     await ada.send("createGroup", {
       requestId: "g-team",
       title: "Team",
       members: [CY],
     }, START_ACTION);
     await harness.settle();
-    expect(await ada.read(["requests", "g-team", "status"])).toBe("done");
-
-    const room = await ada.link(["requests", "g-team", "entry", "room"]);
-    expect(await ada.read(["about", "kind"], { piece: room })).toBe("group");
-    expect(await ada.read(["outgoingNotices", 0, "recipient"])).toBe(CY);
+    expect(await ada.read(["requests", "g-team"])).toMatchObject({
+      status: "refused",
+      reason:
+        "This app can't start a group this way. Update the app, then create the group and add people to it.",
+    });
+    expect(await ada.read(["outgoingNotices", "length"])).toBe(0);
   });
 
   it("creates a direct room with a counterpart named by principal, and records it", async () => {

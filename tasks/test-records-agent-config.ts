@@ -1,9 +1,9 @@
 /**
- * Putting an environment variable into the configuration of the
- * harnesses that run agents. A shell profile reaches an agent whose
- * commands go through that shell; an agent that runs commands some
- * other way is reached only by telling its harness to carry the
- * variable, which is what this does.
+ * Repointing and removing an environment variable that the configuration
+ * of the harnesses that run agents carries. Earlier versions of the key
+ * tool put the key file's path there; the tool now keeps those entries
+ * pointing at the key it installed, and takes them out when it removes
+ * the key.
  *
  * These are other programs' files. Nothing here writes one that does
  * not parse, writes one whose variable is already set to something
@@ -54,15 +54,11 @@ export type ConfigWriter = (
   before: string | undefined,
 ) => Promise<boolean>;
 
-/** What one harness configuration's update did. */
+/** What one harness configuration's repointing did. */
 export type AgentConfigOutcome =
 
-  /** The variable was written into the configuration. */
-  | "added"
-  /** The configuration already carries the variable with this value. */
-  | "present"
-  /** It carries the variable with another value; nothing was written. */
-  | "conflict"
+  /** The variable now names the new value. */
+  | "repointed"
   /** The file does not parse, so nothing was written. */
   | "unreadable"
   /** The file changed while this was writing, so nothing was written. */
@@ -72,9 +68,6 @@ export interface AgentConfigUpdate {
   harness: string;
   path: string;
   outcome: AgentConfigOutcome;
-
-  /** The value already there, for a conflict. */
-  existing?: string;
 }
 
 /** What one harness configuration's removal did. */
@@ -195,67 +188,6 @@ function envBlock(
 }
 
 /**
- * Carries one variable into every installed harness's configuration,
- * returning what each one's update did.
- */
-export async function exportFromAgentConfigs(
-  name: string,
-  value: string,
-  env: Environment = Deno.env.get,
-  harnesses: readonly AgentHarness[] = AGENT_HARNESSES,
-  write: ConfigWriter = writeConfig,
-): Promise<AgentConfigUpdate[]> {
-  const updates: AgentConfigUpdate[] = [];
-  for (
-    const { harness, config: path } of await installedHarnesses(
-      env,
-      harnesses,
-    )
-  ) {
-    const read = await readConfig(path);
-    if (read.kind === "unreadable") {
-      updates.push({ harness: harness.name, path, outcome: "unreadable" });
-      continue;
-    }
-    const held = read.kind === "config" ? read.config : {};
-    const before = read.kind === "config" ? read.text : undefined;
-    const block = envBlock(held);
-    if (block === undefined) {
-      updates.push({ harness: harness.name, path, outcome: "unreadable" });
-      continue;
-    }
-    const existing = block[name];
-    if (existing === value) {
-      updates.push({ harness: harness.name, path, outcome: "present" });
-      continue;
-    }
-    if (existing !== undefined) {
-      // Whatever it is — another path, a null, a number — it is not what
-      // this tool wrote, and writing over it would take away something
-      // nothing here can put back.
-      updates.push({
-        harness: harness.name,
-        path,
-        outcome: "conflict",
-        existing: describe(existing),
-      });
-      continue;
-    }
-    const wrote = await write(
-      path,
-      { ...held, env: { ...block, [name]: value } },
-      before,
-    );
-    updates.push({
-      harness: harness.name,
-      path,
-      outcome: wrote ? "added" : "changed",
-    });
-  }
-  return updates;
-}
-
-/**
  * Takes one variable back out of every installed harness's
  * configuration, leaving a value naming anything else in place. An env
  * block with nothing left in it goes too, so the file returns to the
@@ -356,7 +288,7 @@ export async function reexportFromAgentConfigs(
     updates.push({
       harness: harness.name,
       path,
-      outcome: wrote ? "added" : "changed",
+      outcome: wrote ? "repointed" : "changed",
     });
   }
   return updates;

@@ -1308,12 +1308,25 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "result.$VIEWS.chats.requests.*",
       "result.direct.*.room",
       "result.requests.*",
+      // The manager's group member surface, gone, which
+      // `fabrichat-group-member-surface-break.md` records.
+      "result.$VIEWS.chats.accept.joinableByLink",
+      "result.$VIEWS.chats.createGroup.joinableByLink",
+      "result.$VIEWS.chats.delivered.joinableByLink",
+      "result.$VIEWS.chats.forget.joinableByLink",
+      "result.$VIEWS.chats.openDirect.joinableByLink",
+      "result.accept.joinableByLink",
+      "result.createGroup.joinableByLink",
+      "result.delivered.joinableByLink",
+      "result.forget.joinableByLink",
+      "result.openDirect.joinableByLink",
     ],
     reason:
       "a manager's room link now types the room's `messages`, which the recorded link left open; every stored room link is to a room output whose `messages` the new type admits" +
       "; the further paths it names are recorded in docs/history/pattern-compat-every-issue-paths.md" +
       "; and the outgoing notices are declared per user as well (docs/history/fabrichat-outgoing-notices-per-user-break.md)" +
-      "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)",
+      "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)" +
+      "; and the manager's group member surface is gone: `offerRoom`, `people`, `askedPeople` and `askForPeople`, and every stream event's `member` and `joinableByLink` (docs/history/fabrichat-group-member-surface-break.md)",
     record: "docs/history/fabrichat-room-link-messages-break.md",
   },
   {
@@ -1350,12 +1363,25 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "result.$VIEWS.chats.requests.*",
       "result.direct.*.room",
       "result.requests.*",
+      // The manager's group member surface, gone, which
+      // `fabrichat-group-member-surface-break.md` records.
+      "result.$VIEWS.chats.accept.joinableByLink",
+      "result.$VIEWS.chats.createGroup.joinableByLink",
+      "result.$VIEWS.chats.delivered.joinableByLink",
+      "result.$VIEWS.chats.forget.joinableByLink",
+      "result.$VIEWS.chats.openDirect.joinableByLink",
+      "result.accept.joinableByLink",
+      "result.createGroup.joinableByLink",
+      "result.delivered.joinableByLink",
+      "result.forget.joinableByLink",
+      "result.openDirect.joinableByLink",
     ],
     reason:
       "a manager's index entry now types `revision`, and a refused outcome `code`, which the recorded outcomes left open; no stored request outcome holds either" +
       "; the further paths it names are recorded in docs/history/pattern-compat-every-issue-paths.md" +
       "; and the outgoing notices are declared per user as well (docs/history/fabrichat-outgoing-notices-per-user-break.md)" +
-      "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)",
+      "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)" +
+      "; and the manager's group member surface is gone: `offerRoom`, `people`, `askedPeople` and `askForPeople`, and every stream event's `member` and `joinableByLink` (docs/history/fabrichat-group-member-surface-break.md)",
     record: "docs/history/fabrichat-index-revision-break.md",
   },
   {
@@ -1394,12 +1420,25 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // `fabrichat-room-handles-break.md` records.
       "result.$VIEWS.chats.direct.*.room",
       "result.direct.*.room",
+      // The manager's group member surface, gone, which
+      // `fabrichat-group-member-surface-break.md` records.
+      "result.$VIEWS.chats.accept.joinableByLink",
+      "result.$VIEWS.chats.createGroup.joinableByLink",
+      "result.$VIEWS.chats.delivered.joinableByLink",
+      "result.$VIEWS.chats.forget.joinableByLink",
+      "result.$VIEWS.chats.openDirect.joinableByLink",
+      "result.accept.joinableByLink",
+      "result.createGroup.joinableByLink",
+      "result.delivered.joinableByLink",
+      "result.forget.joinableByLink",
+      "result.openDirect.joinableByLink",
     ],
     reason:
       "a manager's room link now types the room's `roster`, which the recorded link left open; every stored room link is to a room output with no `roster` or with a list of profile links, which the new type admits" +
       "; the further paths it names are recorded in docs/history/pattern-compat-every-issue-paths.md" +
       "; and the outgoing notices are declared per user as well (docs/history/fabrichat-outgoing-notices-per-user-break.md)" +
-      "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)",
+      "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)" +
+      "; and the manager's group member surface is gone: `offerRoom`, `people`, `askedPeople` and `askForPeople`, and every stream event's `member` and `joinableByLink` (docs/history/fabrichat-group-member-surface-break.md)",
     record: "docs/history/fabrichat-room-link-roster-break.md",
   },
   {
@@ -1434,12 +1473,25 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // `fabrichat-room-handles-break.md` records.
       "result.$VIEWS.chats.direct.*.room",
       "result.direct.*.room",
+      // The manager's group member surface, gone, which
+      // `fabrichat-group-member-surface-break.md` records.
+      "result.$VIEWS.chats.accept.joinableByLink",
+      "result.$VIEWS.chats.createGroup.joinableByLink",
+      "result.$VIEWS.chats.delivered.joinableByLink",
+      "result.$VIEWS.chats.forget.joinableByLink",
+      "result.$VIEWS.chats.openDirect.joinableByLink",
+      "result.accept.joinableByLink",
+      "result.createGroup.joinableByLink",
+      "result.delivered.joinableByLink",
+      "result.forget.joinableByLink",
+      "result.openDirect.joinableByLink",
     ],
     reason:
       "a manager's rooms and people declare the per-session scope they are derived in; nothing is stored at either path for a reader to refuse" +
       "; the further paths it names are recorded in docs/history/pattern-compat-every-issue-paths.md" +
       "; and the outgoing notices are declared per user as well (docs/history/fabrichat-outgoing-notices-per-user-break.md)" +
-      "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)",
+      "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)" +
+      "; and the manager's group member surface is gone: `offerRoom`, `people`, `askedPeople` and `askForPeople`, and every stream event's `member` and `joinableByLink` (docs/history/fabrichat-group-member-surface-break.md)",
     record: "docs/history/fabrichat-view-scopes-break.md",
   },
   {
@@ -1494,13 +1546,42 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "result.roomMembership[].container",
       "result.roomMembership[].room",
       "result.rooms[].room",
+      // The manager's group member surface, gone, which
+      // `fabrichat-group-member-surface-break.md` records.
+      "result.$VIEWS.chats.accept.joinableByLink",
+      "result.$VIEWS.chats.accept.member",
+      "result.$VIEWS.chats.createGroup.joinableByLink",
+      "result.$VIEWS.chats.createGroup.member",
+      "result.$VIEWS.chats.delivered.joinableByLink",
+      "result.$VIEWS.chats.delivered.member",
+      "result.$VIEWS.chats.forget.joinableByLink",
+      "result.$VIEWS.chats.forget.member",
+      "result.$VIEWS.chats.joinRoom.joinableByLink",
+      "result.$VIEWS.chats.joinRoom.member",
+      "result.$VIEWS.chats.offerRoom",
+      "result.$VIEWS.chats.openDirect.joinableByLink",
+      "result.$VIEWS.chats.openDirect.member",
+      "result.accept.joinableByLink",
+      "result.accept.member",
+      "result.createGroup.joinableByLink",
+      "result.createGroup.member",
+      "result.delivered.joinableByLink",
+      "result.delivered.member",
+      "result.forget.joinableByLink",
+      "result.forget.member",
+      "result.joinRoom.joinableByLink",
+      "result.joinRoom.member",
+      "result.offerRoom",
+      "result.openDirect.joinableByLink",
+      "result.openDirect.member",
     ],
     reason:
       "a room's policy states `maxAttachments`, an optional number, where its schema took any value; no stored policy holds the key" +
       "; the further paths it names are recorded in docs/history/pattern-compat-every-issue-paths.md" +
       "; and the outgoing notices are declared per user as well (docs/history/fabrichat-outgoing-notices-per-user-break.md)" +
       "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)" +
-      "; and the people are declared per session, listed only for a session that has asked for them (docs/history/fabrichat-people-asked-break.md)",
+      "; and the people are declared per session, listed only for a session that has asked for them (docs/history/fabrichat-people-asked-break.md)" +
+      "; and the manager's group member surface is gone: `offerRoom`, `people`, `askedPeople` and `askForPeople`, and every stream event's `member` and `joinableByLink` (docs/history/fabrichat-group-member-surface-break.md)",
     record: "docs/history/fabrichat-max-attachments-break.md",
   },
   {
@@ -1543,12 +1624,25 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "result.chatManager.$VIEWS.chats.requests.*",
       "result.chatManager.direct.*.room",
       "result.chatManager.requests.*",
+      // The manager's group member surface, gone, which
+      // `fabrichat-group-member-surface-break.md` records.
+      "result.chatManager.$VIEWS.chats.accept.joinableByLink",
+      "result.chatManager.$VIEWS.chats.createGroup.joinableByLink",
+      "result.chatManager.$VIEWS.chats.delivered.joinableByLink",
+      "result.chatManager.$VIEWS.chats.forget.joinableByLink",
+      "result.chatManager.$VIEWS.chats.openDirect.joinableByLink",
+      "result.chatManager.accept.joinableByLink",
+      "result.chatManager.createGroup.joinableByLink",
+      "result.chatManager.delivered.joinableByLink",
+      "result.chatManager.forget.joinableByLink",
+      "result.chatManager.openDirect.joinableByLink",
     ],
     reason:
       "home's chat manager's rooms declare the per-session scope they are derived in; a home rolled forward still delivers them, and nothing is stored at that path for a reader to refuse" +
       "; the further paths it names are recorded in docs/history/pattern-compat-every-issue-paths.md" +
       "; and the outgoing notices are declared per user as well (docs/history/fabrichat-outgoing-notices-per-user-break.md)" +
-      "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)",
+      "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)" +
+      "; and the manager's group member surface is gone: `offerRoom`, `people`, `askedPeople` and `askForPeople`, and every stream event's `member` and `joinableByLink` (docs/history/fabrichat-group-member-surface-break.md)",
     record: "docs/history/fabrichat-view-scopes-break.md",
     requiredPatternOverride: {
       rulingBy: "Dan",
@@ -1582,12 +1676,25 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // `fabrichat-room-handles-break.md` records.
       "result.chatManager.$VIEWS.chats.direct.*.room",
       "result.chatManager.direct.*.room",
+      // The manager's group member surface, gone, which
+      // `fabrichat-group-member-surface-break.md` records.
+      "result.chatManager.$VIEWS.chats.accept.joinableByLink",
+      "result.chatManager.$VIEWS.chats.createGroup.joinableByLink",
+      "result.chatManager.$VIEWS.chats.delivered.joinableByLink",
+      "result.chatManager.$VIEWS.chats.forget.joinableByLink",
+      "result.chatManager.$VIEWS.chats.openDirect.joinableByLink",
+      "result.chatManager.accept.joinableByLink",
+      "result.chatManager.createGroup.joinableByLink",
+      "result.chatManager.delivered.joinableByLink",
+      "result.chatManager.forget.joinableByLink",
+      "result.chatManager.openDirect.joinableByLink",
     ],
     reason:
       "home's chat manager's rooms and people declare the per-session scope they are derived in; a home rolled forward still delivers them, and nothing is stored at either path for a reader to refuse" +
       "; the further paths it names are recorded in docs/history/pattern-compat-every-issue-paths.md" +
       "; and the outgoing notices are declared per user as well (docs/history/fabrichat-outgoing-notices-per-user-break.md)" +
-      "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)",
+      "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)" +
+      "; and the manager's group member surface is gone: `offerRoom`, `people`, `askedPeople` and `askForPeople`, and every stream event's `member` and `joinableByLink` (docs/history/fabrichat-group-member-surface-break.md)",
     record: "docs/history/fabrichat-view-scopes-break.md",
     requiredPatternOverride: {
       rulingBy: "Dan",
@@ -1624,12 +1731,25 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "result.chatManager.$VIEWS.chats.requests.*",
       "result.chatManager.direct.*.room",
       "result.chatManager.requests.*",
+      // The manager's group member surface, gone, which
+      // `fabrichat-group-member-surface-break.md` records.
+      "result.chatManager.$VIEWS.chats.accept.joinableByLink",
+      "result.chatManager.$VIEWS.chats.createGroup.joinableByLink",
+      "result.chatManager.$VIEWS.chats.delivered.joinableByLink",
+      "result.chatManager.$VIEWS.chats.forget.joinableByLink",
+      "result.chatManager.$VIEWS.chats.openDirect.joinableByLink",
+      "result.chatManager.accept.joinableByLink",
+      "result.chatManager.createGroup.joinableByLink",
+      "result.chatManager.delivered.joinableByLink",
+      "result.chatManager.forget.joinableByLink",
+      "result.chatManager.openDirect.joinableByLink",
     ],
     reason:
       "home's chat manager's rooms declare the per-session scope they are derived in, and its default profile moved under a slot cell as the slot break records; a home rolled forward still delivers both" +
       "; the further paths it names are recorded in docs/history/pattern-compat-every-issue-paths.md" +
       "; and the outgoing notices are declared per user as well (docs/history/fabrichat-outgoing-notices-per-user-break.md)" +
-      "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)",
+      "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)" +
+      "; and the manager's group member surface is gone: `offerRoom`, `people`, `askedPeople` and `askForPeople`, and every stream event's `member` and `joinableByLink` (docs/history/fabrichat-group-member-surface-break.md)",
     record: "docs/history/fabrichat-view-scopes-break.md",
     requiredPatternOverride: {
       rulingBy: "Dan",
@@ -1665,12 +1785,27 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // `fabrichat-room-handles-break.md` records.
       "result.$VIEWS.chats.direct.*.room",
       "result.direct.*.room",
+      // The manager's group member surface, gone, which
+      // `fabrichat-group-member-surface-break.md` records.
+      "result.$VIEWS.chats.accept.joinableByLink",
+      "result.$VIEWS.chats.createGroup.joinableByLink",
+      "result.$VIEWS.chats.delivered.joinableByLink",
+      "result.$VIEWS.chats.forget.joinableByLink",
+      "result.$VIEWS.chats.openDirect.joinableByLink",
+      "result.$VIEWS.chats.people",
+      "result.accept.joinableByLink",
+      "result.createGroup.joinableByLink",
+      "result.delivered.joinableByLink",
+      "result.forget.joinableByLink",
+      "result.openDirect.joinableByLink",
+      "result.people",
     ],
     reason:
       "a manager's request outcome now types `delivery`, and a refused one the `shared-inbox` code, which the recorded outcomes left open; no stored request outcome holds either" +
       "; the further paths it names are recorded in docs/history/pattern-compat-every-issue-paths.md" +
       "; and the outgoing notices are declared per user as well (docs/history/fabrichat-outgoing-notices-per-user-break.md)" +
-      "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)",
+      "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)" +
+      "; and the manager's group member surface is gone: `offerRoom`, `people`, `askedPeople` and `askForPeople`, and every stream event's `member` and `joinableByLink` (docs/history/fabrichat-group-member-surface-break.md)",
     record: "docs/history/fabrichat-add-member-offer-break.md",
   },
   {
@@ -1704,12 +1839,25 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // `fabrichat-room-handles-break.md` records.
       "result.chatManager.$VIEWS.chats.direct.*.room",
       "result.chatManager.direct.*.room",
+      // The manager's group member surface, gone, which
+      // `fabrichat-group-member-surface-break.md` records.
+      "result.chatManager.$VIEWS.chats.accept.joinableByLink",
+      "result.chatManager.$VIEWS.chats.createGroup.joinableByLink",
+      "result.chatManager.$VIEWS.chats.delivered.joinableByLink",
+      "result.chatManager.$VIEWS.chats.forget.joinableByLink",
+      "result.chatManager.$VIEWS.chats.openDirect.joinableByLink",
+      "result.chatManager.accept.joinableByLink",
+      "result.chatManager.createGroup.joinableByLink",
+      "result.chatManager.delivered.joinableByLink",
+      "result.chatManager.forget.joinableByLink",
+      "result.chatManager.openDirect.joinableByLink",
     ],
     reason:
       "home's chat manager's request outcomes now type `delivery`, and a refused one the `shared-inbox` code, and its rooms declare the per-session scope they are derived in; a home rolled forward still delivers both" +
       "; the further paths it names are recorded in docs/history/pattern-compat-every-issue-paths.md" +
       "; and the outgoing notices are declared per user as well (docs/history/fabrichat-outgoing-notices-per-user-break.md)" +
-      "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)",
+      "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)" +
+      "; and the manager's group member surface is gone: `offerRoom`, `people`, `askedPeople` and `askForPeople`, and every stream event's `member` and `joinableByLink` (docs/history/fabrichat-group-member-surface-break.md)",
     record: "docs/history/fabrichat-add-member-offer-break.md",
     requiredPatternOverride: {
       rulingBy: "Dan",
@@ -1743,12 +1891,27 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // `fabrichat-room-handles-break.md` records.
       "result.chatManager.$VIEWS.chats.direct.*.room",
       "result.chatManager.direct.*.room",
+      // The manager's group member surface, gone, which
+      // `fabrichat-group-member-surface-break.md` records.
+      "result.chatManager.$VIEWS.chats.accept.joinableByLink",
+      "result.chatManager.$VIEWS.chats.createGroup.joinableByLink",
+      "result.chatManager.$VIEWS.chats.delivered.joinableByLink",
+      "result.chatManager.$VIEWS.chats.forget.joinableByLink",
+      "result.chatManager.$VIEWS.chats.openDirect.joinableByLink",
+      "result.chatManager.$VIEWS.chats.people",
+      "result.chatManager.accept.joinableByLink",
+      "result.chatManager.createGroup.joinableByLink",
+      "result.chatManager.delivered.joinableByLink",
+      "result.chatManager.forget.joinableByLink",
+      "result.chatManager.openDirect.joinableByLink",
+      "result.chatManager.people",
     ],
     reason:
       "home's chat manager's request outcomes now type `delivery`, and a refused one the `shared-inbox` code, which the recorded outcomes left open; a home rolled forward still delivers them" +
       "; the further paths it names are recorded in docs/history/pattern-compat-every-issue-paths.md" +
       "; and the outgoing notices are declared per user as well (docs/history/fabrichat-outgoing-notices-per-user-break.md)" +
-      "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)",
+      "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)" +
+      "; and the manager's group member surface is gone: `offerRoom`, `people`, `askedPeople` and `askForPeople`, and every stream event's `member` and `joinableByLink` (docs/history/fabrichat-group-member-surface-break.md)",
     record: "docs/history/fabrichat-add-member-offer-break.md",
     requiredPatternOverride: {
       rulingBy: "Dan",
@@ -2047,6 +2210,12 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // which `fabrichat-room-participants-link-break.md` records.
       "result.$VIEWS.room.participants",
       "result.participants",
+      // The room's own add and its outcomes, gone, which
+      // `fabrichat-room-member-surface-break.md` records.
+      "result.$VIEWS.room.addMember",
+      "result.$VIEWS.room.addRequests",
+      "result.addMember",
+      "result.addRequests",
     ],
     reason:
       "a room's messages are objects pushed onto the list under a policy naming the new handlers, and its activity log is gone; rooms holding the keyed records are left behind" +
@@ -2055,7 +2224,8 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "; and the room's answers about its reader are per session again (docs/history/fabrichat-room-viewer-per-session-reland.md)" +
       "; the session's windows, which the room offers again, name messages in the shape the break gives every message" +
       "; and the room's `roster` is optional, a link to the stored participant list (docs/history/fabrichat-room-roster-stored-break.md)" +
-      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)",
+      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)" +
+      "; and the room offers no add of its own, so `addMember` and `addRequests` are gone (docs/history/fabrichat-room-member-surface-break.md)",
     record: "docs/history/fabrichat-pushed-messages-break.md",
   },
   {
@@ -2195,6 +2365,12 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // which `fabrichat-room-participants-link-break.md` records.
       "result.$VIEWS.room.participants",
       "result.participants",
+      // The room's own add and its outcomes, gone, which
+      // `fabrichat-room-member-surface-break.md` records.
+      "result.$VIEWS.room.addMember",
+      "result.$VIEWS.room.addRequests",
+      "result.addMember",
+      "result.addRequests",
     ],
     reason:
       "a room's messages are objects pushed onto the list under a policy naming the new handlers, and its per-user act outcomes are gone; rooms holding the keyed records are left behind" +
@@ -2203,7 +2379,8 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "; and the room's answers about its reader are per session again (docs/history/fabrichat-room-viewer-per-session-reland.md)" +
       "; the session's windows, which the room offers again, name messages in the shape the break gives every message" +
       "; and the room's `roster` is optional, a link to the stored participant list (docs/history/fabrichat-room-roster-stored-break.md)" +
-      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)",
+      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)" +
+      "; and the room offers no add of its own, so `addMember` and `addRequests` are gone (docs/history/fabrichat-room-member-surface-break.md)",
     record: "docs/history/fabrichat-pushed-messages-break.md",
   },
   {
@@ -2373,6 +2550,12 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // which `fabrichat-room-participants-link-break.md` records.
       "result.$VIEWS.room.participants",
       "result.participants",
+      // The room's own add and its outcomes, gone, which
+      // `fabrichat-room-member-surface-break.md` records.
+      "result.$VIEWS.room.addMember",
+      "result.$VIEWS.room.addRequests",
+      "result.addMember",
+      "result.addRequests",
     ],
     reason:
       "a room's messages are objects pushed onto the list under a policy naming the new handlers, and its message windows are gone; rooms holding the keyed records are left behind" +
@@ -2381,7 +2564,8 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "; and the room's answers about its reader are per session again (docs/history/fabrichat-room-viewer-per-session-reland.md)" +
       "; the session's windows, which the room offers again, name messages in the shape the break gives every message" +
       "; and the room's `roster` is optional, a link to the stored participant list (docs/history/fabrichat-room-roster-stored-break.md)" +
-      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)",
+      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)" +
+      "; and the room offers no add of its own, so `addMember` and `addRequests` are gone (docs/history/fabrichat-room-member-surface-break.md)",
     record: "docs/history/fabrichat-pushed-messages-break.md",
   },
   {
@@ -2474,12 +2658,19 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // which `fabrichat-room-participants-link-break.md` records.
       "result.$VIEWS.room.participants",
       "result.participants",
+      // The room's own add and its outcomes, gone, which
+      // `fabrichat-room-member-surface-break.md` records.
+      "result.$VIEWS.room.addMember",
+      "result.$VIEWS.room.addRequests",
+      "result.addMember",
+      "result.addRequests",
     ],
     reason:
       "a message's reply names its thread and its quote apart, in place of the one message a reply named; stored replies are left as they are, counted and shown as replying to nothing" +
       "; and the room's answers about its reader are per session again (docs/history/fabrichat-room-viewer-per-session-reland.md)" +
       "; and the room's `roster` is optional, a link to the stored participant list (docs/history/fabrichat-room-roster-stored-break.md)" +
-      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)",
+      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)" +
+      "; and the room offers no add of its own, so `addMember` and `addRequests` are gone (docs/history/fabrichat-room-member-surface-break.md)",
     record: "docs/history/fabrichat-reply-split-break.md",
   },
   {
@@ -2545,13 +2736,20 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // which `fabrichat-room-participants-link-break.md` records.
       "result.$VIEWS.room.participants",
       "result.participants",
+      // The room's own add and its outcomes, gone, which
+      // `fabrichat-room-member-surface-break.md` records.
+      "result.$VIEWS.room.addMember",
+      "result.$VIEWS.room.addRequests",
+      "result.addMember",
+      "result.addRequests",
     ],
     reason:
       "a message's reply names its thread and its quote apart, in place of the one message a reply named; stored replies are left as they are, counted and shown as replying to nothing" +
       "; and the room's answers about its reader are per session again (docs/history/fabrichat-room-viewer-per-session-reland.md)" +
       "; and the room's `roster` is optional, a link to the stored participant list (docs/history/fabrichat-room-roster-stored-break.md)" +
       "; and the room offers its members only as `members`, without `participantEntries` and `participantPrincipals` (docs/history/fabrichat-room-participant-outputs-break.md)" +
-      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)",
+      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)" +
+      "; and the room offers no add of its own, so `addMember` and `addRequests` are gone (docs/history/fabrichat-room-member-surface-break.md)",
     record: "docs/history/fabrichat-reply-split-break.md",
   },
   {
@@ -2584,12 +2782,19 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // which `fabrichat-room-participants-link-break.md` records.
       "result.$VIEWS.room.participants",
       "result.participants",
+      // The room's own add and its outcomes, gone, which
+      // `fabrichat-room-member-surface-break.md` records.
+      "result.$VIEWS.room.addMember",
+      "result.$VIEWS.room.addRequests",
+      "result.addMember",
+      "result.addRequests",
     ],
     reason:
       "a message's reply names its thread and its quote apart, in place of the one message a reply named; stored replies are left as they are, counted and shown as replying to nothing" +
       "; and the room's answers about its reader are per session again (docs/history/fabrichat-room-viewer-per-session-reland.md)" +
       "; and the room's `roster` is optional, a link to the stored participant list (docs/history/fabrichat-room-roster-stored-break.md)" +
-      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)",
+      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)" +
+      "; and the room offers no add of its own, so `addMember` and `addRequests` are gone (docs/history/fabrichat-room-member-surface-break.md)",
     record: "docs/history/fabrichat-reply-split-break.md",
   },
   {
@@ -2698,12 +2903,19 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // which `fabrichat-room-participants-link-break.md` records.
       "result.$VIEWS.room.participants",
       "result.participants",
+      // The room's own add and its outcomes, gone, which
+      // `fabrichat-room-member-surface-break.md` records.
+      "result.$VIEWS.room.addMember",
+      "result.$VIEWS.room.addRequests",
+      "result.addMember",
+      "result.addRequests",
     ],
     reason:
       "a room's answers about its reader, `canSend`, `canAdd`, `viewer` and `messageRights`, are per session, as its `#profile` wish is, so one session's answer is not another's" +
       "; and the room's `roster` is optional, a link to the stored participant list (docs/history/fabrichat-room-roster-stored-break.md)" +
       "; and the room offers its members only as `members`, without `participantEntries` and `participantPrincipals` (docs/history/fabrichat-room-participant-outputs-break.md)" +
-      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)",
+      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)" +
+      "; and the room offers no add of its own, so `addMember` and `addRequests` are gone (docs/history/fabrichat-room-member-surface-break.md)",
     record: "docs/history/fabrichat-room-viewer-per-session-reland.md",
   },
   {
@@ -2820,11 +3032,42 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "result.requests.*",
       "result.roomMembership[].container",
       "result.roomMembership[].room",
+      // The manager's group member surface, gone, which
+      // `fabrichat-group-member-surface-break.md` records.
+      "result.$VIEWS.chats.accept.joinableByLink",
+      "result.$VIEWS.chats.accept.member",
+      "result.$VIEWS.chats.createGroup.joinableByLink",
+      "result.$VIEWS.chats.createGroup.member",
+      "result.$VIEWS.chats.delivered.joinableByLink",
+      "result.$VIEWS.chats.delivered.member",
+      "result.$VIEWS.chats.forget.joinableByLink",
+      "result.$VIEWS.chats.forget.member",
+      "result.$VIEWS.chats.joinRoom.joinableByLink",
+      "result.$VIEWS.chats.joinRoom.member",
+      "result.$VIEWS.chats.offerRoom",
+      "result.$VIEWS.chats.openDirect.joinableByLink",
+      "result.$VIEWS.chats.openDirect.member",
+      "result.$VIEWS.chats.people",
+      "result.accept.joinableByLink",
+      "result.accept.member",
+      "result.createGroup.joinableByLink",
+      "result.createGroup.member",
+      "result.delivered.joinableByLink",
+      "result.delivered.member",
+      "result.forget.joinableByLink",
+      "result.forget.member",
+      "result.joinRoom.joinableByLink",
+      "result.joinRoom.member",
+      "result.offerRoom",
+      "result.openDirect.joinableByLink",
+      "result.openDirect.member",
+      "result.people",
     ],
     reason:
       "the manager's views derived under the reader's access are stored per user rather than per session, in documents of their own; a manager rolled forward lists its rooms" +
       "; and the outgoing notices are declared per user as well (docs/history/fabrichat-outgoing-notices-per-user-break.md)" +
-      "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)",
+      "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)" +
+      "; and the manager's group member surface is gone: `offerRoom`, `people`, `askedPeople` and `askForPeople`, and every stream event's `member` and `joinableByLink` (docs/history/fabrichat-group-member-surface-break.md)",
     record: "docs/history/fabrichat-view-scopes-per-user-break.md",
   },
   {
@@ -2876,11 +3119,42 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "result.chatManager.requests.*",
       "result.chatManager.roomMembership[].container",
       "result.chatManager.roomMembership[].room",
+      // The manager's group member surface, gone, which
+      // `fabrichat-group-member-surface-break.md` records.
+      "result.chatManager.$VIEWS.chats.accept.joinableByLink",
+      "result.chatManager.$VIEWS.chats.accept.member",
+      "result.chatManager.$VIEWS.chats.createGroup.joinableByLink",
+      "result.chatManager.$VIEWS.chats.createGroup.member",
+      "result.chatManager.$VIEWS.chats.delivered.joinableByLink",
+      "result.chatManager.$VIEWS.chats.delivered.member",
+      "result.chatManager.$VIEWS.chats.forget.joinableByLink",
+      "result.chatManager.$VIEWS.chats.forget.member",
+      "result.chatManager.$VIEWS.chats.joinRoom.joinableByLink",
+      "result.chatManager.$VIEWS.chats.joinRoom.member",
+      "result.chatManager.$VIEWS.chats.offerRoom",
+      "result.chatManager.$VIEWS.chats.openDirect.joinableByLink",
+      "result.chatManager.$VIEWS.chats.openDirect.member",
+      "result.chatManager.$VIEWS.chats.people",
+      "result.chatManager.accept.joinableByLink",
+      "result.chatManager.accept.member",
+      "result.chatManager.createGroup.joinableByLink",
+      "result.chatManager.createGroup.member",
+      "result.chatManager.delivered.joinableByLink",
+      "result.chatManager.delivered.member",
+      "result.chatManager.forget.joinableByLink",
+      "result.chatManager.forget.member",
+      "result.chatManager.joinRoom.joinableByLink",
+      "result.chatManager.joinRoom.member",
+      "result.chatManager.offerRoom",
+      "result.chatManager.openDirect.joinableByLink",
+      "result.chatManager.openDirect.member",
+      "result.chatManager.people",
     ],
     reason:
       "home's chat manager's views derived under the reader's access are stored per user rather than per session; a home rolled forward lists its chats" +
       "; and the outgoing notices are declared per user as well (docs/history/fabrichat-outgoing-notices-per-user-break.md)" +
-      "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)",
+      "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)" +
+      "; and the manager's group member surface is gone: `offerRoom`, `people`, `askedPeople` and `askForPeople`, and every stream event's `member` and `joinableByLink` (docs/history/fabrichat-group-member-surface-break.md)",
     record: "docs/history/fabrichat-view-scopes-per-user-break.md",
     requiredPatternOverride: {
       rulingBy: "Dan",
@@ -2918,11 +3192,40 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // `fabrichat-people-asked-break.md` records.
       "result.$VIEWS.chats.people",
       "result.people",
+      // The manager's group member surface, gone, which
+      // `fabrichat-group-member-surface-break.md` records.
+      "result.$VIEWS.chats.accept.joinableByLink",
+      "result.$VIEWS.chats.accept.member",
+      "result.$VIEWS.chats.createGroup.joinableByLink",
+      "result.$VIEWS.chats.createGroup.member",
+      "result.$VIEWS.chats.delivered.joinableByLink",
+      "result.$VIEWS.chats.delivered.member",
+      "result.$VIEWS.chats.forget.joinableByLink",
+      "result.$VIEWS.chats.forget.member",
+      "result.$VIEWS.chats.joinRoom.joinableByLink",
+      "result.$VIEWS.chats.joinRoom.member",
+      "result.$VIEWS.chats.offerRoom",
+      "result.$VIEWS.chats.openDirect.joinableByLink",
+      "result.$VIEWS.chats.openDirect.member",
+      "result.accept.joinableByLink",
+      "result.accept.member",
+      "result.createGroup.joinableByLink",
+      "result.createGroup.member",
+      "result.delivered.joinableByLink",
+      "result.delivered.member",
+      "result.forget.joinableByLink",
+      "result.forget.member",
+      "result.joinRoom.joinableByLink",
+      "result.joinRoom.member",
+      "result.offerRoom",
+      "result.openDirect.joinableByLink",
+      "result.openDirect.member",
     ],
     reason:
       "the manager's outgoing notices, derived under the reader's access, are declared per user as the value behind them is stored; a manager rolled forward lists them" +
       "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)" +
-      "; and the people are declared per session, listed only for a session that has asked for them (docs/history/fabrichat-people-asked-break.md)",
+      "; and the people are declared per session, listed only for a session that has asked for them (docs/history/fabrichat-people-asked-break.md)" +
+      "; and the manager's group member surface is gone: `offerRoom`, `people`, `askedPeople` and `askForPeople`, and every stream event's `member` and `joinableByLink` (docs/history/fabrichat-group-member-surface-break.md)",
     record: "docs/history/fabrichat-outgoing-notices-per-user-break.md",
   },
   {
@@ -2953,11 +3256,40 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // `fabrichat-people-asked-break.md` records.
       "result.chatManager.$VIEWS.chats.people",
       "result.chatManager.people",
+      // The manager's group member surface, gone, which
+      // `fabrichat-group-member-surface-break.md` records.
+      "result.chatManager.$VIEWS.chats.accept.joinableByLink",
+      "result.chatManager.$VIEWS.chats.accept.member",
+      "result.chatManager.$VIEWS.chats.createGroup.joinableByLink",
+      "result.chatManager.$VIEWS.chats.createGroup.member",
+      "result.chatManager.$VIEWS.chats.delivered.joinableByLink",
+      "result.chatManager.$VIEWS.chats.delivered.member",
+      "result.chatManager.$VIEWS.chats.forget.joinableByLink",
+      "result.chatManager.$VIEWS.chats.forget.member",
+      "result.chatManager.$VIEWS.chats.joinRoom.joinableByLink",
+      "result.chatManager.$VIEWS.chats.joinRoom.member",
+      "result.chatManager.$VIEWS.chats.offerRoom",
+      "result.chatManager.$VIEWS.chats.openDirect.joinableByLink",
+      "result.chatManager.$VIEWS.chats.openDirect.member",
+      "result.chatManager.accept.joinableByLink",
+      "result.chatManager.accept.member",
+      "result.chatManager.createGroup.joinableByLink",
+      "result.chatManager.createGroup.member",
+      "result.chatManager.delivered.joinableByLink",
+      "result.chatManager.delivered.member",
+      "result.chatManager.forget.joinableByLink",
+      "result.chatManager.forget.member",
+      "result.chatManager.joinRoom.joinableByLink",
+      "result.chatManager.joinRoom.member",
+      "result.chatManager.offerRoom",
+      "result.chatManager.openDirect.joinableByLink",
+      "result.chatManager.openDirect.member",
     ],
     reason:
       "home's chat manager's outgoing notices, derived under the reader's access, are declared per user as the value behind them is stored; a home rolled forward lists them" +
       "; and the manager's room links are handles that declare nothing of the room (docs/history/fabrichat-room-handles-break.md)" +
-      "; and the people are declared per session, listed only for a session that has asked for them (docs/history/fabrichat-people-asked-break.md)",
+      "; and the people are declared per session, listed only for a session that has asked for them (docs/history/fabrichat-people-asked-break.md)" +
+      "; and the manager's group member surface is gone: `offerRoom`, `people`, `askedPeople` and `askForPeople`, and every stream event's `member` and `joinableByLink` (docs/history/fabrichat-group-member-surface-break.md)",
     record: "docs/history/fabrichat-outgoing-notices-per-user-break.md",
     requiredPatternOverride: {
       rulingBy: "Dan",
@@ -3097,10 +3429,39 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // `fabrichat-people-asked-break.md` records.
       "result.$VIEWS.chats.people",
       "result.people",
+      // The manager's group member surface, gone, which
+      // `fabrichat-group-member-surface-break.md` records.
+      "result.$VIEWS.chats.accept.joinableByLink",
+      "result.$VIEWS.chats.accept.member",
+      "result.$VIEWS.chats.createGroup.joinableByLink",
+      "result.$VIEWS.chats.createGroup.member",
+      "result.$VIEWS.chats.delivered.joinableByLink",
+      "result.$VIEWS.chats.delivered.member",
+      "result.$VIEWS.chats.forget.joinableByLink",
+      "result.$VIEWS.chats.forget.member",
+      "result.$VIEWS.chats.joinRoom.joinableByLink",
+      "result.$VIEWS.chats.joinRoom.member",
+      "result.$VIEWS.chats.offerRoom",
+      "result.$VIEWS.chats.openDirect.joinableByLink",
+      "result.$VIEWS.chats.openDirect.member",
+      "result.accept.joinableByLink",
+      "result.accept.member",
+      "result.createGroup.joinableByLink",
+      "result.createGroup.member",
+      "result.delivered.joinableByLink",
+      "result.delivered.member",
+      "result.forget.joinableByLink",
+      "result.forget.member",
+      "result.joinRoom.joinableByLink",
+      "result.joinRoom.member",
+      "result.offerRoom",
+      "result.openDirect.joinableByLink",
+      "result.openDirect.member",
     ],
     reason:
       "the manager's room links are handles that declare nothing of the room, so reading the list loads no room; each record holds the same link, and a reader declaring the room's shape reads it as before" +
-      "; and the people are declared per session, listed only for a session that has asked for them (docs/history/fabrichat-people-asked-break.md)",
+      "; and the people are declared per session, listed only for a session that has asked for them (docs/history/fabrichat-people-asked-break.md)" +
+      "; and the manager's group member surface is gone: `offerRoom`, `people`, `askedPeople` and `askForPeople`, and every stream event's `member` and `joinableByLink` (docs/history/fabrichat-group-member-surface-break.md)",
     record: "docs/history/fabrichat-room-handles-break.md",
   },
   {
@@ -3149,10 +3510,39 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // `fabrichat-people-asked-break.md` records.
       "result.chatManager.$VIEWS.chats.people",
       "result.chatManager.people",
+      // The manager's group member surface, gone, which
+      // `fabrichat-group-member-surface-break.md` records.
+      "result.chatManager.$VIEWS.chats.accept.joinableByLink",
+      "result.chatManager.$VIEWS.chats.accept.member",
+      "result.chatManager.$VIEWS.chats.createGroup.joinableByLink",
+      "result.chatManager.$VIEWS.chats.createGroup.member",
+      "result.chatManager.$VIEWS.chats.delivered.joinableByLink",
+      "result.chatManager.$VIEWS.chats.delivered.member",
+      "result.chatManager.$VIEWS.chats.forget.joinableByLink",
+      "result.chatManager.$VIEWS.chats.forget.member",
+      "result.chatManager.$VIEWS.chats.joinRoom.joinableByLink",
+      "result.chatManager.$VIEWS.chats.joinRoom.member",
+      "result.chatManager.$VIEWS.chats.offerRoom",
+      "result.chatManager.$VIEWS.chats.openDirect.joinableByLink",
+      "result.chatManager.$VIEWS.chats.openDirect.member",
+      "result.chatManager.accept.joinableByLink",
+      "result.chatManager.accept.member",
+      "result.chatManager.createGroup.joinableByLink",
+      "result.chatManager.createGroup.member",
+      "result.chatManager.delivered.joinableByLink",
+      "result.chatManager.delivered.member",
+      "result.chatManager.forget.joinableByLink",
+      "result.chatManager.forget.member",
+      "result.chatManager.joinRoom.joinableByLink",
+      "result.chatManager.joinRoom.member",
+      "result.chatManager.offerRoom",
+      "result.chatManager.openDirect.joinableByLink",
+      "result.chatManager.openDirect.member",
     ],
     reason:
       "the manager's room links are handles that declare nothing of the room, so reading the list loads no room; each record holds the same link, and a reader declaring the room's shape reads it as before" +
-      "; and the people are declared per session, listed only for a session that has asked for them (docs/history/fabrichat-people-asked-break.md)",
+      "; and the people are declared per session, listed only for a session that has asked for them (docs/history/fabrichat-people-asked-break.md)" +
+      "; and the manager's group member surface is gone: `offerRoom`, `people`, `askedPeople` and `askForPeople`, and every stream event's `member` and `joinableByLink` (docs/history/fabrichat-group-member-surface-break.md)",
     record: "docs/history/fabrichat-room-handles-break.md",
     requiredPatternOverride: {
       rulingBy: "Dan",
@@ -3201,9 +3591,42 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
     paths: [
       "result.$VIEWS.chats.people",
       "result.people",
+      // The manager's group member surface, gone, which
+      // `fabrichat-group-member-surface-break.md` records.
+      "result.$VIEWS.chats.accept.joinableByLink",
+      "result.$VIEWS.chats.accept.member",
+      "result.$VIEWS.chats.askForPeople",
+      "result.$VIEWS.chats.askedPeople",
+      "result.$VIEWS.chats.createGroup.joinableByLink",
+      "result.$VIEWS.chats.createGroup.member",
+      "result.$VIEWS.chats.delivered.joinableByLink",
+      "result.$VIEWS.chats.delivered.member",
+      "result.$VIEWS.chats.forget.joinableByLink",
+      "result.$VIEWS.chats.forget.member",
+      "result.$VIEWS.chats.joinRoom.joinableByLink",
+      "result.$VIEWS.chats.joinRoom.member",
+      "result.$VIEWS.chats.offerRoom",
+      "result.$VIEWS.chats.openDirect.joinableByLink",
+      "result.$VIEWS.chats.openDirect.member",
+      "result.accept.joinableByLink",
+      "result.accept.member",
+      "result.askForPeople",
+      "result.askedPeople",
+      "result.createGroup.joinableByLink",
+      "result.createGroup.member",
+      "result.delivered.joinableByLink",
+      "result.delivered.member",
+      "result.forget.joinableByLink",
+      "result.forget.member",
+      "result.joinRoom.joinableByLink",
+      "result.joinRoom.member",
+      "result.offerRoom",
+      "result.openDirect.joinableByLink",
+      "result.openDirect.member",
     ],
     reason:
-      "the manager's people are declared per session, listed only for a session that has asked for them; reading them reads no room's roster until a session asks",
+      "the manager's people are declared per session, listed only for a session that has asked for them; reading them reads no room's roster until a session asks" +
+      "; and the manager's group member surface is gone: `offerRoom`, `people`, `askedPeople` and `askForPeople`, and every stream event's `member` and `joinableByLink` (docs/history/fabrichat-group-member-surface-break.md)",
     record: "docs/history/fabrichat-people-asked-break.md",
   },
   {
@@ -3235,9 +3658,42 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
     paths: [
       "result.chatManager.$VIEWS.chats.people",
       "result.chatManager.people",
+      // The manager's group member surface, gone, which
+      // `fabrichat-group-member-surface-break.md` records.
+      "result.chatManager.$VIEWS.chats.accept.joinableByLink",
+      "result.chatManager.$VIEWS.chats.accept.member",
+      "result.chatManager.$VIEWS.chats.askForPeople",
+      "result.chatManager.$VIEWS.chats.askedPeople",
+      "result.chatManager.$VIEWS.chats.createGroup.joinableByLink",
+      "result.chatManager.$VIEWS.chats.createGroup.member",
+      "result.chatManager.$VIEWS.chats.delivered.joinableByLink",
+      "result.chatManager.$VIEWS.chats.delivered.member",
+      "result.chatManager.$VIEWS.chats.forget.joinableByLink",
+      "result.chatManager.$VIEWS.chats.forget.member",
+      "result.chatManager.$VIEWS.chats.joinRoom.joinableByLink",
+      "result.chatManager.$VIEWS.chats.joinRoom.member",
+      "result.chatManager.$VIEWS.chats.offerRoom",
+      "result.chatManager.$VIEWS.chats.openDirect.joinableByLink",
+      "result.chatManager.$VIEWS.chats.openDirect.member",
+      "result.chatManager.accept.joinableByLink",
+      "result.chatManager.accept.member",
+      "result.chatManager.askForPeople",
+      "result.chatManager.askedPeople",
+      "result.chatManager.createGroup.joinableByLink",
+      "result.chatManager.createGroup.member",
+      "result.chatManager.delivered.joinableByLink",
+      "result.chatManager.delivered.member",
+      "result.chatManager.forget.joinableByLink",
+      "result.chatManager.forget.member",
+      "result.chatManager.joinRoom.joinableByLink",
+      "result.chatManager.joinRoom.member",
+      "result.chatManager.offerRoom",
+      "result.chatManager.openDirect.joinableByLink",
+      "result.chatManager.openDirect.member",
     ],
     reason:
-      "home's chat manager's people are declared per session, listed only for a session that has asked for them; reading them reads no room's roster until a session asks",
+      "home's chat manager's people are declared per session, listed only for a session that has asked for them; reading them reads no room's roster until a session asks" +
+      "; and the manager's group member surface is gone: `offerRoom`, `people`, `askedPeople` and `askForPeople`, and every stream event's `member` and `joinableByLink` (docs/history/fabrichat-group-member-surface-break.md)",
     record: "docs/history/fabrichat-people-asked-break.md",
     requiredPatternOverride: {
       rulingBy: "Dan",
@@ -3341,11 +3797,18 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // which `fabrichat-room-participants-link-break.md` records.
       "result.$VIEWS.room.participants",
       "result.participants",
+      // The room's own add and its outcomes, gone, which
+      // `fabrichat-room-member-surface-break.md` records.
+      "result.$VIEWS.room.addMember",
+      "result.$VIEWS.room.addRequests",
+      "result.addMember",
+      "result.addRequests",
     ],
     reason:
       "the room's `roster` is optional, a link to the stored participant list, so a handler reading it reads the list as stored rather than as some runtime last derived it" +
       "; and the room offers its members only as `members`, without `participantEntries` and `participantPrincipals` (docs/history/fabrichat-room-participant-outputs-break.md)" +
-      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)",
+      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)" +
+      "; and the room offers no add of its own, so `addMember` and `addRequests` are gone (docs/history/fabrichat-room-member-surface-break.md)",
     record: "docs/history/fabrichat-room-roster-stored-break.md",
   },
   {
@@ -3367,10 +3830,17 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // which `fabrichat-room-participants-link-break.md` records.
       "result.$VIEWS.room.participants",
       "result.participants",
+      // The room's own add and its outcomes, gone, which
+      // `fabrichat-room-member-surface-break.md` records.
+      "result.$VIEWS.room.addMember",
+      "result.$VIEWS.room.addRequests",
+      "result.addMember",
+      "result.addRequests",
     ],
     reason:
       "a room offers its members only as `members`, so `participantEntries` and `participantPrincipals`, derived from it in other shapes, are gone" +
-      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)",
+      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)" +
+      "; and the room offers no add of its own, so `addMember` and `addRequests` are gone (docs/history/fabrichat-room-member-surface-break.md)",
     record: "docs/history/fabrichat-room-participant-outputs-break.md",
   },
   {
@@ -3385,10 +3855,38 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "20261210T212710Z-4u3ryqBKGesNrw_D",
       "20261210T230436Z--qjGEpq1FYaDByFV",
     ],
-    paths: ["result.$VIEWS.room.participants", "result.participants"],
+    paths: [
+      "result.$VIEWS.room.participants",
+      "result.participants",
+      // The room's own add and its outcomes, gone, which
+      // `fabrichat-room-member-surface-break.md` records.
+      "result.$VIEWS.room.addMember",
+      "result.$VIEWS.room.addRequests",
+      "result.addMember",
+      "result.addRequests",
+    ],
     reason:
-      "a room's `participants` is optional, a link to the roster its space's root stores, so a handler reading it reads the list as stored rather than as some runtime last derived it",
+      "a room's `participants` is optional, a link to the roster its space's root stores, so a handler reading it reads the list as stored rather than as some runtime last derived it" +
+      "; and the room offers no add of its own, so `addMember` and `addRequests` are gone (docs/history/fabrichat-room-member-surface-break.md)",
     record: "docs/history/fabrichat-room-participants-link-break.md",
+  },
+  {
+    // A room offers no add of its own: a room's space is offered to someone
+    // through the space itself. `addMember` and the per-user `addRequests`
+    // that recorded each add's outcome are gone; `canAdd` stays, saying
+    // whether the reader may offer the space. These are the baselines no
+    // other entry names.
+    pattern: "system/fabrichat/room.tsx",
+    baselines: ["20261211T001353Z-ewcY06cQgsr6ZRCp"],
+    paths: [
+      "result.$VIEWS.room.addMember",
+      "result.$VIEWS.room.addRequests",
+      "result.addMember",
+      "result.addRequests",
+    ],
+    reason:
+      "a room offers no add of its own, so `addMember` and `addRequests` are gone; a room's space is offered through the space itself, and FabriChat drops what an older room stored of its adds",
+    record: "docs/history/fabrichat-room-member-surface-break.md",
   },
   {
     // The Loom root offers its participants as a link to the roster it
@@ -3435,5 +3933,125 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
     reason:
       "`spentByCategory` is a list of `{ category, spent }` entries, so a category is a value and never a record key, which storage holds to 1,024 code points",
     record: "docs/history/budget-tracker-category-entries-break.md",
+  },
+  {
+    // The manager's group member surface goes: `offerRoom`, `people`,
+    // `askedPeople` and `askForPeople` leave its result and views, and every
+    // stream's event loses `member` and `joinableByLink`, since the streams
+    // share one event type. These are the baselines no earlier entry names.
+    pattern: "system/fabrichat/manager.tsx",
+    baselines: [
+      "20261122T212043Z-2BSodCky2TYd_kwu",
+      "20261203T184450Z-Q6iz23jW8-xAw_Ja",
+      "20261203T202124Z-CuAE1ksBEwSRCYfh",
+      "20261203T222839Z-BfbcY_qS2i1V7yQg",
+      "20261211T001353Z-CYlGhr62RNDZHqAn",
+      "20261211T024947Z-xEDZoxezoh-sPXZR",
+      "20261211T192711Z-40GlXFJM0Ka0H65k",
+      "20261211T192808Z-J6tVFmp-L26BWOSl",
+      "20261211T194705Z-ExVhsPCAZHA9aru6",
+      "20261211T213616Z-ShfoTQzkrS1b2jRK",
+      "20261211T235058Z-v75T1UH-gk7Mv_4L",
+    ],
+    paths: [
+      "result.$VIEWS.chats.accept.joinableByLink",
+      "result.$VIEWS.chats.accept.member",
+      "result.$VIEWS.chats.askForPeople",
+      "result.$VIEWS.chats.askedPeople",
+      "result.$VIEWS.chats.createGroup.joinableByLink",
+      "result.$VIEWS.chats.createGroup.member",
+      "result.$VIEWS.chats.delivered.joinableByLink",
+      "result.$VIEWS.chats.delivered.member",
+      "result.$VIEWS.chats.forget.joinableByLink",
+      "result.$VIEWS.chats.forget.member",
+      "result.$VIEWS.chats.joinRoom.joinableByLink",
+      "result.$VIEWS.chats.joinRoom.member",
+      "result.$VIEWS.chats.offerRoom",
+      "result.$VIEWS.chats.openDirect.joinableByLink",
+      "result.$VIEWS.chats.openDirect.member",
+      "result.$VIEWS.chats.people",
+      "result.accept.joinableByLink",
+      "result.accept.member",
+      "result.askForPeople",
+      "result.askedPeople",
+      "result.createGroup.joinableByLink",
+      "result.createGroup.member",
+      "result.delivered.joinableByLink",
+      "result.delivered.member",
+      "result.forget.joinableByLink",
+      "result.forget.member",
+      "result.joinRoom.joinableByLink",
+      "result.joinRoom.member",
+      "result.offerRoom",
+      "result.openDirect.joinableByLink",
+      "result.openDirect.member",
+      "result.people",
+    ],
+    reason:
+      "the manager's group member surface is gone: `offerRoom`, `people`, `askedPeople` and `askForPeople`, and every stream event's `member` and `joinableByLink`; a group is created with its creator alone, and a `createGroup` naming members is refused",
+    record: "docs/history/fabrichat-group-member-surface-break.md",
+  },
+  {
+    // Home types its `chatManager` as the manager's output, so the manager's
+    // group member surface leaving reaches Home's contract too. Home is a
+    // required pattern, so it carries the ruling that lets it name one. These
+    // are the baselines no earlier entry names.
+    pattern: "system/home/home.tsx",
+    baselines: [
+      "20261122T212043Z-bgaxRNPqAXnNEb_U",
+      "20261123T230559Z-oYjFbXRKd-7e1ox_",
+      "20261203T184450Z-FBwki4R5ZuTo8JJf",
+      "20261203T202124Z-ywDqOzTBMPNcuKhk",
+      "20261203T222839Z-r5dDB9LLQPkP_X6l",
+      "20261211T001353Z-hi3xGDuzQP22s9EH",
+      "20261211T024947Z-PKU8fKh4u9q6PXIe",
+      "20261211T192711Z-Lav1sEodWyUhfwmP",
+      "20261211T192808Z-eVFfHlZWIvnXXU_z",
+      "20261211T194705Z-j2kGWy6xKTHtP_h4",
+      "20261211T213616Z-GzURLzb-5iugP8k1",
+      "20261211T235058Z-DlpXVIDCv-p0qNrf",
+    ],
+    paths: [
+      "result.chatManager.$VIEWS.chats.accept.joinableByLink",
+      "result.chatManager.$VIEWS.chats.accept.member",
+      "result.chatManager.$VIEWS.chats.askForPeople",
+      "result.chatManager.$VIEWS.chats.askedPeople",
+      "result.chatManager.$VIEWS.chats.createGroup.joinableByLink",
+      "result.chatManager.$VIEWS.chats.createGroup.member",
+      "result.chatManager.$VIEWS.chats.delivered.joinableByLink",
+      "result.chatManager.$VIEWS.chats.delivered.member",
+      "result.chatManager.$VIEWS.chats.forget.joinableByLink",
+      "result.chatManager.$VIEWS.chats.forget.member",
+      "result.chatManager.$VIEWS.chats.joinRoom.joinableByLink",
+      "result.chatManager.$VIEWS.chats.joinRoom.member",
+      "result.chatManager.$VIEWS.chats.offerRoom",
+      "result.chatManager.$VIEWS.chats.openDirect.joinableByLink",
+      "result.chatManager.$VIEWS.chats.openDirect.member",
+      "result.chatManager.$VIEWS.chats.people",
+      "result.chatManager.accept.joinableByLink",
+      "result.chatManager.accept.member",
+      "result.chatManager.askForPeople",
+      "result.chatManager.askedPeople",
+      "result.chatManager.createGroup.joinableByLink",
+      "result.chatManager.createGroup.member",
+      "result.chatManager.delivered.joinableByLink",
+      "result.chatManager.delivered.member",
+      "result.chatManager.forget.joinableByLink",
+      "result.chatManager.forget.member",
+      "result.chatManager.joinRoom.joinableByLink",
+      "result.chatManager.joinRoom.member",
+      "result.chatManager.offerRoom",
+      "result.chatManager.openDirect.joinableByLink",
+      "result.chatManager.openDirect.member",
+      "result.chatManager.people",
+    ],
+    reason:
+      "home's chat manager's group member surface is gone: `offerRoom`, `people`, `askedPeople` and `askForPeople`, and every stream event's `member` and `joinableByLink`; a group is created with its creator alone, and a `createGroup` naming members is refused",
+    record: "docs/history/fabrichat-group-member-surface-break.md",
+    requiredPatternOverride: {
+      rulingBy: "Dan",
+      on: "2026-12-12",
+      reason: "Dan, Q22-A, 2026-12-12: retire FabriChat's group member surface",
+    },
   },
 ];

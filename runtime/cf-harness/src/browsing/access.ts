@@ -13,6 +13,7 @@ import type {
 import type { BrowsingReceipt } from "../contracts/browsing-receipt.ts";
 import type { BrowsingStandingGrant } from "./agents.ts";
 import type { Need, NeedSchema } from "./needs.ts";
+import type { ReadingSlot } from "./reading.ts";
 import type { BrowsingScopeRecord } from "./scope-record.ts";
 import { BrowsingSessions } from "./sessions.ts";
 import type { TypedAnswerSchema } from "./typed-answer.ts";
@@ -113,6 +114,12 @@ export type BrowsingAccess =
   | {
     role: "main";
     sessions: BrowsingSessions;
+
+    /**
+     * For the main agent of a reading run (CFC BD36), the site it reads at,
+     * the answers it was given, and the value it gives its need.
+     */
+    reading?: ReadingSlot;
   }
   | {
     role: "research";
@@ -134,6 +141,13 @@ export type BrowsingAccess =
     /** Its one locked-down session. */
     session: string;
     answer: BrowsingAnswerSlot;
+
+    /**
+     * Set for a reader that may scroll all the same: one of a reading run,
+     * whose only released value is its need's text, which was released to
+     * the session's site before the run started (CFC BD36).
+     */
+    scrolls?: true;
   }
   | {
     role: "consent-checker";
@@ -186,6 +200,12 @@ export interface MainBrowsingInputs {
 
   /** Where the run's browsing receipts go. */
   onReceipt?: (receipt: BrowsingReceipt) => void | Promise<void>;
+
+  /**
+   * Whether the host keeps the browsing scopes the harness mints for reading
+   * runs (CFC BD36): what it declared as `"scopes": true`.
+   */
+  readingScopes?: boolean;
 }
 
 /**
@@ -236,6 +256,7 @@ export const mainBrowsingAccess = (
       ...(inputs.onReceipt !== undefined
         ? { onReceipt: inputs.onReceipt }
         : {}),
+      ...(inputs.readingScopes === true ? { readingScopes: true } : {}),
     }),
   };
 };

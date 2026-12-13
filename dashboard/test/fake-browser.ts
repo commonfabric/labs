@@ -62,6 +62,8 @@ export type Mark =
     readonly color: string;
     readonly alpha: number;
     readonly lineWidth: number;
+    /** Whether the line was dashed, for a stroke. */
+    readonly dashed: boolean;
     /** The path the mark was clipped to, or `null`. */
     readonly clip: readonly Shape[] | null;
   }
@@ -343,6 +345,7 @@ class Fake2D implements Recorded2D {
   #path: Shape[] = [];
   #at: readonly number[] = [0, 0];
   #clip: readonly Shape[] | null = null;
+  #dash: readonly number[] = [];
   #saved: (readonly Shape[] | null)[] = [];
 
   setTransform(scale: number): void {
@@ -368,6 +371,10 @@ class Fake2D implements Recorded2D {
 
   beginPath(): void {
     this.#path = [];
+  }
+
+  setLineDash(segments: readonly number[]): void {
+    this.#dash = [...segments];
   }
 
   arc(x: number, y: number, r: number): void {
@@ -420,6 +427,7 @@ class Fake2D implements Recorded2D {
       color,
       alpha: this.globalAlpha,
       lineWidth: this.lineWidth,
+      dashed: this.#dash.length > 0,
       clip: this.#clip,
     });
   }

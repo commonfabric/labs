@@ -2281,6 +2281,35 @@ describe("agent runner", () => {
       });
     }
 
+    it("writes a submitted result into the space as the model gave it, a number shaped like a payment card number included, and leaves no result file in the workspace", async () => {
+      // An IMEI passes the Luhn check a payment card number does, and the
+      // schema's `pattern` holds only for its digits as written.
+      const imei = "490154203237518";
+      const seen = await startHarnessRunner(async ({ engine }) => {
+        await engine.invokeBuiltinTool("submit_result", { result: { imei } });
+        return loopResult("run-card-shaped-result");
+      });
+      const result = await submit({
+        resultSchema: {
+          type: "object",
+          properties: { imei: { type: "string", pattern: "^[0-9]{15}$" } },
+          required: ["imei"],
+        },
+      });
+
+      const record = await waitForState(result, "completed");
+
+      expect(record.errorCode).toBeUndefined();
+      const written = recordOf(result).key("result").resolveAsCell();
+      await written.sync();
+      expect(written.get()).toEqual({ imei });
+      expect(
+        Array.from(
+          Deno.readDirSync(join(seen().workspaces[0], ".job-results")),
+        ),
+      ).toEqual([]);
+    });
+
     it("hands the run a task starting with `-` as its prompt", async () => {
       // An argument after a flag that starts with `-` reads as a flag of its
       // own, so the task has to reach the harness in the `=` spelling.

@@ -71,18 +71,17 @@ them can fail with a `CommitConvergenceError` and be lost. The shell sets no
 preferred profile space, so it does not produce this.
 
 What the rendering derives of its reader is stored for each user, in `PerUser`
-values: whether its composers are disabled,
-whether its retitle and add controls show, and one small record of the reader,
-their principal, whether they can send, and whether they hold OWNER. Each
-message row decides its own edit, delete, and obliterate controls from that
-record and its message, in one `PerUser` value of the row, beside one value it
-derives from the message alone, which every reader shares. For each emoji its
-message holds reactions with, the row derives one more `PerUser` value, which
-says whether the reader is among the emoji's reactors. A page load is a new
-session, so a value stored for each session is derived again by every load, and
-a runtime that serves the room derives it for every load. Stored for each user,
-it is derived once for that user, and a later load of theirs derives none of it
-again.
+values: whether its composers are disabled, whether its retitle control shows,
+and one small record of the reader, their principal, whether they can send, and
+whether they hold OWNER. Each message row decides its own edit, delete, and
+obliterate controls from that record and its message, in one `PerUser` value of
+the row, beside one value it derives from the message alone, which every reader
+shares. For each emoji its message holds reactions with, the row derives one
+more `PerUser` value, which says whether the reader is among the emoji's
+reactors. A page load is a new session, so a value stored for each session is
+derived again by every load, and a runtime that serves the room derives it for
+every load. Stored for each user, it is derived once for that user, and a later
+load of theirs derives none of it again.
 
 `members` is computed by `memberSet()`, in the shared social-space code
 (`patterns/system/social-space/member-set.ts`), from the space's access list,
@@ -112,18 +111,6 @@ another, and a thread open in one is open in the next page load. The main
 composer's draft is a cell no derivation reads, so typing changes nothing the
 room derives. A reader has one editor open at a time: opening the editor of
 one message closes the one open on another.
-
-The add control's picker of people is a pattern of its own, which the room
-instantiates only while its reader has it open. The **Add people from your
-chats** control opens it for the user and asks their manager for its people
-for the session, and **Done adding from your chats** closes it. The manager
-lists its people for each session that asks, so what the picker derives is the
-session's own: a reader who leaves it open has the room derive it again on
-every load until they close it, and a reader who hasn't opened it holds none.
-The control that opens the picker shows to every reader who can add, whether
-or not they have a manager, since it reads nothing of the manager. An open
-picker with no one to offer and no manager to ask says that there is no one
-from the reader's chats to add.
 
 The main composer and each thread hold independent drafts, each with the exact
 text and the identity of its latest edit. Each thread composer owns a draft cell,

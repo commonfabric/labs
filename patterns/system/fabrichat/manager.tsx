@@ -19,10 +19,11 @@
  *
  * It creates each room with `inSpace()` as the root of a space of its own,
  * which declares itself a `fabrichat-room`. The space grants the room's
- * creator and each other member named at creation OWNER, and no one else,
- * except that a group made joinable by its link grants everyone WRITE as well.
- * After that, who is in the space is the space's business: any OWNER may add
- * someone from the room's own rendering, and the manager never changes it.
+ * creator OWNER, and a direct room's counterpart too, and no one else. After
+ * that, who is in the space is the space's business: someone is offered the
+ * space through the space itself, as a host's people panel or a client's
+ * share verbs do, and the manager never changes it. A group is created with
+ * its creator alone, who then offers it to others that way.
  *
  * The room keeps its space's participants itself, and the manager adds its
  * user to them when it creates a room. Accepting or joining a room lists it
@@ -32,24 +33,15 @@
  * `participants` links to: the roster the room stores, or, for a room that
  * isn't its space's root, the one that root stores.
  *
- * A new room is offered to each other member whose profile the request names,
- * through each share inbox their profiles point at, once per inbox, in the
- * envelope a share inbox takes, and each of those members is added to the
- * room's participants, wherever their profiles point. A member whose profiles
- * point at no inbox is added all the same, sent nothing, and gets no notice. A
- * notice is queued for each other member the request names only by principal.
- * A member someone adds to a room later, from the room, is offered it the same
- * way, through `offerRoom`. A direct room's counterpart who got a notice
- * instead is offered the room the same way once a later start with them names
- * a profile of theirs, until they join it. The notice stays, and is no longer
+ * A new direct room is offered to its counterpart when the request names
+ * their profile, through the share inbox the profile points at, in the
+ * envelope a share inbox takes, and the counterpart is added to the room's
+ * participants, wherever the profile points. A counterpart whose profile
+ * points at no inbox is added all the same, sent nothing, and gets no notice.
+ * A notice is queued for a counterpart the request names only by principal,
+ * who is offered the room the same way once a later start with them names a
+ * profile of theirs, until they join it. The notice stays, and is no longer
  * listed once the offer puts them on the room's roster.
- *
- * The people the user's rooms list, each by the principal their profile
- * attests, are what the manager's rendering offers to name a new group's
- * members by, so that each is offered the group, once a session asks for
- * them. A member added to a room by principal alone is offered it through the
- * profiles the rosters of the direct room shared with them, and of the room
- * itself, list.
  */
 import {
   type Cell,
@@ -101,7 +93,6 @@ import {
   type SharedSpaceNoticeMark,
 } from "../shared-space/shared-space-catalog.ts";
 import { shortDid } from "../social-space/short-did.ts";
-import { sameNameMarks } from "./logic.ts";
 import { listsRoomIn } from "./room-records.tsx";
 import FabriChatRoom from "./room.tsx";
 import {
@@ -276,7 +267,6 @@ export const START_OUTCOMES_KEPT = 16;
 export type ManagerAct =
   | "openDirect"
   | "createGroup"
-  | "offerRoom"
   | "accept"
   | "joinRoom"
   | "forget"
@@ -306,44 +296,40 @@ export interface ManagerStreamEvent {
   /** The DID of a direct room's other member. */
   counterpart?: string;
 
-  /** The DID of a member added to a room, whom `offerRoom` offers it to. */
-  member?: string;
-
   /**
    * A direct room's other member's profile, through whose share inbox a new
-   * room, or a found one that was offered them nothing, is offered to them, or
-   * the profile of a member added to a room, through whose share inbox
-   * `offerRoom` offers it.
+   * room, or a found one that was offered them nothing, is offered to them.
    */
   // `Cell<…>` is written out rather than reached through an alias: the
   // event's schema marks a reference position only where the wrapper is
   // written in the event type.
   profile?: Cell<ChatManagerProfile>;
 
-  /** The DIDs of a new group room's other members. */
+  /**
+   * Other members for a new group room, which the manager refuses unless the
+   * list is empty (`GROUP_MEMBERS_REFUSAL`): a group is created with its
+   * creator alone, who offers its space to people once it exists.
+   */
+  // Declared so that a request naming members is read, and refused, rather
+  // than creating a group with no one in it but its creator.
+  // TODO(group-members-field): Remove, with `profiles`, once no installed
+  // client sends a `createGroup` naming members, recording the contract break
+  // that removing them is.
   members?: string[];
 
   /**
-   * The profiles of more of a new group room's other members, each naming the
-   * member whose own profile it is (`profileOwnerOf()`), through whose share
-   * inbox the room is offered to them. A profile that is no one's names no
-   * one, and the request is refused.
+   * Profiles of other members for a new group room, which the manager
+   * refuses unless the list is empty, as it refuses `members`.
    */
   // `Cell<…>` is written out rather than reached through an alias: the
   // event's schema marks a reference position only where the wrapper is
-  // written in the event type.
+  // written in the event type, and a refusal reads none of what it links.
   profiles?: Cell<ChatManagerProfile>[];
 
   /** A new group room's title. */
   title?: string;
 
-  /**
-   * Whether a new group room admits anyone who has its link; absent for a room
-   * admitting its members alone.
-   */
-  joinableByLink?: boolean;
-
-  /** A room to offer, accept, join, or forget. */
+  /** A room to accept, join, or forget. */
   room?: Cell<ChatRoomLink>;
 
   /** The container whose explicit `chatRoom` declaration names the room. */
@@ -415,27 +401,10 @@ export interface ManagerStreamEvent {
 export interface GroupDraft {
   /** The room's title. */
   title: string;
-
-  /** The other members' DIDs, one per line or separated by spaces. */
-  members: string;
-
-  /**
-   * The profiles of more of the other members, picked from the people the
-   * user's rooms list; absent for none.
-   */
-  picked?: Cell<ChatManagerProfile>[];
-
-  /** Whether the room admits anyone who has its link. */
-  joinableByLink: boolean;
 }
 
 /** An empty group draft. */
-const EMPTY_DRAFT = {
-  title: "",
-  members: "",
-  picked: [],
-  joinableByLink: false,
-} satisfies GroupDraft;
+const EMPTY_DRAFT = { title: "" } satisfies GroupDraft;
 
 /** The manager's records, and a rendered control's bindings. */
 export interface ManagerActState {
@@ -466,7 +435,7 @@ export interface ManagerActState {
   /** Notices waiting for a client to deliver them. */
   outgoingNotices: NoticesCell;
 
-  /** Offers a newly created room to the members a request named profiles of. */
+  /** Offers a direct room to its counterpart, or queues them a notice of it. */
   offerRooms: Stream<OfferRoomEvent>;
 
   /**
@@ -477,13 +446,6 @@ export interface ManagerActState {
 
   /** Lists a newly created room in the user's catalog. */
   listRooms: Stream<ListRoomsEvent>;
-
-  /**
-   * Offers a room a member was added to through the profiles found for
-   * them, and records how they were told; absent for every act but
-   * `offerRoom`.
-   */
-  offerMember?: Stream<OfferMemberEvent>;
 
   /** The session's group draft, which a rendered create reads. */
   draft: Writable<GroupDraft>;
@@ -518,34 +480,20 @@ export interface ManagerActState {
   revision?: string;
 }
 
-/** The DIDs in `text`, separated by spaces, commas, or lines. */
-const principalsIn = (text: string): string[] =>
-  text.split(/[\s,]+/).filter((part) => part !== "");
+/**
+ * Why a `createGroup` naming other members is refused: a group is created
+ * with its creator alone, who offers its space to people once it exists, and
+ * a client naming members predates that, so the person is told to update it.
+ */
+export const GROUP_MEMBERS_REFUSAL =
+  "This app can't start a group this way. Update the app, then create the group and add people to it.";
 
 /**
- * A member a request names by profile, with the principal whose own profile
- * it is (`profileOwnerOf()`); absent when it is no one's.
+ * Whether `list`, a `createGroup`'s `members` or `profiles`, names anyone:
+ * anything but an empty list, or the field's absence.
  */
-interface NamedMember {
-  /** The member's profile. */
-  profile: Cell<ChatManagerProfile>;
-
-  /** The principal the profile attests. */
-  recipient?: string;
-}
-
-/** `members`, without duplicates, `self`, or anything but a DID. */
-const otherMembers = (
-  members: readonly unknown[],
-  self: string,
-): DID[] =>
-  members.reduce<DID[]>(
-    (found, member) =>
-      isPrincipalDID(member) && member !== self && !found.includes(member)
-        ? [...found, member]
-        : found,
-    [],
-  );
+const namesAnyone = (list: unknown): boolean =>
+  list !== undefined && !(Array.isArray(list) && list.length === 0);
 
 /** Removes the outcome `requests` holds under `id`. */
 const discardOutcome = (requests: RequestsCell, id: string): void => {
@@ -975,10 +923,10 @@ export interface OfferRoomEvent {
   /** The id of the request that created the room, which keys the offer. */
   id: string;
 
-  /** A group room's title, or empty for a direct room. */
+  /** The title the offer shows, which a direct room's leaves empty. */
   title: string;
 
-  /** The members to offer it to. */
+  /** The members to offer it to: a direct room's counterpart. */
   members: OfferedMember[];
 
   /**
@@ -1117,6 +1065,11 @@ const offerEnvelope = (
  * It runs as an event of its own, queued by the act that creates or offers
  * the room, so that it reads the room's space once the room's creation has
  * committed. While the space is not known, nothing is sent.
+ *
+ * The rooms it offers are direct rooms: a direct room's counterpart is the
+ * one person besides its creator whom the room's space admits at creation,
+ * so it is the manager that tells them of it. Anyone else is offered a room
+ * through its space.
  */
 const offerRooms = handler<OfferRoomEvent, OfferRoomsState>(
   (event, state) => {
@@ -1184,128 +1137,6 @@ const deliverOffers = handler<
   },
 );
 
-/**
- * What offering a room to a member someone added to it asks: the request,
- * the room, the member, and where to find their profiles.
- */
-export interface OfferMemberEvent {
-  /** Keys the request's outcome, and the offer. */
-  requestId: string;
-
-  /** The room. */
-  // `Cell<…>` is written out rather than reached through an alias: the
-  // event's schema marks a reference position only where the wrapper is
-  // written in the event type.
-  room: Cell<ChatRoomLink>;
-
-  /** The room's title, which the offer carries. */
-  title: string;
-
-  /** The member's DID. */
-  member: string;
-
-  /** The member's profiles, when the add named one. */
-  // `Cell<…>` is written out rather than reached through an alias, as for
-  // `room`.
-  profiles: Cell<ChatManagerProfile>[];
-
-  /**
-   * The rooms whose rosters the member's profiles are read from, when the
-   * add named none.
-   */
-  // `Cell<…>` is written out rather than reached through an alias, as for
-  // `room`.
-  rosters: Cell<ChatRoomLink>[];
-}
-
-/** What `offerMember` is bound to. */
-interface OfferMemberState {
-  /** Each request's outcome. */
-  requests: RequestsCell;
-
-  /** Discards the outcomes the manager no longer keeps. */
-  pruneOutcomes: Stream<PruneOutcomesEvent>;
-
-  /** Notices waiting for a client to deliver them. */
-  outgoingNotices: NoticesCell;
-
-  /** Offers a room to the members it names. */
-  offerRooms: Stream<OfferRoomEvent>;
-}
-
-/**
- * The profiles attesting `member` that the rosters of `rooms` list, in the
- * order the rooms, and then each roster, list them. A room's roster is read
- * as it was last stored. A profile two of the rosters list is listed twice,
- * which `offerRooms` and `deliverOffers` treat as once.
- */
-const memberProfilesIn = (
-  rooms: readonly Cell<ChatRoomLink>[],
-  member: string,
-): Cell<ChatManagerProfile>[] =>
-  rooms.flatMap((room) => room.key("participants").get() ?? []).filter((
-    profile,
-  ) => profileOwnerOf(profile) === member);
-
-/**
- * Offers the room an add admitted a member to, for `offerRoom`, which has
- * found that this user may: through the profiles the event names, or, where
- * it names none, those the rosters of its `rosters` rooms list for the member.
- * A member with no profile found gets a notice instead, and the request's
- * outcome says which. The offer is sent by `offerRooms`, an event of its own,
- * which reads where the profiles point apart from the outcome recorded here.
- * It runs as an event of its own so that the rosters are read through links
- * its event types as rooms, and a request with an outcome already recorded
- * changes nothing.
- */
-const offerMember = handler<OfferMemberEvent, OfferMemberState>(
-  (event, state) => {
-    const requestId = event?.requestId;
-    if (typeof requestId !== "string") return;
-    const earlier = state.requests.key(requestId).get();
-    if (earlier !== undefined && earlier.status !== "pending") return;
-    const profiles = (event.profiles ?? []).length > 0
-      ? event.profiles
-      : memberProfilesIn(event.rosters ?? [], event.member);
-    if (profiles.length === 0) {
-      state.outgoingNotices.push(
-        noticeFor(event.member, requestId, event.room),
-      );
-      keepOutcome(state.requests, state.pruneOutcomes, requestId, {
-        status: "done",
-        delivery: "noticed",
-      });
-      return;
-    }
-    state.offerRooms.send({
-      room: event.room,
-      id: requestId,
-      title: event.title ?? "",
-      members: [{ recipient: event.member, profiles }],
-    });
-    keepOutcome(state.requests, state.pruneOutcomes, requestId, {
-      status: "done",
-      delivery: "offered",
-    });
-  },
-);
-
-/** What `askForPeople` is bound to. */
-interface AskForPeopleState {
-  /** Whether the session has asked for the people its rooms hold. */
-  asked: Writable<boolean>;
-}
-
-/**
- * Records that the session has asked for the people its rooms hold, as a
- * picker of them is opened, so that `askedPeople` reads the listed rooms'
- * rosters from then on. It writes nothing else, so it takes no reviewed
- * gesture.
- */
-const askForPeople = handler<unknown, AskForPeopleState>((_event, state) => {
-  if (state.asked.get() !== true) state.asked.set(true);
-});
-
 /** What joining a room asks: the room, and the profile to join it as. */
 export interface JoinRoomsEvent {
   /** The room to join. */
@@ -1329,7 +1160,7 @@ function joinStreamOf(room: Cell<ChatRoomLink>): unknown {
 /**
  * Adds the event's profile to the room's participants, through the room's own
  * `addParticipant`, the one writer its roster admits, so that whoever creates
- * a room, and each member it is offered to by a profile, is listed in it
+ * a room, and a direct room's counterpart it is offered to by a profile, is listed in it
  * without a step of their own. It runs as an event of its own, queued by the
  * act that creates or offers the room, so that the room's streams exist when
  * it sends. A profile that hasn't resolved is added to nothing.
@@ -1477,29 +1308,22 @@ interface RoomOptions {
   counterpart?: string;
 
   /** A direct room's other member's profile, when one is known. */
-  counterpartProfile?: Cell<unknown>;
-
-  /**
-   * Whether the room's space admits anyone with its link, with WRITE: its
-   * address is then all that keeps it private.
-   */
-  joinableByLink?: boolean;
-
-  /** The other members to offer the room to. */
-  offerTo?: readonly OfferedMember[];
+  counterpartProfile?: Cell<ChatManagerProfile>;
 }
 
 /**
  * Creates a room in a space of its own, as the space's root, and records its
  * entry, all in one transaction: the space's grants and its declared kind are
- * part of creating it, so nothing has to commit apart. Registering the room's
- * space in the user's catalog, adding this user to the room's participants,
- * and telling each other member of the room, by an offer to each member in
- * `offerTo` and a notice for a client to deliver to every other, are queued to
- * follow, so that the transaction writing the room reads neither the user's
- * catalog nor the manager's own records: either can carry their owner's label,
- * which the room's space doesn't admit, and a transaction's writes are held to
- * the labels of everything it reads.
+ * part of creating it, so nothing has to commit apart. The space grants this
+ * user OWNER, and a direct room's counterpart too, so that either of them can
+ * offer it to others; a group's space grants no one else. Registering the
+ * room's space in the user's catalog, adding this user to the room's
+ * participants, and telling a direct room's counterpart of the room, by an
+ * offer through their profile or else a notice for a client to deliver, are
+ * queued to follow, so that the transaction writing the room reads neither
+ * the user's catalog nor the manager's own records: either can carry their
+ * owner's label, which the room's space doesn't admit, and a transaction's
+ * writes are held to the labels of everything it reads.
  *
  * The space's name is pending on the first run, which the runtime discards and
  * runs again with the name resolved. Nothing is sent until the name resolves,
@@ -1509,24 +1333,14 @@ const createRoom = (
   state: ManagerActState,
   requestId: string,
   kind: ChatRoomKind,
-  members: readonly DID[],
-  {
-    title,
-    counterpart,
-    counterpartProfile,
-    joinableByLink = false,
-    offerTo = [],
-  }: RoomOptions = {},
+  { title, counterpart, counterpartProfile }: RoomOptions = {},
 ): ChatIndexEntry => {
   const now = Date.now();
   const createdAt = epochNsecFromMsec(now);
-  // The room's space grants this user and each other member OWNER, so any
-  // member can add others, and, for a room joinable by its link, everyone
-  // WRITE.
-  const grants = Object.fromEntries([
-    ...members.map((member) => [member, "OWNER"]),
-    ...(joinableByLink ? [["*", "WRITE"]] : []),
-  ]) as InSpaceGrants;
+  const grants =
+    (counterpart === undefined
+      ? {}
+      : { [counterpart]: "OWNER" }) as InSpaceGrants;
   const room = roomLinkOf(
     FabriChatRoom.inSpace(undefined, {
       grants,
@@ -1540,15 +1354,14 @@ const createRoom = (
       },
     }),
   );
-  // A member named by principal alone has no profile to offer the room
+  // A counterpart named by principal alone has no profile to offer the room
   // through, so `offerRooms` queues a notice for them.
-  const offered = offerTo.map(({ recipient }) => recipient);
-  const told: OfferedMember[] = [
-    ...offerTo,
-    ...members.filter((member) => !offered.includes(member)).map((
-      recipient,
-    ) => ({ recipient, profiles: [] })),
-  ];
+  // TODO(direct-counterpart-profile): Queue no notice once a direct start
+  // names its counterpart's profile.
+  const told: OfferedMember[] = counterpart === undefined ? [] : [{
+    recipient: counterpart,
+    profiles: counterpartProfile === undefined ? [] : [counterpartProfile],
+  }];
   const space = spaceOf(room);
   if (isWellFormedDID(space)) {
     state.listRooms.send({
@@ -1618,8 +1431,8 @@ const reofferDirect = (
 
 /**
  * Performs one manager act: finding or creating a direct room, creating a
- * group room, offering a room to a member added to it, accepting a room,
- * forgetting one, or reporting a notice delivered. Each act's outcome is
+ * group room, accepting a room, joining one, forgetting one, or reporting a
+ * notice delivered. Each act's outcome is
  * recorded under its `requestId`, and a request already decided changes
  * nothing. A start that creates a room commits
  * only from `commitStart` under a reviewed `ChatStart`; without one, its run
@@ -1676,13 +1489,12 @@ const performManagerAct = (
   }
 
   // A start needs to know who this user is, to leave them out of the
-  // room's other members, and an offer, to offer the room to no one but
-  // others.
+  // room's other members.
   const self = currentPrincipal();
-  if ((isStart(act) || act === "offerRoom") && self === undefined) {
+  if (isStart(act) && self === undefined) {
     recordOutcome(state, requestId, {
       status: "refused",
-      reason: "Starting or offering a chat needs a signed-in user.",
+      reason: "Starting a chat needs a signed-in user.",
     });
     return;
   }
@@ -1774,13 +1586,9 @@ const performManagerAct = (
       recordOutcome(state, requestId, { status: "done", entry: known });
       return;
     }
-    const entry = createRoom(state, requestId, "direct", [counterpart], {
+    const entry = createRoom(state, requestId, "direct", {
       counterpart,
       ...(profile === undefined ? {} : { counterpartProfile: profile }),
-      offerTo: profile === undefined ? [] : [{
-        recipient: counterpart,
-        profiles: [profile],
-      }],
     });
     direct.key(counterpart).set(entry);
     recordOutcome(state, requestId, { status: "done", entry });
@@ -1788,6 +1596,16 @@ const performManagerAct = (
   }
 
   if (act === "createGroup") {
+    // A group is created with its creator alone, who offers its space to
+    // people once it exists, so a request naming anyone else is refused
+    // whole, rather than creating a group they are not in.
+    if (namesAnyone(event?.members) || namesAnyone(event?.profiles)) {
+      recordOutcome(state, requestId, {
+        status: "refused",
+        reason: GROUP_MEMBERS_REFUSAL,
+      });
+      return;
+    }
     const draft = state.fromDraft === true ? state.draft.get() : undefined;
     const title = (event?.title ?? draft?.title ?? "").trim();
     if (title === "") {
@@ -1797,73 +1615,7 @@ const performManagerAct = (
       });
       return;
     }
-    if (draft === undefined && !Array.isArray(event?.members)) {
-      recordOutcome(state, requestId, {
-        status: "refused",
-        reason: "A group's members must be listed.",
-      });
-      return;
-    }
-    const listed = event?.members ?? principalsIn(draft?.members ?? "");
-    const notPrincipals = listed.filter((member) => !isPrincipalDID(member));
-    if (notPrincipals.length > 0) {
-      const reason = "A group's members must be principals.";
-      // As for a direct room, the session is shown what it sent that isn't
-      // one, and the recorded reason holds no text a person typed.
-      recordOutcome(
-        state,
-        requestId,
-        { status: "refused", reason },
-        debugStr`${reason} Received: $long${notPrincipals}`,
-      );
-      return;
-    }
-    // A member named by profile, the event's or else the draft's, is the
-    // principal the profile attests, so a profile attesting none names no
-    // one, and is refused rather than left out.
-    const named = (event?.profiles ?? draft?.picked ?? []).map((
-      profile,
-    ): NamedMember => {
-      const recipient = profileOwnerOf(profile);
-      return { profile, ...(recipient !== undefined && { recipient }) };
-    });
-    if (named.some(({ recipient }) => !isPrincipalDID(recipient))) {
-      recordOutcome(state, requestId, {
-        status: "refused",
-        reason: "A member's profile attests no principal.",
-      });
-      return;
-    }
-    // This user is offered nothing, so their own profiles are left out.
-    const others = named.filter(({ recipient }) => recipient !== self);
-    // Each other member named by profile is offered the room through every
-    // profile naming them, by `offerRooms`, which reads where the profiles
-    // point apart from this transaction, and added to its participants once.
-    const offerTo = others.reduce<OfferedMember[]>(
-      (found, { recipient, profile }) => {
-        if (!isPrincipalDID(recipient)) return found;
-        const known = found.find((each) => each.recipient === recipient);
-        return known === undefined
-          ? [...found, { recipient, profiles: [profile] }]
-          : found.map((each) =>
-            each === known
-              ? { recipient, profiles: [...each.profiles, profile] }
-              : each
-          );
-      },
-      [],
-    );
-    const members = otherMembers(
-      [...listed, ...offerTo.map(({ recipient }) => recipient)],
-      self ?? "",
-    );
-    const joinableByLink = event?.joinableByLink ??
-      draft?.joinableByLink ?? false;
-    const entry = createRoom(state, requestId, "group", members, {
-      title,
-      joinableByLink,
-      offerTo,
-    });
+    const entry = createRoom(state, requestId, "group", { title });
     if (state.fromDraft === true) state.draft.set(EMPTY_DRAFT);
     recordOutcome(state, requestId, { status: "done", entry });
     return;
@@ -1960,104 +1712,6 @@ const performManagerAct = (
     if (event?.requestId !== undefined) {
       recordOutcome(state, requestId, { status: "done" });
     }
-    return;
-  }
-
-  if (act === "offerRoom") {
-    // The manager tells someone only of a room of its user's own, which its
-    // user may add people to: one its catalog lists, in a space its user
-    // holds OWNER on.
-    const space = spaceOf(room);
-    if (!isWellFormedDID(space) || !listsRoomIn(catalog.get(), space)) {
-      recordOutcome(state, requestId, {
-        status: "refused",
-        reason: "The room isn't among this user's chats.",
-      });
-      return;
-    }
-    // An access list the run doesn't hold yet, as a served run may not for a
-    // room created moments before, says nothing of this user's level, so
-    // only a level it states refuses.
-    const access = spaceAccess(room);
-    if (access !== undefined && access !== "OWNER") {
-      recordOutcome(state, requestId, {
-        status: "refused",
-        reason: "This user can't add people to the room.",
-      });
-      return;
-    }
-    // People are added only to a group room, which its creator's record
-    // says it is; a link to anything else in the room's space, such as one
-    // of its messages, has no such record.
-    if (aboutRecordOf(room).key("kind").get() !== "group") {
-      recordOutcome(state, requestId, {
-        status: "refused",
-        reason: "The request names no group room.",
-      });
-      return;
-    }
-    // The request's id is the offer's, which a share inbox cuts to a bounded
-    // length, so a longer one could be taken for another's.
-    if (requestId.length > OFFER_ID_MAX_LENGTH) {
-      recordOutcome(state, requestId, {
-        status: "refused",
-        reason: "The request's id is too long to key an offer by.",
-      });
-      return;
-    }
-    // A member named by profile is the principal the profile attests, so a
-    // profile attesting none names no one.
-    const named = event?.profile;
-    const attested = named === undefined ? undefined : profileOwnerOf(named);
-    if (named !== undefined && !isPrincipalDID(attested)) {
-      recordOutcome(state, requestId, {
-        status: "refused",
-        reason: "A member's profile attests no principal.",
-      });
-      return;
-    }
-    const member = event?.member ?? attested;
-    if (!isPrincipalDID(member)) {
-      recordOutcome(state, requestId, {
-        status: "refused",
-        reason: "The member is not a principal.",
-      });
-      return;
-    }
-    if (attested !== undefined && attested !== member) {
-      recordOutcome(state, requestId, {
-        status: "refused",
-        reason: "The profile is not the member's.",
-      });
-      return;
-    }
-    if (member === self) {
-      recordOutcome(state, requestId, {
-        status: "refused",
-        reason: "The member is this user.",
-      });
-      return;
-    }
-    // A member named by principal alone is offered the room through the
-    // profiles that the roster of the direct room this user shares with
-    // them, and the room's own, list for them: one room besides the room
-    // itself, read by an event of its own, which the links' types there let
-    // read the rosters.
-    const known = named === undefined
-      ? liveDirect(direct.key(member).get())
-      : undefined;
-    state.offerMember?.send({
-      requestId,
-      room,
-      title: room.key("about").get()?.title ?? "",
-      member,
-      profiles: named === undefined ? [] : [named],
-      rosters: named !== undefined
-        ? []
-        : known === undefined
-        ? [room]
-        : [linkedRoom(known.room), room],
-    });
     return;
   }
 
@@ -2348,74 +2002,21 @@ const performManagerAct = (
  * from a reviewed `ChatStart` on `ChatStartSurface`: a room's `about` record
  * names this handler and that action as its only writer, so a start that
  * creates a room commits only from that gesture. A start that finds a direct
- * room commits without one, and may offer the room to its counterpart, as
- * `offerRoom` offers a room without one: the start that created the room, and
- * granted them access, was the gesture.
+ * room commits without one, and may offer the room to its counterpart without
+ * one: the start that created the room, and granted them access, was the
+ * gesture.
  */
 export const commitStart = handler<ManagerStreamEvent, ManagerActState>(
   (event, state) => performManagerAct(event, state),
 );
 
 /**
- * Performs one of the manager's other acts: offering a room to a member added
- * to it, accepting a room, joining one, forgetting one, or reporting a notice
- * delivered. None of them needs a gesture. Each changes only this user's own
- * manager, except that offering one tells the member of a room this user may
- * add people to, and adds them to its participants by a profile found for
- * them, which the add that admitted them was the gesture for.
+ * Performs one of the manager's other acts: accepting a room, joining one,
+ * forgetting one, or reporting a notice delivered. None of them needs a
+ * gesture, and each changes only this user's own manager.
  */
 export const commitManager = handler<ManagerStreamEvent, ManagerActState>(
   (event, state) => performManagerAct(event, state),
-);
-
-/** What picking a group's member asks: the member's profile. */
-export interface PickMemberEvent {
-  /** The profile to pick, or to stop picking. */
-  // `Cell<…>` is written out rather than reached through an alias: the
-  // event's schema marks a reference position only where the wrapper is
-  // written in the event type.
-  profile?: Cell<ChatManagerProfile>;
-}
-
-/** What `pickMember` is bound to. */
-interface PickMemberState {
-  /** The session's group draft. */
-  draft: Writable<GroupDraft>;
-
-  /** A rendered control's profile, which an event's own outranks. */
-  profile?: Cell<ChatManagerProfile>;
-}
-
-/**
- * Whether two profiles name the same person: they are the same cell, or they
- * are the same principal's own (`profileOwnerOf()`).
- */
-const samePerson = (
-  a: Cell<ChatManagerProfile>,
-  b: Cell<ChatManagerProfile>,
-): boolean => {
-  if (equals(a, b)) return true;
-  const principal = profileOwnerOf(a);
-  return principal !== undefined &&
-    principal === profileOwnerOf(b);
-};
-
-/**
- * Adds a profile to the members the session's group draft has picked, or,
- * when the draft has picked that person already, by this profile or another
- * of theirs, removes every profile of theirs it holds.
- */
-const pickMember = handler<PickMemberEvent, PickMemberState>(
-  (event, { draft, profile: bound }) => {
-    const profile = event?.profile ?? bound;
-    if (profile === undefined) return;
-    const picked = draft.key("picked").get() ?? [];
-    draft.key("picked").set(
-      picked.some((known) => samePerson(known, profile))
-        ? picked.filter((known) => !samePerson(known, profile))
-        : [...picked, profile],
-    );
-  },
 );
 
 /** What a manager stores. Every field has a default. */
@@ -2499,32 +2100,11 @@ export interface FabriChatManagerOutput {
    */
   outgoingNotices: PerUser<ChatManagerNotice[]>;
 
-  /**
-   * The people this user's rooms list, other than this user, for a session
-   * that has asked for them (`askForPeople`), and no one before: by the
-   * principal each one's profile attests, the profiles attesting it, each
-   * once, in the order the rooms, newest first, list them. Until the session
-   * asks, nothing reading it reads a room's roster.
-   */
-  people: PerSession<Record<string, ManagerProfileCell[]>>;
-
-  /** The same as `people`, under the name a view reads it by. */
-  askedPeople: PerSession<Record<string, ManagerProfileCell[]>>;
-
-  /** Asks for `askedPeople`, for the session, as a picker of them opens. */
-  askForPeople: Stream<unknown>;
-
   /** Finds or creates the direct room with a person. */
   openDirect: Stream<ManagerStreamEvent>;
 
   /** Creates a group room. */
   createGroup: Stream<ManagerStreamEvent>;
-
-  /**
-   * Offers someone added to a room the room, where this user may add people
-   * to it, and records how they were told of it.
-   */
-  offerRoom: Stream<ManagerStreamEvent>;
 
   /** Records a room this user has been admitted to. */
   accept: Stream<ManagerStreamEvent>;
@@ -2567,21 +2147,6 @@ interface ShownEntry {
 
   /** How the entry is labeled. */
   label: string;
-}
-
-/** A person the manager's rendering offers to name a new group's member by. */
-interface ShownPerson {
-  /** The profile a group is offered through, the first attesting them. */
-  profile: ManagerProfileCell;
-
-  /** What the control picking them says, which shows whether they are. */
-  label: string;
-
-  /**
-   * What tells them apart from another person listed under the same name
-   * (`sameNameMarks()`); empty where no one else shows their name.
-   */
-  mark: string;
 }
 
 /**
@@ -2753,69 +2318,10 @@ const listedEntries = (
 };
 
 /**
- * What reading one room's roster needs: the room, as the entry it is listed
- * by holds it. The argument is stored, so the room stays a handle there,
- * which declares nothing of the room, and the read re-types it where it reads.
- */
-interface RoomRosterInput {
-  /** The room, as its entry holds it. */
-  // `Cell<…>` is written out rather than reached through an alias: a schema
-  // marks a reference position only where the wrapper is written in the type.
-  room: Cell<unknown>;
-}
-
-/** One room's roster, once it is read. */
-interface RoomRosterOutput {
-  /** The profiles the room's roster lists; absent until the room is read. */
-  roster?: ManagerProfileCell[];
-}
-
-/**
- * The roster of `room`, each room's read on its own, so that a room this
- * replica can't serve holds back its own roster alone, and the people the
- * other rooms list are drawn all the same.
- */
-const RoomRoster = pattern<RoomRosterInput, RoomRosterOutput>(({ room }) => {
-  // Re-typed here rather than in a list stored for it: a stored list of
-  // links typed as the room is walked into every room by whoever syncs it.
-  const linked = linkedRoom(room);
-  return {
-    roster: computed((): ManagerProfileCell[] | undefined => {
-      const roster = linked.key("participants").get();
-      return roster === undefined ? undefined : [...roster];
-    }),
-  };
-});
-
-/**
- * The people the rosters in `rosters` list, other than `self`: by the
- * principal each profile's own label attests, the profiles attesting it, each
- * once, in the order the rosters, and then each roster, list them. A profile
- * attesting no principal, or a DID no principal can have, names no one to
- * offer a room to, and a roster not yet read names no one yet.
- */
-const peopleIn = (
-  rosters: readonly (RoomRosterOutput | undefined)[],
-  self: string | undefined,
-): Record<string, ManagerProfileCell[]> =>
-  rosters.reduce<Record<string, ManagerProfileCell[]>>(
-    (found, entry) =>
-      (entry?.roster ?? []).reduce((known, profile) => {
-        const principal = profileOwnerOf(profile);
-        if (!isPrincipalDID(principal) || principal === self) return known;
-        const profiles = known[principal] ?? [];
-        return profiles.some((each) => equals(each, profile))
-          ? known
-          : { ...known, [principal]: [...profiles, profile] };
-      }, found),
-    {},
-  );
-
-/**
  * What telling whether one notice has anything left to tell needs: the
  * notice's id and recipient, and its room, as the notice holds it. The
- * argument is stored, so the room stays a handle there, as `RoomRoster`'s
- * does, and the read re-types it where it reads.
+ * argument is stored, so the room stays a handle there, which declares
+ * nothing of the room, and the read re-types it where it reads.
  */
 interface NoticeToldInput {
   /** The notice's id. */
@@ -2869,9 +2375,11 @@ const NoticeTold = pattern<NoticeToldInput, NoticeToldOutput>(
 export interface FabriChatManagerCoreInput
   extends Required<FabriChatManagerInput> {
   /**
-   * The user's profile, which holds no value until it resolves. The rooms and
-   * people lists, which are the user's, are derived from it.
+   * The user's profile, which holds no value until it resolves. Nothing the
+   * manager derives reads it: each act is taken as `sessionProfile`.
    */
+  // TODO(manager-my-profile): Remove, with the wish supplying it, in a change
+  // that also stops every host of the core passing it.
   myProfile: ManagerProfileCell | undefined;
 
   /**
@@ -2884,16 +2392,13 @@ export interface FabriChatManagerCoreInput
 }
 
 /**
- * What a manager's core offers: `ChatManagerOutput`, and the streams its own
- * group form sends to, which work on the session's group draft.
+ * What a manager's core offers: `ChatManagerOutput`, and the stream its own
+ * group form sends to, which works on the session's group draft.
  */
 export interface FabriChatManagerCoreOutput extends FabriChatManagerOutput {
-  /** Picks a member for the draft's group, or stops picking them. */
-  pickMember: Stream<PickMemberEvent>;
-
   /**
    * Creates the draft's group, from a reviewed `ChatStart`, and empties the
-   * draft. An event's own title and members outrank the draft's.
+   * draft. An event's own title outranks the draft's.
    */
   createDraftedGroup: Stream<ManagerStreamEvent>;
 }
@@ -2908,7 +2413,6 @@ export const FabriChatManagerCore = pattern<
 >(
   (
     {
-      myProfile,
       sessionProfile,
       sharedSpaceCatalog,
       direct,
@@ -2942,9 +2446,9 @@ export const FabriChatManagerCore = pattern<
     // saved, other than those whose space the catalog says is deleted, or
     // whose container it archives. It reads the manager's records and the
     // catalog alone, so listing the rooms reads nothing in any room's space,
-    // nor in any container's. It is per user, as the people drawn from it
-    // are, and its binding's name is its cause, the identity of the document
-    // that stores it, so renaming it moves its data.
+    // nor in any container's. It is per user, and its binding's name is its
+    // cause, the identity of the document that stores it, so renaming it moves
+    // its data.
     const roomsForUser = computed((): PerUser<ChatIndexEntry[]> =>
       listedEntries(
         effectiveMemberships(roomMembership.get() ?? [], catalogEntries)
@@ -2977,37 +2481,6 @@ export const FabriChatManagerCore = pattern<
         catalogEntries,
         direct.get() ?? {},
       )
-    );
-    // The listed rooms' links, in the order `roomsForUser` lists the rooms.
-    // A map runs an element held as a link by that link, and an element held
-    // inline by its place in the list, so each room's reader stays with its
-    // room however the list moves: a room listed, forgotten, listed again,
-    // or adopted from the catalog runs its own reader, or stops it, and
-    // leaves every other room's as it was. Telling the links apart reads
-    // nothing behind them, so no room is read until its reader runs.
-    const roomLinksForUser = computed((): PerUser<Cell<unknown>[]> =>
-      roomsForUser.map((entry) => entry.room)
-    );
-    // Whether this session has asked for the people its rooms hold, by
-    // opening a picker of them: the group control's, or a room's add-member
-    // panel's (`askForPeople`). Each binding's name is its cause.
-    const peopleAskedForSession = new Writable.perSession<boolean>(false);
-    // The listed rooms the people are drawn from: none until this session
-    // asks for the people, so that a session showing the manager, or a room
-    // showing its picker, reads no room's roster, and holds no room's space
-    // open, until a picker is opened. The rooms list is what is gated, since
-    // a derivation reads what it is derived from before it runs: a gate on
-    // people drawn from every room would read every roster whether or not
-    // the session had asked.
-    const roomsAskedForSession = computed((): PerSession<Cell<unknown>[]> =>
-      peopleAskedForSession.get() === true ? [...roomLinksForUser] : []
-    );
-    const rostersForSession = roomsAskedForSession.map((room) =>
-      RoomRoster.asScope("user")({ room })
-    );
-    const peopleForSession = computed(
-      (): PerSession<Record<string, ManagerProfileCell[]>> =>
-        peopleIn(rostersForSession, profileOwnerOf(myProfile)),
     );
     const joining = joinRooms({});
     const pruning = pruneOutcomes({ requests, catalog: sharedSpaceCatalog });
@@ -3062,39 +2535,6 @@ export const FabriChatManagerCore = pattern<
     // `FabriChatMessageRow` says.
     const refusalDisplay = computed((): ChatDisplay =>
       startRefusal.get() === "" ? "none" : "block"
-    );
-    // Each person once, by the first profile attesting them, what tells them
-    // apart from another person under the same name, and whether the
-    // session's draft has picked them, by any profile of theirs, per session,
-    // as the draft is.
-    const shownPeople = computed((): PerSession<ShownPerson[]> => {
-      const picked = draft.get()?.picked ?? [];
-      const listed = Object.entries(peopleForSession).flatMap(
-        ([principal, profiles]) => {
-          const profile = profiles[0];
-          return profile === undefined ? [] : [{ principal, profile }];
-        },
-      );
-      const marks = sameNameMarks(listed.map(({ principal, profile }) => ({
-        principal,
-        name: profile.key("name").get(),
-      })));
-      return listed.map(({ principal, profile }): ShownPerson => ({
-        profile,
-        label: picked.some((known) => samePerson(known, profile))
-          ? "Added"
-          : "Add",
-        mark: marks[principal] ?? "",
-      }));
-    });
-    const peopleDisplay = computed((): ChatDisplay =>
-      shownPeople.length === 0 ? "none" : "block"
-    );
-    const asking = askForPeople({ asked: peopleAskedForSession });
-    // The control asking for the people shows until the session has asked,
-    // hidden by a prop rather than a branch, as `refusalDisplay` is.
-    const askDisplayForSession = computed((): PerSession<ChatDisplay> =>
-      peopleAskedForSession.get() === true ? "none" : "block"
     );
     // A notice whose room's roster lists a profile attesting its recipient
     // has nothing left to tell them: they are in the room. A notice of a
@@ -3157,16 +2597,6 @@ export const FabriChatManagerCore = pattern<
     const streams = {
       openDirect: commitStart({ act: "openDirect", ...records }),
       createGroup: commitStart({ act: "createGroup", ...records }),
-      offerRoom: commitManager({
-        act: "offerRoom",
-        ...records,
-        offerMember: offerMember({
-          requests,
-          pruneOutcomes: pruning,
-          outgoingNotices,
-          offerRooms: records.offerRooms,
-        }),
-      }),
       accept: commitManager({ act: "accept", ...records }),
       joinRoom: commitManager({ act: "joinRoom", ...records }),
       forget: commitManager({ act: "forget", ...records }),
@@ -3181,9 +2611,6 @@ export const FabriChatManagerCore = pattern<
       requests,
       startOutcomes,
       outgoingNotices: noticesForUser,
-      people: peopleForSession,
-      askedPeople: peopleForSession,
-      askForPeople: asking,
       ...streams,
     };
 
@@ -3241,49 +2668,6 @@ export const FabriChatManagerCore = pattern<
                 $value={draft.key("title")}
                 placeholder="New group's title"
               />
-              <cf-textarea
-                $value={draft.key("members")}
-                placeholder="Members' chat addresses, one per line"
-              />
-              <div
-                id="fabrichat-group-ask-people"
-                hidden
-                style={{ display: askDisplayForSession }}
-              >
-                <cf-button size="sm" variant="ghost" onClick={asking}>
-                  Add people from your chats
-                </cf-button>
-              </div>
-              <div
-                id="fabrichat-group-people"
-                hidden
-                style={{ display: peopleDisplay }}
-              >
-                <cf-vstack gap="1">
-                  <cf-text variant="caption">
-                    Or add people from your chats:
-                  </cf-text>
-                  {shownPeople.map((person) => (
-                    <cf-hstack gap="2" align="center">
-                      <cf-profile-badge
-                        variant="chip"
-                        $profile={person.profile}
-                      />
-                      <cf-text variant="caption">{person.mark}</cf-text>
-                      <cf-button
-                        size="sm"
-                        variant="ghost"
-                        onClick={pickMember({ draft, profile: person.profile })}
-                      >
-                        {person.label}
-                      </cf-button>
-                    </cf-hstack>
-                  ))}
-                </cf-vstack>
-              </div>
-              <cf-checkbox $checked={draft.key("joinableByLink")}>
-                Anyone with its link can join
-              </cf-checkbox>
               <cf-button
                 data-ui-action={CHAT_START_ACTION}
                 disabled={cannotStartForSession}
@@ -3325,7 +2709,6 @@ export const FabriChatManagerCore = pattern<
       ),
       [VIEWS]: { chats: view },
       ...view,
-      pickMember: pickMember({ draft }),
       createDraftedGroup,
     };
   },
@@ -3339,11 +2722,10 @@ const FabriChatManager = pattern<
   FabriChatManagerInput,
   FabriChatManagerOutput
 >((input) => {
-  // The rooms and people lists are the user's, and are derived from the
-  // user's profile. What the manager says about whether its reader can act
-  // is derived from the profile each session finds for itself: a session
-  // whose wish finds none, or fails, writes that into its own instance, never
-  // over the one a session that found the profile reads.
+  // What the manager says about whether its reader can act is derived from
+  // the profile each session finds for itself: a session whose wish finds
+  // none, or fails, writes that into its own instance, never over the one a
+  // session that found the profile reads.
   const profileWish = wish<ChatManagerProfile>({ query: "#profile" });
   const sessionProfileWish = wish<PerSession<ChatManagerProfile>>({
     query: "#profile",
@@ -3370,12 +2752,8 @@ const FabriChatManager = pattern<
     requests: core.requests,
     startOutcomes: core.startOutcomes,
     outgoingNotices: core.outgoingNotices,
-    people: core.people,
-    askedPeople: core.askedPeople,
-    askForPeople: core.askForPeople,
     openDirect: core.openDirect,
     createGroup: core.createGroup,
-    offerRoom: core.offerRoom,
     accept: core.accept,
     joinRoom: core.joinRoom,
     forget: core.forget,

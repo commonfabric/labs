@@ -1086,6 +1086,903 @@ describe("local-jobs/store", () => {
     });
   });
 
+  describe("payment card numbers in the person's words", () => {
+    const CARD = "4111 1111 1111 1111";
+    const DESCRIBED = "[the payment card number the person wrote, ending 1111]";
+    const SHAPED_DESCRIBED =
+      "[the payment card number the person wrote, ending 4242]";
+    const paying = (card = CARD): LocalJobRequest => ({
+      ...request(`buy socks with ${card}`),
+      ...SESSIONS,
+      instructions: `the person said earlier: ${card}`,
+      context: { directCommand: { person: PERSON } },
+    });
+
+    it("gives the harness a job's number, and a message's, while the job runs, and only its description once the job ends, however it ends", () => {
+      const store = openStore();
+      try {
+        store.enqueue("cfs:weaver", "ask", "a", paying());
+        store.enqueue("cfs:weaver", "ask", "b", paying());
+        store.enqueue("cfs:weaver", "ask", "c", paying());
+        store.claimNext();
+        store.acceptMessage("job-1", {
+          caller: "cfs:weaver",
+          idempotencyKey: "m",
+          message: `use ${CARD}`,
+        });
+        store.takeMessages("job-1", 1);
+        const whileRunning = store.get("job-1")!;
+        const written = store.asWritten(whileRunning);
+        store.finish("job-1", { state: "completed" });
+        store.requestCancel("job-2");
+        store.claimNext();
+        store.recover();
+
+        expect(whileRunning.request.task).toBe(`buy socks with ${DESCRIBED}`);
+        expect(written.request.task).toContain(CARD);
+        expect(store.asWritten(store.get("job-1")!).request.task).toBe(
+          `buy socks with ${DESCRIBED}`,
+        );
+        expect(store.get("job-3")?.request.task).toBe(
+          `buy socks with ${DESCRIBED}`,
+        );
+        for (const id of ["job-1", "job-2", "job-3"]) {
+          const job = store.get(id);
+          expect(job?.state).not.toBe("running");
+          expect(JSON.stringify(job)).not.toMatch(/4111 ?1111/);
+          expect(job?.request.instructions).toBe(
+            `the person said earlier: ${DESCRIBED}`,
+          );
+        }
+        expect(store.get("job-1")?.messages.map((held) => held.message))
+          .toEqual([`use ${DESCRIBED}`]);
+        expect(JSON.stringify(store.events("job-1"))).not.toMatch(/4111 ?1111/);
+      } finally {
+        store.close();
+      }
+    });
+
+    it("writes no number to the database, gives the harness a job's and a message's while the store's process lives, and none to a job that outlives it", () => {
+      const path = Deno.makeTempFileSync({ suffix: ".sqlite" });
+      try {
+        const store = LocalJobStore.open(path);
+        const { job } = added(
+          store.enqueue("cfs:weaver", "ask", "a", paying()),
+        );
+        const queued = added(
+          store.enqueue("cfs:weaver", "ask", "b", paying()),
+        ).job;
+        const running = store.asWritten(store.claimNext()!);
+        store.acceptMessage(job.id, {
+          caller: "cfs:weaver",
+          idempotencyKey: "m",
+          message: `use ${CARD}`,
+        });
+        const taken = store.takeMessages(job.id, 1);
+        const database = new Database(path);
+        const stored = JSON.stringify([
+          database.prepare("SELECT * FROM jobs").all(),
+          database.prepare("SELECT * FROM messages").all(),
+          database.prepare("SELECT * FROM intents").all(),
+        ]);
+        database.close();
+        store.close();
+        const reopened = LocalJobStore.open(path);
+        reopened.recover();
+        const outlived = reopened.claimNext();
+        reopened.close();
+
+        expect(running.id).toBe(job.id);
+        expect(running.request.task).toBe(`buy socks with ${CARD}`);
+        expect(running.request.instructions).toBe(
+          `the person said earlier: ${CARD}`,
+        );
+        expect(taken).toEqual([`use ${CARD}`]);
+        expect(stored).toContain(DESCRIBED);
+        expect(stored).not.toContain(CARD);
+        expect(outlived?.id).toBe(queued.id);
+        expect(outlived?.request.task).toBe(`buy socks with ${DESCRIBED}`);
+      } finally {
+        Deno.removeSync(path);
+      }
+    });
+
+    it("writes a number a model or a command repeats described, in text, outputs, errors, results, reports and a need's words in evidence, and ids, codes, labels and digests shaped like one as they are", () => {
+      const shaped = "4242424242424242";
+      // The SHA-256 digest of "receipt 1443" holds 41510699825715689, which
+      // passes the Luhn check, between the letters f and a.
+      const digest =
+        "c3735d86f55b599c3e1979c95b6a622f41510699825715689aaef8455fbc0daa";
+      const path = Deno.makeTempFileSync({ suffix: ".sqlite" });
+      try {
+        const store = LocalJobStore.open(path);
+        const { job } = added(
+          store.enqueue("cfs:weaver", "ask", "a", request()),
+        );
+        const failing = added(
+          store.enqueue("cfs:weaver", "ask", "b", request()),
+        ).job;
+        store.claimNext();
+        const label = { confidentiality: [[{ type: "Intent", id: shaped }]] };
+        store.report(job.id, "text", { turn: 1, text: `paid ${CARD}`, label });
+        store.report(job.id, "command", {
+          command: `run-${shaped}`,
+          ok: false,
+          child: { childRunId: shaped },
+          code: shaped,
+          outputs: { note: [`card ${CARD}`], cards: { [CARD]: "spare" } },
+          error: `refused ${CARD}`,
+        });
+        store.report(job.id, "receipt", {
+          type: "action",
+          id: shaped,
+          goal: `pay with ${CARD}`,
+          consent: `intent_${shaped}`,
+          proposalDigest: shaped,
+          evidence: [{
+            type: "https://commonfabric.org/cfc/atom/browser/NeedReleased",
+            need: { what: `the card ${CARD}` },
+            valueDigest: digest,
+          }],
+        });
+        store.finish(job.id, {
+          state: "completed",
+          result: { answer: `paid ${CARD}`, id: shaped },
+          report: { note: `paid ${CARD}`, resultLabel: label, runRef: shaped },
+        });
+        store.claimNext();
+        store.finish(failing.id, {
+          state: "failed",
+          errorCode: "INVALID_RESULT",
+          errorDetail: `result names ${CARD}`,
+        });
+        store.close();
+        const database = new Database(path);
+        const stored = JSON.stringify([
+          database.prepare("SELECT * FROM jobs").all(),
+          database.prepare("SELECT * FROM job_events").all(),
+        ]);
+        database.close();
+
+        expect(stored).not.toContain(CARD);
+        for (
+          const text of [
+            `paid ${DESCRIBED}`,
+            `card ${DESCRIBED}`,
+            `refused ${DESCRIBED}`,
+            `pay with ${DESCRIBED}`,
+            `the card ${DESCRIBED}`,
+            `result names ${DESCRIBED}`,
+            `"cards\\":{\\"${DESCRIBED}\\":\\"spare`,
+          ]
+        ) {
+          expect([text, stored.includes(text)]).toEqual([text, true]);
+        }
+        for (
+          const kept of [
+            `"command\\":\\"run-${shaped}`,
+            `"childRunId\\":\\"${shaped}`,
+            `"code\\":\\"${shaped}`,
+            `"id\\":\\"${shaped}`,
+            `"consent\\":\\"intent_${shaped}`,
+            `"proposalDigest\\":\\"${shaped}`,
+            `"valueDigest\\":\\"${digest}`,
+            `"runRef\\":\\"${shaped}`,
+          ]
+        ) {
+          expect([kept, stored.includes(kept)]).toEqual([kept, true]);
+        }
+        expect(stored).toContain(`\\"answer\\":\\"paid ${DESCRIBED}`);
+        expect(stored).toContain(`\\"id\\":\\"${SHAPED_DESCRIBED}`);
+      } finally {
+        Deno.removeSync(path);
+      }
+    });
+
+    it("describes on opening each number a store written by an older runner holds, and leaves ids shaped like one, and a store that holds none, as they are", () => {
+      const shaped = "4242424242424242";
+      const path = Deno.makeTempFileSync({ suffix: ".sqlite" });
+      try {
+        const store = LocalJobStore.open(path, { newId: () => "job-1" });
+        store.enqueue("cfs:weaver", "ask", "a", paying());
+        store.claimNext();
+        store.finish("job-1", { state: "completed", recordedRun: true });
+        store.close();
+        const older = new Database(path);
+        // A store an older runner wrote records no pass.
+        older.exec("DROP TABLE IF EXISTS passes");
+        older.prepare(
+          "UPDATE jobs SET request_json = :request, result_json = :result, report_json = :report",
+        ).run({
+          request: JSON.stringify({
+            task: `buy socks with ${CARD}`,
+            context: { wants: [shaped], standingGrants: [{ text: CARD }] },
+          }),
+          result: JSON.stringify({ answer: `paid ${CARD}` }),
+          report: JSON.stringify({ note: `paid ${CARD}`, runRef: shaped }),
+        });
+        older.prepare(
+          "INSERT INTO job_events (job_id, seq, at, kind, body_json) VALUES ('job-1', 99, 'then', 'text', :body)",
+        ).run({ body: JSON.stringify({ text: `paid ${CARD}`, id: shaped }) });
+        older.prepare(
+          `INSERT INTO messages (caller, idempotency_key, target, message,
+          instructions, attachments_json, accepted_at, holder, delivery)
+          VALUES ('cfs:weaver', 'm', 'job-1', :message, :instructions,
+          :attachments, 'then', 'job-1', 'rejected')`,
+        ).run({
+          message: `use ${CARD}`,
+          instructions: `card ${CARD}`,
+          attachments: JSON.stringify({
+            quotedContext: { form: CARD },
+            inputs: { moon: `of:${shaped}` },
+          }),
+        });
+        older.prepare(
+          "INSERT INTO wants (person, want, live, grant_text) VALUES (:person, :want, 1, :grant)",
+        ).run({ person: PERSON, want: shaped, grant: `pay with ${CARD}` });
+        older.close();
+        const contents = () => {
+          const database = new Database(path);
+          const held = JSON.stringify(
+            ["jobs", "job_events", "messages", "wants"].map((table) =>
+              database.prepare(`SELECT * FROM ${table}`).all()
+            ),
+          );
+          database.close();
+          return held;
+        };
+        LocalJobStore.open(path).close();
+        const opened = contents();
+        LocalJobStore.open(path).close();
+
+        expect(opened).not.toContain(CARD);
+        for (
+          const text of [
+            `buy socks with ${DESCRIBED}`,
+            `"text\\":\\"${DESCRIBED}`,
+            `paid ${DESCRIBED}`,
+            `use ${DESCRIBED}`,
+            `card ${DESCRIBED}`,
+            `"form\\":\\"${DESCRIBED}`,
+            `pay with ${DESCRIBED}`,
+          ]
+        ) {
+          expect([text, opened.includes(text)]).toEqual([text, true]);
+        }
+        for (
+          const kept of [
+            `"wants\\":[\\"${shaped}`,
+            `"runRef\\":\\"${shaped}`,
+            `"id\\":\\"${shaped}`,
+            `of:${shaped}`,
+            `"want":"${shaped}"`,
+          ]
+        ) {
+          expect([kept, opened.includes(kept)]).toEqual([kept, true]);
+        }
+        expect(contents()).toBe(opened);
+      } finally {
+        Deno.removeSync(path);
+      }
+    });
+
+    it("retakes on opening the digest of each intent a store written by an older runner holds, over the words of the job or the message it authorizes as described", async () => {
+      const path = Deno.makeTempFileSync({ suffix: ".sqlite" });
+      try {
+        const store = LocalJobStore.open(path, { newId: () => "job-1" });
+        store.enqueue("cfs:weaver", "ask", "a", paying());
+        store.claimNext();
+        const accepted = store.acceptMessage("job-1", {
+          caller: "cfs:weaver",
+          idempotencyKey: "m",
+          message: `use ${CARD}`,
+          directCommand: { person: PERSON },
+        });
+        const intents = {
+          job: store.get("job-1")!.authorizedBy!,
+          message: "message" in accepted ? accepted.message.authorizedBy! : "",
+        };
+        store.close();
+        const older = new Database(path);
+        older.exec("DROP TABLE IF EXISTS passes");
+        older.prepare(
+          "UPDATE jobs SET request_json = json_set(request_json, '$.task', :task)",
+        ).run({ task: `buy socks with ${CARD}` });
+        older.prepare("UPDATE messages SET message = :message").run({
+          message: `use ${CARD}`,
+        });
+        const digestAs = older.prepare(
+          "UPDATE intents SET prompt_digest = :digest WHERE id = :id",
+        );
+        digestAs.run({
+          id: intents.job,
+          digest: await digestOf(`buy socks with ${CARD}`),
+        });
+        digestAs.run({
+          id: intents.message,
+          digest: await digestOf(`use ${CARD}`),
+        });
+        older.close();
+
+        const opened = LocalJobStore.open(path);
+        try {
+          expect(opened.intent(intents.job)?.promptDigest).toBe(
+            await digestOf(`buy socks with ${DESCRIBED}`),
+          );
+          expect(opened.intent(intents.message)?.promptDigest).toBe(
+            await digestOf(`use ${DESCRIBED}`),
+          );
+        } finally {
+          opened.close();
+        }
+      } finally {
+        Deno.removeSync(path);
+      }
+    });
+
+    it("describes the numbers in a store's rows on its first opening alone, so a row written as it is afterwards stays so through a second", () => {
+      const path = Deno.makeTempFileSync({ suffix: ".sqlite" });
+      const result = () => {
+        const database = new Database(path);
+        const held = database.prepare("SELECT result_json FROM jobs").value<
+          [string]
+        >()![0];
+        database.close();
+        return held;
+      };
+      const writeResult = () => {
+        const database = new Database(path);
+        database.prepare("UPDATE jobs SET result_json = :result").run({
+          result: JSON.stringify({ answer: `paid ${CARD}` }),
+        });
+        database.close();
+      };
+      try {
+        const store = LocalJobStore.open(path, { newId: () => "job-1" });
+        store.enqueue("cfs:weaver", "ask", "a", paying());
+        store.close();
+        writeResult();
+        const older = new Database(path);
+        older.exec("DROP TABLE IF EXISTS passes");
+        older.close();
+
+        LocalJobStore.open(path).close();
+        expect(result()).toBe(JSON.stringify({ answer: `paid ${DESCRIBED}` }));
+        writeResult();
+        LocalJobStore.open(path).close();
+        expect(result()).toBe(JSON.stringify({ answer: `paid ${CARD}` }));
+      } finally {
+        Deno.removeSync(path);
+      }
+    });
+
+    it("lists the jobs whose context holds a value shaped like a number, as stored described or as written, and no other", () => {
+      const shaped = "4242 4242 4242 4242";
+      const store = openStore();
+      try {
+        const contexts: [string, unknown][] = [
+          ["order", { order: shaped }],
+          ["listed", { order: [shaped] }],
+          ["want", { wants: [shaped] }],
+          ["other", { order: "4000 0000 0000 0002" }],
+        ];
+        for (const [key, context] of contexts) {
+          store.enqueue("cfs:weaver", "ask", key, { ...request(), context });
+        }
+        const listed = (contextKey: string, contextValue: string) =>
+          store.list(10, { contextKey, contextValue }).map((job) =>
+            job.idempotencyKey
+          );
+
+        expect(listed("order", shaped)).toEqual(["listed", "order"]);
+        expect(listed("wants", shaped)).toEqual(["want"]);
+        expect(listed("order", "4000 0000 0000 0002")).toEqual(["other"]);
+        expect(listed("order", "4242")).toEqual([]);
+      } finally {
+        store.close();
+      }
+    });
+
+    it("lists, by either of two context values shaped like numbers that end in the same four digits, the jobs that hold both, since it stores each described", () => {
+      const store = openStore();
+      try {
+        for (
+          const [key, order] of [
+            ["visa", CARD],
+            ["alike", "4000 0000 0006 1111"],
+            ["other", "4000 0000 0000 0002"],
+          ]
+        ) {
+          store.enqueue("cfs:weaver", "ask", key, {
+            ...request(),
+            context: { order },
+          });
+        }
+        const listed = (contextValue: string) =>
+          store.list(10, { contextKey: "order", contextValue }).map((job) =>
+            job.idempotencyKey
+          ).sort();
+
+        expect(store.get("job-1")?.request.context).toEqual({
+          order: DESCRIBED,
+        });
+        expect(listed(CARD)).toEqual(["alike", "visa"]);
+        expect(listed("4000 0000 0006 1111")).toEqual(["alike", "visa"]);
+        expect(listed("4000 0000 0000 0002")).toEqual(["other"]);
+      } finally {
+        store.close();
+      }
+    });
+
+    it("stores an id, a want, an input and an attachment shaped like a number as they are, and describes the number in the person's words", () => {
+      const shaped = "4242424242424242";
+      const ids = [`job-${shaped}`, "job-5555555555554444"];
+      const store = LocalJobStore.open(":memory:", {
+        newId: () => ids.shift() ?? "job-unexpected",
+      });
+      try {
+        store.enqueue("cfs:weaver", "ask", "a", {
+          ...paying(),
+          context: {
+            directCommand: { person: PERSON },
+            wants: [shaped],
+            standingGrants: [{ want: shaped, text: `pay with ${CARD}` }],
+          },
+          inputs: { moon: `of:${shaped}` },
+        });
+        store.claimNext();
+        store.finish(`job-${shaped}`, {
+          state: "completed",
+          recordedRun: true,
+        });
+        store.acceptMessage(`job-${shaped}`, {
+          caller: "cfs:weaver",
+          idempotencyKey: "m",
+          message: `use ${CARD}`,
+          foreignSpaces: { "did:key:zMoon": `https://${shaped}.example` },
+        });
+        store.claimNext();
+        store.finish("job-5555555555554444", { state: "completed" });
+
+        expect(store.get(`job-${shaped}`)?.request).toMatchObject({
+          task: `buy socks with ${DESCRIBED}`,
+          context: {
+            wants: [shaped],
+            standingGrants: [{ want: shaped, text: `pay with ${DESCRIBED}` }],
+          },
+          inputs: { moon: `of:${shaped}` },
+        });
+        expect(store.get("job-5555555555554444")).toMatchObject({
+          request: {
+            task: `use ${DESCRIBED}`,
+            inputs: { moon: `of:${shaped}` },
+            foreignSpaces: { "did:key:zMoon": `https://${shaped}.example` },
+          },
+          openedBy: {
+            message: `use ${DESCRIBED}`,
+            foreignSpaces: { "did:key:zMoon": `https://${shaped}.example` },
+          },
+        });
+      } finally {
+        store.close();
+      }
+    });
+
+    it("describes a number in what the person's screen showed and in a context that is only metadata, less the host's keys, and gives the harness the screen only so, while it gives it the person's words as written", () => {
+      const shaped = "4242424242424242";
+      const store = openStore();
+      try {
+        store.enqueue("cfs:weaver", "ask", "a", {
+          ...request(),
+          context: {
+            screen: [{ field: `card ${CARD}` }],
+            wants: [shaped],
+            browsingScope: shaped,
+          },
+        });
+        store.enqueue("cfs:weaver", "ask", "b", {
+          ...request(`pay with ${CARD}`),
+          context: { order: shaped },
+          quotedContext: { form: [`card ${CARD}`] },
+          inputs: { moon: `of:${shaped}` },
+        });
+        const queued = store.asWritten(store.get("job-2")!);
+        store.claimNext();
+        store.finish("job-1", { state: "completed", recordedRun: true });
+        store.requestCancel("job-2");
+        store.acceptMessage("job-1", {
+          caller: "cfs:weaver",
+          idempotencyKey: "m",
+          message: "now pay",
+          quotedContext: { form: CARD },
+        });
+        const followUp = store.get("job-3")!;
+        const writtenFollowUp = store.asWritten(followUp);
+        const resend = (form: string) =>
+          store.acceptMessage("job-1", {
+            caller: "cfs:weaver",
+            idempotencyKey: "m",
+            message: "now pay",
+            quotedContext: { form },
+          });
+        const alike = resend("4000 0000 0006 1111");
+        const same = resend(CARD);
+        store.requestCancel("job-3");
+
+        expect(store.get("job-1")?.request.context).toEqual({
+          screen: [{ field: `card ${DESCRIBED}` }],
+          wants: [shaped],
+          browsingScope: shaped,
+        });
+        expect(queued.request).toMatchObject({
+          task: `pay with ${CARD}`,
+          quotedContext: { form: [`card ${DESCRIBED}`] },
+        });
+        expect(store.get("job-2")?.request).toMatchObject({
+          context: { order: SHAPED_DESCRIBED },
+          quotedContext: { form: [`card ${DESCRIBED}`] },
+          inputs: { moon: `of:${shaped}` },
+        });
+        expect(writtenFollowUp.request).toMatchObject({
+          task: "now pay",
+          quotedContext: { form: DESCRIBED },
+        });
+        expect(followUp.request.quotedContext).toEqual({ form: DESCRIBED });
+        expect(followUp.openedBy?.quotedContext).toEqual({ form: DESCRIBED });
+        expect(store.get("job-3")?.request.quotedContext).toEqual({
+          form: DESCRIBED,
+        });
+        expect(alike).toMatchObject({ code: "idempotency_conflict" });
+        expect(same).toMatchObject({ created: false });
+      } finally {
+        store.close();
+      }
+    });
+
+    it("keeps no words of a message whose write rolled back, so the next message takes none of them", () => {
+      // The follow-up's id is taken, so the first message's write fails and
+      // gives its `seq` back to the second.
+      const ids = ["job-1", "job-1", "job-2"];
+      const store = LocalJobStore.open(":memory:", {
+        newId: () => ids.shift() ?? "job-unexpected",
+      });
+      try {
+        store.enqueue("cfs:weaver", "ask", "a", paying());
+        store.claimNext();
+        store.finish("job-1", { state: "completed", recordedRun: true });
+        const send = (key: string, message: string) =>
+          store.acceptMessage("job-1", {
+            caller: "cfs:weaver",
+            idempotencyKey: key,
+            message,
+          });
+
+        expect(() => send("m", `use ${CARD}`)).toThrow();
+        expect(send("n", "use the card on file")).toMatchObject({
+          message: { message: "use the card on file" },
+          job: { id: "job-2", request: { task: "use the card on file" } },
+        });
+      } finally {
+        store.close();
+      }
+    });
+
+    it("opens the same follow-up, with the earlier job's numbers described, whether the message came before that job ended or after", () => {
+      const store = openStore();
+      try {
+        store.enqueue("cfs:weaver", "ask", "a", paying());
+        store.enqueue("cfs:weaver", "ask", "b", paying());
+        const send = (target: string, key: string) =>
+          store.acceptMessage(target, {
+            caller: "cfs:weaver",
+            idempotencyKey: key,
+            message: "now pay",
+          });
+        store.claimNext();
+        send("job-1", "before");
+        store.finish("job-1", { state: "completed", recordedRun: true });
+        store.claimNext();
+        store.finish("job-2", { state: "completed", recordedRun: true });
+        send("job-2", "after");
+
+        expect(store.get("job-3")?.continues).toBe("job-1");
+        expect(store.get("job-4")?.continues).toBe("job-2");
+        expect(store.get("job-3")?.request).toEqual(
+          store.get("job-4")?.request,
+        );
+        expect(store.get("job-3")?.request.instructions).toBe(
+          `the person said earlier: ${DESCRIBED}`,
+        );
+      } finally {
+        store.close();
+      }
+    });
+
+    it("keeps the words of a message that opens a follow-up until the follow-up ends", () => {
+      const store = openStore();
+      try {
+        store.enqueue("cfs:weaver", "ask", "a", paying());
+        store.claimNext();
+        store.finish("job-1", { state: "completed", recordedRun: true });
+        store.acceptMessage("job-1", {
+          caller: "cfs:weaver",
+          idempotencyKey: "m",
+          message: `now use ${CARD}`,
+          directCommand: { person: PERSON },
+        });
+        const queued = store.asWritten(store.get("job-2")!);
+        store.claimNext();
+        store.finish("job-2", { state: "completed" });
+
+        expect(queued.request.task).toBe(`now use ${CARD}`);
+        expect(store.get("job-2")?.request.task).toBe(`now use ${DESCRIBED}`);
+        expect(store.get("job-2")?.openedBy?.message).toBe(
+          `now use ${DESCRIBED}`,
+        );
+      } finally {
+        store.close();
+      }
+    });
+
+    it("takes a request or message sent again after its job ended as the same, and one with another number as another", () => {
+      const store = openStore();
+      try {
+        store.enqueue("cfs:weaver", "ask", "a", paying());
+        store.claimNext();
+        const message = (key: string, card: string) =>
+          store.acceptMessage("job-1", {
+            caller: "cfs:weaver",
+            idempotencyKey: key,
+            message: `use ${card}`,
+          });
+        message("m", CARD);
+        store.finish("job-1", { state: "completed" });
+
+        expect(store.enqueue("cfs:weaver", "ask", "a", paying()))
+          .toMatchObject({ created: false });
+        expect(
+          store.enqueue(
+            "cfs:weaver",
+            "ask",
+            "a",
+            paying("5555 5555 5555 4444"),
+          ),
+        ).toHaveProperty("conflict");
+        expect(message("m", CARD)).toMatchObject({ created: false });
+        expect(message("m", "5555 5555 5555 4444")).toMatchObject({
+          code: "idempotency_conflict",
+        });
+      } finally {
+        store.close();
+      }
+    });
+
+    describe("words whose numbers end in the same digits", () => {
+      /** A number that ends as `CARD` does. */
+      const ALIKE = "4000 0000 0006 1111";
+
+      /** A request of the want `want-1`, whose grant is `text`. */
+      const wanting = (text: string): LocalJobRequest => ({
+        ...request(text),
+        ...SESSIONS,
+        context: {
+          person: PERSON,
+          wants: ["want-1"],
+          standingGrants: [{ want: "want-1", text }],
+        },
+      });
+
+      /** The grant of `want-1`, live, as `text`. */
+      const grantOf = (text: string) => ({
+        want: "want-1",
+        person: PERSON,
+        live: true,
+        grant: text,
+      });
+
+      it("takes a request, a message or a grant with another number as another while the store holds the words", () => {
+        const store = openStore();
+        try {
+          const message = (card: string) =>
+            store.acceptMessage("job-1", {
+              caller: "cfs:weaver",
+              idempotencyKey: "m",
+              message: `use ${card}`,
+            });
+          store.enqueue("cfs:weaver", "ask", "a", paying());
+          store.enqueue("cfs:weaver", "ask", "w", wanting(`pay ${CARD}`));
+          store.claimNext();
+          store.claimNext();
+          message(CARD);
+
+          expect(store.enqueue("cfs:weaver", "ask", "a", paying(ALIKE)))
+            .toHaveProperty("conflict");
+          expect(store.enqueue("cfs:weaver", "ask", "a", paying()))
+            .toMatchObject({ created: false });
+          expect(message(ALIKE)).toMatchObject({
+            code: "idempotency_conflict",
+          });
+          expect(message(CARD)).toMatchObject({ created: false });
+          expect(store.wantChanged(grantOf(`pay ${ALIKE}`)).grantEnded)
+            .toEqual(["job-2"]);
+          expect(store.standingGrantEnded(wanting(`pay ${CARD}`))).toBe(true);
+          expect(store.wantChanged(grantOf(`pay ${CARD}`)).grantEnded)
+            .toEqual([]);
+          expect(store.standingGrantEnded(wanting(`pay ${CARD}`))).toBe(false);
+          expect(store.standingGrantEnded(wanting(`pay ${ALIKE}`))).toBe(true);
+        } finally {
+          store.close();
+        }
+      });
+
+      it("takes a request or message with another number as another once its job has ended, its screen included, until a thousand others were sent after it", () => {
+        const store = openStore();
+        try {
+          const asking = (card: string) =>
+            store.enqueue("cfs:weaver", "ask", "a", paying(card));
+          const showing = (card: string) =>
+            store.enqueue("cfs:weaver", "ask", "s", {
+              ...request(),
+              quotedContext: { form: card },
+            });
+          const message = (card: string) =>
+            store.acceptMessage("job-1", {
+              caller: "cfs:weaver",
+              idempotencyKey: "m",
+              message: `use ${card}`,
+            });
+          asking(CARD);
+          store.claimNext();
+          message(CARD);
+          showing(CARD);
+          store.finish("job-1", { state: "completed" });
+          store.requestCancel("job-2");
+
+          expect(asking(ALIKE)).toHaveProperty("conflict");
+          expect(asking(CARD)).toMatchObject({ created: false });
+          expect(message(ALIKE)).toMatchObject({
+            code: "idempotency_conflict",
+          });
+          expect(message(CARD)).toMatchObject({ created: false });
+          expect(showing(ALIKE)).toHaveProperty("conflict");
+          expect(showing(CARD)).toMatchObject({ created: false });
+          // What the job API hands out of the first is taken as it.
+          expect(asking(DESCRIBED)).toMatchObject({ created: false });
+
+          for (let other = 0; other < 998; other++) {
+            store.enqueue("cfs:weaver", "ask", `other-${other}`, paying());
+          }
+          expect(asking(ALIKE)).toMatchObject({ created: false });
+          expect(message(ALIKE)).toMatchObject({
+            code: "idempotency_conflict",
+          });
+        } finally {
+          store.close();
+        }
+      });
+
+      it("writes nothing of a request's words to the database but as described, nor any digest of them", () => {
+        const path = Deno.makeTempFileSync({ suffix: ".sqlite" });
+        try {
+          const rows = [CARD, ALIKE].map((card) => {
+            const store = LocalJobStore.open(path, {
+              newId: () => "job-1",
+              now: () => new Date(0),
+            });
+            store.enqueue("cfs:weaver", "ask", "a", {
+              ...paying(card),
+              context: undefined,
+            });
+            store.close();
+            const database = new Database(path);
+            const held = database.prepare("SELECT * FROM jobs").all();
+            database.exec("DELETE FROM job_events; DELETE FROM jobs");
+            database.close();
+            return held;
+          });
+
+          expect(rows[0]).toHaveLength(1);
+          expect(rows[0]).toEqual(rows[1]);
+        } finally {
+          Deno.removeSync(path);
+        }
+      });
+
+      it("takes a grant with another number as another while the want is live, before any job names the grant and after every job that named it has ended", () => {
+        const store = openStore();
+        try {
+          const alikeEnded = () =>
+            store.standingGrantEnded(wanting(`pay ${ALIKE}`));
+          store.wantChanged(grantOf(`pay ${CARD}`));
+          const beforeAnyJob = alikeEnded();
+          store.enqueue("cfs:weaver", "ask", "a", wanting(`pay ${CARD}`));
+          store.claimNext();
+          store.finish("job-1", { state: "completed" });
+
+          expect(beforeAnyJob).toBe(true);
+          expect(alikeEnded()).toBe(true);
+          expect(store.standingGrantEnded(wanting(`pay ${CARD}`))).toBe(false);
+          expect(store.standingGrantEnded(wanting(`pay ${DESCRIBED}`))).toBe(
+            false,
+          );
+        } finally {
+          store.close();
+        }
+      });
+
+      it("takes them as the same once the store no longer holds the words, as after a restart", () => {
+        const path = Deno.makeTempFileSync({ suffix: ".sqlite" });
+        try {
+          const first = LocalJobStore.open(path);
+          const { job } = added(
+            first.enqueue("cfs:weaver", "ask", "a", paying()),
+          );
+          first.claimNext();
+          first.acceptMessage(job.id, {
+            caller: "cfs:weaver",
+            idempotencyKey: "m",
+            message: `use ${CARD}`,
+          });
+          first.wantChanged(grantOf(`pay ${CARD}`));
+          first.close();
+          const store = LocalJobStore.open(path);
+          try {
+            expect(store.enqueue("cfs:weaver", "ask", "a", paying(ALIKE)))
+              .toMatchObject({ created: false });
+            expect(
+              store.acceptMessage(job.id, {
+                caller: "cfs:weaver",
+                idempotencyKey: "m",
+                message: `use ${ALIKE}`,
+              }),
+            ).toMatchObject({ created: false });
+            expect(store.standingGrantEnded(wanting(`pay ${ALIKE}`))).toBe(
+              false,
+            );
+          } finally {
+            store.close();
+          }
+        } finally {
+          Deno.removeSync(path);
+        }
+      });
+    });
+
+    it("digests an intent's words with each number described, and compares a want's grant so", async () => {
+      const store = openStore();
+      try {
+        const want = (text: string): LocalJobRequest => ({
+          ...request(text),
+          ...SESSIONS,
+          context: {
+            person: PERSON,
+            wants: ["want-1"],
+            standingGrants: [{ want: "want-1", text }],
+          },
+        });
+        store.enqueue("cfs:weaver", "ask", "a", paying());
+        const grant = `reorder socks with ${CARD}`;
+        store.wantChanged({
+          want: "want-1",
+          person: PERSON,
+          live: true,
+          grant,
+        });
+
+        expect(store.intent(store.get("job-1")!.authorizedBy!)?.promptDigest)
+          .toBe(await digestOf(`buy socks with ${DESCRIBED}`));
+        expect(store.standingGrantEnded(want(grant))).toBe(false);
+        expect(
+          store.standingGrantEnded(
+            want("reorder socks with 5555 5555 5555 4444"),
+          ),
+        ).toBe(true);
+      } finally {
+        store.close();
+      }
+    });
+  });
+
   describe("wantChanged()", () => {
     const shop = { name: "site-1", site: "https://shop.example" };
 

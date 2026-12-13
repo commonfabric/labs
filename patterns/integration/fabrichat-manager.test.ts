@@ -222,7 +222,7 @@ describe("fabrichat-manager", () => {
     await send("createGroup", {
       requestId: "g-1",
       title: "Team",
-      members: [CAROL],
+      members: [],
     });
     const listed = rooms();
     expect(listed.length).toBe(2);
@@ -249,7 +249,7 @@ describe("fabrichat-manager", () => {
     await send("createGroup", {
       requestId: "g-1",
       title: "Team",
-      members: [CAROL],
+      members: [],
     });
     const listed = rooms();
     expect(listed.length).toBe(2);
@@ -270,7 +270,7 @@ describe("fabrichat-manager", () => {
     await send("createGroup", {
       requestId: "g-1",
       title: "Team",
-      members: [CAROL],
+      members: [],
     });
     const spaces = rooms().map((entry) =>
       entry.room.getAsNormalizedFullLink().space
@@ -281,14 +281,14 @@ describe("fabrichat-manager", () => {
     }
   });
 
-  it("creates each room in a space of its own that grants its members alone", async () => {
+  it("creates each room in a space of its own that grants its creator, and a direct room's counterpart, alone", async () => {
     const { send, rooms } = await startManager();
 
     await send("openDirect", { requestId: "d-1", counterpart: BOB });
     await send("createGroup", {
       requestId: "g-1",
       title: "Team",
-      members: [CAROL],
+      members: [],
     });
     const spaces = rooms().map((entry) =>
       entry.room.getAsNormalizedFullLink().space
@@ -297,8 +297,8 @@ describe("fabrichat-manager", () => {
     expect(spaces).not.toContain(home);
     expect(spaces[0]).not.toBe(spaces[1]);
 
-    // This user and each other member hold OWNER, and no one else holds
-    // anything.
+    // This user holds OWNER, and so does a direct room's counterpart, and no
+    // one else holds anything.
     const aclOf = async (space: string) =>
       (await server.readDocument(
         space as Parameters<typeof server.readDocument>[0],
@@ -313,29 +313,26 @@ describe("fabrichat-manager", () => {
     });
     expect(await aclOf(spaceOf("group"))).toEqual({
       [home]: "OWNER",
-      [CAROL]: "OWNER",
     });
   });
 
-  it("grants everyone WRITE on a group room made joinable by its link", async () => {
-    const { send, rooms } = await startManager();
+  it("refuses a group naming other members, telling the person to update their app, and creates no space", async () => {
+    const { send, manager, rooms } = await startManager();
 
     await send("createGroup", {
       requestId: "g-1",
-      title: "Open team",
+      title: "Team",
       members: [CAROL],
-      joinableByLink: true,
     });
-    const space = rooms()[0].room.getAsNormalizedFullLink().space;
-    expect(
-      (await server.readDocument(
-        space as Parameters<typeof server.readDocument>[0],
-        aclDocId(space) as Parameters<typeof server.readDocument>[1],
-      ))?.value,
-    ).toEqual({
-      [home]: "OWNER",
-      [CAROL]: "OWNER",
-      "*": "WRITE",
+    const requests = manager.key("requests").get() as Record<
+      string,
+      unknown
+    >;
+    expect(requests["g-1"]).toMatchObject({
+      status: "refused",
+      reason:
+        "This app can't start a group this way. Update the app, then create the group and add people to it.",
     });
+    expect(rooms()).toEqual([]);
   });
 });

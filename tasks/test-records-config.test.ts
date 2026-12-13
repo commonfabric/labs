@@ -92,6 +92,24 @@ describe("test-records-config", () => {
       );
     });
 
+    it("returns the key's id when the file carries one", () => {
+      const ID = "0123456789abcdef0123456789abcdef01234567";
+      expect(
+        parsePersonalKeyFile(JSON.stringify({ ...KEY, private_key_id: ID }))
+          ?.private_key_id,
+      ).toBe(ID);
+      // An id that is not one could only make every mint refuse it.
+      expect(
+        parsePersonalKeyFile(JSON.stringify({ ...KEY, private_key_id: "ab" })),
+      ).not.toHaveProperty("private_key_id");
+      expect(parsePersonalKeyFile(JSON.stringify(KEY))).not.toHaveProperty(
+        "private_key_id",
+      );
+      expect(
+        parsePersonalKeyFile(JSON.stringify({ ...KEY, private_key_id: 7 })),
+      ).not.toHaveProperty("private_key_id");
+    });
+
     it("returns undefined for a key with no derivable username", () => {
       const parsed = parsePersonalKeyFile(
         JSON.stringify({ ...KEY, client_email: "other@proj.example" }),

@@ -703,8 +703,8 @@ the rule on the person's `User` atom (§13.13.19.8). The two release functions,
 the section names holds, and read the need's own schema again to do so, so each
 is fail-closed at the strict default. As the pending
 [specs#126](https://github.com/commonfabric/specs/pull/126) has it, each also
-refuses a value read in a signed-in session, which only a need with `at` would
-release, and `releaseNeedToTask()` one that holds a payment card number, which
+refuses a value read in a signed-in session at any site but the one its need
+names with `at`, and `releaseNeedToTask()` one that holds a payment card number, which
 the tool replaces with words before it binds the value to its evidence; every
 need to the task that comes to an outcome, `none` included, is counted before
 its search; and `none` is released with the same evidence as a value, bound to
@@ -716,12 +716,15 @@ would cost more than a fixed amount of work to check is refused when the need is
 stated. Two parts are stricter than the
 section. `needBasisOf()` gives no basis to a context that holds any caveat,
 where the section exempts the caveats of text that R-prompt covers; such a need
-goes to the consent checker. Both release functions refuse a need that gives
-`at`, since the rule for a value read at a site (BD36) is not built. The
+goes to the consent checker. The
 `state_need` tool (`runtime/cf-harness/src/tools/state-need.ts`) and the
 `start_browsing` tool (`runtime/cf-harness/src/tools/start-browsing.ts`), for
-the values a starter supplies by `from` (BD33), are the callers of the two
-release functions; `answer` and the prompt loop use the module's schema helpers
+the values a starter supplies by `from` (BD33) and those a need names a site
+for with `at` (BD36), are the callers of the two release functions; a reading
+run (`runtime/cf-harness/src/browsing/reading.ts`, run by the prompt loop)
+supplies the candidate of a need with `at`, and its two points that
+specs#126 settles, a reader that scrolls and a need's text held by
+reference, carry that request's marker; `answer` and the prompt loop use the module's schema helpers
 for the finder. The ceiling of its finder subagent
 (`browsingCeilingOf("finder")` in `cfc-browsing.ts`) admits the person's `User`
 atom, which the section requires of the agent that reads what search returns;
@@ -752,6 +755,22 @@ session's addition, under the label an outcome has. The tool sees only the sourc
 row, so that `none` rests on CFS sending a row for every source it asked. No
 ruling here makes the snapshot current: the conformance statement's §12 records the gap until the snapshot is
 regenerated at a commit that holds the section.
+
+Two later parts of the same work also admit more than the snapshot's pin, which
+predates §13.13.19, at the strict default with no default-off dial. Neither
+satisfies step 4 above. The first is the reading run. With `at`, a need releases
+to another site or to the task what a signed-in session at the named site
+showed. specs#125 rules it (BD36), as an exception to S1 of §13.13.19.11. That
+the run's reader scrolls, and that the run holds by reference a need's text that
+a page influenced, are specs#126's, which is pending. A reading run starts only
+for a browser host that declares that it keeps the scopes these runs work in.
+That declaration says what the host can do, and is no dial. The second is the
+consent checker's answer. The checker names the one consent of the run that
+covers an action, a need or a start, as specs#126 has it, where specs#125 has it
+answer true or false. An action, need or start that it finds one of the person's
+requests covers therefore goes on when the job's standing grant ends. The
+deciding sites of both carry the marker naming specs#126. The gap closes when
+the snapshot is regenerated at a commit that holds the rulings.
 
 The labels and provenance of `web_fetch` in runs that do not browse
 (`runtime/cf-harness/src/cfc-web-fetch.ts`, the picture write in

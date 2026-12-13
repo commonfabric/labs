@@ -26,6 +26,7 @@ import {
   selectCfHarnessCliSandboxRuntime,
 } from "@commonfabric/cf-harness/cli";
 import type { MainBrowsingInputs } from "@commonfabric/cf-harness/browsing/access";
+import { describeCardNumbers } from "@commonfabric/cf-harness/browsing/card-numbers";
 import type { HarnessModelProviderId } from "@commonfabric/cf-harness/config";
 import type { HarnessBrowserHost } from "@commonfabric/cf-harness/contracts/browser-host";
 import { harnessCfcModelContextReads } from "@commonfabric/cf-harness/contracts/cfc-model-context";
@@ -299,6 +300,10 @@ export const HARNESS_JOB_GRANT_ENV_KEYS = [
  * the job's own, pinned here, never a dial inherited from the process.
  */
 export const HARNESS_JOB_CFC_ENFORCEMENT_MODE = "enforce-explicit";
+
+/** The prompt of a job whose task is given by file. */
+const TASK_FILE_PROMPT =
+  "Your task is in .job-task in the workspace. Follow the job instructions to use it.";
 
 /** What a job runs with besides its spec. */
 export interface HarnessJobOptions {
@@ -688,23 +693,27 @@ export const runHarnessJob = async (
   await Deno.mkdir(workspace, { recursive: true });
   const resultDir = join(workspace, ".job-results");
   const resultPath = join(resultDir, `${basename(options.runRoot)}.json`);
-  if (spec.resultSchema !== undefined) {
-    await Deno.mkdir(resultDir, { recursive: true });
+  // The result file sits in the conversation's workspace, where the model of
+  // a later job could read it, so it lasts only while this job runs.
+  const removeResultFile = async () => {
     try {
       await Deno.remove(resultPath);
     } catch (error) {
       if (!(error instanceof Deno.errors.NotFound)) throw error;
     }
+  };
+  if (spec.resultSchema !== undefined) {
+    await Deno.mkdir(resultDir, { recursive: true });
+    await removeResultFile();
   }
-  let filePrompt: string | undefined;
-  if (spec.taskDelivery === "file" && spec.continueFrom === undefined) {
-    await Deno.writeTextFile(join(workspace, ".job-task"), spec.task, {
-      createNew: true,
-      mode: 0o400,
-    });
-    filePrompt =
-      "Your task is in .job-task in the workspace. Follow the job instructions to use it.";
-  }
+  // The task file holds the task as the harness gives it to the model, with
+  // each payment card number described: one the person wrote in a job that
+  // may browse is already its reference, and the workspace outlives the job.
+  // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+  const taskFile =
+    spec.taskDelivery === "file" && spec.continueFrom === undefined
+      ? join(workspace, ".job-task")
+      : undefined;
   const argv = argvOf(
     spec,
     workspace,
@@ -875,11 +884,15 @@ export const runHarnessJob = async (
           run(
             promptOptions,
             (wrapped) =>
-              loop.runPrompt(
-                filePrompt === undefined
-                  ? wrapped
-                  : { ...wrapped, prompt: filePrompt },
-              ),
+              taskFile === undefined
+                ? loop.runPrompt(wrapped)
+                : Deno.writeTextFile(
+                  taskFile,
+                  describeCardNumbers(wrapped.prompt),
+                  { createNew: true, mode: 0o400 },
+                ).then(() =>
+                  loop.runPrompt({ ...wrapped, prompt: TASK_FILE_PROMPT })
+                ),
           ),
         runTranscript: (transcriptOptions) =>
           run(transcriptOptions, (wrapped) => loop.runTranscript(wrapped)),
@@ -893,7 +906,20 @@ export const runHarnessJob = async (
     },
   };
 
-  const exitCode = await runCfHarnessCli(argv, deps);
+  let exitCode: number;
+  // The result as the model submitted it, or `undefined` when the job takes
+  // none or the file did not read back as JSON.
+  let submitted: { value: unknown } | undefined;
+  try {
+    exitCode = await runCfHarnessCli(argv, deps);
+    if (spec.resultSchema !== undefined) {
+      submitted = await Deno.readTextFile(resultPath)
+        .then((text): { value: unknown } => ({ value: JSON.parse(text) }))
+        .catch(() => undefined);
+    }
+  } finally {
+    if (spec.resultSchema !== undefined) await removeResultFile();
+  }
   const failedTurns = promptLoopModelTurnsFromError(loopError);
   const failedState = readRunState?.();
   // These are partial measurements, not a completeness claim. A failed
@@ -962,12 +988,7 @@ export const runHarnessJob = async (
       : { outcome: "failed", errorCode: PROVIDER_FAILURE, report, recordedRun };
   }
 
-  let structuredResult: unknown = loopResult.finalAssistantText;
-  try {
-    if (spec.resultSchema !== undefined) {
-      structuredResult = JSON.parse(await Deno.readTextFile(resultPath));
-    }
-  } catch {
+  if (spec.resultSchema !== undefined && submitted === undefined) {
     // A result the harness validated became unreadable before it was read.
     return {
       outcome: "failed",
@@ -976,6 +997,9 @@ export const runHarnessJob = async (
       recordedRun,
     };
   }
+  const structuredResult = submitted === undefined
+    ? loopResult.finalAssistantText
+    : submitted.value;
   const passages = typeof structuredResult === "string"
     ? readPassages?.(structuredResult) ?? []
     : [];

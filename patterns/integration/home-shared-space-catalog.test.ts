@@ -110,7 +110,6 @@ interface HomeSurface {
     forget: { requestId: string; room: unknown; revision: string };
     joinRoom: { requestId: string; room: unknown };
     accept: { requestId: string; room: unknown };
-    offerRoom: { requestId: string; room: unknown; member: string };
     requests: Record<
       string,
       { status: string; reason?: string; entry?: { room: unknown } }
@@ -2621,7 +2620,7 @@ describe("Home chat manager and a deleted room", () => {
   }
 
   for (const serving of [false, true]) {
-    it(`refuses to join, accept or offer a deleted room, and leaves its entry as it is, with serving ${serving}`, async () => {
+    it(`refuses to join or accept a deleted room, and leaves its entry as it is, with serving ${serving}`, async () => {
       await withChatManager(serving, async (chats) => {
         const { runtime, manager, home } = chats;
         const listed = await chats.start("createGroup", "g-listed", {
@@ -2658,7 +2657,6 @@ describe("Home chat manager and a deleted room", () => {
             ["join-forgotten", "joinRoom", { room: forgotten }],
             ["accept-listed", "accept", { room: listed }],
             ["accept-forgotten", "accept", { room: forgotten }],
-            ["offer-listed", "offerRoom", { room: listed, member: BOB }],
           ] as const
         ) {
           // `invoke` returns once the handling has committed, a served one

@@ -48,31 +48,14 @@ interface ChatManagerOutput {
     recipient: string;
   }[]>;
 
-  /**
-   * The people this user's rooms list, by principal, for a session that has
-   * asked for them; no one before.
-   */
-  people: PerSession<Record<string, Cell<ChatProfile>[]>>;
-
-  /** The same as `people`. */
-  askedPeople: PerSession<Record<string, Cell<ChatProfile>[]>>;
-
-  /** Asks for `askedPeople`, for the session; records no outcome. */
-  askForPeople: Stream<unknown>;
-
   openDirect: Stream<{ requestId: string; counterpart: string }>;
   createGroup: Stream<{
     requestId: string;
-    members: string[];
+    /** Empty or absent: a request naming anyone is refused. */
+    members?: string[];
+    /** Empty or absent, as `members` is. */
     profiles?: Cell<ChatProfile>[];
     title: string;
-    joinableByLink?: boolean;
-  }>;
-  offerRoom: Stream<{
-    requestId: string;
-    room: Cell<ChatRoomOutput>;
-    member?: string;
-    profile?: Cell<ChatProfile>;
   }>;
   accept: Stream<{
     requestId: string;
@@ -109,7 +92,6 @@ type ChatRequestOutcome =
   | {
     status: "done";
     entry?: ChatIndexEntry;
-    delivery?: "offered" | "noticed";
     at?: FabricEpochNsec;
   }
   | {
@@ -119,6 +101,9 @@ type ChatRequestOutcome =
     at?: FabricEpochNsec;
   };
 ```
+
+No act records the `code` `shared-inbox`; it stays a value a stored outcome may
+carry.
 
 Principals are DIDs throughout.
 
@@ -139,33 +124,31 @@ else learns whom a user talks to by reading it.
 
 ## Admission to a room
 
-A manager admits the other members of a room it creates by granting each of them
-access to the room's space, by principal. It never issues a space invitation: a
-space invitation is a bearer credential, redeemable by whoever holds its code,
-so it can't guarantee that the person admitted is the one intended, and a direct
-room's `counterpart` has to be exactly that person.
+A manager admits the other member of a direct room it creates, its
+`counterpart`, by granting them access to the room's space, by principal. A
+group room it creates admits its creator alone, who offers its space to people
+once it exists, through the space itself ([offering a social
+space](../../features/private-inbox.md#offering-a-social-space-from-the-host)),
+as a host's people panel and a client's share verbs do. The manager never
+issues a space invitation: a space invitation is a bearer credential,
+redeemable by whoever holds its code, so it can't guarantee that the person
+admitted is the one intended, and a direct room's `counterpart` has to be
+exactly that person.
 
 A grant gives access but tells the recipient nothing. So the manager also tells
-each other member: it offers them the room through their share inbox when the
-request names their profile and the profile points at one (see
+a direct room's counterpart: it offers them the room through their share inbox
+when the request names their profile and the profile points at one (see
 [offers](#offers)), and otherwise produces a **notice**, saying which room they
-have been admitted to and by whom (see
-[delivering notices](#delivering-notices)). A client finds the profiles of the
-people this user already shares a room with in `people`, once it has asked for
-them, so a new room can name each of them by profile. Someone this user adds to
-a room later, from the
-room's [`addMember`](ChatRoomOutput.md#addmemberrequestid-string-target--value-string--profile-cellchatprofile),
-is told the same way, through
-[`offerRoom`](#offerroomrequestid-string-room-cellchatroomoutput-member-string-profile-cellchatprofile),
-which the room sends.
+have been admitted to and by whom (see [delivering
+notices](#delivering-notices)). Someone offered a room's space later is told of
+it by whoever offers it, through the space itself, not by the manager.
 
 ## Views
 
 The manager offers its facts and streams as a `[VIEWS]` group, `chats`, for
 hosts that draw natively: `rooms`, `direct`, `requests`, `startOutcomes`,
-`outgoingNotices`, `people`, `askedPeople`, `askForPeople`, and every stream
-below. A native client drives the manager through that group as it drives a
-room through the room's `room` group (see
+`outgoingNotices`, and every stream below. A native client drives the manager
+through that group as it drives a room through the room's `room` group (see
 [`clients.md`](clients.md#showing-a-room)).
 
 ## Scopes
@@ -179,21 +162,16 @@ session's own starts, `startOutcomes`, is `PerSession`, as the end of this
 section says.
 
 `outgoingNotices`, which leaves out a notice whose room's roster attests its
-recipient, is `PerUser` all the same, though each room's `participants` is shared by
-everyone the room's space admits: a profile lives in its owner's own space, and
-attests no principal to a reader that space refuses, so two readers can key the
-same roster differently. Stored once for every reader, a value readers derive
-differently is one their runtimes overwrite without end. Read access is a
-property of the principal, so every session of one user derives the same
-values, and one instance per user serves them all. `rooms` and `deletedRooms`,
-which the manager doesn't store and which read no room, are `PerUser` as the
-notices are. A stream reads none of them: every request names a room's members
-by principal or by profile itself, and `offerRoom` reads the profiles of a
-member named by principal alone from rooms' rosters as it acts.
-`people` and `askedPeople`, which are drawn from the listed rooms' rosters, are
-`PerSession`, since whether they list anyone is the session's own: each session
-that asks reads the rosters for itself, and one that hasn't asked lists no one,
-whatever another session of the same user has asked.
+recipient, is `PerUser` all the same, though each room's `participants` is
+shared by everyone the room's space admits: a profile lives in its owner's own
+space, and attests no principal to a reader that space refuses, so two readers
+can key the same roster differently. Stored once for every reader, a value
+readers derive differently is one their runtimes overwrite without end. Read
+access is a property of the principal, so every session of one user derives the
+same values, and one instance per user serves them all. `rooms` and
+`deletedRooms`, which the manager doesn't store and which read no room, are
+`PerUser` as the notices are. A stream reads none of them: a request names a
+direct room's counterpart by principal or by profile itself.
 
 What a manager says about its reader, rather than about the user's rooms, is
 `PerSession`: whether the reader can start a chat, and the chat address it shows
@@ -338,25 +316,6 @@ other session's.
   is dropped by the manager's next request naming a room, any room, which
   reads the catalog already. Until then a runtime deriving the list asks the
   memory server about that room's space, which opens it.
-- **`people`** holds the people this user shares a room with, for a session
-  that has sent `askForPeople`, an event with no keys that records no outcome,
-  and no one for a session that hasn't: for each principal, the profiles
-  attesting it, read from the roster of each room in `rooms` (see
-  [`ChatRoomOutput`](ChatRoomOutput.md#facts)) and keyed by whose own each
-  profile is (`profileOwnerOf()`), never by what a roster claims about it. Each
-  profile is listed once, in the order the rooms list them: newest room first,
-  and within a room in its roster's order. So a person's first profile is a
-  fixed choice for a given list of rooms. A profile that attests no principal,
-  or a DID no principal can have, or one whose label the reader can't read,
-  names no one and is left out, and so are this user's own profiles. Like a
-  roster, it is a claim, not an access list: a client uses it to offer the
-  people to name a new room's members by, through `createGroup`'s `profiles`,
-  and a room's add control the people to add. Until the session asks, nothing
-  reading it reads any room's roster, so showing the manager, or a room, reads
-  no other room. A client sends `askForPeople` when it opens a picker of the
-  people, as the manager's group control and a room's add control do; a host
-  that reads `people` without asking finds no one.
-- **`askedPeople`** is `people` under the name a view reads it by.
 
 ## Reading the list
 
@@ -419,20 +378,17 @@ These rules hold for every stream:
 - An admitted request missing a key its stream needs is refused, with a reason
   that says which, rather than ignored.
 - Every stream changes only this user's own manager, except `openDirect` and
-  `createGroup`, which also create a room, grant other people access to it, and
-  can offer it to the people the request names by profile, and add them to its
-  participants, as `openDirect` can for a direct room it finds, and `offerRoom`,
-  which can offer a room to the member it names and add them to its
-  participants.
-  `openDirect` and `createGroup` also add this user to the participants of a
-  room they create, which anyone the room's space admits may do. `accept` and
-  `joinRoom` write nothing in the room's space.
+  `createGroup`, which also create a room. `openDirect` also grants the room's
+  counterpart access to it, and can offer it to them by the profile the
+  request names, and add them to its participants, as it can for a direct room
+  it finds. `openDirect` and `createGroup` also add this user to the
+  participants of a room they create, which anyone the room's space admits may
+  do. `accept` and `joinRoom` write nothing in the room's space.
 
 | Stream | Reviewed surface | Effect |
 | --- | --- | --- |
 | [`openDirect`](#opendirectrequestid-string-counterpart-string-profile-cellchatprofile) | `ChatStartSurface` | the direct room with `counterpart`, found or created |
-| [`createGroup`](#creategrouprequestid-string-members-string-profiles-cellchatprofile-title-string-joinablebylink-boolean) | `ChatStartSurface` | a new group room |
-| [`offerRoom`](#offerroomrequestid-string-room-cellchatroomoutput-member-string-profile-cellchatprofile) | none | a room this user added someone to, offered to them |
+| [`createGroup`](#creategrouprequestid-string-members-string-profiles-cellchatprofile-title-string) | `ChatStartSurface` | a new group room of one, this user |
 | [`accept`](#acceptrequestid-string-room-cellchatroomoutput-counterpart-string-keeparchived-boolean) | none | an entry for a room this user has been admitted to |
 | [`joinRoom`](#joinroomrequestid-string-room-cellchatroomoutput) | none | a room this user has joined, made one of their chats |
 | [`forget`](#forgetrequestid-string-room-cellchatroomoutput-revision-string) | none | the entry removed from `rooms`; the room itself is untouched |
@@ -457,7 +413,7 @@ outward act when it creates a room, or offers one it finds.
 - **Admitted:** as a trusted gesture on `ChatStartSurface` when it creates a
   room. Finding one needs none, and neither does offering a found room to
   `counterpart`: the start that created it, and granted them access, was that
-  gesture, as the add that admitted a member is for `offerRoom`.
+  gesture.
 - **Effect:** if `direct` has an entry for `counterpart`, that entry is the
   outcome, and it is put back in `rooms` if it was forgotten, whatever its
   catalog entry's revision: starting the chat is the person's choice to have it
@@ -506,99 +462,35 @@ out ([offers](#offers)), and when both create one before either offer arrives,
 the result is the [crossing creations](#crossing-creations) case, as for any
 first pair of rooms.
 
-### `createGroup(requestId: string, members: string[], profiles?: Cell<ChatProfile>[], title: string, joinableByLink?: boolean)`
+### `createGroup(requestId: string, members?: string[], profiles?: Cell<ChatProfile>[], title: string)`
 
 - `requestId: string` — Chosen by the sender, and unique among its requests. The
   outcome is recorded under it in `requests`, and sending the same event again
   with it resumes the request rather than starting another.
-- `members: string[]` — The DIDs of the people to admit besides this user,
-  each a principal's. Duplicates, and this user's own DID, are ignored. It may
-  be empty, which creates a group room of one, and people can be added later
-  from the room's add control.
-- `profiles?: Cell<ChatProfile>[]` — The profiles of more people to admit, as
-  `people` lists them. Each names the person whose own profile it is
-  (`profileOwnerOf()`), who is admitted as a member, and a profile that is no
-  one's refuses the request. The room is offered to them through the share
-  inbox the profile points at (see [offers](#offers)). A
-  person named by more than one profile is offered the room through each
-  distinct inbox those profiles point at, once per inbox, and added to the
-  room's participants once. An inbox that profiles of more than one person
-  point at is sent the offer once, and each of them is offered the room
-  through it. This user's own profiles are ignored.
+- `members?: string[]` — Empty or absent. A request whose `members` names
+  anyone is refused.
+- `profiles?: Cell<ChatProfile>[]` — Empty or absent, as `members` is. A refusal
+  reads nothing a profile links.
 - `title: string` — The room's title, which every member sees. Must not be
   empty.
-- `joinableByLink?: boolean` — Whether the room admits anyone who has its
-  link. When true, the room's space grants every principal WRITE (the `"*"`
-  wildcard) besides its members, so the room's address is all that keeps it
-  private: whoever holds it can read and write the room, and has it as one of
-  their chats once they open it in a host that lists the rooms its user visits.
-  Absent or false, the room admits its members alone.
 
-Creates a group room. This is an outward act: it grants other people access.
+Creates a group room whose only member is this user. Its creator offers its
+space to people once it exists, through the space itself ([offering a social
+space](../../features/private-inbox.md#offering-a-social-space-from-the-host)),
+as a host's people panel and a client's share verbs do; the manager grants,
+offers and tells no one else of it.
 
 - **Admitted:** as a trusted gesture on `ChatStartSurface`.
-- **Effect:** always creates a new space, with a new room as its root, even
-  when another group room has the same members. Grants each member access,
-  offers the room to each member `profiles` names and adds their profile to the
-  room's participants, produces a notice for each other member, and records the
-  entry in `rooms` and `roomMembership`; adding this user to the new room's
-  participants follows.
-- **Outcome:** `done` with the entry, or `refused` if `title` is empty,
-  `members` is absent, a member is not a principal's DID, or a profile in
-  `profiles` attests no principal. The creating transaction reads no inbox
-  pointer, since a pointer can carry a label, such as its owner's
-  `PersonalSpace`, that neither the room's space nor this user's records
-  admit, so where the profiles point decides nothing about the outcome. Every
-  member is sent the same offer, so an inbox that profiles of two people point
-  at holds nothing meant for one of them alone. A stored outcome may still
-  carry the `code` `shared-inbox`, which no act records.
-
-### `offerRoom(requestId: string, room: Cell<ChatRoomOutput>, member?: string, profile?: Cell<ChatProfile>)`
-
-- `requestId: string` — Chosen by the sender, and unique among its requests. The
-  outcome is recorded under it in `requests`, and sending the same event again
-  with it changes nothing further. It is also the offer's `id`, which a share
-  inbox keeps one of per sender, so a room's
-  [`addMember`](ChatRoomOutput.md#addmemberrequestid-string-target--value-string--profile-cellchatprofile)
-  composes it from the room's space and the add's own `requestId`.
-- `room: Cell<ChatRoomOutput>` — A link to the room, one this user may add
-  people to.
-- `member?: string` — The DID of the person to tell of the room.
-- `profile?: Cell<ChatProfile>` — The person's profile, which must be
-  `member`'s own (`profileOwnerOf()` names them), or names the person whose
-  own it is when `member` is absent.
-
-Tells someone this user has added to a room of the room. The room's
-`addMember` sends it, once it has granted the person access, and reads its
-outcome back as the add's `delivery`.
-
-- **Admitted:** without a reviewed gesture: the add that admitted the person
-  took one.
-- **Effect:** offers the room to the person (see [offers](#offers)): through
-  the share inbox `profile` points at, or, with no `profile`, through each
-  distinct inbox the profiles attesting `member` point at, once per inbox,
-  that the roster of the direct room this user shares with them (`direct`)
-  lists, and then the room's own roster, as they read when the request is
-  handled. It reads no other room, so a person this user knows only from
-  another room is not found. The first of those profiles is added to the
-  room's participants, wherever it points. A person with no profile found for
-  them gets a notice instead. It grants nobody anything. The rosters are read
-  by an event of its own, through links that event types as rooms, which
-  records the outcome. The offer is sent by a further event, which reads where
-  the profiles point apart from the request's outcome and records nothing: a
-  profile's inbox pointer can carry a label, such as its owner's
-  `PersonalSpace`, that this user's records don't admit.
-- **Outcome:** `done` with `delivery`, `offered` or `noticed`, and no entry:
-  `noticed` for a person with no profile found for them, and otherwise
-  `offered`, wherever the profiles point;
-  or `refused` if this user's catalog doesn't list the room, the room space's
-  access list grants this user a level other than OWNER, the link isn't to a
-  group room, as its creator's record would say, `requestId` is longer than an
-  offer's `id` may be, `profile` attests no principal or names someone other
-  than `member`, `member` is not a principal's DID, or it is this user. An
-  access list the run doesn't hold yet, as a served run may not for a room
-  created moments before, refuses nothing. `offered` means handed to the event
-  that sends the offer, not sent or received.
+- **Effect:** always creates a new space, which grants this user alone, with a
+  new room as its root, and records the entry in `rooms` and `roomMembership`;
+  adding this user to the new room's participants follows.
+  It produces no notice and sends no offer.
+- **Outcome:** `done` with the entry, or `refused` if `members` or `profiles`
+  names anyone, or `title` is empty. A request naming anyone is refused
+  whatever else it holds, with the reason "This app can't start a group this
+  way. Update the app, then create the group and add people to it.": a client
+  that names members expects the manager to admit them, so the person using it
+  is told to update it, rather than given a group the people named are not in.
 
 ### `accept(requestId: string, room: Cell<ChatRoomOutput>, counterpart?: string, keepArchived?: boolean)`
 
@@ -771,17 +663,17 @@ Reports that a notice in `outgoingNotices` has been delivered.
 Creating a room takes several steps, and a request interrupted between them
 leaves a room in between. Until a creation's request is `done`:
 
-- The room can already admit some of its other members, since grants come before
-  notices. A member granted before an interruption can use the room, but has no
-  notice of it until the request is resumed.
+- A direct room can already admit its counterpart, since the grant comes before
+  the notice or the offer. A counterpart granted before an interruption can use
+  the room, but has no notice of it until the request is resumed.
 - The room is not yet in `rooms` or `direct`. A new `openDirect` for the same
   counterpart resumes the pending creation, whatever its `requestId` (see
   [`openDirect`](#opendirectrequestid-string-counterpart-string-profile-cellchatprofile)). A
   `createGroup` has no such key, so a client MUST resume an interrupted request
   with its original `requestId`, and SHOULD do so for `openDirect` too.
 
-Resuming the request finishes the grants and notices that remain, and records
-the entry. It never creates a second room.
+Resuming the request finishes what remains of the grant and the notice or offer,
+and records the entry. It never creates a second room.
 
 ## Delivering notices
 
@@ -807,39 +699,36 @@ direct room's `counterpart` against that label before it sends `accept`.
 
 ## Offers
 
-When a request names a member's profile, as `openDirect`'s `profile` and
-`createGroup`'s `profiles` do, the manager offers the new room to that member
-through the share inbox the profile's `inbox` points at
-([`private-inbox.md`](../../features/private-inbox.md)), once per distinct
-inbox among the member's profiles, after the room is created, and adds the
-first profile the request names for them to the room's participants, through
-the room's `addParticipant`, without a step of the member's own. It does so in
-two events: the first adds the profiles and reads no inbox pointer, and the
-second reads the pointers and sends the offers, and writes nothing else, so
-where a profile points decides nothing this user's records or the room hold. A
-profile that points at no inbox is offered nothing. A pointer counts as
-pointing at no inbox when the run sending the offer finds no stream there to
-send to: a piece whose `receive` is no stream, an inbox in a deleted space
-(`spaceDeleted()`), or an inbox in a space that doesn't admit the run, which a
-serving loop's does, since it reads a space as its OWNER does. Such a member is
-on the room's roster all the same, gets no notice, and the room is still
-offered to the request's other members. `offerRoom` offers a room someone
-was added to the same way, and so does `openDirect` a direct room it finds whose
-counterpart has a notice of it still waiting, which the offer replaces. The
-offer is the envelope a share inbox takes:
+When an `openDirect` names its counterpart's `profile`, the manager offers the
+new room to them through the share inbox the profile's `inbox` points at
+([`private-inbox.md`](../../features/private-inbox.md)), after the room is
+created, and adds the profile to the room's participants, through the room's
+`addParticipant`, without a step of the counterpart's own. It does so in two
+events: the first adds the profile and reads no inbox pointer, and the second
+reads the pointer and sends the offer, and writes nothing else, so where a
+profile points decides nothing this user's records or the room hold. A profile
+that points at no inbox is offered nothing. A pointer counts as pointing at no
+inbox when the run sending the offer finds no stream there to send to: a piece
+whose `receive` is no stream, an inbox in a deleted space (`spaceDeleted()`), or
+an inbox in a space that doesn't admit the run, which a serving loop's does,
+since it reads a space as its OWNER does. Such a counterpart is on the room's
+roster all the same, and gets no notice. `openDirect` offers the same way a
+direct room it finds whose counterpart has a notice of it still waiting, which
+the offer replaces. The offer is the envelope a share inbox takes:
 
 - `kind` — `fabrichat-room`.
 - `id` — the request's `requestId`. The inbox keeps one offer per sender and
   `id`.
-- `space` — the DID of the room's space. For a group joinable by its link, the
-  space's DID is all a principal needs to read and write the room, so an offer
-  of one exposes it to whoever can read the inbox it lands in. While server
-  execution is off that can be any principal: the inbox's space admits
-  everyone, and only an honest runtime keeps to the label on its offers (see
-  [the private inbox](../../features/private-inbox.md#what-the-offers-carry)).
+- `space` — the DID of the room's space. For a room whose space grants `"*"`,
+  the space's DID is all a principal needs to use the room at the level that
+  entry grants, so an offer of one exposes it to whoever can read the inbox it
+  lands in. While server execution is off that can be any principal: the inbox's
+  space admits everyone, and only an honest runtime keeps to the label on its
+  offers (see [the private
+  inbox](../../features/private-inbox.md#what-the-offers-carry)).
 - `host` and `ownerOrigin` — the origin of the host serving the manager, which
   serves the room's space too.
-- `title` — a group room's title, or empty for a direct room.
+- `title` — empty: a direct room is created with no title.
 - `from` — this user's DID. The inbox keeps the offer only when it names the
   principal sending it.
 - `sharedAt` — when the offer was sent, in milliseconds since the epoch.
@@ -850,17 +739,17 @@ and registers the room's space in their Home's shared-space catalog
 that registers a new entry, the host then sends the room to the recipient's own
 manager's `accept`, with `keepArchived`, so the recipient's manager records the
 room as theirs. A direct room goes in their `direct` under its creator, unless
-`direct` already holds a room with the sender, which stays, as under
-[crossing creations](#crossing-creations). A held room whose space is deleted,
+`direct` already holds a room with the sender, which stays, as under [crossing
+creations](#crossing-creations). A held room whose space is deleted,
 `spaceDeleted(room)` returning `true`, is no such room, as it is no such entry
 for `openDirect`, so the received room replaces it; either way their later
 `openDirect` with the sender returns the room `direct` holds rather than
 creating another. An entry already in the catalog, archived or not, gets no
-acceptance. A notice is produced for each other member known only by their
-DID, who has no profile to reach an inbox through. A member named by a profile
-gets no notice, and nothing tells the sender whether the offer was sent or
-arrived: `offerRoom`'s `offered` means handed to the event that sends it. A runtime still holding an inbox it read before its
-space stopped admitting this user finds it, and the offer it sends is lost.
+acceptance. A counterpart named only by their DID, with no profile to reach an
+inbox through, gets a notice instead. One named by a profile gets no notice,
+and nothing tells the sender whether the offer was sent or arrived. A
+runtime still holding an inbox it read before its space stopped admitting this
+user finds it, and the offer it sends is lost.
 
 ## Crossing creations
 

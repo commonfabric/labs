@@ -7,22 +7,23 @@
  * sees the room listed in their manager, and follows the link their notice
  * shows to the room's page. The second opens that page and sends a message,
  * which the first sees on the room's page. Sending it joins the second to the
- * room, so each sees the other among its participants, and the second's
- * manager then lists the room too. Last, the
- * first opens their manager again, creates a group from the group controls of
- * that new page, and starts another chat, whose row's link opens the new room.
- * Then someone who shares a direct chat with another person adds them to a
- * group from its page, by address alone; their manager offers it to the
- * person through the profile it lists for them, the room's page shows it was
- * offered, and the person's own manager lists it once they open it. And
- * someone a group names by address alone, who is offered nothing, finds it in
+ * room, so each sees the other among its participants, and the second's manager
+ * then lists the room too. Last, the first opens their manager again, creates a
+ * group from the group controls of that new page, and starts another chat,
+ * whose row's link opens the new room. Then someone who creates a group adds a
+ * person to it from the people panel of its page, by that person's profile,
+ * and the person's own manager lists it once they open it. And someone a
+ * group's space admits by address alone, who is offered nothing, finds it in
  * their chats once they have only opened its page, which joins them to it.
  */
 
+import type { JSONSchema } from "@commonfabric/api";
 import type { DID } from "@commonfabric/identity";
 import { Identity } from "@commonfabric/identity";
 import { env, type Page, waitForCondition } from "@commonfabric/integration";
 import { ShellIntegration } from "@commonfabric/integration/shell-utils";
+import { waitForCellValue } from "@commonfabric/integration/wait-for-cell-value";
+import { ACLManager } from "@commonfabric/runner";
 import { beforeAll, describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
 import {
@@ -30,32 +31,37 @@ import {
   clickTrustedAction,
   collectBrowserLoadSummary,
   fillCfInput,
-  fillCfTextarea,
-  readTextProbe,
-  settleView,
   waitForRuntimeIdle,
   waitForSettledText,
   waitForText,
 } from "./cfc-browser-helpers.ts";
 import { directRoomLabel } from "./fabrichat-room-fixture.ts";
 import { clickButtonWithExactText } from "./note-button-helpers.ts";
+import { fill, openPanel, outcomeOf } from "./people-panel-helpers.ts";
 import { initializePiecesController } from "./pieces-controller.ts";
 import { clickCellLink } from "./topics-navigation-helpers.ts";
 
 const { API_URL, FRONTEND_URL } = env;
 
 // Trusted action names: the runtime's profile create form, and FabriChat's
-// chat start, message write and member add (`system/fabrichat/schemas.tsx`).
+// chat start and message write (`system/fabrichat/schemas.tsx`).
 const PROFILE_CREATE_ACTION = "CreateProfile";
 const START_ACTION = "ChatStart";
 const SEND_ACTION = "ChatSend";
-const ADD_MEMBER_ACTION = "ChatAddMember";
 
 // What a direct room calls itself, which is also what a link to it shows.
 const DIRECT_ROOM_NAME = "Direct chat";
 
 // What a room with no messages shows in place of them.
 const EMPTY_ROOM_TEXT = "No messages yet";
+
+/** The part of Home's result a profile's space is read from. */
+const PROFILES_SCHEMA = {
+  type: "object",
+  properties: {
+    profiles: { type: "array", items: { type: "object" } },
+  },
+} as const satisfies JSONSchema;
 
 describe("fabrichat-join", () => {
   const firstShell = new ShellIntegration();
@@ -74,11 +80,12 @@ describe("fabrichat-join", () => {
   let groupOwnerIdentity: Identity;
   let groupMemberIdentity: Identity;
 
-  // Two people who share a direct room, one of whom adds the other to a group.
-  let adderIdentity: Identity;
-  let addedIdentity: Identity;
+  // A group's creator, and someone they add to it from its people panel.
+  let pickerIdentity: Identity;
+  let pickedIdentity: Identity;
 
-  // A group's owner, and someone named in it by address, who only opens it.
+  // A group's owner, and someone its space admits by address, who only opens
+  // it.
   let visitedOwnerIdentity: Identity;
   let visitorIdentity: Identity;
 
@@ -88,8 +95,8 @@ describe("fabrichat-join", () => {
     thirdIdentity = await Identity.generate({ implementation: "noble" });
     groupOwnerIdentity = await Identity.generate({ implementation: "noble" });
     groupMemberIdentity = await Identity.generate({ implementation: "noble" });
-    adderIdentity = await Identity.generate({ implementation: "noble" });
-    addedIdentity = await Identity.generate({ implementation: "noble" });
+    pickerIdentity = await Identity.generate({ implementation: "noble" });
+    pickedIdentity = await Identity.generate({ implementation: "noble" });
     visitedOwnerIdentity = await Identity.generate({ implementation: "noble" });
     visitorIdentity = await Identity.generate({ implementation: "noble" });
   });
@@ -203,18 +210,18 @@ describe("fabrichat-join", () => {
     await openChatManager(secondShell, groupMemberIdentity);
     const memberAddress = await readChatAddress(member);
 
-    // The owner creates a group with the member, and opens its page.
+    // The owner creates a group, opens its page, and grants the member its
+    // space.
     const groupTitle = "Chip team";
     await gotoHome(firstShell, groupOwnerIdentity);
     await createProfileAtHome(owner, "Ada Lovelace");
     await openChatManager(firstShell, groupOwnerIdentity);
     await fillCfInput(owner, "#fabrichat-group-title", groupTitle);
-    // The group's members field is the manager page's one textarea.
-    await fillCfTextarea(owner, "cf-textarea", memberAddress);
     await clickButtonWithExactText(owner, "Create group");
     await waitForSettledText(owner, "#fabrichat-rooms", groupTitle);
     const roomId = await clickCellLink(owner, groupTitle);
     const roomView = await waitForPieceSelected(owner, roomId);
+    await grantOwner(groupOwnerIdentity, roomView.spaceDid, memberAddress);
 
     // The member opens the group's page, and sees the owner among its
     // participants.
@@ -239,105 +246,41 @@ describe("fabrichat-join", () => {
     );
   });
 
-  it("offers a group to someone its owner adds from the room, through the owner's manager", async () => {
-    const adder = firstShell.page();
-    const added = secondShell.page();
+  it("offers a group to someone its creator adds from the people panel of its page", async () => {
+    const picker = firstShell.page();
+    const picked = secondShell.page();
 
-    await gotoHome(secondShell, addedIdentity);
-    await createProfileAtHome(added, "Grace Hopper");
-    await openChatManager(secondShell, addedIdentity);
-    const addedAddress = await readChatAddress(added);
+    await gotoHome(secondShell, pickedIdentity);
+    await createProfileAtHome(picked, "Grace Hopper");
+    const pickedProfile = await profileSpaceOf(pickedIdentity);
 
-    // The adder creates a group with the person they will add, who writes in
-    // it, which joins them to it: it puts them on its roster, and so among the
-    // adder's people.
-    const firstTitle = "Met team";
-    await gotoHome(firstShell, adderIdentity);
-    await createProfileAtHome(adder, "Ada Lovelace");
-    await openChatManager(firstShell, adderIdentity);
-    await fillCfInput(adder, "#fabrichat-group-title", firstTitle);
-    await fillCfTextarea(adder, "cf-textarea", addedAddress);
-    await clickButtonWithExactText(adder, "Create group");
-    await waitForSettledText(adder, "#fabrichat-rooms", firstTitle);
-    const firstRoomId = await clickCellLink(adder, firstTitle);
-    const firstRoomView = await waitForPieceSelected(adder, firstRoomId);
-    await secondShell.goto({
-      frontendUrl: FRONTEND_URL,
-      view: firstRoomView,
-      identity: addedIdentity,
-    });
-    await waitForSettledText(added, "#fabrichat-messages", EMPTY_ROOM_TEXT);
-    await fillCfInput(added, "#fabrichat-message", "Hello from Grace");
-    await clickTrustedAction(added, SEND_ACTION);
-    await waitForText(added, "#fabrichat-messages", "Hello from Grace");
-    await waitForSettledText(adder, "cf-profile-badge", "Grace Hopper");
+    // The creator creates a group, which admits them alone, and opens its
+    // page.
+    const title = "Added team";
+    await gotoHome(firstShell, pickerIdentity);
+    await createProfileAtHome(picker, "Ada Lovelace");
+    await openChatManager(firstShell, pickerIdentity);
+    await fillCfInput(picker, "#fabrichat-group-title", title);
+    await clickButtonWithExactText(picker, "Create group");
+    await waitForSettledText(picker, "#fabrichat-rooms", title);
+    const roomId = await clickCellLink(picker, title);
+    await waitForPieceSelected(picker, roomId);
+    await waitForSettledText(picker, "#fabrichat-messages", EMPTY_ROOM_TEXT);
 
-    // Start a direct chat from Grace's own roster chip. Address-only offers
-    // consult that room's roster, not the roster of an unrelated group.
-    await clickTrustedAction(adder, START_ACTION);
-    await openChatManager(firstShell, adderIdentity);
-    await waitForSettledText(
-      adder,
-      "#fabrichat-rooms",
-      directRoomLabel(addedAddress),
-    );
+    // From the group's people panel, the creator adds the person by their
+    // profile, which grants them its space and offers it to them through the
+    // private inbox their profile points at.
+    await openPanel(picker, pickerIdentity.did());
+    await fill(picker, 'input[name="add-profile"]', pickedProfile);
+    await clickCfButton(picker, "#people-add-button");
+    expect(await outcomeOf(picker)).toBe("Added. The offer is in their inbox.");
 
-    // The adder creates a second group, of their own alone, and opens it. Its
-    // add control offers the person from their chats. The manager's views read
-    // no room's roster until a picker of the people is opened, so the group
-    // control lists the person once the adder asks for the people from their
-    // chats (#10040), and the room's add control lists them once the adder
-    // opens its picker.
-    const secondTitle = "Added team";
-    await openChatManager(firstShell, adderIdentity);
-    await clickButtonWithExactText(adder, "Add people from your chats");
-    await waitForSettledText(adder, "#fabrichat-group-people", "Grace Hopper");
-    await fillCfInput(adder, "#fabrichat-group-title", secondTitle);
-    await clickButtonWithExactText(adder, "Create group");
-    await waitForSettledText(adder, "#fabrichat-rooms", secondTitle);
-    const secondRoomId = await clickCellLink(adder, secondTitle);
-    const secondRoomView = await waitForPieceSelected(adder, secondRoomId);
-    await clickButtonWithExactText(adder, "Add people from your chats");
-    await waitForSettledText(
-      adder,
-      "#fabrichat-add-member-people",
-      "Grace Hopper",
-    );
-
-    // Added by their address alone, the person is offered the room through
-    // the profile the adder's manager lists for them, which points at their
-    // Home's private inbox, and the room's page, reading the manager's verdict
-    // from the adder's home, says so. The offer reads the profile from their
-    // direct room's roster, independent of the session's people picker.
-    const outcome = `Added ${addedAddress}, and offered them this chat.`;
-    await fillCfInput(adder, "#fabrichat-add-member-address", addedAddress);
-    await clickTrustedAction(adder, ADD_MEMBER_ACTION);
-    await waitForSettledText(adder, "#fabrichat-add-member-outcome", outcome);
-    // The page goes on saying so once it has settled.
-    await waitForRuntimeIdle(adder);
-    await settleView(adder);
-    expect(
-      (await readTextProbe(adder, "#fabrichat-add-member-outcome")).matches
-        .map((match) => match.text),
-    ).toEqual([outcome]);
-
-    // The adds the room records are the adder's own: the adder reads theirs
-    // through the room, and the person added, a member of the room now, reads
-    // none of them.
-    expect(
-      Object.values(
-        await addRequestsAs(adderIdentity, secondRoomView),
-      ).map((outcome) => (outcome as { delivery?: string }).delivery),
-    ).toEqual(["offered"]);
-    expect(await addRequestsAs(addedIdentity, secondRoomView)).toEqual({});
-
-    // The person opens their manager in a page that never asks for their
-    // Home's root, and finds the room offered to them in their chats: the
-    // shell brings their Home up there once the page has settled, which starts
-    // the share intake that registers the offer for their manager to accept.
-    await openChatManager(secondShell, addedIdentity);
-    await waitForSettledText(added, "#fabrichat-rooms", secondTitle);
+    // The person opens their manager, and finds the room offered to them in
+    // their chats.
+    await openChatManager(secondShell, pickedIdentity);
+    await waitForSettledText(picked, "#fabrichat-rooms", title);
   });
+
   it("lists a group in the chats of someone who only opens its page", async () => {
     const owner = firstShell.page();
     const visitor = secondShell.page();
@@ -347,18 +290,18 @@ describe("fabrichat-join", () => {
     await openChatManager(secondShell, visitorIdentity);
     const visitorAddress = await readChatAddress(visitor);
 
-    // The owner names the visitor by address alone, so their manager is
-    // offered nothing, and opens the group's page.
+    // The owner creates a group, opens its page, and grants the visitor its
+    // space by address alone, so their manager is offered nothing.
     const title = "Visited team";
     await gotoHome(firstShell, visitedOwnerIdentity);
     await createProfileAtHome(owner, "Ada Lovelace");
     await openChatManager(firstShell, visitedOwnerIdentity);
     await fillCfInput(owner, "#fabrichat-group-title", title);
-    await fillCfTextarea(owner, "cf-textarea", visitorAddress);
     await clickButtonWithExactText(owner, "Create group");
     await waitForSettledText(owner, "#fabrichat-rooms", title);
     const roomId = await clickCellLink(owner, title);
     const roomView = await waitForPieceSelected(owner, roomId);
+    await grantOwner(visitedOwnerIdentity, roomView.spaceDid, visitorAddress);
 
     // The visitor opens the group's page and writes nothing there. Visiting it
     // joins them to it, so their manager then lists it.
@@ -372,24 +315,6 @@ describe("fabrichat-join", () => {
     await waitForSettledText(visitor, "#fabrichat-rooms", title);
   });
 });
-
-/** The room's `addRequests`, as `identity` reads it through the room. */
-async function addRequestsAs(
-  identity: Identity,
-  roomView: { spaceDid: DID; pieceId: string },
-): Promise<Record<string, unknown>> {
-  const controller = await initializePiecesController({
-    space: roomView.spaceDid,
-    apiUrl: new URL(API_URL),
-    identity,
-  });
-  try {
-    const room = await controller.get(roomView.pieceId, true);
-    return (await room.result.get(["addRequests"])) as Record<string, unknown>;
-  } finally {
-    await controller.dispose();
-  }
-}
 
 /** Opens `identity`'s home on `shell`. */
 async function gotoHome(
@@ -431,6 +356,56 @@ async function openChatManager(
     view: { spaceDid: identity.did(), pieceId, piecePath: ["chatManager"] },
     identity,
   });
+}
+
+/**
+ * Has `owner` grant `principal` OWNER of `space`, as offering them the space
+ * does, through a runtime of the owner's own.
+ */
+async function grantOwner(
+  owner: Identity,
+  space: DID,
+  principal: string,
+): Promise<void> {
+  const controller = await initializePiecesController({
+    space,
+    apiUrl: new URL(API_URL),
+    identity: owner,
+  });
+  try {
+    await new ACLManager(controller.runtime, space).set(
+      principal as DID,
+      "OWNER",
+    );
+    await controller.runtime.storageManager.synced();
+  } finally {
+    await controller.dispose();
+  }
+}
+
+/** The space of the first profile `identity`'s Home holds. */
+async function profileSpaceOf(identity: Identity): Promise<string> {
+  const controller = await initializePiecesController({
+    space: identity.did(),
+    apiUrl: new URL(API_URL),
+    identity,
+  });
+  try {
+    const home = await controller.getDefaultPattern(false);
+    if (home === undefined) {
+      throw new Error("The home space has no default pattern.");
+    }
+    const profiles = home.asSchema(PROFILES_SCHEMA).key("profiles");
+    await waitForCellValue<unknown[]>(
+      controller.runtime,
+      profiles,
+      (value) => (value?.length ?? 0) > 0,
+      { stuckLabel: "the Home's first profile" },
+    );
+    return profiles.resolveAsCell().key(0).resolveAsCell().space;
+  } finally {
+    await controller.dispose();
+  }
 }
 
 /** Creates the viewer's profile from their home's Profile tab. */

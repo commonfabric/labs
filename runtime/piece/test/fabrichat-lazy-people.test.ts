@@ -1,11 +1,7 @@
 /**
- * When a FabriChat manager reads its rooms' rosters for the people it lists:
- * a client rendering Home's view, which shows the manager, or a room's view,
- * which shows its add panel's picker, runs no reader of another room's roster
- * until the session asks for the people, as opening a picker of them does,
- * and Home's runs one per listed room once it has. An add naming its member
- * by principal alone reads the roster of the room it adds them to, and of no
- * other room.
+ * Which rooms' rosters a FabriChat client reads: a client rendering Home's
+ * view, which shows the manager, runs no reader of any room's roster, and a
+ * client rendering a room's view runs no reader of another room's roster.
  */
 
 import { expect } from "@std/expect";
@@ -33,11 +29,10 @@ import {
 import { PiecesController } from "../src/ops/pieces-controller.ts";
 
 const owner = await Identity.fromPassphrase("FabriChat lazy people owner");
-const member = await Identity.fromPassphrase("FabriChat lazy people member");
 
 const PATTERNS = fromFileUrl(new URL("../../../patterns/", import.meta.url));
 
-/** How many group rooms the owner keeps, each listing the member. */
+/** How many group rooms the owner keeps, each listing the owner. */
 const GROUPS = 3;
 
 /** What a request's outcome holds, as far as these tests read it. */
@@ -132,33 +127,19 @@ describe("fabrichat-lazy-people", () => {
     apiUrl = new URL(`http://127.0.0.1:${http.addr.port}`);
 
     const owners = await homeOf(server, apiUrl, owner);
-    const members = await homeOf(server, apiUrl, member);
-    for (
-      const [{ runtime, home }, name] of [
-        [owners, "Lazy owner"],
-        [members, "Lazy member"],
-      ] as const
-    ) {
-      await send(
-        runtime,
-        home,
-        ["createProfile"],
-        trusted(
-          { target: { value: name } },
-          "ProfileCreateSurface",
-          "CreateProfile",
-        ),
-      );
-    }
-
-    // Each group names the member by their profile, which puts them on the
-    // room's roster, so that each roster holds someone for the people to be
-    // drawn from, and leaves no notice, whose reading would read the room.
-    await members.storage.synced();
-    const profile = owners.runtime.getCellFromLink(
-      members.home.key("profiles").key(0).resolveAsCell()
-        .getAsNormalizedFullLink(),
+    await send(
+      owners.runtime,
+      owners.home,
+      ["createProfile"],
+      trusted(
+        { target: { value: "Lazy owner" } },
+        "ProfileCreateSurface",
+        "CreateProfile",
+      ),
     );
+
+    // Each group's roster lists its creator, who joins it as they create it,
+    // and the group leaves no notice, whose reading would read the room.
     rooms = [];
     for (let i = 0; i < GROUPS; i++) {
       const requestId = `group-${i}`;
@@ -167,7 +148,7 @@ describe("fabrichat-lazy-people", () => {
         owners.home,
         ["chatManager", "createGroup"],
         trusted(
-          { requestId, title: requestId, members: [], profiles: [profile] },
+          { requestId, title: requestId, members: [] },
           "ChatStartSurface",
           "ChatStart",
         ),
@@ -178,12 +159,10 @@ describe("fabrichat-lazy-people", () => {
         };
       rooms.push(outcome.entry!.room!);
     }
-    for (const side of [members, owners]) {
-      await side.runtime.idle();
-      await side.storage.synced();
-      await side.runtime.dispose();
-      await side.storage.close();
-    }
+    await owners.runtime.idle();
+    await owners.storage.synced();
+    await owners.runtime.dispose();
+    await owners.storage.close();
 
     // A client of the owner's that has loaded none of the rooms renders
     // Home's view through the worker's reconciler, as a page showing it does.
@@ -228,79 +207,18 @@ describe("fabrichat-lazy-people", () => {
   };
 
   describe("a rendered Home", () => {
-    it("runs no reader of a room's roster before the session asks for the people", () => {
+    it("runs no reader of a room's roster", () => {
       expect(rosterReadersOf(client.runtime, rooms)).toEqual({
         readers: 0,
         runs: 0,
       });
     });
-
-    it("runs one reader of each listed room's roster, twice, once the session asks for the people", async () => {
-      // Each reader runs as the session asks, and once more as its roster's
-      // document arrives; that is all a picker waits on before it lists anyone.
-
-      await send(
-        client.runtime,
-        client.home,
-        ["chatManager", "askForPeople"],
-        {},
-      );
-
-      expect(rosterReadersOf(client.runtime, rooms)).toEqual({
-        readers: GROUPS,
-        runs: 2 * GROUPS,
-      });
-    });
-  });
-
-  describe("an add naming no profile", () => {
-    it("offers the room through the profile the room's roster lists, reading no other room", async () => {
-      // A client of the owner's of its own, which renders nothing, has the
-      // manager offer the first room to the member, named by principal alone,
-      // as a room's add does once it has admitted them.
-
-      const adder = await homeOf(server, apiUrl, owner, {
-        serverExecution: false,
-      });
-      try {
-        const requestId = "add-member-by-principal";
-        await send(adder.runtime, adder.home, ["chatManager", "offerRoom"], {
-          requestId,
-          room: adder.runtime.getCellFromLink(
-            rooms[0].getAsNormalizedFullLink(),
-          ),
-          member: member.did(),
-        });
-        await adder.runtime.idle();
-        const outcome = await adder.home.key("chatManager").key("requests")
-          .key(requestId).asSchema(
-            {
-              type: "object",
-              properties: {
-                status: { type: "string" },
-                delivery: { type: "string" },
-              },
-            } as const,
-          ).pull();
-        const others = rooms.slice(1).map((room) => room.space);
-        const held = (adder.runtime.getSizes().storage?.bySpace ?? [])
-          .filter((entry) => others.includes(entry.space))
-          .reduce((sum, entry) => sum + entry.documents, 0);
-
-        expect(outcome).toEqual({ status: "done", delivery: "offered" });
-        expect(held).toBe(0);
-      } finally {
-        await adder.runtime.dispose();
-        await adder.storage.close();
-      }
-    });
   });
 
   describe("a rendered room", () => {
-    it("runs no reader of another room's roster before the session asks for the people", async () => {
+    it("runs no reader of another room's roster", async () => {
       // The room is started and its view rendered on a client of the owner's
-      // of its own, as a page opening the room does; the owner can add
-      // people to it, so its view holds the add panel's picker.
+      // of its own, as a page opening the room does.
 
       const viewer = await homeOf(server, apiUrl, owner, {
         serverExecution: false,

@@ -5,9 +5,8 @@
  * looks for a room behind every saved entry; a space it can't serve leaves
  * that entry's room unfound, and the groups the person creates are still
  * listed. A membership the person keeps in a room in such a space is listed,
- * since the list reads no room, and the people of the other rooms listed are
- * still read: that room's roster holds back no other's. A saved entry for a served space that holds no room, and a catalog
- * with no other entry, are the controls.
+ * since the list reads no room. A saved entry for a served space that holds
+ * no room, and a catalog with no other entry, are the controls.
  *
  * No toolshed or browser required (Deno workers + in-process storage server).
  */
@@ -149,18 +148,14 @@ describe("fabrichat rooms beside an unservable catalog entry across runtimes", (
       });
 
       for (const kind of ["group", "direct"] as const) {
-        it(`lists each new group, and the people of the rooms listed, beside a ${kind} membership in a room this replica can't serve`, async () => {
+        it(`lists each new group beside a ${kind} membership in a room this replica can't serve`, async () => {
           const ada = await start(serverExecution, undefined);
           await rememberUnservedRoom(ada, kind);
-          await ada.send("askForPeople", {});
-          expect(await ada.read(["people"])).toEqual({});
           expect(await listedKinds(ada)).toEqual([kind]);
 
           await createGroup(ada, "g-first");
-          expect(await ada.read(["people"])).toEqual({});
           expect(await listedKinds(ada)).toEqual(["group", kind]);
           await createGroup(ada, "g-second");
-          expect(await ada.read(["people"])).toEqual({});
           expect(await listedKinds(ada)).toEqual(["group", "group", kind]);
         });
       }

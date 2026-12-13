@@ -3317,6 +3317,67 @@ test("runCfHarnessCli gives a job that may browse its prompt and instructions wi
   expect(ordinary.given?.systemPrompt ?? "").toContain(EARLIER);
 });
 
+test("runCfHarnessCli gives the model of a job that may browse the person's screen with each payment card number described, and an ordinary job's the screen as written", async () => {
+  const browserHost: HarnessBrowserHost = {
+    perform: () =>
+      Promise.resolve({ status: "session-ended", message: "never used" }),
+  };
+  const run = async (browses: boolean) => {
+    const { io } = createIoBuffers();
+    let given: RunHarnessPromptOptions | undefined;
+    await runCfHarnessCli(
+      [
+        "--model-provider",
+        "openai-compatible-gateway",
+        "--workspace",
+        "/tmp/project",
+        "--prompt",
+        "Buy socks on amazon.com with 4111 1111 1111 1111",
+        "--prompt-slot-role",
+        "direct-command",
+        "--model",
+        "gpt-5.4",
+      ],
+      {
+        io,
+        env: { CF_HARNESS_API_KEY: "test-key" },
+        quotedContext: { form: ["card 4111 1111 1111 1111", "size 10"] },
+        ...(browses
+          ? {
+            browserHost,
+            browsing: { authorizedBy: "intent-1", person: "did:key:zPerson" },
+          }
+          : {}),
+        createPromptLoop: () => ({
+          runPrompt: (options) => {
+            given = options;
+            return Promise.reject(new Error("the loop stops here"));
+          },
+          runTranscript: () =>
+            Promise.reject(new Error("unexpected resume path")),
+        }),
+      },
+    );
+    return given?.turnContextMessage;
+  };
+
+  expect(await run(true)).toBe(
+    JSON.stringify({
+      quotedContext: {
+        form: [
+          "card [the payment card number the person wrote, ending 1111, which this run cannot enter]",
+          "size 10",
+        ],
+      },
+    }),
+  );
+  expect(await run(false)).toBe(
+    JSON.stringify({
+      quotedContext: { form: ["card 4111 1111 1111 1111", "size 10"] },
+    }),
+  );
+});
+
 test("runCfHarnessCli starts a job that may browse when it is handed a screen snapshot, as one given more than the person's words", async () => {
   const browserHost: HarnessBrowserHost = {
     perform: () =>
@@ -3416,6 +3477,73 @@ test("runCfHarnessCli starts a job that may browse with a result schema as one g
     ]),
   ).toBe(true);
   expect(await givenMoreWith([])).toBe(false);
+});
+
+test("runCfHarnessCli starts a job that may browse with a preloaded skill as one given more than the person's words, and not one whose skills are only there to load", async () => {
+  const browserHost: HarnessBrowserHost = {
+    perform: () =>
+      Promise.resolve({ status: "session-ended", message: "never used" }),
+  };
+  const workspace = await Deno.makeTempDir({ prefix: "cf-harness-skills-" });
+  const skillsRoot = join(workspace, "skills");
+  try {
+    await Deno.mkdir(join(skillsRoot, "booking"), { recursive: true });
+    await Deno.writeTextFile(
+      join(skillsRoot, "booking", "SKILL.md"),
+      "---\nname: booking\ndescription: Books tables.\n---\n\nBook early.\n",
+    );
+    const givenMoreWith = async (args: string[]) => {
+      const { io } = createIoBuffers();
+      let engine: CfHarnessEngine | undefined;
+      let prompted = false;
+      await runCfHarnessCli(
+        [
+          "--model-provider",
+          "openai-compatible-gateway",
+          "--workspace",
+          workspace,
+          "--prompt",
+          "Find the opening hours",
+          "--prompt-slot-role",
+          "direct-command",
+          "--model",
+          "gpt-5.4",
+          "--skills-root",
+          skillsRoot,
+          ...args,
+        ],
+        {
+          io,
+          env: { CF_HARNESS_API_KEY: "test-key" },
+          browserHost,
+          browsing: { authorizedBy: "intent-1", person: "did:key:zPerson" },
+          createPromptLoop: (options) => {
+            engine = options.engine;
+            return {
+              runPrompt: () => {
+                prompted = true;
+                return Promise.reject(new Error("the loop stops here"));
+              },
+              runTranscript: () =>
+                Promise.reject(new Error("unexpected resume path")),
+            };
+          },
+        },
+      );
+      return { prompted, givenMore: engine?.browsingStarter?.givenMore };
+    };
+
+    expect(await givenMoreWith(["--skill", "booking"])).toEqual({
+      prompted: true,
+      givenMore: true,
+    });
+    expect(await givenMoreWith([])).toEqual({
+      prompted: true,
+      givenMore: false,
+    });
+  } finally {
+    await Deno.remove(workspace, { recursive: true });
+  }
 });
 
 test("runCfHarnessCli executes the prompt loop and prints result metadata", async () => {
