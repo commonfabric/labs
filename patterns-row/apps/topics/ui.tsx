@@ -361,33 +361,8 @@ export const Topics = pattern((state: PatternState<Board>) => {
     authorName,
     commentDraft,
   } = state;
-  const searching = mode === "words" && needle !== "";
-  // Apply the mode check to the bounded window so it runs once per card.
-  const activity = topics.map((topic) => ({
-    topic,
-    rank: topic.lastActivityAt,
-  })).toSorted((a, b) => b.rank - a.rank).slice(0, shown).filter((_row) =>
-    !searching
-  );
-  const textHits = searchText(topics, needle, {
-    fields: (row) => [row.title, row.body],
-    weights: [2, 1],
-    prefix: true,
-  }).slice(0, shown).filter((_row) => searching);
-  const selected = topics.filter((topic) => topic.number === selectedNumber)
-    .slice(0, 1);
-  const comments = state.comments.filter((row) =>
-    row.topic.number === selectedNumber && row.retracted === undefined
-  ).slice(0, 4096);
-  const links = state.links.filter((row) =>
-    row.topic.number === selectedNumber && row.retracted === undefined
-  ).slice(0, 4096);
-  const mentionedBy = state.mentions.filter((row) =>
-    row.target.number === selectedNumber && row.source !== row.target
-  ).slice(0, 200);
-  const outgoing = state.mentions.filter((edge) =>
-    edge.source.number === selectedNumber
-  ).slice(0, 200);
+  // Keep computed lists inside the UI. A shared computation before the
+  // return makes the compiler emit singleton arrays instead of keyed views.
   const cite = citeTopic(state);
   const undo = unmention(state);
   const addLink = link(state);
@@ -400,6 +375,24 @@ export const Topics = pattern((state: PatternState<Board>) => {
   const submit = file(state);
   const post = comment(state);
   return {
+    topics: state.topics.map((row) => ({
+      author: row.filed.by.name,
+      body: row.body.slice(0, 32768),
+      continuation: row.continuation,
+      issuer: row.filed.by.principal,
+      number: row.number,
+      title: row.title,
+    })),
+    comments: state.comments.filter((row) => row.retracted === undefined).map((
+      row,
+    ) => ({
+      author: row.posted.by.name,
+      continuation: row.continuation,
+      issuer: row.posted.by.principal,
+      text: row.text,
+      topic: row.topic,
+    })),
+    update,
     file: submit,
     comment: post,
     link: addLink,
@@ -487,7 +480,12 @@ export const Topics = pattern((state: PatternState<Board>) => {
               </button>
             )}
             <ul style="padding:0">
-              {activity.map(({ topic }) => (
+              {topics.map((topic) => ({
+                topic,
+                rank: topic.lastActivityAt,
+              })).toSorted((a, b) => b.rank - a.rank).slice(0, shown).filter((
+                _row,
+              ) => mode !== "words" || needle === "").map(({ topic }) => (
                 <li>
                   <button
                     type="button"
@@ -499,7 +497,13 @@ export const Topics = pattern((state: PatternState<Board>) => {
                   </button>
                 </li>
               ))}
-              {textHits.map((hit) => (
+              {searchText(topics, needle, {
+                fields: (row) => [row.title, row.body],
+                weights: [2, 1],
+                prefix: true,
+              }).slice(0, shown).filter((_row) =>
+                mode === "words" && needle !== ""
+              ).map((hit) => (
                 <li>
                   <button
                     type="button"
@@ -518,94 +522,95 @@ export const Topics = pattern((state: PatternState<Board>) => {
             {selectedNumber === 0 && (
               <p>Select a topic to read the discussion.</p>
             )}
-            {selected.map((topic) => (
-              <div>
-                <h2>#{topic.number} {topic.title}</h2>
-                <strong>{topic.filed.by.name}</strong>
-                <p style="white-space:pre-wrap;line-height:1.5">
-                  {topic.body.slice(0, 32768)}
-                  {topic.continuation.join("")}
-                </p>
-                {topic.bodyEdit !== undefined && (
-                  <small>
-                    Body edited by {topic.bodyEdit.by.name} at{" "}
-                    {topic.bodyEdit.at}
-                  </small>
-                )}
-                {topic.titleEdit !== undefined && (
-                  <small>Title edited by {topic.titleEdit.by.name}</small>
-                )}
-                <details>
-                  <summary>Edit from the title and body fields above</summary>
+            {topics.filter((topic) => topic.number === selectedNumber)
+              .slice(0, 1).map((topic) => (
+                <div>
+                  <h2>#{topic.number} {topic.title}</h2>
+                  <strong>{topic.filed.by.name}</strong>
+                  <p style="white-space:pre-wrap;line-height:1.5">
+                    {topic.body.slice(0, 32768)}
+                    {topic.continuation.join("")}
+                  </p>
+                  {topic.bodyEdit !== undefined && (
+                    <small>
+                      Body edited by {topic.bodyEdit.by.name} at{" "}
+                      {topic.bodyEdit.at}
+                    </small>
+                  )}
+                  {topic.titleEdit !== undefined && (
+                    <small>Title edited by {topic.titleEdit.by.name}</small>
+                  )}
+                  <details>
+                    <summary>Edit from the title and body fields above</summary>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        update({
+                          topic,
+                          author: authorName,
+                          text: state.title,
+                          body: false,
+                        })}
+                    >
+                      Update title
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        update({
+                          topic,
+                          author: authorName,
+                          text: state.body,
+                          body: true,
+                        })}
+                    >
+                      Update body
+                    </button>
+                  </details>
+                  <cf-input
+                    aria-label="Comment"
+                    placeholder="Add a comment"
+                    value={commentDraft}
+                    oncf-input={setDraft(state)}
+                  />
                   <button
                     type="button"
                     onClick={() =>
-                      update({
-                        topic,
-                        author: authorName,
-                        text: state.title,
-                        body: false,
+                      post({
+                        rows: [{
+                          author: authorName,
+                          removed: false,
+                          text: commentDraft,
+                          continuation: [],
+                          topic,
+                        }],
                       })}
                   >
-                    Update title
+                    Post Comment
                   </button>
+                  <cf-input
+                    aria-label="Link URL"
+                    value={state.url}
+                    oncf-input={setUrl(state)}
+                  />
                   <button
                     type="button"
                     onClick={() =>
-                      update({
-                        topic,
-                        author: authorName,
-                        text: state.body,
-                        body: true,
+                      addLink({
+                        rows: [{
+                          topic,
+                          author: authorName,
+                          url: state.url,
+                          kind: "web",
+                          caption: "",
+                          removed: false,
+                        }],
                       })}
                   >
-                    Update body
+                    Add link
                   </button>
-                </details>
-                <cf-input
-                  aria-label="Comment"
-                  placeholder="Add a comment"
-                  value={commentDraft}
-                  oncf-input={setDraft(state)}
-                />
-                <button
-                  type="button"
-                  onClick={() =>
-                    post({
-                      rows: [{
-                        author: authorName,
-                        removed: false,
-                        text: commentDraft,
-                        continuation: [],
-                        topic,
-                      }],
-                    })}
-                >
-                  Post Comment
-                </button>
-                <cf-input
-                  aria-label="Link URL"
-                  value={state.url}
-                  oncf-input={setUrl(state)}
-                />
-                <button
-                  type="button"
-                  onClick={() =>
-                    addLink({
-                      rows: [{
-                        topic,
-                        author: authorName,
-                        url: state.url,
-                        kind: "web",
-                        caption: "",
-                        removed: false,
-                      }],
-                    })}
-                >
-                  Add link
-                </button>
-              </div>
-            ))}
+                </div>
+              ))}
             {selectedNumber !== 0 && (
               <details>
                 <summary>Mention a topic</summary>
@@ -621,7 +626,10 @@ export const Topics = pattern((state: PatternState<Board>) => {
             )}
             {selectedNumber !== 0 && <h3>Links</h3>}
             <ul>
-              {links.map((item) => (
+              {state.links.filter((row) =>
+                row.topic.number === selectedNumber &&
+                row.retracted === undefined
+              ).slice(0, 4096).map((item) => (
                 <li>
                   <strong>{item.caption || item.kind}</strong>{" "}
                   <code>{item.url}</code>
@@ -634,7 +642,9 @@ export const Topics = pattern((state: PatternState<Board>) => {
                 </li>
               ))}
             </ul>
-            {outgoing.map((edge) => (
+            {state.mentions.filter((edge) =>
+              edge.source.number === selectedNumber
+            ).slice(0, 200).map((edge) => (
               <button
                 type="button"
                 onClick={() => undo({ edge })}
@@ -644,7 +654,10 @@ export const Topics = pattern((state: PatternState<Board>) => {
             ))}
             {selectedNumber !== 0 && <h3>Mentioned By</h3>}
             <ul>
-              {mentionedBy.map((edge) => (
+              {state.mentions.filter((row) =>
+                row.target.number === selectedNumber &&
+                row.source !== row.target
+              ).slice(0, 200).map((edge) => (
                 <li>
                   <button
                     type="button"
@@ -673,7 +686,10 @@ export const Topics = pattern((state: PatternState<Board>) => {
             ))}
             {selectedNumber !== 0 && <h3>Comments</h3>}
             <ol>
-              {comments.map((row) => (
+              {state.comments.filter((row) =>
+                row.topic.number === selectedNumber &&
+                row.retracted === undefined
+              ).slice(0, 4096).map((row) => (
                 <li>
                   <strong>{row.posted.by.name}</strong>
                   <p style="white-space:pre-wrap">

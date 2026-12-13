@@ -2,17 +2,6 @@
 
 import { fromFileUrl, join } from "@std/path";
 
-const app =
-  `import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
-import { type Board, file, comment, update } from "./board.ts";
-export const Topics = pattern((state: PatternState<Board>) => ({
-  topics: state.topics.map(t=>({title:t.title,body:t.body,author:t.filed.agent,issuer:t.filed.by,number:t.number})),
-  comments: state.comments.map(c=>({topic:c.topic,text:c.text,author:c.posted.agent,issuer:c.posted.by})),
-  file: file(state),
-  comment: comment(state),
-  update: update(state),
-  [UI]: <div>{state.topicCount}</div>
-}));`;
 const root = fromFileUrl(new URL("../../../", import.meta.url));
 
 /** Builds both binaries outside the checkout with the workspace lock frozen. */
@@ -35,18 +24,13 @@ export async function buildServer(dir: string, release = false) {
     ],
   }).output();
   if (!result.success) throw new Error(new TextDecoder().decode(result.stderr));
-  Deno.copyFileSync(
-    join(root, "base/pattern-language/fidelity/topics/board.ts"),
-    join(dir, "board.ts"),
-  );
-  Deno.writeTextFileSync(join(dir, "main.tsx"), app);
   const compiled = await new Deno.Command(
     join(target, profile, "commonfabric-compiler"),
     {
       cwd: dir,
       args: [
         "--compile",
-        "main.tsx",
+        join(root, "patterns-row/apps/topics/ui.tsx"),
         "--out-dir",
         "app",
         "--init-lock",

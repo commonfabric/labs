@@ -181,6 +181,10 @@ function client(
       step(id, "open-root");
       return call("open", address);
     },
+    async membershipRow(space) {
+      const id = await call("membership", space);
+      return id === "absent" ? undefined : Uint8Array.fromHex(id);
+    },
     async leave(space, id) {
       expect(space).toEqual(spaceId);
       await call("leave", id.toHex());
@@ -193,25 +197,23 @@ function client(
   };
 }
 
-/** Retries on fresh clients with the position saved before removal. */
+/** Each device starts with only its own authenticated access and the space ID. */
 async function leaveWithLostReply(call: Call, expected: string) {
-  const position = BigInt(await call("membership"));
   const sent: string[][] = [];
   const send: Call = (...fields) => {
     sent.push(fields);
     return call(...fields);
   };
-  await expect(
-    runLeaveProtocol(client(send, "leave"), spaceId, position),
-  )
+  await expect(runLeaveProtocol(client(send, "leave"), spaceId))
     .rejects.toThrow("Disconnected");
   expect(await call("read", "spaces")).toBe(expected);
-  await runLeaveProtocol(client(send), spaceId, position);
+  await runLeaveProtocol(client(send), spaceId);
   expect(await call("read", "spaces")).toBe("");
-  await runLeaveProtocol(client(send), spaceId, position);
+  await runLeaveProtocol(client(send), spaceId);
   expect(await call("read", "spaces")).toBe("");
-  const [target, , home] = sent;
-  expect(sent).toEqual([target, target, home, target, home]);
+  const read = ["membership", spaceId.toHex()];
+  const [, target, , , home] = sent;
+  expect(sent).toEqual([read, target, read, target, home, read]);
   return [target[1], home[1]];
 }
 
@@ -225,15 +227,17 @@ describe("Home protocols", () => {
     );
   });
 
-  it("includes all eight bytes of the membership position in both leave steps", async () => {
+  it("includes the full Home row ID in both leave steps", async () => {
     const sent: string[][] = [];
+    const row = "0102030405060708".repeat(4);
     const device = client((...fields) => {
       sent.push(fields);
-      return Promise.resolve("ok");
+      return Promise.resolve(fields[0] === "membership" ? row : "ok");
     });
-    const subject = Uint8Array.fromHex(spaceId.toHex() + "0807060504030201");
-    await runLeaveProtocol(device, spaceId, 0x0102_0304_0506_0708n);
+    const subject = Uint8Array.fromHex(spaceId.toHex() + row);
+    await runLeaveProtocol(device, spaceId);
     expect(sent).toEqual([
+      ["membership", spaceId.toHex()],
       ["leave", deriveProtocolEventId(subject, "leave").toHex()],
       [
         "removeSpace",
@@ -243,12 +247,13 @@ describe("Home protocols", () => {
     ]);
   });
 
-  it("rejects invalid membership positions before either leave step", async () => {
-    const device = client(() => {
-      throw new Error("Unexpected write");
-    });
-    for (const position of [-1n, 0n, 1n << 64n]) {
-      await expect(runLeaveProtocol(device, spaceId, position)).rejects.toThrow(
+  it("rejects malformed membership references before either leave step", async () => {
+    for (const length of [0, 31, 33]) {
+      const device = client((verb) => {
+        expect(verb).toBe("membership");
+        return Promise.resolve("01".repeat(length));
+      });
+      await expect(runLeaveProtocol(device, spaceId)).rejects.toThrow(
         RangeError,
       );
     }
@@ -258,16 +263,17 @@ describe("Home protocols", () => {
     const sent: string[] = [];
     const refused = client((verb) => {
       sent.push(verb);
+      if (verb === "membership") return Promise.resolve("02".repeat(32));
       throw new Error("Refused");
     });
     await expect(
       runJoinProtocol(refused, { spaceId, invitationId, title: "Room" }),
     ).rejects.toThrow("Refused");
-    await expect(runLeaveProtocol(refused, spaceId, 1n)).rejects.toThrow(
+    await expect(runLeaveProtocol(refused, spaceId)).rejects.toThrow(
       "Refused",
     );
     await expect(runOfferProtocol(refused, offer)).rejects.toThrow("Refused");
-    expect(sent).toEqual(["redeem", "leave", "invite"]);
+    expect(sent).toEqual(["redeem", "membership", "leave", "invite"]);
   });
 
   it("keeps a secret confined to redemption and stops on a Home failure", async () => {
@@ -304,7 +310,7 @@ describe("Home protocols", () => {
   });
 
   it(
-    "lists offline offers and retries lost leave replies before and after rejoining",
+    "lists offline offers and recovers a lost leave reply on a fresh device before and after rejoining",
     { ignore: !native },
     async () => {
       await withSpaces(async (call) => {
@@ -805,13 +811,23 @@ fn main() {
                 assert!(!root.first(&target, ROOT, "[UI]").is_empty());
                 "first".into()
             }
-            ["membership"] => {
-                let change = target.changes(ISSUER).unwrap().last().unwrap();
-                assert_eq!(change.subject, Subject::Principal(OWNER));
-                assert_eq!(change.before, None);
-                assert_eq!(change.after, Some(Role::Reader));
-                assert!(matches!(change.cause, ChangeCause::Redemption(_)));
-                change.at.to_string()
+            ["membership", space] => {
+                let Value::Array(entries) = directory.project("spaces", "owner") else { panic!() };
+                let mut matches = entries.iter().filter_map(|entry| {
+                    let Value::Reference(Reference::Row(key)) = &*entry.value else { panic!() };
+                    let field = FieldId(lock.fields[&key.relation.0].active["spaceId"]);
+                    let value = &directory.world.rows[key].fields[&field].value;
+                    (**value == text(space)).then_some(key.id)
+                });
+                let id = matches.next();
+                assert!(matches.next().is_none());
+                match id {
+                    Some(id) => id.as_bytes().map(|b| format!("{b:02x}")).concat(),
+                    None => {
+                        assert_eq!(target.role(OWNER), None);
+                        "absent".into()
+                    }
+                }
             }
             ["leave", event] => {
                 let outcome = target

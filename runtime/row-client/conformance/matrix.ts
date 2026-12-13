@@ -783,6 +783,32 @@ async function createSpace(d: Deployment, origin: string, rooted: boolean) {
   );
 }
 
+/** Requires one verdict per live contract and public adapter, in any order. */
+export function requireLiveRoster(rows: readonly Verdict[]) {
+  const required = [
+    "connect",
+    "resolve",
+    "describe",
+    "read",
+    "follow",
+    "call",
+    "outcome-recovery",
+    "restart-and-generation",
+    "surface-adapters",
+    "surface/RowDriver",
+    "surface/cf-harness",
+    "surface/cf",
+    "create",
+    "invite-and-redeem",
+    "delegation",
+  ];
+  assertEquals(
+    rows.map(({ row }) => row).sort(),
+    required.sort(),
+    "Incomplete live conformance roster",
+  );
+}
+
 /** Reports each live contract and each surface adapter. */
 export async function runMatrix(
   d: Deployment,
@@ -879,7 +905,6 @@ export async function runMatrix(
     );
   }
   await test("surface-adapters", () => {
-    assert(results.length > 0, "No surfaces configured");
     assert(
       results.every((r) => r.status === "pass"),
       "Surface contract failure",
@@ -892,5 +917,6 @@ export async function runMatrix(
   await test("invite-and-redeem", () =>
     d.withDirectory((origin) => createSpace(d, origin, false)));
   await test("delegation", () => d.delegation());
+  requireLiveRoster(rows);
   return rows;
 }

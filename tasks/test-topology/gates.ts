@@ -137,6 +137,34 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
     reachedBy: [],
   },
   {
+    name: "check-ruling-markers",
+    kind: "gate",
+    run: ["task", "check-ruling-markers"],
+    reachedBy: [
+      "tasks/check-ruling-markers.ts",
+      "runtime/core/",
+      "runtime/row-client/",
+      "runtime/lib-shell/src/row/",
+      "runtime/shell/src/row/",
+      "base/pattern-language/",
+      "base/pattern-compiler/",
+    ],
+  },
+  {
+    name: "table-parity",
+    kind: "gate",
+    // The test invokes Cargo offline. The package task prepares the locked compiler first.
+    run: ["task", "table-parity"],
+    cwd: "base/pattern-language",
+    reachedBy: [
+      "base/pattern-language/",
+      "base/api/cfc-authoring.ts",
+      "runtime/core/compiler/",
+      "runtime/html/src/jsx.d.ts",
+      "runtime/ui/src/v2/row-components.ts",
+    ],
+  },
+  {
     name: "check-cfc-correspondence",
     kind: "gate",
     run: ["task", "check-cfc-correspondence"],
