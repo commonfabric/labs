@@ -221,9 +221,9 @@ A template holds:
   or of the derived element;
 - _event bindings_, each naming a handler, a verb reference, or a field
   reference (LANG-56), the expressions that compute its arguments from
-  the row the binding sits in, and optionally a condition, a value of
-  the view while which is false the element sends no event for the
-  binding;
+  the row the binding sits in, and optionally a condition, which is a
+  value of the view: while it is false the element sends no event for
+  the binding;
 - _applications_ of other patterns, each resolved to that pattern's plan with
   its inputs bound.
 

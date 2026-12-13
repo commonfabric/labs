@@ -409,6 +409,21 @@ ends.
   so the call is written directly. The checker reports each use of a
   wrapper with its rewrite, which is to remove the wrapper and keep the
   function or the expression it was given.
+- **LANG-116.** The body of a pattern function holds `const`
+  declarations, `return`, and `if` statements over these. It holds no
+  loop, no `let`, no assignment, and no call that changes a local value,
+  such as `push` on a local array or `set` on a local `Map`. Each
+  `const` is then one derived value whose inputs are the values its
+  expression reads, and the compiler evaluates and keeps each
+  separately (LANG-48). Code that needs a loop or a local `Map` is a
+  function at module scope that the pattern function calls. It returns
+  an array or a record, because a `Map` does not leave the function that
+  made it ([The standard library](#the-standard-library)). A count, a sum, a minimum, or a maximum for each
+  row of another collection is written inside the `map` over that
+  collection, as `comments.filter((c) => c.topic === topic).length`,
+  which the engine keeps as an aggregate. The same figures filled into
+  a `Map` by a loop in a helper are recomputed from every row at each
+  change, and get the cost notice of LANG-49.
 - **LANG-46.** A derived value writes nothing and enqueues nothing except a
   repeatable effect (D14). A derived value that reaches a write through a
   helper is a compile error reported at the call.
@@ -1011,6 +1026,7 @@ Each exclusion has a replacement in the language or outside it.
 | Two interfaces for the rows of one collection, one with the policy types and one without, or an inherited field declared again with a policy type | A relation's policy is declared once (LANG-104) | One interface that holds the policy types, and the written type of the handler's `const` where TypeScript asks for it (LANG-102) |
 | `satisfies` on a pattern's result, with a type that lists the view | The view is not an output | `pattern<Input, Output>(fn)`, which checks the result against `Output` (LANG-58) |
 | Verbs returned in a nested record, or only on one path | A pattern's exports are one record | Verbs returned as properties of the result on every path, each making its own check of who acts |
+| A loop, a `let`, or a changed local in a pattern function | Each `const` is one derived value (LANG-116) | A function at module scope that the pattern function calls; an aggregate written inside `map` |
 | A value a view computes, bound into a handler's state | Everything a client chooses is in the event's type | An argument of the event, in the arrow form (LANG-56) |
 | A handler exported for tests or repair only | Every verb is callable by a client | Seeding through the pattern's verbs; a migration |
 | Code that holds a credential or waits on a network | A pattern does not wait | A connector, reached through a sink |
@@ -1216,13 +1232,17 @@ implementation plan sets out.
   statements give different fields; a verb in a record nested in a
   pattern's result; `[UI]` in a written type; a field typed
   `JSX.Element`; an interface that declares an inherited field again
-  with another type; and `enum`. The accepted fixtures include an
+  with another type; `enum`; and a pattern function that holds a `for`
+  loop, one that holds a `let`, and one that calls `set` on a local
+  `Map`, each reported with its rewrite. The accepted fixtures include an
   intersection of two records, which has the plan type of the interface
   that extends both, a tagged union one of whose members has two
   literals as its tag, narrowed by each literal and read for a field
   every member declares before any narrowing, a row and an instance each
   added by reference to one collection of an interface that both
-  provide, a view value held in a
+  provide, a pattern function that calls a module-scope function which
+  fills a local `Map` in a loop and returns an array, a view value held
+  in a
   `const` typed `JSX.Element | undefined`, a handler whose state holds a
   field with a policy type that names the handler, with the handler's
   `const` given its written type, a pattern with a written
