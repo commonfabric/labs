@@ -214,7 +214,30 @@ pub fn pack(
             .can_access_id(clearance, &output.existence)
             .map_err(|_| Refusal::Refused)?
         {
-            return Err(Refusal::Refused);
+            return Err(crate::cfc::Cause::Clearance.refused());
+        }
+    }
+    // The host sees only the property name in its scalar value pre-check.
+    // Intersect all template destinations here, while the tags are available.
+    let mut restricted = PlanTable::new();
+    for (&template_id, template) in plan.templates.iter().filter(|(_, t)| t.view == id) {
+        let mut targets = None;
+        for (key, hole) in &template.holes {
+            if matches!(&hole.sink, SinkClass::ComponentProperty { property } if property.index_key() == b"value")
+                && plan.text_editor(hole).is_none()
+                && !targets
+                    .get_or_insert_with(|| render::hole_targets(&template.root))
+                    .get(key)
+                    .is_some_and(|target| target.local)
+            {
+                let mut ty = hole.ty;
+                while let TypeDef::Optional { value } = plan.types[ty.0 as usize] {
+                    ty = value;
+                }
+                if plan.types[ty.0 as usize] == TypeDef::String {
+                    restricted.insert(hole.field, (template_id, *key));
+                }
+            }
         }
     }
     let rows: Vec<Row> = output
@@ -225,12 +248,30 @@ pub fn pack(
                 if !crate::cfc::readable(&row.record, clearance, labels)
                     .map_err(|_| Refusal::Refused)?
                 {
-                    return Err(Refusal::Refused);
+                    return Err(crate::cfc::Cause::Clearance.refused());
                 }
             }
             let mut fields = PlanTable::new();
             for (&id, datum) in row.fields()? {
                 let ty = types.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?;
+                let blank;
+                let datum = if let Some(&(template, hole)) = restricted.get(&FieldId(id))
+                    && render::Target::default()
+                        .display(template, hole, datum, evaluator, display, labels)?
+                        .is_none()
+                {
+                    let value = if ty.optional
+                        || matches!(plan.types[ty.ty.0 as usize], TypeDef::Optional { .. })
+                    {
+                        Value::Undefined
+                    } else {
+                        Value::Text("".into())
+                    };
+                    blank = Datum::new(value, labels.public());
+                    &blank
+                } else {
+                    datum
+                };
                 let field = Field::pack(plan, ty, datum, labels)?;
                 fields.insert(id, field);
             }
@@ -557,7 +598,7 @@ pub fn walk(
         request.view,
         &root,
         &mut read,
-        &mut |_, _, v| Ok(Some(v.clone())),
+        &mut |_, _, _, v| Ok(Some(v.clone())),
     )?;
     Ok(())
 }
@@ -1014,14 +1055,10 @@ pub(super) fn guarded_editor(
             };
             if !plan.templates.values().any(|t| {
                 plan.views[&t.view].query == view.query
-                    && t.holes.iter().any(|(id, hole)| {
+                    && t.holes.values().any(|hole| {
                         hole.field.0 == copy.field
-                            && matches!(hole.sink, SinkClass::ComponentProperty { .. })
-                            && render::hole_targets(&t.root).get(id).is_some_and(|target| {
-                                matches!(
-                                    target.sink(hole, value, evaluator, labels),
-                                    SinkClass::Text
-                                )
+                            && plan.text_editor(hole).is_some_and(|editor| {
+                                render::bound_text(editor, evaluator, value, labels)
                             })
                     })
             }) {

@@ -12,6 +12,23 @@ pub fn sink_allowed(
     display: &Clearance,
     labels: &mut LabelDictionary,
 ) -> Result<bool, Refusal> {
+    // The projection packer handles unbound custom editors before the
+    // host checks scalar value properties without a template.
+    let local = native
+        && matches!(sink, SinkClass::ComponentProperty { property } if property.index_key() == b"value");
+    sink_at(sink, native, local, datum, world, display, labels)
+}
+
+/// A URL or property needs every destination to be a reviewed local writer.
+pub(crate) fn sink_at(
+    sink: &SinkClass,
+    native: bool,
+    local: bool,
+    datum: &Datum,
+    world: &World,
+    display: &Clearance,
+    labels: &mut LabelDictionary,
+) -> Result<bool, Refusal> {
     if !super::readable(datum, display, labels).map_err(|_| Refusal::Refused)? {
         return Ok(false);
     }
@@ -41,12 +58,31 @@ pub fn sink_allowed(
             }
             ceiling.clone()
         }
-        SinkClass::Url if string.as_deref().is_some_and(safe_url) => labels.public(),
-        SinkClass::Style if string.as_deref().is_some_and(safe_style) => labels.public(),
+        SinkClass::Url
+            if *datum.value == Value::Undefined || string.as_deref().is_some_and(safe_url) =>
+        {
+            if local {
+                return Ok(true);
+            }
+            labels.public()
+        }
+        SinkClass::Style
+            if *datum.value == Value::Undefined || string.as_deref().is_some_and(safe_style) =>
+        {
+            return Ok(true);
+        }
         SinkClass::ComponentProperty { property }
             if commonfabric_core_verify::safe_property(property)
                 && (!native || native_property_value(&datum.value)) =>
         {
+            // Markdown image syntax can fetch a resource without a gesture.
+            // Include reference images whose destination is defined elsewhere.
+            if local
+                && (property.index_key() != b"content"
+                    || string.as_deref().is_some_and(|text| !text.contains("![")))
+            {
+                return Ok(true);
+            }
             labels.public()
         }
         _ => return Ok(false),
@@ -135,9 +171,6 @@ fn safe_style(text: &str) -> bool {
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b" #.,%+-".contains(&b))
     };
-    if !text.contains(':') {
-        return atom(text);
-    }
     text.split(';')
         .map(str::trim)
         .filter(|part| !part.is_empty())

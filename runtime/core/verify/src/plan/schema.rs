@@ -14,6 +14,24 @@ pub(super) struct Budget {
 }
 
 impl Budget {
+    /// Charges dereferenced entries before following a shared declaration.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn charge(&self, entries: usize) -> Check {
+        let used = self.used.get();
+        self.limit(entries <= 1_048_576 - used)?;
+        self.used.set(used + entries);
+        Ok(())
+    }
+
+    /// Records a resource refusal at the check that exhausted the budget.
+    pub fn limit(&self, within: bool) -> Check {
+        if !within {
+            self.exceeded.set(true);
+            return Err(SizeLimit);
+        }
+        Ok(())
+    }
+
     /// Preserves a limit refusal when the section checks omit rule details.
     pub fn rejection(&self, failure: impl Into<PlanRejection>) -> PlanRejection {
         if self.exceeded.get() {
@@ -24,8 +42,16 @@ impl Budget {
     }
 }
 
+pub(super) fn contract(plan: &ExecutablePlan, id: InterfaceId) -> Check<&MinimumInterface> {
+    plan.interface
+        .requires
+        .get(&id)
+        .or_else(|| plan.interface.provides.get(&id))
+        .ok_or(UnknownInterface(id))
+}
+
 pub(super) struct Schema<'a> {
-    budget: &'a Budget,
+    pub budget: &'a Budget,
     pub callers: Vec<Vec<FunctionId>>,
     pub runtime_reads: Vec<Cell<bool>>,
     pub parameter_reads: Vec<Cell<u64>>,
@@ -218,22 +244,12 @@ impl<'a> Schema<'a> {
         Ok(height)
     }
 
-    /// Charges dereferenced entries before following a shared declaration.
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn charge(&self, entries: usize) -> Check {
-        let used = self.budget.used.get();
-        self.limit(entries <= 1_048_576 - used)?;
-        self.budget.used.set(used + entries);
-        Ok(())
+        self.budget.charge(entries)
     }
 
-    /// Records a resource refusal at the check that exhausted the budget.
     pub fn limit(&self, within: bool) -> Check {
-        if !within {
-            self.budget.exceeded.set(true);
-            return Err(SizeLimit);
-        }
-        Ok(())
+        self.budget.limit(within)
     }
 
     pub fn has_grouped_relation(&self, query: QueryId) -> bool {
@@ -367,12 +383,7 @@ impl<'a> Schema<'a> {
     }
 
     pub fn interface(&self, id: InterfaceId) -> Check<&'a MinimumInterface> {
-        self.plan
-            .interface
-            .requires
-            .get(&id)
-            .or_else(|| self.plan.interface.provides.get(&id))
-            .ok_or(UnknownInterface(id))
+        contract(self.plan, id)
     }
 
     pub fn verb(&self, interface: InterfaceId, verb: VerbId) -> Check<&'a ContractVerb> {

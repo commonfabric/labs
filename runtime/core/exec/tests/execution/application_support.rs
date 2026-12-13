@@ -442,3 +442,122 @@ fn references_in_uncaptured_columns_do_not_start_a_traversal() {
     assert_eq!(packed.support.len(), 2);
     assert!(!packed.support.contains_key(&key(1)));
 }
+
+#[test]
+fn nested_computed_capture_accepts_a_present_optional_reference_in_a_local_row() {
+    let mut f = Fixture::new();
+    let leaf = f.child.verified();
+    let mut middle = child();
+    middle.header.lineage = LineageId([3; 32]);
+    let optional = plan_type(&mut middle, TypeDef::Optional { value: LINK });
+    let projection = plan_type(
+        &mut middle,
+        TypeDef::Row {
+            fields: [
+                (
+                    KEY,
+                    FieldType {
+                        optional: true,
+                        ..field(LINK)
+                    },
+                ),
+                (COUNT, field(LINK)),
+            ]
+            .into(),
+        },
+    );
+    let mut body = PureBody::new(vec![ITEM]);
+    let link = body.add(
+        LINK,
+        Operation::RowGet {
+            row: ValueId(0),
+            field: COUNT,
+        },
+    );
+    let wrapped = body.add(optional, Operation::OptionalSome { value: link });
+    let output = body.add(
+        projection,
+        Operation::RecordNew {
+            fields: vec![
+                RecordEntry {
+                    field: KEY.0,
+                    value: wrapped,
+                },
+                RecordEntry {
+                    field: COUNT.0,
+                    value: link,
+                },
+            ],
+        },
+    );
+    let map = body.finish(&mut middle, projection, output);
+    let reads = &mut middle.functions[map.0 as usize].effects.reads;
+    reads.relations.insert(ITEMS);
+    reads.fields.insert(FieldUse {
+        relation: ITEMS,
+        field: COUNT,
+    });
+    let query = middle.queries.get_mut(&LIST).unwrap();
+    query.nodes[1] = QueryNode {
+        row_type: projection,
+        operator: Operator::Map {
+            from: edge(0, ITEM),
+            function: map,
+            sub_key: None,
+        },
+    };
+    query.output = edge(1, projection);
+    middle.views.get_mut(&VIEW).unwrap().row_type = projection;
+    let mut capture = PureBody::new(vec![projection]);
+    let link = capture.add(
+        LINK,
+        Operation::RowGet {
+            row: ValueId(0),
+            field: COUNT,
+        },
+    );
+    let function = capture.finish(&mut middle, LINK, link);
+    let sub_plan = SubPlanUseId(0);
+    middle.sub_plans.insert(
+        sub_plan,
+        SubPlanUse {
+            target: SubPlanTarget::Plan { hash: leaf.hash() },
+            mode: SubPlanMode::PerRow { query: LIST },
+            site: SiteId([7; 32]),
+            bindings: [(INPUT, Binding::Compute { function })].into(),
+        },
+    );
+    let template = middle.templates.get_mut(&TemplateId(0)).unwrap();
+    template.holes.clear();
+    template.root = TemplateNode::Application {
+        sub_plan,
+        bindings: Default::default(),
+    };
+    verify_plan_with_imports(&middle, &[&f.child]).unwrap();
+    f.parent.sub_plans.get_mut(&sub_plan).unwrap().target = SubPlanTarget::Plan {
+        hash: executable_hash(&middle).unwrap(),
+    };
+    let mut first = baseline(&f.parent);
+    first.rows = vec![linked(1, 2), linked(2, 3), linked(3, 4), linked(4, 1)];
+    first.rows[3].row.fields.insert(KEY.0, Stored::Int(81));
+    for plan in [&middle, leaf.executable()] {
+        first.plans.push(PlanBytes {
+            hash: executable_hash(plan).unwrap(),
+            bytes: encode_executable(plan).unwrap(),
+        });
+    }
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let paint = core.tick_composed(0.).unwrap();
+    let mut mounts = paint.children.iter().filter_map(|c| match c {
+        Command::MountSlot {
+            instance, parent, ..
+        } => Some((*instance, &parent.instance)),
+        _ => None,
+    });
+    let (outer, _) = mounts.next().unwrap();
+    let (inner, parent) = mounts.next().unwrap();
+    assert_eq!(*parent, InstanceRef::Explicit(outer));
+    assert!(paint.children.iter().any(|c| matches!(c,Command::Render(Change::SetHole{instance,value,..}) if *instance==InstanceRef::Explicit(inner) && *value.value==Value::Int(81))));
+    assert!(core.tick_composed(1.).unwrap().children.is_empty());
+}
