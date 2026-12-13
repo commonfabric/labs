@@ -490,6 +490,7 @@ impl Machine<'_, '_, '_> {
                     .any(|fields| fields.contains(&field))
             };
             if !declared || !self.writer_allowed(&Destination::Field(key.relation, field)) {
+                crate::cfc::Cause::Policy.refused();
                 return Err(Failure::policy_unavailable());
             }
             let claim = if kind == atom_kind::AUTHORED_BY {
@@ -511,8 +512,10 @@ impl Machine<'_, '_, '_> {
                 && column
                     .write_ceiling
                     .and_then(|id| self.plan.policies[&id].authorized_writers.as_ref())
-                    .is_none()
+                    .is_none_or(|writers| writers.clauses.is_empty())
             {
+                // A vacuously satisfied conjunction names no writer.
+                crate::cfc::Cause::Policy.refused();
                 return Err(Failure::policy_unavailable());
             }
             evidence.push(claim);
@@ -742,6 +745,7 @@ impl Machine<'_, '_, '_> {
                 if !has_integrity_floor
                     && !self.preserves_field_integrity(key, *field, &value.label)?
                 {
+                    crate::cfc::Cause::Integrity.refused();
                     return Err(Failure::write_refused(&entry.site));
                 }
             } else {

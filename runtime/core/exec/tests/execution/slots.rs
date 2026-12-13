@@ -708,3 +708,260 @@ fn confirmed_child_gestures_address_the_library_and_settle_on_the_parent_subscri
     core.frame(frame).unwrap();
     assert_eq!(core.cancellations().collect::<Vec<_>>(), [second.id]);
 }
+
+#[test]
+fn members_binding_mounts_heterogeneous_instances_and_a_minimum() {
+    let mut plan = parent();
+    let ty = plan_type(
+        &mut plan,
+        TypeDef::Reference {
+            kind: RefKind::Members {
+                interface: CONTRACT,
+            },
+        },
+    );
+    plan.inputs.insert(
+        INPUT,
+        InputDef {
+            ty,
+            kind: InputKind::Reference {
+                reads: Default::default(),
+                writes: Default::default(),
+            },
+            default: None,
+            requires_integrity: None,
+        },
+    );
+    let mut body = PureBody::new(vec![MEMBER]);
+    let row = body.add(
+        ITEM,
+        Operation::RecordNew {
+            fields: vec![RecordEntry {
+                field: KEY.0,
+                value: ValueId(0),
+            }],
+        },
+    );
+    let function = body.finish(&mut plan, ITEM, row);
+    let query = plan.queries.get_mut(&QueryId(1)).unwrap();
+    query.nodes = vec![
+        QueryNode {
+            row_type: MEMBER,
+            operator: Operator::Input {
+                input: INPUT,
+                arguments: Default::default(),
+            },
+        },
+        QueryNode {
+            row_type: ITEM,
+            operator: Operator::Map {
+                from: edge(0, MEMBER),
+                function,
+                sub_key: None,
+            },
+        },
+    ];
+    query.inputs = [ViewInput::Binding { input: INPUT }].into();
+    query.output = edge(1, ITEM);
+    plan.views.get_mut(&VIEW).unwrap().inputs = query.inputs.clone();
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let mut entries = BTreeMap::new();
+    let mut rows = vec![];
+    for kind in 1..=3 {
+        let id = member(kind);
+        rows.push(OutputRow {
+            id,
+            record: Datum::new(Value::Reference(Reference::Handle(id)), labels.public()),
+            order: std::rc::Rc::new(QueryOrder::Ordinal(kind.into())),
+        });
+        entries.insert(
+            id,
+            (
+                child(kind),
+                Provider(QueryOutput {
+                    rows: vec![],
+                    existence: labels.public(),
+                    cursors: Default::default(),
+                }),
+            ),
+        );
+    }
+    let library = Library {
+        entries,
+        world: world(&labels),
+        text: Datum::new(Value::Text("fallback".into()), labels.public()),
+    };
+    let batch = Composition::default()
+        .refresh(
+            &Evaluator::new(
+                &verified,
+                &world(&labels),
+                &viewer,
+                &SpaceIdentity::new(&[6; 32]),
+                &[(INPUT, rows)].into(),
+                &Default::default(),
+            ),
+            &request(&verified, viewer.clone()),
+            &library,
+            &mut labels,
+            &mut Default::default(),
+            65536,
+        )
+        .unwrap();
+    assert_eq!(
+        batch
+            .commands
+            .iter()
+            .filter(|c| matches!(c, Command::MountSlot { .. }))
+            .count(),
+        2
+    );
+    assert!(batch.commands.iter().any(
+        |c| matches!(c, Command::Minimum { text: Some(value), .. } if *value == library.text)
+    ));
+}
+
+#[test]
+fn member_send_resolves_the_bound_provider_export_across_distinct_verb_ids() {
+    use commonfabric_core_exec::{members::Member, runtime::Change};
+    let mut plan = parent();
+    let verb = VerbId(44);
+    let declared = ContractVerb {
+        name: name("add"),
+        argument_row_type: ROW,
+        result: UNIT,
+        caller_requirements: None,
+    };
+    plan.interface
+        .requires
+        .get_mut(&CONTRACT)
+        .unwrap()
+        .verbs
+        .insert(verb, declared.clone());
+    plan.inputs.insert(
+        INPUT,
+        InputDef {
+            ty: MEMBER,
+            kind: InputKind::Reference {
+                reads: Default::default(),
+                writes: Default::default(),
+            },
+            default: None,
+            requires_integrity: None,
+        },
+    );
+    let mut f = plan.functions[1].clone();
+    let mut h = plan.handlers[&HANDLER].clone();
+    h.exported_verb = None;
+    h.function = FunctionId(plan.functions.len() as u32);
+    h.state.insert(ParameterId(1), INPUT);
+    f.signature = plan_type(
+        &mut plan,
+        TypeDef::Signature {
+            parameters: vec![ROW, MEMBER],
+            result: UNIT,
+        },
+    );
+    f.body.parameters = vec![ROW, MEMBER];
+    f.body.instructions = vec![instruction(
+        None,
+        Operation::SendMember {
+            member: ValueId(1),
+            interface: CONTRACT,
+            verb,
+            event: ValueId(0),
+        },
+    )];
+    f.effects = Default::default();
+    f.effects.sends.insert(EventTarget::Member {
+        interface: CONTRACT,
+        verb,
+    });
+    h.effects = f.effects.clone();
+    plan.functions.push(f);
+    let sender = HandlerId(1);
+    plan.handlers.insert(sender, h);
+    let reader = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[6; 32]);
+    let mut data = world(&labels);
+    let event = Datum::new(
+        Value::Record([(KEY.0, Datum::new(Value::Int(42), labels.public()))].into()),
+        labels.public(),
+    );
+    let args = vec![
+        event,
+        Datum::new(
+            Value::Reference(Reference::Handle(member(2))),
+            labels.public(),
+        ),
+    ];
+    let send = |data: &World, labels: &mut LabelDictionary| {
+        Evaluator::new(
+            &reader,
+            data,
+            &viewer,
+            &identity,
+            &Default::default(),
+            &Default::default(),
+        )
+        .handler(sender, args.clone(), 1, labels, 65536)
+    };
+    assert!(send(&data, &mut labels).is_err());
+    data.destinations.insert(
+        Destination::Member(CONTRACT, verb),
+        WritePolicy {
+            ceiling: labels.public(),
+            integrity: None,
+        },
+    );
+    let staged = send(&data, &mut labels).unwrap();
+    let mut implementation = child(2).verified().executable().clone();
+    implementation
+        .interface
+        .provides
+        .get_mut(&CONTRACT)
+        .unwrap()
+        .verbs
+        .insert(VerbId(5), declared);
+    let provider = verify_plan(&implementation).unwrap();
+    let binding = Member {
+        instance: member(2),
+        plan: provider.hash(),
+    };
+    let (handler, arg) = binding
+        .resolve_send(&reader, &provider, &staged[0], &mut labels)
+        .unwrap();
+    assert_eq!(handler, HANDLER);
+    let changes = Evaluator::new(
+        &provider,
+        &data,
+        &viewer,
+        &identity,
+        &Default::default(),
+        &Default::default(),
+    )
+    .handler(handler, vec![arg], 2, &mut labels, 65536)
+    .unwrap();
+    assert!(
+        matches!(&changes[0].change,Change::Create(_,row) if *row.fields[&KEY].value==Value::Int(42))
+    );
+    for wrong in [
+        Member {
+            instance: member(1),
+            ..binding
+        },
+        Member {
+            plan: reader.hash(),
+            ..binding
+        },
+    ] {
+        assert_eq!(
+            wrong.resolve_send(&reader, &provider, &staged[0], &mut labels),
+            Err(Refusal::Refused)
+        );
+    }
+}

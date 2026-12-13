@@ -118,6 +118,7 @@ impl Composition {
             fuel,
             renderer: self.renderer.clone(),
             previous: &self.children,
+            providers: PlanTable::new(),
             patterns: PlanTable::new(),
             replaced: crate::Seen::new(),
             children: Default::default(),
@@ -185,6 +186,7 @@ struct Frame<'a> {
     renderer: Renderer,
     previous: &'a PlanTable<SlotRef, Child>,
     replaced: crate::Seen<InstanceRef>,
+    providers: PlanTable<(PlanHash, InterfaceId, ViewId, PlanHash), Option<ViewId>>,
     patterns: PlanTable<PlanHash, PlanTable<SubPlanUseId, FieldId>>,
     children: Vec<(SlotRef, Child)>,
     output: ComposedBatch,
@@ -355,10 +357,17 @@ impl Frame<'_> {
         let plan = verified.executable();
         let view = match slot {
             Slot::Member(interface, view, _) => {
-                if !plan.interface.provides.contains_key(interface) {
-                    return Err(Refusal::Refused);
+                let pair = (request.plan, *interface, *view, verified.hash());
+                if let Some(resolved) = self.providers.get(&pair) {
+                    *resolved
+                } else {
+                    let resolved = evaluator
+                        .plan()
+                        .member_view(*interface, *view, &verified)
+                        .map_err(|_| Refusal::Refused)?;
+                    self.providers.insert(pair, resolved);
+                    resolved
                 }
-                *view
             }
             Slot::Application(id, _) => {
                 let ChildKey::Application { target, .. } = &key else {
@@ -375,7 +384,7 @@ impl Frame<'_> {
                 {
                     return Err(Refusal::Refused);
                 }
-                child.view
+                Some(child.view)
             }
         };
         let mut current = Child {
@@ -388,8 +397,7 @@ impl Frame<'_> {
             interface,
             instance,
         } = current.key
-            && (!plan.interface.outputs.contains_key(&view)
-                || plan.views.get(&view).and_then(|v| v.template).is_none())
+            && view.is_none()
         {
             let contract = evaluator
                 .plan()
@@ -400,11 +408,13 @@ impl Frame<'_> {
                 .ok_or(Refusal::Missing)?;
             let (field, text) = self.snapshot.minimum(interface, instance)?;
             let column = contract.outputs.get(&field).ok_or(Refusal::Refused)?;
-            let provided = plan.interface.provides[&interface]
+            let mut matches = plan.interface.provides[&interface]
                 .outputs
-                .get(&field)
-                .ok_or(Refusal::Refused)?;
-            if plan.types[provided.ty.ty.0 as usize] != TypeDef::String
+                .values()
+                .filter(|f| f.name.accepts(&column.name));
+            let provided = matches.next().ok_or(Refusal::Refused)?;
+            if matches.next().is_some()
+                || plan.types[provided.ty.ty.0 as usize] != TypeDef::String
                 || evaluator.plan().types[column.ty.ty.0 as usize] != TypeDef::String
                 || !matches!(*text.value, Value::Text(_))
                 || !cfc::readable(&text, evaluator.session.clearance(), self.labels)
@@ -435,7 +445,7 @@ impl Frame<'_> {
             }
             let sub = Subscription {
                 plan: verified.hash(),
-                view,
+                view: view.ok_or(Refusal::Missing)?,
                 instance: child.instance,
                 parameters: vec![],
                 window: Default::default(),
@@ -446,7 +456,9 @@ impl Frame<'_> {
             let mut world = std::borrow::Cow::Borrowed(child.world);
             for (id, datum) in &inputs {
                 let input = plan.inputs.get(id).ok_or(Refusal::InvalidInput)?;
-                crate::eval::types::check(plan, input.ty, datum)?;
+                crate::eval::types::check(plan, input.ty, datum).inspect_err(|_| {
+                    cfc::Cause::ChildInput.refused();
+                })?;
                 if world.inputs.contains_key(id) {
                     world.to_mut().inputs.remove(id);
                 }
@@ -506,6 +518,45 @@ impl Frame<'_> {
         }
     }
 
+    /// A local projection can retain explicit presence wrappers that a
+    /// delivered row flattens. Give computed bindings the same typed row
+    /// and preserve the labels of both presence and payload.
+    fn capture_row(
+        &mut self,
+        plan: &ExecutablePlan,
+        function: FunctionId,
+        row: &OutputRow,
+    ) -> Result<Datum, Refusal> {
+        let ty = plan.functions[function.0 as usize].body.parameters[0];
+        let TypeDef::Row { fields } = &plan.types[ty.0 as usize] else {
+            return Err(Refusal::InvalidInput);
+        };
+        let mut record = None;
+        let columns = row.fields()?;
+        for (&id, value) in columns {
+            let Value::Some(inner) = &*value.value else {
+                continue;
+            };
+            let field = fields.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?;
+            if field.optional
+                && !matches!(plan.types[field.ty.0 as usize], TypeDef::Optional { .. })
+            {
+                if *inner.value == Value::Undefined {
+                    return Err(Refusal::InvalidInput);
+                }
+                let values = record.get_or_insert_with(|| columns.clone());
+                let label = cfc::join(self.labels, &value.label, &inner.label)?;
+                let mut payload = inner.clone();
+                payload.label = label;
+                values.insert(id, payload);
+            }
+        }
+        Ok(match record {
+            Some(values) => Datum::new(Value::Record(values), row.record.label.clone()),
+            None => row.record.clone(),
+        })
+    }
+
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn capture(
         &mut self,
@@ -531,9 +582,18 @@ impl Frame<'_> {
                 {
                     vec![]
                 } else {
-                    vec![row.ok_or(Refusal::Missing)?.record.clone()]
+                    vec![
+                        self.capture_row(evaluator.plan(), function, row.ok_or(Refusal::Missing)?)
+                            .inspect_err(|_| {
+                                cfc::Cause::ChildInput.refused();
+                            })?,
+                    ]
                 };
-                let run = evaluator.function(function, args, self.labels, self.fuel)?;
+                let run = evaluator
+                    .function(function, args, self.labels, self.fuel)
+                    .inspect_err(|_| {
+                        cfc::Cause::ChildInput.refused();
+                    })?;
                 self.fuel -= run.fuel_used;
                 self.counters.fuel_used += run.fuel_used;
                 cfc::event_admitted(&run, evaluator.session.clearance(), self.labels)?;

@@ -466,7 +466,7 @@ impl Release<'_> {
                     .can_access_id(clearance, &existence)
                     .map_err(|_| Refusal::Refused)?
                 {
-                    return Err(Refusal::Refused);
+                    return Err(cfc::Cause::Clearance.refused());
                 }
             }
             for (field, value) in &row.fields {
@@ -481,7 +481,7 @@ impl Release<'_> {
                     if !cfc::readable(&value, clearance, &mut dictionary)
                         .map_err(|_| Refusal::Refused)?
                     {
-                        return Err(Refusal::Refused);
+                        return Err(cfc::Cause::Clearance.refused());
                     }
                 }
             }
@@ -515,13 +515,13 @@ impl Release<'_> {
                     .can_access_id(clearance, &output.existence)
                     .map_err(|_| Refusal::Refused)?
                 {
-                    return Err(Refusal::Refused);
+                    return Err(cfc::Cause::Clearance.refused());
                 }
                 for row in &output.rows {
                     if !cfc::readable(&row.record, clearance, &mut dictionary)
                         .map_err(|_| Refusal::Refused)?
                     {
-                        return Err(Refusal::Refused);
+                        return Err(cfc::Cause::Clearance.refused());
                     }
                 }
             }

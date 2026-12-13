@@ -22,24 +22,7 @@ impl<'a> Schema<'a> {
         imported: &ExecutablePlan,
         remote: TypeId,
     ) -> Check<bool> {
-        let mut pairs = vec![(local, remote)];
-        // Share the ordered type-pair cache representation with array reachability.
-        let mut seen = TypePairs::new();
-        while let Some((local, remote)) = pairs.pop() {
-            self.charge(1)?;
-            if seen.insert((local, remote), true).is_some() {
-                continue;
-            }
-            let local = self.ty(local)?;
-            let remote = imported
-                .types
-                .get(remote.0 as usize)
-                .ok_or(UnknownType(remote))?;
-            if !shape(local, remote, &mut pairs) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        compatible(self.budget, self.plan, local, imported, remote)
     }
 
     pub fn instance_interface(&self, target: &SubPlanTarget, id: InterfaceId) -> Check {
@@ -97,6 +80,35 @@ impl<'a> Schema<'a> {
             }
         }
     }
+}
+
+// Compare two already admitted tables without rebuilding the reader's
+// function, relation, and reachability indexes for every member plan.
+fn compatible(
+    budget: &schema::Budget,
+    plan: &ExecutablePlan,
+    local: TypeId,
+    imported: &ExecutablePlan,
+    remote: TypeId,
+) -> Check<bool> {
+    let mut pairs = vec![(local, remote)];
+    // Share the ordered type-pair cache representation with array reachability.
+    let mut seen = TypePairs::new();
+    while let Some((local, remote)) = pairs.pop() {
+        budget.charge(1)?;
+        if seen.insert((local, remote), true).is_some() {
+            continue;
+        }
+        let local = plan.types.get(local.0 as usize).ok_or(UnknownType(local))?;
+        let remote = imported
+            .types
+            .get(remote.0 as usize)
+            .ok_or(UnknownType(remote))?;
+        if !shape(local, remote, &mut pairs) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn shape(local: &TypeDef, remote: &TypeDef, pairs: &mut Vec<(TypeId, TypeId)>) -> bool {
@@ -210,4 +222,137 @@ fn reference(local: &RefKind, remote: &RefKind, pairs: &mut Vec<(TypeId, TypeId)
         _ => return local == remote,
     }
     true
+}
+
+/// Resolves a unique export across independent plan identifier spaces.
+fn named<T>(mut matches: impl Iterator<Item = T>) -> Check<Option<T>> {
+    let first = matches.next();
+    require(matches.next().is_none(), InvalidBinding)?;
+    Ok(first)
+}
+
+impl VerifiedPlan<'_> {
+    /// Resolves the reader's declared view by name. A provider without
+    /// that view uses the reader's minimum (CLIENT-41).
+    pub fn member_view(
+        &self,
+        interface: InterfaceId,
+        view: ViewId,
+        provider: &VerifiedPlan<'_>,
+    ) -> Admission<Option<ViewId>> {
+        let budget = schema::Budget::default();
+        let check = || -> Check<_> {
+            let expected = schema::contract(self.plan, interface)?
+                .queries
+                .get(&ExportQueryId(view.0))
+                .ok_or(UnknownView(view))?;
+            let contract = provider
+                .interface
+                .provides
+                .get(&interface)
+                .ok_or(UnknownInterface(interface))?;
+            let Some(query) = named(
+                contract
+                    .queries
+                    .values()
+                    .filter(|q| q.name.accepts(&expected.name)),
+            )?
+            else {
+                return Ok(None);
+            };
+            let Some((&id, output)) = named(
+                provider
+                    .interface
+                    .outputs
+                    .iter()
+                    .filter(|(_, o)| o.name.accepts(&query.name)),
+            )?
+            else {
+                return Ok(None);
+            };
+            require(
+                query.parameters.is_empty()
+                    && expected.parameters.is_empty()
+                    && query.row_type == output.row_type,
+                InvalidBinding,
+            )?;
+            require(
+                compatible(
+                    &budget,
+                    self.plan,
+                    expected.row_type,
+                    provider,
+                    output.row_type,
+                )?,
+                InvalidBinding,
+            )?;
+            Ok(provider.views[&id].template.map(|_| id))
+        };
+        check().map_err(|failure| budget.rejection(failure))
+    }
+
+    /// Resolves a reader's declared verb to the provider's exported handler.
+    /// Provider caller requirements remain attached to the handler.
+    pub fn member_verb(
+        &self,
+        interface: InterfaceId,
+        verb: VerbId,
+        provider: &VerifiedPlan<'_>,
+    ) -> Admission<HandlerId> {
+        let budget = schema::Budget::default();
+        let check = || -> Check<_> {
+            let expected = schema::contract(self.plan, interface)?
+                .verbs
+                .get(&verb)
+                .ok_or(UnknownVerb(verb))?;
+            let contract = provider
+                .interface
+                .provides
+                .get(&interface)
+                .ok_or(UnknownInterface(interface))?;
+            let declared = named(
+                contract
+                    .verbs
+                    .values()
+                    .filter(|v| v.name.accepts(&expected.name)),
+            )?
+            .ok_or(UnknownVerb(verb))?;
+            let export = named(
+                provider
+                    .interface
+                    .verbs
+                    .values()
+                    .filter(|v| v.name.accepts(&declared.name)),
+            )?
+            .ok_or(UnknownVerb(verb))?;
+            require(
+                export.argument_row_type == declared.argument_row_type
+                    && export.result == declared.result
+                    && declared
+                        .caller_requirements
+                        .is_none_or(|id| export.caller_requirements == Some(id)),
+                InvalidBinding,
+            )?;
+            if let Some(required) = expected.caller_requirements {
+                require(
+                    export
+                        .caller_requirements
+                        .is_some_and(|id| provider.policies[&id] == self.policies[&required]),
+                    InvalidPolicy,
+                )?;
+            }
+            require(
+                compatible(
+                    &budget,
+                    self.plan,
+                    expected.argument_row_type,
+                    provider,
+                    export.argument_row_type,
+                )? && compatible(&budget, self.plan, expected.result, provider, export.result)?,
+                InvalidBinding,
+            )?;
+            Ok(export.handler)
+        };
+        check().map_err(|failure| budget.rejection(failure))
+    }
 }

@@ -207,7 +207,7 @@ impl Read<'_, '_> {
             .can_access_id(clearance, label)
             .map_err(|_| Refusal::Refused)?
         {
-            return Err(Refusal::Refused);
+            return Err(cfc::Cause::Clearance.refused());
         }
         Ok(())
     }
@@ -216,7 +216,7 @@ impl Read<'_, '_> {
         if !cfc::readable(value, self.evaluator.session.clearance(), self.labels)
             .map_err(|_| Refusal::Refused)?
         {
-            return Err(Refusal::Refused);
+            return Err(cfc::Cause::Clearance.refused());
         }
         self.observe(&value.label)
     }

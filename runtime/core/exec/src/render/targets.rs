@@ -3,7 +3,7 @@
 use super::*;
 use commonfabric_core_kernel::LabelDictionary;
 
-fn bound_text(
+pub(crate) fn bound_text(
     editor: commonfabric_core_verify::TextEditor,
     evaluator: &crate::eval::Evaluator,
     datum: &Datum,
@@ -59,24 +59,78 @@ fn bound_text(
 /// The intersection of the destinations declared for a hole.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Target {
-    pub native: bool,
+    native: bool,
+    pub local: bool,
+    pub style: bool,
 }
 
 impl Target {
-    pub fn sink<'a>(
+    pub fn display(
         self,
-        hole: &'a Hole,
+        template: TemplateId,
+        id: HoleId,
         datum: &Datum,
         evaluator: &crate::eval::Evaluator,
+        display: &commonfabric_core_kernel::Clearance,
         labels: &mut LabelDictionary,
-    ) -> &'a SinkClass {
-        if let Some(editor) = evaluator.plan().text_editor(hole)
-            && bound_text(editor, evaluator, datum, labels)
-        {
+    ) -> Result<Option<Datum>, Refusal> {
+        use crate::cfc;
+        let plan = evaluator.plan();
+        let def = &plan.templates[&template];
+        let hole = &def.holes[&id];
+        let editor = plan.text_editor(hole);
+        let sink = if self.style {
+            &SinkClass::Style
+        } else if editor.is_some_and(|e| bound_text(e, evaluator, datum, labels)) {
             &SinkClass::Text
         } else {
             &hole.sink
+        };
+        // Conditional string literals can be enum cases. Validate the exact
+        // text written to the DOM, leaving the typed row intact for events.
+        let mut value = datum.clone();
+        if matches!(sink, SinkClass::Style | SinkClass::Url)
+            || matches!(sink, SinkClass::ComponentProperty { property } if self.local && property.index_key() == b"content")
+        {
+            let mut ty = hole.ty;
+            while let TypeDef::Optional { value } = plan.types[ty.0 as usize] {
+                ty = value;
+            }
+            while let Value::Some(inner) = &*value.value {
+                let label = cfc::join(labels, &value.label, &inner.label)?;
+                value = inner.clone();
+                value.label = label;
+            }
+            if let (TypeDef::Enum { cases }, Value::Enum(tag)) =
+                (&plan.types[ty.0 as usize], &*value.value)
+            {
+                let text = cases.get(tag).ok_or(Refusal::InvalidInput)?;
+                value = Datum::new(Value::Text(text.clone()), value.label);
+            }
         }
+        let allowed = cfc::sink_at(
+            sink,
+            self.native,
+            self.local,
+            &value,
+            evaluator.world,
+            display,
+            labels,
+        )?;
+        if !allowed {
+            cfc::Cause::SinkCheck {
+                sink: if editor.is_some() {
+                    cfc::SinkKind::Editor
+                } else {
+                    sink.into()
+                },
+                view: def.view,
+                template,
+                hole: id,
+            }
+            .refused();
+        }
+        Ok(allowed.then_some(value))
     }
 }
 
@@ -89,15 +143,17 @@ pub(crate) fn hole_targets(node: &TemplateNode) -> PlanTable<HoleId, Target> {
 fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
     let (attributes, children) = match node {
         TemplateNode::Element {
+            tag,
             attributes,
             children,
             ..
-        } => (Some(attributes), children),
+        } => (Some((tag, attributes)), children),
         TemplateNode::Component {
+            component,
             properties,
             children,
             ..
-        } => (Some(properties), children),
+        } => (Some((component, properties)), children),
         TemplateNode::Fragment { children } => (None, children),
         TemplateNode::Hole { hole } => {
             targets.entry(*hole).or_default();
@@ -105,11 +161,40 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
         }
         _ => return,
     };
-    if let Some(attributes) = attributes {
+    if let Some((tag, attributes)) = attributes {
         let native = node.uses_native_properties();
-        for attribute in attributes.values() {
+        for (name, attribute) in attributes {
             if let Attribute::Hole { hole } = attribute {
-                targets.entry(*hole).or_default().native |= native;
+                let tag = tag.index_key();
+                let ordinary = commonfabric_core_verify::safe_property(name);
+                let name = name.index_key();
+                let style = name.eq_ignore_ascii_case(b"style");
+                let local = if name.eq_ignore_ascii_case(b"href") {
+                    tag.eq_ignore_ascii_case(b"a")
+                } else if native && !tag.contains(&b'-') {
+                    // The verifier restricts native properties to scalar controls.
+                    ordinary
+                } else {
+                    matches!(
+                        (tag, name),
+                        (b"cf-markdown", b"content")
+                            | (b"cf-textarea", b"rows")
+                            | (b"cf-button" | b"cf-textarea" | b"cf-input", b"disabled")
+                    )
+                };
+                if let Some(target) = targets.get_mut(hole) {
+                    target.native |= native;
+                    target.local &= local;
+                } else {
+                    targets.insert(
+                        *hole,
+                        Target {
+                            native,
+                            local,
+                            style,
+                        },
+                    );
+                }
             }
         }
     }

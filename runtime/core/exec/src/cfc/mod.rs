@@ -165,7 +165,7 @@ pub(crate) fn event_admitted(
         .map_err(|_| Refusal::Refused)?
         || !readable(result, clearance, labels).map_err(|_| Refusal::Refused)?
     {
-        return Err(Refusal::Refused);
+        return Err(Cause::Clearance.refused());
     }
     Ok(())
 }
@@ -228,7 +228,7 @@ pub(crate) fn project_field(
             )
             .map_err(|_| Refusal::Refused)?
     {
-        return Err(Refusal::Refused);
+        return Err(Cause::Integrity.refused());
     }
     value.label = join(labels, declared, &value.label)?;
     Ok(value)
@@ -365,7 +365,7 @@ pub(crate) fn check_roles(
         {
             Ok(())
         } else {
-            Err(Refusal::Refused)
+            Err(Cause::Policy.refused())
         }
     };
     if let Some(label) = authority {
@@ -423,7 +423,7 @@ pub(crate) fn resolve(
         } else if policy.bindings.contains_key(&id) {
             labels.public()
         } else {
-            return Err(Refusal::Refused);
+            return Err(Cause::Policy.refused());
         };
         if let Some(class) = policy.bindings.get(&id) {
             if *class != 0 {
@@ -433,7 +433,7 @@ pub(crate) fn resolve(
             || def.represented_principal.is_some()
             || def.authorized_writers.is_some()
         {
-            return Err(Refusal::Refused);
+            return Err(Cause::Policy.refused());
         }
         if let Some(floor) = policy.floors.get(&id).filter(|v| !v.is_empty()) {
             world.integrity.insert(
@@ -445,7 +445,7 @@ pub(crate) fn resolve(
                 ),
             );
         } else if def.integrity != ir::IntegrityExpr::None {
-            return Err(Refusal::Refused);
+            return Err(Cause::Policy.refused());
         }
         world.policies.insert(id, label);
     }
@@ -495,5 +495,9 @@ pub(crate) fn resolve(
     Ok(())
 }
 
+mod diagnostics;
+pub use diagnostics::{Cause, SinkKind, diagnose};
+
 mod sinks;
 pub use sinks::sink_allowed;
+pub(crate) use sinks::sink_at;

@@ -4888,3 +4888,6 @@ mod editors;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookup.rs"]
 mod lookup;
+
+#[path = "execution/authorship.rs"]
+mod authorship;

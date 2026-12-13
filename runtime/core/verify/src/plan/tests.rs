@@ -4429,3 +4429,194 @@ fn private_detail_editor_requires_a_single_verified_write_destination() {
     plan.handlers.get_mut(&HANDLE).unwrap().effects = effects.clone();
     assert_eq!(editor(&plan), None);
 }
+
+#[test]
+fn dynamic_style_accepts_a_string_attribute_only_for_exclusive_style_uses() {
+    let mut plan = query_fixture();
+    let style = FieldId(1);
+    let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(style, field(STRING));
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    let mut column = relation.fields[&FIELD].clone();
+    column.ty = field(STRING);
+    column.default = None;
+    relation.fields.insert(style, column);
+    let template = plan.templates.get_mut(&TEMPLATE).unwrap();
+    let hole = HoleId(0);
+    template.holes.insert(
+        hole,
+        Hole {
+            field: style,
+            ty: STRING,
+            sink: SinkClass::Attribute,
+        },
+    );
+    let TemplateNode::Element {
+        attributes, events, ..
+    } = &mut template.root
+    else {
+        unreachable!()
+    };
+    events.clear();
+    attributes.insert("style".into(), Attribute::Hole { hole });
+    verify_plan(&plan).unwrap();
+    mutation(&plan, InvalidTemplate, |plan| {
+        let TemplateNode::Element { attributes, .. } =
+            &mut plan.templates.get_mut(&TEMPLATE).unwrap().root
+        else {
+            unreachable!()
+        };
+        attributes.insert("title".into(), Attribute::Hole { hole });
+    });
+    plan.templates
+        .get_mut(&TEMPLATE)
+        .unwrap()
+        .holes
+        .get_mut(&hole)
+        .unwrap()
+        .sink = SinkClass::Style;
+    verify_plan(&plan).unwrap();
+}
+
+#[test]
+fn member_views_resolve_by_export_name_and_shape_across_local_ids() {
+    let interface = InterfaceId(2);
+    let mut plan = query_fixture();
+    let query = ContractQuery {
+        name: plan.interface.outputs[&VIEW].name.clone(),
+        parameters: vec![],
+        row_type: ROW,
+    };
+    let contract = |id| MinimumInterface {
+        inputs: Default::default(),
+        outputs: Default::default(),
+        verbs: Default::default(),
+        queries: [(ExportQueryId(id), query.clone())].into(),
+        allow_skip: false,
+    };
+    plan.interface.requires.insert(interface, contract(7));
+    let reader = verify_plan(&plan).unwrap();
+    let mut implementation = query_fixture();
+    implementation
+        .interface
+        .provides
+        .insert(interface, contract(3));
+    let resolve =
+        |p: &ExecutablePlan| reader.member_view(interface, ViewId(7), &verify_plan(p).unwrap());
+    assert_eq!(resolve(&implementation).unwrap(), Some(VIEW));
+    let output = implementation.interface.outputs.get_mut(&VIEW).unwrap();
+    output.name.current = "renamed".into();
+    assert_eq!(resolve(&implementation).unwrap(), None);
+    implementation
+        .interface
+        .outputs
+        .get_mut(&VIEW)
+        .unwrap()
+        .name
+        .former
+        .insert("view".into());
+    assert_eq!(resolve(&implementation).unwrap(), Some(VIEW));
+    implementation
+        .interface
+        .provides
+        .get_mut(&interface)
+        .unwrap()
+        .queries
+        .get_mut(&ExportQueryId(3))
+        .unwrap()
+        .parameters
+        .push(Parameter {
+            id: ParameterId(0),
+            ty: ROW,
+            source: ParameterSource::Caller,
+        });
+    assert!(resolve(&implementation).is_err());
+    implementation.interface.provides.clear();
+    assert!(resolve(&implementation).is_err());
+}
+
+#[test]
+fn member_verbs_reject_ambiguous_providers_and_weaker_caller_requirements() {
+    let interface = InterfaceId(2);
+    let verb = VerbId(8);
+    let name = ExportName {
+        current: "apply".into(),
+        former: Default::default(),
+    };
+    let declaration = ContractVerb {
+        name: name.clone(),
+        argument_row_type: ROW,
+        result: UNIT,
+        caller_requirements: Some(POLICY),
+    };
+    let contract = MinimumInterface {
+        inputs: Default::default(),
+        outputs: Default::default(),
+        queries: Default::default(),
+        verbs: [(verb, declaration.clone())].into(),
+        allow_skip: false,
+    };
+    let mut plan = fixture();
+    plan.interface.requires.insert(interface, contract.clone());
+    let reader = verify_plan(&plan).unwrap();
+    let mut implementation = fixture();
+    implementation
+        .interface
+        .provides
+        .insert(interface, contract);
+    let id = VerbId(3);
+    implementation
+        .handlers
+        .get_mut(&RECEIVE)
+        .unwrap()
+        .exported_verb = Some(id);
+    implementation.interface.verbs.insert(
+        id,
+        ExportVerb {
+            name,
+            handler: RECEIVE,
+            argument_row_type: ROW,
+            result: UNIT,
+            effects: Default::default(),
+            caller_requirements: Some(POLICY),
+            work: WorkCounts {
+                rows_returned: false,
+                changes_since_read: false,
+                relations_scanned: Default::default(),
+                reference_hops: 0,
+                other_spaces: 0,
+                first_result_round_trips: 0,
+            },
+        },
+    );
+    let resolve =
+        |p: &ExecutablePlan| reader.member_verb(interface, verb, &verify_plan(p).unwrap());
+    assert_eq!(resolve(&implementation).unwrap(), RECEIVE);
+    let mut ambiguous = implementation.clone();
+    ambiguous
+        .interface
+        .provides
+        .get_mut(&interface)
+        .unwrap()
+        .verbs
+        .insert(VerbId(4), declaration);
+    assert!(resolve(&ambiguous).is_err());
+    implementation
+        .interface
+        .provides
+        .get_mut(&interface)
+        .unwrap()
+        .verbs
+        .get_mut(&verb)
+        .unwrap()
+        .caller_requirements = None;
+    implementation
+        .interface
+        .verbs
+        .get_mut(&id)
+        .unwrap()
+        .caller_requirements = None;
+    assert!(resolve(&implementation).is_err());
+}

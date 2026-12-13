@@ -216,7 +216,8 @@ impl Scene {
 }
 
 type ReadView<'a> = dyn FnMut(ViewId, Option<&Window>) -> Result<Vec<OutputRow>, Refusal> + 'a;
-type ShowHole<'a> = dyn FnMut(&Hole, Target, &Datum) -> Result<Option<Datum>, Refusal> + 'a;
+type ShowHole<'a> =
+    dyn FnMut(TemplateId, HoleId, Target, &Datum) -> Result<Option<Datum>, Refusal> + 'a;
 
 pub(crate) fn scene(
     plan: &ExecutablePlan,
@@ -275,13 +276,24 @@ impl Builder<'_, '_, '_> {
         if !self.registrations.contains_key(&id) {
             let mut constants = PlanTable::new();
             collect_constants(self.plan, &definition.root, &mut constants);
-            self.targets.insert(id, hole_targets(&definition.root));
+            let targets = hole_targets(&definition.root);
+            let mut registered = definition.clone();
+            for (&hole, target) in &targets {
+                if target.style && definition.holes[&hole].sink == SinkClass::Attribute {
+                    registered
+                        .holes
+                        .get_mut(&hole)
+                        .ok_or(Refusal::Missing)?
+                        .sink = SinkClass::Style;
+                }
+            }
+            self.targets.insert(id, targets);
             self.registrations.insert(
                 id,
                 Registration {
                     plan: self.hash,
                     id,
-                    definition: definition.clone(),
+                    definition: registered,
                     constants,
                 },
             );
@@ -299,7 +311,7 @@ impl Builder<'_, '_, '_> {
             for (id, hole) in &definition.holes {
                 let native = targets.get(id).copied().unwrap_or_default();
                 if let Ok(value) = row.field(hole.field)
-                    && let Some(value) = (self.show_hole)(hole, native, value)?
+                    && let Some(value) = (self.show_hole)(node.template, *id, native, value)?
                 {
                     node.holes.insert(*id, value);
                 }
@@ -412,7 +424,7 @@ fn selector_arm(value: &Datum) -> Option<u32> {
 }
 
 mod targets;
-pub(crate) use targets::{Target, hole_targets};
+pub(crate) use targets::{Target, bound_text, hole_targets};
 
 fn collect_constants(
     plan: &ExecutablePlan,

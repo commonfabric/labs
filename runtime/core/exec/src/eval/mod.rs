@@ -407,12 +407,12 @@ impl<'a> Evaluator<'a> {
             let label = self
                 .policies
                 .and_then(|labels| labels.get(&policy))
-                .ok_or(Refusal::Refused)?;
+                .ok_or_else(|| cfc::Cause::Policy.refused())?;
             if !labels
                 .can_access_id(self.session.clearance(), label)
                 .map_err(|_| Refusal::Refused)?
             {
-                return Err(Refusal::Refused);
+                return Err(cfc::Cause::Policy.refused());
             }
         }
         self.check_arguments(definition.function, &args)?;

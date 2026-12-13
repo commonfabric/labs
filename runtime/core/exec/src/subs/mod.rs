@@ -418,6 +418,9 @@ impl<'a> Frame<'a> {
                 .labels
                 .can_access_id(display, label)
                 .map_err(|_| Refusal::Refused)?;
+        if !allowed {
+            cfc::Cause::Clearance.refused();
+        }
         Ok(allowed)
     }
 
@@ -446,7 +449,7 @@ impl<'a> Frame<'a> {
         let mut rows = Vec::new();
         let template = view.template.map(|id| {
             let template = &evaluator.plan().templates[&id];
-            (template, render::hole_targets(&template.root))
+            (id, template, render::hole_targets(&template.root))
         });
         for row in output
             .rows
@@ -467,19 +470,21 @@ impl<'a> Frame<'a> {
                     && cfc::readable(value, display, self.labels).map_err(|_| Refusal::Refused)?
                 {
                     let mut allowed = true;
-                    if let Some((template, targets)) = &template {
-                        for (hole_id, hole) in
+                    if let Some((template_id, template, targets)) = &template {
+                        for (hole_id, _) in
                             template.holes.iter().filter(|(_, hole)| hole.field.0 == id)
                         {
                             let target = targets.get(hole_id).copied().unwrap_or_default();
-                            allowed &= cfc::sink_allowed(
-                                target.sink(hole, value, evaluator, self.labels),
-                                target.native,
-                                value,
-                                evaluator.world,
-                                display,
-                                self.labels,
-                            )?;
+                            allowed &= target
+                                .display(
+                                    *template_id,
+                                    *hole_id,
+                                    value,
+                                    evaluator,
+                                    display,
+                                    self.labels,
+                                )?
+                                .is_some();
                         }
                     }
                     if allowed {
@@ -619,16 +624,17 @@ fn evaluate(
                 view,
             )
         },
-        &mut |hole, native, datum| {
+        &mut |template, id, target, datum| {
             let mut frame = frame.borrow_mut();
-            if cfc::sink_allowed(
-                native.sink(hole, datum, evaluator, frame.labels),
-                native.native,
+            if let Some(shown) = target.display(
+                template,
+                id,
                 datum,
-                evaluator.world,
+                evaluator,
                 &request.display,
                 frame.labels,
             )? {
+                let hole = &plan.templates[&template].holes[&id];
                 if let SinkClass::Trusted { policy } = hole.sink
                     && let Value::Text(text) = &*datum.value
                 {
@@ -637,7 +643,7 @@ fn evaluate(
                         datum.label.clone(),
                     )));
                 }
-                Ok(Some(datum.clone()))
+                Ok(Some(shown))
             } else if frame.releasing {
                 Err(Refusal::Refused)
             } else {

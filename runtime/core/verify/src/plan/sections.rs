@@ -33,7 +33,13 @@ impl Schema<'_> {
                     self.policy(policy)?;
                 }
             }
-            self.template_node(template, &template.root, view.row_type, &mut editors)?;
+            self.template_node(
+                template,
+                &template.root,
+                view.row_type,
+                &mut editors,
+                &mut PlanTable::new(),
+            )?;
         }
         editors.finish();
         Ok(editors)
@@ -337,6 +343,7 @@ impl Schema<'_> {
         node: &TemplateNode,
         row: TypeId,
         editors: &mut editors::Editors,
+        attributes_by_hole: &mut PlanTable<HoleId, bool>,
     ) -> Check {
         match node {
             TemplateNode::Element {
@@ -364,7 +371,33 @@ impl Schema<'_> {
                             self.value_constant(*value)?;
                         }
                         Attribute::Hole { hole } => {
-                            let hole = template.holes.get(hole).ok_or(UnknownHole(*hole))?;
+                            let id = *hole;
+                            let hole = template.holes.get(&id).ok_or(UnknownHole(id))?;
+                            // A generic attribute may encode a style declaration.
+                            // Its registration must have one unambiguous writer.
+                            if hole.sink == SinkClass::Attribute {
+                                let style = name.index_key().eq_ignore_ascii_case(b"style");
+                                require(
+                                    attributes_by_hole
+                                        .insert(id, style)
+                                        .is_none_or(|prior| prior == style),
+                                    InvalidTemplate,
+                                )?;
+                                if style {
+                                    let mut ty = hole.ty;
+                                    while let TypeDef::Optional { value } = self.ty(ty)? {
+                                        ty = *value;
+                                    }
+                                    require(
+                                        matches!(
+                                            self.ty(ty)?,
+                                            TypeDef::String | TypeDef::Enum { .. }
+                                        ),
+                                        InvalidTemplate,
+                                    )?;
+                                    continue;
+                                }
+                            }
                             require(
                                 attribute_sink(tag, name, &hole.sink, native),
                                 InvalidTemplate,
@@ -389,12 +422,12 @@ impl Schema<'_> {
                     }
                 }
                 for child in children {
-                    self.template_node(template, child, row, editors)?;
+                    self.template_node(template, child, row, editors, attributes_by_hole)?;
                 }
             }
             TemplateNode::Fragment { children } => {
                 for child in children {
-                    self.template_node(template, child, row, editors)?;
+                    self.template_node(template, child, row, editors, attributes_by_hole)?;
                 }
             }
             TemplateNode::Text { .. } => {}

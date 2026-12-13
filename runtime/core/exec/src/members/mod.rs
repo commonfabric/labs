@@ -18,6 +18,37 @@ pub struct Member {
     pub plan: PlanHash,
 }
 
+impl Member {
+    /// Resolves an admitted send against the host's current instance binding.
+    /// The host binds provider state and runs the returned handler under the
+    /// original acting session, including the provider's caller requirements.
+    pub fn resolve_send(
+        &self,
+        reader: &crate::VerifiedPlan,
+        provider: &crate::VerifiedPlan,
+        send: &crate::runtime::Staged,
+        labels: &mut LabelDictionary,
+    ) -> Result<(commonfabric_core_ir::plan::HandlerId, crate::Datum), Refusal> {
+        use crate::runtime::{Change, Destination};
+        let Change::SendMember(target, interface, verb, event) = &send.change else {
+            return Err(Refusal::InvalidInput);
+        };
+        if self.plan != provider.hash()
+            || !matches!(&*target.value, crate::Value::Reference(crate::Reference::Handle(id)) if *id == self.instance)
+            || send.destination != Destination::Member(*interface, *verb)
+        {
+            return Err(Refusal::Refused);
+        }
+        let handler = reader
+            .member_verb(*interface, *verb, provider)
+            .map_err(|_| Refusal::Refused)?;
+        let mut argument = event.clone();
+        let selection = crate::cfc::join(labels, &send.label, &target.label)?;
+        argument.label = crate::cfc::join(labels, &selection, &event.label)?;
+        Ok((handler, argument))
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod interface;
 #[cfg(not(target_arch = "wasm32"))]

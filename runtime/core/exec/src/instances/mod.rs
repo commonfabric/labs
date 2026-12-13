@@ -62,9 +62,7 @@ impl Shape {
                     .fields
                     .iter()
                     .filter(|(id, field)| match (&expected.name, &field.name) {
-                        (Some(want), Some(have)) => {
-                            have.current == want.current || have.former.contains(&want.current)
-                        }
+                        (Some(want), Some(have)) => have.accepts(want),
                         (None, None) => local == **id,
                         _ => false,
                     });
