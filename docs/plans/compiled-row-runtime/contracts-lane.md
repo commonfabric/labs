@@ -233,16 +233,18 @@ same time.
 
 - [ ] **Goal.** The identity library in Rust for ML-DSA-65 principals,
   delegations, chains, control statements, the session's principal, the
-  narrowing of a session that acts for another, a session's stated scope, and
-  revocation recorded in the issuer's home space (IDENT-1 to IDENT-23, apart
-  from IDENT-21).
+  narrowing of a session that acts for another, a session's stated scope,
+  revocation recorded in the issuer's home space, and a profile's session
+  that reads for its person (IDENT-1 to IDENT-24, apart from IDENT-21).
 - **Read first.** Identity and delegation. Server host: SERVER-13 to
   SERVER-15.
 - **Files owned.** `base/identity/` for the TypeScript library,
   `runtime/core/identity/` for the Rust library,
   `runtime/core/server/src/session/chain.rs`.
 - **Rules.** Every rule of this module has a row with no ruling. Each
-  site carries its marker (rule 7 of [the plan](README.md)).
+  site carries its marker (rule 7 of [the plan](README.md)). IDENT-24 is
+  behind the setting `reads_for`, which is off unless a deployment sets
+  it.
 - **Tests.** T-IDENT-2 to T-IDENT-8, T-IDENT-11, T-IDENT-12, T-IDENT-14.
   T-IDENT-1 with C.1, and T-IDENT-13 with C.0.
 
