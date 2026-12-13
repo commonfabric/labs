@@ -126,6 +126,7 @@ fn viewer(name: &str) -> Session {
 
 fn window_plan(count: i64, grouped: bool) -> ExecutablePlan {
     let mut plan = fixture();
+    plan.handlers.get_mut(&HANDLER).unwrap().bound = false;
     plan.templates.clear();
     plan.functions.truncate(2);
     let view = plan.views.get_mut(&VIEW).unwrap();

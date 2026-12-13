@@ -266,6 +266,7 @@ impl FixturePlan {
                 result,
                 state,
                 exported_verb: None,
+                bound: false,
                 effects,
             },
         );

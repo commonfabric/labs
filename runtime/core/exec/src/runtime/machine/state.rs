@@ -711,7 +711,7 @@ impl Machine<'_, '_, '_> {
         // Prior field labels bound the observation of atomic admission.
         for entry in &changes {
             if let Change::Set(key, field, _) = &entry.change
-                && let Some(previous) = previous_field_label(world, key, *field)
+                && let Some(previous) = previous_field_label(self.snapshot, key, *field)
             {
                 self.operand(previous)?;
             }
@@ -807,7 +807,7 @@ impl Machine<'_, '_, '_> {
         field: FieldId,
         replacement: &TimedLabel,
     ) -> Step<bool> {
-        let Some(previous) = previous_field_label(self.environment.world, key, field) else {
+        let Some(previous) = previous_field_label(self.snapshot, key, field) else {
             return Ok(true);
         };
         let previous = Self::resolve(self.labels, previous)?.integrity();

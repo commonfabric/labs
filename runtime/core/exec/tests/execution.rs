@@ -271,6 +271,28 @@ fn hole(batch: &commonfabric_core_exec::render::RenderBatch, expected: i64) -> u
 }
 
 #[test]
+fn session_admission_distinguishes_handler_ids_from_verb_ids() {
+    let mut plan = fixture();
+    let exported = HandlerId(3);
+    let internal = HandlerId(17);
+    let verb = VerbId(internal.0);
+    let mut export = plan.interface.verbs.remove(&VerbId(0)).unwrap();
+    export.handler = exported;
+    plan.interface.verbs.insert(verb, export);
+    plan.handlers.get_mut(&HANDLER).unwrap().exported_verb = None;
+    let mut def = plan.handlers[&HANDLER].clone();
+    def.bound = false;
+    plan.handlers.insert(internal, def.clone());
+    def.exported_verb = Some(verb);
+    plan.handlers.insert(exported, def);
+    let checked = verify_plan(&plan).unwrap();
+    assert!(checked.session_handler(HANDLER).is_some());
+    assert!(checked.session_handler(exported).is_some());
+    assert!(checked.session_handler(internal).is_none());
+    assert!(checked.session_handler(HandlerId(99)).is_none());
+}
+
+#[test]
 fn browser_predicts_commits_and_rolls_back_refused_events() {
     let plan = fixture();
     let hash = executable_hash(&plan).unwrap();
@@ -2251,6 +2273,7 @@ fn native_property_values_are_checked_in_rows_and_render_commands() {
         property: "value".into(),
     };
     let attributes = BTreeMap::from([("value".into(), Attribute::Hole { hole: HoleId(0) })]);
+    plan.handlers.get_mut(&HANDLER).unwrap().bound = false;
     template.root = TemplateNode::Fragment {
         children: vec![
             TemplateNode::Element {
@@ -2348,6 +2371,7 @@ fn mounted_references_route_both_field_and_verb_gestures() {
         second.ty = field(link);
         def.fields.insert(COUNT, second);
         plan.relations.insert(rel, def);
+        plan.handlers.get_mut(&HANDLER).unwrap().bound = false;
         let binding = scan_template(&mut plan, rel, ty);
         binding.prediction = Prediction::ConfirmedOnly;
         binding.target = if verb {
@@ -4878,6 +4902,7 @@ fn text_control(scope: Scope, tag: &str, shared: bool) -> (ExecutablePlan, Relat
     if shared {
         children.push(component("cf-select"));
     }
+    plan.handlers.get_mut(&HANDLER).unwrap().bound = false;
     template.root = TemplateNode::Fragment { children };
     (plan, relation, input)
 }

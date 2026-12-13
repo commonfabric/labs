@@ -338,7 +338,7 @@ impl Queue {
         let now = admission.now().map_err(|_| SaveError::Busy)?;
         let target = EventTarget {
             instance: hash.0,
-            verb: 0,
+            handler: 0,
             owning_row: None,
         };
         let Some(Admission::New(entry)) = admission.events.admit(actor, target, None, now, now)?
@@ -583,7 +583,7 @@ impl Queue {
             client_event_id: key,
             space: self.id.clone(),
             instance: rule.plan.to_vec(),
-            verb: rule.target.verb,
+            handler: rule.target.handler,
             created_at_ms: 0.0,
             owning_row: None,
             arguments: vec![],

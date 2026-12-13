@@ -2342,8 +2342,8 @@ export const Form = pattern((s:PatternState<Fields>,{utcDay})=>({
             id: vec![id],
             space: vec![7; 32],
             instance: hash.0.to_vec(),
-            verb: client::views::REFRESH,
-            target: None,
+            handler: client::views::REFRESH,
+            target: Some(client::Target::Refresh),
             causes: Default::default(),
             session_values: Default::default(),
             created_at: std::time::SystemTime::now()

@@ -151,7 +151,7 @@ pub struct Event {
     pub id: Vec<u8>,
     pub space: Vec<u8>,
     pub instance: Vec<u8>,
-    pub verb: VerbId,
+    pub handler: HandlerId,
     pub target: Option<Target>,
     pub causes: PlanTable<Id, AllocationCause>,
     pub session_values: PlanTable<(crate::RowKey, FieldId), Datum>,
@@ -834,12 +834,7 @@ impl BrowserCore {
             }
             (binding, None)
         };
-        let session_local = binding.prediction == Prediction::SessionLocal
-            || matches!(binding.target, EventBindingTarget::Handler { handler }
-                if verified.handlers[&handler].exported_verb.is_none())
-            || child_world
-                .as_ref()
-                .is_some_and(|world| slots::session_only(binding, world, &verified));
+        let session_local = binding.prediction == Prediction::SessionLocal;
         if !session_local && self.pending.len() >= MAX_PENDING {
             return Err(Refusal::Limit);
         }
@@ -921,22 +916,24 @@ impl BrowserCore {
         let mut session_fields = binding.session_reads.clone();
         let mut edits = vec![];
         let mut handler = None;
-        let mut verb = None;
         if let Target::Handler(id, captures) = &target {
             let def = &verified.executable().handlers[id];
             session_fields.extend(session_reads(verified.executable(), def, &policy));
-            verb = def.exported_verb;
             args.extend_from_slice(captures);
             evaluator
                 .check_arguments(def.function, &args)
                 .map_err(|_| Refusal::Refused)?;
             let effects = &def.effects;
-            let writes_session = writes_to(effects, |id| {
-                verified.executable().relations[id].scope == Scope::PerSession
-            });
+            let session_row = |id: &RelationId| verified.relations[id].scope == Scope::PerSession;
+            let writes_session = writes_to(effects, session_row)
+                || effects.writes_through_parameters.keys().any(|param| {
+                    def.state
+                        .get(param)
+                        .and_then(|input| world.inputs.get(input))
+                        .is_some_and(|(row, _)| session_row(&row.relation))
+                });
             if binding.prediction != Prediction::ConfirmedOnly
                 || !session_fields.is_empty()
-                || session_local
                 || writes_session
             {
                 let run = if session_local {
@@ -1007,8 +1004,8 @@ impl BrowserCore {
                 id: event_id,
                 space: request.space.clone(),
                 instance: request.instance.clone(),
-                verb: views::REFRESH,
-                target: None,
+                handler: views::REFRESH,
+                target: Some(Target::Refresh),
                 created_at: now_ms,
                 owning_row: None,
                 arguments: Default::default(),
@@ -1040,13 +1037,15 @@ impl BrowserCore {
                 &args,
                 &target,
             );
-            let routed = if matches!(binding.target, EventBindingTarget::Handler { .. }) {
-                if verb.is_none() {
-                    return Err(Refusal::Refused);
-                }
-                None
-            } else {
-                Some(target)
+            let (destination, routed) = match binding.target {
+                EventBindingTarget::Handler { handler } => (handler, None),
+                _ => (
+                    match &target {
+                        Target::Handler(id, _) => *id,
+                        _ => HandlerId(u32::MAX),
+                    },
+                    Some(target),
+                ),
             };
             self.pending.push(Pending {
                 id: event_id.clone(),
@@ -1079,7 +1078,7 @@ impl BrowserCore {
                 } else {
                     request.instance
                 },
-                verb: verb.unwrap_or(VerbId(u32::MAX)),
+                handler: destination,
                 target: routed,
                 created_at: now_ms,
                 owning_row: row.map(|r| *r.id.as_bytes()),

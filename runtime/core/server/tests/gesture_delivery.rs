@@ -8,9 +8,7 @@ mod support;
 use commonfabric_core_abi::event_arguments;
 use commonfabric_core_compiler::CompiledPlan;
 use commonfabric_core_exec::{Reference, Value};
-use commonfabric_core_ir::plan::{
-    Prediction, TemplateNode, decode_executable, encode_executable, executable_hash,
-};
+use commonfabric_core_ir::plan::decode_executable;
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_server::protocol::Outcome;
 use serde_json::json;
@@ -29,8 +27,20 @@ export const Counter = pattern((s: PatternState<State>) => {
 });
 "#;
 
-async fn check_counter(source: &str) {
-    let mut app = Harness::install(compile(source), &[1, 2]).await;
+async fn check_counter(source: &str, public: bool) {
+    let compiled = compile(source);
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    assert_eq!(plan.interface.verbs.len(), usize::from(public));
+    assert_eq!(
+        plan.handlers
+            .values()
+            .next()
+            .unwrap()
+            .exported_verb
+            .is_some(),
+        public
+    );
+    let mut app = Harness::install(compiled, &[1, 2]).await;
     assert_eq!(app.view(0).one("button").attributes["type"], "button");
     assert_eq!(app.view(0).one("span").text, "0");
     let result = app.fire(0, click("Bump")).await;
@@ -51,6 +61,7 @@ async fn check_counter(source: &str) {
         "{:?}",
         result.outcome
     );
+    assert_eq!(result.submission.predicted.one("span").text, "1");
     assert_eq!(result.broadcasts, 1);
     assert_eq!(live, ["1", "1"]);
     assert_eq!(reloaded, "1");
@@ -58,14 +69,147 @@ async fn check_counter(source: &str) {
 
 #[tokio::test]
 async fn exported_click_commits_broadcasts_and_survives_reload() {
-    check_counter(COUNTER).await;
+    check_counter(COUNTER, true).await;
 }
 
 #[tokio::test]
-#[ignore = "P0 Item #1: UI-only non-returned handler writing PerSpace currently drops server event"]
 async fn ui_only_shared_click_reaches_server() {
     let (before, after) = COUNTER.split_once("return { bump,").unwrap();
-    check_counter(&format!("{before}return {{{after}")).await;
+    check_counter(&format!("{before}return {{{after}"), false).await;
+}
+
+#[tokio::test]
+async fn shared_prediction_updates_the_active_conditional_arm() {
+    let source = COUNTER
+        .replace("return { bump,", "return {")
+        .replace(
+            "count: PerSpace",
+            "show: PerSpace<Default<boolean, true>>; count: PerSpace",
+        )
+        .replace(
+            "<span>{s.count}</span>",
+            "{s.show && <span>{s.count}</span>}",
+        );
+    check_counter(&source, false).await;
+}
+
+#[tokio::test]
+async fn largest_handler_id_still_invokes_a_void_handler() {
+    use commonfabric_core_compiler::*;
+    let source = COUNTER.replace("return { bump,", "return {");
+    let mut lock = compile(&source).updated_lock;
+    *lock.handlers.active.values_mut().next().unwrap() = u32::MAX;
+    let CompileResponse::Analyzed {
+        executable: Some(plan),
+        ..
+    } = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source)].into(),
+        lock: Some(lock),
+        lock_mode: LockMode::Check,
+        limits: Default::default(),
+    })
+    else {
+        panic!("expected a compiled counter")
+    };
+    let mut app = Harness::install(*plan, &[1, 2]).await;
+    let result = app.fire(0, click("Bump")).await;
+    assert_eq!(result.submission.event.unwrap().handler, u32::MAX);
+    assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(1).one("span").text, "1");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn ui_only_preference_follows_the_principal_across_tabs_and_reload() {
+    let source = COUNTER
+        .replace("PerSpace", "PerUser")
+        .replace("return { bump,", "return {");
+    let mut app = Harness::install(compile(&source), &[1, 2, 1]).await;
+    let result = app.fire(0, click("Bump")).await;
+    assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(result.submission.predicted.one("span").text, "1");
+    for i in [0, 2] {
+        assert_eq!(app.view(i).one("span").text, "1");
+    }
+    assert_eq!(app.view(1).one("span").text, "0");
+    app.reload(0).await;
+    assert_eq!(app.view(0).one("span").text, "1");
+    app.reload(1).await;
+    assert_eq!(app.view(1).one("span").text, "0");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_refuses_response_send_only_and_repair_handlers_like_unknown_targets() {
+    use commonfabric_core_ir::plan::*;
+
+    let mut compiled = compile(&COUNTER.replace("return { bump,", "return {"));
+    let mut plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let (&bound, definition) = plan.handlers.iter().next().unwrap();
+    let mut private = definition.clone();
+    private.bound = false;
+    let [receiver, sent, repair, sender, unknown] =
+        [1, 2, 3, 4, 5].map(|i| HandlerId(bound.0.wrapping_add(i)));
+    // Each forbidden target would increment the same counter with the same arguments.
+    for id in [receiver, sent, repair] {
+        plan.handlers.insert(id, private.clone());
+    }
+    let request = plan
+        .functions
+        .iter()
+        .position(|f| f.kind == FunctionKind::Pure)
+        .unwrap();
+    plan.effects.insert(
+        EffectId(0),
+        EffectDef {
+            sink: "notify".into(),
+            request: FunctionId(request as u32),
+            response: private.argument_row_type,
+            repeatable: false,
+            receiver,
+            request_label: LabelExpr::Dynamic,
+        },
+    );
+    let mut send = plan.functions[private.function.0 as usize].clone();
+    send.body.instructions.push(Instruction {
+        result: None,
+        operation: Operation::Send {
+            handler: sent,
+            event: ValueId(0),
+        },
+    });
+    send.effects
+        .sends
+        .insert(EventTarget::Handler { handler: sent });
+    private.function = FunctionId(plan.functions.len() as u32);
+    private.effects = send.effects.clone();
+    plan.functions.push(send);
+    plan.handlers.insert(sender, private);
+    compiled.plan_hash = executable_hash(&plan).unwrap().0;
+    compiled.plan_bytes = encode_executable(&plan).unwrap();
+    let mut app = Harness::install(compiled, &[1, 2]).await;
+    for target in [unknown, receiver, sent, repair] {
+        let mut submission = app.submit(0, click("Bump"));
+        let event = submission.event.as_mut().unwrap();
+        assert_eq!(event.handler, bound.0);
+        event.handler = target.0;
+        let result = app.settle(submission).await;
+        assert_eq!(
+            result.outcome,
+            Some(Outcome::Refused {
+                reason: "Refused".encode_utf16().collect()
+            })
+        );
+        assert_eq!(result.broadcasts, 0);
+        for i in 0..2 {
+            assert_eq!(app.view(i).one("span").text, "0");
+        }
+    }
+    let result = app.fire(0, click("Bump")).await;
+    assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(1).one("span").text, "1");
+    app.shutdown().await;
 }
 
 const EDITOR: &str = r#"
@@ -86,7 +230,7 @@ const publish = handler<{ detail: { value: string } }, State>(({ detail }, s, { 
 });
 export const Editor = pattern((s: PatternState<State>) => {
   const save = publish(s);
-  return { save, [UI]: <div>
+  return { [UI]: <div>
     <cf-input value={s.draft} oncf-input={edit(s)} oncf-submit={save} />
     <p>{s.published}</p>
   </div> };
@@ -120,39 +264,43 @@ async fn mixed_write_clears_committed_draft_and_preserves_refused_draft() {
 }
 
 #[tokio::test]
+async fn mixed_write_finalizes_a_captured_draft_even_when_the_handler_only_writes_it() {
+    let source = EDITOR.replace(
+        "detail.value === \"\" ? s.draft : detail.value",
+        "detail.value",
+    );
+    let mut app = Harness::install(compile(&source), &[1, 2]).await;
+    app.fire(0, edit("draft")).await;
+    let result = app.fire(0, publish("sent")).await;
+    assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("cf-input").value, "");
+    assert_eq!(app.view(1).one("p").text, "sent");
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn predicted_publication_rolls_back_to_the_losing_draft() {
-    // The compiler emits ConfirmedOnly. Exercise the browser's optional
-    // prediction mask on the same executable, verified again at installation.
-    let mut compiled = compile(EDITOR);
-    let mut plan = decode_executable(&compiled.plan_bytes).unwrap();
-    for t in plan.templates.values_mut() {
-        if let TemplateNode::Element { children, .. } = &mut t.root {
-            for child in children {
-                if let TemplateNode::Component { events, .. } = child
-                    && let Some(event) = events.get_mut(&"cf-submit".into())
-                {
-                    event.prediction = Prediction::Predict {
-                        holes: t.holes.keys().copied().collect(),
-                    };
-                }
-            }
-        }
-    }
-    compiled.plan_hash = executable_hash(&plan).unwrap().0;
-    compiled.plan_bytes = encode_executable(&plan).unwrap();
-    check_publication(compiled, true).await;
+    // Both clients can predict the first publication from their local image.
+    // Only the first submission to reach the server can claim it.
+    let source = EDITOR.replace(
+        r#"s, { issuer }) => {
+  if (s.owner === undefined) s.owner = issuer;
+  if (s.owner !== issuer) throw new Error("Only the owner can publish");"#,
+        r#"s) => {
+  if (s.published !== "") throw new Error("Already published");"#,
+    );
+    check_publication(compile(&source), true).await;
 }
 
 async fn check_publication(compiled: CompiledPlan, predict: bool) {
     let mut app = Harness::install(compiled, &[1, 2]).await;
-    app.fire(0, edit("editing")).await;
+    app.fire(0, edit("first")).await;
     app.fire(1, edit("second")).await;
-    assert_eq!(app.view(0).one("cf-input").value, "editing");
+    assert_eq!(app.view(0).one("cf-input").value, "first");
     assert_eq!(app.view(1).one("cf-input").value, "second");
 
-    // Both clients submit before ownership is decided. The first commit
-    // makes the second pending write unauthorized at its durable prefix.
-    let second = app.submit(1, publish("second"));
+    // Keep the second request in flight while the first commits.
+    let second = app.submit(1, publish(""));
     assert!(second.event.is_some());
     assert_eq!(
         second.predicted.one("cf-input").value,
@@ -162,7 +310,7 @@ async fn check_publication(compiled: CompiledPlan, predict: bool) {
         second.predicted.one("p").text,
         if predict { "second" } else { "" }
     );
-    let first = app.fire(0, publish("first")).await;
+    let first = app.fire(0, publish("")).await;
     assert!(
         matches!(first.outcome, Some(Outcome::Committed { .. })),
         "{:?}",
@@ -197,7 +345,7 @@ const increment = handler<void, State>((_, s, { issuer }) => {
 });
 export const Owned = pattern((s: PatternState<State>) => {
   const bump = increment(s);
-  return { bump, [UI]: <div>
+  return { [UI]: <div>
     <span>{s.count}</span>
     <button onClick={bump}>Bump</button>
   </div> };
@@ -246,7 +394,7 @@ const increment = handler<{ item: Item }, State>(({ item }, s) => {
 export const List = pattern((s: PatternState<State>) => {
   const insert = add(s);
   const bump = increment(s);
-  return { insert, bump, [UI]: <div>
+  return { insert, [UI]: <div>
     <button onClick={() => insert({ name: "A" })}>Add A</button>
     <button onClick={() => insert({ name: "B" })}>Add B</button>
     {s.items.map(item => <article>

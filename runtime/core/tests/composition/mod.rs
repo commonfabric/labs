@@ -533,6 +533,7 @@ fn handler_plan() -> ExecutablePlan {
             result: TypeId(3),
             state: [(ParameterId(1), InputId(2))].into(),
             exported_verb: None,
+            bound: false,
             effects,
         },
     );

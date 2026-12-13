@@ -492,6 +492,7 @@ fn generated_plan(seed: u32) -> Plan {
             result: TypeId(0),
             state: PlanTable::from([(ParameterId(1), InputId(1))]),
             exported_verb: Some(VerbId(0)),
+            bound: true,
             effects: effects.clone(),
         },
     );

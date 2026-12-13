@@ -15,6 +15,8 @@ pub struct AllocationCause {
 /// A destination resolved by a verified binding at the mounted row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
+    /// Updates ephemeral view parameters without invoking a handler.
+    Refresh,
     Handler(HandlerId, Vec<Datum>),
     Verb(Id),
     Field(RowKey, FieldId),

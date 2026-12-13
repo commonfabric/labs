@@ -41,7 +41,7 @@ fn create(db: &mut Db, links: i64, m: &mut Sample) -> [Id; 2] {
             PrincipalId([1; 32]),
             EventTarget {
                 instance: [1; 32],
-                verb: 0,
+                handler: 0,
                 owning_row: None,
             },
             None,

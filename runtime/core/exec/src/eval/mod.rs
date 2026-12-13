@@ -101,6 +101,9 @@ pub struct Evaluator<'a> {
     pub identity: &'a SpaceIdentity,
     #[cfg(not(target_arch = "wasm32"))]
     pub allocations: Option<&'a EventAllocations>,
+    /// Authenticated CLIENT-53 inputs for this event only.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub session_inputs: Option<&'a BTreeMap<(RowKey, FieldId), Datum>>,
     /// Optional measurements for trusted execution and replay.
     pub derivations: Option<&'a DerivationCounters>,
     pub audit: Option<&'a Audit<'a>>,
@@ -148,6 +151,8 @@ impl<'a> Evaluator<'a> {
             policies: Some(&world.policies),
             #[cfg(not(target_arch = "wasm32"))]
             allocations: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            session_inputs: None,
             writer_authority,
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
             reader: None,
@@ -426,6 +431,23 @@ impl<'a> Evaluator<'a> {
         }
         self.check_arguments(definition.function, &args)?;
         let mut world = self.world.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(inputs) = self.session_inputs {
+            for ((key, field), value) in inputs {
+                if !self.in_scope(key)
+                    || self.plan.relations[&key.relation].scope != Scope::PerSession
+                {
+                    return Err(Refusal::InvalidInput);
+                }
+                require_available(value, labels)?;
+                world
+                    .rows
+                    .get_mut(key)
+                    .ok_or(Refusal::Missing)?
+                    .fields
+                    .insert(*field, value.clone());
+            }
+        }
         self.session.context(&mut world, labels);
         self.bind_viewer(&mut world, labels);
         execute(
@@ -599,7 +621,13 @@ impl<'a> Evaluator<'a> {
                 data.existence.clone(),
             ));
         }
-        let mut value = data.fields.get(field).cloned().unwrap_or_else(|| {
+        let value = data.fields.get(field);
+        #[cfg(not(target_arch = "wasm32"))]
+        let value = self
+            .session_inputs
+            .and_then(|inputs| inputs.get(&(row.clone(), *field)))
+            .or(value);
+        let mut value = value.cloned().unwrap_or_else(|| {
             Datum::new(
                 Value::Undefined,
                 self.world.field_labels[&(row.relation, *field)].clone(),

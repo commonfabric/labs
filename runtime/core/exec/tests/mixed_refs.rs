@@ -1252,7 +1252,7 @@ mod durable {
                 PrincipalId([9; 32]),
                 EventTarget {
                     instance: *destination.as_bytes(),
-                    verb: 1,
+                    handler: 1,
                     owning_row: None,
                 },
                 None,

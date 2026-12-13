@@ -159,6 +159,9 @@ impl<'a> Frame<'a> {
 struct Machine<'p, 'e, 'k> {
     plan: &'p ExecutablePlan,
     environment: &'e Evaluator<'e>,
+    // Supplied session inputs carry the actor's evidence for reads. They
+    // are not prior committed values that a draft clear must preserve.
+    snapshot: &'e super::World,
     labels: &'k mut LabelDictionary,
     fuel: Fuel,
     fuel_label: Option<TimedLabel>,
@@ -197,6 +200,8 @@ pub(crate) fn execute(
 ) -> Result<(Run, Option<FunctionId>), crate::Refusal> {
     let environment = Evaluator {
         world,
+        #[cfg(not(target_arch = "wasm32"))]
+        session_inputs: None,
         ..*evaluator
     };
     let handler = match origin {
@@ -214,6 +219,7 @@ pub(crate) fn execute(
     let mut vm = Machine {
         plan: evaluator.plan(),
         environment: &environment,
+        snapshot: evaluator.world,
         labels,
         fuel: Fuel::new(budget),
         fuel_label: None,

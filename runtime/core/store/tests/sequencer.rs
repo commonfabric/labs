@@ -1945,7 +1945,7 @@ fn source_events_replay_the_original_files_and_roll_back_with_the_log() {
         let mut queue = EventAdmission::open(store, Default::default(), 0, |_| Ok(())).unwrap();
         let target = EventTarget {
             instance: hash.0,
-            verb: 0,
+            handler: 0,
             owning_row: None,
         };
         let Admission::New(entry) = queue

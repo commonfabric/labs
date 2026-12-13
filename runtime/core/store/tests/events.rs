@@ -17,7 +17,7 @@ use rusqlite::{Connection, params};
 const PRINCIPAL: PrincipalId = PrincipalId([1; 32]);
 const TARGET: EventTarget = EventTarget {
     instance: [2; 32],
-    verb: 3,
+    handler: 3,
     owning_row: None,
 };
 
@@ -166,7 +166,13 @@ fn t_data_2_retries_match_only_the_same_principal_and_full_target() {
                 ..TARGET
             },
         ),
-        (PRINCIPAL, EventTarget { verb: 6, ..TARGET }),
+        (
+            PRINCIPAL,
+            EventTarget {
+                handler: 6,
+                ..TARGET
+            },
+        ),
         (
             PRINCIPAL,
             EventTarget {
@@ -778,7 +784,7 @@ fn malformed_bound_and_event_fields_report_the_failed_decode() {
         ),
         (
             "INSERT INTO events VALUES (1, zeroblob(32), zeroblob(33), NULL, NULL, NULL)",
-            "The target verb must contain four bytes at byte 33",
+            "The target handler must contain four bytes at byte 33",
         ),
         (
             "INSERT INTO events VALUES (1, zeroblob(32), zeroblob(37), NULL, NULL, NULL)",
@@ -810,7 +816,7 @@ fn malformed_bound_and_event_fields_report_the_failed_decode() {
         .execute("DELETE FROM meta WHERE k = 'ingress_bound'", [])
         .unwrap();
     let mut events = open_with_memory_journal(store, 4, 0).unwrap();
-    let target = [&TARGET.instance[..], &TARGET.verb.to_le_bytes()].concat();
+    let target = [&TARGET.instance[..], &TARGET.handler.to_le_bytes()].concat();
     inspect
         .execute(
             "INSERT INTO events VALUES (1, ?1, ?2, x'01', 1, 'outcome')",

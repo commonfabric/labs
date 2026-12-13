@@ -24,7 +24,7 @@ const CRASH_READY: &str = "At event admission crash point";
 const PRINCIPAL: PrincipalId = PrincipalId([1; 32]);
 const TARGET: EventTarget = EventTarget {
     instance: [2; 32],
-    verb: 3,
+    handler: 3,
     owning_row: None,
 };
 

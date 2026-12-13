@@ -90,6 +90,7 @@ fn parent() -> ExecutablePlan {
     );
     let root = plan.templates.get_mut(&TemplateId(0)).unwrap();
     root.holes.clear();
+    plan.handlers.get_mut(&HANDLER).unwrap().bound = false;
     root.root = TemplateNode::List {
         view: VIEW,
         item,
@@ -664,6 +665,7 @@ fn confirmed_child_gestures_address_the_library_and_settle_on_the_parent_subscri
     );
     let root = parent.templates.get_mut(&TemplateId(0)).unwrap();
     root.holes.clear();
+    parent.handlers.get_mut(&HANDLER).unwrap().bound = false;
     root.root = TemplateNode::Application {
         sub_plan,
         bindings: Default::default(),
@@ -690,7 +692,7 @@ fn confirmed_child_gestures_address_the_library_and_settle_on_the_parent_subscri
     assert_eq!(event.subscription, 1);
     assert_eq!(event.space, vec![1]);
     assert_eq!(event.instance, hash.0);
-    assert_eq!(event.verb, VerbId(0));
+    assert_eq!(event.handler, HANDLER);
     assert_eq!(*event.arguments[&KEY.0].value, Value::Int(7));
     assert!(event.target.is_none());
     core.frame(settled(2, event.id.clone(), Outcome::Busy))
@@ -855,6 +857,7 @@ fn member_send_resolves_the_bound_provider_export_across_distinct_verb_ids() {
     let mut f = plan.functions[1].clone();
     let mut h = plan.handlers[&HANDLER].clone();
     h.exported_verb = None;
+    h.bound = false;
     h.function = FunctionId(plan.functions.len() as u32);
     h.state.insert(ParameterId(1), INPUT);
     f.signature = plan_type(

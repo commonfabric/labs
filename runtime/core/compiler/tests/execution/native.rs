@@ -2418,7 +2418,7 @@ fn clicking_the_first_reversed_item_toggles_only_the_last_occurrence() {
         payload: Default::default(),
     };
     let event = core.submit(gesture, 2.).unwrap().event.unwrap();
-    let handler = app.plan.interface.verbs[&event.verb].handler;
+    let handler = event.handler;
     // The browser and evaluator have separate label dictionaries.
     let item = (*event.arguments[&0].value).clone();
     assert_eq!(item, reference(&keys[2]));

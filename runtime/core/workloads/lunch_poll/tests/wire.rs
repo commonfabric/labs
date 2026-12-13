@@ -181,7 +181,7 @@ impl Bindings for FixtureBindings {
         Box::new(move |_, message| {
             let (_, action, named): (i64, Action, Option<Viewer>) =
                 serde_json::from_slice(&message.arguments).ok()?;
-            if message.instance != hash || message.verb != verb(&action) {
+            if message.instance != hash || message.handler != handler(&action) {
                 return None;
             }
             Some(EventInput {
@@ -645,7 +645,7 @@ impl LunchPollSubject for Subject {
                     client_event_id: id,
                     space: SPACE.to_vec(),
                     instance: service.hash.0.to_vec(),
-                    verb: verb(&request.action),
+                    handler: handler(&request.action),
                     created_at_ms: SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .unwrap()

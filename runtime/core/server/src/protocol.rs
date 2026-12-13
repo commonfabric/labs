@@ -76,7 +76,7 @@ pub struct EventMessage {
     pub client_event_id: Identifier,
     pub space: Identifier,
     pub instance: Identifier,
-    pub verb: u32,
+    pub handler: u32,
     pub created_at_ms: f64,
     pub owning_row: Option<Vec<u8>>,
     pub arguments: Vec<u8>,
@@ -227,7 +227,7 @@ impl ClientMessage {
                 w.identifier(&m.client_event_id)?;
                 w.identifier(&m.space)?;
                 w.identifier(&m.instance)?;
-                w.u32(m.verb)?;
+                w.u32(m.handler)?;
                 w.u64(event_time(m.created_at_ms)?.to_bits())?;
                 w.optional(m.owning_row.as_deref(), Writer::blob)?;
                 w.blob(&m.arguments)?;
@@ -369,7 +369,7 @@ fn read_client(r: &mut Reader<'_>, tag: u8) -> Result<ClientMessage> {
                 client_event_id: r.identifier()?,
                 space: r.identifier()?,
                 instance: r.identifier()?,
-                verb: r.u32()?,
+                handler: r.u32()?,
                 created_at_ms: event_time(f64::from_bits(r.u64()?))?,
                 owning_row: r.optional(Reader::blob)?,
                 arguments: r.blob()?,

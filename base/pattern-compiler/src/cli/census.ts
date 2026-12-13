@@ -539,6 +539,7 @@ async function execute(
     effects,
     state: new Map(),
     exportedVerb: undefined,
+    bound: false,
   });
   const bytes =
     encodeExecutablePlan({ ...plan, types, functions, handlers }).bytes;

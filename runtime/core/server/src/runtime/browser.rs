@@ -113,7 +113,7 @@ impl Deadline {
             plan: hash.0,
             target: EventTarget {
                 instance: hash.0,
-                verb: self.rule.0,
+                handler: self.rule.0,
                 owning_row: None,
             },
             budget: rule.budget.clone(),

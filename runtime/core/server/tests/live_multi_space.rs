@@ -467,6 +467,7 @@ fn private_library() -> commonfabric_core_ir::plan::ExecutablePlan {
     let verb = child.interface.verbs.get_mut(&VerbId(0)).unwrap();
     verb.effects = handler.effects.clone();
 
+    child.handlers.get_mut(&HANDLER).unwrap().bound = false;
     child.templates.clear();
     child.views.get_mut(&VIEW).unwrap().template = None;
     child

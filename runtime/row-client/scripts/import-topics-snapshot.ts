@@ -160,7 +160,7 @@ async function seed(origin: string, dir: string, topics: SnapshotTopic[]) {
     await Deno.readFile(resolve(dir, "topics.plan")),
   );
   const verbs = new Map(
-    [...plan.interface.verbs].map(([id, v]) => [v.name.current, id]),
+    [...plan.interface.verbs.values()].map((v) => [v.name.current, v.handler]),
   );
   const metadata = await (await fetch(origin + "/api/bootstrap")).json();
   const headers = { Origin: origin };
@@ -187,8 +187,8 @@ async function seed(origin: string, dir: string, topics: SnapshotTopic[]) {
     if (!proof.ok) throw new Error("Development signer refused the challenge");
     socket.send((await proof.json()).proof);
     const submit = async (name: Verb, rows: Field[][]) => {
-      const verb = verbs.get(name);
-      if (verb === undefined) throw new Error(`Missing verb ${name}`);
+      const handler = verbs.get(name);
+      if (handler === undefined) throw new Error(`Missing verb ${name}`);
       const ids: Bytes[] = [];
       for (let i = 0; i < rows.length;) {
         let end = i;
@@ -212,7 +212,7 @@ async function seed(origin: string, dir: string, topics: SnapshotTopic[]) {
         const message = encodeMessage({
           kind: "event",
           clientEventId,
-          verb,
+          handler,
           instance: metadata.instances[0].instanceId,
           space: metadata.spaceId,
           createdAtMs: Date.now(),

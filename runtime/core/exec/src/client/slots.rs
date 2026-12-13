@@ -73,32 +73,6 @@ pub(super) struct EventSource {
     pub binding: EventBinding,
 }
 
-/// Keeps predicted handlers local when every write belongs to the session.
-pub(super) fn session_only(binding: &EventBinding, world: &World, plan: &ExecutablePlan) -> bool {
-    let EventBindingTarget::Handler { handler } = binding.target else {
-        return false;
-    };
-    if !matches!(binding.prediction, Prediction::Predict { .. }) {
-        return false;
-    }
-    let handler = &plan.handlers[&handler];
-    let effects = &handler.effects;
-    let session = |id: &RelationId| plan.relations[id].scope == Scope::PerSession;
-    (!effects.creates.is_empty()
-        || !effects.removes.is_empty()
-        || !effects.writes.is_empty()
-        || !effects.writes_through_parameters.is_empty())
-        && effects.sends.is_empty()
-        && !super::writes_to(effects, |id| !session(id))
-        && effects.writes_through_parameters.keys().all(|param| {
-            handler
-                .state
-                .get(param)
-                .and_then(|id| world.inputs.get(id))
-                .is_some_and(|(key, _)| session(&key.relation))
-        })
-}
-
 /// Child singleton rows are synthesized per mount. Retain only the bound
 /// private slots after a commit, leaving captured rows to server deltas.
 pub(super) fn bound_user_edit(

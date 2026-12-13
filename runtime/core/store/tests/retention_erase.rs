@@ -554,7 +554,7 @@ fn a_retry_at_the_inclusive_window_keeps_its_outcome_and_history() {
     };
     let target = EventTarget {
         instance: [3; 32],
-        verb: u32::from_le_bytes([3; 4]),
+        handler: u32::from_le_bytes([3; 4]),
         owning_row: None,
     };
     let retry = |admission: &mut EventAdmission<'_>, n: u64, created, now| {
@@ -611,7 +611,7 @@ fn admission_pins_a_future_dated_retry_across_restart_and_log_only_trim() {
     };
     let target = EventTarget {
         instance: [3; 32],
-        verb: 1,
+        handler: 1,
         owning_row: None,
     };
     let mut admission = EventAdmission::open(store, config, 0, |_| Ok(())).unwrap();

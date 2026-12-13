@@ -53,7 +53,7 @@ fn vectors() -> Vec<RowMessage> {
             client_event_id: hex("00d8"),
             space: hex("0100"),
             instance: hex("0080"),
-            verb: 3,
+            handler: 3,
             created_at_ms: 12.5,
             owning_row: Some(bytes.clone()),
             arguments: bytes.clone(),

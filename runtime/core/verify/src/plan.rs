@@ -178,6 +178,7 @@ rejections! {
     InvalidLabelParameter(ParameterId),
     InvalidBinding,
     InvalidEventBinding,
+    InvalidBoundHandler(HandlerId),
     EventLookups,
     EventSessionReads,
     EventPrediction,
@@ -302,6 +303,14 @@ impl<'a> VerifiedPlan<'a> {
     /// Returns the checked executable sections.
     pub fn executable(&self) -> &'a ExecutablePlan {
         self.plan
+    }
+
+    /// Resolves the handlers a session may submit to (CORE-108).
+    pub fn session_handler(&self, id: HandlerId) -> Option<&'a HandlerDef> {
+        self.plan
+            .handlers
+            .get(&id)
+            .filter(|h| h.bound || h.exported_verb.is_some())
     }
 
     /// Returns the hash of the canonical executable sections.

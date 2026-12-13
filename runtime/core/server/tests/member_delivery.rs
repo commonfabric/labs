@@ -44,7 +44,7 @@ async fn call(socket: &mut Socket, hash: PlanHash, id: u8) -> Outcome {
         id: vec![id],
         space: vec![1; 32],
         instance: hash.0.to_vec(),
-        verb: VerbId(0),
+        handler: HandlerId(0),
         target: None,
         causes: Default::default(),
         session_values: Default::default(),

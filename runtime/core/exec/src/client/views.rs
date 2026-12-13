@@ -45,8 +45,9 @@ pub fn window_id(plan: &ExecutablePlan, window: &Window) -> Result<u32, Refusal>
 }
 pub type Frames = PlanTable<u32, Changes>;
 
-/// An invocation reserved for refreshing ephemeral view parameters.
-pub const REFRESH: VerbId = VerbId(u32::MAX);
+/// With an absent argument record this marks an ephemeral view refresh.
+/// A handler with this ID always has an argument record, even for void.
+pub const REFRESH: HandlerId = HandlerId(u32::MAX);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {

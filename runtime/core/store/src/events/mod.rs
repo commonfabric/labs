@@ -37,7 +37,7 @@ pub struct PrincipalId(pub [u8; 32]);
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct EventTarget {
     pub instance: [u8; 32],
-    pub verb: u32,
+    pub handler: u32,
     pub owning_row: Option<[u8; 32]>,
 }
 

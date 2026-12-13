@@ -83,6 +83,10 @@ async function engines(
     await installBundle([...result.children.values(), result]);
     bytes = encodeExecutablePlan({
       ...result.plan,
+      handlers: new Map([...result.plan.handlers].map(([id, handler]) => [
+        id,
+        { ...handler, bound: false },
+      ])),
       templates: new Map(),
       subPlans: new Map(),
       views: new Map(

@@ -193,6 +193,7 @@ pub(crate) fn insert(b: &mut PlanBuilder, id: u32, verb: &str) {
             result,
             state: Default::default(),
             exported_verb: Some(VerbId(id)),
+            bound: false,
             effects: effects.clone(),
         },
     );

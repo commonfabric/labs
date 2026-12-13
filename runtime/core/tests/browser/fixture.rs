@@ -249,6 +249,7 @@ pub fn fixture() -> ExecutablePlan {
                 result: UNIT,
                 state: BTreeMap::new(),
                 exported_verb: Some(VerbId(0)),
+                bound: true,
                 effects: creates.clone(),
             },
         )]

@@ -799,7 +799,7 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     blob_out(&mut output, &event.id)?;
     blob_out(&mut output, &event.space)?;
     blob_out(&mut output, &event.instance)?;
-    output.u32(event.verb.0)?;
+    output.u32(event.handler.0)?;
     output.u64(event.created_at.to_bits())?;
     output.byte(u8::from(event.owning_row.is_some()))?;
     if let Some(row) = event.owning_row {
@@ -812,11 +812,12 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
         }
     }
     let mut args = Writer::payload();
+    use commonfabric_core_exec::client::Target;
     if let Some(target) = &event.target {
-        use commonfabric_core_exec::client::Target;
-        args.u32(u32::MAX)?;
         match target {
+            Target::Refresh => {}
             Target::Handler(id, captures) => {
+                args.u32(u32::MAX)?;
                 args.byte(0)?;
                 args.u32(id.0)?;
                 count(&mut args, captures.len())?;
@@ -825,17 +826,21 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
                 }
             }
             Target::Verb(id) => {
+                args.u32(u32::MAX)?;
                 args.byte(1)?;
                 args.bytes(id.as_bytes())?;
             }
             Target::Field(row, field) => {
+                args.u32(u32::MAX)?;
                 args.byte(2)?;
                 row_target(&mut args, row, &event.causes)?;
                 args.u32(field.0)?;
             }
         }
     }
-    output_record(&mut args, &event.arguments, &event.causes)?;
+    if !matches!(event.target, Some(Target::Refresh)) {
+        output_record(&mut args, &event.arguments, &event.causes)?;
+    }
     blob_out(&mut output, &args.finish())?;
     let mut session = Writer::payload();
     if !event.session_values.is_empty() {
@@ -1247,7 +1252,7 @@ mod tests {
             id: vec![0xaa],
             space: vec![0xbb],
             instance: vec![0xcc],
-            verb: VerbId(9),
+            handler: HandlerId(9),
             target: None,
             causes: Default::default(),
             session_values: Default::default(),
@@ -1290,7 +1295,7 @@ mod tests {
             id: vec![0x33],
             space: vec![1],
             instance: vec![2],
-            verb: VerbId(3),
+            handler: HandlerId(3),
             target: None,
             causes: [(id, cause)].into(),
             session_values: Default::default(),

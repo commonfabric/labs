@@ -332,6 +332,7 @@ impl<'a> Lower<'a, '_> {
                 state,
                 result,
                 exported_verb: None,
+                bound: false,
                 effects,
             },
         );

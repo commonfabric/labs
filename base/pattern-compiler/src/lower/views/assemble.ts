@@ -63,7 +63,7 @@ interface ViewProjection {
 export function assembleViews(
   state: ReturnType<typeof assembly>,
   declarations: LoweredDeclarations,
-  handlers: ReadonlyMap<number, HandlerDef>,
+  handlers: Map<number, HandlerDef>,
   expression: ts.Expression,
   stateParameter: ts.ParameterDeclaration | undefined,
   diagnostics: LowerDiagnostic[],
@@ -364,35 +364,10 @@ export function assembleViews(
       });
       const { local, sessionReads, confirmedReason, writtenInputs } =
         handlerRoute(bound.id, handler, declarations);
-      // A bound verb carries the private handler and its captures over the
-      // event transport without adding it to the public interface.
-      let target: EventBinding["target"] = {
-        variant: "Handler",
-        handler: bound.id,
-      };
-      if (!local && handler.exportedVerb === undefined) {
-        const signature = type({
-          variant: "Signature",
-          parameters: [handler.argumentRowType],
-          result: handler.result,
-        });
-        type({ variant: "Reference", kind: { variant: "Verb", signature } });
-        target = {
-          variant: "VerbRef",
-          reference: {
-            variant: "Verb",
-            handler: bound.id,
-            state: new Map(
-              [...handler.state].map((
-                [parameter, input],
-              ) => [parameter, { variant: "Input", input }]),
-            ),
-          },
-        };
-      }
+      handlers.set(bound.id, { ...handler, bound: true });
       const holes = new Set<number>();
       const binding: EventBinding = {
-        target,
+        target: { variant: "Handler", handler: bound.id },
         argumentRowType: handler.argumentRowType,
         arguments: new Map([...arguments_].sort(([a], [b]) => a - b)),
         lookups,

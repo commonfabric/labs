@@ -11,6 +11,7 @@ struct Projection {
     view: ViewId,
     values: Vec<(FieldId, Value)>,
     holes: Map<HoleId, Hole>,
+    affected: Map<InputId, Set<HoleId>>,
     nodes: u32,
     deferred: Map<FieldId, TypeId>,
 }
@@ -22,6 +23,7 @@ impl Projection {
             item: false,
             values: vec![],
             holes: Map::new(),
+            affected: Map::new(),
             nodes: 0,
             deferred: Map::new(),
         }
@@ -134,6 +136,7 @@ impl<'a> Lower<'a, '_> {
                     state: Map::new(),
                     result,
                     exported_verb: None,
+                    bound: true,
                     effects,
                 },
             );
@@ -146,6 +149,65 @@ impl<'a> Lower<'a, '_> {
             session_reads: Set::new(),
             prediction: Prediction::ConfirmedOnly,
         })
+    }
+
+    fn event_prediction(&self, h: &HandlerDef) -> Prediction {
+        let effects = &h.effects;
+        let session = |id: &RelationId| self.plan.relations[id].scope == Scope::PerSession;
+        let external = !effects.sends.is_empty()
+            || !effects.effects.is_empty()
+            || !effects.creates_instances.is_empty();
+        let direct = !effects.writes.is_empty()
+            || !effects.creates.is_empty()
+            || !effects.removes.is_empty();
+        let slot = |param| {
+            let input = h.state.get(param)?;
+            self.state
+                .values()
+                .find(|slot| slot.writable == Some(*input))
+        };
+        let writes = &effects.writes_through_parameters;
+        let local = !external
+            && (direct || !writes.is_empty())
+            && effects.writes.iter().all(|field| session(&field.relation))
+            && effects.creates.iter().chain(&effects.removes).all(session)
+            && writes
+                .keys()
+                .all(|param| slot(param).is_some_and(|slot| session(&slot.relation)));
+        // Singleton inputs are present in the browser image. Collection reads,
+        // external references and server context can require a larger snapshot.
+        let predict = !external
+            && !direct
+            && !writes.is_empty()
+            && effects.context.is_empty()
+            && effects.reads.queries.is_empty()
+            && effects.reads.relations.is_empty()
+            && effects.reads.fields.is_empty()
+            && writes
+                .keys()
+                .chain(effects.reads.through_parameters.keys())
+                .all(|param| {
+                    let Some(slot) = slot(param) else {
+                        return false;
+                    };
+                    let Some(field) = slot.field else {
+                        return false;
+                    };
+                    let relation = &self.plan.relations[&slot.relation];
+                    let column = &relation.fields[&field];
+                    !slot.explicit_ref
+                        && column.floor.is_none()
+                        && column.write_ceiling.is_none()
+                        && column.ty.requires_integrity.is_none()
+                        && relation.policies.authorized_writers.is_none()
+                });
+        if local {
+            Prediction::SessionLocal
+        } else if predict {
+            Prediction::Predict { holes: Set::new() }
+        } else {
+            Prediction::ConfirmedOnly
+        }
     }
 
     fn event(
@@ -188,7 +250,9 @@ impl<'a> Lower<'a, '_> {
             self.graph
                 .error(&f.file, e.span(), "PLAN-18", "unresolved event handler")
         })?;
+        self.plan.handlers.get_mut(&handler).unwrap().bound = true;
         let h = &self.plan.handlers[&handler];
+        let prediction = self.event_prediction(h);
         let argument_row_type = h.argument_row_type;
         let mut session_reads = Set::new();
         for (param, fields) in &h.effects.reads.through_parameters {
@@ -260,23 +324,69 @@ impl<'a> Lower<'a, '_> {
                 );
             }
         }
-        self.notice(
-            &f.file,
-            e.span(),
-            "CLIENT-50",
-            "The server confirms this event before the view updates.",
-        );
+        if prediction == Prediction::ConfirmedOnly {
+            self.notice(
+                &f.file,
+                e.span(),
+                "CLIENT-50",
+                "The server confirms this event before the view updates.",
+            );
+        }
         Ok(EventBinding {
             target: EventBindingTarget::Handler { handler },
             argument_row_type,
             arguments,
             lookups,
             session_reads,
-            prediction: Prediction::ConfirmedOnly,
+            prediction,
         })
     }
 
-    fn install_template(&mut self, id: TemplateId, root: TemplateNode, p: &mut Projection) {
+    // A button can precede the holes its handler updates in the same template.
+    fn prediction_holes(&self, node: &mut TemplateNode, affected: &Map<InputId, Set<HoleId>>) {
+        let children = match node {
+            TemplateNode::Element {
+                events, children, ..
+            }
+            | TemplateNode::Component {
+                events, children, ..
+            } => {
+                for event in events.values_mut() {
+                    let (EventBindingTarget::Handler { handler }, Prediction::Predict { holes }) =
+                        (&event.target, &mut event.prediction)
+                    else {
+                        continue;
+                    };
+                    let h = &self.plan.handlers[handler];
+                    for param in h.effects.writes_through_parameters.keys() {
+                        if let Some(ids) = affected.get(&h.state[param]) {
+                            holes.extend(ids);
+                        }
+                    }
+                }
+                children
+            }
+            TemplateNode::Fragment { children } => children,
+            _ => return,
+        };
+        for child in children {
+            self.prediction_holes(child, affected);
+        }
+    }
+
+    fn install_template(&mut self, id: TemplateId, mut root: TemplateNode, p: &mut Projection) {
+        for (&id, hole) in &p.holes {
+            if matches!(hole.sink, SinkClass::Trusted { .. }) {
+                continue;
+            }
+            let (_, value) = &p.values[hole.field.0 as usize];
+            for read in &value.trace {
+                if let Some(input) = self.state.get(&read.read).and_then(|slot| slot.writable) {
+                    p.affected.entry(input).or_default().insert(id);
+                }
+            }
+        }
+        self.prediction_holes(&mut root, &p.affected);
         self.plan.templates.insert(
             id,
             TemplateDef {
@@ -475,6 +585,11 @@ impl<'a> Lower<'a, '_> {
             inner.branch.extend(condition.trace.iter().cloned());
             let root = self.template_root(&mut inner, &mut arm, branch)?;
             self.install_template(id, root, &mut arm);
+            // The renderer refreshes the active arm through its selector,
+            // including when only a value inside that arm changes.
+            for input in arm.affected.into_keys() {
+                p.affected.entry(input).or_default().insert(selector);
+            }
             p.values = arm.values;
             p.deferred.extend(arm.deferred);
             // A region shares its parent's row. Evaluate its computed columns

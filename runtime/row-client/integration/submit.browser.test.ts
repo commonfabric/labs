@@ -100,3 +100,46 @@ describe("submit", { ignore: unitOnly }, () => {
     }
   });
 });
+
+describe("shared button", { ignore: unitOnly }, () => {
+  for (const compiler of ["rust", "ts"] as const) {
+    it(`commits a private handler for both viewers and survives reload with ${compiler}`, async () => {
+      const dir = await Deno.makeTempDir();
+      try {
+        const args = await build(
+          fromFileUrl(new URL("./submit/counter.tsx", import.meta.url)),
+          dir,
+          "127.0.0.1:0",
+          undefined,
+          false,
+          undefined,
+          compiler,
+        );
+        await withShell(args, (host) =>
+          chrome(async (actor) => {
+            const peer = await actor.context().newPage();
+            const opened = actor.waitForEvent("websocket");
+            const pages = [actor, peer];
+            for (const [viewer, page] of pages.entries()) {
+              await page.goto("http://" + host + "/?viewer=" + viewer);
+              await page.locator('body[data-ready="true"]').waitFor();
+              await page.getByText("0", { exact: true }).waitFor();
+            }
+            expect(await actor.getByLabel("Development identity").inputValue())
+              .not.toBe(
+                await peer.getByLabel("Development identity").inputValue(),
+              );
+            await commitGesture(await opened, () =>
+              actor.getByRole("button", { name: "Increment" }).click());
+            for (const page of pages) {
+              await page.getByText("1", { exact: true }).waitFor();
+            }
+            await actor.reload();
+            await actor.getByText("1", { exact: true }).waitFor();
+          }));
+      } finally {
+        await Deno.remove(dir, { recursive: true });
+      }
+    });
+  }
+});

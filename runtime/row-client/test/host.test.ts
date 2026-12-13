@@ -184,7 +184,7 @@ function event(
     kind: "event",
     clientEventId: id(clientEventId),
     instance: id("instance"),
-    verb: 1,
+    handler: 1,
     createdAtMs: 999,
     space: id(space),
     dependencies: dependencies.map(id),
@@ -439,7 +439,7 @@ describe("host", () => {
     writer.u8(4);
     writer.text("draft");
     const sessionValues = writer.finish();
-    const refresh = { ...event("edit"), verb: 0xffff_ffff, sessionValues };
+    const refresh = { ...event("edit"), handler: 0xffff_ffff, sessionValues };
     const changes = [setHole(1, 0, "draft")];
     const decode = (message: EventMessage, field = 23) =>
       editorCodec(
@@ -457,7 +457,8 @@ describe("host", () => {
     multiple[0] = 2;
     for (
       const message of [
-        { ...refresh, verb: 31 },
+        { ...refresh, handler: 31 },
+        { ...refresh, arguments: new Uint8Array(4) },
         { ...refresh, instance: id("other") },
         { ...refresh, sessionValues: multiple },
         { ...refresh, sessionValues: sessionValues.slice(0, -1) },

@@ -409,7 +409,7 @@ fn t_data_19_20_replay_and_another_issuer_cannot_replace_an_existing_statement()
     let mut events = EventAdmission::open(store, Default::default(), 0, |_| Ok(())).unwrap();
     let target = EventTarget {
         instance: [1; 32],
-        verb: 1,
+        handler: 1,
         owning_row: None,
     };
     let mut admit = |issuer| match events

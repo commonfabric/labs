@@ -529,6 +529,7 @@ fn nested_computed_capture_accepts_a_present_optional_reference_in_a_local_row()
     );
     let template = middle.templates.get_mut(&TemplateId(0)).unwrap();
     template.holes.clear();
+    middle.handlers.get_mut(&HANDLER).unwrap().bound = false;
     template.root = TemplateNode::Application {
         sub_plan,
         bindings: Default::default(),
