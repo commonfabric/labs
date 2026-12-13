@@ -133,9 +133,9 @@ same time.
 ### C.2 Sessions
 
 - [ ] **Goal.** The server description, features, `challenge`, `open`,
-      `welcome`, `refused`, renewal, `closing`, the keyed token, and a
-      slow session that is resynchronized and not closed (CONN-1 to
-      CONN-18).
+      `welcome`, `refused`, renewal, `closing`, the keyed token, a slow
+      session that is resynchronized and not closed, and several
+      sessions on one connection (CONN-1 to CONN-18, CONN-24).
 - **Read first.** Connection and compatibility, to "Ending a session".
   Server host: "Transport", "Sessions".
 - **Files owned.** `runtime/core/server/src/session/`, the message kinds
