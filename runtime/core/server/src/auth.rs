@@ -60,6 +60,7 @@ pub struct Auth {
     dev: Vec<SigningKey>,
     pub(crate) dev_origins: BTreeMap<String, Authority>,
     pub(crate) deployment: Option<crate::lifecycle::Deployment>,
+    pub(crate) peers: Option<std::sync::Arc<crate::peers::PeerPool>>,
     pending: Semaphore,
     lifetime: Duration,
 }
@@ -86,6 +87,7 @@ impl Auth {
             dev,
             dev_origins: BTreeMap::new(),
             deployment: None,
+            peers: None,
             pending: Semaphore::new(max_challenges),
             lifetime,
         })

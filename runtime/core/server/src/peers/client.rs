@@ -278,7 +278,33 @@ impl Peer {
 
     pub fn subscribe(&self, q: &Query, now: impl FnOnce() -> u64) -> Outcome<RemoteMirror> {
         let data = self.send(Kind::Subscribe, q.encode()?)?.wait()?;
-        let [terms, sig, rows] = fields(&data)?;
+        self.decode_mirror(q, &data, now)
+    }
+
+    pub(super) fn subscribe_all(
+        &self,
+        queries: &[Query],
+        now: fn() -> u64,
+    ) -> Outcome<Vec<Outcome<RemoteMirror>>> {
+        if queries.len() > 64 {
+            return Err(Refusal);
+        }
+        let bodies = queries.iter().map(Query::encode).collect::<Outcome<_>>()?;
+        let calls = self.send_all(Kind::Subscribe, bodies)?;
+        Ok(calls
+            .into_iter()
+            .zip(queries)
+            .map(|(p, q)| p.wait().and_then(|data| self.decode_mirror(q, &data, now)))
+            .collect())
+    }
+
+    fn decode_mirror(
+        &self,
+        q: &Query,
+        data: &[u8],
+        now: impl FnOnce() -> u64,
+    ) -> Outcome<RemoteMirror> {
+        let [terms, sig, rows] = fields(data)?;
         let lease = Lease::decode(terms)?;
         if lease.expires_at_ms > q.until_ms {
             return Err(Refusal);
@@ -390,7 +416,7 @@ impl Peer {
 /// Delivery state for one authenticated viewer and source generation.
 /// Apply notices under the same lock as reads, before acknowledging them.
 pub struct RemoteMirror {
-    id: Key,
+    pub(super) id: Key,
     scope: Scope,
     viewer: Key,
     source: Key,

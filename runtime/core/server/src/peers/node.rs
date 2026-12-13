@@ -38,7 +38,11 @@ use super::{
 };
 
 /// A viewer authorizes one bound export on a named server for a named peer.
+#[derive(Clone)]
 pub struct Query {
+    // Local delivery state never crosses the wire or participates in the proof.
+    pub(super) listener: Option<(Key, Arc<tokio::sync::Notify>)>,
+    pub(super) attested: bool,
     pub(super) stage: RemoteStageRequest,
     pub(super) resource: Key,
     pub(super) until_ms: u64,
@@ -58,6 +62,8 @@ impl Query {
         consumer: &MlDsa65Did,
     ) -> Outcome<Self> {
         let mut q = Self {
+            listener: None,
+            attested: false,
             source: source.digest(),
             consumer: consumer.digest(),
             stage,
@@ -69,7 +75,45 @@ impl Query {
         q.signature = viewer.try_sign(&q.statement()?).map_err(invalid)?.to_vec();
         Ok(q)
     }
+    /// Binds the authenticated viewer and both deployments to this exact stage.
+    pub(super) fn for_session(
+        stage: RemoteStageRequest,
+        resource: Key,
+        until_ms: u64,
+        viewer: MlDsa65Did,
+        source: &MlDsa65Did,
+        consumer: &SigningKey,
+    ) -> Outcome<Self> {
+        let mut q = Self {
+            listener: None,
+            attested: true,
+            source: source.digest(),
+            consumer: consumer.did().digest(),
+            stage,
+            resource,
+            until_ms,
+            viewer,
+            signature: vec![],
+        };
+        q.signature = consumer
+            .try_sign(&q.statement()?)
+            .map_err(invalid)?
+            .to_vec();
+        Ok(q)
+    }
+
     fn statement(&self) -> Outcome<Vec<u8>> {
+        if self.attested {
+            return pack(&[
+                b"cf-row-peer/session/v1",
+                &self.source,
+                &self.consumer,
+                &self.viewer.digest(),
+                &self.resource,
+                &self.until_ms.to_le_bytes(),
+                &self.stage.encode()?,
+            ]);
+        }
         pack(&[
             b"cf-row-peer/viewer/v1",
             &self.source,
@@ -80,17 +124,32 @@ impl Query {
         ])
     }
     pub(super) fn encode(&self) -> Outcome<Vec<u8>> {
-        pack(&[
-            &self.stage.encode()?,
+        let stage = self.stage.encode()?;
+        let until = self.until_ms.to_le_bytes();
+        let viewer = self.viewer.digest();
+        let parts: [&[u8]; 6] = [
+            &stage,
             &self.resource,
-            &self.until_ms.to_le_bytes(),
-            &self.viewer.digest(),
+            &until,
+            &viewer,
             &self.signature,
-        ])
+            b"session",
+        ];
+        pack(if self.attested { &parts } else { &parts[..5] })
     }
     fn decode(peer: &Peer, data: &[u8]) -> Outcome<Self> {
-        let [request, resource, until, viewer, signature] = fields(data)?;
+        let (attested, [request, resource, until, viewer, signature]) = match fields::<5>(data) {
+            Ok(parts) => (false, parts),
+            Err(_) => {
+                let [a, b, c, d, e, b"session"] = fields(data)? else {
+                    return Err(Refusal);
+                };
+                (true, [a, b, c, d, e])
+            }
+        };
         let q = Self {
+            listener: None,
+            attested,
             source: peer.local().digest(),
             consumer: peer.remote().digest(),
             stage: RemoteStageRequest::decode(request)?,
@@ -102,7 +161,12 @@ impl Query {
         Ok(q)
     }
     pub(super) fn verify(&self) -> Outcome<()> {
-        verify_principal_signature(self.viewer.as_str(), &self.statement()?, &self.signature)
+        let signer = if self.attested {
+            MlDsa65Did::from_digest(self.consumer)
+        } else {
+            self.viewer.clone()
+        };
+        verify_principal_signature(signer.as_str(), &self.statement()?, &self.signature)
             .map(|_| ())
             .map_err(invalid)
     }

@@ -291,17 +291,37 @@ pub struct PeerConfig {
     #[serde(deserialize_with = "pins")]
     pub peer_secrets: BTreeMap<MlDsa65Did, PathBuf>,
     pub peer_exports: Vec<PeerExport>,
+    pub peer_inputs: Vec<PeerInput>,
     pub peer_homes: Vec<PeerHome>,
     pub peer_socket: bool,
 }
 
-/// A dedicated SQLite source. The server binds one installed export to
-/// one consumer server and one durable viewer grant.
+/// Binds a verified query input to a pinned export. The executable supplies
+/// the field projection and the operators that combine the input rows.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerInput {
+    pub space_id: String,
+    pub plan_hash: String,
+    pub view: u32,
+    pub input: u32,
+    pub peer: String,
+    pub source_space: String,
+    pub generation: u64,
+    pub export_view: u32,
+    pub resource: String,
+    pub grant: String,
+}
+
+/// Omitting `sqlite_path` selects the registered writer for this space.
+/// Only `trust_sessions` lets the pinned consumer attest a session principal.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeerExport {
     pub space_id: String,
-    pub sqlite_path: PathBuf,
+    pub sqlite_path: Option<PathBuf>,
+    #[serde(default)]
+    pub trust_sessions: bool,
     pub plan_hash: String,
     pub peer: String,
     pub resource: String,
@@ -349,6 +369,7 @@ impl PeerConfig {
             || !self.known_peers.is_empty()
             || !self.peer_secrets.is_empty()
             || !self.peer_exports.is_empty()
+            || !self.peer_inputs.is_empty()
             || !self.peer_homes.is_empty()
             || self.peer_socket
     }

@@ -1,5 +1,4 @@
-//! A native consumer submits signed stages to one stock process. Only the
-//! other stock process owns the populated SQLite space and export grant.
+//! Exercises stock peer deployments through both CRAB and the native operator socket.
 #![cfg(unix)]
 #![forbid(unsafe_code)]
 
@@ -44,16 +43,12 @@ fn key(n: u8) -> SigningKey {
     SigningKey::from_seed(&[n; 32])
 }
 
-fn populate(path: &Path) -> PlanHash {
+fn exported() -> ExecutablePlan {
     let mut plan = fixture::fixture();
     fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
     let name = |s: &str| ExportName {
         current: s.into(),
         former: Default::default(),
-    };
-    let relation = RelationKey {
-        lineage: plan.header.lineage,
-        relation: fixture::REL,
     };
     plan.relations
         .get_mut(&fixture::REL)
@@ -93,6 +88,15 @@ fn populate(path: &Path) -> PlanHash {
             .into(),
         },
     );
+    plan
+}
+
+fn populate(path: &Path) -> PlanHash {
+    let plan = exported();
+    let relation = RelationKey {
+        lineage: plan.header.lineage,
+        relation: fixture::REL,
+    };
     let hash = executable_hash(&plan).unwrap();
     let mut store = Store::open(path).unwrap();
     store.install_plan(&plan).unwrap();
@@ -165,6 +169,10 @@ impl Drop for Server {
 
 impl Server {
     fn start(root: &Path, args: &[String]) -> Self {
+        Self::launch(root, args, true)
+    }
+
+    fn launch(root: &Path, args: &[String], native: bool) -> Self {
         let child = Command::new(env!("CARGO_BIN_EXE_commonfabric-row-server"))
             .current_dir(root)
             .args(args)
@@ -186,7 +194,11 @@ impl Server {
             for line in BufReader::new(err).lines().map_while(Result::ok) {
                 eprintln!("{line}");
                 if let Some(addr) = line.strip_prefix("Compiled-row server listening on ") {
-                    address = Some(addr.parse().unwrap());
+                    let bound = addr.parse().unwrap();
+                    address = Some(bound);
+                    if !native {
+                        let _ = send.send((PathBuf::new(), bound));
+                    }
                 }
                 if let Some(path) = line.strip_prefix("Native peer socket ") {
                     let _ = send.send((PathBuf::from(path), address.unwrap()));
@@ -206,7 +218,7 @@ impl Server {
                 .success()
         );
         assert!(self.child.wait().unwrap().success());
-        assert!(!self.socket.exists());
+        assert!(self.socket.as_os_str().is_empty() || !self.socket.exists());
     }
 
     fn request(&self, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
@@ -250,6 +262,10 @@ impl Server {
 }
 
 fn signed(viewer: u8, source: u8) -> Vec<u8> {
+    signed_window(viewer, source, 2)
+}
+
+fn signed_window(viewer: u8, source: u8, window: u32) -> Vec<u8> {
     let stage = RemoteStageRequest {
         source_space: SOURCE,
         generation: 0,
@@ -264,7 +280,7 @@ fn signed(viewer: u8, source: u8) -> Vec<u8> {
             },
         )]),
         projected_fields: [fixture::KEY].into(),
-        window: 2,
+        window,
         viewer_clearance: GRANT,
     };
     let until = SystemTime::now()
@@ -486,6 +502,15 @@ fn exercise(target: &str, restart: bool) {
     };
     reader.rows("subscribe", &q);
     reader.rows("mirror", &q);
+    let second = signed_window(3, 2, 1);
+    assert_eq!(reader.stage("subscribe", &second).0, 200);
+    let (status, bytes) = reader.stage("mirror", &second);
+    assert_eq!(status, 200);
+    assert_eq!(RemoteStageResponse::decode(&bytes).unwrap().rows.len(), 1);
+    reader.rows("mirror", &q);
+    assert_eq!(reader.stage("release", &second).0, 200);
+    assert_ne!(reader.stage("mirror", &second).0, 200);
+    reader.rows("mirror", &q);
     assert_eq!(reader.stage("fence", &q).0, 200);
     assert_eq!(
         provider
@@ -508,4 +533,472 @@ fn exercise(target: &str, restart: bool) {
     }
     reader.stop();
     provider.stop();
+}
+
+mod application {
+    use super::*;
+    use commonfabric_core_exec::{Datum, Value, client::Event};
+    use commonfabric_core_kernel::LabelDictionary;
+    use commonfabric_core_server::protocol::{
+        ClientMessage, ReadOptions, ServerMessage, SubscribeMessage, UnsubscribeMessage, ViewWindow,
+    };
+
+    type Socket = WebSocket<std::net::TcpStream>;
+    const SECOND: Key = [9; 32];
+
+    fn provider_plan() -> ExecutablePlan {
+        let mut plan = exported();
+        let TypeDef::Row { fields } = &mut plan.types[fixture::ROW.0 as usize] else {
+            panic!()
+        };
+        fields.insert(fixture::COUNT, fixture::field(fixture::INT));
+        let relation = plan.relations.get_mut(&fixture::REL).unwrap();
+        relation
+            .fields
+            .insert(fixture::COUNT, relation.fields[&fixture::KEY].clone());
+        let output = plan.interface.outputs.get_mut(&fixture::VIEW).unwrap();
+        let mut column = output.fields[&ExportFieldId(1)].clone();
+        column.name.current = "second".into();
+        column.field = fixture::COUNT;
+        output.fields.insert(ExportFieldId(2), column);
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW)
+            .arguments
+            .insert(
+                fixture::COUNT,
+                EventArgument::Constant {
+                    value: ConstantId(0),
+                },
+            );
+        plan
+    }
+
+    fn consumer_plan() -> ExecutablePlan {
+        let mut plan = fixture::fixture();
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
+        for (n, row_type) in [(0, fixture::ROW), (1, fixture::GROUP)] {
+            let ty = TypeId(plan.types.len() as u32);
+            plan.types.push(TypeDef::Reference {
+                kind: RefKind::Collection { row_type },
+            });
+            let mut query = plan.queries[&QueryId(1)].clone();
+            query.inputs.clear();
+            query.nodes.clear();
+            let mut sources = vec![];
+            for i in 0..2 {
+                let input = InputId(n * 2 + i);
+                plan.inputs.insert(
+                    input,
+                    InputDef {
+                        ty,
+                        kind: InputKind::Reference {
+                            reads: Default::default(),
+                            writes: Default::default(),
+                        },
+                        wish: None,
+                        scope: None,
+                        requires_integrity: None,
+                        default: None,
+                    },
+                );
+                query.inputs.insert(ViewInput::Binding { input });
+                query.nodes.push(QueryNode {
+                    row_type,
+                    operator: Operator::Input {
+                        input,
+                        arguments: Default::default(),
+                    },
+                });
+                sources.push(QueryEdge {
+                    node: NodeId(i),
+                    row_type,
+                });
+            }
+            query.nodes.push(QueryNode {
+                row_type,
+                operator: Operator::Union { sources },
+            });
+            query.output = QueryEdge {
+                node: NodeId(2),
+                row_type,
+            };
+            query.identity = ElementIdentity::Untraced;
+            let mut view = plan.views[&fixture::VIEW].clone();
+            view.query = QueryId(n + 2);
+            view.row_type = row_type;
+            view.inputs = query.inputs.clone();
+            if n == 1 {
+                view.template = None;
+                let mut output = provider_plan()
+                    .interface
+                    .outputs
+                    .remove(&fixture::VIEW)
+                    .unwrap();
+                output.row_type = row_type;
+                plan.interface.outputs.insert(ViewId(n), output);
+            }
+            plan.queries.insert(view.query, query);
+            plan.views.insert(ViewId(n), view);
+        }
+        plan
+    }
+
+    fn configure(
+        root: &Path,
+        server: u8,
+        peer_addr: SocketAddr,
+        addr: SocketAddr,
+    ) -> (PlanHash, Vec<Key>) {
+        let other = 3 - server;
+        let plan = if server == 1 {
+            consumer_plan()
+        } else {
+            provider_plan()
+        };
+        let hash = executable_hash(&plan).unwrap();
+        let bytes = encode_executable(&plan).unwrap();
+        commonfabric_core_exec::InstalledPlan::install(&bytes, hash).unwrap();
+        fs::create_dir(root.join("public")).unwrap();
+        fs::write(root.join("seed"), [server; 32]).unwrap();
+        fs::write(root.join("pair"), [71; 32]).unwrap();
+        fs::write(root.join(format!("{}.plan", hex(&hash.0))), bytes).unwrap();
+        let mut config = json!({
+            "listen":"127.0.0.1:0","static_dir":"public","plans_dir":".",
+            "server":key(server).did().to_string(),"peer_listen":addr,
+            "principals":[key(3).did().to_string(),key(5).did().to_string()],
+            "known_peers":{(key(other).did().to_string()):peer_addr},
+            "peer_secrets":{(key(other).did().to_string()):"pair"},
+            "spaces":[],"peer_inputs":[],"peer_exports":[]
+        });
+        let mut instances = vec![];
+        for space in if server == 1 {
+            vec![SPACE]
+        } else {
+            vec![SOURCE, SECOND]
+        } {
+            let path = format!("{}.sqlite", hex(&space));
+            let mut store = Store::open(root.join(&path)).unwrap();
+            instances.push(
+                *store
+                    .configured_instance(plan.header.lineage)
+                    .unwrap()
+                    .as_bytes(),
+            );
+            config["spaces"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"space_id":hex(&space),"plan_hash":hex(&hash.0),"sqlite_path":path}));
+            if server == 2 {
+                for (n, role) in [(5, Role::Owner), (3, Role::Reader)] {
+                    store
+                        .set_member(
+                            Subject::Principal(PrincipalId(key(n).did().digest())),
+                            Some(role),
+                        )
+                        .unwrap();
+                }
+                LabelStore::open(&store)
+                    .unwrap()
+                    .write(&mut store, |tx| {
+                        tx.record_grant(Grant {
+                            id: GRANT,
+                            resource: RESOURCE,
+                            kind: "read".into(),
+                            grantee: Atom::User(key(3).did().to_string()),
+                            deadline: None,
+                        })
+                    })
+                    .unwrap();
+                config["peer_exports"].as_array_mut().unwrap().push(json!({
+                    "space_id":hex(&space),"plan_hash":hex(&hash.0),"peer":key(1).did().to_string(),
+                    "view":0,"index":1,"resource":hex(&RESOURCE),"grant":hex(&GRANT),"trust_sessions":true
+                }));
+            }
+            store.park().unwrap();
+        }
+        if server == 1 {
+            for input in 0..4 {
+                let source = if input % 2 == 0 { SOURCE } else { SECOND };
+                config["peer_inputs"].as_array_mut().unwrap().push(json!({
+                    "space_id":hex(&SPACE),"plan_hash":hex(&hash.0),"view":input/2,"input":input,
+                    "peer":key(2).did().to_string(),"source_space":hex(&source),"generation":0,
+                    "export_view":0,"resource":hex(&RESOURCE),"grant":hex(&GRANT)
+                }));
+            }
+        }
+        fs::write(root.join("config.json"), config.to_string()).unwrap();
+        (hash, instances)
+    }
+
+    fn connect(server: &Server, viewer: u8) -> Socket {
+        use commonfabric_core_server::{auth::PROTOCOL, lifecycle::open_bytes};
+        let tcp = std::net::TcpStream::connect(server.http).unwrap();
+        tcp.set_read_timeout(Some(LIMIT)).unwrap();
+        let mut request = format!("ws://{}/ws", server.http)
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
+        let (mut socket, _) = client(request, tcp).unwrap();
+        let Control::Challenge {
+            nonce, identity, ..
+        } = receive(&mut socket)
+        else {
+            panic!()
+        };
+        let proof = key(viewer);
+        let open = Control::Open(Open {
+            kind: ClientKind::Row,
+            understands: vec!["base".into()],
+            requires: vec![],
+            client_nonce: [11; 16],
+            signing_key: proof.did().to_string(),
+            signature: proof
+                .try_sign(&open_bytes(&nonce, &identity, &server.http.to_string()))
+                .unwrap()
+                .to_vec(),
+            chain: vec![],
+            scope: None,
+            client: None,
+        });
+        socket
+            .send(Message::Binary(open.encode().unwrap().into()))
+            .unwrap();
+        assert!(matches!(receive(&mut socket), Control::Welcome { .. }));
+        socket
+    }
+
+    fn next(socket: &mut Socket) -> ServerMessage {
+        let Message::Binary(bytes) = socket.read().unwrap() else {
+            panic!("expected binary delivery")
+        };
+        ServerMessage::decode(&bytes).unwrap()
+    }
+
+    fn subscribe(socket: &mut Socket, space: Key, instance: Key, view: u32) -> ServerMessage {
+        read(socket, space, instance, view, 1, false)
+    }
+
+    fn read(
+        socket: &mut Socket,
+        space: Key,
+        instance: Key,
+        view: u32,
+        request_id: u32,
+        once: bool,
+    ) -> ServerMessage {
+        let message = SubscribeMessage {
+            sub_id: 1,
+            request_id,
+            space: space.to_vec(),
+            instance: instance.to_vec(),
+            view,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 64,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        };
+        let options = ReadOptions {
+            once,
+            ..Default::default()
+        };
+        socket
+            .send(Message::Binary(
+                message.encode_read(&options).unwrap().into(),
+            ))
+            .unwrap();
+        next(socket)
+    }
+
+    fn insert(server: &Server, space: Key, instance: Key, hash: PlanHash, n: u8) {
+        let mut socket = connect(server, 5);
+        let first = subscribe(&mut socket, space, instance, 0);
+        assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+        let datum = |value| Datum::new(Value::Int(value), LabelDictionary::new().public());
+        let event = Event {
+            subscription: 1,
+            id: vec![n; 32],
+            space: space.to_vec(),
+            instance: instance.to_vec(),
+            plan: hash,
+            handler: fixture::HANDLER,
+            target: None,
+            causes: Default::default(),
+            session_values: Default::default(),
+            created_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as f64,
+            owning_row: None,
+            arguments: [(0, datum(10000 + n as i64)), (1, datum(20000 + n as i64))].into(),
+            dependencies: vec![],
+        };
+        let bytes = commonfabric_core_abi::Core::encode_event(&event).unwrap();
+        socket.send(Message::Binary(bytes.into())).unwrap();
+        let ServerMessage::Frame(f) = next(&mut socket) else {
+            panic!()
+        };
+        assert!(
+            matches!(
+                f.outcomes[0].kind,
+                commonfabric_core_server::protocol::Outcome::Committed { .. }
+            ),
+            "{f:?}"
+        );
+    }
+
+    fn rows(message: ServerMessage, sequence: u64, wide: bool, expected: &[u8]) {
+        let delta = matches!(message, ServerMessage::Frame(_));
+        let encoded = match message {
+            ServerMessage::First(f) => {
+                assert_eq!(f.seq, sequence);
+                assert_eq!(f.sub_id, 1);
+                f.rows
+            }
+            ServerMessage::Frame(mut f) => {
+                assert_eq!(f.seq, sequence);
+                assert_eq!(f.deltas.len(), 1);
+                assert_eq!(f.deltas[0].sub_id, 1);
+                f.deltas.remove(0).delta
+            }
+            other => panic!("expected view delivery, got {other:?}"),
+        };
+        // Decode every projected column, including the public class dictionary.
+        // A value occurring in an identifier or an extra row cannot satisfy this check.
+        fn take<const N: usize>(input: &mut &[u8]) -> [u8; N] {
+            let mut bytes = [0; N];
+            input.read_exact(&mut bytes).unwrap();
+            bytes
+        }
+        fn word(input: &mut &[u8]) -> u32 {
+            u32::from_le_bytes(take(input))
+        }
+        let mut data = encoded.as_slice();
+        assert_eq!(word(&mut data), u32::from(delta));
+        if delta {
+            assert_eq!(take(&mut data), [3]);
+        }
+        assert_eq!(word(&mut data), 1);
+        assert_eq!(word(&mut data), u32::from(wide));
+        assert_eq!(word(&mut data), 0);
+        let mut classes = 0;
+        let mut label = |data: &mut &[u8]| {
+            let id = word(data);
+            assert!(id <= classes);
+            if id == classes {
+                classes += 1;
+                let size = word(data) as usize;
+                *data = &data[size..];
+            }
+        };
+        let mut rows = Vec::new();
+        for _ in 0..word(&mut data) {
+            let [tag] = take(&mut data);
+            if tag == 3 {
+                label(&mut data);
+                continue;
+            }
+            take::<32>(&mut data);
+            if tag == 1 {
+                word(&mut data);
+                continue;
+            }
+            assert_eq!(tag, 2);
+            if take::<1>(&mut data) == [1] {
+                label(&mut data);
+            }
+            let mut row = BTreeMap::new();
+            for _ in 0..word(&mut data) {
+                let field = FieldId(word(&mut data));
+                assert_eq!(take(&mut data), [1, 0, 1, 2]);
+                let value = i64::from_le_bytes(take(&mut data));
+                assert!(row.insert(field, value).is_none());
+                assert_eq!(word(&mut data), 1);
+                label(&mut data);
+                assert_eq!(word(&mut data), 0);
+            }
+            rows.push(row);
+        }
+        assert!(data.is_empty());
+        rows.sort();
+        let mut want: Vec<_> = expected
+            .iter()
+            .map(|&n| {
+                let mut values = BTreeMap::from([(fixture::KEY, 10000 + i64::from(n))]);
+                if wide {
+                    values.insert(fixture::COUNT, 20000 + i64::from(n));
+                }
+                values
+            })
+            .collect();
+        want.sort();
+        assert_eq!(rows, want);
+    }
+
+    #[test]
+    fn compiled_union_follows_both_writers_and_independent_projections_across_restart() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let aa = address();
+        let bb = address();
+        let (_, consumer) = configure(a.path(), 1, bb, aa);
+        let (hash, source) = configure(b.path(), 2, aa, bb);
+        let provider = Server::launch(b.path(), &[], false);
+        let reader = Server::launch(a.path(), &[], false);
+        insert(&provider, SOURCE, source[0], hash, 1);
+        insert(&provider, SECOND, source[1], hash, 2);
+        // The source owner has no grant for this projection.
+        assert!(matches!(
+            subscribe(&mut connect(&reader, 5), SPACE, consumer[0], 0),
+            ServerMessage::Refusal(_)
+        ));
+        let mut narrow = connect(&reader, 3);
+        rows(
+            subscribe(&mut narrow, SPACE, consumer[0], 0),
+            1,
+            false,
+            &[1, 2],
+        );
+        let mut wide = connect(&reader, 3);
+        rows(
+            subscribe(&mut wide, SPACE, consumer[0], 1),
+            1,
+            true,
+            &[1, 2],
+        );
+        insert(&provider, SOURCE, source[0], hash, 3);
+        rows(next(&mut narrow), 2, false, &[3]);
+        rows(next(&mut wide), 2, true, &[3]);
+        narrow
+            .send(Message::Binary(
+                ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: 1 })
+                    .encode()
+                    .unwrap()
+                    .into(),
+            ))
+            .unwrap();
+        insert(&provider, SECOND, source[1], hash, 4);
+        rows(next(&mut wide), 3, true, &[4]);
+        // Reuse the released ID on the original socket. A late push from
+        // either previous subscription would precede the next baseline.
+        let once = read(&mut narrow, SPACE, consumer[0], 0, 2, true);
+        assert!(matches!(once, ServerMessage::First(ref f) if f.request_id == 2));
+        rows(once, 3, false, &[1, 2, 3, 4]);
+        provider.stop();
+        let provider = Server::launch(b.path(), &[], false);
+        insert(&provider, SOURCE, source[0], hash, 5);
+        rows(next(&mut wide), 4, true, &[5]);
+        insert(&provider, SECOND, source[1], hash, 6);
+        rows(next(&mut wide), 5, true, &[6]);
+        let again = read(&mut narrow, SPACE, consumer[0], 0, 3, true);
+        assert!(matches!(again, ServerMessage::First(ref f) if f.request_id == 3));
+        rows(again, 4, false, &[1, 2, 3, 4, 5, 6]);
+        drop((narrow, wide));
+        reader.stop();
+        provider.stop();
+    }
 }
