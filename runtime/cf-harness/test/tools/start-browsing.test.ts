@@ -1572,6 +1572,48 @@ describe("start-browsing", () => {
         .toContainEqual({ anyOf: [OWNER, releasedToSiteAtom(PERSON, CLINIC)] });
     });
 
+    it("records each need read at a site under what its reading run observed, whether it released a value, found none or failed", async () => {
+      const influence = browsingPageCaveat(
+        BENEFITS,
+        CFC_CONCEPT_KIND.PromptInfluence,
+      );
+      const observed = [...READ_AT_BENEFITS, influence];
+      const readings: ReadingRunOutcome[] = [
+        { ...finding("M-123456")(), observed },
+        { id: "run-reading", status: "none", observed },
+        { id: "run-reading", status: "failed", observed },
+      ];
+      for (const reading of readings) {
+        await start(
+          jobEngine({ holding: [OWNER], reading: () => reading }).engine,
+          { task: "find a dentist", needs: [MEMBERSHIP] },
+        );
+      }
+      await start(jobEngine({ holding: [OWNER] }).engine, {
+        task: "find a dentist",
+        needs: [{ ...POSTAL_CODE, value: "94110" }],
+      });
+      const recorded = receipts.filter((receipt) => receipt.type === "need");
+
+      expect(recorded.map(({ outcome }) => outcome)).toEqual([
+        "released",
+        "none",
+        "failed",
+        "released",
+      ]);
+      for (const { label } of recorded.slice(0, 3)) {
+        expect(label?.confidentiality).toContainEqual(influence);
+        expect(label?.confidentiality).toContainEqual({
+          anyOf: [
+            OWNER,
+            webAccountDataAtom(PERSON, BENEFITS),
+            browserTaskAtom(TASK),
+          ],
+        });
+      }
+      expect(recorded[3].label?.confidentiality).not.toContainEqual(influence);
+    });
+
     it("starts no reading run where the host keeps no scope for one, or the starter holds a clause scoped to one site, and starts the run all the same", async () => {
       sessions = new BrowsingSessions(host, {
         person: PERSON,

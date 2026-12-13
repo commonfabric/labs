@@ -466,6 +466,15 @@ export const startBrowsingTool: HarnessToolDefinition<
         let author = context.runId;
         let read: readonly CfcConfClause[] = confidentiality;
         let observed: CfcConfClause[] | undefined;
+        // The need's outcome tells, beside what `released` labels, what its
+        // reading run observed, and so does its receipt.
+        const withObserved = (
+          released: readonly CfcConfClause[],
+        ): CfcConfClause[] => {
+          const label = [...released];
+          joinClauses(label, observed ?? []);
+          return label;
+        };
         if (need.at !== undefined) {
           const at = need.at.site;
           const taskLabel = scoped ? undefined : personRelease(
@@ -533,7 +542,7 @@ export const startBrowsingTool: HarnessToolDefinition<
               need,
               outcome: "failed",
               reason: "search-failed",
-              label: { confidentiality: [...release.confidentiality] },
+              label: { confidentiality: withObserved(release.confidentiality) },
             });
             outcomes.push("none");
             continue;
@@ -598,9 +607,9 @@ export const startBrowsingTool: HarnessToolDefinition<
             ? { evidence: [...decided.integrity] }
             : {}),
           label: {
-            confidentiality: [
-              ...decided?.confidentiality ?? release.confidentiality,
-            ],
+            confidentiality: withObserved(
+              decided?.confidentiality ?? release.confidentiality,
+            ),
           },
         });
         outcomes.push(decided === undefined ? "none" : "released");
@@ -652,12 +661,10 @@ export const startBrowsingTool: HarnessToolDefinition<
           released.push({ ...what, value: shown });
           joinClauses(label, decided.confidentiality);
         } else {
-          const held = [...decided.confidentiality];
-          joinClauses(held, observed ?? []);
           sessions.holdForSite(site, {
             ...what,
             value: shown,
-            confidentiality: held,
+            confidentiality: withObserved(decided.confidentiality),
             integrity: decided.integrity.map((atom) => ({ ...atom })),
           });
         }
