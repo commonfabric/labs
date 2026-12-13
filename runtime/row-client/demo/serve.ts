@@ -219,7 +219,11 @@ async function handler(
     const { frame, sub, socket, viewers } = await openSession(
       native,
       viewer,
-      { hash },
+      {
+        hash,
+        rootViewId: plans.find((plan: { hash: string }) => plan.hash === hash)
+          ?.rootViewId,
+      },
       (url) => new LocalSocket(url, { headers, protocols: ["cf-row-v1"] }),
       headers,
       signers,

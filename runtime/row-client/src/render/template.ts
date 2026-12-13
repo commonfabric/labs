@@ -7,6 +7,7 @@ import type {
   TemplateNode,
 } from "./ir.ts";
 import { isFormDestination, writeAttribute } from "./sinks.ts";
+import { svgNamespace, svgTags, writeGeometry } from "./svg.ts";
 
 type Path = readonly number[];
 
@@ -51,6 +52,7 @@ const BLOCKED_TAGS = new Set([
   "base",
   "embed",
   "fencedframe",
+  "foreignobject",
   "frame",
   "frameset",
   "iframe",
@@ -96,11 +98,20 @@ export function compileTemplate(
     holes.set(hole, targets);
   }
 
-  function visit(node: TemplateNode, parent: DomNode, prefix: Path) {
+  function visit(
+    node: TemplateNode,
+    parent: DomNode,
+    prefix: Path,
+    inSvg = false,
+  ) {
+    if (inSvg && node.kind === "Text" && !node.value.trim()) return;
+    if (inSvg && node.kind !== "Element" && node.kind !== "Fragment") {
+      throw new TemplateCompileError("SVG accepts only static geometry");
+    }
     const path = [...prefix, parent.childNodes.length];
     switch (node.kind) {
       case "Fragment":
-        for (const child of node.children) visit(child, parent, prefix);
+        for (const child of node.children) visit(child, parent, prefix, inSvg);
         break;
       case "Text":
         parent.insertBefore(dom.createTextNode(node.value), null);
@@ -141,13 +152,54 @@ export function compileTemplate(
             "Template guest frames require a Component",
           );
         }
-        const element = dom.createElement(tag);
+        const svg = inSvg || lowerTag === "svg";
+        if (svg && (component || !svgTags.has(tag) || node.events.size)) {
+          throw new TemplateCompileError("Invalid static SVG element");
+        }
+        const element = svg
+          ? dom.createElementNS(svgNamespace, tag)
+          : dom.createElement(tag);
+        parent.insertBefore(element, null);
+        const attributes = component ? node.properties : node.attributes;
+        if (lowerTag === "cf-markdown" && node.children.length) {
+          const [child] = node.children;
+          if (
+            node.children.length !== 1 || attributes.has("content") ||
+            (child.kind !== "Text" && child.kind !== "Hole")
+          ) {
+            throw new TemplateCompileError(
+              "Markdown requires a single text source",
+            );
+          }
+          const target = {
+            path,
+            name: "content",
+            component,
+            sink: { kind: "Attribute" } as const,
+          };
+          if (child.kind === "Text") {
+            properties.push({ ...target, value: child.value });
+          } else {
+            const declaration = definition.holes.get(child.hole);
+            if (declaration?.sink.kind !== "Text") {
+              throw new TemplateCompileError("Expected Markdown text");
+            }
+            const targets = holes.get(child.hole) ?? [];
+            targets.push(target);
+            holes.set(child.hole, targets);
+          }
+        }
         if (lowerTag === "form") forms.push(path);
-        for (
-          const [name, attribute] of component
-            ? node.properties
-            : node.attributes
-        ) {
+        for (const [name, attribute] of attributes) {
+          if (svg) {
+            if (
+              attribute.kind !== "Constant" ||
+              !writeGeometry(element, name, constants.get(attribute.value))
+            ) {
+              throw new TemplateCompileError("Invalid static SVG attribute");
+            }
+            continue;
+          }
           if (isFormDestination(lowerTag, name.toLowerCase())) {
             throw new TemplateCompileError(
               "Template cannot set a native form submission destination",
@@ -176,9 +228,9 @@ export function compileTemplate(
         for (const [eventType, binding] of node.events) {
           events.push({ path, eventType, ...eventInputs(binding) });
         }
-        parent.insertBefore(element, null);
+        if (lowerTag === "cf-markdown") break;
         for (const child of node.children) {
-          visit(child, childContainer(element), path);
+          visit(child, childContainer(element), path, svg);
         }
         break;
       }

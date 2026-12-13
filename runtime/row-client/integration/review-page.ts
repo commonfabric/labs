@@ -1,7 +1,7 @@
 /** Holds the signing key inside the shell and exposes only review operations. */
 
 import { bindTextField } from "../src/bindings/mod.ts";
-import { registerRowComponents } from "../../ui/src/v2/row-components.ts";
+import { registerComponents } from "../src/boot/components.ts";
 import type { CFIframe } from "../../ui/src/v2/components/cf-iframe/index.ts";
 import {
   confirmAction,
@@ -10,7 +10,7 @@ import {
   type Review,
 } from "../src/trusted/mod.ts";
 
-registerRowComponents();
+registerComponents();
 const pair = await crypto.subtle.generateKey("Ed25519", false, [
   "sign",
   "verify",

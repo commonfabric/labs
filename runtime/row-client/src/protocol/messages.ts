@@ -199,6 +199,18 @@ export interface SavePatternResult {
   readonly result: SaveResult;
 }
 
+/** One installation in succession order, starting with the original plan. */
+export interface Installation {
+  /** Installed executable identity. */
+  readonly planHash: string;
+
+  /** Source identity independent of the signer. */
+  readonly bundleHash: string;
+
+  /** Whether this installation shares its predecessor's source. */
+  readonly sameBundle: boolean;
+}
+
 /** Only a permitted read distinguishes a plan without source (LABEL-96). */
 export type SourceResult =
   & { readonly planHash: string }
@@ -212,6 +224,9 @@ export type SourceResult =
         readonly export: string;
       };
       readonly debug?: Bytes;
+
+      /** Complete installation sequence on upgraded source replies. */
+      readonly history?: readonly Installation[];
     })
     | { readonly kind: "no-source" }
     | { readonly kind: "refused"; readonly reason: "refused" }

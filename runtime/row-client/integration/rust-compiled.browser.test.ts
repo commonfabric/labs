@@ -5,6 +5,7 @@ import { fromFileUrl, join } from "@std/path";
 
 import type { Page } from "playwright-core";
 
+import { sha256 } from "@commonfabric/content-hash";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { commitGesture, transfers } from "../scripts/browser-transfers.ts";
@@ -286,6 +287,151 @@ describe("Rust-compiled browser plans", { ignore: unitOnly }, () => {
     checkNativeModules(
       graph.modules.map((m: { specifier: string }) => m.specifier),
     );
+  });
+
+  it("renders a linked native view and updates its styled projection", async () => {
+    const dir = await Deno.makeTempDir();
+    try {
+      const coverage = join(dir, "coverage");
+      await run(Deno.execPath(), [
+        "run",
+        "--frozen",
+        "-A",
+        "--coverage=" + coverage,
+        builder,
+        "runtime/row-client/integration/linked.tsx",
+        dir,
+        "--compiler=rust",
+      ]);
+      await checkCompiler(coverage);
+      const { root: hash, plans } = JSON.parse(
+        await Deno.readTextFile(join(dir, "manifest.json")),
+      );
+      const lock = JSON.parse(
+        await Deno.readTextFile(join(dir, "instance.lock")),
+      );
+      expect(plans).toHaveLength(5);
+      expect(plans[0].hash).toBe(hash);
+      expect(plans[0].links).toHaveLength(3);
+      expect(plans[0].rootViewId).toBe(lock.views.active["entry#Panel.[UI]"]);
+      expect(plans[0].rootViewId).toBeGreaterThan(
+        lock.views.active["entry#Panel.[UI]/list/0"],
+      );
+      const config = join(dir, "server.json");
+      const server = JSON.parse(await Deno.readTextFile(config));
+      expect(server.plans).toHaveLength(5);
+      for (const plan of plans) {
+        expect(sha256(await Deno.readFile(join(dir, plan.file))).toHex()).toBe(
+          plan.hash,
+        );
+        for (const link of plan.links) {
+          expect(plans).toContainEqual(
+            expect.objectContaining({ name: link.target, hash: link.hash }),
+          );
+        }
+      }
+      for (const plan of plans.slice(1)) {
+        expect(plan.file).toBe("plans/" + plan.hash + ".plan");
+        expect(server.plans).toContain(join(dir, plan.file));
+        expect((await Deno.stat(join(dir, "plans", plan.hash + ".debug"))).size)
+          .toBeGreaterThan(0);
+      }
+      server.listen = "127.0.0.1:0";
+      await Deno.writeTextFile(config, JSON.stringify(server));
+      await withShell([
+        "runtime/row-client/demo/serve.ts",
+        "--dev-principals",
+        "2",
+        config,
+      ], (local) =>
+        chrome(async (page) => {
+          const errors: string[] = [];
+          page.on("pageerror", (error) => errors.push(error.message));
+          page.on("console", (message) => {
+            if (message.type() === "error") errors.push(message.text());
+          });
+          const socket = page.waitForEvent("websocket");
+          const response = await page.goto("http://" + local);
+          expect(response?.status()).toBe(200);
+          expect(await response!.text()).toContain("<h2>Measurements</h2>");
+          await page.locator('body[data-ready="true"]').waitFor();
+          expect(await page.locator("cf-markdown h2").textContent()).toBe(
+            "Measurements",
+          );
+          expect(await page.locator("aside strong").textContent()).toBe(
+            "Scale",
+          );
+          expect(await page.locator("section p").textContent()).toBe(
+            "Progress",
+          );
+          expect(
+            await page.locator("section").evaluate((node) => {
+              const style = getComputedStyle(node);
+              return [style.display, style.color, style.borderTopWidth];
+            }),
+          ).toEqual(["grid", "rgb(34, 197, 94)", "1px"]);
+          const meter = page.getByText("Meter", { exact: true });
+          expect(await meter.getAttribute("style")).toContain("15%");
+          await commitGesture(await socket, () =>
+            page.getByRole("button", { name: "Grow" }).click());
+          await page.locator('div[style*="65%"]').waitFor();
+          expect(
+            await meter.evaluate((node) =>
+              getComputedStyle(node).backgroundColor
+            ),
+          ).toBe("rgb(34, 197, 94)");
+          expect(errors).toEqual([]);
+        }));
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  });
+
+  it("updates a style hole in place inside slotted display components", async () => {
+    const script = await run(Deno.execPath(), [
+      "bundle",
+      "--platform",
+      "browser",
+      "runtime/row-client/integration/style-holes.ts",
+    ]);
+    await chrome(async (page) => {
+      await page.addScriptTag({ type: "module", content: script });
+      const meter = page.locator("cf-card div");
+      expect(
+        await meter.evaluate((node) => {
+          const before = node.getAttribute("style");
+          document.dispatchEvent(new Event("resize-meter"));
+          return [
+            before,
+            node.isConnected,
+            node.getAttribute("style"),
+            getComputedStyle(node).backgroundColor,
+          ];
+        }),
+      ).toEqual([
+        "width: 15%",
+        true,
+        "width: 65%; background-color: #22c55e",
+        "rgb(34, 197, 94)",
+      ]);
+      expect(
+        await page.locator("cf-badge").evaluate((node) =>
+          node.assignedSlot?.name
+        ),
+      ).toBe("header");
+      expect(
+        await page.locator("svg path").evaluate((node) =>
+          node instanceof SVGPathElement
+        ),
+      ).toBe(true);
+      expect(
+        await page.locator(
+          "cf-theme,cf-screen,cf-card,cf-badge,cf-avatar,cf-profile-badge",
+        ).evaluateAll((nodes) =>
+          nodes.filter((node) => node.shadowRoot).length
+        ),
+      ).toBe(6);
+    });
   });
 
   it("synchronizes Lunch Poll votes and host changes across reload", async () => {

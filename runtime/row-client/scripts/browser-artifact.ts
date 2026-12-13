@@ -19,6 +19,7 @@ export interface BrowserArtifact {
   readonly planBytes: Uint8Array<ArrayBuffer>;
   readonly lock: BrowserLock;
   readonly plan: {
+    views: ReadonlyMap<number, { template?: number }>;
     inputs: ReadonlyMap<number, unknown>;
     relations: ReadonlyMap<number, {
       scope: { variant: string };

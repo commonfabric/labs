@@ -90,7 +90,10 @@ export interface DomContainer extends DomNode {
 export interface DomElement extends DomContainer {
   readonly localName: string;
   readonly content?: unknown;
-  readonly style: Pick<CSSStyleDeclaration, "setProperty" | "removeProperty">;
+  readonly style:
+    & Pick<CSSStyleDeclaration, "setProperty" | "removeProperty">
+    & Partial<Pick<CSSStyleDeclaration, "getPropertyValue">>;
+  getAttribute(name: string): string | null;
   setAttribute(name: string, value: string): void;
   removeAttribute(name: string): void;
 }
@@ -100,6 +103,7 @@ export interface DomHost {
   readonly activeElement: DomNode | null;
   getSelection?(): DomSelection | null;
   createElement(tag: string): DomElement;
+  createElementNS(namespace: string, tag: string): DomElement;
   createTextNode(text: string): DomNode;
   createComment(text: string): DomNode;
   createDocumentFragment(): DomNode;

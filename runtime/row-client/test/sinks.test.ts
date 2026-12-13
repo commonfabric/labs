@@ -2,6 +2,7 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { decodeServerMessage, encodeMessage } from "../src/protocol/mod.ts";
 import { TrustedValue } from "../src/mod.ts";
 import { element, fixture, key, mount, setHole, template } from "./fixtures.ts";
 
@@ -330,6 +331,296 @@ describe("sinks", () => {
     ]);
     expect(paragraph.attributes.has("style")).toBe(false);
     expect(paragraph.properties.has("color")).toBe(false);
+  });
+
+  it("accepts layout, typography and paint through static and live styles", () => {
+    const { root, renderer } = fixture();
+    const css = [
+      'font-family: "Avenir Next", "Iowan Old Style", Palatino, Georgia, Inter, Helvetica Neue, sans-serif, serif, monospace, system-ui, -apple-system, ui-sans-serif, ui-serif, ui-monospace',
+      "flex: 1 0 auto",
+      "flex-wrap: wrap",
+      "flex-grow: 1",
+      "flex-shrink: 0",
+      "flex-basis: 20%",
+      "border: 1px solid #abc",
+      "border-top: none",
+      "border-right: 2px dotted gray",
+      "border-bottom: 1px solid black",
+      "border-left: 0",
+      "box-shadow: 0 2px 8px rgba(0,0,0,0.2)",
+      "cursor: pointer",
+      "text-overflow: ellipsis",
+      "white-space: nowrap",
+      "overflow-x: hidden",
+      "overflow-y: auto",
+      "opacity: .5",
+      "transition: opacity .2s ease-in, width 150ms linear",
+      "object-fit: cover",
+      "aspect-ratio: 16 / 9",
+      "grid-template-columns: repeat(2, minmax(0, 1fr))",
+      "grid-template-rows: auto 1fr",
+      "grid-column: 1 / -1",
+      "grid-row: span 2",
+      "place-items: center",
+      "letter-spacing: .1em",
+      "text-transform: uppercase",
+      "text-decoration: underline",
+      "user-select: none",
+      "word-break: break-all",
+      "overflow-wrap: anywhere",
+      "min-height: 0",
+      "max-height: 20rem",
+      "vertical-align: middle",
+      "position: sticky",
+      "top: 0",
+      "right: 0",
+      "bottom: 0",
+      "left: 0",
+      "inset: 0 1px",
+      "z-index: -2",
+      "--Tint_1: #abc",
+      "background-color: var(--Tint_1)",
+      "--space: 2rem",
+      "width: calc(100% - var(--space) * 2 / 3 + 1px)",
+      "height: calc((100% - 4px) / 2)",
+    ].join("; ");
+    renderer.registerTemplate(
+      key(1),
+      template(
+        element("time", [], [["style", { kind: "Constant", value: 0 }]]),
+      ),
+      new Map([[0, css]]),
+    );
+    renderer.registerTemplate(
+      key(2),
+      template(
+        element("progress", [], [["style", { kind: "Hole", hole: 0 }]]),
+        [{ kind: "Style" }],
+      ),
+    );
+    expect(renderer.apply([mount(1, 1), mount(2, 2), setHole(2, 0, css)]))
+      .toEqual([]);
+    expect(root.elements("time")[0].getAttribute("style")).toBe(css);
+    const bar = root.elements("progress")[0];
+    expect(bar.getAttribute("style")).toBe(css);
+    const changed = "width: 65%; background-color: #22c55e";
+    expect(renderer.apply([setHole(2, 0, changed)])).toEqual([]);
+    expect(bar.getAttribute("style")).toBe(changed);
+  });
+
+  it("clears the full style when any declaration is unsafe", () => {
+    const { root, renderer } = fixture();
+    renderer.registerTemplate(
+      key(1),
+      template(element("div", [], [["style", { kind: "Hole", hole: 0 }]]), [{
+        kind: "Style",
+      }]),
+    );
+    expect(renderer.apply([mount(1, 1)])).toEqual([]);
+    for (
+      const bad of [
+        "background: url(https://example.test)",
+        "cursor: URL(/x),auto",
+        "width: expression(alert(1))",
+        "@import 'remote'",
+        "position: fixed",
+        "z-index: 999999",
+        "z-index: 2.2",
+        "transition: all 1s",
+        "transition: width 1s url(x)",
+        "font-family: 'open",
+        "font-family: javascript:alert(1)",
+        "font-family: Avenir, url(x)",
+        "font-family: 'A; color:red'",
+        "--bad: url(x); color: var(--bad)",
+        "--bad: eXpression(x)",
+        "--bad: @import",
+        "--x: fixed; position: var(--x)",
+        "width: calc(100% - url(x))",
+        "width: calc(1px + )",
+        "width: calc(1px * color)",
+        "width: var(--x, url(x))",
+        "color: red !important",
+        "color: u\\72l(x)",
+        "color: e/**/xpression(x)",
+      ]
+    ) {
+      const errors = renderer.apply([
+        setHole(1, 0, "width: 20%"),
+        setHole(1, 0, "width: 25%; " + bad),
+      ]);
+      expect(errors).toEqual([{
+        kind: "sink-violation",
+        templateKey: key(1),
+        changeIndex: 1,
+        hole: 0,
+      }]);
+      expect(root.elements("div")[0].getAttribute("style")).toBeNull();
+    }
+  });
+
+  it("resolves a checked custom property with its original case", () => {
+    const { root, renderer } = fixture();
+    renderer.registerTemplate(
+      key(1),
+      template(
+        element("div", [], [
+          ["--Size", { kind: "Hole", hole: 0 }],
+          ["width", { kind: "Hole", hole: 1 }],
+        ]),
+        [{ kind: "Style" }, { kind: "Style" }],
+      ),
+    );
+    expect(
+      renderer.apply([
+        mount(1, 1),
+        setHole(1, 0, "8px"),
+        setHole(1, 1, "calc(100% - var(--Size))"),
+      ]),
+    ).toEqual([]);
+    expect(root.elements("div")[0].properties.get("--Size")).toBe("8px");
+    expect(renderer.apply([setHole(1, 0, "url(/x)")])[0].kind).toBe(
+      "sink-violation",
+    );
+    expect(root.elements("div")[0].properties.has("--Size")).toBe(false);
+  });
+
+  it("creates SVG geometry in the SVG namespace", () => {
+    const { root, renderer } = fixture();
+    renderer.registerTemplate(
+      key(1),
+      template(element("svg", [
+        element("g", [
+          element("path", [], [["d", { kind: "Constant", value: 1 }], [
+            "stroke",
+            { kind: "Constant", value: 2 },
+          ]]),
+          ...["circle", "rect", "line", "polyline", "polygon", "ellipse"].map(
+            (tag) => element(tag),
+          ),
+        ]),
+      ], [["viewBox", { kind: "Constant", value: 0 }]])),
+      new Map([[0, "0 0 24 24"], [1, "M0 1L2 3Z"], [2, "currentColor"]]),
+    );
+    expect(renderer.apply([mount(1, 1)])).toEqual([]);
+    expect(root.elements("svg")[0].getAttribute("viewBox")).toBe("0 0 24 24");
+    const path = root.descendants("path")[0];
+    expect(path.namespaceURI).toBe("http://www.w3.org/2000/svg");
+    expect(path.getAttribute("d")).toBe("M0 1L2 3Z");
+  });
+
+  it("rejects nonstatic, executable and resource-bearing SVG nodes", () => {
+    for (
+      const child of [
+        element("foreignObject"),
+        element("script"),
+        element("use"),
+        element("a"),
+        ...["onclick", "href", "xlink:href", "fill", "style"].map((name) =>
+          element("path", [], [[name, { kind: "Constant", value: 0 }]])
+        ),
+        element("path", [], [["d", { kind: "Hole", hole: 0 }]]),
+      ]
+    ) {
+      const { root, renderer } = fixture();
+      renderer.registerTemplate(
+        key(1),
+        template(element("svg", [child]), [{ kind: "Attribute" }]),
+        new Map([[0, "url(/x)"]]),
+      );
+      expect(renderer.apply([mount(1, 1)])[0].kind).toBe("invalid-template");
+      expect(root.childNodes).toEqual([]);
+    }
+  });
+
+  it("keeps new tabs isolated across attribute writes and resets", () => {
+    const { root, renderer } = fixture();
+    renderer.registerTemplate(
+      key(1),
+      template(
+        element("a", [], [
+          ["target", { kind: "Constant", value: 0 }],
+          ["rel", { kind: "Hole", hole: 0 }],
+        ]),
+        [{ kind: "Attribute" }],
+      ),
+      new Map([[0, "_blank"]]),
+    );
+    expect(renderer.apply([mount(1, 1)])).toEqual([]);
+    const link = root.elements("a")[0];
+    expect(link.getAttribute("target")).toBe("_blank");
+    for (const rel of ["opener", undefined]) {
+      expect(renderer.apply([setHole(1, 0, rel)])).toEqual([]);
+      expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+    }
+  });
+
+  it("renders Markdown as text and selected elements with only web links", () => {
+    const { root, renderer } = fixture();
+    renderer.registerTemplate(
+      key(1),
+      template({
+        kind: "Component",
+        component: "cf-markdown",
+        properties: new Map([["content", { kind: "Hole", hole: 0 }]]),
+        children: [],
+        events: new Map(),
+      }, [{ kind: "ComponentProperty", property: "content" }]),
+    );
+    const content = [
+      "# Title",
+      "**Bold** *italic* `code`",
+      "- one",
+      "- two",
+      "1. first",
+      "> quote",
+      "```",
+      "<script>alert(1)</script>",
+      "```",
+      "<img src=x onerror=alert(1)>",
+      "[web](https://example.test) [bad](javascript:alert) [local](/path)",
+    ].join("\n");
+    expect(renderer.apply([mount(1, 1), setHole(1, 0, content)])).toEqual([]);
+    const markdown = root.elements("cf-markdown")[0];
+    for (const tag of ["h1", "strong", "em", "pre", "ol", "ul", "blockquote"]) {
+      expect(markdown.descendants(tag)).toHaveLength(1);
+    }
+    expect(markdown.descendants("code")).toHaveLength(2);
+    expect(markdown.descendants("li")).toHaveLength(3);
+    expect(markdown.descendants("a").map((node) => node.getAttribute("href")))
+      .toEqual(["https://example.test"]);
+    expect(markdown.descendants("script")).toEqual([]);
+    expect(markdown.descendants("img")).toEqual([]);
+    expect(renderer.apply([setHole(1, 0, "## New")])).toEqual([]);
+    expect(markdown.textContent).toBe("New");
+    expect(markdown.descendants("a")).toEqual([]);
+  });
+
+  it("decodes CRAB tag 3 after debug and rejects inconsistent succession", () => {
+    const planHash = "ab".repeat(32);
+    const bundleHash = "12".repeat(32);
+    const result = {
+      kind: "found",
+      planHash,
+      bundleHash,
+      compilerVersion: "v1",
+      entry: "a.ts",
+      modules: new Map([["a.ts", Uint8Array.of(97)]]),
+      debug: Uint8Array.of(42),
+      history: [
+        { planHash: "cd".repeat(32), bundleHash, sameBundle: false },
+        { planHash, bundleHash, sameBundle: true },
+      ],
+    } as const;
+    const reply = { kind: "bundle", seq: 1n, requestId: 2, result } as const;
+    const bytes = encodeMessage(reply);
+    expect(bytes[5 + 1 + 8 + 4 + 32]).toBe(3);
+    expect(decodeServerMessage(bytes)).toEqual(reply);
+    expect(() => decodeServerMessage(bytes.slice(0, -1))).toThrow();
+    bytes[bytes.length - 1] = 0;
+    expect(() => decodeServerMessage(bytes)).toThrow(
+      "Invalid installation history",
+    );
   });
 
   it("requires an actual trusted marker for the policy named by the sink", () => {

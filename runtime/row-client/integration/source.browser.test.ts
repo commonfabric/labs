@@ -79,8 +79,9 @@ async function selectRoot(dir: string, fixture: string, text: string) {
     entry,
     lock,
     modules: [[entry, new TextEncoder().encode(text).toBase64()]],
-    compilerVersion: "commonfabric-core-compiler",
-    declaration: { module: entry, export: "default" },
+    debug: Uint8Array.from(expected.debug).toBase64(),
+    compilerVersion: expected.compilerVersion,
+    declaration: { module: entry, export: expected.export },
   };
   return { config, planHash, lock, found };
 }
@@ -177,21 +178,23 @@ function fetchSource(page: Page, hash: string) {
         ([path, bytes]) => [path, bytes.toBase64()],
       ),
       lock: result.lock?.toBase64(),
+      debug: result.debug?.toBase64(),
     };
   }, hash);
 }
 
 /** Submits the editor's snapshot on the mounted host's connection. */
-function savePattern(page: Page, text: string) {
-  return page.evaluate(async ({ entry, text }) => {
+function savePattern(page: Page, text: string, lock: string) {
+  return page.evaluate(async ({ entry, text, lock }) => {
     const result = await document.sourceHost.savePattern({
       entry,
+      lock: Uint8Array.fromBase64(lock),
       modules: new Map([[entry, new TextEncoder().encode(text)]]),
     });
     return result.kind === "accepted"
       ? { ...result, lock: result.lock.toBase64() }
       : result;
-  }, { entry, text });
+  }, { entry, text, lock });
 }
 
 describe("source", { ignore: unitOnly }, () => {
@@ -221,14 +224,16 @@ describe("source", { ignore: unitOnly }, () => {
           planHash: unknown,
           reason: "refused",
         });
-        expect(await savePattern(other, source)).toEqual({ kind: "refused" });
+        expect(await savePattern(other, source, lock)).toEqual({
+          kind: "refused",
+        });
         expect(guest.requests).toEqual(["save"]);
         firstReply(guest.traffic());
         expect(guest.traffic().outbound[0]).toBe(0xc2);
         expect(await fetchSource(owner, planHash)).toEqual(missing);
 
         const offset = cold.traffic().outbound.length;
-        const saved = await savePattern(owner, source);
+        const saved = await savePattern(owner, source, lock);
         expect(saved).toEqual({
           kind: "accepted",
           planHash,
@@ -296,7 +301,7 @@ describe("source", { ignore: unitOnly }, () => {
         });
 
         // LABEL-96 follows live plan delivery, even for the author of an edit.
-        const edited = await savePattern(owner, edit);
+        const edited = await savePattern(owner, edit, lock);
         expect(edited.kind).toBe("accepted");
         if (edited.kind !== "accepted") {
           throw new Error("Expected accepted edit");
@@ -316,7 +321,17 @@ describe("source", { ignore: unitOnly }, () => {
       expect(next.planHash).toBe(editedHash);
       await visit(server, next.config, async (owner, wire) => {
         const cold = await open(owner, wire, 0, next.found.bundleHash);
-        expect(await fetchSource(owner, editedHash)).toEqual(next.found);
+        expect(await fetchSource(owner, editedHash)).toEqual({
+          ...next.found,
+          history: [
+            { planHash, bundleHash: found.bundleHash, sameBundle: false },
+            {
+              planHash: editedHash,
+              bundleHash: next.found.bundleHash,
+              sameBundle: false,
+            },
+          ],
+        });
         expect(cold.requests).toEqual(["source"]);
         expect(firstReply(cold.traffic())[0]).toBe(0xc2);
         expect(cold.errors).toEqual([]);

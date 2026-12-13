@@ -45,6 +45,9 @@ export async function linkTool(
     ...selection,
   ]);
   const args = ["--edition=2024", "-o", target, source];
+  // Cargo may report both a build dependency and a normal library for a
+  // crate. Give rustc a single explicit path for each extern name.
+  const libraries = new Map<string, string>();
   let executable = "";
   for (const line of output.split("\n")) {
     const artifact = JSON.parse(line);
@@ -68,10 +71,11 @@ export async function linkTool(
       const lib = artifact.filenames.find((path: string) =>
         path.endsWith(".rlib")
       );
-      if (lib) args.push("--extern", name + "=" + lib);
+      if (lib) libraries.set(name, lib);
     }
   }
   if (!executable) throw new Error("Missing executable " + binary);
+  for (const [name, lib] of libraries) args.push("--extern", name + "=" + lib);
   args.push("-L", "dependency=" + join(executable, "../deps"));
   await run("rustc", args);
   return executable;
