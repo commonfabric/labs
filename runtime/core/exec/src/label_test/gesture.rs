@@ -30,7 +30,7 @@ pub struct Gesture<'a> {
     pub evidence: &'a [u8],
 }
 
-// RULING-NEEDED: LABEL-94. Missing or mismatched evidence refuses the release.
+// RULING-PENDING(LABEL-94). Missing or mismatched evidence refuses the release.
 /// Releases only the location. Every bound label must still fit the destination.
 pub fn install(
     writer: &Writer<'_>,

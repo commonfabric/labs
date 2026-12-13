@@ -71,7 +71,7 @@ impl Clearance {
         value_digest: Option<&str>,
     ) -> bool {
         let principal = make_principal(self.now, &self.requirements.facts);
-        // RULING-NEEDED: LABEL-92
+        // RULING-PENDING(LABEL-92)
         label.allows(&principal) && self.satisfies_integrity(label, value_digest)
     }
 

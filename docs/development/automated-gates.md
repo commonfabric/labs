@@ -124,6 +124,10 @@ Each of these gates fails CI on its own, and none of them run as part of
   CI never reads the specification itself. A citation written on purpose to
   something else is recorded in `EXEMPTIONS` in the task, and an entry whose
   file stopped writing its citation fails the same way
+- `deno task check-host-boundary` — a workload name or fixed slot reference in
+  compiled row production sources, or code in a host adapter that interprets
+  plan instructions. The Compiled row core workflow runs this SERVER-6 check
+  on every pull request. It scans comments and string literals as well as code
 - `deno task check-verb-session-sync` — a `cf` command or act reference in
   `docs/common/verbs/the-verb-session.md` or
   `docs/common/verbs/session-walkthrough.md` that its demo script does not back;

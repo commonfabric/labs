@@ -28,7 +28,8 @@ fn refused(label: &TimedLabel) -> Unavailable {
     }
 }
 
-// RULING-NEEDED: LABEL-92 and LABEL-93. The kernel owns the comparison.
+// RULING-PENDING(LABEL-92) RULING-PENDING(LABEL-93).
+// The kernel owns the comparison.
 impl Required<'_> {
     pub fn read(&mut self, value: &Datum) -> Outcome<Datum> {
         if cfc::readable(value, self.viewer, self.labels) != Ok(true)

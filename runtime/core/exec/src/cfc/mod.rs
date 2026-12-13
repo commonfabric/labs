@@ -203,7 +203,7 @@ pub(crate) fn membership(
     labels: &mut LabelDictionary,
 ) -> Result<TimedLabel, Refusal> {
     let declared = world.existence.get(&relation).ok_or(Refusal::Refused)?;
-    // RULING-NEEDED: LABEL-80
+    // RULING-PENDING(LABEL-80)
     let bound = world.existence_ceilings.get(&relation).or_else(|| {
         world
             .destinations

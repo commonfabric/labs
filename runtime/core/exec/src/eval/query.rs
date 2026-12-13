@@ -201,7 +201,7 @@ impl Read<'_, '_> {
     fn observe(&mut self, label: &TimedLabel) -> Result<(), Refusal> {
         let clearance = self.evaluator.session.clearance();
         self.observation = cfc::join(self.labels, &self.observation, label)?;
-        // RULING-NEEDED: LABEL-92
+        // RULING-PENDING(LABEL-92)
         if !self
             .labels
             .can_access_id(clearance, label)
