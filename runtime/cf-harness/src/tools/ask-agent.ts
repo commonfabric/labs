@@ -150,6 +150,12 @@ export const askAgentTool: HarnessToolDefinition<
       return refuse(`answer: ${parsed.error}`);
     }
     const { schema } = parsed;
+    if (role === "research" && reading !== undefined) {
+      return refuse(
+        "a reading run asks only logged-in agents about its session",
+        "not_allowed",
+      );
+    }
     if (session !== undefined) {
       // The person's answer to a request to act in the session changes its
       // page, and the page decides what its agent may be asked.
@@ -170,12 +176,6 @@ export const askAgentTool: HarnessToolDefinition<
     }
     const asked = context.toolInputCfcLabel?.confidentiality ?? [];
     let spec: BrowsingAgentSpec;
-    if (role === "research" && reading !== undefined) {
-      return refuse(
-        "a reading run asks only logged-in agents about its session",
-        "not_allowed",
-      );
-    }
     if (role === "research") {
       if (record.kind !== "read-only") {
         return refuse(

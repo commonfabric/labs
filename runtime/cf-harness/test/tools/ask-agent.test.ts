@@ -456,5 +456,35 @@ describe("ask-agent", () => {
       expect(output).toMatchObject({ status: "error", code: "not_allowed" });
       expect(asked).toEqual([]);
     });
+
+    it("refuses a research agent without waiting for the person to answer what they are asked in the session", async () => {
+      const shop = await open("locked-down", `${SHOP}/`);
+      const person = host.keepPersonWaiting();
+      const handOff = sessions.perform(shop, {
+        action: "handoff",
+        reason: "choice",
+      });
+      await person.asked;
+      const settled: string[] = [];
+      const asking = engineFor(reading().browsing, { runner: passing })
+        .invokeBuiltinTool("ask_agent", {
+          role: "research",
+          session: shop,
+          question: "Where is the shop?",
+          answer: { type: "boolean" },
+        }).then(({ output }) => {
+          settled.push("refused");
+          person.answer();
+          return output;
+        });
+      const answered = handOff.then(() => settled.push("answered"));
+
+      expect(await asking).toMatchObject({
+        status: "error",
+        code: "not_allowed",
+      });
+      await answered;
+      expect(settled).toEqual(["refused", "answered"]);
+    });
   });
 });
