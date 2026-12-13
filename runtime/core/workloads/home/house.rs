@@ -465,6 +465,7 @@ pub fn run(samples: usize) {
 
 #[test]
 fn one_admitted_event_instantiates_the_shelf_and_overview_privately() {
+    let _probe = io_probe_lock();
     let mut db = empty(Rows);
     let ids = create(&mut db, 5, &mut Sample::default());
     assert_eq!(
@@ -504,6 +505,7 @@ fn one_admitted_event_instantiates_the_shelf_and_overview_privately() {
 }
 #[test]
 fn one_home_response_pulls_only_the_visible_directory_rows() {
+    let _probe = io_probe_lock();
     let mut db = empty(Rows);
     create(&mut db, 12, &mut Sample::default());
     db.park();

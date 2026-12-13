@@ -670,5 +670,11 @@ fn t_tgt_13_control_rejects_unmatched_endpoints_and_syncs() {
 }
 
 #[cfg(test)]
+fn io_probe_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 #[allow(dead_code)]
 pub mod parked;
