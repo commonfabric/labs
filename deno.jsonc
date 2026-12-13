@@ -77,6 +77,7 @@
     "check-host-boundary": "deno run --allow-read ./tasks/check-host-boundary.ts",
     "check-dependency-direction": "deno run --allow-read --allow-run=git ./tasks/check-dependency-direction.ts",
     "cfcheck": "deno run -A ./tasks/cfcheck.ts",
+    "check-row-patterns": "deno run -A --frozen ./tasks/check-row-patterns.ts",
     "pattern-compat": "deno run -A ./tasks/pattern-compat.ts",
     "pattern-vintage": "deno run -A ./tasks/pattern-vintage.ts",
     "check-baselines-append-only": "deno run --allow-read --allow-run=git ./tasks/check-baselines-append-only.ts",

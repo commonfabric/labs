@@ -16,8 +16,18 @@
 import { expandGlob, walkSync } from "@std/fs";
 import { parse as parseJsonc } from "@std/jsonc";
 import * as path from "@std/path";
+
+import {
+  readDenoConfig,
+  runDenoCheckWithTemporaryConfig,
+} from "@commonfabric/test-support/isolated-deno";
 import { FragmentWriter } from "@commonfabric/test-support/records";
-import { packageDirOf, withoutPackageParent } from "./package-layout.ts";
+
+import {
+  packageDirOf,
+  ROW_PATTERNS_DIR,
+  withoutPackageParent,
+} from "./package-layout.ts";
 import { readWorkspaceMembers } from "./workspace-tests.ts";
 
 // Directory paths (no glob expansion needed).
@@ -63,6 +73,7 @@ const DIRS = [
   "base/pattern-contract",
   "base/pattern-language",
   "base/ui-handles",
+  ROW_PATTERNS_DIR,
   "patterns/apps/annotation",
   "patterns/apps/annotation-manager",
   "patterns/apps/bookmarks",
@@ -705,6 +716,25 @@ interface GroupResult {
   output: string;
 }
 
+/**
+ * Checks rewrites with the authoring package's JSX declarations. The root
+ * config supplies the workspace graph and defaults JSX to the runner.
+ */
+export async function checkRowTypes(root: string, files: string[]) {
+  const config = await readDenoConfig(path.join(root, "deno.jsonc"));
+  const language = await readDenoConfig(
+    path.join(root, "base/pattern-language/deno.jsonc"),
+  );
+  config.compilerOptions.jsxImportSource =
+    language.compilerOptions.jsxImportSource;
+  return runDenoCheckWithTemporaryConfig({
+    root,
+    config,
+    files,
+    tempConfigPrefix: "row-patterns",
+  });
+}
+
 /** Runs one scope's `deno check`; a spawn failure is that group's failure. */
 export async function checkGroup(
   scope: string,
@@ -714,20 +744,22 @@ export async function checkGroup(
   cwd: string = Deno.cwd(),
 ): Promise<GroupResult> {
   const startedAt = performance.now();
-  const args = ["check", ...(reload ? ["--reload"] : []), ...paths];
+  const args = [...(reload ? ["--reload"] : []), ...paths];
   let success = false;
   let output = "";
   try {
     // The paths are collected relative to the tree they were found in,
     // so the check runs there. Without this a caller pointing at another
     // tree would collect that tree's paths and check this one's.
-    const result = await new Deno.Command(execPath, {
-      args,
-      cwd,
-      env: { DENO_V8_FLAGS: "--max-old-space-size=8192" },
-      stdout: "piped",
-      stderr: "piped",
-    }).output();
+    const result = scope === ROW_PATTERNS_DIR
+      ? await checkRowTypes(cwd, args)
+      : await new Deno.Command(execPath, {
+        args: ["check", ...args],
+        cwd,
+        env: { DENO_V8_FLAGS: "--max-old-space-size=8192" },
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
     success = result.success;
     output = new TextDecoder().decode(result.stdout) +
       new TextDecoder().decode(result.stderr);

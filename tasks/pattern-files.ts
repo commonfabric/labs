@@ -5,14 +5,19 @@
  * Shared by `cfcheck.ts` (type-checks them) and `pattern-compat.ts` (proves
  * each one can still be applied over its deployed predecessors). The two must
  * agree on the set: a file cfcheck compiles but pattern-compat skips is a
- * pattern that can ship without an updatability proof.
+ * pattern that can ship without an updatability proof. Compiled-row sources
+ * have their own collector for `check-row-patterns.ts`.
  */
 
+import { walk } from "@std/fs/walk";
 import { fromFileUrl } from "@std/path/from-file-url";
 import { join } from "@std/path/join";
 import { relative } from "@std/path/relative";
+
 import { currentPatternKey } from "@commonfabric/runner";
+
 import { CONNECTOR_PATTERN_SOURCES } from "../connectors/pattern-sources.ts";
+import { ROW_PATTERNS_DIR } from "./package-layout.ts";
 
 /** The repository root, absolute, whatever directory a task was started in. */
 export const REPO_ROOT = fromFileUrl(new URL("..", import.meta.url)).replace(
@@ -37,7 +42,7 @@ export interface PatternTree {
   readonly programRoot?: string;
 }
 
-/** Every source tree covered by the pattern type and compatibility checks. */
+/** The trees shared by `cfcheck` and the deployment compatibility check. */
 export const PATTERN_TREES: readonly PatternTree[] = [
   { directory: PATTERNS_DIR },
   ...CONNECTOR_PATTERN_SOURCES.map((source) => ({
@@ -143,6 +148,13 @@ export function isPatternSource(
 ): boolean {
   if (!path.endsWith(".ts") && !path.endsWith(".tsx")) return false;
   if (path.endsWith(".test.ts") || path.endsWith(".test.tsx")) return false;
+  const normalized = normalizePatternPath(path).replace(/^\.\//, "");
+  if (
+    normalized.startsWith(`${ROW_PATTERNS_DIR}/`) ||
+    normalized.startsWith(
+      `${normalizePatternPath(REPO_ROOT)}/${ROW_PATTERNS_DIR}/`,
+    )
+  ) return false;
   const key = patternKey(path, patternsDir);
   if (NON_PATTERN_FILES.has(key)) return false;
   const fileName = iframeFileName(key);
@@ -188,6 +200,12 @@ function iframeFileName(key: string): string | undefined {
 export async function collectPatternFiles(
   dir: string = PATTERNS_DIR,
 ): Promise<string[]> {
+  if (
+    normalizePatternPath(dir).replace(/\/$/, "").split("/").at(-1) ===
+      ROW_PATTERNS_DIR
+  ) {
+    return [];
+  }
   const files: string[] = [];
 
   async function walk(current: string) {
@@ -223,6 +241,23 @@ export async function collectAllPatternFiles(
   return found.flat()
     .map((file) => normalizePatternPath(relative(repoRoot, file)))
     .sort();
+}
+
+/** Returns the compiled-row entries and their modules relative to `repoRoot`. */
+export async function collectRowPatternFiles(
+  repoRoot: string,
+): Promise<string[]> {
+  const files: string[] = [];
+  for await (
+    const entry of walk(join(repoRoot, ROW_PATTERNS_DIR), {
+      includeDirs: false,
+      exts: [".ts", ".tsx"],
+    })
+  ) {
+    if (!entry.isFile || /\.test\.tsx?$/.test(entry.name)) continue;
+    files.push(normalizePatternPath(relative(repoRoot, entry.path)));
+  }
+  return files.sort();
 }
 
 /**
