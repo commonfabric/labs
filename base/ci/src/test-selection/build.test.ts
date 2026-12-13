@@ -3,6 +3,7 @@ import {
   AliasResolver,
   buildObjectBody,
   type RunContext,
+  type SeenRun,
   type StoredReport,
   testIdentityKey,
   type TestRecord,
@@ -10,6 +11,8 @@ import {
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
+  aggregateChunks,
+  type AggregateState,
   buildManifest,
   CI_SOURCE,
   coldStart,
@@ -31,11 +34,7 @@ import {
   resolveHistory,
   vanished,
 } from "./build.ts";
-import {
-  MANIFEST_SCHEMA_VERSION,
-  parseManifest,
-  serializeManifest,
-} from "./manifest.ts";
+import { MANIFEST_SCHEMA_VERSION, parseManifest } from "./manifest.ts";
 import type { Suite } from "../test-topology/suite.ts";
 import {
   excusedMeasurementName,
@@ -52,7 +51,6 @@ import {
   type IdentityState,
   lastMainIn,
   NEW_REAL_TEST_FAILURE_RULE,
-  parseContext,
   samplesOf,
   sealDay,
   serializeContext,
@@ -1128,10 +1126,10 @@ describe("build", () => {
         replaying([stored(CI_NAME, context({ commit: "c1" }), [record()])]),
       );
       const saved = parseAggregate(
-        JSON.stringify(first.finish().aggregate),
+        [...aggregateChunks(first.finish().aggregate)].join(""),
         TEST_DIALS,
       )!;
-      expect(saved.context!.outcomesAtCommit.length).toBeGreaterThan(0);
+      expect(saved.context!.outcomesAtCommit.size).toBeGreaterThan(0);
 
       const second = new Fold(
         saved,
@@ -2054,6 +2052,63 @@ describe("build", () => {
     });
   });
 
+  describe("aggregateChunks()", () => {
+    const FIRST = testIdentityKey({ k: "unit", s: "bakery", n: "kneads" });
+    const SECOND = testIdentityKey({ k: "unit", s: "bakery", n: "proves" });
+    const GONE = testIdentityKey({ k: "unit", s: "bakery", n: "forgotten" });
+
+    /** An aggregate that remembers two commits, one test having no state. */
+    function remembering(): AggregateState {
+      const context = emptyContext();
+      const run: SeenRun = {
+        place: "main",
+        ci: { runId: "7", runAttempt: 1, job: "Test (1/8)" },
+      };
+      for (const commit of ["c1", "c2"]) {
+        context.outcomesAtCommit.set(commit, {
+          day: "2026-08-19",
+          identities: new Map([
+            [SECOND, new Map([["pass", run], ["fail", undefined]])],
+            [FIRST, new Map([["pass", undefined]])],
+            [GONE, new Map([["fail", run]])],
+          ]),
+        });
+      }
+      context.recentCommits.push("c1", "c2");
+      return {
+        ...emptyAggregate("2026-08-20"),
+        context,
+        states: { [FIRST]: emptyState(), [SECOND]: emptyState() },
+      };
+    }
+
+    const text = (aggregate: AggregateState) =>
+      [...aggregateChunks(aggregate)].join("");
+
+    it("writes what `parseAggregate()` reads back", () => {
+      const aggregate = remembering();
+      const read = parseAggregate(text(aggregate), TEST_DIALS)!;
+      expect(read.context).toEqual(aggregate.context);
+      expect(Object.keys(read.states)).toEqual([FIRST, SECOND]);
+      expect(text(read)).toBe(text(aggregate));
+    });
+
+    it("writes the form an aggregate has had on one line, over several", () => {
+      const aggregate = remembering();
+      const whole = JSON.stringify({
+        ...aggregate,
+        context: serializeContext(aggregate.context!),
+      });
+      expect(text(aggregate).split("\n").length).toBeGreaterThan(10);
+      expect(JSON.stringify(JSON.parse(text(aggregate)))).toBe(whole);
+    });
+
+    it("writes an aggregate that holds no context", () => {
+      const { context: _, ...aggregate } = remembering();
+      expect(JSON.parse(text(aggregate))).toEqual(aggregate);
+    });
+  });
+
   describe("departed()", () => {
     /** A suite claiming nothing, holding the skips a case gives it. */
     function empty(
@@ -2766,7 +2821,7 @@ describe("build", () => {
         excluded: EXCLUDED,
       });
       expect(manifest.entries.length).toBe(2);
-      expect(parseManifest(serializeManifest(manifest))).toEqual(manifest);
+      expect(parseManifest(JSON.stringify(manifest))).toEqual(manifest);
     });
 
     it("carries the runs an identity disagreed across, through its own validator", async () => {
@@ -2806,7 +2861,7 @@ describe("build", () => {
         commit: "c1",
         failed: { place: "main", ci: { ...job, runAttempt: 1 } },
       }]);
-      expect(parseManifest(serializeManifest(manifest))).toEqual(manifest);
+      expect(parseManifest(JSON.stringify(manifest))).toEqual(manifest);
     });
 
     it("takes the last day an identity actually ran, not the last it holds", () => {
@@ -2947,7 +3002,7 @@ describe("build", () => {
       expect(byName.get("space > writes")?.lastRun).toBe("2026-08-20");
       expect(byName.get("space > reads")?.lastRun).toBe("2026-08-20");
       expect(byName.get("space > reads")?.lastFailure).toBeUndefined();
-      expect(parseManifest(serializeManifest(manifest))).toEqual(manifest);
+      expect(parseManifest(JSON.stringify(manifest))).toEqual(manifest);
     });
   });
 });
@@ -3761,14 +3816,14 @@ describe("history held under a name an alias has since replaced", () => {
     context.credited.set(`${testIdentityKey(OLD)} c1 fix`, "2026-08-10");
     context.credited.set(`${testIdentityKey(OLD)} c2 late`, "2026-08-16");
     const after = new Fold(
-      { ...emptyAggregate("2026-08-19"), context: serializeContext(context) },
+      { ...emptyAggregate("2026-08-19"), context },
       RENAMED,
       "2026-08-20",
       TEST_DIALS,
       "main",
     ).finish().aggregate;
     expect(
-      [...parseContext(after.context, TEST_DIALS).credited.keys()].sort(),
+      [...after.context!.credited.keys()].sort(),
     ).toEqual(
       [
         `${testIdentityKey(NEW)} c1 fix`,

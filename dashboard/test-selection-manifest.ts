@@ -40,6 +40,7 @@ import {
   type ManifestEntry,
   MANIFEST_SCHEMA_VERSION,
   objectUrl,
+  parseJsonStream,
   parseManifest,
   testIdentityKey,
   type WithheldEntry,
@@ -127,16 +128,11 @@ export async function readManifest(
   }
   // The store serves these with transcoding, so a plain fetch has
   // already decoded the gzip the object is stored under.
-  const text = await response.text();
+  //
   // A manifest holds every identity the store knows, so the body is
   // parsed once here and the one value answers both questions asked of
   // it.
-  let body: unknown;
-  try {
-    body = JSON.parse(text);
-  } catch {
-    throw new Error(`manifest ${name}: not a manifest`);
-  }
+  const body = await parseJsonStream(response.body);
   const manifest = parseManifest(body);
   if (manifest !== undefined) {
     // A lane naming a test the corpus lacks leaves the share of the corpus

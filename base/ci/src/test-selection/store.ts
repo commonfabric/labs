@@ -13,6 +13,7 @@
 import {
   listObjectTimes,
   objectUrl,
+  parseJsonStream,
   type TimedObject,
 } from "@commonfabric/test-support/records";
 import type { RecordStore } from "../record-store.ts";
@@ -182,7 +183,9 @@ export async function fetchManifest(options: {
   }
   let ahead: string | undefined;
   for (const objectName of candidates) {
-    let text: string;
+    // One parse for both questions, because a manifest is the whole
+    // corpus and this asks them of every candidate.
+    let body: unknown;
     try {
       const response = await doFetch(objectUrl(bucket, objectName));
       if (!response.ok) {
@@ -193,20 +196,12 @@ export async function fetchManifest(options: {
       }
       // The store serves these with transcoding, so a plain fetch has
       // already decoded the gzip the object is stored under.
-      text = await response.text();
+      body = await parseJsonStream(response.body);
     } catch (error) {
       return {
         absent: `reading ${objectName} failed: ${error}`,
         unreachable: true,
       };
-    }
-    // One parse for both questions, because a manifest is the whole
-    // corpus and this asks them of every candidate.
-    let body: unknown;
-    try {
-      body = JSON.parse(text);
-    } catch {
-      body = undefined;
     }
     const manifest = parseManifest(body);
     if (manifest !== undefined) return { manifest, objectName };

@@ -2,7 +2,6 @@ import { expect } from "@std/expect";
 import {
   AliasResolver,
   parseManifest,
-  serializeManifest,
   testIdentityKey,
 } from "@commonfabric/test-support/records";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -64,7 +63,7 @@ describe("manifest", () => {
 
     it("survives the format's own validator", () => {
       const manifest = sampleManifest();
-      expect(parseManifest(serializeManifest(manifest))?.dials).toEqual(
+      expect(parseManifest(JSON.stringify(manifest))?.dials).toEqual(
         dialSnapshot(TEST_DIALS, new Map()),
       );
     });

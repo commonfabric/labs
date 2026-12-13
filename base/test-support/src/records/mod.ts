@@ -124,11 +124,13 @@ export type { ServiceAccountKey } from "./gcp-auth.ts";
 export {
   createObject,
   gunzipToText,
+  gzipBytes,
   gzipChunks,
   gzipText,
   STORE_WRITE_SCOPE,
 } from "./store.ts";
 export type { CreateObjectOptions, CreateObjectResult } from "./store.ts";
+export { jsonChunks, parseJsonStream } from "./json-stream.ts";
 export {
   listObjects,
   listObjectSizes,
@@ -156,7 +158,6 @@ export {
   parseSeenRun,
   parseTestFailure,
   SELECTION_AREA,
-  serializeManifest,
   writtenAhead,
 } from "./selection.ts";
 export {

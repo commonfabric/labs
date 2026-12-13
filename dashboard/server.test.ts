@@ -57,7 +57,6 @@ import { SERVING_VERSION, VERSION_HEADER } from "./version.ts";
 import { receivedText } from "./sent-text.ts";
 import {
   sampleManifest,
-  serializeManifest,
 } from "@commonfabric/test-support/records";
 import { afterEach, beforeEach, describe, it, test } from "@commonfabric/test-support/test";
 import {
@@ -2094,7 +2093,7 @@ boardTest("sse: a serving tick sends an open live page its new markup, and only 
 
     const manifest = sampleManifest({ generatedAt: "2026-09-25T20:00:00.000Z" });
     published[`${selectionPrefix(LABS_DATASET)}manifest-${manifest.generatedAt}-x.json.gz`] =
-      serializeManifest(manifest);
+      JSON.stringify(manifest);
     now += MANIFEST_SHARE_MS + 1;
     await serveTick(() => {});
     assertStringIncludes(await chunk(reader), "event: ping\n");

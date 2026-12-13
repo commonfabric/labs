@@ -162,6 +162,23 @@ describe("ObservationSpool", () => {
       expect([...spool]).toEqual([...spool]);
     });
 
+    it("takes a small part of the disk the observations would as text", () => {
+      const created = spy(Deno, "makeTempFileSync");
+      try {
+        using spool = new ObservationSpool();
+        const run = Array.from(
+          { length: 500 },
+          (_, at) => observation(`test ${at}`, "2026-08-20T01:00:00Z"),
+        );
+        spool.add(run);
+        expect(Deno.statSync(created.calls[0]!.returned!).size)
+          .toBeLessThan(JSON.stringify(run).length / 5);
+        expect([...spool]).toEqual(run);
+      } finally {
+        created.restore();
+      }
+    });
+
     it("refuses a truncated payload and removes it on disposal", () => {
       const created = spy(Deno, "makeTempFileSync");
       try {

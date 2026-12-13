@@ -959,8 +959,13 @@ Each run reads the newest aggregate it can, fetches only the objects whose
 runs are not already folded into it, folds them, ages the counters, scores
 everything, and creates one manifest object and one aggregate object. It
 reads two hundred objects at a time and folds each day as one batch,
-spooled to a temporary file, so what it holds in memory is bounded by the
-number of tests rather than by the number of runs.
+spooled to a compressed temporary file, so what it holds in memory is bounded
+by the number of tests rather than by the number of runs.
+
+Both objects hold every test, and an aggregate can be longer than the longest
+string V8 can hold, which is about 537 million characters. So each is one JSON
+document over many lines, which `jsonChunks()` writes and `parseJsonStream()`
+reads a line at a time. `parseJsonStream()` reads a document on one line too.
 
 A manifest holds every identity in the aggregate that the topology can
 place, rather than the identities that ran inside the window the run
@@ -1154,18 +1159,18 @@ choose.
 A run reaching a pair nothing is folded from takes that day whole from
 its rollup, which is a manifest and a few tens of shards against the
 day's thousands of raw objects. The publisher reads four shards at a time
-and writes each run's observations to a temporary file. It keeps an offset
-and timestamp per run in memory. The fold replays that file in time order
-for each evidence pass and the classification pass, holding one run's
-observations at a time. Shards are assigned by a hash of the raw object's
-name, so shard order does not describe when the runs happened. Same-commit
-disagreement and environmental failures also require evidence from the
-whole day before any failure is classified.
+and writes each run's observations, compressed, to a temporary file. It
+keeps an offset and timestamp per run in memory. The fold replays that file
+in time order for each evidence pass and the classification pass, holding
+one run's observations at a time. Shards are assigned by a hash of the raw
+object's name, so shard order does not describe when the runs happened.
+Same-commit disagreement and environmental failures also require evidence
+from the whole day before any failure is classified.
 
 A day read the long way is spooled the same way, a chunk of its raw
-objects at a time. A busy day is about six million observations, so the
-temporary file for one runs to a gigabyte or two. One day is live at a
-time, and its file is removed before the next day is read.
+objects at a time. An observation takes about 45 bytes of the file, so a busy
+day of six million takes under 300 MB. One day is live at a time, and its file
+is removed before the next day is read.
 
 Keeping those observations in memory rather than in a file would fit
 today. Folding the largest day so far peaks a little over a gigabyte with

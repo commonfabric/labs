@@ -1010,6 +1010,8 @@ export function parseContext(value: unknown, dials: Dials): FoldContext {
       )
       : [];
 
+  // One string for each identity, which is stored again at each commit.
+  const keys = new Map<string, string>();
   for (const [commit, seen] of pairs(stored.outcomesAtCommit)) {
     if (!isObjectOrArray(seen)) continue;
     const held = seen as {
@@ -1037,7 +1039,9 @@ export function parseContext(value: unknown, dials: Dials): FoldContext {
           typeof index === "number" ? runs[index] : undefined,
         );
       });
-      if (outcomes.size > 0) identities.set(key, outcomes);
+      if (outcomes.size > 0) {
+        identities.set(keys.getOrInsert(key, key), outcomes);
+      }
     }
     if (identities.size === 0) continue;
     context.outcomesAtCommit.set(commit, { day: held.day, identities });
@@ -1193,6 +1197,15 @@ export function foldObservations(
     return state;
   };
 
+  // One string for each identity. Every record spells its own, and what
+  // this remembers names an identity again at each commit.
+  const keys = new Map<string, string>();
+  for (const key of states.keys()) keys.set(key, key);
+  const keyOf = (observation: Observation): string => {
+    const key = testIdentityKey(observation.test);
+    return keys.getOrInsert(key, key);
+  };
+
   // Only the default branch says which tests there are, so a record from
   // anywhere else is evidence about an identity the default branch
   // recorded before it, and about nothing else. This says, observation by
@@ -1222,21 +1235,24 @@ export function foldObservations(
   // rather than walking the batch again. Gathering it before anything is
   // judged is what stops a failure elsewhere at one commit being weighed
   // against whatever `main` happened to say last in this batch.
-  const mainAtCommit = new Map<string, "pass" | "fail" | "skip">();
+  const mainAtCommit = new Map<string, Map<string, "pass" | "fail">>();
   const failedHere = new Set<string>();
   const witnessing = counting();
   for (const observation of observations) {
-    const key = testIdentityKey(observation.test);
+    const key = keyOf(observation);
     const counted = witnessing(key, observation);
     if (observation.outcome === "fail" && counted) failedHere.add(key);
     if (observation.place !== "main" || observation.outcome === "skip") {
       continue;
     }
-    const at = `${key} ${pointOf(observation)}`;
+    const said = mainAtCommit.getOrInsertComputed(
+      pointOf(observation),
+      () => new Map(),
+    );
     // A failure anywhere at one commit in one order is the commit being
     // broken; a pass beside it does not clear that.
-    if (observation.outcome === "fail" || !mainAtCommit.has(at)) {
-      mainAtCommit.set(at, observation.outcome);
+    if (observation.outcome === "fail" || !said.has(key)) {
+      said.set(key, observation.outcome);
     }
   }
 
@@ -1250,20 +1266,19 @@ export function foldObservations(
     observation: Observation,
     lastMain: "pass" | "fail" | undefined,
   ): boolean => {
-    const here = mainAtCommit.get(`${key} ${pointOf(observation)}`);
+    const here = mainAtCommit.get(pointOf(observation))?.get(key);
     return here === "fail" || (here === undefined && lastMain === "fail");
   };
 
   // Outcomes at a commit, for as long as they can still be asked about.
   // Every identity runs at nearly every commit, so keeping all of them
   // costs the corpus times the commits: one measured day is 2.6 million
-  // pairs and 442MB, which is more than a string can hold. A commit is
-  // remembered whole while it is one of the last `FLAKE_COMMIT_REACH`
-  // seen, and once it slides out it keeps only the identities the
-  // failure witness names — so a test that has failed is exact until the
-  // commit ages out at `SAME_COMMIT_REACH_DAYS`, and one that never has
-  // is remembered only as long as its rerun could plausibly still
-  // arrive.
+  // pairs and 442MB. A commit is remembered whole while it is one of the
+  // last `FLAKE_COMMIT_REACH` seen, and once it slides out it keeps only
+  // the identities the failure witness names — so a test that has failed is
+  // exact until the commit ages out at `SAME_COMMIT_REACH_DAYS`, and one
+  // that never has is remembered only as long as its rerun could plausibly
+  // still arrive.
   //
   // What each run newly broke rides along: on the default branch, an
   // identity whose previous run there in its order did not fail; anywhere
@@ -1297,7 +1312,7 @@ export function foldObservations(
   const hasFailed = (key: string) => failures.has(key) || failedHere.has(key);
   const evidencing = counting();
   for (const observation of observations) {
-    const key = testIdentityKey(observation.test);
+    const key = keyOf(observation);
     const counted = evidencing(key, observation);
     // A skip is a test that deliberately did not run, so it agrees with
     // nothing and contradicts nothing; counting it as disagreement would
@@ -1440,7 +1455,7 @@ export function foldObservations(
 
   const keeping = counting();
   for (const observation of observations) {
-    const key = testIdentityKey(observation.test);
+    const key = keyOf(observation);
     if (!keeping(key, observation)) continue;
     const state = stateOf(key);
     const day = observation.day;

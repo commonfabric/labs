@@ -44,9 +44,12 @@ import { ulid } from "@std/ulid";
 import {
   type AliasResolver,
   createObject,
-  gzipText,
+  gzipBytes,
+  gzipChunks,
+  jsonChunks,
   listObjects,
   objectUrl,
+  parseJsonStream,
   readObject,
   type StoredReport,
   testIdentityKey,
@@ -61,6 +64,7 @@ import { gitOutput } from "./ci-lane.ts";
 import { calibrate, laneObservations } from "./test-selection/calibrate.ts";
 import { calibrationHealth, healthLines } from "./test-selection/health.ts";
 import {
+  aggregateChunks,
   type AggregateState,
   buildManifest,
   CI_SOURCE,
@@ -100,7 +104,6 @@ import {
   type Manifest,
   MANIFEST_SCHEMA_VERSION,
   parseManifest,
-  serializeManifest,
   writtenAhead,
 } from "./test-selection/manifest.ts";
 import { costliestUnschedulable, plan } from "./test-selection/plan.ts";
@@ -123,7 +126,9 @@ export interface StoreAccess {
 
   list(prefix: string): Promise<string[]>;
   read(objectName: string): Promise<StoredReport>;
-  readText(objectName: string): Promise<string>;
+
+  /** The decompressed bytes of an object, as they arrive. */
+  readBytes(objectName: string): Promise<AsyncIterable<Uint8Array> | null>;
   create(name: string, body: Uint8Array): Promise<void>;
 
   /**
@@ -170,14 +175,14 @@ export function liveStore(
     coordinates: store,
     list: (prefix) => listObjects({ bucket, prefix, fetch: fetchImpl }),
     read: (objectName) => readObject({ bucket, objectName, fetch: fetchImpl }),
-    readText: async (objectName) => {
+    readBytes: async (objectName) => {
       const response = await fetchImpl(objectUrl(bucket, objectName), {
         headers: { "accept-encoding": "identity" },
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       // Let Cloud Storage decode the stored gzip object: Deno 2.9.8 fails
       // to read the complete large aggregate with automatic decompression.
-      return await response.text();
+      return response.body;
     },
     create: async (name, body) => {
       const credential = token();
@@ -509,19 +514,13 @@ async function readAggregate(
       cutOff = true;
       break;
     }
-    let text: string;
-    try {
-      text = await store.readText(name);
-    } catch (error) {
-      return { unreachable: `reading ${name} failed: ${error}` };
-    }
     // Parsed here rather than inside each reader, so that one body is
     // parsed once however many questions are asked of it.
     let body: unknown;
     try {
-      body = JSON.parse(text);
-    } catch {
-      body = undefined;
+      body = await parseJsonStream(await store.readBytes(name));
+    } catch (error) {
+      return { unreachable: `reading ${name} failed: ${error}` };
     }
     const state = parseAggregate(body, dials);
     if (state !== undefined) return { state, name, passedOver };
@@ -1150,16 +1149,21 @@ export async function main(
     await Deno.mkdir(options.out, { recursive: true });
     await Deno.writeTextFile(
       join(options.out, "manifest.json"),
-      JSON.stringify(manifest, null, 2),
+      ReadableStream.from(jsonChunks(manifest)),
     );
     await Deno.writeTextFile(
       join(options.out, "state.json"),
-      JSON.stringify(folded.aggregate),
+      ReadableStream.from(aggregateChunks(folded.aggregate)),
     );
     console.log(`test selection: wrote ${options.out}/manifest.json`);
   }
   if (options.dryRun) return 0;
-  return await create(store, manifest, JSON.stringify(folded.aggregate));
+  return await create(
+    store,
+    manifest,
+    ReadableStream.from(aggregateChunks(folded.aggregate))
+      .pipeThrough(new TextEncoderStream()),
+  );
 }
 
 /**
@@ -1172,11 +1176,17 @@ async function createFrom(
   store: StoreAccess,
   dials: Dials,
 ): Promise<number> {
+  const read = async (name: string) =>
+    new Blob([await Deno.readFile(join(dir, name))]);
+  const state = await read("state.json");
   const manifest = parseManifest(
-    await Deno.readTextFile(join(dir, "manifest.json")),
+    await parseJsonStream((await read("manifest.json")).stream()),
   );
-  const state = await Deno.readTextFile(join(dir, "state.json"));
-  if (manifest === undefined || parseAggregate(state, dials) === undefined) {
+  const aggregate = parseAggregate(
+    await parseJsonStream(state.stream()),
+    dials,
+  );
+  if (manifest === undefined || aggregate === undefined) {
     console.error(
       `test selection: ${dir} does not hold a manifest and an aggregate ` +
         "this publisher wrote, so nothing was created. The previous " +
@@ -1184,17 +1194,17 @@ async function createFrom(
     );
     return 1;
   }
-  return await create(store, manifest, state);
+  return await create(store, manifest, state.stream());
 }
 
 /**
- * Creates one manifest and the aggregate it was built from in the selection
- * area of `store`.
+ * Creates one manifest and the aggregate it was built from, whose JSON
+ * `state` gives, in the selection area of `store`.
  */
-async function create(
+export async function create(
   store: StoreAccess,
   manifest: Manifest,
-  state: string,
+  state: ReadableStream<Uint8Array<ArrayBuffer>>,
 ): Promise<number> {
   if (store.token() === undefined) {
     console.warn(
@@ -1203,17 +1213,21 @@ async function create(
     );
     return 0;
   }
+  // Both are whole before either is created, so a state that cannot be read
+  // creates nothing.
+  const manifestBody = await gzipChunks(jsonChunks(manifest));
+  const stateBody = await gzipBytes(state);
   // The manifest first and the state after it. A run that died between
   // the two leaves a manifest whose aggregate is a cycle behind, which
   // the next run folds forward; the other order would leave a state
   // claiming objects no manifest was built from.
   const id = ulid();
   const name = manifestObjectName(manifest.generatedAt, id, store.coordinates);
-  await store.create(name, await gzipText(serializeManifest(manifest)));
+  await store.create(name, manifestBody);
   console.log(`test selection: created ${name}`);
   await store.create(
     stateObjectName(manifest.generatedAt.slice(0, 10), id, store.coordinates),
-    await gzipText(state),
+    stateBody,
   );
   return 0;
 }

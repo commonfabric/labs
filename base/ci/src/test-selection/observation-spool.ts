@@ -1,10 +1,13 @@
+// deno-lint-ignore no-external-import -- The spool compresses as it appends, which no web API does synchronously.
+import { constants, deflateRawSync, inflateRawSync } from "node:zlib";
 import type { Observation } from "./score.ts";
 
 const ENCODER = new TextEncoder();
 const DECODER = new TextDecoder();
 
 /**
- * A replayable batch in time order. Observations live in a temporary file;
+ * A replayable batch in time order. Observations live in a temporary file,
+ * each run compressed, since every record of a run repeats the run's facts;
  * memory holds one run's payload and an offset and timestamp per run.
  */
 export class ObservationSpool implements Disposable, Iterable<Observation> {
@@ -50,7 +53,8 @@ export class ObservationSpool implements Disposable, Iterable<Observation> {
     ) {
       throw new Error("An observation run must have one valid start time.");
     }
-    const bytes = ENCODER.encode(JSON.stringify(observations));
+    const text = ENCODER.encode(JSON.stringify(observations));
+    const bytes = deflateRawSync(text, { level: constants.Z_BEST_SPEED });
     this.#file.seekSync(this.#length, Deno.SeekMode.Start);
     for (let written = 0; written < bytes.length;) {
       const count = this.#file.writeSync(bytes.subarray(written));
@@ -112,7 +116,9 @@ export class ObservationSpool implements Disposable, Iterable<Observation> {
         }
         read += count;
       }
-      const observations = JSON.parse(DECODER.decode(bytes)) as Observation[];
+      const observations = JSON.parse(
+        DECODER.decode(inflateRawSync(bytes)),
+      ) as Observation[];
       yield* observations;
     }
   }
