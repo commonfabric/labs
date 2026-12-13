@@ -42,11 +42,11 @@ else.
   there it follows references in the rows it is sent, and names
   ([ADDR-17](18-addresses.md#resolution)). A product whose instances
   should be found by tools exports a view of them from its root pattern.
-- **READ-3.** A filter, an order, a search, a join, and an aggregate
-  reach a client only as a declared parameter of an exported query
-  ([Queries that take parameters](07-queries-views-and-rules.md#queries-that-take-parameters))
-  or as the search of [Search](15-search.md). A client narrows what it is
-  sent in two ways only: a window, and a projection (READ-11).
+- **READ-3.** A filter, an order, a search, a join, and an aggregate reach a
+  client only as a declared parameter of an exported query ([Queries that take
+  parameters](07-queries-views-and-rules.md#queries-that-take-parameters)) or as
+  the search of [Search](15-search.md). A client narrows what it is sent in two
+  ways only: a window, and a projection (READ-11).
 
 ### Describing
 
@@ -65,7 +65,7 @@ else.
   comment changes no plan hash.
 - **READ-6.** An interface is described to a session that may receive the
   instance's plan
-  ([LABEL-96](08-labels-and-policy.md#rulings-needed)) and may read the
+  ([LABEL-96](08-labels-and-policy.md#observations)) and may read the
   instance's existence. Any other session gets the refusal of a row it
   may not read. For each verb, `described` states one of three things
   about the session's principal: it meets the declared requirements, it

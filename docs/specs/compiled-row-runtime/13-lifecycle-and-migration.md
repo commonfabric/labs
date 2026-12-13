@@ -403,7 +403,7 @@ an outcome, a retry key, and a place in the batch log
   a save may carry either, both, or neither:
 
   | | The claim (LIFE-54) | The condition (LIFE-64) |
-  | --- | --- | --- |
+| --- | --- | --- |
   | What the client states | The hash of the plan it expects the compile to give | The revision it read from the space |
   | What it is compared with | The plan the server compiled from this bundle | What the space holds when the event commits |
   | What a mismatch means | The client's compiler and the server's differ, or the bundle changed on the way | Someone else saved after the editor read |
@@ -425,7 +425,7 @@ an outcome, a retry key, and a place in the batch log
   owner:
 
   | View | Rows |
-  | --- | --- |
+| --- | --- |
   | `lineages` | Each lineage the space holds: its identifier, the hash of the plan it runs, its revision, whether it has a bundle, the bundle's identity, and its succession (LIFE-62) |
   | `instances` | Each instance: its identifier, its lineage, the row that owns it where one does, the principal that made it, and the position it was made at |
   | `branches` | Each branch: its identifier, the position it was made from, and the principal that made it |
@@ -493,7 +493,7 @@ an outcome, a retry key, and a place in the batch log
 ## Failure modes this design rules out
 
 | Failure | Prevented by | Found by | Evidence |
-| --- | --- | --- | --- |
+  | --- | --- | --- | --- |
 | A rewritten pattern lets a person act whom the original kept out | LIFE-39 to LIFE-41 | T-LIFE-9 | B-131 |
 | One writable value shared by two children has no counterpart | The migration cases; D6 | T-LIFE-10 | B-132 |
 | Membership, order, and item identity of a collection, and field-level labels of nested values, are lost | The migration cases; module 05 | T-LIFE-10 | B-133 |

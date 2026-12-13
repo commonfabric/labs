@@ -119,6 +119,18 @@ open.
 | `saved` | Server to client | The response to a `save`: the diagnostics, and where the compile reported no error, the hash of each plan, the lock as the compile changed it, and the outcome of the event that installed them |
 | `source` | Client to server | A request identifier, the space, and the hash of a plan |
 | `bundle` | Server to client | The response to a `source`: the plan's source record, its bundle, and its debug section, or a statement that the plan has none |
+| `challenge`, `open`, `welcome`, `refused`, `renew`, `renewed`, `closing` | Both | Opening, keeping, and ending a session ([Connection and compatibility](17-connection-and-compatibility.md#opening-a-session)) |
+| `resolve`, `resolved` | Client to server, and back | A canonical address, and what it designates ([ADDR-14](18-addresses.md#resolution)) |
+| `describe`, `described` | Client to server, and back | An instance, and its interface ([READ-4](19-interface-and-reads.md#describing)) |
+| `outcome`, `settled` | Client to server, and back | A client event identifier and its target, and the event's recorded outcome or its state ([CALL-18](20-invocation-and-outcomes.md#finding-an-outcome-again)) |
+| `create`, `created` | Client to server, and back | A genesis, and the space it made ([SPACE-5](21-spaces-and-membership.md#what-a-space-is)) |
+
+A `subscribe` may also carry the flag `once`
+([READ-10](19-interface-and-reads.md#reading)), a projection (READ-11),
+and a branch ([LIFE-70](13-lifecycle-and-migration.md#administration)). A
+`save` may also carry a client event identifier, a condition, the flag
+`check`, and a branch (LIFE-64 to LIFE-70), and `saved` and `bundle` state
+the lineage's revision (LIFE-63). An `event` may name a branch.
 
 - **CLIENT-14.** Server messages to one session carry consecutive sequence
   numbers. The client applies each exactly once and in order. It drops a

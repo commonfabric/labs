@@ -457,7 +457,7 @@ none (D6).
   A requirement can be stated in three places:
 
   | Where | Stated by | What it requires |
-  | --- | --- | --- |
+| --- | --- | --- |
   | The field | The schema of the pattern that owns it | What any write to the field must carry |
   | The reference | Whoever passes it | What a write through this reference must carry, in addition. A reference passed for reading only states a requirement its recipient cannot meet. |
   | The input | The recipient's plan | What the supplier of a reference must carry before the recipient writes through it |
@@ -814,10 +814,14 @@ a setting this table does not list.
 | `release_by_gesture` | LABEL-94 | A pattern reference installed from a labeled place keeps the label of where it was found, whatever gesture installed it (DATA-76). |
 | `skip_for_integrity` | LABEL-92, for a read that asks for `skip` | A value that lacks an integrity its reader requires refuses the read, as it does a strict read. No row is dropped for integrity. |
 | `successor_trust` | LABEL-97 | A statement that names a plan by its hash holds for that plan and for no other. After a recompilation or an upgrade, the new plan is trusted only by a new statement over its hash. |
+| `sender_role` | [SPACE-10](21-spaces-and-membership.md#members-and-roles), [SHARE-14](23-sharing-and-invitations.md#sending-without-reading) | No subject is given the `sender` role, and a principal sends an event to a space only with the `writer` role or higher. |
+| `invitation_by_secret` | [SHARE-4](23-sharing-and-invitations.md#an-invitation) | Every invitation names its addressee, and an `invite` with none is refused. |
 
 Neither of the first two settings changes a handler that requires an
-integrity (LABEL-93), which is not run in either case, and no setting
-changes a rule on confidentiality. A test
+integrity (LABEL-93), which is not run in either case, and none of the
+first three changes a rule on confidentiality. The last two admit a
+principal to a space, or admit its events, where the member relation
+without them would not. A test
 that depends on a setting runs with it off and with it on, and states
 what holds in each case.
 
@@ -889,14 +893,40 @@ proposed.
 | A pattern chosen by a labeled value, and its release by a gesture | DATA-76 gives an instance made from a pattern reference an existence label that includes the reference's label, because the reference decided which plan runs. LABEL-94 releases the part that comes from where the reference was found when a person's gesture installs it somewhere. The owner's direction is that the gesture is what declassifies. The specification has to say which evidence releases what, and whether anything else of DATA-76 can be relaxed. |
 | Which statements carry trust in a plan to its successor | LABEL-97 lets a statement that names a plan by hash hold for a plan that a chain of signed succession statements links to it, each signed by the statement's issuer or by a principal the statement names for that. The specification has to say who may state a succession, what of a predecessor's trust and integrity carries, and whether two plans compiled from one bundle need any statement beyond the record that they have one bundle (LIFE-62). |
 | A reference to a row whose existence is confidential, stored in a later event than the one that created it | The ruling on creation covers the creating event. What existence label an occurrence in a public collection carries when it refers to such a row is not stated. DATA-12 covers a reference read from a confidential collection, not one stored into a public one. |
+| The parts of an outcome delivered under separate labels | [CALL-15](20-invocation-and-outcomes.md#what-the-sender-is-shown) gives the disposition, the result, and each minted identifier a label of its own. That the disposition's label is the branch label, and not its join with the result's, is an inference from LABEL-30. |
+| What the sender of an undisclosed outcome learns | CALL-16 tells the sender that its event settled. Every admitted event settles, so the fact depends on no data, but when it settles is a timing the sender observes. |
+| An outcome delivered after the sender's access changed | CALL-21 checks delivery at each sending against the sender's access at that time. The specification does not say whether a result's label is fixed at commit or evaluated again at delivery. |
+| Who may read an instance's interface | [READ-6](19-interface-and-reads.md#describing) gives the names and types an instance exports to whoever may receive its plan and may read its existence. The specification rules on values and existence, and not on interface metadata. |
+| The server's listings as row-set reads | [READ-15 and READ-16](19-interface-and-reads.md#what-reading-reveals) apply §8.17 to every view that lists things, and return no count, cursor, or order that depends on unreadable rows. That the rule covers the server's own listings, and what the mark "more rows follow" may reveal, has to be confirmed. |
+| A name readable by every reader of a space | [ADDR-17](18-addresses.md#resolution) makes a bound name, and the identifier it is bound to, readable by every reader. A name says that an entity exists, so binding one releases that fact. |
+| One result for everything not found | [ADDR-15](18-addresses.md#resolution) and [SPACE-23](21-spaces-and-membership.md#the-end-of-a-space) give a deleted space the result a missing one gets, for every principal. §8.2.7 requires one normalized outcome and does not say that a former member is included. |
+| A role that admits a write without a read | [SPACE-10](21-spaces-and-membership.md#members-and-roles) and [SHARE-14 to SHARE-16](23-sharing-and-invitations.md#sending-without-reading) add `sender` below the three capabilities of §4.9.3, and bound the label of what a sender writes. Behind `sender_role`. |
+| A principal's role where `everyone` has an entry | SPACE-11 takes the greater of the principal's own entry and the `everyone` entry. §4.9.3 says the entry applies to every principal and not how the two combine. |
+| Several owners, the last owner, and no owner by configuration | SPACE-12 to SPACE-14 make owners equal, refuse a change that leaves none, and give no role to a service principal or to the key that names a space. §4.9.3 gives the owner capability to service principals without defining them. |
+| Adding a member as a release | [SPACE-18](21-spaces-and-membership.md#the-space-instance) admits a `grant` only with a gesture that showed what the member will read, and treats a grant to `everyone` the same way. §3.6.5 says a new member reads existing data, and §5.3.1 says a wider audience is a new release judgment. |
+| Removing a member | SPACE-15 applies a removal at the next check and rewrites no label. Not stated in the specification. |
+| Who reads the member list | SPACE-16 gives the list and the record of its changes to owners, and gives each member its own role. Not stated. |
+| The members of a home space | SPACE-13 fixes a home space's owner and admits no `reader` or `writer`. §3.6.4 says a personal space has fixed membership and also that it can be converted. |
+| The acting principal of a device's session | [IDENT-9](22-identity-and-delegation.md#representing-a-principal) makes a session whose chain only represents act as the principal represented, and counts gesture evidence signed by the device's key as that principal's. §4.9.1 requires one authenticated acting principal and defines no delegation. |
+| A profile that acts as itself | IDENT-11 and IDENT-12 let a person open a session as a profile through the profile's control statement, with no access of the person's. Not stated. |
+| The acting principal, the integrity, and the access of an agent's session | [IDENT-13 to IDENT-16](22-identity-and-delegation.md#acting-for-a-principal) make the agent the acting principal, give its writes its own integrity with a record of whom it acted for, and give it the issuer's access narrowed by the delegation's scope. §13.13.19.7 lets an agent act only under a person's job intent. |
+| A bound on reads that a session states for itself | IDENT-17 has the server apply it. Not stated. |
+| When a revoked delegation stops | IDENT-20 and IDENT-21 stop it at the next use on the server that holds the revocation and within the lease on another. This joins the parked row on a mirror held under a lease. |
+| An invitation addressed to a principal | [SHARE-3](23-sharing-and-invitations.md#an-invitation) and [SHARE-9](23-sharing-and-invitations.md#redemption) make it a grant of membership to a named principal, consumed once in the redeeming transaction, with the redemption taken as the invitee's consent. §4.3.5 defines single-use grants and no grant of membership. |
+| An invitation redeemed by a secret | [SHARE-4](23-sharing-and-invitations.md#an-invitation) binds the first principals that present a secret. §4.3.5 requires a principal as a grant's audience, and §8.2 says that knowing a string is not evidence. Behind `invitation_by_secret`. |
+| What a preview of an invitation shows | SHARE-11 shows the issuer's note, the role, the expiry, the issuer, and the root lineage to a principal with no role. Not stated. |
+| An owner reads the bundle of a lineage with no instance | [LIFE-72](13-lifecycle-and-migration.md#administration) adds the owner to those LABEL-96 admits. |
+| An owner reads the times of a space's positions | The `history` view of LIFE-68 shows when a space changed, which says when others acted. §14.3.7 leaves counters and cursors open. |
 
 ## Open questions
 
 - **The source of a plan with no instance.** LABEL-96 lets a session read
   a plan's source when it may receive the plan. A plan that was saved and
-  has no instance is sent to no session, so no session can fetch its
-  source, the space's owner included. Whether the owner, or whoever saved
-  the plan, may fetch it is the owner's to decide.
+  has no instance is sent to no session.
+  [LIFE-72](13-lifecycle-and-migration.md#administration) proposes that
+  an owner may fetch it, and the row above asks for the ruling. Whether
+  the principal that saved the plan may also fetch it, where that
+  principal is no longer an owner, is not proposed.
 - **Which kinds of atom are kept as they are.** LABEL-62 names exchange
   units. Whether other kinds belong in the kernel's table, and how often
   two labels of one class then get two identifiers in the pattern corpus,

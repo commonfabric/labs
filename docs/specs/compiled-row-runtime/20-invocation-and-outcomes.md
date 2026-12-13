@@ -11,29 +11,28 @@ and any service that calls verbs without a screen.
 ## Scope
 
 [Pattern language](02-pattern-language.md#handlers) says what a handler is.
-[Store and commit](06-store-and-commit.md#events) admits an event, runs it in
-a batch, and records its outcome. [Client and rendering](09-client-and-rendering.md#the-protocol)
-defines the `event` message and what a browser does with each outcome.
-[Labels and policy](08-labels-and-policy.md#observations) decides what an
-observation's label is. This module adds no second way to call a verb. It
-states the one contract those modules imply, for a caller that may be a
-browser, the `cf` command, the file-system mount, an agent, a background
-service, or a tool that sets up a space, and it closes what they leave
-open: the parts of an outcome, a success the sender may not observe, and
-retrieval.
+[Store and commit](06-store-and-commit.md#events) admits an event, runs it in a
+batch, and records its outcome. [Client and
+rendering](09-client-and-rendering.md#the-protocol) defines the `event` message
+and what a browser does with each outcome. [Labels and
+policy](08-labels-and-policy.md#observations) decides what an observation's
+label is. This module adds no second way to call a verb. It states the one
+contract those modules imply, for a caller that may be a browser, the `cf`
+command, the file-system mount, an agent, a background service, or a tool that
+sets up a space, and it closes what they leave open: the parts of an outcome, a
+success the sender may not observe, and retrieval.
 
 ## Design
 
 ### One invocation
 
-- **CALL-1.** Every client calls a verb with the `event` message of
-  [Client and rendering](09-client-and-rendering.md#the-protocol), and with
-  no other message. A client with no core, which
-  [Connection and compatibility](17-connection-and-compatibility.md#kinds-of-client)
-  calls a _row client_, sends the same message as a browser and leaves out
-  the two parts only a predicting client has: the client event identifiers
-  the event depends on, and session-scope values. The server runs both the
-  same way.
+- **CALL-1.** Every client calls a verb with the `event` message of [Client and
+  rendering](09-client-and-rendering.md#the-protocol), and with no other
+  message. A client with no core, which [Connection and
+  compatibility](17-connection-and-compatibility.md#kinds-of-client) calls a
+  _row client_, sends the same message as a browser and leaves out the two parts
+  only a predicting client has: the client event identifiers the event depends
+  on, and session-scope values. The server runs both the same way.
 - **CALL-2.** An invocation carries these parts and no others:
 
   | Part | Set by | Meaning |

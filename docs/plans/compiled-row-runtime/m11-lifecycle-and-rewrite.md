@@ -138,19 +138,22 @@ M11.1's parity harness and M11.6's skill exist.
 
 ### M11.5 The tools
 
-- [ ] **Goal.** The `cf` command, the state inspector, and the filesystem
-      mount work against the new engine through its protocol.
-- **Read first.** Lifecycle and migration: "Tools".
-- **Files owned.** Adapters in `runtime/cli/`, `runtime/state-inspector/`,
-  and `runtime/fuse/`.
-- **Rules.** An adapter is selected by the kind of server the tool
-  connects to, so a tool pointed at today's runtime takes its existing
-  path unchanged until M12.5 removes that path.
-  `deno task check-command-docs` and `deno task check-completion-slots`
-  hold after each change. `cf` saves a pattern's bundle to a space and
-  fetches the bundle of a plan a space holds (LIFE-53), and the inspector
-  shows each plan's source record and modules (LIFE-51).
-- **Tests.** T-LIFE-11.
+- [ ] **Goal.** The `cf` command, the state inspector, and the
+      file-system mount work against a space the transition wrote, and
+      the transition tool itself connects, creates spaces, and writes
+      through the same contracts.
+- **Needs.** [The contracts lane](contracts-lane.md), which builds the
+  tools (C.12, C.13) and what they connect through. This package builds
+  no tool.
+- **Read first.** Lifecycle and migration: "Tools", "Administration".
+  [Surfaces](../../specs/compiled-row-runtime/24-surfaces.md).
+- **Files owned.** The cases that run each tool against a transitioned
+  copy, beside the transition tool's tests.
+- **Rules.** The transition tool sends `create` for each space it makes
+  (SPACE-4) and holds no other way to make one.
+- **Done when.** The conformance kit of C.18 passes against a server that
+  holds a transitioned copy, for the command line, the mount, and the
+  inspector's reading of that copy's file.
 
 ### M11.6 Where rewrites live, and the rewrite skill
 

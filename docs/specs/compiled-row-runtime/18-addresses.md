@@ -10,16 +10,16 @@ nothing.
 
 ## Scope
 
-[Data model](05-data-model.md#identity) gives every row an identifier of
-32 bytes. [Client and rendering](09-client-and-rendering.md#the-protocol)
-lets a client name a row only by an identifier the server sent to its
-session (CLIENT-18). [Lifecycle and migration](13-lifecycle-and-migration.md#tools)
-requires that an address a tool prints is accepted by the repository's
-parser (LIFE-52). No module says what an address is. This module does,
-and it closes that requirement.
+[Data model](05-data-model.md#identity) gives every row an identifier of 32
+bytes. [Client and rendering](09-client-and-rendering.md#the-protocol) lets a
+client name a row only by an identifier the server sent to its session
+(CLIENT-18). [Lifecycle and migration](13-lifecycle-and-migration.md#tools)
+requires that an address a tool prints is accepted by the repository's parser
+(LIFE-52). No module says what an address is. This module does, and it closes
+that requirement.
 
-An address is a designation. Nothing in this module gives a principal
-access, and [Sharing and invitations](23-sharing-and-invitations.md#what-gives-access)
+An address is a designation. Nothing in this module gives a principal access,
+and [Sharing and invitations](23-sharing-and-invitations.md#what-gives-access)
 lists what does.
 
 ## Design

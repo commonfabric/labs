@@ -10,7 +10,7 @@ on spaces.
 ## Scope
 
 [Server host](11-server-host.md) keeps a directory of the spaces a server
-holds. [Labels and policy](08-labels-and-policy.md#the-monotone-plane) puts
+holds. [Labels and policy](08-labels-and-policy.md#grants-and-revocation) puts
 the access-control list in the monotone plane. [Lifecycle and
 migration](13-lifecycle-and-migration.md) admits a save from "the space's
 owner". None of them says how a space is created, how its first owner is
@@ -108,7 +108,7 @@ enum CreateResult {
 - **SPACE-9.** A space's _member relation_ holds its members. Each entry
   has a subject, which is one principal or `everyone`, and one role. A
   subject has at most one entry. The relation is the access-control list of
-  [LABEL-51](08-labels-and-policy.md#the-monotone-plane): it is part of the
+  [LABEL-51](08-labels-and-policy.md#grants-and-revocation): it is part of the
   monotone plane, and no recovery, undo, restore, or upgrade reverts it.
 - **SPACE-10.** There are four roles, ordered `sender`, `reader`, `writer`,
   `owner`. Each admits what the roles below it admit and this:
@@ -183,7 +183,7 @@ struct MembershipChange {
 ### The space instance
 
 - **SPACE-16.** Every space has one _space instance_, made at creation,
-  with the reserved name `space`
+  designated by the reserved entity `~space`
   ([ADDR-9](18-addresses.md#instances-exports-and-rows)). Its interface is
   fixed by this module and by the modules that add to it, and the core
   implements it: no plan a space stores exports these names, and no
@@ -233,7 +233,7 @@ struct MembershipChange {
   subject, the roles before and after, the cause, and the digest of the
   evidence. The record is part of the monotone plane. A redelivered event
   records nothing a second time
-  ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)).
+  ([CALL-8](20-invocation-and-outcomes.md#the-states-of-an-event)).
 - **SPACE-21.** A stored plan learns nothing from the member relation
   except through labels: a policy that names the space, and the acting
   principal's own role where a declared policy tests it. No pattern reads

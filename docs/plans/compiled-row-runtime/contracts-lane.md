@@ -1,0 +1,323 @@
+# The contracts lane
+
+Part of [the implementation plan](README.md). It builds what a program
+other than the browser needs in order to connect to the engine, name
+things in it, find out what an instance offers, call a verb and learn what
+happened, create and administer a space, act for a person, and share. It
+then moves each surface that has to work at the cutover onto those
+contracts: the `cf` command, the file-system mount, the inspector, the
+shell, and the agent harness, and it gives the products outside this
+repository a kit to check themselves against.
+
+Specification: [Connection and
+compatibility](../../specs/compiled-row-runtime/17-connection-and-compatibility.md),
+[Addresses](../../specs/compiled-row-runtime/18-addresses.md), [Interface and
+reads](../../specs/compiled-row-runtime/19-interface-and-reads.md), [Invocation
+and outcomes](../../specs/compiled-row-runtime/20-invocation-and-outcomes.md),
+[Spaces and
+membership](../../specs/compiled-row-runtime/21-spaces-and-membership.md),
+[Identity and
+delegation](../../specs/compiled-row-runtime/22-identity-and-delegation.md),
+[Sharing and
+invitations](../../specs/compiled-row-runtime/23-sharing-and-invitations.md),
+the administration section of [Lifecycle and
+migration](../../specs/compiled-row-runtime/13-lifecycle-and-migration.md#administration),
+and the matrix in [Surfaces](../../specs/compiled-row-runtime/24-surfaces.md).
+
+## Why this is a lane and not a late milestone
+
+A client with no core is the smallest client there is. It is the cheapest
+way to drive a server in a test, and the inspector is the cheapest way to
+see what a store holds while the store is being built. Both are useful
+from the first slice, and neither is useful only at the end. The contracts
+are also where a mistake is most expensive to correct late: the handshake,
+the form of an address, and the parts of an outcome are in every message a
+client stores or sends, and the surfaces outside this repository are built
+against them.
+
+So the lane starts when the first server host exists, and each package
+names the milestone it needs. The tools are no longer a package of the
+lifecycle milestone. [M11.5](m11-lifecycle-and-rewrite.md) checks them
+against a space the transition wrote.
+
+## Work packages
+
+C.1 and C.4 start first and need no engine. The other packages each need
+the milestone they name and the packages they name. Packages that own
+different files run at the same time.
+
+| Package | Needs | Owns |
+| --- | --- | --- |
+| C.1 Vectors and the row-client driver | M1 | The vector files and a test driver |
+| C.2 Sessions | M3, C.1 | The handshake in the server and the client transport |
+| C.3 Builds and assets | M8, C.2 | The manifest and the engine client's reload |
+| C.4 The address codec | M1 | One reader and writer per language |
+| C.5 Resolution and names | M5, C.2, C.4 | `resolve`, and the `names` relation |
+| C.6 Describing and reading | M4, C.5 | `describe`, the `once` flag, projections, `row` |
+| C.7 Outcomes | M3, C.2 | Results, what a sender is shown, the `outcome` query |
+| C.8 Spaces and members | M6, C.7 | `create`, the member relation, the space instance |
+| C.9 Identity and delegation | C.8 | Statements, chains, revocation |
+| C.10 Invitations and senders | C.9, M8 for evidence | Invitations, redemption, the `sender` role |
+| C.11 Administration | M7, C.8, and M11.3 for branches | Revisions, conditions, lineages, instances, branches |
+| C.12 The command line | C.5 to C.7, then each later package | `runtime/cli/` |
+| C.13 The inspector and the mount | M2 for the inspector, C.6 and C.7 for the mount | `runtime/state-inspector/`, `runtime/fuse/` |
+| C.14 Across servers | M10, C.8, C.9 | The two-server cases |
+| C.15 The shell | M8, C.3, C.9, C.10 | Device keys, the join page, reload |
+| C.16 The agent harness | M9, C.6, C.7, C.9 | `runtime/cf-harness/` |
+| C.17 The home pattern and the shipped protocols | M7, C.10 | The patterns that list a person's spaces and offers |
+| C.18 The conformance kit | C.2 to C.11 | A scripted run for clients outside this repository |
+
+### C.1 Vectors and the row-client driver
+
+- [ ] **Goal.** One file of vectors for every message kind, one for
+      addresses, and one for delegations and control statements, each
+      with accepted and refused cases, and a row client in Rust and in
+      TypeScript that tests use to drive a server.
+- **Read first.** CONN-2, CONN-6, ADDR-13, IDENT-1.
+- **Files owned.** `runtime/core/abi/vectors/`,
+  `runtime/row-client/src/driver/`.
+- **Rules.** A vector is written before the code that reads it. The Swift
+  reader is not in this repository. The kit of C.18 gives it the same
+  files.
+- **Tests.** T-CONN-1, T-ADDR-1, T-IDENT-1.
+
+### C.2 Sessions
+
+- [ ] **Goal.** The server description, features, `challenge`, `open`,
+      `welcome`, `refused`, renewal, `closing`, the keyed token, and a
+      slow session that is resynchronized and not closed (CONN-1 to
+      CONN-18).
+- **Read first.** Connection and compatibility, to "Ending a session".
+  Server host: "Transport", "Sessions".
+- **Files owned.** `runtime/core/server/src/session/`, the message kinds
+  in `runtime/core/abi/`, `runtime/row-client/src/host/transport.ts`.
+- **Rules.** Every message gains its kind, its length, and a list of
+  tagged fields before any other package adds a message. No code path
+  that decides compatibility reads a build identifier.
+- **Tests.** T-CONN-2 to T-CONN-7, T-CONN-11, T-CONN-12.
+
+### C.3 Builds and assets
+
+- [ ] **Goal.** A manifest per build, files served by digest for the
+      stated time, a core that refuses plans of a profile it lacks, and an
+      engine client that keeps its unsettled events across a reload
+      (CONN-19 to CONN-22).
+- **Read first.** Connection and compatibility: "Builds and assets".
+  Client and rendering: "Pending events".
+- **Files owned.** The build script and the asset routes of the server,
+  `runtime/row-client/src/boot/`.
+- **Tests.** T-CONN-8 to T-CONN-10.
+
+### C.4 The address codec
+
+- [ ] **Goal.** One reader and one writer of addresses in Rust and in
+      TypeScript, strict and lenient, with the canonical encoding (ADDR-1
+      to ADDR-13, ADDR-20, ADDR-21).
+- **Read first.** Addresses, to "One encoding".
+- **Files owned.** `runtime/core/address/`,
+  `runtime/row-client/src/address/`.
+- **Rules.** `deno task check-address-examples` is taught the form of
+  module 18 in the same change, so a document that writes an address is
+  checked by the new reader.
+- **Tests.** T-ADDR-8. T-ADDR-1 with C.1.
+
+### C.5 Resolution and names
+
+- [ ] **Goal.** `resolve` and `resolved`, the session's set of
+      identifiers, field and export names through the lock, the reserved
+      entities, and the `names` relation with its verbs (ADDR-14 to
+      ADDR-19).
+- **Read first.** Addresses: "Resolution". Data model: "References".
+  Client and rendering: CLIENT-18.
+- **Files owned.** `runtime/core/server/src/resolve/`,
+  `runtime/core/store/src/names/`.
+- **Tests.** T-ADDR-3 to T-ADDR-7, T-ADDR-9, T-ADDR-10.
+
+### C.6 Describing and reading
+
+- [ ] **Goal.** `describe` and `described`, a read by the `once` flag,
+      projections, rows sent to a row client with no plan, the `row`
+      query, and listings as row-set reads (READ-1 to READ-18).
+- **Read first.** Interface and reads. Compiler and plan: PLAN-51,
+  PLAN-52, PLAN-96. Labels and policy: "Row-set reads", "Projections".
+- **Files owned.** `runtime/core/server/src/describe/`, the read path of
+  the server's queue worker.
+- **Rules.** The descriptions of READ-5 come from the compiler, so
+  T-READ-8 is written here and passes when [M7](m7-compiler.md) emits
+  them. Until then `described` carries none.
+- **Tests.** T-READ-1 to T-READ-8.
+
+### C.7 Outcomes
+
+- [ ] **Goal.** A verb's result in its outcome, the dispositions and the
+      reason classes, the three delivery checks, `Undisclosed` and
+      `Withheld`, and the `outcome` query (CALL-1 to CALL-27).
+- **Read first.** Invocation and outcomes. Store and commit: "Events".
+  Labels and policy: "Observations".
+- **Files owned.** `runtime/core/store/src/events/`, the outcome types in
+  `runtime/core/abi/`, `runtime/row-client/src/host/pending-events.ts`.
+- **Rules.** The cases of T-CALL that need an effect are completed in
+  [M9](m9-effects-and-agents.md), and the ones that need the command line
+  in C.12. Each is written here.
+- **Tests.** T-CALL-1 to T-CALL-14.
+
+### C.8 Spaces and members
+
+- [ ] **Goal.** `create` from a signed genesis, the member relation in
+      the monotone plane, roles checked at each use, the space instance
+      with its views and verbs, and deletion (SPACE-1 to SPACE-24).
+- **Read first.** Spaces and membership. Labels and policy: "Grants and
+  revocation". Server host: "The directory".
+- **Files owned.** `runtime/core/store/src/members/`,
+  `runtime/core/exec/src/space_instance/`,
+  `runtime/core/server/src/directory/`.
+- **Rules.** After this package no space is made by configuration, and
+  the setup tool sends `create`. The reviewed verbs need evidence, which
+  [M8](m8-client.md) supplies: T-SPACE-7 is written here and passes then.
+- **Tests.** T-SPACE-1 to T-SPACE-10.
+
+### C.9 Identity and delegation
+
+- [ ] **Goal.** Delegations, chains, control statements in both forms,
+      the session's principal, the narrowing of a session that acts for
+      another, a session's stated scope, and revocation recorded in the
+      issuer's home space (IDENT-1 to IDENT-22, apart from IDENT-21).
+- **Read first.** Identity and delegation. Server host: SERVER-13 to
+  SERVER-15.
+- **Files owned.** `base/identity/` for the TypeScript library,
+  `runtime/core/identity/` for the Rust library,
+  `runtime/core/server/src/session/chain.rs`.
+- **Rules.** Every rule of this module has a row with no ruling. Each
+  site carries its marker (rule 7 of [the plan](README.md)).
+- **Tests.** T-IDENT-2 to T-IDENT-8, T-IDENT-11, T-IDENT-12. T-IDENT-1
+  with C.1.
+
+### C.10 Invitations and senders
+
+- [ ] **Goal.** Invitations, redemption in one transaction, the preview,
+      withdrawal with the issuer's ownership, and the `sender` role with
+      its bounds, each behind its setting (SHARE-1 to SHARE-17).
+- **Read first.** Sharing and invitations. Labels and policy: "Settings
+  for proposed relaxations".
+- **Files owned.** `runtime/core/store/src/invitations/`, the verbs of
+  the space instance that this module adds.
+- **Tests.** T-SHARE-1 to T-SHARE-10, T-SHARE-12.
+
+### C.11 Administration
+
+- [ ] **Goal.** A revision per lineage, a save's condition, its client
+      event identifier and its `check` flag, the views and verbs of
+      LIFE-68 and LIFE-69, messages that name a branch, and no write by
+      address (LIFE-63 to LIFE-74).
+- **Read first.** Lifecycle and migration: "Saving a pattern",
+  "Administration", "Undo and branches".
+- **Files owned.** `runtime/core/server/src/source/`,
+  `runtime/core/store/src/binding/`.
+- **Rules.** The branch cases need
+  [M11.3](m11-lifecycle-and-rewrite.md). T-LIFE-22 is written here and
+  passes then.
+- **Tests.** T-LIFE-16 to T-LIFE-20, T-LIFE-22.
+
+### C.12 The command line
+
+- [ ] **Goal.** `cf` is a row client. It has the commands of LIFE-53 and
+      LIFE-75, prints canonical addresses, journals an event before it
+      sends it, and exits with a status per outcome.
+- **Read first.** Surfaces: "The command line". Invocation and outcomes:
+  "Four callers".
+- **Files owned.** `runtime/cli/`.
+- **Rules.** A command is selected by the kind of server the tool
+  connects to, so a tool pointed at today's runtime takes its existing
+  path until [M12.5](m12-cutover.md) removes that path.
+  `deno task check-command-docs` and `deno task check-completion-slots`
+  hold after each change. The package starts with resolve, describe,
+  read, and call, and adds a command when the package that serves it
+  lands.
+- **Tests.** T-LIFE-11, T-ADDR-2.
+
+### C.13 The inspector and the mount
+
+- [ ] **Goal.** The inspector reads a space's file offline through the
+      core's decoder and shows what LIFE-51 and LIFE-74 list. The mount is
+      a row client that returns from a write after the outcome.
+- **Read first.** Lifecycle and migration: "Tools", LIFE-73, LIFE-74.
+  Surfaces: "The inspector", "The file-system mount".
+- **Files owned.** `runtime/state-inspector/`, `runtime/fuse/`.
+- **Rules.** The inspector is built as soon as [M2](m2-store-and-commit.md)
+  has a store, and each later milestone adds what it stores.
+- **Tests.** T-LIFE-21.
+
+### C.14 Across servers
+
+- [ ] **Goal.** A role revoked in a source space reaches a mirror, and a
+      revocation in a home space on another server stops a session,
+      within the lease (SPACE-15, IDENT-21).
+- **Read first.** Across spaces and servers: "Mirrors and leases",
+  "Revocation".
+- **Files owned.** Cases in the two-server harness of
+  [M10](m10-two-servers.md).
+- **Tests.** T-SPACE-11, T-IDENT-10.
+
+### C.15 The shell
+
+- [ ] **Goal.** The shell holds a device key and a delegation and no root
+      key, gives no key to a page it embeds or a host that embeds it,
+      handles a link that carries an invitation's secret as SHARE-6 says,
+      and reloads as CONN-21 says.
+- **Read first.** Surfaces: "The shell". Identity and delegation:
+  IDENT-10, IDENT-22.
+- **Files owned.** `runtime/shell/`, `runtime/lib-shell/`.
+- **Tests.** T-IDENT-9. The shell cases of T-SHARE-5 and T-CONN-10.
+
+### C.16 The agent harness
+
+- [ ] **Goal.** The harness is a row client with a principal of its own.
+      It acts for a person under a delegation, states its bound on reads
+      when it opens a session, builds its tools from `described`, and
+      derives each call's identifier.
+- **Read first.** Surfaces: "The agent harness". Effects and agents:
+  "The agent harness", "Tools". Identity and delegation: "Acting for a
+  principal".
+- **Files owned.** `runtime/cf-harness/`.
+- **Tests.** The harness cases of T-IDENT-4, T-IDENT-5, and T-CALL-4,
+  run through the harness.
+
+### C.17 The home pattern and the shipped protocols
+
+- [ ] **Goal.** A home pattern that lists a person's spaces and the
+      offers sent to them, and the join protocol, each step with a
+      derived identifier (SHARE-18, SHARE-19).
+- **Read first.** Sharing and invitations: "Product protocols".
+- **Files owned.** The home pattern under `patterns/system/`.
+- **Rules.** Nothing here adds a relation, a verb, or a route to the
+  core or the server (SHARE-2).
+- **Tests.** T-SHARE-11.
+
+### C.18 The conformance kit
+
+- [ ] **Goal.** A scripted run that a client outside this repository
+      executes against a test deployment and that reports, for each row
+      of the matrix in Surfaces, whether the client passed: connect,
+      resolve, describe, read, follow, call, lose a response and find the
+      outcome, create a space, invite and redeem, act under a
+      delegation, and survive a restart and a changed generation.
+- **Read first.** Surfaces. Verification: VERIFY-18.
+- **Files owned.** `runtime/row-client/conformance/`, and a live document
+  that says how to run it.
+- **Rules.** The kit ships the vector files of C.1 unchanged. It tests a
+  client's use of the contracts and nothing of the client's own
+  behavior.
+- **Done when.** The command line, the mount, the harness, and the shell
+  pass it in this repository's own lanes.
+
+## Gate
+
+- Every test this lane names passes, with each setting of [Settings for proposed
+  relaxations](../../specs/compiled-row-runtime/08-labels-and-policy.md#settings-for-proposed-relaxations)
+  off and on.
+- The marker script lists every site built on a row of modules 17 to 23
+  that has no ruling.
+- The command line, the mount, the inspector, the shell, and the agent
+  harness pass the conformance kit.
+- The server's routes, its configuration keys, and the names the space
+  instance exports equal the lists in the specification (T-SHARE-12).

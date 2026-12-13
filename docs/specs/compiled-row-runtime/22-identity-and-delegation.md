@@ -9,7 +9,7 @@ specification's rule that every operation has one acting principal.
 
 ## Scope
 
-[Server host](11-server-host.md#transport-and-sessions) authenticates a
+[Server host](11-server-host.md#sessions) authenticates a
 session by a signature (SERVER-13), fixes its acting principal (SERVER-14),
 and says that a session acting for another principal presents a delegation
 (SERVER-15). [Labels and policy](08-labels-and-policy.md) takes the acting
@@ -86,7 +86,7 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   (IDENT-11). The deployment's configuration bounds the lifetime a server
   accepts for each kind. A statement is tested against the time of the
   event or the read it is used for
-  ([SERVER-16](11-server-host.md#transport-and-sessions)), not against
+  ([SERVER-16](11-server-host.md#sessions)), not against
   the time the session opened.
 
 ```rust
@@ -197,7 +197,7 @@ enum Covered<T> { All, Only(Vec<T>) }
   `revoke-delegation` of the space instance of the issuer's home space,
   from a session whose principal is the issuer and whose chain has no
   `acts-for` link. Revocations are part of the monotone plane of that
-  space ([LABEL-51](08-labels-and-policy.md#the-monotone-plane)). A
+  space ([LABEL-51](08-labels-and-policy.md#grants-and-revocation)). A
   revoked delegation never holds again.
 - **IDENT-19.** A delegation is valid without being recorded anywhere.
   The space instance of a home space has a verb `record-delegation` and a
@@ -354,7 +354,7 @@ social space, and a profile exists so that it does not.
 - [Spaces and membership](21-spaces-and-membership.md) gives a principal
   its role and refuses reviewed changes from a session that acts for
   another.
-- [Lifecycle and migration](13-lifecycle-and-migration.md#transition)
+- [Lifecycle and migration](13-lifecycle-and-migration.md#the-transition)
   carries principals into this engine unchanged.
 
 ## Rulings needed

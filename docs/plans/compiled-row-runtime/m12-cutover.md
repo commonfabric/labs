@@ -129,3 +129,10 @@ something others depend on. Each is confirmed by the owner before it runs.
   was carried and what was left behind.
 - The targets hold on real spaces in the deployment.
 - The replaced packages are gone, and the gates pass.
+- Every surface in
+  [Surfaces](../../specs/compiled-row-runtime/24-surfaces.md) has passed
+  the conformance kit of [the contracts lane](contracts-lane.md), or the
+  owner has recorded for that surface that the deployment moves without
+  it.
+- A client older than the cutover is refused with `update-required`, and
+  no client of the replaced runtime can open a session (CONN-7).

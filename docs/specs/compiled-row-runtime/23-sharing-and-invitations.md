@@ -115,7 +115,7 @@ do it either, because no stored plan writes the member relation
   invitation is withdrawn, spent, or expired, and after the principal's
   entry is removed: an invitation never adds a principal a second time.
   A redelivery returns the recorded outcome
-  ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)).
+  ([CALL-8](20-invocation-and-outcomes.md#the-states-of-an-event)).
 - **SHARE-11.** The view `invitation` returns, for an invitation that
   holds and that the caller could redeem, its note, its role, its expiry,
   its issuer, and the space's root lineage. It consumes nothing and
@@ -210,7 +210,7 @@ from, and what the engine does not hold for it.
   that began it. No such protocol needs two spaces to commit together.
 - **SHARE-19.** A rule that acts on what arrived in a person's space, such
   as listing a new offer, runs on the server as a rule of the home
-  pattern ([VIEW-48](07-queries-views-and-rules.md)). It does not depend
+  pattern ([VIEW-63](07-queries-views-and-rules.md#rules)). It does not depend
   on a client of the person being connected.
 
 ## Failure modes this design rules out
