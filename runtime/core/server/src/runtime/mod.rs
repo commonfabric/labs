@@ -28,6 +28,7 @@ use crate::{
     queue::Limits,
 };
 
+pub use browser::EffectWriter;
 pub use turn::{Core, Event, Receipt};
 
 /// A queued operation's single completion, including wake and storage errors.

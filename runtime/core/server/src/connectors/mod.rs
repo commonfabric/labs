@@ -6,6 +6,9 @@ pub mod model;
 use std::{
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
+    sync::Mutex,
+    task::{Context, Poll, Waker},
+    time::Duration,
 };
 
 use commonfabric_core_exec::outbox::{
@@ -13,7 +16,7 @@ use commonfabric_core_exec::outbox::{
 };
 use commonfabric_core_store::{
     binding::Store,
-    events::{AdmissionConfig, EventAdmission},
+    events::{AdmissionConfig, EventAdmission, PrincipalId},
     outbox::{Egress, Outbox, Request},
 };
 use tokio::sync::mpsc::{Receiver, error::TryRecvError};
@@ -67,6 +70,92 @@ pub trait Connector {
     }
 }
 
+/// Links a verified plan's effect site to a space-local destination.
+/// A demand rule also needs an explicit sponsor with a live send grant.
+pub struct SinkBinding {
+    pub plan: commonfabric_core_ir::plan::PlanHash,
+    pub effect: commonfabric_core_ir::plan::EffectId,
+    pub name: String,
+    pub site: commonfabric_core_ir::identity::SiteId,
+    pub grant: commonfabric_core_store::labels::GrantId,
+    pub lifetime: Duration,
+    pub demand_installer: Option<PrincipalId>,
+}
+
+/// Trusted connector bindings for one space. A parked space retains only
+/// configuration. Requests and attempts always come from its own store.
+#[derive(Default)]
+pub struct Registry {
+    specs: BTreeMap<SinkId, SinkSpec>,
+    connectors: BTreeMap<SinkId, Mutex<Box<dyn Connector + Send>>>,
+    bindings: BTreeMap<
+        (
+            commonfabric_core_ir::plan::PlanHash,
+            commonfabric_core_ir::plan::EffectId,
+        ),
+        (SinkId, SinkBinding),
+    >,
+}
+
+impl Registry {
+    /// Registers the immutable sink once, with the sites allowed to use it.
+    pub fn register(
+        &mut self,
+        spec: SinkSpec,
+        connector: impl Connector + Send + 'static,
+        bindings: Vec<SinkBinding>,
+    ) -> HostResult<()> {
+        let id = spec.sink_id;
+        if id != connector.sink_id() || self.specs.contains_key(&id) || spec.max_response_bytes == 0
+        {
+            return Err("Invalid or duplicate connector".into());
+        }
+        let mut sites = self
+            .bindings
+            .values()
+            .map(|(_, b)| b.site)
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut keys = self
+            .bindings
+            .keys()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        for binding in &bindings {
+            if binding.name.is_empty()
+                || !keys.insert((binding.plan, binding.effect))
+                || !sites.insert(binding.site)
+                || !(1..=i64::MAX as u128).contains(&binding.lifetime.as_millis())
+                || (binding.demand_installer.is_some() && !spec.repeatable)
+            {
+                return Err("Invalid effect binding".into());
+            }
+        }
+        self.specs.insert(id, spec);
+        self.connectors.insert(id, Mutex::new(Box::new(connector)));
+        for binding in bindings {
+            self.bindings
+                .insert((binding.plan, binding.effect), (id, binding));
+        }
+        Ok(())
+    }
+
+    /// Resolves only the installed plan version and declared sink name.
+    pub fn binding(
+        &self,
+        plan: commonfabric_core_ir::plan::PlanHash,
+        effect: commonfabric_core_ir::plan::EffectId,
+        name: &commonfabric_core_ir::plan::Text,
+    ) -> Option<(&SinkSpec, &SinkBinding)> {
+        let (id, binding) = self.bindings.get(&(plan, effect))?;
+        (binding.name.as_bytes() == name.index_key()).then(|| (&self.specs[id], binding))
+    }
+
+    /// Exposes the core's policy inputs without exposing credentials.
+    pub fn specs(&self) -> &BTreeMap<SinkId, SinkSpec> {
+        &self.specs
+    }
+}
+
 /// Protocol boundaries for host instrumentation and crash testing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
@@ -115,6 +204,22 @@ impl OutboxDispatcher {
             sinks,
             active: BTreeMap::new(),
         })
+    }
+
+    /// Resumes internal allocation beyond the browser's new durable block.
+    pub(crate) fn reserve_browser_block(
+        self,
+    ) -> HostResult<(Self, commonfabric_core_store::events::IngressBlock)> {
+        let Self {
+            outbox,
+            sinks,
+            active,
+        } = self;
+        let mut store = outbox.into_store();
+        let block = crate::runtime::browser::ingress(&mut store)?;
+        let mut dispatcher = Self::open(store, sinks)?;
+        dispatcher.active = active;
+        Ok((dispatcher, block))
     }
 
     pub fn outbox(&self) -> &Outbox {
@@ -247,6 +352,16 @@ impl OutboxDispatcher {
         connector: &dyn Connector,
         now: i64,
     ) -> HostResult<Progress> {
+        self.poll_frame(id, connector, now, None)
+    }
+
+    fn poll_frame(
+        &mut self,
+        id: RequestId,
+        connector: &dyn Connector,
+        now: i64,
+        waker: Option<&Waker>,
+    ) -> HostResult<Progress> {
         let active = self.active.get_mut(&id).ok_or("No pending connector")?;
         if active.request.sink_id != connector.sink_id() {
             return Err("Wrong connector".into());
@@ -255,7 +370,16 @@ impl OutboxDispatcher {
             active.cancellation.cancel();
             Err(Failure::Timeout)
         } else {
-            match active.frames.try_recv() {
+            let frame = if let Some(waker) = waker {
+                match active.frames.poll_recv(&mut Context::from_waker(waker)) {
+                    Poll::Ready(Some(frame)) => Ok(frame),
+                    Poll::Ready(None) => Err(TryRecvError::Disconnected),
+                    Poll::Pending => Err(TryRecvError::Empty),
+                }
+            } else {
+                active.frames.try_recv()
+            };
+            match frame {
                 Ok(Frame::Chunk(bytes) | Frame::End(Ok(bytes)))
                     if bytes.len() > active.limit.saturating_sub(active.bytes.len()) =>
                 {
@@ -281,6 +405,57 @@ impl OutboxDispatcher {
         let active = self.active.remove(&id).unwrap();
         self.finish(&active.request, result, connector, now, &mut |_, _| {})?;
         Ok(Progress::End)
+    }
+
+    /// Starts recovered and newly committed attempts on the current Tokio runtime.
+    pub(crate) fn start_ready(&mut self, registry: &Registry, now: i64) -> HostResult<()> {
+        tokio::runtime::Handle::try_current()?;
+        for connector in registry.connectors.values() {
+            let mut connector = connector.lock().map_err(|_| "Connector fault")?;
+            self.dispatch(connector.as_mut(), now)?;
+        }
+        Ok(())
+    }
+
+    /// Advances connector work on the writer. Channels wake the lane when
+    /// data arrives. The caller also arms the earliest outstanding deadline.
+    pub fn drive(
+        &mut self,
+        registry: &Registry,
+        now: i64,
+        wake: &Waker,
+    ) -> HostResult<Option<i64>> {
+        self.start_ready(registry, now)?;
+        for (&sink, connector) in &registry.connectors {
+            let connector = connector.lock().map_err(|_| "Connector fault")?;
+            let pending = self
+                .active
+                .iter()
+                .filter(|(_, active)| active.request.sink_id == sink)
+                .map(|(&id, _)| id)
+                .collect::<Vec<_>>();
+            for id in pending {
+                if matches!(
+                    self.poll_frame(id, connector.as_ref(), now, Some(wake))?,
+                    Progress::Chunk(..)
+                ) {
+                    wake.wake_by_ref();
+                }
+            }
+        }
+        for id in self.outbox.ready()? {
+            if !self.active.contains_key(&id)
+                && let Some(request) = recover(&mut self.outbox, id, &self.sinks)?
+            {
+                if registry.connectors.contains_key(&request.sink_id) {
+                    wake.wake_by_ref();
+                } else {
+                    self.outbox
+                        .settle(&request, OutboxResponse::Error(Failure::Destination))?;
+                }
+            }
+        }
+        Ok(self.active.values().map(|v| v.request.expires_at_ms).min())
     }
 
     fn finish(
