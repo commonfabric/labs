@@ -39,7 +39,8 @@ M11.1's parity harness and M11.6's skill exist.
 - [ ] **Goal.** Tests for each lifecycle operation, and a harness that runs
       an existing pattern's unit and integration tests against its rewrite.
 - **Needs.** [C.20 of the contracts lane](contracts-lane.md), whose
-  command runs each counterpart.
+  command runs each counterpart. C.20 uses no branch, so it does not wait
+  for M11.3.
 - **Role.** Tester.
 - **Files owned.** `runtime/core/tests/lifecycle/` and the parity harness
   under `patterns/`.

@@ -72,7 +72,7 @@ same time.
 | C.17 The home pattern and the shipped protocols | M7, C.10 | The patterns that list a person's spaces and offers |
 | C.18 The conformance kit | C.2 to C.11 | A scripted run for clients outside this repository |
 | C.19 The deployed path | C.2 to C.18, C.20 | The server's one form, each surface's shipped entry point, and the removal of what only tests reach |
-| C.20 Pattern tests | C.8, C.11, C.12, and C.15 for the rendered run | The module that starts a test's deployment, and the command that runs test files |
+| C.20 Pattern tests | C.8, C.11 apart from its branches, C.12, and C.15 for the rendered run | The module that starts a test's deployment, and the command that runs test files |
 
 ### C.0 What the other packages are built on
 
@@ -410,7 +410,8 @@ same time.
 - **Files owned.** One module of the row client that starts a deployment
   and makes principals, and the command line's test command.
 - **Rules.** The module adds nothing to the server: no message, route,
-  or configuration key. The rendered run drives the shell that C.15
+  or configuration key. It uses `save` and `instantiate` of C.11 and no
+  branch, so it does not wait for M11.3. The rendered run drives the shell that C.15
   ships. The parity harness of
   [M11.1](m11-lifecycle-and-rewrite.md) runs counterparts through this
   command and holds no second runner.
