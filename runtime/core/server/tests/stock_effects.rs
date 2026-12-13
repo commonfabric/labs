@@ -803,6 +803,88 @@ async fn reopens_a_reserved_attempt_with_one_logical_delivery() {
     .unwrap();
 }
 
+fn configure_pool(root: &Path, hash: PlanHash) {
+    let config = json!({
+        "listen":"127.0.0.1:0", "static_dir":root.join("public"),
+        "server":key(99).did().as_str(), "principals":[key(1).did().as_str(),key(2).did().as_str()],
+        "plans_dir":root, "workers":1, "sync_workers":1, "readers":1, "idle_ms":0,
+        "spaces":[
+            {"space_id":hex(&SPACE),"sqlite_path":root.join("space.sqlite"),"plan_hash":hex(&hash.0)},
+            {"space_id":hex(&[2;32]),"sqlite_path":root.join("other.sqlite"),"plan_hash":hex(&hash.0)}
+        ]
+    });
+    fs::write(root.join("server.json"), config.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn pooled_writer_recovers_before_reconnect_and_parks_after_settlement() {
+    timeout(LIMIT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let hash = provision(root, false, true);
+        Store::open(root.join("space.sqlite"))
+            .unwrap()
+            .set_member(
+                Subject::Principal(PrincipalId(key(2).did().to_bytes())),
+                Some(Role::Reader),
+            )
+            .unwrap();
+        let mut sink = Sink::new().await;
+        let effects = effect_config(sink.listener.local_addr().unwrap(), hash, None);
+        fs::write(root.join("effects.json"), effects.to_string()).unwrap();
+        configure_pool(root, hash);
+        let (child, addr) = binary(root).await;
+        let (mut owner, _) = connect(addr, 1, hash, 1, false).await;
+        submit(&mut owner, hash, true).await;
+        let held = sink.accept().await;
+        drop(child);
+        drop((owner, held));
+
+        // Recovery must schedule the retry before any browser wakes the space.
+        let (child, addr) = binary(root).await;
+        let retry = sink.accept().await;
+        assert_eq!(sink.attempts.len(), 2);
+        assert_eq!(sink.attempts[0], sink.attempts[1]);
+        assert_eq!(sink.keys.len(), 1);
+        assert!(!root.join("other.sqlite").exists());
+
+        // The only sync worker is free while the HTTP response is outstanding.
+        // The same binding in another space still needs a local grant.
+        let (mut neighbor, _) = connect(addr, 2, hash, 1, false).await;
+        send_event(&mut neighbor, 2, hash, &[7]).await;
+        assert!(matches!(
+            outcome(&mut neighbor, &[7]).await,
+            Outcome::Refused { reason } if reason.class() == ReasonClass::Policy
+        ));
+        let (mut reader, before) = connect(addr, 1, hash, 2, false).await;
+        assert_eq!(before.positions.space, 1);
+        Sink::reply(retry).await;
+        let delta = settled(&mut reader).await;
+        drop(reader);
+
+        // Acquiring the writer lock proves that this read crosses a real park.
+        let lock = fs::File::open(root.join("space.sqlite-lock")).unwrap();
+        tokio::task::spawn_blocking(move || lock.lock())
+            .await
+            .unwrap()
+            .unwrap();
+        let (mut owner, after) = connect(addr, 1, hash, 1, false).await;
+        assert_eq!(after.positions.space, 2);
+        send_event(&mut owner, 1, hash, &[7]).await;
+        assert!(matches!(
+            outcome(&mut owner, &[7]).await,
+            Outcome::Committed { .. }
+        ));
+        drop((owner, neighbor, child));
+        let row = verify(root, &sink, 0);
+        assert!(delta.windows(32).any(|v| v == row));
+        assert!(after.rows.windows(32).any(|v| v == row));
+        assert!(sink.listener.accept().now_or_never().is_none());
+    })
+    .await
+    .unwrap();
+}
+
 fn compiled_demand() -> ExecutablePlan {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
@@ -870,7 +952,11 @@ async fn subscribe_demand(socket: &mut Socket, view: ViewId, instance: &[u8], te
 fn configure_demand(
     root: &Path,
     sink: &Sink,
-) -> (ViewId, commonfabric_core_exec::outbox::derived::Site) {
+) -> (
+    PlanHash,
+    ViewId,
+    commonfabric_core_exec::outbox::derived::Site,
+) {
     let plan = compiled_demand();
     let hash = provision_plan(root, &plan, true);
     let (&rule, def) = plan.rules.iter().next().unwrap();
@@ -897,7 +983,48 @@ fn configure_demand(
         Some((EffectId(rule.0), site.call_site)),
     );
 
-    (view, site)
+    (hash, view, site)
+}
+
+#[tokio::test]
+async fn pooled_demand_coalesces_and_settles_without_a_viewer() {
+    timeout(LIMIT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut sink = Sink::new().await;
+        let (hash, view, site) = configure_demand(root, &sink);
+        configure_pool(root, hash);
+        let (child, addr) = binary(root).await;
+        let mut reader = authenticate(addr, 1, 2).await;
+        assert_eq!(
+            subscribe_demand(&mut reader, view, &site.instance, "one").await,
+            0
+        );
+        let held = sink.accept().await;
+        let mut owner = authenticate(addr, 1, 1).await;
+        assert_eq!(
+            subscribe_demand(&mut owner, view, &site.instance, "one").await,
+            1
+        );
+        drop((owner, reader));
+        Sink::reply(held).await;
+
+        let lock = fs::File::open(root.join("space.sqlite-lock")).unwrap();
+        tokio::task::spawn_blocking(move || lock.lock())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut reader = authenticate(addr, 1, 2).await;
+        assert_eq!(
+            subscribe_demand(&mut reader, view, &site.instance, "one").await,
+            2
+        );
+        drop((reader, child));
+        assert_eq!(sink.keys.len(), 1);
+        assert!(sink.listener.accept().now_or_never().is_none());
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -905,7 +1032,7 @@ async fn equal_parameters_share_one_attempt_and_distinct_parameters_dispatch_sep
     timeout(LIMIT, async {
         let dir = tempfile::tempdir().unwrap();
         let mut sink = Sink::new().await;
-        let (view, site) = configure_demand(dir.path(), &sink);
+        let (_, view, site) = configure_demand(dir.path(), &sink);
         let (_child, addr) = binary(dir.path()).await;
         let url = format!("ws://{addr}/ws");
         let mut reader = authenticate_url(url.clone(), 2).await;
@@ -937,7 +1064,7 @@ async fn compiled_demand_waits_for_subscription_and_recovers_without_a_viewer() 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let mut sink = Sink::new().await;
-        let (view, site) = configure_demand(root, &sink);
+        let (_, view, site) = configure_demand(root, &sink);
         let (child, addr) = binary(root).await;
         let mut socket = authenticate_url(format!("ws://{addr}/ws"), 2).await;
         assert_eq!(get(addr, "/api/bootstrap").await.0, 200);
