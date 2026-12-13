@@ -8,6 +8,9 @@ pub mod ref_writes;
 // RULING-PENDING(LABEL-97).
 pub mod succession;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod upgrade;
+
 pub use plan::{
     BOOTSTRAP_EXECUTION_PROFILE, BootstrapLibraryOp, InstalledPlan, PlanRejection, TextEditor,
     VerifiedPlan, numeric_window_sort, safe_property, verify_plan, verify_plan_with_imports,
