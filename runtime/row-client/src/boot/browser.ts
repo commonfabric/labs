@@ -1,10 +1,10 @@
 /** Adopts a filled session before starting its live socket. */
 
 import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
-import { registerRowComponents } from "../../../ui/src/v2/row-components.ts";
 import { RowClientHost, type RowTransportListener } from "../host/mod.ts";
 import { openWorkerCore } from "../worker/mod.ts";
 import { adoptFirst, firstTransport } from "./mod.ts";
+import { registerComponents } from "./components.ts";
 import { editorCodec } from "./editors.ts";
 import { selectViewer } from "./viewer.ts";
 
@@ -12,7 +12,7 @@ const root = document.querySelector("main")!;
 const config = JSON.parse(document.querySelector("#boot")!.textContent!);
 const first = await adoptFirst(root, config);
 root.replaceChildren();
-registerRowComponents();
+registerComponents();
 selectViewer(root, config.viewers, config.viewer);
 
 const started = performance.now();

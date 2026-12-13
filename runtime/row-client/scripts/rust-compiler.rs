@@ -1,21 +1,83 @@
-//! Derives browser editor bindings from the CLI's verified executable and lock.
+//! Admits CLI artifacts in dependency order and extracts browser metadata.
 
 use commonfabric_core_compiler::PlanLock;
-use commonfabric_core_ir::plan::decode_executable;
-use commonfabric_core_verify::verify_plan;
-use std::fs;
+use commonfabric_core_ir::plan::*;
+use commonfabric_core_verify::InstalledPlan;
+use serde_json::json;
+use std::{fs, io};
 
 #[path = "local-editors.rs"]
 mod editors;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let plan = decode_executable(&fs::read("root.plan")?)?;
-    let verified = verify_plan(&plan).map_err(|e| format!("{e:?}"))?;
     let lock = PlanLock::parse(&fs::read_to_string("root.lock")?).map_err(|e| format!("{e:?}"))?;
-    let local = editors::local_editors(&verified, &lock);
-    println!(
-        "{}",
-        serde_json::json!({ "hash": verified.hash().0, "localEditors": local })
-    );
+    let artifacts: Vec<(String, [u8; 32])> = serde_json::from_reader(io::stdin())?;
+    let mut installed = Vec::new();
+    let mut metadata = Vec::new();
+    for (index, (root, hash)) in artifacts.iter().enumerate() {
+        let root_plan = index + 1 == artifacts.len();
+        let file = if root_plan {
+            "root.plan".to_owned()
+        } else {
+            format!("link-{index}.plan")
+        };
+        let imports = installed.iter().collect::<Vec<_>>();
+        let executable =
+            InstalledPlan::install_with_imports(&fs::read(file)?, PlanHash(*hash), &imports)
+                .map_err(|e| format!("{root}: {e:?}"))?;
+        let verified = executable.verified();
+        let plan = verified.executable();
+        let view = lock.views.active.get(&format!("{root}.[UI]"));
+        if root_plan && view.is_none() {
+            return Err("Missing root UI view".into());
+        }
+        if let Some(&id) = view
+            && plan
+                .views
+                .get(&ViewId(id))
+                .and_then(|v| v.template)
+                .is_none()
+        {
+            return Err(format!("Missing UI template for {root}").into());
+        }
+        let mut links = vec![];
+        for (id, child) in &plan.sub_plans {
+            if let SubPlanTarget::Plan { hash } = child.target {
+                links.push((id.0, hash.0));
+            }
+        }
+        let mut inputs = vec![];
+        for (name, &id) in &lock.relations.active {
+            let Some(relation) = plan.relations.get(&RelationId(id)) else {
+                continue;
+            };
+            let Some(prefix) = name.strip_suffix(&format!("/{:?}", relation.scope)) else {
+                continue;
+            };
+            for (column, &field) in &lock.fields[&id].active {
+                if !relation.fields.contains_key(&FieldId(field)) {
+                    continue;
+                }
+                for kind in ["input", "state"] {
+                    if let Some(&input) = lock
+                        .exports
+                        .active
+                        .get(&format!("{kind}:{prefix}.{column}"))
+                        && plan.inputs.contains_key(&InputId(input))
+                    {
+                        inputs.push((input, id, field));
+                    }
+                }
+            }
+        }
+        metadata.push(json!({
+            "rootViewId": view,
+            "links": links,
+            "inputs": inputs,
+            "localEditors": editors::local_editors(&verified, &lock)
+        }));
+        installed.push(executable);
+    }
+    println!("{}", json!(metadata));
     Ok(())
 }

@@ -4,6 +4,7 @@ import { utf8Compare } from "@commonfabric/text/utf8";
 
 import type { FrameReader, FrameWriter } from "./binary.ts";
 import type {
+  Installation,
   LockMode,
   SaveResult,
   SourceBundle,
@@ -82,12 +83,26 @@ export function writeHash(w: FrameWriter, hash: string): void {
   w.bytes(Uint8Array.fromHex(hash));
 }
 
+/** Enforces the native codec's succession invariants in both directions. */
+function checkHistory(history: readonly Installation[]) {
+  if (
+    history.length < 2 || history[0].sameBundle ||
+    history.some((item, i) =>
+      i > 0 && (
+        item.planHash === history[i - 1].planHash ||
+        item.sameBundle !== (item.bundleHash === history[i - 1].bundleHash)
+      )
+    )
+  ) throw new TypeError("Invalid installation history");
+  return history;
+}
+
 /** Emits a uniform refusal without any server-supplied detail. */
 export function writeSourceResult(w: FrameWriter, result: SourceResult): void {
   writeHash(w, result.planHash);
   switch (result.kind) {
     case "found":
-      w.u8(0);
+      w.u8(result.history ? 3 : 0);
       writeHash(w, result.bundleHash);
       writeBundle(w, result);
       w.text(text(result.compilerVersion));
@@ -98,6 +113,13 @@ export function writeSourceResult(w: FrameWriter, result: SourceResult): void {
       }
       w.bool(result.debug !== undefined);
       if (result.debug !== undefined) w.blob(result.debug);
+      if (result.history) {
+        w.list(checkHistory(result.history), (item) => {
+          writeHash(w, item.planHash);
+          writeHash(w, item.bundleHash);
+          w.bool(item.sameBundle);
+        });
+      }
       break;
     case "no-source":
       w.u8(1);
@@ -114,8 +136,10 @@ export function writeSourceResult(w: FrameWriter, result: SourceResult): void {
 /** Reads the requested plan's source and optional debug section. */
 export function readSourceResult(r: FrameReader): SourceResult {
   const planHash = r.bytes(32).toHex();
-  switch (r.u8()) {
-    case 0: {
+  const tag = r.u8();
+  switch (tag) {
+    case 0:
+    case 3: {
       const bundleHash = r.bytes(32).toHex();
       const bundle = readBundle(r);
       const compilerVersion = text(r.text());
@@ -130,6 +154,13 @@ export function readSourceResult(r: FrameReader): SourceResult {
         compilerVersion,
         ...(declaration && { declaration }),
         ...(r.bool() && { debug: r.blob() }),
+        ...(tag === 3 && {
+          history: checkHistory(r.list(() => ({
+            planHash: r.bytes(32).toHex(),
+            bundleHash: r.bytes(32).toHex(),
+            sameBundle: r.bool(),
+          }))),
+        }),
       };
     }
     case 1:

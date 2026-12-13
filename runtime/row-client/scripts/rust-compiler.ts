@@ -1,8 +1,29 @@
-/** Builds one browser executable from a local entry with the native CLI. */
+/** Builds a browser bundle from a local entry with the native CLI. */
 
 import { fromFileUrl, join, resolve } from "@std/path";
 
+import type { BrowserLock } from "./browser-artifact.ts";
 import { linkTool } from "./native-fixture.ts";
+
+/** An executable in the native compiler manifest. */
+interface Artifact {
+  /** Qualified declaration in the module lock. */
+  root: string;
+  /** Canonical executable digest. */
+  planHash: string;
+}
+
+/** Per-executable bindings from the native verifier. */
+interface Analysis {
+  /** Templated view of the explicit UI export. */
+  rootViewId: number | null;
+  /** Import IDs paired with executable digests. */
+  links: [number, number[]][];
+  /** Input, relation and field IDs. */
+  inputs: number[][];
+  /** Session fields eligible for local updates. */
+  localEditors: number[][];
+}
 
 /** Writes the binary artifacts and canonical lock using the native codec. */
 export async function compileRust(entry: string, output: string) {
@@ -27,34 +48,77 @@ export async function compileRust(entry: string, output: string) {
       stderr: "inherit",
     }).output();
     if (!result.success) throw new Error("Native pattern compilation failed");
-    const { root, links } = JSON.parse(
+    const { root, links }: { root: Artifact; links: Artifact[] } = JSON.parse(
       await Deno.readTextFile(join(dir, "manifest.json")),
     );
-    if (links.length || !root.root.startsWith("entry#")) {
-      throw new Error("Rust browser builds require a single entry pattern");
-    }
-    const analysis = await new Deno.Command(adapter, {
+    const artifacts = [...links, root];
+    const names = new Map(
+      artifacts.map((
+        { planHash, root },
+      ) => [planHash, root.replace(/^entry#/, "")]),
+    );
+    const child = new Deno.Command(adapter, {
       cwd: dir,
+      stdin: "piped",
+      stdout: "piped",
       stderr: "inherit",
-    }).output();
-    if (!analysis.success) throw new Error("Editor analysis failed");
-    const { hash, localEditors }: { hash: number[]; localEditors: number[][] } =
-      JSON.parse(new TextDecoder().decode(analysis.stdout));
-    if (Uint8Array.from(hash).toHex() !== root.planHash) {
-      throw new Error("Executable hash mismatch");
+    }).spawn();
+    const writer = child.stdin.getWriter();
+    const expected = artifacts.map((
+      { root, planHash },
+    ) => [root, Array.from(Uint8Array.fromHex(planHash))]);
+    await writer.write(new TextEncoder().encode(JSON.stringify(expected)));
+    await writer.close();
+    const analysis = await child.output();
+    if (!analysis.success) throw new Error("Native plan verification failed");
+    const metadata: Analysis[] = JSON.parse(
+      new TextDecoder().decode(analysis.stdout),
+    );
+    if (links.length) {
+      await Deno.mkdir(join(output, "plans"), { recursive: true });
     }
-    for (const suffix of ["plan", "debug", "lock"]) {
-      await Deno.copyFile(
-        join(dir, "root." + suffix),
-        join(output, "instance." + suffix),
-      );
+    // The CLI also compiles independent exports. Only the entry's import
+    // graph belongs in the server descriptor for this installation.
+    const reachable = new Set([root.planHash]);
+    for (let i = artifacts.length - 1; i >= 0; i--) {
+      if (!reachable.has(artifacts[i].planHash)) continue;
+      for (const [, bytes] of metadata[i].links) {
+        reachable.add(Uint8Array.from(bytes).toHex());
+      }
     }
-    return {
-      name: root.root.slice("entry#".length),
-      file: "instance.plan",
-      hash: root.planHash,
-      localEditors,
-    };
+    const plans = [];
+    for (const [index, artifact] of artifacts.entries()) {
+      const hash = artifact.planHash;
+      if (!reachable.has(hash)) continue;
+      const source = artifact === root ? "root" : "link-" + index;
+      const stem = artifact === root ? "instance" : "plans/" + hash;
+      for (const suffix of [".plan", ".debug"]) {
+        await Deno.copyFile(
+          join(dir, source + suffix),
+          join(output, stem + suffix),
+        );
+      }
+      const { links, ...details } = metadata[index];
+      plans.push({
+        name: names.get(hash)!,
+        hash,
+        file: stem + ".plan",
+        ...details,
+        links: links.map(([id, bytes]) => {
+          const hash = Uint8Array.from(bytes).toHex();
+          const target = names.get(hash);
+          if (!target) throw new Error("Missing compiled dependency " + hash);
+          return { id, target, hash };
+        }),
+      });
+    }
+    // The shell lists the root first and preserves library dependency order.
+    plans.unshift(plans.pop()!);
+    const lock: BrowserLock = JSON.parse(
+      await Deno.readTextFile(join(dir, "root.lock")),
+    );
+    await Deno.copyFile(join(dir, "root.lock"), join(output, "instance.lock"));
+    return { lock, plans, compiled: undefined };
   } finally {
     await Deno.remove(dir, { recursive: true });
   }

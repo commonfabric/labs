@@ -17,13 +17,16 @@ deno run -A runtime/row-client/scripts/fabrichat-browser.ts --verify
 deno run -A runtime/row-client/scripts/home-browser.ts --verify
 ```
 
-Use `--compiler=rust` for a single entry pattern in `build-browser.ts` or
-`two-browser.ts`. Cargo needs the locked crates in its offline cache. The native
-`commonfabric-compiler --compile` CLI collects imports inside the entry
-directory and emits the plan, debug frame and lock. The build verifies the
-executable hash against the CLI manifest and copies the three files unchanged to
-`instance.plan`, `instance.debug` and `instance.lock`. The default
-`--compiler=ts` loads the TypeScript compiler and supports linked patterns.
+Use `--compiler=rust` in `build-browser.ts` or `two-browser.ts` for a native
+build without a TypeScript compiler dependency. Cargo needs the locked crates in
+its offline cache. The native `commonfabric-compiler --compile` CLI collects
+imports inside the entry directory. The builder installs each executable against
+its manifest hash and verified imports in dependency order. The root files are
+`instance.plan`, `instance.debug` and `instance.lock`. Linked plans and debug
+attachments live under `plans/`, named by executable hash. The shell uses the
+root's explicit `[UI]` view from the lock, recorded in `manifest.json` alongside
+the import edges and per-plan bindings. The default `--compiler=ts` uses the
+TypeScript compiler.
 
 The Rust browser suite checks both the static build graph and the modules
 executed by the builder for TypeScript compiler dependencies. It checks the
@@ -41,8 +44,9 @@ Computed controls and durable actions still go to the server. Overriding
 `commonfabric-row-server` embeds the verified plan hash and editor fields. Both
 boot paths bind those fields to the subscribed instance.
 
-The server descriptor lists root executables in `plans` and dependencies in
-`libraries`. Pass `--bootstrap FILE` to supply a JSON object like
+The native server descriptor lists the root and its code imports in `plans`.
+They share one lineage. The TypeScript build lists separately installed
+libraries in `libraries`. Pass `--bootstrap FILE` to supply a JSON object like
 [`demo/lunch-poll.json`](demo/lunch-poll.json). Use `{"rows":[]}` for plan
 defaults.
 
@@ -375,8 +379,22 @@ including `undefined`, or `{ handled: false }` to use the default DOM reader.
 Text writes use `textContent`. URL writes accept HTTP, HTTPS, mailto, and
 explicit relative paths or fragments, including the empty string. Style writes
 accept checked CSS declarations and individual properties from the same safe
-subset. A trusted sink checks the policy on a `TrustedValue` before writing its
-string to a text or checked attribute destination. Only the core ABI or boundary
+subset. That subset includes font stacks, grid and flex layout, bounded stacking
+order, arithmetic with `calc()`, and references to declared inline custom
+properties. The Rust JSX compiler accepts literal style attributes. For a
+state-dependent style, use a conditional view with a literal on each branch. The
+renderer also accepts a verified `Style` hole.
+
+Static SVG templates accept only geometry and literal presentation attributes.
+Links opening a new tab force `rel="noopener noreferrer"`. The `cf-markdown`
+display renders headings, emphasis, code, lists, quotes and HTTP(S) links
+through DOM constructors. Raw HTML remains text. The display wrappers
+`cf-theme`, `cf-screen`, `cf-card`, `cf-badge`, `cf-avatar` and
+`cf-profile-badge` provide default styling and slots. The renderer's vocabulary
+is independent of the elements accepted by each compiler.
+
+A trusted sink checks the policy on a `TrustedValue` before writing its string
+to a text or checked attribute destination. Only the core ABI or boundary
 decoder may mint a `TrustedValue`, after verifying kernel clearance. Host and
 user code must pass those markers through unchanged and leave arbitrary values
 unwrapped.

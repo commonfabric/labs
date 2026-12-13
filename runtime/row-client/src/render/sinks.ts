@@ -1,5 +1,7 @@
+import { writeStyle } from "./css.ts";
 import type { DomElement, DomNode } from "./dom.ts";
 import type { SinkClass } from "./ir.ts";
+import { renderMarkdown } from "./markdown.ts";
 
 /**
  * A policy-tagged string minted exclusively by the core ABI or boundary
@@ -120,50 +122,6 @@ const BLOCKED_PROPERTIES = new Set([
   "textcontent",
 ]);
 
-// These properties accept values without URL, image, or custom-property tokens.
-const CSS_PROPERTIES = new Set([
-  "align-items",
-  "background-color",
-  "border-color",
-  "border-radius",
-  "border-style",
-  "border-width",
-  "color",
-  "display",
-  "flex-direction",
-  "flex-grow",
-  "flex-shrink",
-  "font-size",
-  "font-style",
-  "font-weight",
-  "gap",
-  "height",
-  "justify-content",
-  "letter-spacing",
-  "line-height",
-  "margin",
-  "margin-bottom",
-  "margin-left",
-  "margin-right",
-  "margin-top",
-  "max-height",
-  "max-width",
-  "min-height",
-  "min-width",
-  "opacity",
-  "overflow",
-  "padding",
-  "padding-bottom",
-  "padding-left",
-  "padding-right",
-  "padding-top",
-  "text-align",
-  "text-decoration",
-  "visibility",
-  "white-space",
-  "width",
-]);
-
 /** Creates a writer that reports DOM write failures as sink rejections. */
 export function makeWriter(
   node: DomNode,
@@ -216,7 +174,7 @@ function textOrAttributeWriter(
     case "Url":
       return (value) => writeAttribute(element, name, value, "Url");
     case "Style":
-      return (value) => writeStyle(element, name.toLowerCase(), value);
+      return (value) => writeStyle(element, name, scalarText(value) ?? value);
     case "Trusted":
       return (value) => {
         const text = TrustedValue.read(value, sink.policy);
@@ -246,8 +204,26 @@ export function writeAttribute(
   if (blockedAttribute(lower) || isFormDestination(element.localName, lower)) {
     return false;
   }
+  if (element.localName === "a") {
+    if (lower === "target" && value !== undefined) {
+      if (value !== "_blank" && value !== "_self") {
+        element.removeAttribute("target");
+        return false;
+      }
+      if (value === "_blank") {
+        element.setAttribute("rel", "noopener noreferrer");
+      }
+    }
+    if (lower === "rel" && element.getAttribute("target") === "_blank") {
+      element.setAttribute("rel", "noopener noreferrer");
+      return true;
+    }
+  }
+  if (element.localName === "cf-markdown" && lower === "content") {
+    return renderMarkdown(element, value, safeUrl);
+  }
   if (lower === "style") {
-    return sink === undefined && writeStyle(element, lower, value);
+    return sink !== "Url" && writeStyle(element, lower, value);
   }
   const url = URL_ATTRIBUTES.has(lower) || sink === "Url";
   if (value === undefined) {
@@ -292,49 +268,6 @@ function safeUrl(value: string): boolean {
   return URL.canParse(value, "https://row-client.invalid/");
 }
 
-/** Applies a checked CSS property or a complete list of checked declarations. */
-function writeStyle(
-  element: DomElement,
-  name: string,
-  value: unknown,
-): boolean {
-  if (name === "style") {
-    if (value === undefined) {
-      element.removeAttribute("style");
-      return true;
-    }
-    if (
-      typeof value === "string" &&
-      value.split(";").map((part) => part.trim()).filter(Boolean).every(
-        (declaration) => {
-          const colon = declaration.indexOf(":");
-          return colon > 0 && safeCss(
-            declaration.slice(0, colon).trim().toLowerCase(),
-            declaration.slice(colon + 1).trim(),
-          );
-        },
-      )
-    ) {
-      element.setAttribute("style", value);
-      return true;
-    }
-    element.removeAttribute("style");
-    return false;
-  }
-  if (!CSS_PROPERTIES.has(name)) return false;
-  const text = scalarText(value);
-  if (text !== undefined && safeCss(name, text)) {
-    element.style.setProperty(name, text);
-    return true;
-  }
-  element.style.removeProperty(name);
-  return value === undefined;
-}
-
-function safeCss(property: string, value: string): boolean {
-  return CSS_PROPERTIES.has(property) && /^[a-z0-9 #.,%+\-]+$/i.test(value);
-}
-
 /** Binds a component property and captures the value used for a reset. */
 function propertyWriter(
   element: DomElement,
@@ -343,6 +276,14 @@ function propertyWriter(
   component: boolean,
 ): Writer {
   const lower = property.toLowerCase();
+  if (
+    component && (lower === "style" || lower === "class" || lower === "slot" ||
+      (element.localName === "cf-markdown" && lower === "content"))
+  ) {
+    return {
+      write: (value) => writeAttribute(element, lower, value, "Attribute"),
+    };
+  }
   if (
     blockedAttribute(lower) || BLOCKED_PROPERTIES.has(lower) ||
     URL_ATTRIBUTES.has(lower) || isFormDestination(element.localName, lower)

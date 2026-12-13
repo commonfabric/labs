@@ -19,25 +19,21 @@ async function run(cwd: string, cmd: string, ...args: string[]) {
 /** The lock spans the module. Each executable owns only its own columns. */
 function bindings(
   lock: BrowserLock,
-  plan?: BrowserArtifact["plan"],
+  plan: BrowserArtifact["plan"],
 ) {
   const inputs: number[][] = [];
 
   for (const [name, id] of Object.entries(lock.relations.active)) {
-    const relation = plan?.relations.get(id);
-    if (plan && !relation) continue;
+    const relation = plan.relations.get(id);
+    if (!relation) continue;
     const suffix = name.slice(name.lastIndexOf("/"));
-    if (
-      relation
-        ? suffix !== "/" + relation.scope.variant
-        : !/^\/Per(Space|User|Session)$/.test(suffix)
-    ) continue;
+    if (suffix !== "/" + relation.scope.variant) continue;
     for (const [column, field] of Object.entries(lock.fields[id].active)) {
-      if (relation && !relation.fields.has(field)) continue;
+      if (!relation.fields.has(field)) continue;
       for (const kind of ["input", "state"]) {
         const key = kind + ":" + name.slice(0, -suffix.length) + "." + column;
         const input = lock.exports.active[key];
-        if (input !== undefined && (!plan || plan.inputs.has(input))) {
+        if (input !== undefined && plan.inputs.has(input)) {
           inputs.push([input, id, field]);
         }
       }
@@ -54,22 +50,11 @@ async function writePlans(
   pattern?: string,
 ) {
   if (compiler === "rust") {
-    if (pattern !== undefined) {
-      throw new Error("Rust requires a single entry pattern");
+    const result = await compileRust(entry, output);
+    if (pattern !== undefined && pattern !== result.plans[0].name) {
+      throw new Error("The native CLI selected a different entry export");
     }
-    const { name, hash, file, localEditors } = await compileRust(entry, output);
-    const lock: BrowserLock = JSON.parse(
-      await Deno.readTextFile(resolve(output, "instance.lock")),
-    );
-    const plans = [{
-      name,
-      hash,
-      file,
-      localEditors,
-      links: [],
-      inputs: bindings(lock),
-    }];
-    return { lock, plans };
+    return result;
   }
   // Deno follows literal dynamic imports while building the module graph.
   const url = new URL("./typescript-compiler.ts", import.meta.url);
@@ -95,6 +80,10 @@ async function writePlans(
       hash,
       file,
       links,
+      // The TypeScript compiler reserves view zero for the UI projection.
+      rootViewId: artifact.plan.views.get(0)?.template === undefined
+        ? undefined
+        : 0,
       inputs: bindings(artifact.lock, artifact.plan),
     });
   }
@@ -112,7 +101,8 @@ function resolveRow(
   },
 ) {
   const relationId = (path: string) => {
-    const key = "entry#" + name + (path.startsWith("/") ? "" : ".") + path;
+    const declaration = name.includes("#") ? name : "entry#" + name;
+    const key = declaration + (path.startsWith("/") ? "" : ".") + path;
     const id = lock.relations.active[key];
     if (id === undefined) throw new Error("Unknown relation " + path);
     return id;
@@ -216,9 +206,13 @@ export async function build(
   await Deno.writeFile(resolve(assets, "worker.js"), worker);
   // A static page can subscribe to a different installed executable by index.
   const rootPlan = plans[0];
-  const editors = "localEditors" in rootPlan
-    ? scriptData({ hash: rootPlan.hash, localEditors: rootPlan.localEditors })
-    : "{}";
+  const editors = scriptData({
+    hash: rootPlan.hash,
+    rootViewId: rootPlan.rootViewId,
+    localEditors: "localEditors" in rootPlan
+      ? rootPlan.localEditors
+      : undefined,
+  });
   await Deno.writeTextFile(
     resolve(assets, "index.html"),
     '<!doctype html><meta charset=utf-8><meta name="viewport" content="width=device-width,initial-scale=1"><title>Row client</title><link rel="icon" href="data:,"><main id="app"></main>' +
@@ -232,8 +226,14 @@ export async function build(
       {
         listen,
         space: lock.lineage,
-        plans: [resolve(output, plans[0].file)],
-        libraries: plans.slice(1).map(({ file }) => resolve(output, file)),
+        // Native imports share the root lineage. Registering them as
+        // separate durable library instances would claim it more than once.
+        plans: (compiler === "rust" ? plans : [plans[0]]).map(({ file }) =>
+          resolve(output, file)
+        ),
+        libraries: compiler === "rust"
+          ? []
+          : plans.slice(1).map(({ file }) => resolve(output, file)),
         database: resolve(output, "space.db"),
         static_dir: assets,
         bootstrap: { inputs, ...bootstrap },

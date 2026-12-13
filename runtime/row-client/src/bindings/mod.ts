@@ -256,9 +256,6 @@ export const componentBindings: ComponentBindingRegistry = {
       case "cf-drag-source":
         if (property === "cell") return control(element, property, "");
         break;
-      case "cf-markdown":
-        if (property === "content") return control(element, property, "");
-        break;
       case "cf-button":
         if (property === "disabled") return bindButton(element);
     }

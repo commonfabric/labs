@@ -22,7 +22,10 @@ export interface SessionSigners {
 export async function openSession(
   origin: string,
   viewer: number,
-  target: { hash: string } | { index: number },
+  target: { hash: string; rootViewId?: number } | {
+    index: number;
+    root?: { hash: string; rootViewId?: number };
+  },
   connect: (url: URL) => WebSocket,
   headers: Record<string, string> = {},
   signers?: SessionSigners,
@@ -37,13 +40,16 @@ export async function openSession(
   if (!instance || !Number.isInteger(viewer) || !viewers[viewer]) {
     throw new Error("Unknown instance or development signer");
   }
+  const root = "hash" in target ? target : target.root;
   const sub: SubscribeMessage = {
     kind: "subscribe",
     requestId: 1,
     subId: 1,
     space: metadata.spaceId,
     instance: instance.instanceId,
-    view: instance.rootViewId,
+    view: root?.hash === instance.planHash
+      ? root?.rootViewId ?? instance.rootViewId
+      : instance.rootViewId,
     parameters: new Uint8Array(),
     window: { cursor: new Uint8Array(), count: 65536 },
     heldPlanHashes: [],

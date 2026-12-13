@@ -29,6 +29,10 @@ class TestNode implements DomNode {
     }
   }
 
+  get ownerDocument() {
+    return this.dom;
+  }
+
   get nodeType(): number {
     switch (this.kind) {
       case "element":
@@ -181,6 +185,7 @@ class TestElement extends TestNode implements DomElement {
   selectionEnd = 0;
   scrollTop = 0;
   readonly style = {
+    getPropertyValue: (name: string) => this.properties.get(name) ?? "",
     setProperty: (name: string, value: string) => {
       this.dom.operations.writes.push(this);
       this.properties.set(name, value);
@@ -193,7 +198,11 @@ class TestElement extends TestNode implements DomElement {
     },
   };
 
-  constructor(dom: TestDocument, readonly localName: string) {
+  constructor(
+    dom: TestDocument,
+    readonly localName: string,
+    readonly namespaceURI?: string,
+  ) {
     super(dom, "element");
     if (localName === "template" && dom.templateContent) {
       this.content = new TestNode(dom, "fragment");
@@ -240,11 +249,15 @@ class TestElement extends TestNode implements DomElement {
   }
 
   override copy(): TestElement {
-    const clone = new TestElement(this.dom, this.localName);
+    const clone = new TestElement(this.dom, this.localName, this.namespaceURI);
     for (const [name, value] of this.attributes) {
       clone.attributes.set(name, value);
     }
     return clone;
+  }
+
+  getAttribute(name: string) {
+    return this.attributes.get(name) ?? null;
   }
 
   setAttribute(name: string, value: string): void {
@@ -285,6 +298,15 @@ class TestElement extends TestNode implements DomElement {
         }
       }
     }
+  }
+
+  /** Finds matching elements at any depth of a rendered subtree. */
+  descendants(tag: string): TestElement[] {
+    return this.elements().flatMap((child) =>
+      child.localName === tag
+        ? [child, ...child.descendants(tag)]
+        : child.descendants(tag)
+    );
   }
 
   elements(tag?: string): TestElement[] {
@@ -480,6 +502,10 @@ class TestDocument implements DomHost {
       removes: 0,
       writes: [],
     };
+  }
+
+  createElementNS(namespace: string, tag: string) {
+    return new TestElement(this, tag, namespace);
   }
 
   createElement(tag: string): TestElement {

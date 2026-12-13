@@ -1,5 +1,5 @@
 /** Registers the product controls used by the browser fixture. */
 
-import { registerRowComponents } from "../../ui/src/v2/row-components.ts";
+import { registerComponents } from "../src/boot/components.ts";
 
-registerRowComponents();
+registerComponents();

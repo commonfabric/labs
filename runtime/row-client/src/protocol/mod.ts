@@ -17,6 +17,7 @@ export type {
   FetchSource,
   FirstMessage,
   FrameMessage,
+  Installation,
   LockMode,
   Positions,
   RefusalMessage,

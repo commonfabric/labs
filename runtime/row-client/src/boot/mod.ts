@@ -103,6 +103,7 @@ function cloning(
     createComment: (text) => doc.createComment(text),
     createTextNode: (text) => doc.createTextNode(text),
     createElement: (name) => doc.createElement(name),
+    createElementNS: (ns, name) => doc.createElementNS(ns, name) as SVGElement,
     createDocumentFragment: () => doc.createDocumentFragment(),
     importNode(node, deep) {
       const clone = doc.importNode(node as DocumentFragment, deep);

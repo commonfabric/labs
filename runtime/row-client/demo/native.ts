@@ -1,7 +1,7 @@
 /** Connects static survey fixtures served directly by the native server. */
 
 import { browserCoreCodec } from "../../core/abi/browser-codec.ts";
-import { registerRowComponents } from "../../ui/src/v2/row-components.ts";
+import { registerComponents } from "../src/boot/components.ts";
 import { editorCodec } from "../src/boot/editors.ts";
 import { selectViewer } from "../src/boot/viewer.ts";
 import {
@@ -15,18 +15,18 @@ import { openSession } from "./session.ts";
 
 const url = new URL(location.href);
 const viewer = Number(url.searchParams.get("viewer"));
+const editors = JSON.parse(
+  document.getElementById("editors")?.textContent ?? "{}",
+);
 const { frame, planHash, sub, request, sessionId, socket, viewers } =
   await openSession(
     url.origin,
     viewer,
-    { index: Number(url.searchParams.get("instance")) },
+    { root: editors, index: Number(url.searchParams.get("instance")) },
     (url) => new WebSocket(url, "cf-row-v1"),
   );
-const editors = JSON.parse(
-  document.getElementById("editors")?.textContent ?? "{}",
-);
 const root = document.getElementById("app")!;
-registerRowComponents();
+registerComponents();
 selectViewer(root, viewers, viewer);
 const worker = openWorkerCore(
   new URL("/commonfabric_core_wasm.wasm", location.href),
