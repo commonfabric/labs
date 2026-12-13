@@ -1174,6 +1174,19 @@ const handlers: Record<
     return {};
   },
 
+  /** Grants `user` OWNER of `space`, as an OWNER of it. */
+  async grantOwner({ space, user }) {
+    if (typeof space !== "string" || typeof user !== "string") {
+      throw new TypeError(
+        "grantOwner takes a space DID and a principal's DID.",
+      );
+    }
+    const { runtime } = controller();
+    await new ACLManager(runtime, space as DID).set(user as DID, "OWNER");
+    await idle();
+    return {};
+  },
+
   /** Removes `user` from the access list of `space`, as an OWNER of it. */
   async removeFromAccessList({ space, user }) {
     if (typeof space !== "string" || typeof user !== "string") {

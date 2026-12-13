@@ -934,7 +934,7 @@ const rehearse = (
         manager,
         "createGroup",
         trusted(
-          { requestId: "group since", title: "Since", members: [member] },
+          { requestId: "group since", title: "Since", members: [] },
           "ChatStartSurface",
           "ChatStart",
         ),
@@ -945,8 +945,9 @@ const rehearse = (
       expect(await views()).toMatchObject({
         rooms: ["direct", "group", "group"],
         viewedRooms: ["direct", "group", "group"],
-        notices: [added, counterpart, member, member].sort(),
-        viewedNotices: [added, counterpart, member, member].sort(),
+        // A group is created with its creator alone, so it queues no notice.
+        notices: [added, counterpart, member].sort(),
+        viewedNotices: [added, counterpart, member].sort(),
         canSend: true,
         viewedCanSend: true,
       });

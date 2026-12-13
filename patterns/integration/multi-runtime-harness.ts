@@ -705,6 +705,14 @@ export class MultiRuntimeSession {
   }
 
   /**
+   * Grants `user`, a principal's DID, OWNER of `space`, as an OWNER of it, by
+   * this session's identity, as offering someone the space does.
+   */
+  async grantOwner(space: string, user: string): Promise<void> {
+    await this.#client.call("grantOwner", { space, user });
+  }
+
+  /**
    * Removes `user`, a principal's DID or `*`, from the access list of `space`,
    * as an OWNER of it, by this session's identity.
    */

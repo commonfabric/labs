@@ -6,8 +6,8 @@
  * resolves to her manager. Grace has a stand-in of her own, with a private
  * inbox in a space of its own and a profile pointing at it through that labeled
  * pointer. Ada finds a direct room with her again with a notice for her still
- * waiting, which stays until the offer lists her on the room's roster, and
- * creates a group naming her profile. Each request's outcome lands in Ada's
+ * waiting, which stays until the offer lists her on the room's roster, and,
+ * separately, starts a direct room naming her profile. Each request's outcome lands in Ada's
  * records, and, in either server-execution posture, each offer lists her on the
  * room's roster, from a run that reads no pointer, and reaches Grace's inbox,
  * from a run that reads her pointer and writes nothing in Ada's home. Under
@@ -198,17 +198,16 @@ describe("fabrichat labeled inbox pointer across runtimes", () => {
     expect(await ada.read(["outgoingNotices", "length"])).toBe(0);
   });
 
-  it("offers a group created naming the member's profile", async () => {
+  it("offers a direct room created naming the counterpart's profile", async () => {
     const refusedBefore = await refusals();
-    await ada.send("createGroup", {
-      requestId: "g-named",
-      title: "Named",
-      members: [],
-      profiles: [linkTo(graceProfile)],
+    await ada.send("openDirect", {
+      requestId: "d-named",
+      counterpart: grace.identity.did(),
+      profile: linkTo(graceProfile),
     }, START_ACTION);
     await harness.settle();
-    expect(await ada.read(["requests", "g-named", "status"])).toBe("done");
-    const group = await ada.link(["requests", "g-named", "entry", "room"]);
-    await expectOffered(group, "g-named", refusedBefore);
+    expect(await ada.read(["requests", "d-named", "status"])).toBe("done");
+    const direct = await ada.link(["requests", "d-named", "entry", "room"]);
+    await expectOffered(direct, "d-named", refusedBefore);
   });
 });

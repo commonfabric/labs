@@ -1,9 +1,9 @@
 /**
- * A FabriChat group's offer, made through the creator's own manager, across
- * runtimes and under either server-execution posture. Ada and Grace each have
- * a Home stand-in, which holds their profile, their private inbox, and their
- * FabriChat manager, and which their home space's root links, so that a
- * room's `#chatManager` wish resolves there. A group Ada creates naming
+ * A FabriChat direct room's offer, made through the creator's own manager,
+ * across runtimes and under either server-execution posture. Ada and Grace
+ * each have a Home stand-in, which holds their profile, their private inbox,
+ * and their FabriChat manager, and which their home space's root links, so
+ * that a room's `#chatManager` wish resolves there. A direct room Ada starts naming
  * Grace's profile reaches Grace's inbox through a pointer document whose
  * envelope holds a copy of her inbox's label beneath its slot.
  *
@@ -44,7 +44,7 @@ const linkTo = (address: { id: string; space: string; path: string[] }) => ({
   },
 });
 
-describe("fabrichat group offer across runtimes", () => {
+describe("fabrichat direct offer across runtimes", () => {
   let harness: MultiRuntimeHarness;
   let ada: MultiRuntimeSession;
   let grace: MultiRuntimeSession;
@@ -80,7 +80,7 @@ describe("fabrichat group offer across runtimes", () => {
     harness = await MultiRuntimeHarness.create({
       programPath: PROGRAM_PATH,
       rootPath: ROOT_PATH,
-      sessions: ["fabrichat-group-offer-ada", "fabrichat-group-offer-grace"],
+      sessions: ["fabrichat-direct-offer-ada", "fabrichat-direct-offer-grace"],
       aclMode: "enforce",
     });
     [ada, grace] = harness.sessions;
@@ -97,7 +97,7 @@ describe("fabrichat group offer across runtimes", () => {
     await harness?.dispose();
   });
 
-  it("offers a group through a profile whose pointer document holds a copy of the inbox's label beneath its slot", async () => {
+  it("offers a direct room through a profile whose pointer document holds a copy of the inbox's label beneath its slot", async () => {
     // A link write stores no such copy, but a stored envelope can hold one, as
     // legacy data. Taking the reference to send to the inbox reads no position
     // of the inbox, so the copy joins nothing the offer writes.
@@ -129,15 +129,14 @@ describe("fabrichat group offer across runtimes", () => {
     ).toContainEqual(copy);
 
     const graceProfile = await grace.link(["profiles", 0]);
-    await ada.send("createGroup", {
-      requestId: "g-copied",
-      title: "Copied",
-      members: [],
-      profiles: [linkTo(graceProfile)],
+    await ada.send("openDirect", {
+      requestId: "d-copied",
+      counterpart: grace.identity.did(),
+      profile: linkTo(graceProfile),
     }, START_ACTION);
     await harness.settle();
-    expect(await ada.read(["requests", "g-copied", "status"])).toBe("done");
+    expect(await ada.read(["requests", "d-copied", "status"])).toBe("done");
     // A new room's offer is keyed by the request that created it.
-    await harness.settleUntil(() => graceHolds("g-copied"));
+    await harness.settleUntil(() => graceHolds("d-copied"));
   });
 });

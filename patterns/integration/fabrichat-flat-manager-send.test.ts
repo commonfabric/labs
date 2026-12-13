@@ -107,8 +107,8 @@ describe("FabriChat flat manager sends", () => {
   });
 
   /**
-   * Writes the viewer's Home in their home space: their manager's core, which
-   * lists `people`, behind the wrapper and document-valued link Home keeps to
+   * Writes the viewer's Home in their home space: their manager's core,
+   * behind the wrapper and document-valued link Home keeps to
    * it, and Home's root, which names the wrapper as `chatManager` beside
    * `profile`. The wrapper's `[UI]` links the core's, as Home's manager does,
    * and is the slot a `#chatManager` wish reads for its view. A `labeled` core
@@ -118,7 +118,6 @@ describe("FabriChat flat manager sends", () => {
   const writeHome = async (
     labeled: boolean,
     profile: Cell<unknown>,
-    people: Record<string, Cell<unknown>[]>,
   ) => {
     const home = owner.did();
     const tx = runtime.edit();
@@ -127,18 +126,15 @@ describe("FabriChat flat manager sends", () => {
       cell.set({ $stream: true });
       return cell;
     };
-    const offerRoom = endpoint("offerRoom");
     const joinRoom = endpoint("joinRoom");
     const openDirect = endpoint("openDirect");
     const managerSchema = {
       type: "object",
       properties: {
         $UI: { asCell: ["cell"] },
-        offerRoom: { asCell: ["stream"] },
         joinRoom: { asCell: ["stream"] },
         openDirect: { asCell: ["stream"] },
         requests: { type: "object", additionalProperties: true },
-        people: { type: "object", additionalProperties: true },
       },
       ...(labeled
         ? {
@@ -156,11 +152,9 @@ describe("FabriChat flat manager sends", () => {
     const manager = runtime.getCell(home, "manager core", managerSchema, tx);
     manager.set({
       $UI: view,
-      offerRoom,
       joinRoom,
       openDirect,
       requests: { privateRequest: { status: "pending" } },
-      people,
     });
     // The fixture models Home's wrapper and document-valued link to the core.
     // Only the room's manager discovery runs production Home access.
@@ -169,11 +163,9 @@ describe("FabriChat flat manager sends", () => {
     const wrapper = runtime.getCell(home, "manager wrapper", undefined, tx);
     wrapper.set({
       $UI: mid.key("$UI"),
-      offerRoom: mid.key("offerRoom"),
       joinRoom: mid.key("joinRoom"),
       openDirect: mid.key("openDirect"),
       requests: mid.key("requests"),
-      people: mid.key("people"),
     });
     const homeRoot = runtime.getCell(home, "Home root", undefined, tx);
     homeRoot.set({ chatManager: wrapper, profiles: [profile] });
@@ -196,7 +188,7 @@ describe("FabriChat flat manager sends", () => {
           "viewer profile",
           "Viewer",
         );
-        const { wrapper } = await writeHome(labeled, profile, {});
+        const { wrapper } = await writeHome(labeled, profile);
 
         const program = await resolveLocalProgram(
           (resolver) => runtime.harness.resolve(resolver),
@@ -260,9 +252,7 @@ describe("FabriChat flat manager sends", () => {
     // same source with a comment added, which gives the room's module, and
     // so its core's, another identity. Adopting it runs the core's setup
     // again over the argument the core stored, in a transaction that also
-    // writes the core's result. The viewer's manager lists people whose
-    // profiles point at inboxes labeled for each of them, as a real Home's
-    // does.
+    // writes the core's result.
 
     /** room.tsx, read from this tree. */
     const roomProgram = async (): Promise<RuntimeProgram> =>
@@ -302,57 +292,7 @@ describe("FabriChat flat manager sends", () => {
     };
 
     /**
-     * Writes a profile named `name` in a space of its own, pointing at an
-     * inbox in another space whose `offers` carry the `PersonalSpace` label
-     * of `person`, as a private inbox's offers do.
-     */
-    const writeInboxProfile = async (person: string, name: string) => {
-      const label = [{
-        type: "https://commonfabric.org/cfc/atom/PersonalSpace",
-        owner: person,
-      }];
-      const offersSchema = {
-        type: "array",
-        items: { type: "object", additionalProperties: true },
-        ifc: { confidentiality: label },
-      } as const satisfies JSONSchema;
-      const inboxSpace = await runtime.createSpace({});
-      const inboxTx = runtime.edit();
-      const offers = runtime.getCell(
-        inboxSpace,
-        "offers",
-        offersSchema,
-        inboxTx,
-      );
-      offers.set([{ id: "an earlier offer" }]);
-      const inbox = runtime.getCell(inboxSpace, "inbox", {
-        type: "object",
-        properties: { offers: offersSchema },
-      }, inboxTx);
-      inbox.set({ offers });
-      runtime.prepareTxForCommit(inboxTx);
-      expect((await inboxTx.commit().settled).error).toBeUndefined();
-      const profileSpace = await runtime.createSpace({});
-      const profileTx = runtime.edit();
-      const profile = runtime.getCell(profileSpace, "profile", {
-        type: "object",
-        properties: {
-          name: { type: "string" },
-          inbox: {
-            type: "object",
-            properties: { piece: { asCell: ["cell"] } },
-          },
-        },
-      }, profileTx);
-      profile.set({ name, inbox: { piece: inbox } });
-      runtime.prepareTxForCommit(profileTx);
-      expect((await profileTx.commit().settled).error).toBeUndefined();
-      return profile;
-    };
-
-    /**
-     * Writes the viewer's Home, `labeled` or not, listing three people, and
-     * a room created from room.tsx in a space of its own, whose view is read
+     * Writes the viewer's Home, `labeled` or not, and a room created from room.tsx in a space of its own, whose view is read
      * as a renderer reads it. Returns the room and the pattern its code
      * changes to.
      */
@@ -363,12 +303,7 @@ describe("FabriChat flat manager sends", () => {
         "viewer profile",
         "Viewer",
       );
-      const people: Record<string, Cell<unknown>[]> = {};
-      for (const name of ["Ada", "Grace", "Hedy"]) {
-        const person = (await Identity.fromPassphrase(name)).did();
-        people[person] = [await writeInboxProfile(person, name)];
-      }
-      await writeHome(labeled, profile, people);
+      await writeHome(labeled, profile);
       const space = await runtime.createSpace({});
       const program = await roomProgram();
       const before = await compile(program, space);

@@ -4,9 +4,9 @@
  * has a Home stand-in with a real profile, which points at a real private inbox
  * or at a piece that takes no offers, and the inbox's space can stop admitting
  * other people, or be deleted, before the sender's runtime has read it. Where a
- * profile points decides nothing the sender records: a group naming such a
- * person lists them on the room's roster by their profile, queues no notice for
- * them, and still offers the room to its other members. A serving loop reads a
+ * profile points decides nothing the sender records: a direct room started
+ * naming such a person's profile is created, lists them on the room's roster
+ * by their profile, and queues no notice for them. A serving loop reads a
  * space as its OWNER does, so it finds the inbox in a space that no longer
  * admits the sender, and delivers the offer.
  *
@@ -138,46 +138,29 @@ describe("fabrichat offers to an inbox that takes none", () => {
         id === JSON.stringify([session.identity.did(), offerId])
       );
 
-  /** Ada's new group naming `session`'s person and Carol, once Carol has it. */
-  const groupWithCarol = async (
+  /**
+   * Has Ada start a direct room naming `session`'s person's profile, under
+   * the request `direct-<key>`, and expects it created, listing them on its
+   * roster, with no notice queued for them. Returns the room and the request
+   * id.
+   */
+  const expectDirectListed = async (
     key: string,
     session: MultiRuntimeSession,
   ): Promise<{ room: CellAddress; requestId: string }> => {
-    const carolProfile = await carol.link(["profiles", 0]);
-    const requestId = `group-${key}`;
-    await ada.send("createGroup", {
+    const profile = await session.link(["profiles", 0]);
+    const requestId = `direct-${key}`;
+    await ada.send("openDirect", {
       requestId,
-      title: key,
-      members: [],
-      profiles: [
-        linkTo(await session.link(["profiles", 0])),
-        linkTo(carolProfile),
-      ],
+      counterpart: session.identity.did(),
+      profile: linkTo(profile),
     }, START_ACTION);
     await harness.settle();
+    expect(await ada.read(["requests", requestId, "status"])).toBe("done");
     const room = await ada.link(["requests", requestId, "entry", "room"]);
-    await harness.settleUntil(async () =>
-      await inboxHolds(carol, carolInbox, requestId) &&
-      await rosterLists(room, carolProfile)
-    );
-    return { room, requestId };
-  };
-
-  /**
-   * Expects a group naming `session`'s person and Carol to offer Carol the
-   * room, to list `session`'s person on its roster, and to queue no notice
-   * for them, and returns the group's request id.
-   */
-  const expectGroupListed = async (
-    key: string,
-    session: MultiRuntimeSession,
-  ): Promise<string> => {
-    const { room, requestId } = await groupWithCarol(key, session);
-    await harness.settleUntil(async () =>
-      await rosterLists(room, await session.link(["profiles", 0]))
-    );
+    await harness.settleUntil(async () => await rosterLists(room, profile));
     expect(await noticeWaits(session, requestId)).toBe(false);
-    return requestId;
+    return { room, requestId };
   };
 
   beforeAll(async () => {
@@ -275,56 +258,45 @@ describe("fabrichat offers to an inbox that takes none", () => {
   });
 
   it("offers the room to a member whose inbox takes offers", async () => {
-    const carolProfile = await carol.link(["profiles", 0]);
-    const requestId = "group-working";
-    await ada.send("createGroup", {
-      requestId,
-      title: "working",
-      members: [],
-      profiles: [linkTo(carolProfile)],
-    }, START_ACTION);
-    await harness.settle();
-    const room = await ada.link(["requests", requestId, "entry", "room"]);
+    const { requestId } = await expectDirectListed("working", carol);
     await harness.settleUntil(async () =>
-      await inboxHolds(carol, carolInbox, requestId) &&
-      await rosterLists(room, carolProfile)
+      await inboxHolds(carol, carolInbox, requestId)
     );
-    expect(await noticeWaits(carol, requestId)).toBe(false);
   });
 
   describe("a member whose inbox pointer names a piece with no `receive`", () => {
-    it("lists them on a group's roster, and offers the room to its other member", async () => {
-      await expectGroupListed("pieceless", pieceless);
+    it("lists them on a direct room's roster, and queues no notice for them", async () => {
+      await expectDirectListed("pieceless", pieceless);
     });
   });
 
   describe("a member whose inbox pointer names text at `receive`", () => {
-    it("lists them on a group's roster, and offers the room to its other member", async () => {
-      await expectGroupListed("texted", texted);
+    it("lists them on a direct room's roster, and queues no notice for them", async () => {
+      await expectDirectListed("texted", texted);
     });
   });
 
   describe("a member whose inbox pointer names an object at `receive`", () => {
-    it("lists them on a group's roster, and offers the room to its other member", async () => {
-      await expectGroupListed("objected", objected);
+    it("lists them on a direct room's roster, and queues no notice for them", async () => {
+      await expectDirectListed("objected", objected);
     });
   });
 
   describe("a member whose inbox pointer names a stored stream marker at `receive`", () => {
-    it("lists them on a group's roster, and offers the room to its other member", async () => {
-      await expectGroupListed("marked", marked);
+    it("lists them on a direct room's roster, and queues no notice for them", async () => {
+      await expectDirectListed("marked", marked);
     });
   });
 
   describe("a member whose inbox is in a deleted space", () => {
-    it("lists them on a group's roster, and offers the room to its other member", async () => {
-      await expectGroupListed("deleted", deleted);
+    it("lists them on a direct room's roster, and queues no notice for them", async () => {
+      await expectDirectListed("deleted", deleted);
     });
   });
 
   describe("a member whose inbox is in a space that doesn't admit the sender", () => {
-    it("lists them on a group's roster, and offers the room to its other member", async () => {
-      const requestId = await expectGroupListed("closed", closed);
+    it("lists them on a direct room's roster, and queues no notice for them", async () => {
+      const { requestId } = await expectDirectListed("closed", closed);
       if (!SERVER_EXECUTION) return;
       await harness.settleUntil(async () =>
         await inboxHolds(closed, closedInbox, requestId)

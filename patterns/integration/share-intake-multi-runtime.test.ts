@@ -11,8 +11,7 @@
  * created, whose space declares its kind and is rooted at the room, and of a
  * direct room that manager offers through the owner's inbox itself, which the
  * intake has the owner's manager accept, and which a start of the owner's with
- * its sender then finds, and of a group that manager offers to the owner named
- * by their profile. It registers a `loom` offer of a space created the way a
+ * its sender then finds. It registers a `loom` offer of a space created the way a
  * loom daemon's sidecar creates a Loom's, declaring `loom` or no kind, with no
  * acceptance, and refuses one of a space declaring another kind or whose root
  * is no Loom.
@@ -242,11 +241,14 @@ describe("share intake across runtimes", () => {
     await sender.send("createChatGroup", {
       requestId: "chat",
       title: "Real room",
-      members: [owner.identity.did()],
+      members: [],
     }, START_ACTION);
     await harness.settle();
     expect(await sender.read(["chatRequests", "chat", "status"])).toBe("done");
     const room = await sender.link(["chatRequests", "chat", "entry", "room"]);
+    // The group's space grants its creator alone, who grants the owner, as
+    // offering someone the space does.
+    await sender.grantOwner(room.space, owner.identity.did());
     // The manager joins the sender to the room it creates, from an event that
     // follows the creation, and the room holds no one else yet.
     await harness.settleUntil(async () => {
@@ -349,52 +351,6 @@ describe("share intake across runtimes", () => {
         .space,
     ).toBe(room.space);
     expect(Object.keys((await catalog())?.entries ?? {}).length).toBe(listed);
-  });
-
-  it("registers a group the FabriChat manager offers to a member named by profile, and joins them to its roster", async () => {
-    const profile = await owner.link(["profiles", 0]);
-    await sender.send("createChatGroup", {
-      requestId: "profiled group",
-      title: "Profiled group",
-      members: [],
-      // The owner's profile, as the link the manager's people hold.
-      profiles: [{
-        "/": {
-          "link@1": {
-            id: profile.id,
-            path: profile.path,
-            space: profile.space,
-          },
-        },
-      }],
-    }, START_ACTION);
-    await harness.settle();
-    expect(await sender.read(["chatRequests", "profiled group", "status"]))
-      .toBe("done");
-    const room = await sender.link([
-      "chatRequests",
-      "profiled group",
-      "entry",
-      "room",
-    ]);
-
-    // The owner, named by the principal their profile attests, was offered
-    // the group, so the manager queued no notice for them.
-    const notices = (await sender.read(["chatNotices"])) as { id: string }[];
-    expect(notices.map(({ id }) => id)).not.toContain(
-      JSON.stringify([owner.identity.did(), "profiled group"]),
-    );
-
-    // The intake registers the group in the owner's catalog, under its title.
-    await harness.settleUntil(async () =>
-      (await catalog())?.entries[room.space]?.state === "saved"
-    );
-    expect((await catalog())?.entries[room.space]?.title).toBe(
-      "Profiled group",
-    );
-
-    // The group's participants are its creator and the owner.
-    await expectRoomMembers(room, profile);
   });
 
   it("registers an offer arriving while the owner's worker runs, without a restart", async () => {
