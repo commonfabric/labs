@@ -20,6 +20,12 @@ export interface AgentSession {
   /** The agent's own principal key. */
   readonly key: SigningKey;
 
+  /** Directory target selected by the run. The space is a canonical DID. */
+  readonly directory?: {
+    readonly space: string;
+    readonly entity: "~root" | "~space";
+  };
+
   /** Signed links from the issuer to this agent. */
   readonly delegationChain?: readonly Delegation[];
 
@@ -89,6 +95,7 @@ export function verifyAgentSession(
   return {
     key,
     chain,
+    directory: agent.directory && { ...agent.directory },
     scope,
     reads,
     stated: stated && encodeScope(scope),
