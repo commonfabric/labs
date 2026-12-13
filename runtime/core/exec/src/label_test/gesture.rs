@@ -20,7 +20,7 @@ pub fn message(event: &AdmittedEvent, reference: [u8; 32]) -> Vec<u8> {
     bytes
 }
 
-/// Implemented by the trusted verifier of the reviewed surface's evidence.
+/// Checks the session signing key's proof over the acting principal's installation.
 pub trait Authenticate {
     fn verify(&self, message: &[u8], evidence: &[u8]) -> bool;
 }

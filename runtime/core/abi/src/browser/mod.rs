@@ -6,7 +6,8 @@ use commonfabric_core_exec::{
     Datum, Refusal, Value,
     client::{
         Allocation, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedDelta,
-        ConfirmedRow, Event, First, Frame, Gesture, Outcome, PlanBytes, RowEdit, Settlement,
+        ConfirmedRow, Event, First, Frame, Gesture, MAX_IDENTIFIER_BYTES, Outcome, PlanBytes,
+        RowEdit, Settlement,
     },
     subs::ViewWindow,
 };
@@ -456,7 +457,7 @@ fn positions(read: &mut Reader<'_>) -> Result<(u64, Option<u64>)> {
 
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 fn identifier<'a>(read: &mut Reader<'a>) -> Result<&'a [u8]> {
-    let count = read.count(4096, 1)?;
+    let count = read.count(MAX_IDENTIFIER_BYTES, 1)?;
     if count == 0 {
         return Err(Error::Encoding);
     }

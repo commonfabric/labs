@@ -3,11 +3,11 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use commonfabric_core_exec::{label_test::Authenticate, members::Plans};
-
-use commonfabric_core_store::binding::{Result, Store};
-use ed25519_dalek::{Signature, VerifyingKey};
-
+use commonfabric_core_identity::{MlDsa65Did, verify_principal_signature};
 use commonfabric_core_ir::plan::PlanHash;
+use commonfabric_core_kernel::trusted::{Evidence, SessionCrypto, Values};
+use commonfabric_core_store::binding::{Result, Store};
+use sha2::{Digest, Sha256};
 
 /// A reader-backed member cache that travels with the exclusive writer.
 pub type ReaderPlans = Plans<Box<dyn FnMut(PlanHash) -> Result<Option<Vec<u8>>> + Send>>;
@@ -21,31 +21,49 @@ pub fn open(store: &Store, capacity: usize) -> Result<ReaderPlans> {
     ))
 }
 
+/// Native services for the portable gesture and succession checks.
+pub struct ReviewCrypto;
+
+impl SessionCrypto for ReviewCrypto {
+    fn verify_principal(&self, digest: &[u8; 32], payload: &[u8], proof: &[u8]) -> bool {
+        ReviewedSurface(MlDsa65Did::from_digest(*digest)).verify(payload, proof)
+    }
+
+    fn decode(&self, payload: &str) -> Option<Evidence> {
+        serde_json::from_str(payload).ok()
+    }
+
+    fn disclosure_digest(&self, values: &Values) -> String {
+        let pairs = values.iter().collect::<Vec<_>>();
+        let bytes = serde_json::to_vec(&pairs).expect("string pairs serialize");
+        crate::auth::hex(&Sha256::digest(bytes))
+    }
+}
+
 /// The key is pinned by the host to an independent reviewed surface.
-pub struct ReviewedSurface(pub VerifyingKey);
+pub struct ReviewedSurface(pub MlDsa65Did);
 
 impl Authenticate for ReviewedSurface {
     fn verify(&self, message: &[u8], evidence: &[u8]) -> bool {
-        Signature::from_slice(evidence)
-            .is_ok_and(|signature| self.0.verify_strict(message, &signature).is_ok())
+        verify_principal_signature(self.0.as_str(), message, evidence).is_ok()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signer, SigningKey};
+    use commonfabric_core_identity::SigningKey;
 
     #[test]
     fn verifies_only_the_reviewed_payload_and_pinned_signer() {
-        let key = SigningKey::from_bytes(&[7; 32]);
-        let verifier = ReviewedSurface(key.verifying_key());
-        let evidence = key.sign(b"reviewed").to_bytes();
+        let key = SigningKey::from_seed(&[7; 32]);
+        let verifier = ReviewedSurface(key.did().clone());
+        let evidence = key.try_sign(b"reviewed").unwrap();
         assert!(verifier.verify(b"reviewed", &evidence));
         assert!(!verifier.verify(b"other", &evidence));
         assert!(!verifier.verify(b"reviewed", &[]));
         assert!(
-            !ReviewedSurface(SigningKey::from_bytes(&[8; 32]).verifying_key())
+            !ReviewedSurface(SigningKey::from_seed(&[8; 32]).did().clone())
                 .verify(b"reviewed", &evidence)
         );
     }

@@ -4,6 +4,7 @@ import type { Page } from "playwright-core";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { SigningKey } from "../src/identity/mod.ts";
 import {
   type Review,
   ReviewBook,
@@ -160,7 +161,7 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
     try {
       await open(async (page) => {
         const principal_key = await page.evaluate(() =>
-          document.reviewApi.publicKey
+          document.reviewApi.signingKey
         );
         const book = new ReviewBook({
           session: "alice",
@@ -206,22 +207,15 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
           await dialog.getByText("Confirm").click();
           return await response;
         };
-        const forged = await page.evaluate(async (challenge) => {
-          const key = await crypto.subtle.generateKey("Ed25519", false, [
-            "sign",
-            "verify",
-          ]) as CryptoKeyPair;
-          const payload = JSON.stringify(challenge);
-          const bytes = new TextEncoder().encode("cf-gesture\n" + payload);
-          return {
-            payload,
-            signature: Array.from(
-              new Uint8Array(
-                await crypto.subtle.sign("Ed25519", key.privateKey, bytes),
-              ),
+        const payload = JSON.stringify(review);
+        const forged = {
+          payload,
+          signature: Array.from(
+            new SigningKey().sign(
+              new TextEncoder().encode("cf-gesture\n" + payload),
             ),
-          };
-        }, review);
+          ),
+        };
         expect(await verify()).toBe("Missing");
         expect(await verify(forged)).toBe("Signature");
         const canceled = page.evaluate(
@@ -238,6 +232,11 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
         });
         expect(await canceled).toBe("aborted");
         const signed = await sign(review);
+        expect(signed.signature).toHaveLength(5261);
+        for (const length of [64, 5325]) {
+          expect(await verify({ ...signed, signature: Array(length).fill(0) }))
+            .toBe("Signature");
+        }
         expect(await verify({ ...signed, payload: signed.payload + " " })).toBe(
           "Signature",
         );

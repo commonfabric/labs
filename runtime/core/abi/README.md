@@ -56,7 +56,7 @@ string limit, division by zero, and failed assertion. Failed assertion also
 includes its reason as text. After the value or fault come its confidentiality
 label, the fuel used as a `u64`, and the fuel label. A batch allows up to 4,096
 lanes and at most 33,554,432 fuel units summed over all lanes. The combined
-label table and each encoded label are limited to 4,096 bytes. Label references
+label table and each encoded label are limited to 65,536 bytes. Label references
 are limited to 4 MiB of referenced JSON bytes across the batch.
 
 ## Flow checks and operations
@@ -75,7 +75,7 @@ allowed, refused, and not static. The payload allows up to 1 MiB, 256 policies,
 256 pairs, and 256 nodes per source or destination expression, including joins.
 Expression depth is limited to 16, with the root at depth zero. The decoder
 enforces these limits before reading the entries of each collection. Each
-lowered static policy has a 4 KiB budget, charging one byte per clause, one per
+lowered static policy has a 64 KiB budget, charging one byte per clause, one per
 atom, and the UTF-8 length of a principal or eight bytes for a time value.
 Policy references share a 4 MiB budget using the same cost per reference.
 

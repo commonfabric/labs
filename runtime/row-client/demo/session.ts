@@ -2,6 +2,7 @@
 
 import { sha256 } from "@commonfabric/content-hash";
 
+import { parseDid, type SigningKey } from "../src/identity/mod.ts";
 import {
   decodeServerMessage,
   encodeMessage,
@@ -23,7 +24,30 @@ export interface SessionSigners {
   viewers: string[];
 
   /** Signs the native server's challenge for the selected viewer. */
-  proof(viewer: number, challenge: string): Promise<string>;
+  proof(viewer: number, challenge: string): string;
+}
+
+/** Binds the first WebSocket text frame to the pinned server and nonce. */
+export function challengeProof(
+  key: SigningKey,
+  server: string,
+  challenge: string,
+) {
+  const message = JSON.parse(challenge);
+  const digest = parseDid(server);
+  if (
+    !digest || message.server !== server || typeof message.nonce !== "string" ||
+    !/^[0-9a-f]{64}$/.test(message.nonce)
+  ) {
+    throw new Error("Unexpected server challenge");
+  }
+  const payload = new Uint8Array([
+    ...new TextEncoder().encode("commonfabric-row-session/v1\0"),
+    ...digest,
+    ...Uint8Array.fromHex(message.nonce),
+  ]);
+  return "cf-auth." + message.nonce + "." + key.did + "." +
+    key.sign(payload).toHex();
 }
 
 /** Opens a challenge-bound session and verifies the principal and executable. */
@@ -46,7 +70,7 @@ export async function openSession(
       item.planHash === target.hash
     )
     : metadata.instances[target.index];
-  if (!instance || !Number.isInteger(viewer) || !viewers[viewer]) {
+  if (!instance || !Number.isInteger(viewer) || !parseDid(viewers[viewer])) {
     throw new Error("Unknown instance or development signer");
   }
   const root = "hash" in target ? target : target.root;
@@ -74,8 +98,11 @@ export async function openSession(
     });
   try {
     const challenge = await next();
+    if (!parseDid(JSON.parse(challenge.data).server)) {
+      throw new Error("Invalid server DID");
+    }
     if (signers) {
-      socket.send(await signers.proof(viewer, challenge.data));
+      socket.send(signers.proof(viewer, challenge.data));
     } else {
       const auth = await fetch(authority + "/auth/dev/" + viewer, {
         method: "POST",

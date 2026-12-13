@@ -44,6 +44,9 @@ pub struct BrowserPolicy {
     pub floors: PlanTable<PolicyId, Vec<commonfabric_core_kernel::IntegrityPattern>>,
 }
 
+/// Maximum byte length of a CRAB identifier, including any composite fields.
+pub const MAX_IDENTIFIER_BYTES: usize = 65_536;
+
 const BUDGET: u64 = 1_048_576;
 const MAX_PLANS: usize = 32;
 const MAX_PENDING: usize = 1024;
@@ -975,7 +978,7 @@ impl BrowserCore {
         let mut event_id = browser.id.clone();
         event_id.extend_from_slice(&ordinal.to_le_bytes());
         // The owning-row identifier must also fit the event, site and ordinal.
-        if event_id.len() + 4 + 32 + 8 > 4096 {
+        if event_id.len() + 4 + 32 + 8 > MAX_IDENTIFIER_BYTES {
             return Err(Refusal::Limit);
         }
         let mut session_fields = binding.session_reads.clone();

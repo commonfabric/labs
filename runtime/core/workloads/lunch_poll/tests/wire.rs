@@ -5,7 +5,7 @@ use super::*;
 use commonfabric_core_ir::plan::PlanHash;
 use commonfabric_core_server::{
     HostResult,
-    auth::{Auth, Challenge, PROTOCOL, did},
+    auth::{Auth, Challenge, PROTOCOL},
     exec_core::{Bindings, ExecSpaceCore},
     http::{HttpConfig, PlanAssets, serve},
     protocol::{
@@ -406,8 +406,8 @@ async fn fence(socket: &mut Socket) {
         .unwrap();
     assert_eq!(reply, Message::Pong(vec![1].into()));
 }
-fn server_key() -> ed25519_dalek::SigningKey {
-    ed25519_dalek::SigningKey::from_bytes(&[255; 32])
+fn server_key() -> commonfabric_core_identity::SigningKey {
+    commonfabric_core_identity::SigningKey::from_seed(&[255; 32])
 }
 impl Service {
     async fn socket(&mut self, viewer: Viewer) -> &mut Socket {
@@ -430,7 +430,7 @@ impl Service {
                 };
                 let challenge: Challenge = serde_json::from_str(&text).unwrap();
                 let proof = challenge
-                    .proof(&signing_key(viewer), &did(&server_key().verifying_key()))
+                    .proof(&signing_key(viewer), server_key().did().as_str())
                     .unwrap();
                 socket.send(Message::Text(proof.into())).await.unwrap();
                 entry.insert(socket)
@@ -493,8 +493,8 @@ impl Subject {
         let plans = Arc::new(PlanAssets::load(&[path]).map_err(backend)?);
         let hash = verified.hash();
         let auth = Auth::new(
-            server_key().verifying_key(),
-            self.viewers.iter().map(|&v| signing_key(v).verifying_key()),
+            server_key().did().clone(),
+            self.viewers.iter().map(|&v| signing_key(v).did().clone()),
             0,
             LIMIT,
             128,

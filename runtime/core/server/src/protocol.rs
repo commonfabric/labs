@@ -6,6 +6,14 @@ use std::{collections::HashSet, error::Error, fmt, hash::Hash};
 
 use wire::{Reader, Result, Writer};
 
+pub(crate) const MAX_IDENTIFIER_BYTES: usize = 65_536;
+
+#[cfg(not(target_arch = "wasm32"))]
+const _: () = {
+    assert!(MAX_IDENTIFIER_BYTES == commonfabric_core_exec::client::MAX_IDENTIFIER_BYTES);
+    assert!(MAX_IDENTIFIER_BYTES >= commonfabric_core_identity::MIN_FOUR_DELEGATION_OPEN_BYTES);
+};
+
 /// Largest CRAB message accepted by either peer.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024 + 64;
 

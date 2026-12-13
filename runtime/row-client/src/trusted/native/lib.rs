@@ -1,22 +1,19 @@
 //! Native host services for the portable review verifier.
 #![forbid(unsafe_code)]
 
+use commonfabric_core_identity::{MlDsa65Did, verify_principal_signature};
 use commonfabric_core_kernel::trusted::*;
 use commonfabric_core_store::{
     binding::Store,
     labels::{ConsumedClaim, Error, LabelStore, LabelWriteTx},
 };
-use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 struct Crypto;
 
 impl SessionCrypto for Crypto {
-    fn verify_ed25519(&self, key: &[u8; 32], bytes: &[u8], signature: &[u8; 64]) -> bool {
-        VerifyingKey::from_bytes(key).is_ok_and(|k| {
-            k.verify_strict(bytes, &Signature::from_bytes(signature))
-                .is_ok()
-        })
+    fn verify_principal(&self, key: &[u8; 32], bytes: &[u8], signature: &[u8]) -> bool {
+        verify_principal_signature(MlDsa65Did::from_digest(*key).as_str(), bytes, signature).is_ok()
     }
     fn decode(&self, payload: &str) -> Option<Evidence> {
         serde_json::from_str(payload).ok()

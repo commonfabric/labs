@@ -27,7 +27,7 @@ pub fn sample_flow_check(unknown_policy: bool) -> FlowCheck {
     let user = atom(
         atom_kind::USER,
         AtomParameter::Principal {
-            value: "did:key:parity-reader".into(),
+            value: "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL".into(),
         },
     );
     let expiry = atom(atom_kind::EXPIRES, AtomParameter::Time { ticks: 30 });

@@ -129,6 +129,23 @@ fn vectors() -> Vec<RowMessage> {
 }
 
 #[test]
+fn identifiers_fit_a_principal_proof_and_the_four_delegation_open_budget() {
+    let RowMessage::Client(ClientMessage::Subscribe(mut subscribe)) = vectors().remove(0) else {
+        unreachable!()
+    };
+    for len in [5_261, 65_536] {
+        subscribe.space = vec![0xab; len];
+        let message = ClientMessage::Subscribe(subscribe.clone());
+        assert_eq!(
+            ClientMessage::decode(&message.encode().unwrap()).unwrap(),
+            message
+        );
+    }
+    subscribe.space.push(0);
+    assert!(ClientMessage::Subscribe(subscribe).encode().is_err());
+}
+
+#[test]
 fn t_conn_1_matches_every_browser_codec_vector_in_both_directions() {
     // T-CONN-1 uses the same bytes in the TypeScript session codec tests.
     let rendered: Vec<_> = include_str!("protocol-vectors.hex")

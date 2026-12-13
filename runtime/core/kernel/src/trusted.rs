@@ -49,6 +49,7 @@ pub struct Evidence {
 #[cfg_attr(any(feature = "serde", test), serde(deny_unknown_fields))]
 pub struct NonceRecord {
     pub session: String,
+    /// Digest of the signing key authenticated for this review session.
     pub principal_key: [u8; 32],
     pub claim_class: u32,
     pub nonce: String,
@@ -115,10 +116,10 @@ pub enum Refusal {
     Commit,
 }
 
-/// The native host implements this with Ed25519 strict verification and SHA-256.
+/// The native host implements this with ML-DSA-65 principal verification and SHA-256.
 /// The signed bytes are the sole input to the evidence decoder.
 pub trait SessionCrypto {
-    fn verify_ed25519(&self, key: &[u8; 32], bytes: &[u8], signature: &[u8; 64]) -> bool;
+    fn verify_principal(&self, key: &[u8; 32], bytes: &[u8], signature: &[u8]) -> bool;
     fn decode(&self, payload: &str) -> Option<Evidence>;
     fn disclosure_digest(&self, values: &Values) -> String;
 }
@@ -142,6 +143,7 @@ pub trait Transaction {
 /// The authenticated identity and the event's claimed routing handles.
 pub struct Request<'a> {
     pub session: &'a str,
+    /// Session signing key digest, independent of the acting principal.
     pub key: &'a [u8; 32],
     pub instance: &'a str,
     pub owning_row: &'a str,
@@ -159,13 +161,8 @@ pub fn commit(
     request: Request<'_>,
 ) -> Result<(), Refusal> {
     let signed = request.gesture.ok_or(Refusal::Missing)?;
-    let signature = signed
-        .signature
-        .as_slice()
-        .try_into()
-        .map_err(|_| Refusal::Signature)?;
     let bytes = [b"cf-gesture\n".as_slice(), signed.payload.as_bytes()].concat();
-    if !crypto.verify_ed25519(request.key, &bytes, signature) {
+    if !crypto.verify_principal(request.key, &bytes, &signed.signature) {
         return Err(Refusal::Signature);
     }
     let e = crypto.decode(&signed.payload).ok_or(Refusal::Missing)?;

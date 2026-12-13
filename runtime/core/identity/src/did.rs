@@ -36,7 +36,13 @@ impl MlDsa65Did {
         self.digest
     }
 
-    fn from_digest(digest: PrincipalDigest) -> Self {
+    /// Returns the compact representation stored in a principal row.
+    pub fn to_bytes(&self) -> PrincipalDigest {
+        self.digest()
+    }
+
+    /// Reconstructs a canonical DID from the digest held in a row.
+    pub fn from_digest(digest: PrincipalDigest) -> Self {
         let mut hash = [0; 34];
         hash[..2].copy_from_slice(&SHA256_HEADER);
         hash[2..].copy_from_slice(&digest);

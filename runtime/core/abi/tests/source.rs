@@ -17,6 +17,23 @@ fn vectors() -> Vec<Vec<u8>> {
 }
 
 #[test]
+fn space_identifiers_round_trip_through_the_open_byte_limit() {
+    let fetch = |len| SourceMessage::FetchSource {
+        request_id: 1,
+        space: vec![0xab; len],
+        plan_hash: [0; 32],
+    };
+    for len in [5_261, 65_536] {
+        let message = fetch(len);
+        assert_eq!(
+            SourceMessage::decode(&message.encode().unwrap()),
+            Some(message)
+        );
+    }
+    assert_eq!(fetch(65_537).encode(), None);
+}
+
+#[test]
 fn every_source_variant_has_one_complete_encoding() {
     let frames = vectors();
     assert_eq!(frames.len(), 14);

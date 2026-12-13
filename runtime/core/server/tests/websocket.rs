@@ -8,12 +8,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::plan::{
     ExecutablePlan, Header, LineageId, Plan, encode_plan, executable_hash,
 };
 use commonfabric_core_server::{
     HostResult,
-    auth::{Auth, Challenge, PROTOCOL, did},
+    auth::{Auth, Challenge, PROTOCOL},
     http::{HttpConfig, PlanAssets, serve},
     protocol::{
         ClientMessage, Dictionaries, EventMessage, FirstMessage, FrameMessage, Outcome, Positions,
@@ -33,7 +34,6 @@ use commonfabric_core_store::{
     sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent},
 };
 use commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE;
-use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -288,14 +288,11 @@ impl TestServer {
         std::fs::write(&plan_path, &plan).unwrap();
         let plans = Arc::new(PlanAssets::load(&[plan_path]).unwrap());
 
-        let server_key = SigningKey::from_bytes(&[3; 32]);
-        let keys = [
-            SigningKey::from_bytes(&[1; 32]),
-            SigningKey::from_bytes(&[2; 32]),
-        ];
+        let server_key = SigningKey::from_seed(&[3; 32]);
+        let keys = [vector_key(), SigningKey::from_seed(&[2; 32])];
         let auth = Auth::new(
-            server_key.verifying_key(),
-            keys.iter().map(SigningKey::verifying_key),
+            server_key.did().clone(),
+            keys.iter().map(|key| key.did().clone()),
             dev,
             lifetime,
             32,
@@ -408,7 +405,7 @@ impl TestServer {
         let mut socket = self.upgrade(true, None).await.unwrap();
         let challenge = challenge(&mut socket).await;
         let proof = challenge
-            .proof(&self.keys[index], &did(&self.server_key.verifying_key()))
+            .proof(&self.keys[index], self.server_key.did().as_str())
             .unwrap();
         send_proof(&mut socket, proof).await;
         socket
@@ -601,7 +598,7 @@ async fn authenticates_each_connection_before_accepting_application_messages() {
     let mut invalid_signature = server.upgrade(true, None).await.unwrap();
     let second = challenge(&mut invalid_signature).await;
     assert_ne!(first.nonce, second.nonce);
-    let expected = did(&server.server_key.verifying_key());
+    let expected = server.server_key.did().to_string();
     let mut proof = second.proof(&server.keys[0], &expected).unwrap();
     let last = proof.pop().unwrap();
     proof.push(if last == '0' { '1' } else { '0' });
@@ -609,7 +606,7 @@ async fn authenticates_each_connection_before_accepting_application_messages() {
     expect_close(&mut invalid_signature).await;
 
     let mut outsider = server.upgrade(true, None).await.unwrap();
-    let untrusted = SigningKey::from_bytes(&[4; 32]);
+    let untrusted = SigningKey::from_seed(&[4; 32]);
     let proof = challenge(&mut outsider)
         .await
         .proof(&untrusted, &expected)
@@ -623,7 +620,7 @@ async fn authenticates_each_connection_before_accepting_application_messages() {
     let Observation::Subscribed(actor, 7) = server.observation().await else {
         panic!("expected subscription")
     };
-    assert_eq!(actor.principal.0, server.keys[0].verifying_key().to_bytes());
+    assert_eq!(actor.principal.0, server.keys[0].did().digest());
     server.stop().await;
 }
 
@@ -644,8 +641,8 @@ async fn closes_an_expired_authentication_exchange() {
 async fn binds_events_to_the_authenticated_principal_and_redelivers_durable_retries() {
     let mut server = TestServer::start(Limits::default(), None, Duration::from_secs(30), 0).await;
     let mut socket = server.connect(0).await;
-    let actual = server.keys[0].verifying_key().to_bytes();
-    let other = server.keys[1].verifying_key().to_bytes();
+    let actual = server.keys[0].did().digest();
+    let other = server.keys[1].did().digest();
     let mut spoof = event(1);
     spoof.arguments = other.to_vec();
     spoof.session_values = other.to_vec();
@@ -730,10 +727,7 @@ async fn commits_one_hundred_queued_events_in_one_transaction_and_sync() {
         if matches!(id, 40 | 100) {
             received_through(socket).await;
         }
-        want.push((
-            vec![id],
-            PrincipalId(server.keys[index].verifying_key().to_bytes()),
-        ));
+        want.push((vec![id], PrincipalId(server.keys[index].did().digest())));
     }
     release.send(()).unwrap();
 
@@ -1226,4 +1220,153 @@ async fn parks_and_closes_an_unfinished_static_response_on_shutdown() {
             .unwrap()
             .is_some()
     );
+}
+
+fn vectors() -> serde_json::Value {
+    serde_json::from_str(include_str!(
+        "../../identity/tests/vectors/hybrid-identity.json"
+    ))
+    .unwrap()
+}
+
+fn vector_key() -> SigningKey {
+    let seed = hex::decode(vectors()["seeds"][0]["seed"].as_str().unwrap()).unwrap();
+    SigningKey::from_seed(&seed.try_into().unwrap())
+}
+
+#[tokio::test]
+async fn t_ident_13_only_principal_proofs_open_a_session() {
+    let mut server = TestServer::start(Limits::default(), None, Duration::from_secs(30), 0).await;
+    let corpus = vectors();
+    let legacy = corpus["seeds"][0]["ed25519Did"].as_str().unwrap();
+    let key = &server.keys[0];
+    let expected = server.server_key.did().as_str();
+    let cases = &corpus["signatures"];
+    for (index, len) in [(7, 64), (11, 5325), (6, 5261)] {
+        let mut socket = server.upgrade(true, None).await.unwrap();
+        let issued = challenge(&mut socket).await;
+        let signature = cases[index]["signature"].as_str().unwrap();
+        assert_eq!(signature.len(), 2 * len);
+        send_proof(
+            &mut socket,
+            format!("cf-auth.{}.{}.{signature}", issued.nonce, key.did()),
+        )
+        .await;
+        expect_close(&mut socket).await;
+    }
+    let mut bound = server.upgrade(true, None).await.unwrap();
+    let issued = challenge(&mut bound).await;
+    let binding = corpus["bindingStatements"][0]["signature"]
+        .as_str()
+        .unwrap();
+    let proof = issued.proof(key, expected).unwrap();
+    send_proof(&mut bound, format!("{proof}{binding}")).await;
+    expect_close(&mut bound).await;
+    let mut socket = server.upgrade(true, None).await.unwrap();
+    let issued = challenge(&mut socket).await;
+    let proof = issued.proof(key, expected).unwrap();
+    assert_eq!(proof.rsplit('.').next().unwrap().len(), 10522);
+    send_proof(&mut socket, proof.replace(key.did().as_str(), legacy)).await;
+    expect_close(&mut socket).await;
+    let mut socket = server.connect(0).await;
+    subscribe(&mut socket, 7).await;
+    let Observation::Subscribed(actor, 7) = server.observation().await else {
+        panic!("expected authenticated subscription")
+    };
+    assert_eq!(actor.principal.0, vector_key().did().digest());
+    server.stop().await;
+}
+
+#[test]
+fn t_ident_13_review_binds_the_principal_context_and_refuses_transition_statements() {
+    use commonfabric_core_exec::label_test::Authenticate;
+    use commonfabric_core_kernel::trusted::VerifiedSigner;
+    use commonfabric_core_server::plans::ReviewCrypto;
+    use commonfabric_core_server::{
+        auth::{parse_did, space_digest},
+        plans::ReviewedSurface,
+    };
+
+    let corpus = vectors();
+    let key = vector_key();
+    let surface = ReviewedSurface(key.did().clone());
+    let legacy = corpus["seeds"][0]["ed25519Did"].as_str().unwrap();
+    assert!(parse_did(legacy).is_none());
+    assert!(space_digest(legacy).is_none());
+    assert_eq!(space_digest(key.did().as_str()), Some(key.did().digest()));
+    let cases = &corpus["signatures"];
+    let payload = hex::decode(cases[0]["payload"].as_str().unwrap()).unwrap();
+    for index in [0, 6, 7, 11] {
+        assert_eq!(cases[index]["payload"], cases[0]["payload"]);
+        let proof = hex::decode(cases[index]["signature"].as_str().unwrap()).unwrap();
+        assert_eq!(surface.verify(&payload, &proof), index == 0);
+        assert_eq!(
+            VerifiedSigner::verify(&ReviewCrypto, key.did().digest(), &payload, &proof).is_some(),
+            index == 0
+        );
+    }
+    for kind in ["bindingStatements", "replacementStatements"] {
+        let statement = &corpus[kind][0];
+        let bytes = hex::decode(statement["bytes"].as_str().unwrap()).unwrap();
+        let proof = hex::decode(statement["signature"].as_str().unwrap()).unwrap();
+        assert!(!surface.verify(&bytes, &proof));
+        assert!(key.try_sign(&bytes).is_err());
+    }
+}
+
+#[test]
+fn t_ident_13_refuses_a_legacy_server_principal_or_space_at_startup() {
+    use serde_json::json;
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let signer = vector_key();
+    let did = signer.did().as_str();
+    let legacy = &vectors()["seeds"][0]["ed25519Did"];
+    for field in ["server", "principals", "space"] {
+        let mut config = json!({"listen":"127.0.0.1:0","database":"test.sqlite","static_dir":".","server":did,"space":did,"principals":[did]});
+        config[field] = if field == "principals" {
+            json!([legacy])
+        } else {
+            legacy.clone()
+        };
+        std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_commonfabric-row-server"))
+            .current_dir(dir.path())
+            .arg("config.json")
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let reason = String::from_utf8(result.stderr).unwrap();
+        assert!(reason.contains(field.trim_end_matches('s')), "{reason}");
+    }
+}
+
+#[test]
+fn t_ident_13_succession_signer_requires_the_entire_principal_proof() {
+    use commonfabric_core_ir::plan::{PlanHash, Succession};
+    use commonfabric_core_kernel::trusted::VerifiedSigner;
+    use commonfabric_core_server::plans::ReviewCrypto;
+    let key = vector_key();
+    let signer = key.did().digest();
+    let claim = Succession {
+        lineage: LineageId([1; 32]),
+        predecessor_plan_hash: PlanHash([2; 32]),
+        successor_plan_hash: PlanHash([3; 32]),
+        bundle_hash: None,
+        signer,
+    };
+    let bytes = claim.signing_bytes().unwrap();
+    let proof = key.try_sign(&bytes).unwrap();
+    let verify = |proof: &[u8]| VerifiedSigner::verify(&ReviewCrypto, signer, &bytes, proof);
+    assert_eq!(verify(&proof).unwrap().key(), signer);
+    assert!(verify(&proof[..64]).is_none());
+    let binding = hex::decode(
+        vectors()["bindingStatements"][0]["signature"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(verify(&[proof.as_slice(), &binding].concat()).is_none());
+    let other = SigningKey::from_seed(&[23; 32]);
+    assert!(verify(&other.try_sign(&bytes).unwrap()).is_none());
 }

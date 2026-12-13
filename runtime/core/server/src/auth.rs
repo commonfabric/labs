@@ -1,4 +1,4 @@
-//! One-use WebSocket challenges signed by an authorized Ed25519 identity.
+//! One-use WebSocket challenges signed by an authorized ML-DSA-65 identity.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -8,8 +8,10 @@ use std::{
 
 use axum::http::uri::Authority;
 use commonfabric_core_exec::roles::{SpaceRoles, role};
+use commonfabric_core_identity::{
+    IdentityError, MlDsa65Did, PRINCIPAL_SIGNATURE_LEN, SigningKey, verify_principal_signature,
+};
 use commonfabric_core_store::events::PrincipalId;
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
@@ -17,8 +19,6 @@ use tokio::sync::Semaphore;
 pub const PROTOCOL: &str = "cf-row-v1";
 
 const DOMAIN: &[u8] = b"commonfabric-row-session/v1\0";
-const DID_PREFIX: &str = "did:key:";
-const ED25519_MULTICODEC: [u8; 2] = [0xed, 0x01];
 
 /// A challenge and the server identity to which the proof must be bound.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -35,17 +35,19 @@ impl Challenge {
         }
         let server = parse_did(expected_server)?;
         let nonce = decode_hex::<32>(&self.nonce)?;
-        Some([DOMAIN, server.as_ref(), nonce.as_ref()].concat())
+        Some([DOMAIN, server.digest().as_slice(), nonce.as_ref()].concat())
     }
 
     /// Creates the signed proof sent in the WebSocket's authentication exchange.
     pub fn proof(&self, identity: &SigningKey, expected_server: &str) -> Option<String> {
-        let signature = identity.sign(&self.signing_bytes(expected_server)?);
+        let signature = identity
+            .try_sign(&self.signing_bytes(expected_server)?)
+            .ok()?;
         Some(format!(
             "cf-auth.{}.{}.{}",
             self.nonce,
-            key_token(&identity.verifying_key()),
-            hex(&signature.to_bytes()),
+            identity.did(),
+            hex(&signature),
         ))
     }
 }
@@ -65,19 +67,19 @@ impl Auth {
     /// Configures an explicitly provisioned server identity and its signers.
     /// Development signers are freshly generated and never returned to callers.
     pub fn new(
-        server: VerifyingKey,
-        allowed: impl IntoIterator<Item = VerifyingKey>,
+        server: MlDsa65Did,
+        allowed: impl IntoIterator<Item = MlDsa65Did>,
         dev_principals: usize,
         lifetime: Duration,
         max_challenges: usize,
-    ) -> Result<Self, getrandom::Error> {
+    ) -> Result<Self, IdentityError> {
         let dev = (0..dev_principals)
-            .map(|_| random_key())
+            .map(|_| SigningKey::generate())
             .collect::<Result<Vec<_>, _>>()?;
         let mut allowed: HashSet<_> = allowed.into_iter().map(principal).collect();
-        allowed.extend(dev.iter().map(|key| principal(key.verifying_key())));
+        allowed.extend(dev.iter().map(|key| PrincipalId(key.did().digest())));
         Ok(Self {
-            server: did(&server),
+            server: server.to_string(),
             signers: SpaceRoles::provisioned(allowed),
             spaces: BTreeMap::new(),
             dev,
@@ -93,13 +95,18 @@ impl Auth {
         owners: BTreeMap<String, String>,
     ) -> crate::HostResult<Self> {
         for (space, did) in owners {
-            let id = decode_hex(&space).ok_or("Invalid pattern owner space ID")?;
+            let id = space_digest(&space).ok_or("Invalid pattern owner space ID")?;
             let owner = principal(parse_did(&did).ok_or("Invalid pattern owner DID")?);
             if role(owner, &self.signers).is_none() {
                 return Err("Pattern owner must be an authorized principal".into());
             }
-            self.spaces
-                .insert(id, self.signers.clone().with_owner(owner));
+            if self
+                .spaces
+                .insert(id, self.signers.clone().with_owner(owner))
+                .is_some()
+            {
+                return Err("Duplicate pattern owner space ID".into());
+            }
         }
         Ok(self)
     }
@@ -135,10 +142,7 @@ impl Auth {
 
     /// Returns the development signers in selector order.
     pub fn viewers(&self) -> Vec<String> {
-        self.dev
-            .iter()
-            .map(|key| did(&key.verifying_key()))
-            .collect()
+        self.dev.iter().map(|key| key.did().to_string()).collect()
     }
 
     /// Reports whether local development signing is enabled.
@@ -176,14 +180,15 @@ impl Auth {
         if fields.next()? != challenge.message.nonce || Instant::now() >= challenge.expires {
             return None;
         }
-        let key = parse_key_token(fields.next()?)?;
-        let signature = Signature::from_bytes(&decode_hex::<64>(fields.next()?)?);
-        let identity = principal(key);
+        let key = parse_did(fields.next()?)?;
+        let proof = fields.next()?;
+        let identity = PrincipalId(key.digest());
         if fields.next().is_some() || role(identity, &self.signers).is_none() {
             return None;
         }
         let payload = challenge.message.signing_bytes(&self.server)?;
-        key.verify_strict(&payload, &signature).ok()?;
+        let signature = decode_hex::<PRINCIPAL_SIGNATURE_LEN>(proof)?;
+        verify_principal_signature(key.as_str(), &payload, &signature).ok()?;
         (Instant::now() < challenge.expires).then_some(identity)
     }
 }
@@ -235,50 +240,51 @@ pub(crate) struct PendingChallenge<'a> {
     _permit: tokio::sync::SemaphorePermit<'a>,
 }
 
-/// Returns the canonical Ed25519 did:key for a public key.
-pub fn did(key: &VerifyingKey) -> String {
-    format!("{DID_PREFIX}{}", key_token(key))
+/// Formats the compact identifier retained in a principal row.
+pub fn did(digest: &[u8; 32]) -> String {
+    MlDsa65Did::from_digest(*digest).to_string()
 }
 
-/// Parses a canonical Ed25519 did:key and rejects weak public keys.
-pub fn parse_did(value: &str) -> Option<VerifyingKey> {
-    parse_key_token(value.strip_prefix(DID_PREFIX)?)
+/// Parses the canonical identifier of a signing key or server.
+pub fn parse_did(value: &str) -> Option<MlDsa65Did> {
+    value.parse().ok()
 }
 
-fn key_token(key: &VerifyingKey) -> String {
-    let bytes = [ED25519_MULTICODEC.as_slice(), key.as_bytes()].concat();
-    format!("z{}", bs58::encode(bytes).into_string())
+/// Accepts a canonical space DID or the storage configuration's hex digest.
+pub fn space_digest(value: &str) -> Option<[u8; 32]> {
+    parse_did(value)
+        .map(|id| id.digest())
+        .or_else(|| decode_hex(value))
 }
 
-fn parse_key_token(token: &str) -> Option<VerifyingKey> {
-    let encoded = token.strip_prefix('z')?;
-    if encoded.len() != 47 {
-        return None;
+/// Independent entropy for an ephemeral space or an identity seed.
+pub struct KeySeed([u8; 32]);
+
+impl KeySeed {
+    /// Consumes the seed for use as the space's local HMAC secret.
+    pub fn to_bytes(self) -> [u8; 32] {
+        self.0
     }
-    let mut raw = [0; 34];
-    if bs58::decode(encoded).onto(&mut raw).ok()? != raw.len() {
-        return None;
+
+    /// Derives the public identifier of an ephemeral signer.
+    pub fn verifying_key(&self) -> MlDsa65Did {
+        SigningKey::from_seed(&self.0).did().clone()
     }
-    let key =
-        VerifyingKey::from_bytes(raw.strip_prefix(&ED25519_MULTICODEC)?.try_into().ok()?).ok()?;
-    (!key.is_weak()
-        && key.to_edwards().compress().as_bytes() == key.as_bytes()
-        && key_token(&key) == token)
-        .then_some(key)
 }
 
-/// Generates an ephemeral Ed25519 key from the operating system's random source.
-pub fn random_key() -> Result<SigningKey, getrandom::Error> {
+/// Obtains a fresh seed from the operating system.
+pub fn random_key() -> Result<KeySeed, getrandom::Error> {
     let mut seed = [0; 32];
     getrandom::fill(&mut seed)?;
-    Ok(SigningKey::from_bytes(&seed))
+    Ok(KeySeed(seed))
 }
 
-fn principal(key: VerifyingKey) -> PrincipalId {
-    PrincipalId(key.to_bytes())
+fn principal(key: MlDsa65Did) -> PrincipalId {
+    PrincipalId(key.digest())
 }
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
+/// Encodes a storage digest or a challenge field as lowercase hex.
+pub fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut result = String::with_capacity(2 * bytes.len());
     for byte in bytes {
@@ -313,24 +319,24 @@ mod tests {
 
     #[test]
     fn each_pending_challenge_requires_its_own_signed_nonce() {
-        let server = SigningKey::from_bytes(&[1; 32]).verifying_key();
-        let identity = SigningKey::from_bytes(&[2; 32]);
+        let server = SigningKey::from_seed(&[1; 32]).did().clone();
+        let identity = SigningKey::from_seed(&[2; 32]);
         let auth = Auth::new(
-            server,
-            [identity.verifying_key()],
+            server.clone(),
+            [identity.did().clone()],
             0,
             Duration::from_secs(30),
             2,
         )
         .unwrap();
-        let expected_server = did(&server);
+        let expected_server = server.to_string();
         let first = auth.challenge().unwrap();
         let second = auth.challenge().unwrap();
         let proof = first.message.proof(&identity, &expected_server).unwrap();
         assert_eq!(auth.authenticate(second, &proof), None);
         assert_eq!(
             auth.authenticate(first, &proof),
-            Some(principal(identity.verifying_key()))
+            Some(principal(identity.did().clone()))
         );
     }
 }

@@ -1,9 +1,8 @@
 //! Bounded CRAB wire primitives, matching the browser frame codec.
 
-use super::{CodecError, MAX_FRAME_BYTES};
+use super::{CodecError, MAX_FRAME_BYTES, MAX_IDENTIFIER_BYTES};
 
 const HEADER: &[u8] = b"CRAB\x01";
-const MAX_IDENTIFIER: usize = 4_096;
 const MAX_COLLECTION: usize = 65_536;
 const MAX_TEXT: usize = 32_768;
 
@@ -196,7 +195,7 @@ impl Writer {
 }
 
 fn check_identifier(len: usize) -> Result<()> {
-    if (1..=MAX_IDENTIFIER).contains(&len) {
+    if (1..=MAX_IDENTIFIER_BYTES).contains(&len) {
         Ok(())
     } else {
         Err(CodecError("Invalid identifier length"))

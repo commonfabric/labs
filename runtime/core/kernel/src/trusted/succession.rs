@@ -17,19 +17,19 @@ pub struct Endorsement<'a> {
 pub struct VerifiedSigner([u8; 32]);
 
 impl VerifiedSigner {
-    /// Checks the Ed25519 signature with the same strict host service as a gesture.
+    /// Checks the principal signature with the same strict host service as a gesture.
     pub fn verify(
         crypto: &dyn SessionCrypto,
         signer: [u8; 32],
         payload: &[u8],
-        signature: &[u8; 64],
+        signature: &[u8],
     ) -> Option<Self> {
         crypto
-            .verify_ed25519(&signer, payload, signature)
+            .verify_principal(&signer, payload, signature)
             .then_some(Self(signer))
     }
 
-    /// Returns the principal's public key.
+    /// Returns the principal's DID digest.
     pub fn key(&self) -> [u8; 32] {
         self.0
     }

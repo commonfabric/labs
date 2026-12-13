@@ -3,6 +3,7 @@
 import { bindTextField } from "../src/bindings/mod.ts";
 import { registerComponents } from "../src/boot/components.ts";
 import type { CFIframe } from "../../ui/src/v2/components/cf-iframe/index.ts";
+import { parseDid, SigningKey } from "../src/identity/mod.ts";
 import {
   confirmAction,
   type GuestEvent,
@@ -11,10 +12,7 @@ import {
 } from "../src/trusted/mod.ts";
 
 registerComponents();
-const pair = await crypto.subtle.generateKey("Ed25519", false, [
-  "sign",
-  "verify",
-]) as CryptoKeyPair;
+const key = new SigningKey();
 const edits: string[] = [];
 const input = document.createElement("cf-input");
 document.querySelector("main")!.append(input);
@@ -32,10 +30,8 @@ field.write("");
 const api = {
   edits,
   reset: () => field.write(""),
-  publicKey: Array.from(
-    new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey)),
-  ),
-  confirm: (review: Review) => confirmAction(review, pair.privateKey),
+  signingKey: Array.from(parseDid(key.did)!),
+  confirm: (review: Review) => confirmAction(review, key),
   async guest(source: string) {
     const host = document.createElement("cf-iframe") as CFIframe;
     document.querySelector("main")!.append(host);

@@ -4,6 +4,7 @@ import { parseArgs } from "@std/cli/parse-args";
 
 import { chromium } from "playwright-core";
 
+import { parseDid } from "../src/identity/mod.ts";
 import { build } from "./build-browser.ts";
 
 /** Waits for the actual bound port before creating either browser context. */
@@ -54,7 +55,7 @@ async function exercise(origin: string) {
     );
     if (
       new Set(users).size !== 2 ||
-      users.some((id) => !id.startsWith("did:key:"))
+      users.some((id) => !parseDid(id))
     ) throw new Error("Expected two distinct principals");
     await alice.getByText("Join poll", { exact: true }).click();
     const input = alice.locator("cf-input input");

@@ -6,6 +6,8 @@ use std::{
 };
 
 use commonfabric_core_abi::source::SourceMessage;
+use commonfabric_core_exec::label_test::Authenticate;
+use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_store::events::PrincipalId;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -25,6 +27,8 @@ pub struct ActingSession {
 
 pub(crate) struct Session {
     pub acting: ActingSession,
+    /// IDENT-4. The challenge authenticates the signing key for this connection.
+    signing_key: PrincipalId,
     pub finished: CancellationToken,
     pub closed: CancellationToken,
     busy: Mutex<HashSet<Identifier>>,
@@ -43,6 +47,15 @@ pub(crate) struct Outbound {
     _budget: OwnedSemaphorePermit,
 }
 
+/// CLIENT-65. A representative signs the review as its own key. The
+/// installation payload still names the acting principal.
+impl Authenticate for Session {
+    fn verify(&self, message: &[u8], evidence: &[u8]) -> bool {
+        crate::plans::ReviewedSurface(MlDsa65Did::from_digest(self.signing_key.0))
+            .verify(message, evidence)
+    }
+}
+
 impl Session {
     pub fn new(
         acting: ActingSession,
@@ -50,9 +63,20 @@ impl Session {
         max_bytes: usize,
         slot: OwnedSemaphorePermit,
     ) -> (Arc<Self>, mpsc::Receiver<Outbound>) {
+        Self::authenticated(acting, acting.principal, max_messages, max_bytes, slot)
+    }
+
+    fn authenticated(
+        acting: ActingSession,
+        signing_key: PrincipalId,
+        max_messages: usize,
+        max_bytes: usize,
+        slot: OwnedSemaphorePermit,
+    ) -> (Arc<Self>, mpsc::Receiver<Outbound>) {
         let (messages, receiver) = mpsc::channel(max_messages);
         let session = Arc::new(Self {
             acting,
+            signing_key,
             finished: CancellationToken::new(),
             closed: CancellationToken::new(),
             busy: Mutex::default(),
@@ -139,5 +163,39 @@ impl Session {
             // Reconnect resumes from the client's last confirmed positions.
             self.closed.cancel();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_identity::SigningKey;
+
+    #[test]
+    fn ident_4_client_65_only_the_authenticated_device_signs_a_represented_gesture() {
+        let person = SigningKey::from_seed(&[1; 32]);
+        let device = SigningKey::from_seed(&[2; 32]);
+        let acting = ActingSession {
+            id: SessionId(1),
+            principal: PrincipalId(person.did().digest()),
+        };
+        let (session, _rx) = Session::authenticated(
+            acting,
+            PrincipalId(device.did().digest()),
+            1,
+            65536,
+            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        );
+        assert_ne!(session.acting.principal, session.signing_key);
+        let payload = b"cf-gesture\nreview";
+        assert!(session.verify(payload, &device.try_sign(payload).unwrap()));
+        assert!(!session.verify(payload, &person.try_sign(payload).unwrap()));
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../identity/tests/vectors/hybrid-identity.json"
+        ))
+        .unwrap();
+        let legacy = hex::decode(vectors["signatures"][7]["signature"].as_str().unwrap()).unwrap();
+        assert_eq!(legacy.len(), 64);
+        assert!(!session.verify(payload, &legacy));
     }
 }

@@ -8,7 +8,7 @@ export const MAX_FRAME_BYTES = 16 * 1024 * 1024 + 64;
 const header = Uint8Array.of(0x43, 0x52, 0x41, 0x42, 1);
 const maxCollection = 65_536;
 const maxTextUnits = 32_768;
-const maxIdentifierBytes = 4_096;
+const maxIdentifierBytes = 65_536;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /** A complete frame or slice of an owned frame. */

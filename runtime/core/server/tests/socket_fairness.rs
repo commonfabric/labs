@@ -240,14 +240,7 @@ async fn exercise() {
         "spaces": spaces, "plans_dir": root, "workers": 4, "readers": 2, "sync_workers": 8,
         "idle_ms": 0, "limits": {"max_batch_events": 1, "events_per_principal_instance_per_second": 10000}
     })).unwrap();
-    let auth = Auth::new(
-        key(99).verifying_key(),
-        [key(1).verifying_key()],
-        0,
-        LIMIT,
-        128,
-    )
-    .unwrap();
+    let auth = Auth::new(key(99).did().clone(), [key(1).did().clone()], 0, LIMIT, 128).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, done) = oneshot::channel();

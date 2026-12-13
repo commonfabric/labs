@@ -917,7 +917,9 @@ async fn compile_socket(
             .into_response();
     };
     let tracked = state.connections.token();
-    let limit = state.compile_frame.max(1024);
+    let limit = state
+        .compile_frame
+        .max(commonfabric_core_identity::MIN_FOUR_DELEGATION_OPEN_BYTES);
     upgrade
         .protocols([PROTOCOL])
         .max_message_size(limit)

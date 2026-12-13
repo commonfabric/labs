@@ -12,6 +12,6 @@ path = "lib.rs"
 [dependencies]
 commonfabric-core-kernel = { path = "../../../../core/kernel" }
 commonfabric-core-store = { path = "../../../../core/store" }
-ed25519-dalek = "2.2"
+commonfabric-core-identity = { path = "../../../../core/identity" }
 serde_json = "1"
 sha2 = "0.10"
