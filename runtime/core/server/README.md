@@ -23,10 +23,11 @@ cargo run -p commonfabric-core-server -- path/to/server.json
 | `limits`     | Optional overrides for [`Limits`](src/queue.rs).                                                                                                                                |
 
 The optional `libraries` array lists paths to additional providers. The server
-verifies every executable by content hash. Imported plans and explicit libraries
-can share a lineage with the root. Only roots own installed state and appear as
-instances in the bootstrap response. A reference application requires a unique
-provider for the declared interface.
+verifies imports by content hash before installing their parent. A linked child
+that shares its parent's lineage takes its inputs from the application, even
+when listed in `libraries`. An explicitly registered library with a separate
+lineage can own independent state. Only roots appear in the bootstrap response.
+A reference application requires a unique provider for the declared interface.
 
 ## Initial state
 
@@ -64,9 +65,12 @@ reads occurrences and their projected fields at the parent query's snapshot.
 For pooled service, supply `plans_dir` and a `spaces` array in place of the
 single database, space and plan paths. Each registration gives a `space_id`,
 `sqlite_path`, root `plan_hash` and optional `libraries` array of provider
-hashes. Use lowercase hex and store each plan as `<hash>.plan`. The catalog
-follows hash imports recursively. A registration can also specify a `deadline`
-with `rule_id`, `installer` and `due_ms` for the initial scheduled wake.
+hashes. Use lowercase hex and store each plan as `<hash>.plan`. If the root file
+is absent, the server reads the native compiler's `manifest.json` in
+`plans_dir`. The manifest root must match `plan_hash`. Its plan filenames must
+be local to that directory. The catalog follows hash imports recursively. A
+registration can also specify a `deadline` with `rule_id`, `installer` and
+`due_ms` for the initial scheduled wake.
 
 Keep the adjacent `.directory` and `.ingress` files with each database. The
 directory records the path, space ID, generation, open mark and current
@@ -76,6 +80,8 @@ the mark in one atomic replacement.
 
 `GET /api/bootstrap` returns `spaceId`, installed `instances` with `instanceId`,
 `planHash` and `rootViewId`, and the development signer list `viewers`. The
+server uses the templated `[UI]` export or the unique top-level template.
+Bootstrap omits a plan without an unambiguous entry view. The
 [row client](../../row-client/README.md) includes a standalone build and a
 two-session Chrome test.
 
@@ -103,6 +109,11 @@ Send binary application messages after the proof. The server verifies the proof
 against the challenge it issued on that connection and assigns the verified
 principal to every request. Reconnect with a fresh exchange and the last
 confirmed subscription positions.
+
+A refused subscription receives a CRAB refusal with its subscription and request
+IDs. The connection remains available for another request. Server diagnostics
+identify the phase, step, plan hash prefix, view when known, and error category.
+Row values and event arguments stay out of these diagnostics.
 
 For local tabs, pass `--dev-principals COUNT` before the configuration file. The
 server generates that many ephemeral Ed25519 keypairs and requires a loopback

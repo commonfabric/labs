@@ -12,6 +12,7 @@ pub(super) struct Demand {
     pub applied: BTreeSet<PlanHash>,
     pub member_views: BTreeMap<InterfaceId, BTreeSet<ViewId>>,
     pub slots: BTreeSet<views::Slot>,
+    pub session_editors: BTreeMap<ViewId, BTreeMap<FieldId, FieldUse>>,
     pub text_properties: BTreeMap<ViewId, BTreeMap<FieldId, SinkClass>>,
     pub remote: BTreeSet<ViewId>,
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
@@ -34,6 +35,7 @@ impl Demand {
         let mut slots = BTreeSet::from([(subscription.view, 0)]);
         let mut mounted = BTreeSet::from([subscription.view]);
         let mut member_views = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut session_editors = BTreeMap::<ViewId, BTreeMap<FieldId, FieldUse>>::new();
         let mut text_properties = BTreeMap::<ViewId, BTreeMap<FieldId, SinkClass>>::new();
         let verified = assets
             .root(subscription.plan)
@@ -52,9 +54,20 @@ impl Demand {
             // An ordinary property can refuse text that the viewer may read.
             // Send a checked projection so a local query cannot refill the hole.
             for hole in template.holes.values() {
+                if let Some(editor) = verified.text_editor(hole) {
+                    if let Some(field) = policy.inputs.get(&editor.input)
+                        && plan.relations[&field.relation].scope == Scope::PerSession
+                        && field.field == editor.field
+                    {
+                        session_editors
+                            .entry(template.view)
+                            .or_default()
+                            .insert(hole.field, field.clone());
+                    }
+                    continue;
+                }
                 if let SinkClass::ComponentProperty { property } = &hole.sink
                     && property.index_key() == b"value"
-                    && verified.text_editor(hole).is_none()
                 {
                     let mut ty = hole.ty;
                     while let TypeDef::Optional { value } = plan.types[ty.0 as usize] {
@@ -175,6 +188,7 @@ impl Demand {
             slots,
             mounted,
             targets,
+            session_editors,
             text_properties,
             remote,
             controls: Default::default(),

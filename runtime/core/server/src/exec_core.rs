@@ -2,6 +2,8 @@
 
 pub(crate) mod across;
 mod demand;
+pub(crate) mod diagnostics;
+use diagnostics::{Failure, report};
 #[cfg(test)]
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
@@ -420,10 +422,8 @@ impl BrowserBindings {
     }
 }
 
-#[track_caller]
 fn checked<T>(result: Result<T, commonfabric_core_exec::Refusal>) -> HostResult<T> {
-    let location = std::panic::Location::caller();
-    result.map_err(|e| format!("Execution refused: {e:?} at {location}").into())
+    result.map_err(|error| Failure::new("execution", error).into())
 }
 
 fn visible(plan: &ExecutablePlan, r: RelationId, row: &image::Row, p: PrincipalId) -> bool {
@@ -492,10 +492,6 @@ fn policy_time(seq: &Sequencer) -> HostResult<i64> {
         .max(i64::try_from(now.as_secs())?.saturating_mul(1000)))
 }
 
-fn declined(reason: &str) -> EventOverlay {
-    EventOverlay::new(EventOutcome::Refused(RefusalReason::Refused(reason.into())))
-}
-
 fn allocations(payload: &[u8]) -> HostResult<Vec<client::Allocation>> {
     let (count, body) = payload
         .split_first_chunk::<4>()
@@ -554,6 +550,26 @@ fn window(request: &crate::protocol::ViewWindow) -> HostResult<ViewWindow> {
 }
 
 impl BrowserBindings {
+    fn report_event(
+        &self,
+        hash: PlanHash,
+        request: &AdmittedRequest,
+        error: &(dyn std::error::Error + 'static),
+    ) {
+        let view = self.peers.get(&request.session.id).and_then(|peer| {
+            peer.demand
+                .values()
+                .find(|d| d.subscription.plan == hash || d.children.contains(&hash))
+                .map(|d| d.subscription.view)
+        });
+        let phase = if VerbId(request.target.verb) == views::REFRESH {
+            "editor"
+        } else {
+            "event"
+        };
+        report(&hash.0, view, phase, "evaluate", error);
+    }
+
     fn evaluate(
         &mut self,
         verified: commonfabric_core_exec::VerifiedPlan,
@@ -564,10 +580,20 @@ impl BrowserBindings {
     ) -> HostResult<EventOverlay> {
         let actor = request.session;
         let plan = verified.executable();
+        let declined = |reason: &'static str, failure: Failure| {
+            self.report_event(verified.hash(), request, &failure);
+            EventOverlay::new(EventOutcome::Refused(RefusalReason::Refused(reason.into())))
+        };
+        let invalid = |reason| {
+            declined(
+                reason,
+                Failure::new("validate", commonfabric_core_exec::Refusal::InvalidInput),
+            )
+        };
         if request.rule.is_none() && VerbId(request.target.verb) == views::REFRESH {
             let policy = self.policy(plan, labels, actor, request.admitted_at_ms())?;
             let Some(peer) = self.peers.get(&actor.id) else {
-                return Ok(declined("unknown session"));
+                return Ok(invalid("unknown session"));
             };
             let fields = views::session_fields(
                 plan,
@@ -584,7 +610,7 @@ impl BrowserBindings {
                 &labels.dictionary().public(),
                 &Default::default(),
             ) else {
-                return Ok(declined("invalid view inputs"));
+                return Ok(invalid("invalid view inputs"));
             };
             if values.is_empty()
                 || values.iter().any(|((key, field), value)| {
@@ -599,7 +625,7 @@ impl BrowserBindings {
                         )
                 })
             {
-                return Ok(declined("undeclared view inputs"));
+                return Ok(invalid("undeclared view inputs"));
             }
             let mut edits = BTreeMap::new();
             for ((key, field), value) in values {
@@ -627,7 +653,7 @@ impl BrowserBindings {
             let Some(EventOutcome::Accepted(payload)) =
                 overlay.predecessor(&actor.principal.0, &request.target.instance, dependency)?
             else {
-                return Ok(declined("dependency refused or unknown"));
+                return Ok(invalid("dependency refused or unknown"));
             };
             for item in allocations(&payload)? {
                 resolved.insert(
@@ -653,13 +679,13 @@ impl BrowserBindings {
             && bytes.len() != 32
         {
             let Some(cause) = commonfabric_core_abi::Core::allocation_cause(bytes) else {
-                return Ok(declined("invalid owner"));
+                return Ok(invalid("invalid owner"));
             };
             let Some(owner) = resolved.get(&(cause.event, cause.site, cause.ordinal)) else {
-                return Ok(declined("unknown allocation"));
+                return Ok(invalid("unknown allocation"));
             };
             if !world.rows.keys().any(|key| key.id.as_bytes() == owner) {
-                return Ok(declined("missing owner"));
+                return Ok(invalid("missing owner"));
             }
         }
         let argument = if rule.is_none() {
@@ -668,7 +694,7 @@ impl BrowserBindings {
                 &dictionary.public(),
                 &resolved,
             ) else {
-                return Ok(declined("invalid arguments"));
+                return Ok(invalid("invalid arguments"));
             };
             Some(event)
         } else {
@@ -683,7 +709,7 @@ impl BrowserBindings {
             &supplied,
             &resolved,
         ) else {
-            return Ok(declined("invalid session values"));
+            return Ok(invalid("invalid session values"));
         };
         let definition = &plan.handlers[&handler];
         let declared = client::session_reads(plan, definition, &policy);
@@ -707,7 +733,7 @@ impl BrowserBindings {
                     value,
                 )
             {
-                return Ok(declined("undeclared session input"));
+                return Ok(invalid("undeclared session input"));
             }
         }
         let supplied_fields = values.keys().cloned().collect::<BTreeSet<_>>();
@@ -733,16 +759,21 @@ impl BrowserBindings {
         let mut fuel = request.fuel();
         let event = if let Some(rule) = rule {
             let mut counters = Default::default();
-            let Ok(output) = evaluator.query(rule.query, &[], dictionary, fuel, &mut counters)
-            else {
-                return Ok(declined("Rule query refused"));
+            let output = match evaluator.query(rule.query, &[], dictionary, fuel, &mut counters) {
+                Ok(output) => output,
+                Err(error) => {
+                    return Ok(declined(
+                        "Rule query refused",
+                        Failure::new("rule_query", error),
+                    ));
+                }
             };
             fuel = fuel.saturating_sub(counters.fuel_used);
             if output.existence != dictionary.public()
                 || output.rows.len() != 1
                 || output.rows[0].record.label != dictionary.public()
             {
-                return Ok(declined("Expected one public rule input"));
+                return Ok(invalid("Expected one public rule input"));
             }
             output.rows.into_iter().next().unwrap().record
         } else {
@@ -776,15 +807,17 @@ impl BrowserBindings {
             Err(commonfabric_core_exec::Refusal::Missing)
                 if self.assets.root(verified.hash()).is_some() =>
             {
-                return Err("Missing execution binding".into());
+                return Err(
+                    Failure::new("run_handler", commonfabric_core_exec::Refusal::Missing).into(),
+                );
             }
-            Err(_) => return Ok(declined("refused")),
+            Err(error) => return Ok(declined("refused", Failure::new("run_handler", error))),
         };
         if run.observations.fields.keys().any(|key| {
             plan.relations[&key.0.relation].scope == Scope::PerSession
                 && !supplied_fields.contains(key)
         }) {
-            return Ok(declined("missing session input"));
+            return Ok(invalid("missing session input"));
         }
         // Stage only the session portion of a mixed handler. A declined
         // transaction must leave every subscription on its prior controls.
@@ -946,7 +979,7 @@ impl BrowserBindings {
         image: &mut MemoryImage,
         read: CoreRead,
         actor: ActingSession,
-        request: SubscribeMessage,
+        request: &SubscribeMessage,
     ) -> HostResult<FirstMessage> {
         let hash = PlanHash(request.instance.as_slice().try_into()?);
         let verified = self
@@ -957,7 +990,7 @@ impl BrowserBindings {
             .verified();
         let plan = verified.executable();
         let policy = self.policy(plan, read.labels, actor, policy_time(read.sequencer)?)?;
-        let subscription = subscription(&request, hash)?;
+        let subscription = subscription(request, hash)?;
         let mut demand = Demand::new(&self.assets, plan, subscription.clone(), &policy)?;
         if let Some(peer) = self.peers.get(&actor.id) {
             for other in peer.demand.values().filter(|d| d.subscription.plan == hash) {
@@ -1062,13 +1095,15 @@ impl BrowserBindings {
             session: &peer.session,
             policy: &policy,
         };
-        let checked_first = checked(release.first_views(
-            &first,
-            &support,
-            &classes,
-            request.include_changes,
-            projected,
-        ))?;
+        let checked_first = release
+            .first_views(
+                &first,
+                &support,
+                &classes,
+                request.include_changes,
+                projected,
+            )
+            .map_err(|error| Failure::new("first_views", error))?;
         let bytes =
             commonfabric_core_abi::encode_first(&checked_first).ok_or("Invalid first encoding")?;
         let ServerMessage::First(reply) = ServerMessage::decode(&bytes)? else {
@@ -1097,9 +1132,10 @@ impl BrowserBindings {
                 .get(&w.sub_id)
                 .map(|d| (w.sub_id, d.subscription.window.clone()))
         });
-        let result = (|| {
+        let mut active = None;
+        let mut states = Vec::new();
+        let result: HostResult<FrameDelivery> = (|| {
             let mut classes = BTreeMap::new();
-            let mut states = Vec::new();
             let mut new_children = BTreeSet::new();
             let mut applied_updates = Vec::new();
 
@@ -1113,6 +1149,7 @@ impl BrowserBindings {
                 if request.is_some_and(|w| w.sub_id != sub) {
                     continue;
                 }
+                active = Some(sub);
                 let verified = self.assets.entries[&demand.subscription.plan]
                     .installed
                     .verified();
@@ -1240,6 +1277,7 @@ impl BrowserBindings {
             if frame.deltas.is_empty() && frame.settlements.is_empty() {
                 return Ok(FrameDelivery::default());
             }
+            active = None;
             frame.plans = self.assets.delivery(new_children, &[])?;
             let releases = states
                 .iter()
@@ -1255,13 +1293,14 @@ impl BrowserBindings {
                 })
                 .collect();
             let classes = classes.into_iter().collect::<Vec<_>>();
-            let delivery = checked(CheckedFrame::check_views(
+            let delivery = CheckedFrame::check_views(
                 &frame,
                 &classes,
                 &peer.recipient,
                 &releases,
                 projections,
-            ))?;
+            )
+            .map_err(|error| Failure::new("check_views", error))?;
             let bytes =
                 commonfabric_core_abi::encode_frame(&delivery).ok_or("Invalid frame encoding")?;
             let ServerMessage::Frame(reply) = ServerMessage::decode(&bytes)? else {
@@ -1276,6 +1315,22 @@ impl BrowserBindings {
                 deltas: reply.deltas,
             })
         })();
+        if let Err(error) = &result {
+            for (&sub, demand) in &peer.demand {
+                if active.map_or_else(
+                    || states.is_empty() || states.iter().any(|(id, _, _)| *id == sub),
+                    |id| id == sub,
+                ) {
+                    report(
+                        &demand.subscription.plan.0,
+                        Some(demand.subscription.view),
+                        "delivery",
+                        "refresh",
+                        &**error,
+                    );
+                }
+            }
+        }
         if result.is_err()
             && let Some((id, window)) = previous
             && let Some(demand) = peer.demand.get_mut(&id)
@@ -1471,7 +1526,7 @@ impl Bindings for BrowserBindings {
         actor: ActingSession,
         request: SubscribeMessage,
     ) -> HostResult<ViewReply<FirstMessage>> {
-        Ok(match self.first(image, read, actor, request) {
+        Ok(match self.first(image, read, actor, &request) {
             Ok(reply) => ViewReply::Delivery(reply),
             Err(error) => {
                 if self
@@ -1481,7 +1536,7 @@ impl Bindings for BrowserBindings {
                 {
                     self.peers.remove(&actor.id);
                 }
-                eprintln!("Subscription refused: {error}");
+                diagnostics::subscription(&request, "subscribe", &*error);
                 ViewReply::Refusal(Refusal::Refused)
             }
         })
@@ -1533,10 +1588,11 @@ impl Bindings for BrowserBindings {
         labels: &LabelStore,
         worlds: &mut Worlds,
     ) -> binding::Result<EventOverlay> {
+        let hash = verified.hash();
         let result = self
             .evaluate(verified, request, overlay, labels, worlds)
             .map_err(|error| {
-                eprintln!("Event preparation failed: {error}");
+                self.report_event(hash, request, &*error);
                 error
                     .downcast::<binding::Error>()
                     .map(|e| *e)
@@ -1644,10 +1700,7 @@ impl Bindings for BrowserBindings {
                         delivery.frames.insert(id, frame);
                     }
                 }
-                Err(error) => {
-                    eprintln!("Closing session after refused delivery: {error}");
-                    delivery.disconnect.push(id);
-                }
+                Err(_) => delivery.disconnect.push(id),
             }
         }
         Ok(delivery)

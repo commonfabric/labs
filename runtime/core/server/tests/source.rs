@@ -2115,3 +2115,443 @@ async fn oversize_save_leaves_the_space_writer_available() {
     ));
     space.shutdown().await.unwrap();
 }
+
+#[path = "support/nested.rs"]
+mod nested;
+
+#[tokio::test]
+async fn bootstrap_advertises_the_entry_view_above_a_smaller_list_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let plan = nested::plan();
+    let hash = executable_hash(&plan).unwrap();
+    fs::write(
+        root.join(format!("{}.plan", hex(&hash.0))),
+        encode_executable(&plan).unwrap(),
+    )
+    .unwrap();
+    let (addr, stop, task) = serve_bundle(&root, json!({
+        "spaces":[{"space_id":hex(&[7;32]),"sqlite_path":root.join("space.sqlite"),"plan_hash":hex(&hash.0)}],
+        "plans_dir":root
+    })).await;
+    let (status, body) = get(addr, &format!("/spaces/{}/api/bootstrap", hex(&[7; 32]))).await;
+    assert_eq!(status, 200);
+    let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(response["instances"][0]["rootViewId"], 99);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+async fn serve_bundle(
+    root: &Path,
+    config: serde_json::Value,
+) -> (
+    std::net::SocketAddr,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<commonfabric_core_server::HostResult<()>>,
+) {
+    let public = root.join("public");
+    fs::create_dir_all(&public).unwrap();
+    let config = serde_json::from_value(config).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, done) = oneshot::channel();
+    let task = tokio::spawn(serve_multi(listener, public, auth(), config, async {
+        let _ = done.await;
+    }));
+    (addr, stop, task)
+}
+
+#[tokio::test]
+async fn five_linked_plans_serve_from_a_saved_space_and_a_fresh_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let main = r#"
+import {pattern, type PatternState, type Default, UI} from '@commonfabric/pattern-language';
+import {type Item, Heading, Detail, Badge, Footer} from './library';
+interface List { items:Default<Item[],[]> }
+export const ListView = pattern((s:PatternState<List>) => ({
+    [UI]:<section>{s.items.map(item => <article>
+        <Heading item={item}/><Detail item={item}/>
+        <Badge item={item}/><Footer item={item}/>
+    </article>)}</section>
+}));
+"#;
+    let library = r#"
+import {pattern, type PatternState, UI} from '@commonfabric/pattern-language';
+export interface Item { title:string }
+export const Heading = pattern((s:PatternState<{item:Item}>) => ({
+    [UI]:<h1>{s.item.title}</h1>
+}));
+export const Detail = pattern((s:PatternState<{item:Item}>) => ({
+    [UI]:<p>{s.item.title}</p>
+}));
+export const Badge = pattern((s:PatternState<{item:Item}>) => ({
+    [UI]:<strong>{s.item.title}</strong>
+}));
+export const Footer = pattern((s:PatternState<{item:Item}>) => ({
+    [UI]:<span>{s.item.title}</span>
+}));
+"#;
+    let request = CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [
+            ("main.tsx".into(), main.into()),
+            ("library.tsx".into(), library.into()),
+        ]
+        .into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    };
+    let owner = principal(1);
+    let pool = pool(CompileMode::Isolated);
+    let space = start(&root);
+    let service = PatternService::new(&space, owner, &pool, Arc::new(NativeEmitter)).unwrap();
+    let saved = service
+        .save(owner, &request.encode().unwrap())
+        .await
+        .unwrap();
+    space.shutdown().await.unwrap();
+    let hash = saved.source.plan_hash;
+    assert_eq!(saved.sub_plan_hashes.len(), 4);
+    let db = Store::open(root.join("space.sqlite")).unwrap();
+    let plans = db.retained_plans().unwrap();
+    assert_eq!(plans.len(), 5);
+    assert!(
+        plans
+            .iter()
+            .all(|p| p.header.lineage == saved.source.lineage)
+    );
+    for plan in &plans {
+        let id = executable_hash(plan).unwrap();
+        fs::write(
+            root.join(format!("{}.plan", hex(&id.0))),
+            encode_executable(plan).unwrap(),
+        )
+        .unwrap();
+    }
+    db.park().unwrap();
+
+    for (file, source) in &request.modules {
+        fs::write(root.join(file), source).unwrap();
+    }
+    fs::write(root.join("saved.lock"), saved.lock.to_json().unwrap()).unwrap();
+    let out = root.join("compiled");
+    let compile = std::process::Command::new(compiler::binary())
+        .arg("--compile")
+        .arg(root.join(&request.entry))
+        .arg("--check-lock")
+        .arg(root.join("saved.lock"))
+        .arg("--out-dir")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let libraries = saved
+        .sub_plan_hashes
+        .iter()
+        .map(|h| hex(&h.0))
+        .collect::<Vec<_>>();
+    let view = saved.lock.views.active["entry#ListView.[UI]"];
+    let relation = saved.lock.relations.active["entry#ListView.items"];
+    let title = saved.lock.fields[&relation].active["title"];
+    for (id, path, catalog, links) in [
+        (7, "space.sqlite", &root, vec![]),
+        (8, "fresh.sqlite", &out, libraries),
+    ] {
+        let (addr, stop, task) = serve_bundle(&root, json!({
+            "spaces":[{
+                "space_id":hex(&[id;32]),
+                "sqlite_path":root.join(path),
+                "plan_hash":hex(&hash.0),
+                "libraries":links
+            }],
+            "plans_dir":catalog,
+            "bootstrap":{"inputs":singleton_inputs(&saved.lock), "rows":[{"relation":relation,"fields":{title.to_string():"Seeded"}}]}
+        })).await;
+        let (status, body) = get(addr, &format!("/spaces/{}/api/bootstrap", hex(&[id; 32]))).await;
+        assert_eq!(status, 200);
+        let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            response["instances"],
+            json!([{"planHash":hex(&hash.0),"instanceId":hex(&hash.0),"rootViewId":view}])
+        );
+        let (mut socket, first) = connect_view(addr, id, hash, 1, true, view).await;
+        let bytes = &first.dictionaries.plans;
+        assert_eq!(&bytes[..4], &5u32.to_le_bytes());
+        let mut remaining = &bytes[4..];
+        let mut delivered = Vec::new();
+        while !remaining.is_empty() {
+            let len = u32::from_le_bytes(remaining[32..36].try_into().unwrap()) as usize;
+            let (_, actual) = decode_hashed_executable(&remaining[36..36 + len]).unwrap();
+            assert_eq!(&remaining[..32], &actual.0);
+            delivered.push(actual);
+            remaining = &remaining[36 + len..];
+        }
+        assert_eq!(delivered.pop(), Some(hash));
+        delivered.sort();
+        let mut children = saved.sub_plan_hashes.clone();
+        children.sort();
+        assert_eq!(delivered, children);
+        let paint = Core::default().deliver(&ServerMessage::First(first).encode().unwrap());
+        assert!(paint.starts_with(b"CRAB\x01\0"), "{paint:?}");
+        socket.close(None).await.unwrap();
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn checked_frames_keep_two_private_editors_with_a_context_read() {
+    use commonfabric_core_exec::{
+        Datum, Value,
+        client::{self, Event},
+    };
+    use commonfabric_core_kernel::LabelDictionary;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let source = r#"
+import {pattern, handler, type PatternState, type Default, type PerSession, type Confidential, type CurrentPrincipal, UI} from '@commonfabric/pattern-language';
+type Draft = PerSession<Confidential<Default<string,"">,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>>;
+interface Fields { left:Draft; right:Draft; items:Default<{text:string}[],[]> }
+type Input = {detail:{value:string}};
+const editLeft = handler<Input,Pick<Fields,"left">>(({detail},s)=>{s.left=detail.value;});
+const editRight = handler<Input,Pick<Fields,"right">>(({detail},s)=>{s.right=detail.value;});
+export const Form = pattern((s:PatternState<Fields>,{utcDay})=>({
+    editLeft:editLeft(s), editRight:editRight(s),
+    [UI]:<section><p>{utcDay} {s.items.length} {s.left + "/" + s.right}</p>
+        <cf-input value={s.left} oncf-input={editLeft(s)}/>
+        <cf-input value={s.right} oncf-input={editRight(s)}/>
+    </section>
+}));
+"#;
+    let request = CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    };
+    let compiled = match commonfabric_core_compiler::compile_in_process(&request) {
+        CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } => compiled,
+        CompileResponse::Rejected(errors) => panic!("{errors:?}"),
+        _ => panic!("missing plan"),
+    };
+    let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+    let lock = compiled.updated_lock;
+    let view = lock.views.active["entry#Form.[UI]"];
+    fs::write(
+        root.join(format!("{}.plan", hex(&hash.0))),
+        compiled.plan_bytes,
+    )
+    .unwrap();
+    let (addr, stop, task) = serve_bundle(&root, json!({
+        "spaces":[{"space_id":hex(&[7;32]),"sqlite_path":root.join("space.sqlite"),"plan_hash":hex(&hash.0)}],
+        "plans_dir":root,"bootstrap":{"inputs":singleton_inputs(&lock)}
+    })).await;
+    let (mut socket, _) = connect_view(addr, 7, hash, 1, false, view).await;
+    let relation = lock.relations.active["entry#Form/PerSession"];
+    let partition = u32::from_le_bytes(principal(1).0[..4].try_into().unwrap()).max(1);
+    let key = client::session_key(&plan, RelationId(relation), partition);
+    for (id, name) in [(1, "left"), (2, "right")] {
+        let mut event = Event {
+            subscription: 1,
+            id: vec![id],
+            space: vec![7; 32],
+            instance: hash.0.to_vec(),
+            verb: client::views::REFRESH,
+            target: None,
+            causes: Default::default(),
+            session_values: Default::default(),
+            created_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as f64,
+            owning_row: None,
+            arguments: Default::default(),
+            dependencies: vec![],
+        };
+        let field = FieldId(lock.fields[&relation].active[name]);
+        event.session_values.insert(
+            (key.clone(), field),
+            Datum::new(Value::Text(name.into()), LabelDictionary::new().public()),
+        );
+        socket
+            .send(Message::Binary(Core::encode_event(&event).unwrap().into()))
+            .await
+            .unwrap();
+        let ServerMessage::Frame(frame) = receive(&mut socket).await else {
+            panic!("expected frame")
+        };
+        assert!(
+            matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+            "{:?}",
+            frame.outcomes
+        );
+        assert_eq!(frame.deltas.len(), 1);
+        let expected = if id == 1 { "left/" } else { "left/right" };
+        let bytes = expected
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert!(
+            frame.deltas[0]
+                .delta
+                .windows(bytes.len())
+                .any(|w| w == bytes)
+        );
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn populated_private_view_refuses_a_visitor_without_closing_the_socket() {
+    use commonfabric_core_kernel::{Atom, Label};
+    use commonfabric_core_server::auth::did;
+    use commonfabric_core_store::{binding::Row, labels::LabelStore};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut plan = fixture::fixture();
+    fixture::scan_template(&mut plan, fixture::REL, fixture::ROW).prediction =
+        Prediction::ConfirmedOnly;
+    let hash = executable_hash(&plan).unwrap();
+    fs::write(
+        root.join(format!("{}.plan", hex(&hash.0))),
+        encode_executable(&plan).unwrap(),
+    )
+    .unwrap();
+    let db = root.join("space.sqlite");
+    let mut store = Store::open(&db).unwrap();
+    store.install_plan(&plan).unwrap();
+    let relation = RelationKey {
+        lineage: plan.header.lineage,
+        relation: fixture::REL,
+    };
+    let indexes = store.indexes(relation).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    labels
+        .write(&mut store, |tx| {
+            tx.intern_class(Label::default())?;
+            let private = tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::User(did(&key(1).verifying_key()))]],
+                ..Default::default()
+            })?;
+            tx.upsert_row(
+                relation,
+                &Row {
+                    id: [9; 32],
+                    owner: principal(1).0,
+                    partition: 0,
+                    issuer: None,
+                    expiry: None,
+                    version: 0,
+                    occurrence: None,
+                    labels: Default::default(),
+                    reference_labels: Default::default(),
+                    field_labels: [(fixture::KEY.0, private)].into(),
+                    fields: [(fixture::KEY.0, Stored::Int(42))].into(),
+                    visibility: indexes.iter().map(|&i| (i, 0)).collect(),
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store.park().unwrap();
+    let (addr, stop, task) = serve_bundle(
+        &root,
+        json!({
+            "spaces":[{"space_id":hex(&[7;32]),"sqlite_path":db,"plan_hash":hex(&hash.0)}],
+            "plans_dir":root
+        }),
+    )
+    .await;
+    let mut visitor = authenticate(addr, 7, 2).await;
+    for request_id in [1, 2] {
+        let request = ClientMessage::Subscribe(SubscribeMessage {
+            sub_id: 1,
+            request_id,
+            space: vec![7; 32],
+            instance: hash.0.to_vec(),
+            view: fixture::VIEW.0,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: true,
+        });
+        visitor
+            .send(Message::Binary(request.encode().unwrap().into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            receive(&mut visitor).await,
+            ServerMessage::Refusal(RefusalMessage {
+                seq: request_id.into(),
+                sub_id: 1,
+                request_id,
+                reason: Refusal::Refused,
+            })
+        );
+    }
+    assert_eq!(
+        get(addr, &format!("/spaces/{}/api/bootstrap", hex(&[7; 32])))
+            .await
+            .0,
+        200
+    );
+    let (mut owner, _) = connect(addr, 7, hash, 1, true).await;
+    owner.close(None).await.unwrap();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn manifest_paths_and_executable_hashes_are_checked_before_installation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let plan = fixture::fixture();
+    let hash = executable_hash(&plan).unwrap();
+    let manifest = |file: &str| {
+        let descriptor = json!({
+            "root":{"plan":file, "planHash":hex(&hash.0)},
+            "links":[]
+        });
+        fs::write(root.join("manifest.json"), descriptor.to_string()).unwrap();
+    };
+    let file = root.join("root.plan");
+    let db = root.join("space.sqlite");
+    let (addr, stop, task) = serve_bundle(
+        &root,
+        json!({
+            "spaces":[{"space_id":hex(&[7;32]),"sqlite_path":db,"plan_hash":hex(&hash.0)}],
+            "plans_dir":root
+        }),
+    )
+    .await;
+    let health = format!("/spaces/{}/health", hex(&[7; 32]));
+    fs::write(&file, encode_executable(&plan).unwrap()).unwrap();
+    manifest(file.to_str().unwrap());
+    assert_eq!(get(addr, &health).await.0, 503);
+    assert!(!db.exists());
+    manifest("root.plan");
+    fs::write(&file, encode_executable(&nested::plan()).unwrap()).unwrap();
+    assert_eq!(get(addr, &health).await.0, 503);
+    assert!(!db.exists());
+    fs::write(&file, encode_executable(&plan).unwrap()).unwrap();
+    assert_eq!(get(addr, &health).await.0, 200);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}

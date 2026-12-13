@@ -25,7 +25,8 @@ use axum::{
 };
 use commonfabric_core_abi::source::{SaveResult, SourceMessage, SourceResult};
 use commonfabric_core_ir::plan::{
-    PlanHash, SubPlanTarget, decode_executable, decode_plan, encode_executable, executable_hash,
+    ExecutablePlan, PlanHash, SubPlanTarget, TemplateNode, ViewId, decode_executable, decode_plan,
+    encode_executable, executable_hash,
 };
 use commonfabric_core_store::binding::Store;
 use commonfabric_core_verify::InstalledPlan;
@@ -74,7 +75,45 @@ pub struct PlanAssets {
 
 pub(crate) struct PlanAsset {
     bytes: Bytes,
+    root_view: Option<ViewId>,
     pub(crate) installed: InstalledPlan,
+}
+
+/// The native compiler writes named files alongside the executable hashes.
+#[derive(serde::Deserialize)]
+struct Manifest {
+    root: Artifact,
+    links: Vec<Artifact>,
+}
+
+#[derive(serde::Deserialize)]
+struct Artifact {
+    plan: PathBuf,
+    #[serde(rename = "planHash")]
+    hash: String,
+}
+
+impl Manifest {
+    fn paths(dir: &std::path::Path, root: PlanHash) -> HostResult<BTreeMap<PlanHash, PathBuf>> {
+        let manifest: Self = serde_json::from_slice(&fs::read(dir.join("manifest.json"))?)?;
+        if manifest.root.hash != hex(&root.0) {
+            return Err("Configured manifest root mismatch".into());
+        }
+        let mut paths = BTreeMap::new();
+        for artifact in manifest.links.into_iter().chain([manifest.root]) {
+            let hash =
+                PlanHash(crate::auth::decode_hex(&artifact.hash).ok_or("Invalid artifact hash")?);
+            let path = dir.join(&artifact.plan);
+            if artifact.plan.file_name() != Some(artifact.plan.as_os_str())
+                || artifact.plan.extension().is_none_or(|ext| ext != "plan")
+                || path.is_symlink()
+                || paths.insert(hash, path).is_some()
+            {
+                return Err("Invalid plan manifest".into());
+            }
+        }
+        Ok(paths)
+    }
 }
 
 impl PlanAssets {
@@ -83,7 +122,7 @@ impl PlanAssets {
         Self::with_libraries(paths, &[])
     }
 
-    /// Registers library instances without advertising them as browser roots.
+    /// Registers libraries without advertising them as browser roots.
     pub fn with_libraries(paths: &[PathBuf], libraries: &[PathBuf]) -> HostResult<Self> {
         Self::bundle(
             paths
@@ -94,6 +133,7 @@ impl PlanAssets {
                 .collect(),
             None,
             libraries,
+            &[],
         )
     }
 
@@ -102,15 +142,25 @@ impl PlanAssets {
         root: PlanHash,
         libraries: &[PlanHash],
     ) -> HostResult<Self> {
+        let manifest = if dir.join(format!("{}.plan", hex(&root.0))).try_exists()? {
+            BTreeMap::new()
+        } else {
+            Manifest::paths(dir, root)?
+        };
+        let path = |hash: PlanHash| {
+            manifest
+                .get(&hash)
+                .cloned()
+                .unwrap_or_else(|| dir.join(format!("{}.plan", hex(&hash.0))))
+        };
         let paths = std::iter::once(root)
             .chain(libraries.iter().copied())
-            .map(|hash| (dir.join(format!("{}.plan", hex(&hash.0))), Some(hash)))
+            .map(|hash| (path(hash), Some(hash)))
             .collect();
-        let mut assets = Self::bundle(paths, Some(dir), &[])?;
+        let mut assets = Self::bundle(paths, Some(&path), &[], libraries)?;
         assets
             .libraries
             .extend(assets.entries.keys().filter(|&&h| h != root));
-        assets.registered.extend(libraries);
         if assets.libraries.contains(&root) {
             return Err("Root is an imported library".into());
         }
@@ -119,11 +169,13 @@ impl PlanAssets {
 
     fn bundle(
         mut paths: Vec<(PathBuf, Option<PlanHash>)>,
-        dir: Option<&std::path::Path>,
+        resolve: Option<&dyn Fn(PlanHash) -> PathBuf>,
         libraries: &[PathBuf],
+        registered: &[PlanHash],
     ) -> HostResult<Self> {
         let mut pending = BTreeMap::new();
         let mut assets = Self::default();
+        assets.registered.extend(registered);
         while let Some((path, expected)) = paths.pop() {
             if expected.is_some_and(|id| pending.contains_key(&id)) {
                 continue;
@@ -144,9 +196,9 @@ impl PlanAssets {
             for sub in executable.sub_plans.values() {
                 if let SubPlanTarget::Plan { hash } = sub.target
                     && assets.libraries.insert(hash)
-                    && let Some(dir) = dir
+                    && let Some(resolve) = resolve
                 {
-                    paths.push((dir.join(format!("{}.plan", hex(&hash.0))), Some(hash)));
+                    paths.push((resolve(hash), Some(hash)));
                 }
             }
             pending.insert(hash, (bytes, executable));
@@ -187,19 +239,27 @@ impl PlanAssets {
                 ready,
                 PlanAsset {
                     bytes: Bytes::from(bytes),
+                    root_view: root_view(&executable),
                     installed,
                 },
             );
         }
-        // A compiler may link an application through a provided interface.
-        // Only a unique provider can serve as a static library at that site.
         for (&hash, asset) in &assets.entries {
-            for sub in asset.installed.verified().executable().sub_plans.values() {
-                if let SubPlanTarget::Reference { interface } = sub.target
-                    && let Some(provider) = assets.provider(interface)
-                    && provider != hash
-                {
-                    assets.libraries.insert(provider);
+            let plan = asset.installed.verified().executable();
+            for sub in plan.sub_plans.values() {
+                let target = match sub.target {
+                    SubPlanTarget::Plan { hash } => Some(hash),
+                    SubPlanTarget::Reference { interface } => assets.provider(interface),
+                };
+                if let Some(child) = target.filter(|&id| id != hash) {
+                    assets.libraries.insert(child);
+                    // A linked declaration from this compilation takes its
+                    // inputs from the parent. Even an explicit library listing
+                    // cannot grant it a second instance of the same lineage.
+                    let imported = assets.entries[&child].installed.verified();
+                    if imported.executable().header.lineage == plan.header.lineage {
+                        assets.registered.remove(&child);
+                    }
                 }
             }
         }
@@ -235,8 +295,8 @@ impl PlanAssets {
             .filter(|_| !self.libraries.contains(&id))
     }
 
-    /// An import supplies code. Only an explicit registration also grants the
-    /// plan its own durable state and exported event targets.
+    /// Only an explicitly registered library with its own lineage gets
+    /// independent durable state and exported event targets.
     pub(crate) fn instance(&self, hash: PlanHash) -> Option<&PlanAsset> {
         self.entries
             .get(&hash)
@@ -643,6 +703,45 @@ impl Metadata {
     }
 }
 
+/// A list mounts its item view inside the entry UI. Region arms can
+/// contain lists at any depth and inherit the containing view.
+pub(crate) fn root_view(plan: &ExecutablePlan) -> Option<ViewId> {
+    if let Some((&id, _)) = plan.interface.outputs.iter().find(|(id, output)| {
+        output.name.current.index_key() == b"[UI]"
+            && plan.views.get(id).is_some_and(|v| v.template.is_some())
+    }) {
+        return Some(id);
+    }
+    let mut nested = BTreeSet::new();
+    let mut children = BTreeSet::new();
+    let mut nodes: Vec<_> = plan.templates.values().map(|t| (t.view, &t.root)).collect();
+    while let Some((owner, node)) = nodes.pop() {
+        match node {
+            TemplateNode::List { view, item, .. } => {
+                // A view may list its own rows with a separate item template.
+                if *view != owner {
+                    nested.insert(*view);
+                }
+                children.insert(*item);
+            }
+            TemplateNode::Region { arms, default, .. } => {
+                children.extend(arms.values().chain(default))
+            }
+            TemplateNode::Element { children, .. }
+            | TemplateNode::Fragment { children }
+            | TemplateNode::Component { children, .. } => {
+                nodes.extend(children.iter().map(|child| (owner, child)))
+            }
+            _ => {}
+        }
+    }
+    let mut roots = plan.views.iter().filter_map(|(&id, view)| {
+        (!nested.contains(&id) && !children.contains(&view.template?)).then_some(id)
+    });
+    let root = roots.next()?;
+    roots.next().is_none().then_some(root)
+}
+
 async fn bootstrap(State(state): State<Arc<HttpState>>, path: Route) -> Response {
     let endpoint = match state.metadata(&path).await {
         Ok(e) => e,
@@ -652,12 +751,7 @@ async fn bootstrap(State(state): State<Arc<HttpState>>, path: Route) -> Response
         .plans
         .roots()
         .filter_map(|(hash, asset)| {
-            let verified = asset.installed.verified();
-            let (&view, _) = verified
-                .executable()
-                .views
-                .iter()
-                .find(|(_, view)| view.template.is_some())?;
+            let view = asset.root_view?;
             Some(serde_json::json!({
                 "instanceId": hex(&hash.0),
                 "planHash": hex(&hash.0),

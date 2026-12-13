@@ -140,7 +140,9 @@ impl Read<'_> {
             for (field, (_, packed)) in &demand.controls {
                 let key = client::session_key(plan, field.relation, self.policy.partition);
                 let ty = &plan.relations[&field.relation].fields[&field.field].ty;
-                let value = checked(packed.restore(plan, ty, dictionary))?;
+                let value = packed.restore(plan, ty, dictionary).map_err(|e| {
+                    Failure::new("restore_control", e).at("editor", demand.subscription.view)
+                })?;
                 let row = world
                     .rows
                     .get_mut(&key)
@@ -164,6 +166,8 @@ impl Read<'_> {
                 .collect::<views::Image>();
             let mut reader = self.store.reader()?;
             let mut applied = BTreeSet::new();
+            let mut view_id = request.view;
+            let mut step = "provider";
             let walk = reader.read(|snapshot| {
                 let postings = self.sites.get(&plan.header.lineage).map(|sites| {
                     commonfabric_core_exec::eval::postings::Postings {
@@ -191,6 +195,8 @@ impl Read<'_> {
                 evaluator.postings = postings.as_ref();
                 let mut counters = EvalCounters::default();
                 let walk = views::walk(plan, request, |id, window| {
+                    view_id = id;
+                    step = "window";
                     let slot = window
                         .map(|w| views::window_id(plan, w))
                         .transpose()?
@@ -217,6 +223,7 @@ impl Read<'_> {
                             source: s,
                             classes: &projection.classes,
                         });
+                        step = "read_view";
                         let mut output = evaluator.read_view(
                             id,
                             args,
@@ -225,6 +232,7 @@ impl Read<'_> {
                             16_777_216,
                             &mut counters,
                         )?;
+                        step = "window";
                         if let Some(w) = window {
                             output = evaluator.template_window(
                                 view.query,
@@ -248,9 +256,11 @@ impl Read<'_> {
                                 output.rows.truncate(count as usize);
                             }
                         }
+                        step = "pack";
                         let mut packed =
                             views::pack(&evaluator, &display, id, &output, dictionary)?;
                         if let Some(properties) = demand.text_properties.get(&id) {
+                            step = "component_property";
                             redact_properties(
                                 &evaluator,
                                 &display,
@@ -309,6 +319,7 @@ impl Read<'_> {
                     } else {
                         evaluate()?
                     };
+                    step = "restore";
                     let mut restored =
                         views::restore(plan, &BTreeMap::from([((id, slot), rows)]), dictionary)?;
                     Ok(restored
@@ -321,7 +332,7 @@ impl Read<'_> {
                 }
                 Ok(walk)
             })?;
-            checked(walk)?;
+            walk.map_err(|e| Failure::new(step, e).at("projection", view_id))?;
             let evaluator = Evaluator::new(
                 verified,
                 world,
@@ -330,9 +341,41 @@ impl Read<'_> {
                 &bindings,
                 &authority,
             );
-            checked(views::check(
-                evaluator, request, display, &result, dictionary,
-            ))?;
+            views::check(evaluator, request, display, &result, dictionary)
+                .map_err(|e| Failure::new("check_sinks", e).at("projection", request.view))?;
+            // The browser overlays its local drafts on direct editor copies.
+            // Release reconstructs session singletons at their declared defaults.
+            // After checking the live sinks, send that baseline for private
+            // copies only. Keep presence, labels and computed fields intact.
+            for ((id, _), output) in &mut result {
+                let Some(editors) = demand.session_editors.get(id) else {
+                    continue;
+                };
+                for (column, field) in editors {
+                    let Some((_, control)) = demand.controls.get(field) else {
+                        continue;
+                    };
+                    let key = client::session_key(plan, field.relation, self.policy.partition);
+                    let Some(default) = saved[&key].fields.get(&field.field) else {
+                        continue;
+                    };
+                    let Value::Text(text) = &*default.value else {
+                        continue;
+                    };
+                    for row in &mut output.rows {
+                        if let Some(copy) = row.fields.get_mut(&column.0)
+                            && copy.value.is_some()
+                            && copy.value == control.value
+                            && copy
+                                .labels
+                                .iter()
+                                .any(|label| !label.confidentiality.is_empty())
+                        {
+                            copy.value = Some(Stored::text(text));
+                        }
+                    }
+                }
+            }
             Ok((result, applied))
         })();
         world.rows.extend(saved);
