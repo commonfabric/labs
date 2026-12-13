@@ -367,13 +367,128 @@ and a case that shows it:
   the dictionary, the batch log, events and their outcomes, plans and their
   hashes, each plan's source record and the modules of its bundle,
   instances, bindings, overrides, and the outbox.
-- **LIFE-52.** An address a tool accepts or prints for a row or a field is
-  accepted by the repository's reference parser.
+- **LIFE-52.** An address a tool accepts or prints is an address of
+  [Addresses](18-addresses.md), read and written by the one reader and
+  writer of [ADDR-13](18-addresses.md#one-encoding).
 - **LIFE-53.** These commands exist: check a pattern against the language
   and report each rejected construct; run the census; save a pattern's
   bundle to a space; fetch the bundle of a plan a space holds; rehearse
   the transition on copies and print its report; rehearse a plan upgrade
   and report its changes. Each is described in a live document.
+
+### Administration
+
+A pattern's source is edited by people and by agents, often by several at
+once, and every edit reaches a space as a `save`. The operations around a
+save (finding what a space runs, making an instance, trying an upgrade,
+going back) are verbs and views of the space instance
+([SPACE-16](21-spaces-and-membership.md#the-space-instance)), so each has
+an outcome, a retry key, and a place in the batch log
+([Invocation and outcomes](20-invocation-and-outcomes.md)).
+
+- **LIFE-63.** A space keeps, for each lineage it holds, a _revision_: a
+  count that the installing event raises by one each time it installs
+  anything for the lineage. A first install, a plan upgrade, a
+  recompilation (LIFE-61), and a save that replaces only the bundle and
+  the source record (LIFE-56) each raise it. `saved` and `bundle` state
+  the lineage's revision with the plan's hash and the bundle's identity.
+- **LIFE-64.** A `save` may carry a _condition_: the revision of the
+  lineage that the editor read before it made its change, or the
+  statement that the space holds no plan of the lineage. The installing
+  event tests the condition when it commits. Where the lineage's
+  revision differs, the event is refused with class `guard`, installs
+  nothing, and tells an owner the present revision. A save with no
+  condition installs over whatever the space holds.
+- **LIFE-65.** The condition and the claim of LIFE-54 are two checks, and
+  a save may carry either, both, or neither:
+
+  | | The claim (LIFE-54) | The condition (LIFE-64) |
+  | --- | --- | --- |
+  | What the client states | The hash of the plan it expects the compile to give | The revision it read from the space |
+  | What it is compared with | The plan the server compiled from this bundle | What the space holds when the event commits |
+  | What a mismatch means | The client's compiler and the server's differ, or the bundle changed on the way | Someone else saved after the editor read |
+  | When it is tested | After the compile, before any event | At commit, in the installing event's transaction |
+  | Sees a change of a comment only | No. The plan hash is equal | Yes. The revision was raised |
+
+- **LIFE-66.** A `save` carries a client event identifier, and the
+  installing event is the event of that identifier
+  ([CALL-8](20-invocation-and-outcomes.md#the-states-of-an-event)). A save
+  sent again returns the recorded `saved` and compiles nothing. A client
+  that lost the response to a save never installs twice and never needs
+  the condition to protect a retry.
+- **LIFE-67.** A `save` with the flag `check` compiles, compares the
+  result with what the space runs (LIFE-10), tests the condition, and
+  returns the diagnostics, the list of changes, and whether an install
+  would be refused and why. It admits no event and writes nothing. It is
+  admitted from whoever a save is admitted from.
+- **LIFE-68.** The space instance exports these views, readable by an
+  owner:
+
+  | View | Rows |
+  | --- | --- |
+  | `lineages` | Each lineage the space holds: its identifier, the hash of the plan it runs, its revision, whether it has a bundle, the bundle's identity, and its succession (LIFE-62) |
+  | `instances` | Each instance: its identifier, its lineage, the row that owns it where one does, the principal that made it, and the position it was made at |
+  | `branches` | Each branch: its identifier, the position it was made from, and the principal that made it |
+  | `history` | Each durable position within the retention of the batch log, with the time of its batch and nothing else |
+
+- **LIFE-69.** The space instance exports these verbs:
+
+  | Verb | Arguments | Admitted from | Effect |
+  | --- | --- | --- | --- |
+  | `instantiate` | A lineage the space holds, the bindings of its inputs, and whether it is the root | A `writer`. An owner where it is the root | Makes an instance that no row owns, by the write of [DATA-72](05-data-model.md). The root is made once, for the lineage the genesis names |
+  | `bind` | An instance, an input, and a value or a reference | The principal that made the instance, or an owner | Sets the binding and records who bound it |
+  | `remove` | An instance | The principal that made it, or an owner | Removes the instance as [Removal](05-data-model.md#removal) specifies |
+  | `forget` | A lineage | An owner | Removes the plans and bundles of a lineage that has no instance. Refused where one exists |
+  | `branch` | A position | An owner | Makes a branch (LIFE-21) and returns its identifier |
+  | `merge`, `discard` | A branch | An owner | Replays the branch (LIFE-23), or drops it |
+  | `undo` | A client event identifier | The principal that sent the event, or an owner | Undoes it (LIFE-18) |
+  | `recover` | A position | An owner, as a reviewed action | The recovery of LIFE-24 |
+
+  `recover`, like the reviewed actions of
+  [SPACE-18](21-spaces-and-membership.md#the-space-instance), needs
+  evidence of a person's gesture, so no session that acts for another
+  principal runs it.
+- **LIFE-70.** A `subscribe`, an `event`, a `save`, a `describe`, and a
+  `resolve` may name a branch of the space they name. The principal's
+  role is its role in the space. A read on a branch is the read of
+  LIFE-21, and an event sent to a branch is recorded in the branch's log
+  and sends no effect. A rehearsal of an upgrade (LIFE-16) is a `save`
+  that names a branch.
+- **LIFE-71.** Each space upgrades a lineage by its own event (LIFE-15). A
+  tool that upgrades one lineage in many spaces sends one `save` to each,
+  each with its condition, and reports each outcome. No operation
+  upgrades two spaces together, and a refused upgrade in one space
+  changes no other. A fork is the copy of LIFE-57: it starts a lineage,
+  runs beside the original where both are in one space, and no instance
+  moves from one lineage to the other.
+- **LIFE-72.** A space may hold a lineage with no instance: a pattern that
+  was saved and not yet used. An owner reads its bundle with `source`,
+  whether or not any subscription carries the plan. This adds the owner
+  to those [LABEL-96](08-labels-and-policy.md) admits, and is a row of
+  [Rulings needed](08-labels-and-policy.md#rulings-needed).
+- **LIFE-73.** No message writes a field by its address. A tool changes a
+  row only through a verb that a pattern or the space instance exports.
+  A tool that presents writes through another interface, such as files,
+  reports success only after a committed outcome and reports a refusal
+  or a fault as a failure of that operation.
+- **LIFE-74.** The inspector also shows the member relation and its
+  changes, invitations and redemptions, names, recorded delegations and
+  revocations, each lineage's revision, and branches. It reads a file
+  that the operator's backup produced
+  ([SERVER-46](11-server-host.md#configuration-deployment-and-backup)).
+  The server serves no route that returns a space's file or its tables.
+- **LIFE-75.** Beside the commands of LIFE-53, the command line has one
+  command for each message and each verb of the space instance that a
+  person or an agent uses: resolve, describe, read, follow, call, find an
+  outcome, create a space, list and change members, issue, withdraw, and
+  redeem an invitation, issue, list, and revoke a delegation, bind and
+  release a name, save with a condition and with `check`, list lineages
+  and instances, instantiate, bind, remove, and forget, branch, merge,
+  discard, undo, and recover. Each prints canonical addresses
+  ([ADDR-13](18-addresses.md#one-encoding)), has a form of output that a
+  program reads, and exits with a status that tells a committed outcome,
+  a refusal by class, an undisclosed outcome, and an unsettled event
+  apart.
 
 ## Failure modes this design rules out
 
@@ -402,6 +517,16 @@ and a case that shows it:
 | A raised integrity floor trusts old rows without checking them | The schema-change table, LIFE-24 | T-LIFE-2, T-LIFE-8 | A-054 |
 | A migration stalls live events | LIFE-8 | T-LIFE-3 | A-063, A-194 |
 | An undo restores integrity that belonged to an earlier value | LIFE-19 | T-LIFE-8 | A-190 |
+| Two editors read one source, and the second save silently replaces the first | LIFE-63, LIFE-64 | T-LIFE-16 | E-081 |
+| A condition by plan hash misses a concurrent change of a comment, and the first editor's text is lost | LIFE-63, LIFE-65 | T-LIFE-16 | E-081 |
+| A save sent again after a lost response installs twice, or is refused by its own condition | LIFE-66 | T-LIFE-17 | E-081 |
+| A check of an upgrade writes to the space, or makes the server compute values it then stores | LIFE-67 | T-LIFE-18 | E-042 |
+| An agent that may save a pattern also rewinds the space | LIFE-69, IDENT-15 | T-LIFE-19 | E-064 |
+| Instances made by a tool or an agent cannot be listed or removed | LIFE-68, LIFE-69 | T-LIFE-19 | E-083 |
+| A saved pattern with no instance has a bundle nobody may read | LIFE-72 | T-LIFE-20 | E-084 |
+| A tool writes a value directly, outside any handler, or reports success before the write committed | LIFE-73 | T-LIFE-21 | E-031, E-093 |
+| The inspector fetches a space's file from a route that checks a list and not the space's members | LIFE-74 | T-LIFE-21 | E-094 |
+| A restore of one pattern's earlier version, or a view of the space at an earlier step, has no protocol and is done by a tool reading the store | LIFE-68 to LIFE-70 | T-LIFE-22 | E-082 |
 
 ## Tests
 
@@ -503,6 +628,47 @@ and a case that shows it:
   no, today's runtime serves again with its databases unchanged. Until the
   owner says yes, this engine accepts no client. The core's build exports
   no call that writes rows other than through an event.
+- **T-LIFE-16. A conditional save.** Two editors fetch a bundle at one
+  revision. The first saves with its condition and commits. The second
+  saves with the same condition and is refused with class `guard`, the
+  space is unchanged, and an owner is told the present revision. This
+  holds where the first save changed a handler and where it changed only
+  a comment, in which case the plan hashes are equal. The two saves in
+  one batch commit one, in either order. A save with a claim that
+  matches and a condition that does not is refused by the condition. A
+  save with a condition that matches and a claim that does not admits no
+  event. A condition of "no plan" is refused where the lineage exists.
+- **T-LIFE-17. A save sent again.** The connection is cut after the
+  installing event is durable. The same `save` on a new session returns
+  the recorded `saved`, the revision was raised once, and the compiler
+  ran once, counted by the compile pool.
+- **T-LIFE-18. A check.** A `save` with `check` returns the diagnostics
+  and the changes of an upgrade, of a refused upgrade, and of a comment
+  change. The space's positions, event table, rows, plans, and bundles
+  are equal before and after. A check from a `writer` is refused as a
+  save is.
+- **T-LIFE-19. Instances and who may act.** A `writer` instantiates a
+  saved lineage, binds an input, and removes the instance. A second
+  `writer` is refused `bind` and `remove` on it, and an owner is not. A
+  second root is refused. `forget` is refused while an instance exists
+  and commits after. A session that acts for an owner with the `owner`
+  role in scope saves, instantiates, and branches, and is refused
+  `recover`. `recover` without evidence is refused.
+- **T-LIFE-20. A lineage with no instance.** After a save and before any
+  instance, `lineages` lists the lineage, an owner's `source` returns
+  the bundle, and a `writer`'s `source` gets the uniform refusal.
+- **T-LIFE-21. No other write.** Every message kind is sent with an
+  address of a field and a value: none changes the field. The mount
+  returns from a write only after the outcome, and returns an error for
+  a refused event, checked by a handler that refuses on a marked input.
+  Every route of the server is requested with a space's identifier by an
+  owner: none returns the space's file.
+- **T-LIFE-22. Branches and history.** An owner reads `history`, makes a
+  branch at an earlier position, and subscribes on it: the rows are those
+  of that position. An event on the branch changes the branch, sends no
+  effect, and leaves the main line's positions unchanged. A `save` that
+  names the branch reports the upgrade's changes and installs nothing on
+  the main line. A `reader` is refused `history` and `branches`.
 
 ## Interfaces to other modules
 
@@ -519,17 +685,27 @@ and a case that shows it:
   protocol the transition tool writes through.
 - [Across spaces and servers](12-across-spaces-and-servers.md) checks
   contracts when either side of a binding is upgraded.
+- [Addresses](18-addresses.md) is the form of every address a tool
+  accepts or prints (LIFE-52).
+- [Invocation and outcomes](20-invocation-and-outcomes.md) gives the
+  verbs of LIFE-69 and a `save` their outcomes and retries.
+- [Spaces and membership](21-spaces-and-membership.md) defines the space
+  instance and the `owner` role that LIFE-59 names.
+- [Identity and delegation](22-identity-and-delegation.md) says what a
+  session that acts for an owner may do here.
 
 ## Rulings needed
 
 Every row is also in
-[the tables of module 08](08-labels-and-policy.md#rulings-needed), and both
-are parked until the milestone on lifecycle.
+[the tables of module 08](08-labels-and-policy.md#rulings-needed). The
+first two are parked until the milestone on lifecycle.
 
 | Item | Why it needs a ruling |
 | --- | --- |
 | Undo, recovery, and merge as fresh writes | That a restored value is a new write under the join of its old label and the location's declared label is an inference from §8.12 |
 | Declared-policy changes that are local to a branch | A rehearsal tests a tightened policy without changing the main line, while revocations stay global |
+| An owner reads the bundle of a lineage with no instance | LIFE-72 adds the owner to those who may read a plan's source |
+| An owner reads the times of a space's positions | The `history` view of LIFE-68 shows when the space changed, which says when others acted |
 
 ## Open questions
 
@@ -552,10 +728,16 @@ are parked until the milestone on lifecycle.
   and is a product decision.
 - **State of a removed site.** LIFE-11 keeps it for the retention period.
   Whether a later plan may claim it is not decided.
-- **An address for a row and a field.** LIFE-52 needs a form the reference
-  parser accepts, and the parser's grammar is defined for today's cells.
-- **The file-system mount's layout** over relations and rows is not
-  designed.
+- **The file-system mount's layout.** [Surfaces](24-surfaces.md#the-file-system-mount)
+  gives a layout over names, exports, and rows. Whether a view's rows
+  are files or one file is decided when the mount is built.
+- **A write for development.** LIFE-73 gives a tool no way to set a
+  field that no verb writes. A developer who wants one exports a verb,
+  or works on a branch. Whether a space may be put in a mode that admits
+  such writes is the owner's to decide.
+- **Publishing a pattern.** A bundle is fetched from one space and saved
+  to another by a tool. A place where patterns are published and found,
+  and how it relates to successor versions, is not designed.
 - **The size of the rewrite.** How much of each chosen pattern changes is
   not known until the census runs. Every rewritten pattern needs the tests
   of its original as its acceptance, and a pattern without tests needs them
