@@ -419,10 +419,10 @@ function poll(): Scenario {
 /** Exercises the owner's private panels while a visitor stays connected. */
 function home(): Scenario {
   const { steps, after } = script();
-  const spaces = [{ did: "workspace", name: "Office" }, {
-    did: "second",
-    name: "School",
-  }];
+  const spaces = [
+    { did: "workspace", name: "Office", membershipId: "", role: "" },
+    { did: "second", name: "School", membershipId: "", role: "" },
+  ];
   const shared = ["Studio", "Class", "Team", "Old", "Future", "Book club"].map((
     title,
     i,
@@ -552,6 +552,9 @@ function home(): Scenario {
       profiles: [],
       journal: [],
       runs: [],
+      protocolRuns: [],
+      choices: [],
+      offers: [],
       spaces: collection(spaces),
       shared,
       refusals,
