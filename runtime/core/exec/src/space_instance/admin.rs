@@ -25,7 +25,12 @@ use commonfabric_core_store::{
     history::{self, Branch, BranchEvent, MergeReport, RecoveryReport, UndoReport},
     instances::{Binding, Instance, Labeled, Source, mint_instance},
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
-    schema::{RelationKey, Value, key::Kind, outcome::ReasonClass, packed::Layout},
+    schema::{
+        RelationKey, Value,
+        key::Kind,
+        outcome::{Disposition, ReasonClass},
+        packed::Layout,
+    },
     sequencer::{
         BatchLimits, BatchOptions, EventOverlay, OverlayView, QueuedEvent, RowId, Sequencer,
     },
@@ -197,6 +202,25 @@ pub(super) struct Administration {
     removed: HashSet<Id>,
     root_made: bool,
     branches: BTreeMap<u64, PrincipalId>,
+    replaying: Option<ReplayStep>,
+    progress: BTreeMap<u64, Vec<(u64, EventOutcome)>>,
+    // The directory publishes its pending receipt before admitting another
+    // merge, so only the latest completion needs an in-memory projection.
+    last_merge: Option<CompletedMerge>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ReplayStep {
+    branch: u64,
+    ingress: u64,
+    batch: u64,
+}
+
+struct CompletedMerge {
+    actor: PrincipalId,
+    key: Hash,
+    position: u64,
+    outcomes: Vec<(u64, EventOutcome)>,
 }
 
 #[derive(Clone, Copy)]
@@ -224,6 +248,9 @@ pub(super) enum Entry {
     Finish(bool),
     Fork(u64, PrincipalId, u64),
     Discard(u64),
+    Replay(ReplayStep),
+    Verdict(Vec<u8>),
+    Merged(u64, PrincipalId, Hash, u64),
 }
 
 impl Entry {
@@ -243,6 +270,23 @@ impl Entry {
             Self::Discard(id) => {
                 data.push(4);
                 data.extend(id.to_le_bytes());
+            }
+            Self::Replay(step) => {
+                data.push(6);
+                data.extend(step.branch.to_le_bytes());
+                data.extend(step.ingress.to_le_bytes());
+                data.extend(step.batch.to_le_bytes());
+            }
+            Self::Verdict(ref bytes) => {
+                data.push(7);
+                data.extend(bytes);
+            }
+            Self::Merged(id, actor, key, position) => {
+                data.push(8);
+                data.extend(id.to_le_bytes());
+                data.extend(actor.0);
+                data.extend(key);
+                data.extend(position.to_le_bytes());
             }
             Self::Prepare(p) => {
                 data.push(5);
@@ -316,6 +360,18 @@ impl Entry {
             2 => Self::Finish(true),
             3 => Self::Fork(number(data)?, PrincipalId(take(data)?), number(data)?),
             4 => Self::Discard(number(data)?),
+            6 => Self::Replay(ReplayStep {
+                branch: number(data)?,
+                ingress: number(data)?,
+                batch: number(data)?,
+            }),
+            7 => Self::Verdict(std::mem::take(data).to_vec()),
+            8 => Self::Merged(
+                number(data)?,
+                PrincipalId(take(data)?),
+                take(data)?,
+                number(data)?,
+            ),
             5 => Self::Prepare(Pending {
                 actor: PrincipalId(take(data)?),
                 batch: number(data)?,
@@ -463,8 +519,35 @@ impl SpaceInstance {
                     self.admin.branches.insert(id, actor);
                 }
             }
+            Entry::Replay(step) => {
+                if self.admin.replaying.replace(step).is_some() {
+                    return Err(INVALID);
+                }
+            }
+            Entry::Verdict(bytes) => {
+                let step = self.admin.replaying.take().ok_or(INVALID)?;
+                if !bytes.is_empty() && self.admin.branches.contains_key(&step.branch) {
+                    let outcome = EventOutcome::decode(&bytes)?;
+                    self.admin
+                        .progress
+                        .entry(step.branch)
+                        .or_default()
+                        .push((step.ingress, outcome));
+                }
+            }
+            Entry::Merged(id, actor, key, position) => {
+                if self.admin.branches.remove(&id).is_some() {
+                    self.admin.last_merge = Some(CompletedMerge {
+                        actor,
+                        key,
+                        position,
+                        outcomes: self.admin.progress.remove(&id).unwrap_or_default(),
+                    });
+                }
+            }
             Entry::Discard(id) => {
                 self.admin.branches.remove(&id);
+                self.admin.progress.remove(&id);
             }
         }
         Ok(())
@@ -489,6 +572,27 @@ impl SpaceInstance {
                     }))
                 })?;
             self.commit(Record::Admin(Entry::Finish(committed)))?;
+        }
+        // The exclusive writer admits at most one batch per replay step.
+        // Resolve the gap between that batch and its verdict before another
+        // writer can use the same position. A missing batch leaves the input
+        // available for re-admission with a live session.
+        if let Some(step) = self.admin.replaying {
+            let outcome = self.store.reader()?.read(|s| {
+                let head = s.image_positions()?;
+                if !self.admin.branches.contains_key(&step.branch) || head.batch < step.batch {
+                    return Ok(None);
+                }
+                if head.batch != step.batch {
+                    return Err(INVALID);
+                }
+                let batch = log::read_batch(s, head.generation, step.batch)?.ok_or(INVALID)?;
+                let [event] = batch.events.as_slice() else {
+                    return Err(INVALID);
+                };
+                Ok(Some(MergeVerdict::from(&event.outcome)))
+            })?;
+            self.record_verdict(outcome)?;
         }
         self.store.prepare_instances()?;
         // Adopt a store populated before its first administration turn.
@@ -1554,6 +1658,30 @@ impl SpaceInstance {
         session: Session,
         id: u64,
         now_ms: i64,
+        execute: impl FnMut(Replay<'_>) -> Result<EventOutcome>,
+    ) -> Result<MergeReport> {
+        self.merge_branch_event(session, id, now_ms, None, execute)
+    }
+
+    /// Returns the last discarded merge while its host index catches up.
+    pub fn merge_receipt(
+        &self,
+        actor: PrincipalId,
+        event: &[u8],
+    ) -> Option<(u64, &[(u64, EventOutcome)])> {
+        let merge = self.admin.last_merge.as_ref()?;
+        (merge.actor == actor && merge.key == content_hash(event))
+            .then_some((merge.position, &merge.outcomes))
+    }
+
+    /// Journals each public verdict and publishes the retry key in the
+    /// same frame that discards the branch.
+    pub fn merge_branch_event(
+        &mut self,
+        session: Session,
+        id: u64,
+        now_ms: i64,
+        operation: Option<(&[u8], u64)>,
         mut execute: impl FnMut(Replay<'_>) -> Result<EventOutcome>,
     ) -> Result<MergeReport> {
         let actor = session.principal;
@@ -1561,63 +1689,137 @@ impl SpaceInstance {
         let branch = self.open_branch(actor, id)?;
         let input = self.history_input(actor, now_ms)?;
         // M11.3 revalidates policy and selects the inputs. Release its store
-        // borrow before reentering save, which also needs the space journal.
+        // borrow before reentering save and remove through the space writer.
         let mut report = history::merge_branch(&mut self.store, &branch, input, |_, _| {
             Ok(EventOutcome::Accepted(vec![]))
         })?;
-        for (event, (_, outcome)) in branch.events().iter().zip(&mut report.outcomes) {
-            if !outcome.applied() {
-                continue;
-            }
-            let sender = PrincipalId(event.principal);
-            let role = self.role(sender);
-            if !role.is_some_and(Role::can_write)
-                || (event.target == REHEARSAL && role != Some(Role::Owner))
+        for (index, (event, (ingress, outcome))) in
+            branch.events().iter().zip(&mut report.outcomes).enumerate()
+        {
+            if let Some((prior, verdict)) = self.admin.progress.get(&id).and_then(|v| v.get(index))
             {
-                *outcome = EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy));
+                if prior != ingress {
+                    return Err(INVALID.into());
+                }
+                *outcome = verdict.clone();
                 continue;
             }
-            let replay = if event.target == REHEARSAL {
-                let [_, bundle, guard, key] = event.arguments.as_slice() else {
-                    return Err(INVALID.into());
+            self.commit(Record::Admin(Entry::Replay(ReplayStep {
+                branch: id,
+                ingress: *ingress,
+                batch: self.next_batch()?,
+            })))?;
+            if outcome.applied() {
+                *outcome = match self.replay_input(session, event, now_ms, &mut execute) {
+                    Ok(outcome) => outcome,
+                    Err(AdminError::Refused(class)) => {
+                        EventOutcome::Refused(RefusalReason::class(class))
+                    }
+                    Err(AdminError::Save(reason)) => {
+                        EventOutcome::Refused(RefusalReason::class(reason.class()))
+                    }
+                    Err(other) => {
+                        self.fenced = true;
+                        return Err(other);
+                    }
                 };
-                let condition = match guard.value.as_slice() {
-                    [] => SaveCondition::None,
-                    [0] => SaveCondition::Absent,
-                    bytes => SaveCondition::Revision(u64::from_le_bytes(
-                        bytes.try_into().map_err(|_| INVALID)?,
-                    )),
-                };
-                let request = SaveRequest {
-                    client_event_id: &key.value,
-                    condition,
-                    now_ms,
-                    expected_plan_hash: Some(PlanHash(event.plan_hash)),
-                    check: false,
-                    branch: None,
-                };
-                Replay::Save(Box::new(ReplaySave {
-                    space: self,
-                    actor: sender,
-                    request,
-                    bundle: SourceBundle::decode(&bundle.value).map_err(Error::from)?,
-                }))
-            } else {
-                Replay::Event(&mut self.store, event)
-            };
-            *outcome = match execute(replay) {
-                Ok(outcome) => outcome,
-                Err(AdminError::Refused(class)) => {
-                    EventOutcome::Refused(RefusalReason::class(class))
-                }
-                Err(AdminError::Save(reason)) => {
-                    EventOutcome::Refused(RefusalReason::class(reason.class()))
-                }
-                Err(other) => return Err(other),
-            };
+            }
+            self.record_verdict(Some(MergeVerdict::from(&*outcome)))?;
         }
-        self.discard_branch(session, id)?;
+        if let Some((event, position)) = operation {
+            self.commit(Record::Admin(Entry::Merged(
+                id,
+                actor,
+                content_hash(event),
+                position,
+            )))?;
+        } else {
+            self.discard_branch(session, id)?;
+        }
         Ok(report)
+    }
+
+    fn record_verdict(&mut self, verdict: Option<MergeVerdict>) -> binding::Result<()> {
+        let bytes = match verdict {
+            None => vec![],
+            Some(MergeVerdict::Committed) => EventOutcome::Accepted(vec![]).encode()?,
+            Some(MergeVerdict::Refused(class)) => {
+                EventOutcome::Refused(RefusalReason::class(class)).encode()?
+            }
+            Some(MergeVerdict::Undisclosed) => {
+                EventOutcome::Refused(RefusalReason::Undisclosed).encode()?
+            }
+        };
+        self.commit(Record::Admin(Entry::Verdict(bytes)))
+    }
+
+    fn replay_input(
+        &mut self,
+        session: Session,
+        event: &BranchEvent,
+        now_ms: i64,
+        execute: &mut impl FnMut(Replay<'_>) -> Result<EventOutcome>,
+    ) -> Result<EventOutcome> {
+        let sender = PrincipalId(event.principal);
+        let role = self.role(sender);
+        if !role.is_some_and(Role::can_write)
+            || (event.target == REHEARSAL && role != Some(Role::Owner))
+        {
+            return Err(ReasonClass::Policy.into());
+        }
+        if event.target == b"cf-space/remove" {
+            if sender != session.principal {
+                return Err(ReasonClass::Policy.into());
+            }
+            let [arg] = event.arguments.as_slice() else {
+                return Err(ReasonClass::Invalid.into());
+            };
+            let id = Id::from_bytes(
+                arg.value
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| ReasonClass::Invalid)?,
+            );
+            self.remove(session, id, now_ms)?;
+            return Ok(EventOutcome::Accepted(vec![]));
+        }
+        let replay = if event.target == REHEARSAL {
+            let [_, bundle, guard, key] = event.arguments.as_slice() else {
+                return Err(INVALID.into());
+            };
+            let condition = match guard.value.as_slice() {
+                [] => SaveCondition::None,
+                [0] => SaveCondition::Absent,
+                bytes => SaveCondition::Revision(u64::from_le_bytes(
+                    bytes.try_into().map_err(|_| INVALID)?,
+                )),
+            };
+            let request = SaveRequest {
+                client_event_id: &key.value,
+                condition,
+                now_ms,
+                expected_plan_hash: Some(PlanHash(event.plan_hash)),
+                check: false,
+                branch: None,
+            };
+            Replay::Save(Box::new(ReplaySave {
+                space: self,
+                actor: sender,
+                request,
+                bundle: SourceBundle::decode(&bundle.value).map_err(Error::from)?,
+            }))
+        } else {
+            if matches!(event.outcome, EventOutcome::Invocation { .. })
+                && !event
+                    .target
+                    .first_chunk::<32>()
+                    .is_some_and(|id| self.live_instance(Id::from_bytes(*id)))
+            {
+                return Err(ReasonClass::NotFound.into());
+            }
+            Replay::Event(&mut self.store, event)
+        };
+        execute(replay)
     }
 
     pub fn discard_branch(&mut self, session: Session, id: u64) -> Result<()> {
@@ -1712,6 +1914,31 @@ pub fn recovery_digest(target: u64) -> Hash {
     arguments.extend(8u32.to_le_bytes());
     arguments.extend(target.to_le_bytes());
     content_hash(&arguments)
+}
+
+/// The public part of a merge outcome. Handler results and the private
+/// commit bit of an undisclosed invocation stay in the store.
+pub enum MergeVerdict {
+    Committed,
+    Refused(ReasonClass),
+    Undisclosed,
+}
+
+impl From<&EventOutcome> for MergeVerdict {
+    fn from(outcome: &EventOutcome) -> Self {
+        let disposition = match outcome {
+            EventOutcome::Accepted(_) => return Self::Committed,
+            EventOutcome::Refused(reason) => &reason.clone().disposition(),
+            EventOutcome::Invocation { receipt, .. } => &receipt.disposition,
+        };
+        match disposition {
+            Disposition::Committed { .. } => Self::Committed,
+            Disposition::Refused { reason } => Self::Refused(reason.class()),
+            Disposition::Fault => Self::Refused(ReasonClass::Handler),
+            Disposition::PlanChanged => Self::Refused(ReasonClass::Guard),
+            Disposition::Undisclosed => Self::Undisclosed,
+        }
+    }
 }
 
 /// The host re-admits the original input. Overlay rows and effects stay private.

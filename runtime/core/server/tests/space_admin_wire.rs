@@ -1053,6 +1053,312 @@ async fn bound_owner_receives_offline_delivery_and_rebind_survives_restart() {
 }
 
 #[tokio::test]
+async fn merge_reports_a_removal_already_committed_on_main_and_continues() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let (lock, _) = install(&mut owner, target).await;
+    let plan =
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let create = instantiate(target, &plan, Default::default());
+    let Value::Bytes(instance) = result(&invoke(&mut owner, create).await).clone() else {
+        panic!()
+    };
+    let fork = event(
+        target,
+        3,
+        SpaceVerbId::Branch,
+        one(2u64.to_le_bytes()),
+        None,
+    );
+    let Value::Bytes(bytes) = result(&invoke(&mut owner, fork).await).clone() else {
+        panic!()
+    };
+    let branch = u64::from_le_bytes(bytes.as_slice().try_into().unwrap());
+    let remove = event(target, 4, SpaceVerbId::Remove, one(instance), None);
+    let scoped = ClientMessage::Event(remove.clone())
+        .encode_scoped(Some(branch))
+        .unwrap();
+    let reply = exchange(&mut owner, scoped).await;
+    assert_eq!(
+        result(&FrameMessage::decode_batch(&reply).unwrap().0),
+        &Value::Unit
+    );
+    let mut edit = options(5, Condition::ExpectedRevision(1));
+    edit.branch = Some(branch);
+    let (_, reply) = save(&mut owner, target, SOURCE, Some(lock), edit).await;
+    assert_eq!(reply.revision, Some(2));
+    assert_eq!(result(&invoke(&mut owner, remove).await), &Value::Unit);
+    let merge = event(target, 6, SpaceVerbId::Merge, one(bytes), None);
+    let data = dir
+        .path()
+        .join("directory/data")
+        .join(hex::encode(target.0));
+    let cursor = data.join("cursor");
+    let before = fs::read(&cursor).unwrap();
+    let merged = invoke(&mut owner, merge.clone()).await;
+    assert_merge(result(&merged), &[Some(ReasonClass::NotFound), None]);
+    server.stop().await;
+
+    // Keep the save batch and the preceding refusal. Withhold the save
+    // finish, its verdict, the discard, and the directory publication.
+    truncate_frames(&data.join("space.sqlite.space"), 3);
+    let digest = content_hash(&[id(1), merge.outcome_target().unwrap(), [6; 32]].concat());
+    fs::remove_file(data.join(format!("receipt-{}", hex::encode(digest)))).unwrap();
+    fs::write(cursor, before).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    assert_eq!(invoke(&mut owner, merge).await.replies, merged.replies);
+    server.stop().await;
+    let store = commonfabric_core_store::binding::Store::open(data.join("space.sqlite")).unwrap();
+    let space = core::SpaceInstance::open(store, true).unwrap();
+    assert_eq!(space.history(PrincipalId(id(1))).unwrap().len(), 4);
+}
+
+// Model a stop at a frame boundary without changing the SQLite batch.
+fn truncate_frames(journal: &Path, count: usize) {
+    let bytes = fs::read(journal).unwrap();
+    let mut frames = vec![];
+    let mut offset = 0;
+    while offset < bytes.len() {
+        frames.push(offset);
+        let len = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        offset += 8 + len as usize + 32;
+    }
+    assert_eq!(offset, bytes.len());
+    fs::write(journal, &bytes[..frames[frames.len() - count]]).unwrap();
+}
+
+#[tokio::test]
+async fn mixed_merge_recovers_ordered_receipt_after_discard() {
+    mixed_merge(false).await;
+}
+
+#[tokio::test]
+async fn mixed_merge_resumes_after_removal_and_application_batches() {
+    mixed_merge(true).await;
+}
+
+async fn mixed_merge(interrupt_replay: bool) {
+    use commonfabric_core_store::{binding::Store, history::Branch, log::read_batch};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let (saved, _) = save(
+        &mut owner,
+        target,
+        INBOX,
+        None,
+        options(1, Condition::First),
+    )
+    .await;
+    let SaveResult::Accepted { lock, .. } = saved else {
+        panic!("{saved:?}")
+    };
+    let plan =
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let inbox = Inbox::bind(&mut owner, target, &plan).await;
+    let mut spare = instantiate(target, &plan, [(inbox.input, principal(1))].into());
+    spare.client_event_id = vec![3; 32];
+    let Value::Bytes(removed) = result(&invoke(&mut owner, spare).await).clone() else {
+        panic!()
+    };
+    let fork = event(
+        target,
+        4,
+        SpaceVerbId::Branch,
+        one(3u64.to_le_bytes()),
+        None,
+    );
+    let frame = invoke(&mut owner, fork).await;
+    let Value::Bytes(bytes) = result(&frame) else {
+        panic!()
+    };
+    let branch = u64::from_le_bytes(bytes.as_slice().try_into().unwrap());
+    let scoped = |m| ClientMessage::Event(m).encode_scoped(Some(branch)).unwrap();
+    let remove = event(target, 5, SpaceVerbId::Remove, one(removed.clone()), None);
+    let reply = exchange(&mut owner, scoped(remove)).await;
+    assert_eq!(
+        result(&FrameMessage::decode_batch(&reply).unwrap().0),
+        &Value::Unit
+    );
+    let mut edit = options(6, Condition::ExpectedRevision(1));
+    edit.branch = Some(branch);
+    let (_, reply) = save(&mut owner, target, INBOX, Some(lock), edit).await;
+    assert_eq!(reply.revision, Some(2));
+    for m in [inbox.call(7, "deliver"), inbox.call(8, "record")] {
+        let reply = exchange(&mut owner, scoped(m)).await;
+        assert_eq!(
+            result(&FrameMessage::decode_batch(&reply).unwrap().0),
+            &Value::Unit
+        );
+    }
+    // The second application event now fails its handler check on main.
+    assert_eq!(
+        result(&invoke(&mut owner, inbox.rebind(target, 9, principal(3))).await),
+        &Value::Unit
+    );
+    let merge = event(
+        target,
+        10,
+        SpaceVerbId::Merge,
+        one(branch.to_le_bytes()),
+        None,
+    );
+    let site = merge.outcome_target().unwrap();
+    let data = dir
+        .path()
+        .join("directory/data")
+        .join(hex::encode(target.0));
+    let actor = PrincipalId(id(1));
+    let database = data.join("space.sqlite");
+    let server = if interrupt_replay {
+        server.stop().await;
+        let mut space = core::SpaceInstance::open(Store::open(&database).unwrap(), true).unwrap();
+        let session = core::Session {
+            principal: actor,
+            session_signing_key: [0; 32],
+            acts_for: false,
+        };
+        let stopped = space.merge_branch(session, branch, now() as i64, |input| {
+            assert!(matches!(input, core::Replay::Save(_)));
+            Err(commonfabric_core_store::binding::Error::CommitOutcomeIndeterminate.into())
+        });
+        assert!(matches!(stopped, Err(core::AdminError::Store(_))));
+        drop(space);
+        // Stop just after SQLite commits the removal. Omit its finish,
+        // its replay verdict, and the next step's prepare.
+        truncate_frames(&data.join("space.sqlite.space"), 3);
+        Server::start(dir.path(), 99).await
+    } else {
+        server
+    };
+    let digest = content_hash(&[id(1), site, [10; 32]].concat());
+    let record = data.join(format!("receipt-{}", hex::encode(digest)));
+    let proof = record.with_extension("provenance");
+    let start = now();
+    let link = Delegation::issue(
+        &key(1),
+        key(2).did().clone(),
+        Kind::ActsFor,
+        Scope::ALL,
+        start,
+        Some(start + 55000),
+    )
+    .unwrap();
+    let (mut device, control) = server.open(2, vec![link.encode().unwrap()]).await;
+    assert!(matches!(control, Control::Welcome { .. }));
+    // Fail the first rename between durable discard and receipt indexing.
+    fs::create_dir(&proof).unwrap();
+    let reply = exchange(
+        &mut device,
+        ClientMessage::Event(merge.clone()).encode().unwrap(),
+    )
+    .await;
+    assert!(
+        matches!(
+            Control::decode(&reply),
+            Some(Control::Closing {
+                reason: commonfabric_core_abi::session::Closing::Restart,
+                ..
+            })
+        ),
+        "{:?}",
+        FrameMessage::decode_batch(&reply)
+    );
+    server.stop().await;
+    assert!(!record.exists());
+    fs::remove_dir(&proof).unwrap();
+
+    let ingresses = {
+        let store = Store::open(&database).unwrap();
+        let log = Branch::open(&store, actor, branch).unwrap();
+        let ingresses = log.events().iter().map(|e| e.ingress).collect::<Vec<_>>();
+        let mut reader = store.reader().unwrap();
+        reader
+            .read(|s| {
+                let head = s.image_positions()?;
+                assert_eq!(head.batch, 8);
+                let batch = |n| read_batch(s, head.generation, n).unwrap().unwrap();
+                let removal = batch(5);
+                let [event] = removal.events.as_slice() else {
+                    panic!()
+                };
+                assert_eq!(event.target, b"CF/admin/1");
+                assert!(event.evidence.as_ref().unwrap().ends_with(&removed));
+                assert!(event.outcome.applied());
+                assert!(batch(6).is_source_install());
+                for (n, name, applied) in [(7, "deliver", true), (8, "record", false)] {
+                    let application = batch(n);
+                    let [event] = application.events.as_slice() else {
+                        panic!()
+                    };
+                    assert_eq!(&event.target[..32], &inbox.app.1);
+                    assert_eq!(event.target[32..], inbox.export(name).to_le_bytes());
+                    assert_eq!(event.outcome.applied(), applied);
+                }
+                Ok(())
+            })
+            .unwrap();
+        let space = core::SpaceInstance::open(store, true).unwrap();
+        assert!(space.branches(actor).unwrap().is_empty());
+        assert_eq!(space.instances(actor).unwrap().len(), 1);
+        ingresses
+    };
+    if interrupt_replay {
+        // Keep the store commit and the journal through the last step's
+        // prepare. Its verdict and the discard have not reached disk yet.
+        truncate_frames(&data.join("space.sqlite.space"), 2);
+    }
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let query = OutcomeQuery {
+        request_id: 11,
+        space_id: target.0,
+        target: site,
+        client_event_id: [10; 32],
+    };
+    let answer = exchange(&mut owner, query.encode().unwrap()).await;
+    let state = Settled::decode(&answer).unwrap().state;
+    let retry = invoke(&mut owner, merge.clone()).await;
+    if interrupt_replay {
+        assert!(matches!(state, SettledState::NotRecorded { .. }));
+    } else {
+        let SettledState::Found(receipt) = state else {
+            panic!()
+        };
+        assert!(proof.is_file());
+        assert_eq!(retry.replies[0].kind, Outcome::Receipt(Box::new(receipt)));
+    }
+    assert_merge(
+        result(&retry),
+        &[None, None, None, Some(ReasonClass::Handler)],
+    );
+    let Value::Array(entries) = result(&retry) else {
+        panic!()
+    };
+    for (entry, ingress) in entries.iter().zip(ingresses) {
+        let Some(Value::Record(fields)) = entry else {
+            panic!()
+        };
+        assert_eq!(fields[&1], Value::Bytes(ingress.to_le_bytes().to_vec()));
+    }
+    assert_eq!(invoke(&mut owner, merge).await.replies, retry.replies);
+    assert_eq!(ids(&rows(&mut owner, target, 9, None).await), [inbox.app.1]);
+    assert_eq!(
+        result(&invoke(&mut owner, inbox.rebind(target, 12, principal(1))).await),
+        &Value::Unit
+    );
+    inbox.assert_items(&mut owner, None, &["delivered"]).await;
+    server.stop().await;
+    let space = core::SpaceInstance::open(Store::open(database).unwrap(), true).unwrap();
+    assert_eq!(space.history(actor).unwrap().len(), 9);
+    assert_eq!(space.lineages(actor).unwrap()[0].revision, 2);
+    assert!(space.branches(actor).unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn branch_application_replays_in_order_against_the_current_owner() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;

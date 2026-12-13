@@ -50,6 +50,10 @@ pub(super) fn name(key: Retry) -> String {
     )
 }
 
+fn keyed_admin(handler: u32) -> bool {
+    handler == SpaceVerbId::Instantiate as u32 || handler == SpaceVerbId::Merge as u32
+}
+
 fn save(path: &Path, position: u64, pending: Option<Pending>) -> HostResult<()> {
     replace(
         &path.join("cursor"),
@@ -102,10 +106,11 @@ impl Live {
         let Some(p) = cursor.pending else {
             return Ok(());
         };
-        if p.handler == SpaceVerbId::Instantiate as u32 {
-            // A reservation or an uncommitted prepare can grow the journal too.
-            // Only the executor's resolved creation proves the instance survived.
-            if let Some(receipt) = self.creation(PrincipalId(p.principal), &p.event) {
+        if keyed_admin(p.handler) {
+            // Reservations and partial replay can grow the journal too.
+            // Only a resolved creation or a completed merge settles the call.
+            if let Some(receipt) = self.admin_receipt(p.handler, PrincipalId(p.principal), &p.event)
+            {
                 self.advance(&receipt);
                 let key = Retry::new(p.principal, p.target, &p.event);
                 if let Some(record) = p.provenance {
@@ -157,17 +162,29 @@ impl Live {
             .invoke(&ReviewCrypto, session, &p.event, verb, None, 0)?)
     }
 
-    fn creation(&self, actor: PrincipalId, event: &[u8]) -> Option<call::Outcome> {
-        let (created, space) = self.core.creation_receipt(actor, event)?;
+    fn admin_receipt(
+        &self,
+        handler: u32,
+        actor: PrincipalId,
+        event: &[u8],
+    ) -> Option<call::Outcome> {
+        let (space, result) = if handler == SpaceVerbId::Merge as u32 {
+            let (space, outcomes) = self.core.merge_receipt(actor, event)?;
+            (space, super::admin::merge_value(outcomes))
+        } else {
+            let (created, space) = self.core.creation_receipt(actor, event)?;
+            (
+                space,
+                call::Value::Bytes(created.instance_id.as_bytes().to_vec()),
+            )
+        };
         Some(call::Outcome {
             event: Some(event.to_vec()),
             request: None,
             generation: self.generation,
             disposition: Disposition::Committed {
                 positions: call::Positions { space, user: None },
-                result: call::Shown::Value(call::Value::Bytes(
-                    created.instance_id.as_bytes().to_vec(),
-                )),
+                result: call::Shown::Value(result),
                 minted: vec![],
             },
         })
@@ -207,12 +224,14 @@ impl Live {
                 receipt.event = Some(m.client_event_id.clone());
                 return Ok(Outcome::Receipt(Box::new(receipt)));
             }
-            if branch.is_none() && m.handler == SpaceVerbId::Instantiate as u32 {
-                if let Some(receipt) = self.creation(session.principal, &m.client_event_id) {
+            if branch.is_none() && keyed_admin(m.handler) {
+                if let Some(receipt) =
+                    self.admin_receipt(m.handler, session.principal, &m.client_event_id)
+                {
                     index(path, key, &receipt)?;
                     return Ok(Outcome::Receipt(Box::new(receipt)));
                 }
-                // Retain only the lookup key. Bindings stay in the instance store.
+                // Retain only the lookup key and public provenance.
                 save(
                     path,
                     self.position,
