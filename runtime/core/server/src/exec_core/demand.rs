@@ -9,8 +9,8 @@ pub(super) struct Demand {
     pub mounted: BTreeSet<ViewId>,
     pub children: BTreeSet<PlanHash>,
     // Dynamic providers in the last successfully released projection.
-    pub applied: BTreeSet<PlanHash>,
-    pub member_views: BTreeMap<InterfaceId, BTreeSet<ViewId>>,
+    pub applied: BTreeMap<Id, PlanHash>,
+    pub member_interfaces: BTreeSet<InterfaceId>,
     pub slots: BTreeSet<views::Slot>,
     pub session_editors: BTreeMap<ViewId, BTreeMap<FieldId, FieldUse>>,
     pub text_properties: BTreeMap<ViewId, BTreeMap<FieldId, SinkClass>>,
@@ -34,7 +34,7 @@ impl Demand {
         let relations: BTreeSet<_> = policy.inputs.values().map(|f| f.relation).collect();
         let mut slots = BTreeSet::from([(subscription.view, 0)]);
         let mut mounted = BTreeSet::from([subscription.view]);
-        let mut member_views = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut member_interfaces = BTreeSet::new();
         let mut session_editors = BTreeMap::<ViewId, BTreeMap<FieldId, FieldUse>>::new();
         let mut text_properties = BTreeMap::<ViewId, BTreeMap<FieldId, SinkClass>>::new();
         let verified = assets
@@ -114,10 +114,8 @@ impl Demand {
                             }
                         }
                     }
-                    TemplateNode::MemberView {
-                        interface, view, ..
-                    } => {
-                        member_views.entry(*interface).or_default().insert(*view);
+                    TemplateNode::MemberView { interface, .. } => {
+                        member_interfaces.insert(*interface);
                     }
                     TemplateNode::Text { .. } | TemplateNode::Hole { .. } => {}
                 }
@@ -183,8 +181,8 @@ impl Demand {
         slots.retain(|(id, _)| remote.contains(id));
         Ok(Self {
             children: children_plans,
-            applied: BTreeSet::new(),
-            member_views,
+            applied: BTreeMap::new(),
+            member_interfaces,
             slots,
             mounted,
             targets,

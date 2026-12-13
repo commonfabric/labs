@@ -43,7 +43,7 @@ pub(super) fn promote(
     promote_with(image, store, plan, relations, None).map(|_| ())
 }
 
-type Output = (views::Image, BTreeSet<PlanHash>);
+pub(super) type Output = (views::Image, BTreeMap<Id, PlanHash>);
 
 pub(super) struct Hydration<'a, 'plan> {
     pub worlds: &'a mut Worlds,

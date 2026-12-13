@@ -67,7 +67,8 @@ pub(crate) fn sink_at(
             labels.public()
         }
         SinkClass::Style
-            if *datum.value == Value::Undefined || string.as_deref().is_some_and(safe_style) =>
+            if *datum.value == Value::Undefined
+                || string.as_deref().is_some_and(super::css::safe_style) =>
         {
             return Ok(true);
         }
@@ -163,63 +164,4 @@ fn safe_url(text: &str) -> bool {
         !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     }) && (host.parse::<std::net::Ipv4Addr>().is_ok()
         || host.ends_with(|c: char| c.is_ascii_alphabetic()))
-}
-
-fn safe_style(text: &str) -> bool {
-    let atom = |s: &str| {
-        !s.is_empty()
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b" #.,%+-".contains(&b))
-    };
-    text.split(';')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .all(|part| {
-            let Some((name, value)) = part.split_once(':') else {
-                return false;
-            };
-            matches!(
-                name.trim().to_ascii_lowercase().as_str(),
-                "align-items"
-                    | "background-color"
-                    | "border-color"
-                    | "border-radius"
-                    | "border-style"
-                    | "border-width"
-                    | "color"
-                    | "display"
-                    | "flex-direction"
-                    | "flex-grow"
-                    | "flex-shrink"
-                    | "font-size"
-                    | "font-style"
-                    | "font-weight"
-                    | "gap"
-                    | "height"
-                    | "justify-content"
-                    | "letter-spacing"
-                    | "line-height"
-                    | "margin"
-                    | "margin-bottom"
-                    | "margin-left"
-                    | "margin-right"
-                    | "margin-top"
-                    | "max-height"
-                    | "max-width"
-                    | "min-height"
-                    | "min-width"
-                    | "opacity"
-                    | "overflow"
-                    | "padding"
-                    | "padding-bottom"
-                    | "padding-left"
-                    | "padding-right"
-                    | "padding-top"
-                    | "text-align"
-                    | "text-decoration"
-                    | "visibility"
-                    | "white-space"
-                    | "width"
-            ) && atom(value.trim())
-        })
 }

@@ -230,6 +230,10 @@ pub(crate) fn execute(
         collections: Vec::new(),
         legacy_reasons,
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (Some(_), Some(counters)) = (handler, evaluator.allocations) {
+        (vm.ordinals, vm.occurrence_ordinal) = counters.0.take();
+    }
     let result = (|| {
         if let Some(id) = handler {
             vm.check_event(&vm.plan.handlers[&id], args.first())?;
@@ -267,6 +271,10 @@ pub(crate) fn execute(
             .filter(|(_, bound)| *bound == value.label && *bound == fuel_label)
             .map(|(source, _)| source)
     });
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (Some(_), Some(counters)) = (handler, evaluator.allocations) {
+        counters.0.set((vm.ordinals, vm.occurrence_ordinal));
+    }
     let run = Run {
         result,
         changes: vm.overlay.staged,

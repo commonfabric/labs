@@ -106,7 +106,7 @@ impl Read<'_> {
         verified: &commonfabric_core_exec::VerifiedPlan,
         demand: &mut Demand,
         worlds: &mut Worlds,
-    ) -> HostResult<(views::Image, BTreeSet<PlanHash>)> {
+    ) -> HostResult<world::Output> {
         if demand.remote.is_empty() {
             return Ok(Default::default());
         }
@@ -126,7 +126,7 @@ impl Read<'_> {
         verified: &commonfabric_core_exec::VerifiedPlan,
         demand: &mut Demand,
         projection: &mut world::Projection,
-    ) -> HostResult<(views::Image, BTreeSet<PlanHash>)> {
+    ) -> HostResult<world::Output> {
         if demand.position != self.policy.position {
             demand.cache.park();
             demand.position = self.policy.position;
@@ -165,7 +165,7 @@ impl Read<'_> {
                 .map(|id| (*id, views::Output::default()))
                 .collect::<views::Image>();
             let mut reader = self.store.reader()?;
-            let mut applied = BTreeSet::new();
+            let mut applied = BTreeMap::new();
             let mut view_id = request.view;
             let mut step = "provider";
             let walk = reader.read(|snapshot| {
@@ -328,7 +328,10 @@ impl Read<'_> {
                         .rows)
                 });
                 if walk.is_ok() {
-                    applied = provider.dependencies(&result);
+                    let Ok(bindings) = provider.dependencies(&result) else {
+                        return Ok(Err(Refusal::Refused));
+                    };
+                    applied = bindings;
                 }
                 Ok(walk)
             })?;

@@ -88,12 +88,19 @@ pub trait QueryBindings {
 /// Transactional audit sink for skipped row observations.
 pub type Audit<'a> = dyn Fn(&RowKey) -> Result<(), Refusal> + 'a;
 
+/// Shares allocation ordinals across handlers in one atomic ingress.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub struct EventAllocations(pub(crate) std::cell::Cell<(PlanTable<SiteId, u64>, u64)>);
+
 /// Snapshot inputs resolved by the authenticated execution host.
 pub struct Evaluator<'a> {
     pub(crate) plan: &'a VerifiedPlan<'a>,
     pub world: &'a World,
     pub session: &'a Session,
     pub identity: &'a SpaceIdentity,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub allocations: Option<&'a EventAllocations>,
     /// Optional measurements for trusted execution and replay.
     pub derivations: Option<&'a DerivationCounters>,
     pub audit: Option<&'a Audit<'a>>,
@@ -139,6 +146,8 @@ impl<'a> Evaluator<'a> {
             identity,
             bindings,
             policies: Some(&world.policies),
+            #[cfg(not(target_arch = "wasm32"))]
+            allocations: None,
             writer_authority,
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
             reader: None,

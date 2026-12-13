@@ -74,9 +74,11 @@ pub(super) async fn receive(socket: &mut Socket) -> ServerMessage {
 }
 
 pub(super) async fn authenticate(addr: SocketAddr, n: u8, signer: u8) -> Socket {
-    let mut request = format!("ws://{addr}/spaces/{}/ws", hex(&[n; 32]))
-        .into_client_request()
-        .unwrap();
+    authenticate_url(format!("ws://{addr}/spaces/{}/ws", hex(&[n; 32])), signer).await
+}
+
+async fn authenticate_url(url: String, signer: u8) -> Socket {
+    let mut request = url.into_client_request().unwrap();
     request
         .headers_mut()
         .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
@@ -108,7 +110,32 @@ pub(super) async fn connect_view(
     paint: bool,
     view: u32,
 ) -> (Socket, FirstMessage) {
-    let mut socket = authenticate(addr, n, signer).await;
+    subscribe(authenticate(addr, n, signer).await, n, hash, paint, view).await
+}
+
+#[allow(dead_code)]
+pub(super) async fn connect_root(
+    addr: SocketAddr,
+    hash: PlanHash,
+    signer: u8,
+) -> (Socket, FirstMessage) {
+    subscribe(
+        authenticate_url(format!("ws://{addr}/ws"), signer).await,
+        1,
+        hash,
+        false,
+        fixture::VIEW.0,
+    )
+    .await
+}
+
+async fn subscribe(
+    mut socket: Socket,
+    n: u8,
+    hash: PlanHash,
+    paint: bool,
+    view: u32,
+) -> (Socket, FirstMessage) {
     let request = ClientMessage::Subscribe(SubscribeMessage {
         sub_id: 1,
         request_id: 42,

@@ -88,6 +88,7 @@ pub(super) fn session_only(binding: &EventBinding, world: &World, plan: &Executa
         || !effects.removes.is_empty()
         || !effects.writes.is_empty()
         || !effects.writes_through_parameters.is_empty())
+        && effects.sends.is_empty()
         && !super::writes_to(effects, |id| !session(id))
         && effects.writes_through_parameters.keys().all(|param| {
             handler
