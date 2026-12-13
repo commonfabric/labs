@@ -412,9 +412,67 @@ and a case that shows it:
   writer of [ADDR-13](18-addresses.md#one-encoding).
 - **LIFE-53.** These commands exist: check a pattern against the language
   and report each rejected construct; run the census; save a pattern's
-  bundle to a space; fetch the bundle of a plan a space holds; rehearse
-  the transition on copies and print its report; rehearse a plan upgrade
-  and report its changes. Each is described in a live document.
+  bundle to a space; fetch the bundle of a plan a space holds; rehearse the
+  transition on copies and print its report; rehearse a plan upgrade and
+  report its changes; run a pattern's tests (LIFE-78 to LIFE-82). Each is
+  described in a live document.
+
+### Pattern tests
+
+- **LIFE-78.** A _pattern test_ is a TypeScript module whose name ends in
+  `.test.ts` or `.test.tsx`, kept beside the pattern it tests. It is an
+  ordinary program and not a pattern. The compiler compiles it into no
+  plan, no bundle holds it, and the limits of the pattern language do not
+  apply to it. It imports a pattern's modules for their types, so the name
+  of a verb, the type of its event, and the type of a view's rows are
+  checked when the test is type-checked.
+- **LIFE-79.** A pattern test is a client (LIFE-49) and reaches nothing
+  that a client does not. It makes principals, creates a space, saves the
+  pattern's bundle, makes instances, calls verbs, reads and follows
+  exported views and queries, and states what each outcome and each read
+  has to be. It reads a row only through an export and changes one only
+  through a verb (LIFE-73). The server has no message, route, or
+  configuration key that exists for a test. What a test has to observe,
+  the pattern exports. The functions a test calls are the row client's
+  ([CONN-1](17-connection-and-compatibility.md)), with one module beside
+  them that starts the deployment of LIFE-80 and makes principals. There
+  is no second client for tests.
+- **LIFE-80.** The command that runs pattern tests starts the server's
+  shipped binary ([VERIFY-23](14-verification.md)) on a directory that it
+  makes and removes, with the configuration a deployment has by default
+  and the settings the test file states. Each test has a space of its own.
+  Each principal a test names is a key the runner makes. It opens its
+  sessions by the handshake, is an owner only of a space it created, and
+  has any other role only through `grant` or a redeemed invitation. For a
+  reviewed verb, of the space instance or of a pattern, the runner signs
+  the evidence with the test principal's key. This is the one case in
+  which a client this repository ships produces evidence where no person
+  acted, and the runner does it only with a key it made and only toward
+  the server it started.
+- **LIFE-81.** One test file runs in two ways. In the _plain run_ each
+  session is a row client, and an act is an event the test sends. In the
+  _rendered run_ each session is the engine client in a browser, and an
+  act is made on the page. A test states an act once: the verb, its
+  event, and, for the rendered run, the controls a person would fill and
+  the control that sends the verb, each named by its role and its
+  accessible name. The plain run sends the event. The rendered run fills
+  and activates the controls, and fails where the event the page sent
+  differs from the event the test stated. A read of an exported view is
+  the same in both runs, and a test may also state what the page has to
+  show. A test that names no control has a plain run only. A counterpart
+  of LIFE-39 is a pattern test that has both runs.
+- **LIFE-82.** The command prints, for each test, whether it passed. For
+  a test that failed it prints the step, what the test stated, and what
+  the session was sent: the outcome with its class, or the rows. The
+  runner started the server and is that deployment's operator, so it
+  also prints what the operator's log holds for the failed test's events,
+  which is where the cause of a `fault` is
+  ([SERVER-37](11-server-host.md)). The command has a form of output that
+  a program reads. Its exit status tells a failed test from a test file
+  that did not type-check and from a server that did not start. A run
+  takes a seed and prints it. The seed decides the order of the tests in
+  a file and the keys of the principals, and two runs with one seed send
+  the same events in the same order.
 
 ### Administration
 
@@ -518,17 +576,19 @@ an outcome, a retry key, and a place in the batch log
   ([SERVER-46](11-server-host.md#configuration-deployment-and-backup)).
   The server serves no route that returns a space's file or its tables.
 - **LIFE-75.** Beside the commands of LIFE-53, the command line has one
-  command for each message and each verb of the space instance that a
-  person or an agent uses: resolve, describe, read, follow, call, find an
-  outcome, create a space, list and change members, issue, withdraw, and
-  redeem an invitation, issue, list, and revoke a delegation, bind and
-  release a name, save with a condition and with `check`, list lineages
-  and instances, instantiate, bind, remove, and forget, branch, merge,
-  discard, undo, and recover. Each prints canonical addresses
+  command for each message and each verb of the space instance that a person
+  or an agent uses: resolve, describe, read, follow, call, find an outcome,
+  create a space, list and change members, issue, withdraw, and redeem an
+  invitation, issue, list, and revoke a delegation, bind and release a name,
+  save with a condition and with `check`, list lineages and instances,
+  instantiate, bind, remove, and forget, branch, merge, discard, undo, and
+  recover. Each prints canonical addresses
   ([ADDR-13](18-addresses.md#one-encoding)), has a form of output that a
-  program reads, and exits with a status that tells a committed outcome,
-  a refusal by class, an undisclosed outcome, and an unsettled event
-  apart.
+  program reads, and exits with a status that tells a committed outcome, a
+  refusal by class, an undisclosed outcome, and an unsettled event apart.
+  `save` and its `check` take the path of a pattern's entry file and build
+  the bundle from the files that entry imports, and `check` prints each
+  diagnostic of the compile.
 
 ## Failure modes this design rules out
 
@@ -733,6 +793,19 @@ an outcome, a retry key, and a place in the batch log
   `grant` with evidence for each carried member, and the transition
   principal holds a role only in the space of LIFE-77's last sentence. A
   run of the tool with its input closed makes no grant.
+- **T-LIFE-24. Pattern tests.** A pattern with one verb a `writer` may call
+  and one reviewed verb has a test file with two principals. The plain run
+  passes: it creates a space, saves the bundle, makes an instance, grants
+  the second principal a role, calls both verbs, and reads a view. The
+  server it started is the shipped binary, each reviewed event carried
+  evidence the runner signed, and the directory is gone afterward. With the
+  pattern changed so that the second principal's call is refused, the run
+  fails and prints the step and the class of the refusal. With a handler
+  changed to fault, the run prints the cause from the operator's log. The
+  rendered run passes, and with the template changed so that the control
+  sends another value in the event, it fails and prints both events. A test
+  file with a verb's name misspelled fails the type check, and nothing runs.
+  Two runs with one seed send the same events in the same order.
 
 ## Interfaces to other modules
 
@@ -776,6 +849,12 @@ first two are parked until the milestone on lifecycle.
 - **The carry list and the list of rewritten patterns** are the owner's to
   choose, and neither is chosen. The transition tool and the rewrite are
   sized by them.
+- **Time in a pattern test.** A test cannot set the server's clock,
+  because no configuration key or message exists for a test (LIFE-79). A
+  pattern whose behavior depends on an expiry is tested with an expiry
+  short enough to wait for. Whether the runner may start the server with
+  a clock it controls is open. It would be a configuration key that a
+  deployment with real spaces refuses.
 - **Data written with no label.** LIFE-34 carries no document that has no
   label. A deployment whose data was written before labels existed
   carries nothing unless the data is labeled before the stop of LIFE-36,

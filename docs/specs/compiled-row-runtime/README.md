@@ -51,7 +51,7 @@ proposed and marked, and the owner rules on it after the build.
 | `base/identity`: principals, keys, signatures | Kept as the one identity library, for ML-DSA-65 principals alone. The core verifies with it from Rust, and delegations are specified in [22](22-identity-and-delegation.md). |
 | Language-model, blob, and connector services | Kept, and reached as connectors ([10](10-effects-and-agents.md)) |
 | `runtime/cli`, `runtime/fuse`, `runtime/state-inspector` | Kept as surfaces, and pointed at the new protocol ([13](13-lifecycle-and-migration.md), [17](17-connection-and-compatibility.md) to [20](20-invocation-and-outcomes.md)). [24](24-surfaces.md) lists what each needs. |
-| `runtime/cf-harness`: the agent harness | Kept as a surface: a client with its own principal that acts for a person ([10](10-effects-and-agents.md), [22](22-identity-and-delegation.md)) |
+| `runtime/cf-harness`: the agent harness | Kept as a surface: a client with its own key that acts for a person ([10](10-effects-and-agents.md), [22](22-identity-and-delegation.md)) |
 | Access-control lists, invitations, and the routes that serve them | Replaced by the member relation and the space instance ([21](21-spaces-and-membership.md), [23](23-sharing-and-invitations.md)) |
 
 ## Modules
@@ -155,12 +155,14 @@ open to review.
 | D24 | An address is one written form with one reader and one writer in each language. It designates and grants nothing. Its authority locates a space and is no part of any identity. No address of the runtime this replaces resolves. | Proposed |
 | D25 | A client finds things through what patterns export and through a space instance with a fixed interface. The server has no interface for queries a client composes, and no listing of spaces. | Proposed |
 | D26 | A space is created by a genesis its creator signs. Its members are a relation in the monotone plane, its owners are equal and at least one, "the owner" in every module means any of them, and it is administered by verbs of its space instance. No principal has a role by configuration. | Proposed |
-| D27 | A device represents its person, and its session acts as the person. An agent or a service acts for a principal as itself: its writes carry its own integrity, and its access is the issuer's, narrowed by the delegation. A profile acts as itself through its person. | Proposed |
+| D27 | A device represents its person, and its session acts as the person. An agent or a service acts for a principal under a delegation that narrows the issuer's access (D33). A profile acts as itself through its person. | Proposed |
 | D28 | The engine's primitives for sharing are a role, a grant, a delegation, an invitation, and a role that sends without reading. Offers, inboxes, rosters, lists of spaces, and meeting rooms are protocols of products, and the engine names no product. | Proposed |
 | D29 | A save may carry a condition on the revision of the lineage it changes, tested at commit. It is separate from the claim about the compiled plan's hash. | Proposed |
 | D30 | Every principal and every space is the identifier of an ML-DSA-65 key. The engine accepts no identifier, signature, or binding of an Ed25519 key. | Ruled |
 | D31 | The transition carries a principal as the identifier of its bound ML-DSA-65 key and gives a carried profile a new key. It makes carried spaces as an ordinary client, and a home space is created by its person. | Proposed |
 | D32 | A pattern declares that a verb admits senders by wrapping its handler's event type in `AdmitsSender`. The compiler writes the requirement into the plan's interface, and the server reserves no name among a pattern's exports. | Ruled |
+| D33 | A session that acts for a principal runs its events as that principal, with that principal's integrity, and records the delegate with each event. An agent as the acting principal of its own events is a later step. | Ruled |
+| D34 | A pattern test is a client. The test command starts the shipped server, runs a test file through the row client with principals it makes, and runs it again through the rendered controls. The server has nothing that exists for a test. | Proposed |
 
 ## Conventions
 

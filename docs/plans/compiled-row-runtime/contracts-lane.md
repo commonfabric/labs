@@ -71,7 +71,8 @@ same time.
 | C.16 The agent harness | M9, C.6, C.7, C.9 | `runtime/cf-harness/` |
 | C.17 The home pattern and the shipped protocols | M7, C.10 | The patterns that list a person's spaces and offers |
 | C.18 The conformance kit | C.2 to C.11 | A scripted run for clients outside this repository |
-| C.19 The deployed path | C.2 to C.18 | The server's one form, each surface's shipped entry point, and the removal of what only tests reach |
+| C.19 The deployed path | C.2 to C.18, C.20 | The server's one form, each surface's shipped entry point, and the removal of what only tests reach |
+| C.20 Pattern tests | C.8, C.11, C.12, and C.15 for the rendered run | The module that starts a test's deployment, and the command that runs test files |
 
 ### C.0 What the other packages are built on
 
@@ -398,6 +399,25 @@ same time.
   that only tests call, no configuration key outside the list in the
   specification, and no production code of a surface that its shipped
   entry point does not reach.
+
+### C.20 Pattern tests
+
+- [ ] **Goal.** A pattern's author writes a test file beside the pattern
+      and runs it with one command, plain and rendered (LIFE-78 to
+      LIFE-82).
+- **Read first.** Lifecycle and migration: "Pattern tests", "Rewritten
+  patterns". Spaces and membership: SPACE-25.
+- **Files owned.** One module of the row client that starts a deployment
+  and makes principals, and the command line's test command.
+- **Rules.** The module adds nothing to the server: no message, route,
+  or configuration key. The rendered run drives the shell that C.15
+  ships. The parity harness of
+  [M11.1](m11-lifecycle-and-rewrite.md) runs counterparts through this
+  command and holds no second runner.
+- **Tests.** T-LIFE-24.
+- **Done when.** Each rewritten pattern's counterparts are test files
+  that this command runs both ways, and a live document says how to
+  write one.
 
 ## Gate
 

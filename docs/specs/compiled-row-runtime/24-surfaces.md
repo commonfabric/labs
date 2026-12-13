@@ -58,6 +58,7 @@ uses (LIFE-75), and the commands of LIFE-53 for a pattern's source.
 | Find an outcome after a lost response | CALL-10, CALL-18, CALL-20 | The command writes the message to a journal before it sends, and sends it again or sends `outcome` from any session of the same principal. |
 | Report every class of result | CALL-14, CALL-16, CALL-17, LIFE-75 | The exit status tells a committed outcome, each class of refusal, an undisclosed outcome, and an unsettled event apart, and a withheld result is printed as withheld. |
 | Check, save, and fetch a pattern's source | LIFE-53, LIFE-54, LIFE-64, LIFE-66, LIFE-67, LIFE-72 | A `save` carries the bundle, a condition on the lineage's revision, and a client event identifier, a `save` with `check` writes nothing, and an owner's `source` request returns the bundle. |
+| Test a pattern | LIFE-78, LIFE-79, LIFE-80, LIFE-81, LIFE-82 | The command starts the shipped server on a directory of its own, runs each test file as a client with principals it makes, and runs it again through the rendered controls when asked. |
 | Make, bind, and remove an instance | LIFE-69, XSPACE-37 | `instantiate`, `bind`, `remove`, and `forget` are verbs of the space instance, and a binding is checked against the export's contract when it is made. |
 | Rehearse a change and read an earlier state | LIFE-16, LIFE-68, LIFE-69, LIFE-70 | An owner reads durable positions from `history`, makes a branch at one, reads or saves on the branch, and merges or discards it. |
 | List members, leave, and redeem an invitation | SPACE-16, SPACE-19, SHARE-9 | Each is a read or a verb of the space instance that needs no evidence of a gesture. |
@@ -132,7 +133,7 @@ that the operator's backup produced (LIFE-74).
 | Open a copied file and change nothing | LIFE-50 | The inspector opens the file read-only, and the one decoder of rows, labels, and the batch log is the core's. |
 | Show what a space holds | LIFE-51 | It shows rows with their labels expanded, plans and their hashes, source records and modules, instances, bindings, and overrides. |
 | Show how a space reached its state | LIFE-51, LIFE-13, LIFE-25 | It shows the batch log and each event with its outcome and the plan hash it ran under, as far back as the log is retained. |
-| Show who acted | LIFE-51, IDENT-16, SERVER-16 | An event's record holds its acting principal and its time, and for a session that acts for another the first issuer and each delegation. |
+| Show who acted | LIFE-51, IDENT-16, SERVER-16 | An event's record holds its acting principal and its time, and for a session that acts for another the delegate and each delegation. |
 | Show membership and sharing | LIFE-74 | It shows the member relation and its changes, invitations and redemptions, names, and recorded delegations and revocations. |
 | Show administration | LIFE-74, LIFE-62, LIFE-63 | It shows each lineage's revision and succession, and the space's branches. |
 | Show effects in flight | LIFE-51, EFFECT-11, EFFECT-12 | It shows the outbox with each attempt's reservation and egress record. |
@@ -180,14 +181,14 @@ the shell serves the same build and holds no key of the person.
 ## The agent harness
 
 The agent harness is a row client (CONN-1). It opens a session from a key
-file as an agent principal, with an `acts-for` delegation from the person
-it works for (IDENT-13), and the server treats its events as it treats any
-session's (EFFECT-49). A background worker that runs a person's agent
+file with a key of its own and an `acts-for` delegation from the person it
+works for, and its session's principal is that person (IDENT-13). The
+server treats its events as it treats any session's (EFFECT-49). A background worker that runs a person's agent
 requests is the same kind of client.
 
 | Need | Served by | How |
 | --- | --- | --- |
-| Open a session with no person present | SERVER-13, CONN-8, IDENT-13 | The harness signs with its own key and presents the chain, and its session's principal is the agent. |
+| Open a session with no person present | SERVER-13, CONN-8, IDENT-13 | The harness signs with its own key and presents the chain, and its session's principal is the person it acts for. |
 | Act within what a person delegated | IDENT-5, IDENT-6, IDENT-14, IDENT-16 | The scope bounds the spaces, the role, and the verbs, the session's access is the issuer's narrowed by each link, and each write records whom it was made for. |
 | Lose access when the delegation ends | IDENT-8, IDENT-18, IDENT-20 | An expiry or a revocation is applied at the next use, and the session receives `closing` with the reason `authority`. |
 | Bound what a model is shown | IDENT-17, IDENT-6 | The session states a bound on reads when it opens, the server sends nothing above it, and a bound the server cannot apply refuses the session. |

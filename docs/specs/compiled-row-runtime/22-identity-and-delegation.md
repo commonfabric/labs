@@ -174,12 +174,17 @@ enum Covered<T> { All, Only(Vec<T>) }
 
 ### Acting for a principal
 
-- **IDENT-13.** A session whose chain holds an `acts-for` link has, as its
-  principal, the delegate of the last such link. It is that principal in
-  [LABEL-24](08-labels-and-policy.md#the-acting-principal-and-evidence):
-  its events run with it as the acting principal, and its writes carry its
-  integrity and not the issuer's. A field that requires the issuer's
-  authorship refuses its write.
+- **IDENT-13.** A session whose chain holds an `acts-for` link has the
+  chain's first issuer as its principal, as a session of `represents` links
+  has. It is that principal in
+  [LABEL-24](08-labels-and-policy.md#the-acting-principal-and-evidence): its
+  events run with the issuer as the acting principal, and its writes carry
+  the issuer's integrity. Three things set it apart from a session that
+  represents the issuer: its access is narrowed by each link (IDENT-14), it
+  carries no evidence of a gesture (IDENT-15), and each of its events
+  records the delegate (IDENT-16). An agent that is the acting principal of
+  its own events, with integrity of its own, is not provided, and is an open
+  question of this module.
 - **IDENT-14.** The access of a session with a chain is the access of the
   chain's first issuer, narrowed by every link:
 
@@ -204,12 +209,12 @@ enum Covered<T> { All, Only(Vec<T>) }
   for it. Within its scope it may do everything else, which with the
   `owner` role includes a save
   ([LIFE-59](13-lifecycle-and-migration.md)).
-- **IDENT-16.** Every write of a session with an `acts-for` link records,
-  with the event, the first issuer and the identifier of each delegation
-  in the chain. The record is readable where the event's record is, and a
-  pattern may require in a policy that a write was made for a named
-  principal. It is not the issuer's integrity, and nothing treats it as
-  the issuer's authorship.
+- **IDENT-16.** Every event of a session with an `acts-for` link records,
+  with the event, the delegate of the last such link and the identifier of
+  each delegation in the chain. The record is readable where the event's
+  record is. It is what tells an event a delegate sent from one the issuer
+  sent: no label and no integrity carries the difference, and no policy of a
+  pattern reads it.
 - **IDENT-17.** A session may narrow itself. When it opens, a client may
   state a scope for the session
   ([CONN-8](17-connection-and-compatibility.md#opening-a-session)), and
@@ -258,12 +263,12 @@ the alternative it did not take.
 
 | Question | Device (`represents` from a person) | Profile (control statement) | Agent or service (`acts-for`) |
 | --- | --- | --- | --- |
-| Session's principal | The person | The profile | The agent |
-| Acting principal of its events | The person | The profile | The agent |
+| Session's principal | The person | The profile | The issuer |
+| Acting principal of its events | The person | The profile | The issuer |
 | Role in a space | The person's | The profile's | The issuer's, within the scope |
 | Reads decided for | The person | The profile | The issuer, within the scope |
 | User-scope partition | The person's | The profile's | The issuer's |
-| Integrity of a write | The person's | The profile's | The agent's, with a record of whom it acted for |
+| Integrity of a write | The person's | The profile's | The issuer's, with a record of the delegate |
 | Counts as the space's owner | Where the person is | Where the profile is | Where the issuer is and the scope's role is `owner` |
 | Evidence of a gesture | The person's | The profile's | Never |
 | Signing key appears in | The server's record of the session | The server's record of the session | The event's record |
@@ -285,7 +290,7 @@ social space, and a profile exists so that it does not.
 | Failure | Prevented by | Found by | Evidence |
 | --- | --- | --- | --- |
 | Every device holds a copy of the person's root key, so a lost device cannot be stopped without replacing the identity | IDENT-10, IDENT-18 | T-IDENT-3, T-IDENT-6 | E-061 |
-| An agent or a harness signs as the person, and its writes cannot be told from the person's | IDENT-13, IDENT-16 | T-IDENT-4 | E-064 |
+| An agent or a harness holds the person's key, and its events cannot be told from the person's | IDENT-13, IDENT-16 | T-IDENT-4 | E-064 |
 | An agent that acts for an owner takes an action that needs the owner's review | IDENT-15 | T-IDENT-5 | E-064 |
 | A delegation has no expiry and no revocation, so it holds as long as the key exists | IDENT-8, IDENT-18 | T-IDENT-6 | E-062 |
 | A delegation is checked when a session opens and never again, so a revoked device works until it disconnects | IDENT-20 | T-IDENT-6 | E-062 |
@@ -316,15 +321,16 @@ social space, and a profile exists so that it does not.
   session a device key signed with a `represents` delegation. Rows,
   labels, user-scope rows, outcomes, and frames are equal bytes, and no
   stored row or label contains the device key's identifier.
-- **T-IDENT-4. An agent is not the person.** A session acts for a person
-  under a scope of one space and the `writer` role. It reads what the
-  person may read in that space, reads the person's user-scope rows, and
-  gets the refusal of a missing space for a second space the person is a
-  member of. Its write to a field that requires the person's authorship is
-  refused, and its write to a field that requires only the `writer` role
-  commits and records the person and the delegation. With a bound on
-  reads, a row above the bound is absent from its frames in two worlds
-  that differ only in that row. A member entry for the agent's own
+- **T-IDENT-4. An agent's session.** A session acts for a person under a
+  scope of one space and the `writer` role, opened with the agent's own key.
+  It reads what the person may read in that space, reads the person's
+  user-scope rows, and gets the refusal of a missing space for a second
+  space the person is a member of. Its write to a field that requires the
+  person's authorship commits and carries the person's integrity, and the
+  event's record holds the agent's principal and the delegation's
+  identifier. The same write from the person's device records neither. With
+  a bound on reads, a row above the bound is absent from its frames in two
+  worlds that differ only in that row. A member entry for the agent's own
   principal changes none of these results.
 - **T-IDENT-5. No reviewed action.** A session with an `acts-for` link and
   the widest scope sends an event with evidence copied from the person's
@@ -407,8 +413,8 @@ proposed behind a marker that names the requirement.
 | Item | Proposed here | Alternatives |
 | --- | --- | --- |
 | The acting principal of a device's session | IDENT-9: the person | The device, linked to the person by a statement |
-| The acting principal of an agent's session | IDENT-13: the agent | The issuer, with the agent in an audit record only. Both, with reads where both may read |
-| Whose integrity an agent's write carries | IDENT-13, IDENT-16: the agent's, with a record of the issuer | The issuer's, bounded by the scope. Both |
+| The acting principal of an agent's session | IDENT-13: the issuer, with the agent in the event's record only | The agent. Both, with reads where both may read |
+| Whose integrity an agent's write carries | IDENT-13, IDENT-16: the issuer's, with a record of the delegate | The agent's, with a record of the issuer. The issuer's, bounded by the scope. Both |
 | The access of an agent's session | IDENT-14: the issuer's, narrowed | The agent's own entries only. A grant per job and no standing access |
 | A profile acts as itself | IDENT-11, IDENT-12 | The person acts, and the profile is a space the person owns |
 | Evidence of a gesture signed by a device's key | IDENT-9 counts it as the person's | Only a root key's signature counts |
@@ -421,6 +427,13 @@ proposed behind a marker that names the requirement.
   needs a new key under the same identifier, or a new identifier that
   every member relation accepts in place of the old. The identity library
   decides the form. Until it does, a person's identifier is one key.
+- **An agent as its own acting principal.** IDENT-13 runs an agent's
+  events as the principal it acts for, and the event's record is all that
+  tells them from the person's. A session whose acting principal is the
+  agent, whose writes carry the agent's integrity, and which a pattern's
+  policy can tell from the person's is still needed, so that a field can
+  require that a person wrote it and not an agent. It needs a ruling on
+  an acting principal that reads with another principal's access.
 - **A later key for a principal.** The hybrid identity specification
   leaves unspecified the statement by which a principal hands its
   authority to a later ML-DSA-65 key. Replacing a root key waits for

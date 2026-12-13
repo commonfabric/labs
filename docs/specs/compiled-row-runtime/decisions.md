@@ -36,6 +36,7 @@ one.
 | Who may read a plan's source | LABEL-96 | Who may describe an interface follows it |
 | Identifiers, keys, and signatures are those of the hybrid identity specification, and a later runtime that breaks compatibility drops Ed25519 principals and their bindings | `docs/specs/hybrid-identity.md`, in pull request commonfabric/labs#10546 until it merges. D30 | IDENT-1 and IDENT-23 take the ML-DSA-65 identifier and signature and nothing else |
 | A verb admits senders by a wrapper type on its handler's event type, which the compiler resolves into the plan's interface. No name among a pattern's exports is reserved for it | The owner. D32 | SHARE-22 defines `AdmitsSender`, and SHARE-14 reads the requirement from the interface |
+| A session that acts for a principal runs its events as that principal and with its integrity, and records the delegate. The agent as its own acting principal is a later step | The owner. D33 | IDENT-13 and IDENT-16 state it, and the row of "Rulings needed" proposes the issuer |
 | A row with no ruling is built as proposed, marked, and behind a setting where it relaxes a rule | Module 08, rule 7 of the plan | Every rule of modules 21 to 23 on principals and members is built this way |
 
 ## Proposed decisions
@@ -81,6 +82,7 @@ not added to the engine
 | The space instance | The command line lists members, and an event that changes them has an outcome and a retry key | A server route would have its own authentication, no outcome, and no retry | SPACE-16 to SPACE-21 |
 | Evidence for a verb with no template | An owner grants a role from a terminal | CLIENT-65 signs a template and an action node, and the space instance has neither | SPACE-25 |
 | A delegation and its chain | A person's phone acts as the person without holding the person's root key, and an agent acts for a person within a stated bound | SERVER-15 refers to a delegation form without parts, scope, expiry, or revocation | IDENT-5 to IDENT-21 |
+| Pattern tests | A pattern's author runs the pattern's tests with one command, and a rewritten pattern's counterparts run with no browser and through its controls | LIFE-39 and LIFE-40 required counterparts and no module said what a test is or what runs one | LIFE-78 to LIFE-82 |
 | The control statement | A profile whose own key was discarded opens a session | No key exists that could sign a delegation for it | IDENT-11 |
 | A scope a session states for itself | A mount for an agent's sandbox is sent nothing above a ceiling | Labels decide what a principal may read, and a session of that principal may read all of it | IDENT-17 |
 | An invitation | An owner shares a link before knowing which principal will open it | A grant names a principal | SHARE-3 to SHARE-13 |

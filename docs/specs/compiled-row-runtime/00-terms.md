@@ -23,8 +23,8 @@ defined once, here or in the module that owns it, and the module is named.
 - **Signing key.** The key a session authenticated with. It is the
   session's principal, or a key that a chain of delegations links to it.
 - **Delegation.** A signed statement by which one principal lets a key act
-  for it, either as itself (`represents`) or as the key's own principal
-  with the issuer's access (`acts-for`).
+  as it, either with no mark (`represents`) or within a scope, with no
+  evidence of a gesture and with the delegate recorded (`acts-for`).
 - **Invitation.** A record by which an owner lets a principal it cannot yet
   name, or one it can, take a role by one event, the _redemption_
   ([23](23-sharing-and-invitations.md)).

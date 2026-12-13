@@ -250,7 +250,7 @@ code it tests.
 | [Effects and agents](10-effects-and-agents.md#tests) | `T-EFFECT-1` to `T-EFFECT-17` | 17 | M9 |
 | [Server host](11-server-host.md#tests) | `T-SERVER-1` to `T-SERVER-16` | 16 | M3 for the first server host, M6, and M7 for compiling |
 | [Across spaces and servers](12-across-spaces-and-servers.md#tests) | `T-XSPACE-1` to `T-XSPACE-14` | 14 | M6 on one server, M10 across servers |
-| [Lifecycle and migration](13-lifecycle-and-migration.md#tests) | `T-LIFE-1` to `T-LIFE-23` | 23 | M7 for the lock and for saving a pattern, M11, M12, and the contracts lane for the tools and for administration (T-LIFE-11, T-LIFE-16 to T-LIFE-22), with T-LIFE-23 at M11 |
+| [Lifecycle and migration](13-lifecycle-and-migration.md#tests) | `T-LIFE-1` to `T-LIFE-24` | 24 | M7 for the lock and for saving a pattern, M11, M12, and the contracts lane for the tools and for administration (T-LIFE-11, T-LIFE-16 to T-LIFE-22), with T-LIFE-23 at M11 and T-LIFE-24 at C.20 |
 | [Verification](14-verification.md#tests) | `T-VERIFY-1` to `T-VERIFY-5` | 5 | M0 for the catalog's script, M1 to M6 as each of the six tests first applies, and M5, M7, and M8 for the chat extensions (T-VERIFY-5) |
 | [Search](15-search.md#tests) | `T-SEARCH-1` to `T-SEARCH-17` | 17 | M4 for text and vector indexes and kept collections, M6 across spaces, M7 for what the compiler reports, M8 for a pending event, M9 for embeddings |
 | [Connection and compatibility](17-connection-and-compatibility.md#tests) | `T-CONN-1` to `T-CONN-13` | 13 | The contracts lane: C.1 and C.2 from M3, and C.3 at M8 for builds and assets |
@@ -261,7 +261,7 @@ code it tests.
 | [Identity and delegation](22-identity-and-delegation.md#tests) | `T-IDENT-1` to `T-IDENT-13` | 13 | The contracts lane: C.1 for vectors, C.9, C.15 for the shell (T-IDENT-9), and C.14 at M10 (T-IDENT-10) |
 | [Sharing and invitations](23-sharing-and-invitations.md#tests) | `T-SHARE-1` to `T-SHARE-12` | 12 | The contracts lane: C.10, and C.17 for the shipped protocols (T-SHARE-11) |
 
-There are 380 tests in all. The six tests of this module run for every
+There are 381 tests in all. The six tests of this module run for every
 workload from the milestone in which the workload first exists.
 
 ## Interfaces to other modules
