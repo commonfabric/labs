@@ -66,6 +66,7 @@ pub fn language() -> Table {
     let mut exports = Names::new();
     for (name, kind, arities) in [
         ("AddIntegrity", "type", &[2][..]),
+        ("AdmitsSender", "type", &[1][..]),
         ("AnyOf", "type", &[1][..]),
         ("AuthoredByCurrentUser", "type", &[1][..]),
         ("Available", "type", &[1][..]),

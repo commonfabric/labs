@@ -169,6 +169,13 @@ verifier derives the mark from template event targets and verb references. A
 handler can have either mark, both, or neither. Only exported handlers appear in
 the public verb interface.
 
+For each exported verb, look up its `handler` in `InterfaceDef::sender_handlers`
+(PLAN-51, SHARE-22). Membership admits the `sender` role. Absence requires
+`writer`. The interface encodes a nonempty set of handler IDs after tag `0xfd`,
+following any `0xfe` work-site tables. An empty set takes no bytes. The verifier
+checks that each handler exists, and a bound consumer depends on the role
+requirement of each verb it uses.
+
 ## Row identities
 
 The [identity codec and test vectors](vectors/identity/README.md) describe the

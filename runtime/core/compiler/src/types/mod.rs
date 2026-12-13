@@ -84,6 +84,8 @@ pub(crate) enum Ty {
     Function(Rc<Vec<Ty>>, Rc<Ty>, bool),
     Generic(Key),
     Verb(Rc<Ty>),
+    // Alias expansion preserves admission until the handler consumes it.
+    AdmitsSender(Rc<Ty>),
     Handler(Rc<Ty>, Rc<Ty>),
     Writer(Key),
     Pattern(Rc<Ty>, Rc<Ty>),
@@ -252,6 +254,7 @@ impl Ty {
                 items.dedup();
                 format!("{kind}<{}>", items.join(","))
             }
+            T::AdmitsSender(t) => t.shape_in_union(tagged),
             T::Optional(t) | T::Nullable(t) | T::Array(t, _) | T::Writable(t) | T::Set(t) => {
                 format!("{kind}<{}>", t.shape())
             }
@@ -284,6 +287,7 @@ impl Ty {
             Self::Handler(..) | Self::Writer(_) => "Handler",
             Self::Pattern(..) => "PatternRef",
             Self::Verb(_) => "Verb",
+            Self::AdmitsSender(t) => t.plan(),
             Self::Instance(_) => "InstanceRef",
             Self::View => "Template",
             Self::Vector(_) => "Vector",
@@ -400,6 +404,7 @@ pub(crate) struct Facts<'a> {
     pub instance_args: Map<(String, u32), Ty>,
     pub instance_sites: Map<(String, u32), String>,
     pub decorated_records: Set<(String, u32)>,
+    pub sender_handlers: Set<(String, u32)>,
     pub writes: Set<(String, u32)>,
 }
 
@@ -616,6 +621,7 @@ impl<'a> Checker<'a, '_> {
                 | T::Vector(x)
                 | T::Instance(x)
                 | T::Verb(x)
+                | T::AdmitsSender(x)
                 | T::Set(x)
                 | T::Method(x, _) => c.charge_type(x)?,
                 T::Literal(s) => c.budget.charge(&c.file, s.index_key().len())?,

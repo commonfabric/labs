@@ -79,15 +79,29 @@ impl<'a> Checker<'a, '_> {
     ) -> Result<Ty> {
         let s = call.span;
         let args = self.args(&call.arguments)?;
+        let mut callee = self.expr(&call.callee, None)?;
         let outer = std::mem::take(&mut self.attributes);
-        let mut ts = self.arguments(call.type_arguments.as_deref())?;
-        let mut attributes = std::mem::replace(&mut self.attributes, outer);
+        let mut ts = Vec::new();
         if let Some(a) = &call.type_arguments {
-            for (node, ty) in a.params.iter().zip(&ts) {
-                self.save(node.span(), ty)?;
+            for (i, node) in a.params.iter().enumerate() {
+                let ty = if i == 0 && matches!(&callee, T::Author(n) if n == "handler") {
+                    match self.outer_annotation(node)? {
+                        T::AdmitsSender(event) => {
+                            self.facts
+                                .sender_handlers
+                                .insert((self.file.clone(), s.start));
+                            (*event).clone()
+                        }
+                        ty => ty,
+                    }
+                } else {
+                    self.annotation(node)?
+                };
+                self.save(node.span(), &ty)?;
+                ts.push(ty);
             }
         }
-        let mut callee = self.expr(&call.callee, None)?;
+        let mut attributes = std::mem::replace(&mut self.attributes, outer);
         if let T::Optional(target) = &callee
             && let T::Method(obj, n) = &**target
         {

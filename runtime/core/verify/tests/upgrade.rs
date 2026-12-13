@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 
 use UpgradeRejection::*;
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_verify::{BOOTSTRAP_EXECUTION_PROFILE, upgrade::*, verify_plan};
+use commonfabric_core_verify::{
+    BOOTSTRAP_EXECUTION_PROFILE, InstalledPlan, upgrade::*, verify_plan,
+};
 
 const LINEAGE: LineageId = LineageId([1; 32]);
 const R: RelationId = RelationId(1);
@@ -781,6 +783,28 @@ fn provider(args: &[(FieldId, FieldType)], result: TypeId) -> ExecutablePlan {
 }
 
 #[test]
+fn installed_verbs_preserve_sender_admission_and_reject_unknown_handlers() {
+    let mut plan = provider(&[(F, field(INT))], INT);
+    let writer_hash = executable_hash(&plan).unwrap();
+    plan.interface.sender_handlers.insert(HANDLER);
+    let bytes = encode_executable(&plan).unwrap();
+    let installed = InstalledPlan::install(&bytes, executable_hash(&plan).unwrap()).unwrap();
+    let verified = installed.verified();
+    let interface = &verified.interface;
+    assert!(
+        interface
+            .sender_handlers
+            .contains(&interface.verbs[&VERB].handler)
+    );
+    assert!(InstalledPlan::install(&bytes, writer_hash).is_err());
+    plan.interface.sender_handlers.insert(HandlerId(99));
+    assert_eq!(
+        verify_plan(&plan).unwrap_err(),
+        commonfabric_core_verify::PlanRejection::UnknownHandler(HandlerId(99))
+    );
+}
+
+#[test]
 fn bindings_follow_export_ids_and_allow_optional_inputs_and_additive_columns() {
     let a = provider(&[(F, field(INT))], INT);
     let current = verify_plan(&a).unwrap();
@@ -839,6 +863,20 @@ fn bindings_follow_export_ids_and_allow_optional_inputs_and_additive_columns() {
     );
     assert_eq!(check(&additive, false), Ok(UpgradePlan::default()));
     let broken = Err(ConsumerContractBroken(CONSUMER));
+    let mut sender = a.clone();
+    sender.interface.sender_handlers.insert(HANDLER);
+    assert_eq!(check(&sender, false), broken);
+    assert!(check(&sender, true).is_ok());
+    let open = verify_plan(&sender).unwrap();
+    let bound = ConsumerContract {
+        consumer: CONSUMER,
+        bound: &open,
+        verbs: [VERB].into(),
+        views: Default::default(),
+        queries: Default::default(),
+    };
+    assert!(bound.accepts(&open));
+    assert!(!bound.accepts(&current));
     for b in [
         provider(&[], INT),
         provider(&[(F, field(BOOL))], INT),

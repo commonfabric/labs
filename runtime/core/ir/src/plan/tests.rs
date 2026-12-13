@@ -677,6 +677,39 @@ fn generated_plans_round_trip_each_section() {
 }
 
 #[test]
+fn sender_requirements_have_one_canonical_encoding_and_bind_the_plan_hash() {
+    let mut plan = generated_plan(0);
+    let writer = encode_executable(&plan.executable).unwrap();
+    let hash = plan_hash(&plan).unwrap();
+    assert!(
+        decode_executable(&writer)
+            .unwrap()
+            .interface
+            .sender_handlers
+            .is_empty()
+    );
+    plan.executable.interface.sender_handlers.insert(HANDLER);
+    let sender = encode_executable(&plan.executable).unwrap();
+    assert_eq!(
+        sender.strip_prefix(writer.as_slice()),
+        Some(&[0xfd, 1, 0][..])
+    );
+    assert_ne!(plan_hash(&plan).unwrap(), hash);
+    assert_eq!(decode_executable(&sender).unwrap(), plan.executable);
+    assert_eq!(decode_plan(&encode_plan(&plan).unwrap()).unwrap(), plan);
+
+    let mut noncanonical = writer.clone();
+    noncanonical.extend([0xfd, 0]);
+    assert_eq!(
+        decode_executable(&noncanonical),
+        Err(CodecError::InvalidInteger)
+    );
+    let mut duplicate = writer;
+    duplicate.extend([0xfd, 2, 0, 0]);
+    assert_eq!(decode_executable(&duplicate), Err(CodecError::UnorderedKey));
+}
+
+#[test]
 fn derived_operators_and_output_traces_encode_permanent_sites() {
     let site = SiteId(std::array::from_fn(|i| 0xa0 + i as u8));
     let key = FunctionId(1);
