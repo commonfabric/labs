@@ -1,0 +1,104 @@
+/** Links the gesture fixture against the server integration test's locked dependencies. */
+
+import { dirname, fromFileUrl, join } from "@std/path";
+
+const core = new URL("../../../../runtime/core/", import.meta.url);
+
+/** Executes a native build or trace and preserves its diagnostics on failure. */
+export async function run(
+  cmd: string,
+  args: string[],
+  input?: unknown,
+  env?: Record<string, string>,
+) {
+  const process = new Deno.Command(cmd, {
+    cwd: core,
+    args,
+    env,
+    stdin: input ? "piped" : "null",
+    stdout: "piped",
+    stderr: "piped",
+  }).spawn();
+  if (input) {
+    const writer = process.stdin.getWriter();
+    await writer.write(new TextEncoder().encode(JSON.stringify(input)));
+    await writer.close();
+  }
+  const { success, stdout, stderr } = await process.output();
+  const output = new TextDecoder().decode(stdout);
+  if (!success) {
+    throw new Error(
+      cmd + " failed\n" + new TextDecoder().decode(stderr) + "\n" +
+        output.slice(-1500),
+    );
+  }
+  return output.trim().split("\n");
+}
+
+/** Builds a test-only executable outside the workspace package graph. */
+export async function build(dir: string) {
+  const lines = await run("cargo", [
+    "test",
+    "--locked",
+    "-p",
+    "commonfabric-core-server",
+    "--test",
+    "gesture_delivery",
+    "--no-run",
+    "--message-format=json-render-diagnostics",
+  ]);
+  const libs = new Map<string, string>();
+  let deps = "";
+  for (const line of lines) {
+    const item = JSON.parse(line);
+    if (item.reason !== "compiler-artifact") continue;
+    if (item.target.name === "gesture_delivery") {
+      deps = dirname(item.executable);
+    }
+    const path = item.filenames.find((file: string) => file.endsWith(".rlib"));
+    if (path) libs.set(item.target.name, path);
+  }
+  if (!deps) throw new Error("Missing gesture test artifacts");
+  const bin = join(dir, "parity");
+  const args = [
+    "--edition=2024",
+    "-o",
+    bin,
+    fromFileUrl(new URL("native.rs", import.meta.url)),
+    "-L",
+    "dependency=" + deps,
+  ];
+  for (const [name, path] of libs) {
+    if (
+      name.startsWith("commonfabric_core_") ||
+      [
+        "tokio",
+        "tokio_tungstenite",
+        "tempfile",
+        "futures_util",
+        "serde",
+        "serde_json",
+        "getrandom",
+        "hex",
+      ].includes(name)
+    ) args.push("--extern", name + "=" + path);
+  }
+  const renderer = new URL("server/tests/support/renderer.ts", core).href;
+  const support = join(dir, "tests/support");
+  await Deno.mkdir(support, { recursive: true });
+  // Keep the server's framing, renderer and dispatch unchanged. Resolve its
+  // relative imports from the original location, supplying the CSS-aware DOM.
+  const source = await Deno.readTextFile(new URL(renderer));
+  const staged = source.replaceAll(
+    /from "(\.\.\/[^"]+)"/g,
+    (_, path: string) => {
+      const url = path.endsWith("/test/dom.ts")
+        ? new URL("dom.ts", import.meta.url)
+        : new URL(path, renderer);
+      return 'from "' + url.href + '"';
+    },
+  );
+  await Deno.writeTextFile(join(support, "renderer.ts"), staged);
+  await run("rustc", args, undefined, { CARGO_MANIFEST_DIR: dir });
+  return bin;
+}
