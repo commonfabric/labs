@@ -6,6 +6,41 @@ It calls ordinary verbs on an isolated compiled-row server. The operator
 provisions the target spaces, memberships, installations and transition
 principal before running it. The client does not create spaces or issue grants.
 
+## Measure one Topics snapshot locally
+
+Run from the repository root with the Rust toolchain for `runtime/core`. The
+target directory is an existing scratch parent outside the archive tree. The
+runner creates and removes a private child containing the copy, local signing
+seeds and databases. It builds the locked release compiler and server, uses
+loopback, and emits aggregate JSON. See the
+[rehearsal report](REHEARSAL-REPORT.md) for interpretation.
+
+```sh
+deno run --config deno.jsonc -A --frozen runtime/transition/rehearsal.ts \
+  --snapshot /copies/space.sqlite.gz --target-dir /tmp --full --json
+```
+
+Use a plain checkpointed `.sqlite` or a gzip archive. Full is the default.
+Replace `--full` with `--limit 50` to bound writes to the first 50 eligible
+topics and their comments. Both modes scan all scoped heads. Omit `--json` for
+indentation. The runner checks the input digest and sidecars on exit, including
+on failure.
+
+The built-in catalog identifies four legacy Topic result layouts. The `scan`
+section counts the durable arguments and comments reached through those views.
+They have no approved label mapping. The `actual` section counts ordinary
+per-document writes. When no row qualifies, `compared` is false. An optional
+separate `synthetic` measurement uses generated public records with matching
+text lengths, whitespace classes and thread sizes. It uses fresh identities and
+its own database. Its results cannot establish source parity.
+
+For eligible per-document layouts, pass `--inventory /private/space.json`.
+Supply `legacy` and `catalog` from one space in the inventory below, the
+verified `bindings` array, and `owner` and `member` paths to their row seed
+files. These replace the built-in catalog and viewer defaults. The runner
+generates an outsider and a separate writer. Check the ACL and bindings before
+interpreting roles. Source comparison differences cause a nonzero exit.
+
 ## Rehearse on copies
 
 1. Prepare checkpointed memory v2 copies of every space at one synced position.
@@ -40,7 +75,9 @@ A successful exit permits reported omissions. A verification discrepancy,
 unresolved committed creation, source integrity failure or operational error
 exits nonzero. To resume after interruption, use exactly the same inventory,
 copies, seeds, controls and target while the server still accepts the event
-time. Stable event IDs let the server return the original receipts.
+time. Stable event IDs let the server return the original receipts. On a `busy`
+response the client waits for the server's requested interval and resubmits the
+same event once. A second `busy` counts as a refusal.
 
 For cutover, stop admission across the deployment, drain admitted events, sync
 and take new copies. Run again without `--rehearsal` against a fresh, closed
