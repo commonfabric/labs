@@ -8,9 +8,10 @@ the field, verb and view identifiers.
 ## What the owner sees
 
 - `spaces` lists one entry per space. Call `recordSpace` after creation or
-  redemption. The first write stamps `joinedAt` from the event clock. Later
-  writes update the title, role and root address. Removing an absent entry does
-  nothing.
+  redemption. Each new join event replaces any entry for that space with a fresh
+  row and stamps `joinedAt` from the event clock. Reuse the join event ID on
+  retry. The view pairs each `spaceId` with its `membership` row reference. The
+  row holds the title, role, root address and join time.
 - `deliverOffer` appends a pending row with the authenticated issuer. The
   handler writes the listing status in the delivery itself, without reading
   other offers. Its confidentiality ceiling lets the owner read the row. Sender
@@ -49,23 +50,33 @@ protocol requires a target with a designated root.
 Call `runLeaveProtocol(client, spaceId)` for a membership recorded in Home. On
 each attempt, `membershipRow` reads the owner's `spaces` view and resolves the
 unique row for that space. Both steps use the space ID followed by the raw row
-ID. Changing the title or role preserves that row ID. If the target has
-committed and the device disconnects, another device reads the same Home row and
-derives the same two event IDs.
+ID. If the target commits and the device disconnects, another device can read
+the surviving row and derive the same two event IDs. The cleanup step passes
+that exact row reference and space ID to `removeSpace`. A missing or replaced
+row makes cleanup a no-op. A rejoin can therefore commit before a delayed
+cleanup, even with identical metadata. Calling leave again after a rejoin starts
+a new leave for the current membership.
 
-The adapter must confirm removal or absence of the caller's own target entry
-before removing the directory row. A refusal alone is insufficient. Return
-`undefined` from `membershipRow` only when both entries are confirmed absent.
-Reject incomplete reads and ambiguous matches. Finish cleanup before rejoining
-the space. Recording the new membership then allocates a fresh Home row even
-when the role, root address and join time are identical.
+The [shell adapter](../../../../runtime/shell/src/row/leave.ts) exports
+`leaveRowSpace(target, home)` from `@commonfabric/shell/row`. Give each endpoint
+a dedicated authenticated binary WebSocket, the verified welcome principal, and
+the hex space and instance IDs. Use the reserved space instance on the target
+and the configured Home pattern instance on the personal server. The adapter
+requires a complete, unambiguous listing and a matching committed target receipt
+before cleanup. With no Home row it checks that the target's `me` view reports
+`fromOwnEntry` false.
+
+The target directory checks access before replay. A principal with remaining
+access through `Everyone` can recover the receipt. If leaving ends all access, a
+fresh session cannot confirm the result. The adapter rejects and preserves the
+Home entry in that case. A refusal alone never confirms absence.
 
 ## Native verification and integration limits
 
 From the repository root with the pinned Rust toolchain and cached crates, run
 
 ```sh
-deno test -A --frozen --shuffle=$(deno task -q test-seed) base/pattern-language/fidelity/home-protocols/protocols.test.ts
+deno test -A --frozen --shuffle=$(deno task -q test-seed) base/pattern-language/fidelity/home-protocols/protocols.test.ts runtime/shell/test/row-shell-live.test.ts
 ```
 
 The native case requires subprocess permission. It builds
@@ -73,8 +84,15 @@ The native case requires subprocess permission. It builds
 drives the compiled handlers and subscriptions through the Rust executor. The
 fixture uses native space instances, invitation accounting and event admission,
 deterministic test signatures, and an in-memory Home row snapshot. It replaces
-the client between attempts while keeping the writers alive. This exercises
-client disconnects. It does not simulate server recovery.
+the client between attempts while keeping the writers alive and interleaves a
+rejoin before delivering stale cleanup.
+
+The shell test compiles the shipped
+[Home entry](../../../../patterns-row/system/home-protocols/main.tsx) against
+its checked lock. It starts two native servers, interrupts Home cleanup after
+the target commit, and restarts both from their durable stores. A newly linked
+device replays the same target receipt, cleans up Home, and confirms absence. A
+subsequent grant and recording produce a different leave ID.
 
 The server supports a complete, input-independent
 [`verbRoles` declaration](../../../../runtime/core/server/src/describe/roles.rs)

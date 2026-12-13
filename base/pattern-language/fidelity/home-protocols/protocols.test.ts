@@ -192,7 +192,7 @@ function client(
     },
     async removeSpace(id, row) {
       expect(row.spaceId).toBe(spaceId.toHex());
-      await call("removeSpace", id.toHex(), row.spaceId);
+      await call("removeSpace", id.toHex(), row.spaceId, row.membershipRowId);
     },
   };
 }
@@ -243,6 +243,7 @@ describe("Home protocols", () => {
         "removeSpace",
         deriveProtocolEventId(subject, "remove-home-space").toHex(),
         spaceId.toHex(),
+        row,
       ],
     ]);
   });
@@ -368,6 +369,27 @@ describe("Home protocols", () => {
           }),
         ).toBe("first");
         expect(await call("read", "spaces")).toBe(expected);
+        await call("acceptOffer", "0c".repeat(32));
+        const before = await call("membership", spaceId.toHex());
+        const third = new Uint8Array(16).fill(11);
+        const next = client(call, undefined, third);
+        const interleaved = client(call, undefined, second);
+        const cleanup = interleaved.removeSpace;
+        interleaved.removeSpace = async (id, row) => {
+          expect(row.membershipRowId).toBe(before);
+          await runOfferProtocol(next, { ...offer, invitationId: third });
+          await runJoinProtocol(next, {
+            spaceId,
+            invitationId: third,
+            title: "Room",
+          });
+          const after = await call("membership", row.spaceId);
+          expect(after).not.toBe(before);
+          await cleanup(id, row);
+          expect(await call("membership", row.spaceId)).toBe(after);
+          expect(await call("read", "spaces")).toBe(expected);
+        };
+        await runLeaveProtocol(interleaved, spaceId);
         const secondIds = await leaveWithLostReply(call, expected);
         expect(new Set([...firstIds, ...secondIds]).size).toBe(4);
       });
@@ -628,7 +650,11 @@ impl<'a> Pattern<'a> {
             Value::Array(rows) => rows
                 .iter()
                 .map(|r| {
-                    let Value::Reference(Reference::Row(key)) = &*r.value else { panic!() };
+                    let value = match &*r.value {
+                        Value::Record(fields) => &*fields[&0].value,
+                        other => other,
+                    };
+                    let Value::Reference(Reference::Row(key)) = value else { panic!() };
                     let row = &self.world.rows[key];
                     let mut values = vec![];
                     for (name, &id) in &self.lock.fields[&key.relation.0].active {
@@ -814,9 +840,11 @@ fn main() {
             ["membership", space] => {
                 let Value::Array(entries) = directory.project("spaces", "owner") else { panic!() };
                 let mut matches = entries.iter().filter_map(|entry| {
-                    let Value::Reference(Reference::Row(key)) = &*entry.value else { panic!() };
+                    let Value::Record(projection) = &*entry.value else { panic!() };
+                    let Value::Reference(Reference::Row(key)) = &*projection[&0].value else { panic!() };
                     let field = FieldId(lock.fields[&key.relation.0].active["spaceId"]);
                     let value = &directory.world.rows[key].fields[&field].value;
+                    assert_eq!(value, &projection[&1].value);
                     (**value == text(space)).then_some(key.id)
                 });
                 let id = matches.next();
@@ -846,14 +874,18 @@ fn main() {
                 assert_eq!(target.role(OWNER), None);
                 "ok".into()
             }
-            ["removeSpace", event, space] => {
+            ["removeSpace", event, space, membership] => {
+                let key = RowKey {
+                    relation: RelationId(lock.relations.active["entry#Home.spaces"]),
+                    id: Id::from_bytes(bytes(membership)),
+                };
                 directory.send(
                     &mut events,
                     &home,
                     OWNER,
                     "removeSpace",
                     bytes(event),
-                    vec![text(space)],
+                    vec![Value::Reference(Reference::Row(key)), text(space)],
                 );
                 "ok".into()
             }

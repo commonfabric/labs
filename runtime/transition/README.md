@@ -31,11 +31,16 @@ section counts the durable arguments and comments reached through those views.
 They have no approved label mapping. The `actual` section counts ordinary
 per-document writes. `actual.dispositions` records the outcome for topics and
 comments separately. When neither kind carries rows, `actual.compared` is false.
-Use `--require-actual-carry` for a release gate. It exits unsuccessfully on an
-empty comparison even when the synthetic workload succeeds. An optional separate
-`synthetic` measurement uses generated public records with matching text
-lengths, whitespace classes and thread sizes. It uses fresh identities and its
-own database. Its results cannot establish source parity.
+Use `--require-actual-carry` for a release gate. It exits 1 unless both topics
+and comments each carry at least one actual row. If the inventory legitimately
+omits one kind, add `--allow-empty-kind comments` or `--allow-empty-kind topics`
+once. The report records the exception in `strict.allowedEmpty` and lists every
+required kind with no carried rows in `strict.missing`. Comparison differences
+still fail the run. Synthetic rows never count toward the gate.
+
+An optional separate `synthetic` measurement uses generated public records with
+matching text lengths, whitespace classes and thread sizes. It uses fresh
+identities and its own database. Its results cannot establish source parity.
 
 For eligible per-document layouts, pass `--inventory /private/space.json`.
 Supply `legacy` and `catalog` from one space in the inventory below, the

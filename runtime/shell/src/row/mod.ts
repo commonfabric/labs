@@ -2,5 +2,6 @@
 
 export * from "./embed-bridge.ts";
 export * from "./join-link.ts";
+export * from "./leave.ts";
 export * from "./location.ts";
 export * from "./update-controller.ts";

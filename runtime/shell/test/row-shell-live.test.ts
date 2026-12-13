@@ -1,17 +1,28 @@
-/** Drives the shell's join and build replacement paths against a native directory. */
+/** Drives the shell's join, leave and build replacement paths against a native directory. */
 
 import { expect } from "@std/expect";
+import { fromFileUrl, join, resolve } from "@std/path";
 
 import { DeviceIdentity, RowSession } from "@commonfabric/lib-shell/row";
+import { deriveProtocolEventId } from "@commonfabric/pattern-language/home-steps";
 import { parseAddressStrict } from "@commonfabric/row-client/address";
 import {
   type Bytes,
   decodeResolution,
   decodeRows,
   decodeServerMessage,
+  decodeSpaceMessage,
   encodeMessage,
   encodeResolution,
+  encodeSpaceMessage,
   type EventMessage,
+  type EventOutcome,
+  genesisSigningBytes,
+  type ResultValue,
+  spaceArguments,
+  spaceReviewEvidence,
+  spaceReviewSigningBytes,
+  spaceVerbs,
 } from "@commonfabric/row-client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -20,17 +31,24 @@ import {
   committed,
   receive,
 } from "../../row-client/conformance/matrix.ts";
+import { run, withServer } from "../../row-client/integration/browser.ts";
 import {
   browserSupport,
   type buildManifest,
 } from "../../row-client/src/boot/manifest.ts";
+import { authenticateSocket } from "../../row-client/src/host/transport.ts";
 import {
   decodeDelegation,
+  parseDid,
   SigningKey,
 } from "../../row-client/src/identity/mod.ts";
-import { bootRowShell, type InvitationClient } from "../src/row/mod.ts";
+import {
+  bootRowShell,
+  type InvitationClient,
+  leaveRowSpace,
+} from "../src/row/mod.ts";
 import { installGlobals } from "./browser-globals.ts";
-import { invite, withDirectory } from "./row-shell-directory.ts";
+import { invite, publishFiles, withDirectory } from "./row-shell-directory.ts";
 import {
   connect,
   type Deployment,
@@ -344,7 +362,381 @@ async function reload(
   expect(again.first.positions).toEqual(after.first.positions);
 }
 
+/** Keeps signing and directory files across process restarts. */
+async function directory(
+  dir: string,
+  owner: string,
+  principal: string,
+  plan?: string,
+) {
+  await Deno.mkdir(dir, { recursive: true });
+  const seed = crypto.getRandomValues(new Uint8Array(32));
+  const identity = new SigningKey(seed).did;
+  const peer = new SigningKey().did;
+  const config = join(dir, "server.json");
+  const assets = join(dir, "public");
+  await publishFiles(assets, {
+    "index.html": Uint8Array.of(32),
+    "main.js": Uint8Array.of(32),
+    "worker.js": Uint8Array.of(32),
+    "commonfabric_core_wasm.wasm": Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0),
+  });
+  await Deno.writeFile(join(dir, "seed"), seed, { mode: 0o600 });
+  await Deno.writeFile(
+    join(dir, "pair"),
+    crypto.getRandomValues(new Uint8Array(32)),
+    { mode: 0o600 },
+  );
+  await Deno.writeTextFile(join(dir, "revocations"), "[]");
+  let configData;
+  if (plan) {
+    const space = crypto.getRandomValues(new Uint8Array(32)).toHex();
+    const lock = JSON.parse(await Deno.readTextFile(join(dir, "root.lock")));
+    const relation = lock.relations.active["entry#Home/PerSpace"];
+    const field = lock.fields[relation].active.owner;
+    configData = {
+      space,
+      database: join(dir, "store.sqlite"),
+      plans: [plan],
+      pattern_owners: { [space]: principal },
+      bootstrap: {
+        inputs: ["input", "state"].map(
+          (prefix) => [
+            lock.exports.active[prefix + ":entry#Home.owner"],
+            relation,
+            field,
+          ],
+        ),
+        rows: [{
+          relation,
+          subject: principal,
+          fields: { [field]: { context: "principal" } },
+        }],
+      },
+    };
+  } else {
+    await Deno.writeTextFile(
+      join(dir, "creation.json"),
+      JSON.stringify({ creators: { [owner]: 1 } }),
+    );
+    configData = { plans_dir: dir, spaces: [] };
+  }
+  await Deno.writeTextFile(
+    config,
+    JSON.stringify({
+      listen: "127.0.0.1:0",
+      server: identity,
+      principals: [...new Set([owner, principal])],
+      static_dir: assets,
+      ...configData,
+      known_peers: { [peer]: "127.0.0.1:0" },
+      peer_secrets: { [peer]: join(dir, "pair") },
+      peer_homes: [{
+        issuer: principal,
+        peer,
+        generation: 0,
+        journal: join(dir, "revocations"),
+      }],
+    }),
+  );
+  return (server: string, visit: (d: Deployment) => Promise<void>) =>
+    withServer(
+      server,
+      ["--compile-mode", "in-process", config],
+      (host) => visit({ identity, url: "http://" + host }),
+      { CF_ROW_SIGNING_SEED_FILE: join(dir, "seed") },
+    );
+}
+
+/** Creates an empty space on an authenticated owner's session. */
+async function createSpace(socket: WebSocket, owner: SigningKey) {
+  const key = new SigningKey();
+  const space = parseDid(key.did)!.toHex();
+  const genesis = {
+    space,
+    firstOwner: parseDid(owner.did)!.toHex(),
+    createdAtMs: BigInt(Date.now()),
+  };
+  socket.send(encodeSpaceMessage({
+    kind: "create",
+    requestId: 1,
+    genesis: {
+      ...genesis,
+      signature: key.sign(genesisSigningBytes(genesis)).toHex(),
+    },
+  }));
+  const reply = decodeSpaceMessage(await receive(socket));
+  if (reply.kind !== "created" || reply.result.kind !== "created") {
+    throw new Error("Creation failed");
+  }
+  return { space, instance: reply.result.spaceInstance };
+}
+
+/** Coordinates shared across server restarts. */
+type Instance = Awaited<ReturnType<typeof createSpace>>;
+
+/** A configured pattern instance and the plan admitted at installation. */
+type Installed = Instance & { planHash: string };
+
+/** Waits for durable admission before the next setup operation. */
+async function write(
+  socket: WebSocket,
+  target: Instance | Installed,
+  handler: number,
+  args: Bytes,
+  evidence?: Bytes,
+) {
+  const clientEventId = crypto.getRandomValues(new Uint8Array(32)).toHex();
+  socket.send(encodeMessage({
+    kind: "event",
+    ...target,
+    handler,
+    clientEventId,
+    arguments: args,
+    evidence,
+    createdAtMs: Date.now(),
+    dependencies: [],
+    sessionValues: new Uint8Array(),
+  }));
+  const outcome = (await receipt(socket)).outcomes[0];
+  expect(outcome).toMatchObject({ kind: "committed", clientEventId });
+  if (outcome.kind !== "committed") throw new Error("Setup failed");
+  return outcome;
+}
+
+/** Grants the device principal a personal entry or everyone read access. */
+async function grant(
+  socket: WebSocket,
+  target: Instance,
+  key: SigningKey,
+  member?: string,
+) {
+  const { space } = target;
+  const verbId = spaceVerbs.grant;
+  socket.send(
+    encodeSpaceMessage({ kind: "review", space, verbId, requestId: 2 }),
+  );
+  const challenge = decodeSpaceMessage(await receive(socket));
+  if (challenge.kind !== "nonce") throw new Error("Missing grant review");
+  const args = spaceArguments(
+    new Map<number, ResultValue>([
+      [1, {
+        kind: "bytes",
+        value: member ? parseDid(member)! : new Uint8Array(),
+      }],
+      [2, { kind: "enum", value: member ? 2 : 1 }],
+    ]),
+  );
+  const signed = spaceReviewSigningBytes({
+    space,
+    verbId,
+    arguments: args,
+    nonce: challenge.nonce,
+    gestureTimeMs: BigInt(Date.now()),
+    surface: "shell",
+  });
+  await write(
+    socket,
+    target,
+    verbId,
+    args,
+    spaceReviewEvidence(signed, key.sign(signed)),
+  );
+}
+
+/** Reads the configured installation on the owner's verified session. */
+async function installation(
+  d: Deployment,
+  token: Bytes,
+): Promise<Installed> {
+  const response = await fetch(d.url + "/api/bootstrap", {
+    headers: { Authorization: "Bearer " + token.toHex() },
+  });
+  const info = await response.json();
+  return {
+    space: info.spaceId,
+    instance: info.instances[0].instanceId,
+    planHash: info.instances[0].planHash,
+  };
+}
+
+/** Records identical metadata for every join to isolate the occurrence ID. */
+async function record(socket: WebSocket, home: Installed, space: string) {
+  socket.send(encodeMessage({
+    kind: "subscribe",
+    requestId: 1,
+    subId: 1,
+    ...home,
+    view: 1780424312,
+    once: true,
+    parameters: new Uint8Array(),
+    window: { count: 1, cursor: new Uint8Array() },
+    includeChanges: false,
+    heldPlanHashes: [],
+  }));
+  expect(decodeServerMessage(await receive(socket)).kind).toBe("first");
+  const args = spaceArguments(
+    new Map<number, ResultValue>(
+      ["writer", "room", space, "Room"].map((
+        value,
+        i,
+      ) => [i, { kind: "text", value }]),
+    ),
+  );
+  const result = await write(socket, home, 15699518, args);
+  expect(result.minted).toHaveLength(1);
+  const subject = Uint8Array.fromHex(space + result.minted[0].id);
+  return deriveProtocolEventId(subject, "leave").toHex();
+}
+
+/** Links a new key and retains only the device and its public identifier. */
+async function newDevice(seed: Bytes) {
+  const disk = storage();
+  const device = await link(disk, seed.slice());
+  const statement = Uint8Array.fromBase64(JSON.parse(disk.writes[1]).chain[0]);
+  return { device, delegate: decodeDelegation(statement).delegate };
+}
+
+/** Opens independent signed sessions and observes the target receipt on the wire. */
+async function attempt(
+  targetServer: Deployment,
+  homeServer: Deployment,
+  target: Instance,
+  home: Instance,
+  device: DeviceIdentity,
+  interrupt = false,
+) {
+  const principal = device.principal;
+  await using destination = await connect(targetServer);
+  expect(await open(destination.socket, targetServer.identity, device))
+    .toMatchObject({ kind: "welcome", principal });
+  await using directory = await connect(homeServer);
+  expect(await open(directory.socket, homeServer.identity, device))
+    .toMatchObject({ kind: "welcome", principal });
+  const outcomes: EventOutcome[] = [];
+  destination.socket.addEventListener("message", ({ data }) => {
+    const reply = decodeServerMessage(new Uint8Array(data));
+    if (reply.kind === "frame") {
+      for (const outcome of reply.outcomes) outcomes.push(outcome);
+      if (interrupt) directory.socket.close();
+    }
+  });
+  const leave = () =>
+    leaveRowSpace({ ...target, principal, socket: destination.socket }, {
+      ...home,
+      principal,
+      socket: directory.socket,
+    });
+  if (interrupt) await expect(leave()).rejects.toThrow("Session closed");
+  else {
+    await leave();
+    // An empty Home listing also requires the target's own-entry check.
+    await leave();
+  }
+  expect(outcomes).toHaveLength(1);
+  expect(outcomes[0].kind).toBe("committed");
+  return outcomes[0];
+}
+
 describe("row-shell-live", () => {
+  it("recovers a leave on another device after both native servers restart", async () => {
+    const dir = await Deno.makeTempDir();
+    try {
+      const build = resolve(
+        Deno.env.get("CARGO_TARGET_DIR") ?? join(dir, "target"),
+      );
+      await run("cargo", [
+        "build",
+        "--locked",
+        "--target-dir",
+        build,
+        "-p",
+        "commonfabric-core-server",
+        "-p",
+        "commonfabric-core-compiler",
+      ], new URL("../../core/", import.meta.url));
+      const server = join(build, "debug", "commonfabric-row-server");
+      const seed = crypto.getRandomValues(new Uint8Array(32));
+      const principal = new SigningKey(seed.slice());
+      const owner = new SigningKey();
+      const room = await directory(join(dir, "room"), owner.did, principal.did);
+      const entry = new URL(
+        "../../../patterns-row/system/home-protocols/",
+        import.meta.url,
+      );
+      const out = join(dir, "personal");
+      await run(join(build, "debug", "commonfabric-compiler"), [
+        "--compile",
+        fromFileUrl(new URL("main.tsx", entry)),
+        "--check-lock",
+        fromFileUrl(new URL("root.lock", entry)),
+        "--out-dir",
+        out,
+      ]);
+      const personal = await directory(
+        out,
+        principal.did,
+        principal.did,
+        join(out, "root.plan"),
+      );
+      const both = (visit: (a: Deployment, b: Deployment) => Promise<void>) =>
+        room(server, (a) => personal(server, (b) => visit(a, b)));
+      let target: Instance;
+      let home: Installed;
+      let first: EventOutcome;
+      let firstDelegate: string;
+      await both(async (a, b) => {
+        await using admin = await connect(a);
+        await authenticateSocket(admin.socket, {
+          key: owner,
+          identity: a.identity,
+        });
+        await using user = await connect(b);
+        const welcome = await authenticateSocket(user.socket, {
+          key: principal,
+          identity: b.identity,
+        });
+        target = await createSpace(admin.socket, owner);
+        // Retain read access to the original receipt after leaving.
+        await grant(admin.socket, target, owner);
+        await grant(admin.socket, target, owner, principal.did);
+        home = await installation(b, welcome.token);
+        const expected = await record(user.socket, home, target.space);
+        const { device, delegate } = await newDevice(seed);
+        firstDelegate = delegate;
+        first = await attempt(a, b, target, home, device, true);
+        expect(first.clientEventId).toBe(expected);
+      });
+      await both(async (a, b) => {
+        const { device, delegate } = await newDevice(seed);
+        expect(delegate).not.toBe(firstDelegate);
+        const retry = await attempt(a, b, target, home, device);
+        expect(retry).toEqual(first);
+        await using admin = await connect(a);
+        await authenticateSocket(admin.socket, {
+          key: owner,
+          identity: a.identity,
+        });
+        await using user = await connect(b);
+        await authenticateSocket(user.socket, {
+          key: principal,
+          identity: b.identity,
+        });
+        await grant(admin.socket, target, owner, principal.did);
+        // The prior cleanup left Home empty. The new grant is already live.
+        await expect(attempt(a, b, target, home, device)).rejects.toThrow(
+          "Target absence unconfirmed",
+        );
+        const expected = await record(user.socket, home, target.space);
+        const next = await attempt(a, b, target, home, device);
+        expect(next.clientEventId).toBe(expected);
+        expect(next.clientEventId).not.toBe(first.clientEventId);
+      });
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  });
+
   it("joins by fragment with a linked device and recovers three gestures across a required update", async () => {
     const owner = new SigningKey();
     const seed = crypto.getRandomValues(new Uint8Array(32));

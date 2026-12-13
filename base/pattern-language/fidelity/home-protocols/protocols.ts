@@ -1,6 +1,6 @@
 /** Client steps for joining, leaving and offering a space across two commits. */
 
-import { deriveProtocolEventId } from "./steps.ts";
+import { deriveProtocolEventId } from "./event-id.ts";
 
 export { deriveProtocolEventId };
 
@@ -91,8 +91,11 @@ export interface LeaveClient {
   /** Resolves on commit or confirmed absence of the principal's own entry. */
   leave(spaceId: Uint8Array, eventId: Uint8Array): Promise<void>;
 
-  /** Removes the directory entry after the target step succeeds. */
-  removeSpace(eventId: Uint8Array, row: { spaceId: string }): Promise<void>;
+  /** Removes only the observed row after the target step succeeds. */
+  removeSpace(
+    eventId: Uint8Array,
+    row: { spaceId: string; membershipRowId: string },
+  ): Promise<void>;
 }
 
 /** Derives both steps from the Home row that survives until cleanup commits. */
@@ -106,11 +109,13 @@ export async function runLeaveProtocol(
   const membership = new Uint8Array(64);
   membership.set(space);
   membership.set(identifier(row, 32), 32);
+  const membershipRowId = membership.subarray(32).toHex();
   await client.leave(space.slice(), deriveProtocolEventId(membership, "leave"));
   await client.removeSpace(
     deriveProtocolEventId(membership, "remove-home-space"),
     {
       spaceId: space.toHex(),
+      membershipRowId,
     },
   );
 }

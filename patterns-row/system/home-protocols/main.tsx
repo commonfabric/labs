@@ -47,23 +47,19 @@ const recordSpace = handler<
 >(({ spaceId, rootAddress, title, role }, s, { issuer, time }) => {
   requireOwner(s.owner, issuer);
   const row = s.spaces.find((r) => r.spaceId === spaceId);
-  if (row === undefined) {
-    s.spaces.push({ spaceId, rootAddress, title, role, joinedAt: time });
-  } else {
-    row.rootAddress = rootAddress;
-    row.title = title;
-    row.role = role;
-  }
+  // A distinct join event always gets a fresh row, even during cleanup.
+  if (row !== undefined) s.spaces.remove(row);
+  s.spaces.push({ spaceId, rootAddress, title, role, joinedAt: time });
 });
 
 const removeSpace = handler<
-  { spaceId: string },
+  { membership: Space; spaceId: string },
   Pick<HomeState, "owner" | "spaces">
 >(
-  ({ spaceId }, s, { issuer }) => {
+  ({ membership, spaceId }, s, { issuer }) => {
     requireOwner(s.owner, issuer);
     const row = s.spaces.find((r) => r.spaceId === spaceId);
-    if (row !== undefined) s.spaces.remove(row);
+    if (row !== undefined && row === membership) s.spaces.remove(row);
   },
 );
 
@@ -115,7 +111,7 @@ export const Home = pattern((s: PatternState<HomeState>, { viewer }) => {
       recordSpace: "owner",
       removeSpace: "owner",
     },
-    spaces,
+    spaces: spaces.map((row) => ({ membership: row, spaceId: row.spaceId })),
     activeOffers,
     inboxSummary: activeOffers.length,
     recordSpace: recordSpace(s),

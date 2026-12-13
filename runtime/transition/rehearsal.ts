@@ -22,6 +22,8 @@ import { guarded, immutable, type Observer } from "./src/source.ts";
 import { connect, destination, readWindow } from "./src/target.ts";
 import { topicInventory, topicViews } from "./src/topic-inventory.ts";
 
+const carry = ["topics", "comments"] as const;
+
 const tables = [
   "authorization",
   "invocation",
@@ -149,7 +151,7 @@ async function measure(
         viewers,
         createdAtMs: Date.now(),
         rehearsal: true,
-        carry: ["topics", "comments"],
+        carry,
         bindings: source.bindings,
         spaces: {
           [basename(source.path)]: {
@@ -355,7 +357,14 @@ export async function rehearse(
 if (import.meta.main) {
   try {
     const args = parseArgs(Deno.args, {
-      string: ["snapshot", "target-dir", "limit", "inventory"],
+      string: [
+        "snapshot",
+        "target-dir",
+        "limit",
+        "inventory",
+        "allow-empty-kind",
+      ],
+      collect: ["allow-empty-kind"],
       boolean: ["full", "json", "require-actual-carry"],
       unknown: () => {
         throw new Error("Unknown option");
@@ -364,6 +373,14 @@ if (import.meta.main) {
     if (
       !args.snapshot || args._.length || (args.full && args.limit !== undefined)
     ) throw new Error("Expected a snapshot and either a limit or full scan");
+    const allowed = args["allow-empty-kind"];
+    if (
+      allowed.length &&
+      (!args["require-actual-carry"] || allowed.length !== 1 ||
+        !carry.some((kind) => kind === allowed[0]))
+    ) {
+      throw new Error("Expected one optional carry kind in strict mode");
+    }
     const report = await rehearse(
       args.snapshot,
       args["target-dir"] ?? Deno.env.get("TMPDIR") ?? "/tmp",
@@ -374,10 +391,22 @@ if (import.meta.main) {
           : undefined,
       },
     );
-    console.log(JSON.stringify(report, null, args.json ? 0 : 2));
+    const missing = carry.filter((kind) =>
+      kind !== allowed[0] && !(report.actual[kind].carried > 0)
+    );
+    console.log(JSON.stringify(
+      {
+        ...report,
+        ...(args["require-actual-carry"]
+          ? { strict: { allowedEmpty: allowed, missing } }
+          : {}),
+      },
+      null,
+      args.json ? 0 : 2,
+    ));
     if (
       report.actual.parity.some((v) => v.differences) ||
-      (args["require-actual-carry"] && !report.actual.compared)
+      (args["require-actual-carry"] && missing.length > 0)
     ) Deno.exitCode = 1;
   } catch (error) {
     const item = error instanceof TransitionFailure
