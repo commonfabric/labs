@@ -200,7 +200,6 @@ pub(crate) fn execute(
 ) -> Result<(Run, Option<FunctionId>), crate::Refusal> {
     let environment = Evaluator {
         world,
-        #[cfg(not(target_arch = "wasm32"))]
         session_inputs: None,
         ..*evaluator
     };

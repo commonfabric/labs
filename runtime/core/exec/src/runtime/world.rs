@@ -391,6 +391,19 @@ pub struct Staged {
     pub label: TimedLabel,
 }
 
+impl Staged {
+    pub(crate) fn is_session(&self, plan: &ExecutablePlan) -> bool {
+        let key = match &self.change {
+            Change::Set(key, ..)
+            | Change::Create(key, ..)
+            | Change::Remove(key)
+            | Change::MoveAfter(key, _) => key,
+            _ => return false,
+        };
+        plan.relations[&key.relation].scope == Scope::PerSession
+    }
+}
+
 impl RowKey {
     /// Lower bound for all keys of a relation in snapshot and overlay maps.
     pub(crate) fn start(relation: RelationId) -> Self {

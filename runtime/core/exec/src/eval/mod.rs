@@ -102,8 +102,9 @@ pub struct Evaluator<'a> {
     #[cfg(not(target_arch = "wasm32"))]
     pub allocations: Option<&'a EventAllocations>,
     /// Authenticated CLIENT-53 inputs for this event only.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub session_inputs: Option<&'a BTreeMap<(RowKey, FieldId), Datum>>,
+    pub session_inputs: Option<&'a PlanTable<(RowKey, FieldId), Datum>>,
+    /// Only the originating browser applies the session part of a committed event.
+    pub(crate) committed_session: bool,
     /// Optional measurements for trusted execution and replay.
     pub derivations: Option<&'a DerivationCounters>,
     pub audit: Option<&'a Audit<'a>>,
@@ -151,8 +152,8 @@ impl<'a> Evaluator<'a> {
             policies: Some(&world.policies),
             #[cfg(not(target_arch = "wasm32"))]
             allocations: None,
-            #[cfg(not(target_arch = "wasm32"))]
             session_inputs: None,
+            committed_session: false,
             writer_authority,
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
             reader: None,
@@ -431,7 +432,6 @@ impl<'a> Evaluator<'a> {
         }
         self.check_arguments(definition.function, &args)?;
         let mut world = self.world.clone();
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(inputs) = self.session_inputs {
             for ((key, field), value) in inputs {
                 if !self.in_scope(key)
@@ -601,6 +601,42 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// Captures a declared session input independently of a failed prediction.
+    /// The wire carries no labels, so only public values qualify on this path.
+    pub(crate) fn public_session_input(
+        &self,
+        key: &RowKey,
+        field: FieldId,
+        labels: &mut LabelDictionary,
+    ) -> Option<Datum> {
+        let relation = &self.plan.relations[&key.relation];
+        if relation.scope != Scope::PerSession || !self.in_scope(key) {
+            return None;
+        }
+        let row = self.world.rows.get(key)?;
+        let public = labels.public();
+        if row.existence != public
+            || cfc::membership(self.world, key.relation, labels).ok()? != public
+        {
+            return None;
+        }
+        let value = cfc::project_field(
+            self.world,
+            (key.relation, field),
+            &relation.fields[&field].ty,
+            row.fields.get(&field),
+            labels,
+        )
+        .ok()?;
+        require_available(&value, labels).ok()?;
+        fn public_value(value: &Datum, public: &TimedLabel) -> bool {
+            value.label == *public && value.children().all(|child| public_value(child, public))
+        }
+        (public_value(&value, &public)
+            && cfc::readable(&value, self.session.clearance(), labels).ok()?)
+        .then_some(value)
+    }
+
     /// Resolves a declared instance input against the current overlay.
     pub fn input(&self, id: InputId, labels: &mut LabelDictionary) -> Result<Datum, Refusal> {
         let def = self.plan.inputs.get(&id).ok_or(Refusal::Missing)?;
@@ -622,7 +658,6 @@ impl<'a> Evaluator<'a> {
             ));
         }
         let value = data.fields.get(field);
-        #[cfg(not(target_arch = "wasm32"))]
         let value = self
             .session_inputs
             .and_then(|inputs| inputs.get(&(row.clone(), *field)))

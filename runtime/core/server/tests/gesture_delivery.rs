@@ -278,10 +278,7 @@ async fn mixed_write_finalizes_a_captured_draft_even_when_the_handler_only_write
     app.shutdown().await;
 }
 
-#[tokio::test]
-async fn predicted_publication_rolls_back_to_the_losing_draft() {
-    // Both clients can predict the first publication from their local image.
-    // Only the first submission to reach the server can claim it.
+fn predicted_editor() -> CompiledPlan {
     let source = EDITOR.replace(
         r#"s, { issuer }) => {
   if (s.owner === undefined) s.owner = issuer;
@@ -289,7 +286,14 @@ async fn predicted_publication_rolls_back_to_the_losing_draft() {
         r#"s) => {
   if (s.published !== "") throw new Error("Already published");"#,
     );
-    check_publication(compile(&source), true).await;
+    compile(&source)
+}
+
+#[tokio::test]
+async fn predicted_publication_rolls_back_to_the_losing_draft() {
+    // Both clients can predict the first publication from their local image.
+    // Only the first submission to reach the server can claim it.
+    check_publication(predicted_editor(), true).await;
 }
 
 async fn check_publication(compiled: CompiledPlan, predict: bool) {
@@ -329,6 +333,185 @@ async fn check_publication(compiled: CompiledPlan, predict: bool) {
     for i in 0..2 {
         assert_eq!(app.view(i).one("p").text, "first");
     }
+    app.shutdown().await;
+}
+
+const POLL: &str = r#"
+import { handler, pattern, UI, type PatternState, type PerSession, type PerSpace,
+  type Principal, type Default, type Confidential, type CurrentPrincipal, type WriteAuthorizedBy } from "@commonfabric/pattern-language";
+interface Option { title: string; author: Principal }
+interface State {
+  host?: PerSpace<Principal>;
+  draft: PerSession<Confidential<Default<string, "">, readonly [{
+    type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+  }]>>;
+  options: PerSpace<Default<Option[], []>>;
+}
+interface Poll extends State {
+  options: WriteAuthorizedBy<State["options"], typeof add>;
+}
+const claim = handler<void, State>((_, s, { issuer }) => {
+  if (s.host === undefined) s.host = issuer;
+});
+const edit = handler<{ detail: { value: string } }, Pick<State, "draft">>(
+  ({ detail }, s) => { s.draft = detail.value; }
+);
+const add = handler<{ detail: { value: string } }, State>(({ detail }, s, { issuer }) => {
+  if (s.host !== issuer) throw new Error("Only the host can add an option");
+  const title = detail.value.trim();
+  if (title === "") return;
+  s.options.push({ title, author: issuer });
+  s.draft = "";
+});
+export const Ballot = pattern((s: PatternState<Poll>) => {
+  const submission = { value: s.draft };
+  const addHere = add(s);
+  return { [UI]: <div>
+    <button onClick={claim(s)}>Claim</button>
+    <cf-input value={s.draft} oncf-input={edit(s)} oncf-submit={addHere} />
+    <button onClick={() => addHere({ detail: submission })}>Add</button>
+    {s.options.map(item => <span>{item.title}</span>)}
+  </div> };
+});
+"#;
+
+#[tokio::test]
+async fn confirmed_option_clears_only_the_committed_draft() {
+    let mut app = Harness::install(compile(POLL), &[1, 2]).await;
+    let claim = app.fire(0, click("Claim")).await;
+    assert!(matches!(claim.outcome, Some(Outcome::Committed { .. })));
+    for (actor, title) in [(0, "Noodles"), (1, "Sushi")] {
+        app.fire(actor, edit(title)).await;
+        let submission = app.submit(actor, publish(title));
+        let event = submission.event.as_ref().expect("missing server event");
+        assert!(
+            event.session_values.is_empty(),
+            "a blind clear sends no draft"
+        );
+        assert!(!submission.predicted.refused);
+        assert_eq!(submission.predicted.one("cf-input").value, title);
+        assert_eq!(
+            submission.predicted.all("span").count(),
+            if actor == 0 { 0 } else { 1 }
+        );
+        let result = app.settle(submission).await;
+        if actor == 0 {
+            assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+            assert_eq!(app.view(actor).one("cf-input").value, "");
+        } else {
+            assert!(matches!(result.outcome, Some(Outcome::Refused { .. })));
+            assert_eq!(app.view(actor).one("cf-input").value, title);
+            assert_eq!(result.broadcasts, 0);
+        }
+        for viewer in 0..2 {
+            assert_eq!(app.view(viewer).one("span").text, "Noodles");
+        }
+    }
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn confirmed_button_clears_a_private_capture_only_after_commit() {
+    let mut app = Harness::install(compile(POLL), &[1, 2]).await;
+    app.fire(0, click("Claim")).await;
+    app.fire(0, edit("Sushi")).await;
+    let add = app.submit(0, click("Add"));
+    assert_eq!(add.predicted.one("cf-input").value, "Sushi");
+    assert_eq!(add.predicted.all("span").count(), 0);
+    assert!(matches!(
+        app.settle(add).await.outcome,
+        Some(Outcome::Committed { .. })
+    ));
+    assert_eq!(app.view(1).one("span").text, "Sushi");
+    assert_eq!(app.view(0).one("cf-input").value, "");
+
+    // A successful early return has no session write to finalize.
+    app.fire(0, edit("  ")).await;
+    let blank = app.fire(0, click("Add")).await;
+    assert!(matches!(blank.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("cf-input").value, "  ");
+    assert_eq!(app.view(1).one("span").text, "Sushi");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn confirmed_option_preserves_newer_typing_on_commit_and_refusal() {
+    let mut app = Harness::install(compile(POLL), &[1, 2]).await;
+    app.fire(0, click("Claim")).await;
+    for actor in 0..2 {
+        app.fire(actor, edit("Noodles")).await;
+        let submission = app.submit(actor, publish("Noodles"));
+        app.fire(actor, edit("Curry")).await;
+        assert_eq!(app.view(actor).one("cf-input").value, "Curry");
+        let result = app.settle(submission).await;
+        assert!(matches!(
+            (actor, result.outcome),
+            (0, Some(Outcome::Committed { .. })) | (1, Some(Outcome::Refused { .. }))
+        ));
+        assert_eq!(app.view(actor).one("cf-input").value, "Curry");
+    }
+    assert_eq!(app.view(1).one("span").text, "Noodles");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn confirmed_submission_captures_session_inputs_while_host_claim_is_pending() {
+    let source = POLL
+        .replace("detail.value.trim()", "s.draft.trim()")
+        .replace(
+            r#"Confidential<Default<string, "">, readonly [{
+    type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+  }]>"#,
+            r#"Default<string, "">"#,
+        );
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    app.fire(0, edit("Noodles")).await;
+    // The browser still sees an empty host when it submits the next event.
+    let claim = app.submit(0, click("Claim"));
+    let add = app.submit(0, publish(""));
+    assert!(!add.event.as_ref().unwrap().session_values.is_empty());
+    assert_eq!(add.predicted.one("cf-input").value, "Noodles");
+    assert!(matches!(
+        app.settle(claim).await.outcome,
+        Some(Outcome::Committed { .. })
+    ));
+    assert!(matches!(
+        app.settle(add).await.outcome,
+        Some(Outcome::Committed { .. })
+    ));
+    assert_eq!(app.view(0).one("cf-input").value, "");
+    assert_eq!(app.view(0).one("span").text, "Noodles");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn private_session_read_cannot_publish_to_a_shared_collection() {
+    let source = POLL.replace("detail.value.trim()", "s.draft.trim()");
+    let mut app = Harness::install(compile(&source), &[1, 2]).await;
+    app.fire(0, click("Claim")).await;
+    app.fire(0, edit("private")).await;
+    let result = app.fire(0, publish("")).await;
+    assert!(matches!(result.outcome, Some(Outcome::Refused { .. })));
+    assert!(result.submission.event.unwrap().session_values.is_empty());
+    assert_eq!(result.broadcasts, 0);
+    assert_eq!(app.view(0).one("cf-input").value, "private");
+    assert_eq!(app.view(1).all("span").count(), 0);
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn predicted_publication_preserves_newer_typing() {
+    let mut app = Harness::install(predicted_editor(), &[1]).await;
+    app.fire(0, edit("first")).await;
+    let submission = app.submit(0, publish(""));
+    assert_eq!(submission.predicted.one("cf-input").value, "");
+    app.fire(0, edit("second")).await;
+    assert_eq!(app.view(0).one("cf-input").value, "second");
+    assert_eq!(app.view(0).one("p").text, "first");
+    let result = app.settle(submission).await;
+    assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("cf-input").value, "second");
+    assert_eq!(app.view(0).one("p").text, "first");
     app.shutdown().await;
 }
 

@@ -170,10 +170,28 @@ pub struct Submission {
 }
 
 struct SessionOverlay {
+    ordinal: u64,
     space: Vec<u8>,
     instance: Vec<u8>,
     plan: PlanHash,
     edits: Vec<Staged>,
+}
+
+impl SessionOverlay {
+    /// A later gesture owns the fields it edited, even if a pending
+    /// submission settles after it or the user typed the same text again.
+    fn replaces(&self, older: &Staged) -> bool {
+        self.edits
+            .iter()
+            .any(|newer| match (&newer.change, &older.change) {
+                (RowChange::Set(a, f, _), RowChange::Set(b, g, _)) => a == b && f == g,
+                (
+                    RowChange::Create(a, _) | RowChange::Remove(a),
+                    RowChange::Set(b, ..) | RowChange::Create(b, _) | RowChange::Remove(b),
+                ) => a == b,
+                _ => false,
+            })
+    }
 }
 
 /// Applies only edits belonging to this mount in the active session.
@@ -222,7 +240,9 @@ struct Pending {
     ordinal: u64,
     time: i64,
     handler: Option<HandlerId>,
+    confirmed_mixed: bool,
     args: Vec<Datum>,
+    session_values: PlanTable<(crate::RowKey, FieldId), Datum>,
     template: TemplateId,
     holes: PlanKeys<HoleId>,
     edits: Vec<Staged>,
@@ -520,6 +540,7 @@ impl BrowserCore {
         }
         let mut rejected = PlanSet::new();
         let mut completed = PlanSet::new();
+        let mut recovered = PlanMap::new();
         let mut rekeys = PlanMap::new();
         let mut finalized = Vec::new();
         let mut seen = PlanSet::new();
@@ -527,10 +548,10 @@ impl BrowserCore {
             if !seen.insert(settlement.id.clone()) {
                 return Err(Refusal::InvalidInput);
             }
-            let Some(event) = self
+            let Some(index) = self
                 .pending
                 .iter()
-                .find(|pending| pending.id == settlement.id)
+                .position(|pending| pending.id == settlement.id)
             else {
                 continue;
             };
@@ -548,10 +569,26 @@ impl BrowserCore {
                             return Err(Refusal::InvalidInput);
                         }
                     }
-                    for (&id, site) in &event.allocations {
+                    // Resolve provisional references in recovered session
+                    // edits against the same allocation map as predictions.
+                    let event = &self.pending[index];
+                    let replay = if event.confirmed_mixed && event.edits.is_empty() {
+                        self.committed_session(index).ok()
+                    } else {
+                        None
+                    };
+                    let allocations = replay
+                        .as_ref()
+                        .map_or(&self.pending[index].allocations, |run| {
+                            &run.observations.allocations
+                        });
+                    for (&id, site) in allocations {
                         if let Some(&new) = mapped.get(site) {
                             rekeys.insert(id, new);
                         }
+                    }
+                    if let Some(run) = replay {
+                        recovered.insert(settlement.id.clone(), run.changes);
                     }
                     // A gesture can still name an earlier replay's provisional row.
                     for dependent in &self.pending {
@@ -585,6 +622,9 @@ impl BrowserCore {
             {
                 rejected.insert(entry.id);
             } else if completed.contains(&entry.id) {
+                if let Some(edits) = recovered.remove(&entry.id) {
+                    entry.edits = edits;
+                }
                 for (&old, &new) in &rekeys {
                     for edit in &mut entry.edits {
                         match &mut edit.change {
@@ -616,12 +656,13 @@ impl BrowserCore {
                 let snapshot = &self.snapshots[&entry.subscription];
                 let mut edits = entry.edits;
                 edits.retain(|edit| {
-                    prediction::local(&verified, edit)
+                    edit.is_session(&verified)
                         || (entry.plan != snapshot.request.plan
                             && slots::bound_user_edit(&verified, &snapshot.policy, edit))
                 });
                 if !edits.is_empty() {
                     finalized.push(SessionOverlay {
+                        ordinal: entry.ordinal,
                         space: entry.space,
                         instance: entry.instance,
                         plan: entry.plan,
@@ -632,7 +673,11 @@ impl BrowserCore {
                 entry.dependencies.retain(|id| !completed.contains(id));
                 for (&old, &new) in &rekeys {
                     if entry.causes.remove(&old).is_some() {
-                        for arg in &mut entry.args {
+                        for arg in entry
+                            .args
+                            .iter_mut()
+                            .chain(entry.session_values.values_mut())
+                        {
                             rewrite_reference(arg, old, new);
                         }
                     }
@@ -852,6 +897,7 @@ impl BrowserCore {
         let bindings = PlanTable::new();
         let mut candidates = Vec::new();
         Replay {
+            local: &self.session_local,
             request: &request,
             plan: &verified,
             identity: &identity,
@@ -916,6 +962,7 @@ impl BrowserCore {
         let mut session_fields = binding.session_reads.clone();
         let mut edits = vec![];
         let mut handler = None;
+        let mut confirmed_mixed = false;
         if let Target::Handler(id, captures) = &target {
             let def = &verified.executable().handlers[id];
             session_fields.extend(session_reads(verified.executable(), def, &policy));
@@ -936,6 +983,8 @@ impl BrowserCore {
                 || !session_fields.is_empty()
                 || writes_session
             {
+                handler = Some(*id);
+                confirmed_mixed = writes_session && binding.prediction == Prediction::ConfirmedOnly;
                 let run = if session_local {
                     evaluator.run_handler(
                         *id,
@@ -943,26 +992,42 @@ impl BrowserCore {
                         ordinal,
                         &mut self.labels,
                         BUDGET,
-                    )?
+                    )
                 } else {
-                    evaluator.predict_handler(
-                        *id,
-                        args.clone(),
-                        ordinal,
-                        &mut self.labels,
-                        BUDGET,
-                    )?
+                    evaluator.predict_handler(*id, args.clone(), ordinal, &mut self.labels, BUDGET)
                 };
-                handler = Some(*id);
-                observed.allocations = observed.extend_reads(run.observations);
-                edits = run.changes;
+                match run {
+                    Ok(run)
+                        if run.result.is_ok()
+                            || binding.prediction != Prediction::ConfirmedOnly =>
+                    {
+                        observed.allocations = observed.extend_reads(run.observations);
+                        edits = run.changes;
+                    }
+                    Err(error) if binding.prediction != Prediction::ConfirmedOnly => {
+                        return Err(error);
+                    }
+                    // A failed confirmed-only run contributes no edits or
+                    // observations. Capture its declared inputs independently.
+                    _ => {
+                        for (row, field) in world.inputs.values() {
+                            let slot = FieldUse {
+                                relation: row.relation,
+                                field: *field,
+                            };
+                            if session_fields.contains(&slot)
+                                && let Some(value) =
+                                    evaluator.public_session_input(row, *field, &mut self.labels)
+                            {
+                                observed.fields.insert((row.clone(), *field), value);
+                            }
+                        }
+                    }
+                }
             }
         }
         let event = if session_local {
-            if !edits
-                .iter()
-                .all(|entry| prediction::local(&verified, entry))
-            {
+            if !edits.iter().all(|entry| entry.is_session(&verified)) {
                 return Err(Refusal::Refused);
             }
             let inputs = views::session_fields(
@@ -1014,6 +1079,7 @@ impl BrowserCore {
                 session_values: values,
             });
             self.session_local.push(SessionOverlay {
+                ordinal,
                 space: request.space,
                 instance: request.instance,
                 plan,
@@ -1056,7 +1122,9 @@ impl BrowserCore {
                 ordinal,
                 time: session.event_time(),
                 handler,
+                confirmed_mixed,
                 args,
+                session_values: session_values.clone(),
                 template,
                 holes: match &binding.prediction {
                     Prediction::Predict { holes } => holes.clone(),
@@ -1277,38 +1345,62 @@ impl BrowserCore {
         Ok(world)
     }
 
+    /// Recovers the session writes on the pre-frame image when a confirmed
+    /// event could not be predicted. A fault leaves the draft intact.
+    fn committed_session(&mut self, index: usize) -> Result<crate::runtime::Run, Refusal> {
+        let id = self.pending[index].subscription;
+        let policy = self.delivery_policy(id)?;
+        let request = self.snapshots[&id].request.clone();
+        let root;
+        let world = if same_target(&request, &self.pending[index]) {
+            root = self.world(&request, &policy)?;
+            &root
+        } else {
+            self.trees
+                .session_world(&self.pending[index])
+                .ok_or(Refusal::Missing)?
+        };
+        let event = &self.pending[index];
+        let browser = self.session.as_ref().ok_or(Refusal::Missing)?;
+        let (session, _) = policy.session(browser, 0, &self.labels)?;
+        let session = session.at_event_time(event.time);
+        let verified = self.plans[&event.plan].verified();
+        let identity = prediction_identity(browser);
+        let bindings = PlanTable::new();
+        let authority = PlanTable::new();
+        let mut evaluator =
+            Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
+        evaluator.session_inputs = Some(&event.session_values);
+        evaluator.committed_session = true;
+        evaluator.run_handler(
+            event.handler.ok_or(Refusal::Missing)?,
+            event.args.clone(),
+            event.ordinal,
+            &mut self.labels,
+            BUDGET,
+        )
+    }
+
     // A finalized session owns current row state, independent of pending capacity.
     fn finalize(&mut self, mut overlay: SessionOverlay) {
         if overlay.edits.is_empty() {
             return;
         }
-        let current = self.session_local.iter_mut().find(|state| {
-            state.space == overlay.space
-                && state.instance == overlay.instance
-                && state.plan == overlay.plan
-        });
-        let Some(current) = current else {
-            self.session_local.push(overlay);
-            return;
-        };
-        for edit in overlay.edits.drain(..) {
-            match &edit.change {
-                RowChange::Set(key, field, _) => {
-                    current.edits.retain(
-                        |old| !matches!(&old.change, RowChange::Set(k,f,_) if k==key && f==field),
-                    );
+        for current in &mut self.session_local {
+            if current.space == overlay.space
+                && current.instance == overlay.instance
+                && current.plan == overlay.plan
+            {
+                if current.ordinal > overlay.ordinal {
+                    overlay.edits.retain(|edit| !current.replaces(edit));
+                } else {
+                    current.edits.retain(|edit| !overlay.replaces(edit));
                 }
-                RowChange::Create(key, _) | RowChange::Remove(key) => {
-                    current.edits.retain(|old| match &old.change {
-                        RowChange::Set(k, ..) | RowChange::Create(k, _) | RowChange::Remove(k) => {
-                            k != key
-                        }
-                        _ => unreachable!("session row edits"),
-                    });
-                }
-                _ => unreachable!("session row edits"),
             }
-            current.edits.push(edit);
+        }
+        self.session_local.retain(|state| !state.edits.is_empty());
+        if !overlay.edits.is_empty() {
+            self.session_local.push(overlay);
         }
     }
 
@@ -1333,6 +1425,7 @@ impl BrowserCore {
             });
             if let Ok((session, mut world)) = state {
                 Replay {
+                    local: &self.session_local,
                     request: &request,
                     plan: &installed.verified(),
                     identity: &identity,
@@ -1467,6 +1560,7 @@ impl BrowserCore {
             }
             trees.remove(request.id);
             Replay {
+                local: &self.session_local,
                 request: &request,
                 plan: &verified,
                 identity: &identity,
@@ -1503,6 +1597,7 @@ fn writes_to(effects: &EffectSummary, matches: impl Fn(&RelationId) -> bool) -> 
 /// Each replay starts from an authenticated snapshot. A failed dependency
 /// suppresses later predictions in the same pass.
 struct Replay<'a> {
+    local: &'a [SessionOverlay],
     request: &'a BrowserSubscription,
     plan: &'a crate::VerifiedPlan<'a>,
     identity: &'a SpaceIdentity,
