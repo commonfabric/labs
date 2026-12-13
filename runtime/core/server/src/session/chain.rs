@@ -1,0 +1,258 @@
+//! Deployment policy for verified identity statements. Only the server retains
+//! the chain. Event checks return provenance for the caller to record on agent writes.
+
+use std::sync::Arc;
+
+use commonfabric_core_abi::session::{Closing, Open, Refused};
+use commonfabric_core_exec::roles::{Role, SpaceRoles, role};
+use commonfabric_core_identity::{
+    Authority, Covered, Delegation, DelegationId, Kind, LineageId, MlDsa65Did, Revocation,
+    Role as Ceiling, Scope, SpaceId, Target, verify_chain, verify_principal_signature,
+};
+use commonfabric_core_kernel::{Atom, Label, is_more_restrictive_cnf};
+use commonfabric_core_store::events::PrincipalId;
+
+use crate::{HostResult, protocol::ReasonClass};
+
+/// RULING-PENDING(IDENT-18) The home-space owner supplies a monotone view
+/// and appends records outside reversible row history. An unavailable view
+/// returns None. Implementations must not call back into the session registry.
+pub trait Revocations: Send + Sync {
+    fn revoked(&self, issuer: &MlDsa65Did, id: DelegationId, delegate: &MlDsa65Did)
+    -> Option<bool>;
+    fn record(&self, issuer: &MlDsa65Did, target: &Target) -> HostResult<()>;
+}
+
+/// RULING-PENDING(IDENT-8) Explicit per-kind caps in milliseconds.
+#[derive(Clone)]
+pub struct Policy {
+    pub represents_ms: u64,
+    pub acts_for_ms: u64,
+    pub revocations: Arc<dyn Revocations>,
+}
+
+impl Policy {
+    fn revoked(&self, link: &Delegation) -> bool {
+        self.revocations
+            .revoked(&link.issuer, link.id, &link.delegate)
+            != Some(false)
+    }
+
+    fn accepts(&self, link: &Delegation) -> bool {
+        let cap = match link.kind {
+            Kind::Represents => self.represents_ms,
+            Kind::ActsFor => self.acts_for_ms,
+        };
+        link.expires
+            .is_none_or(|end| end.saturating_sub(link.not_before) <= cap)
+    }
+}
+
+/// RULING-PENDING(IDENT-16) Public provenance of a write made for another.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Provenance {
+    pub issuer: PrincipalId,
+    pub delegations: Vec<DelegationId>,
+}
+
+/// The reviewed payload comes from the host's resolution of the action.
+pub struct Gesture<'a> {
+    pub payload: &'a [u8],
+    pub proof: &'a [u8],
+}
+
+/// The resolved verb and its requirements, supplied by the host at each use.
+pub struct Event<'a> {
+    pub lineage: LineageId,
+    pub export: &'a str,
+    pub requires: Role,
+    pub reviewed: bool,
+    pub evidence: Option<Gesture<'a>>,
+}
+
+/// RULING-PENDING(IDENT-12) No serialization or diagnostic dump of the chain.
+pub struct Verified {
+    authority: Authority,
+    links: Vec<Delegation>,
+    policy: Option<Policy>,
+}
+
+/// Verifies the challenge before doing any work on the presented chain.
+/// RULING-PENDING(IDENT-4) RULING-PENDING(IDENT-17) RULING-PENDING(IDENT-23)
+pub fn verify_open(
+    open: &Open,
+    challenge: &[u8],
+    policy: Option<&Policy>,
+    time: u64,
+) -> Result<Verified, Refused> {
+    let invalid = Refused::Authentication;
+    let signer = open.signing_key.parse().map_err(|_| invalid)?;
+    verify_principal_signature(&open.signing_key, challenge, &open.signature)
+        .map_err(|_| invalid)?;
+    let stated = open
+        .scope
+        .as_deref()
+        .map(Scope::decode)
+        .transpose()
+        .map_err(|_| invalid)?;
+    if open.chain.len() > commonfabric_core_identity::MAX_DELEGATION_CHAIN_LEN {
+        return Err(invalid);
+    }
+    let links = open
+        .chain
+        .iter()
+        .map(|bytes| {
+            let link = Delegation::decode(bytes).map_err(|_| invalid)?;
+            policy
+                .filter(|p| p.accepts(&link))
+                .map(|_| link)
+                .ok_or(invalid)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let authority = verify_chain(&links, &signer, stated.as_ref(), time, |link| {
+        policy.is_none_or(|p| p.revoked(link))
+    })
+    .map_err(|_| invalid)?;
+    Ok(Verified {
+        authority,
+        links,
+        policy: policy.cloned(),
+    })
+}
+
+impl Verified {
+    /// RULING-PENDING(IDENT-3) RULING-PENDING(IDENT-9) RULING-PENDING(IDENT-13)
+    /// Integrity subject. A represented device is only a signing instrument.
+    pub fn principal(&self) -> &MlDsa65Did {
+        &self.authority.principal
+    }
+
+    /// RULING-PENDING(IDENT-14) The sole source of membership and user rows.
+    pub fn access_principal(&self) -> PrincipalId {
+        PrincipalId(self.authority.issuer.digest())
+    }
+
+    pub fn expires(&self) -> Option<u64> {
+        self.authority.expires
+    }
+
+    /// RULING-PENDING(IDENT-17) A principal-only transport cannot apply
+    /// per-request ceilings or separate integrity from access. Further
+    /// delegation is checked independently of row transport.
+    pub(super) fn supports_principal_only(&self) -> bool {
+        let scope = &self.authority.scope;
+        !self.authority.acts_for
+            && scope.spaces == Covered::All
+            && scope.role == Ceiling::Owner
+            && scope.verbs == Covered::All
+            && scope.reads.is_none()
+    }
+
+    /// RULING-PENDING(IDENT-20) Signatures and scopes are immutable. Recheck
+    /// all time intervals and home records at the operation's clock position.
+    pub fn live(&self, time: u64) -> Result<(), Closing> {
+        for link in &self.links {
+            if !link.holds_at(time) || self.policy.as_ref().is_none_or(|p| p.revoked(link)) {
+                return Err(Closing::Authority);
+            }
+        }
+        Ok(())
+    }
+
+    /// RULING-PENDING(IDENT-14) A delegate's own grants never enter the lookup.
+    fn role(&self, space: &SpaceId, members: &SpaceRoles) -> Option<Role> {
+        let scope = &self.authority.scope;
+        if !scope.spaces.contains(space) {
+            return None;
+        }
+        let cap = match scope.role {
+            Ceiling::Owner => Role::Owner,
+            Ceiling::Writer => Role::Writer,
+            Ceiling::Reader => Role::Reader,
+            Ceiling::Sender => Role::Sender,
+        };
+        Some(role(self.access_principal(), members)?.min(cap))
+    }
+
+    /// RULING-PENDING(IDENT-14) RULING-PENDING(IDENT-17) Applies a ceiling
+    /// in addition to the issuer's normal label check on every subscription row.
+    pub fn read(
+        &self,
+        time: u64,
+        space: &SpaceId,
+        members: &SpaceRoles,
+        label: &Label,
+        admits: impl FnOnce(PrincipalId, &Label) -> bool,
+    ) -> Result<bool, Closing> {
+        self.live(time)?;
+        if !self.role(space, members).is_some_and(Role::can_read)
+            || !admits(self.access_principal(), label)
+        {
+            return Ok(false);
+        }
+        Ok(self.authority.scope.reads.as_ref().is_none_or(|bound| {
+            let ceiling: Vec<_> = bound
+                .iter()
+                .map(|id| vec![Atom::User(id.to_string())])
+                .collect();
+            is_more_restrictive_cnf(&label.confidentiality, &ceiling)
+        }))
+    }
+
+    /// RULING-PENDING(IDENT-15) RULING-PENDING(IDENT-16) Call at admission
+    /// and again in batch order before commit. Store provenance only on success.
+    pub fn event(
+        &self,
+        time: u64,
+        space: &SpaceId,
+        members: &SpaceRoles,
+        event: &Event<'_>,
+    ) -> Result<Option<Provenance>, ReasonClass> {
+        self.live(time).map_err(|_| ReasonClass::Policy)?;
+        // RULING-PENDING(IDENT-9) RULING-PENDING(IDENT-15)
+        // Gesture evidence binds the instrument that opened this session.
+        if let Some(gesture) = &event.evidence {
+            let signer = self
+                .links
+                .last()
+                .map_or(self.principal(), |link| &link.delegate);
+            if self.authority.acts_for
+                || verify_principal_signature(signer.as_str(), gesture.payload, gesture.proof)
+                    .is_err()
+            {
+                return Err(ReasonClass::Evidence);
+            }
+        } else if event.reviewed {
+            return Err(if self.authority.acts_for {
+                ReasonClass::Policy
+            } else {
+                ReasonClass::Evidence
+            });
+        }
+        let access = self.role(space, members).ok_or(ReasonClass::NotFound)?;
+        if access < event.requires.max(Role::Writer)
+            || !self
+                .authority
+                .scope
+                .verbs
+                .contains(&(event.lineage, event.export.to_owned()))
+        {
+            return Err(ReasonClass::Policy);
+        }
+        Ok(self.authority.acts_for.then(|| Provenance {
+            issuer: self.access_principal(),
+            delegations: self.links.iter().map(|l| l.id).collect(),
+        }))
+    }
+
+    /// RULING-PENDING(IDENT-18) Checks the live issuer session and signature
+    /// before handing the monotone record to the home space.
+    pub(super) fn revoke(&self, record: &Revocation, time: u64) -> HostResult<()> {
+        let policy = self.policy.as_ref().ok_or("Missing revocation provider")?;
+        if self.principal() != &record.issuer || !self.supports_principal_only() {
+            return Err("Revocation refused".into());
+        }
+        record.verify(&self.links, time, |l| policy.revoked(l))?;
+        policy.revocations.record(&record.issuer, &record.target)
+    }
+}

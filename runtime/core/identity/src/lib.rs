@@ -1,4 +1,5 @@
-//! ML-DSA-65 identities for the compiled row core (IDENT-1, IDENT-23).
+//! ML-DSA-65 identities for the compiled row core.
+//! RULING-PENDING(IDENT-1) RULING-PENDING(IDENT-23)
 //! A signature authenticates its signing key. A session determines its
 //! acting principal separately when applying delegations (IDENT-4).
 //!
@@ -8,7 +9,9 @@
 
 #![forbid(unsafe_code)]
 
+mod delegation;
 mod did;
+pub use delegation::*;
 
 use fips204::{
     ml_dsa_65,
@@ -23,7 +26,8 @@ pub use did::{
     DID_LEN, MlDsa65Did, PrincipalDigest, did_from_public_key, did_peer2, parse_mldsa65_did,
 };
 
-/// The core's sole peer DID type.
+/// RULING-PENDING(IDENT-2) The same identifier type names all principals.
+/// The verifier never infers a person's, profile's or service's kind.
 pub type MlDsaDid = MlDsa65Did;
 
 /// Length of FIPS 204 `pkEncode` in bytes.
@@ -53,6 +57,10 @@ pub type PrincipalSignature = [u8; PRINCIPAL_SIGNATURE_LEN];
 /// Identity failures contain no key material or payload bytes.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum IdentityError {
+    /// Noncanonical, unauthorized, expired, or revoked statement.
+    #[error("invalid delegation or revocation")]
+    InvalidDelegation,
+
     /// The identifier failed canonical peer method 3 parsing.
     #[error("invalid ML-DSA-65 DID")]
     InvalidDid,
