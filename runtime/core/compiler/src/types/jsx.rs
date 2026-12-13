@@ -152,6 +152,9 @@ impl<'a> Checker<'a, '_> {
                     props.insert(n.into(), Field::new(T::String.optional()));
                 }
             }
+            if tag == "textarea" {
+                props.insert("rows".into(), Field::new(T::Number.optional()));
+            }
             if tag == "img" {
                 for n in ["alt", "src"] {
                     props.insert(n.into(), Field::new(T::String));

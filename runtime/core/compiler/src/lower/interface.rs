@@ -174,8 +174,9 @@ impl<'a> Lower<'a, '_> {
         Ok(id)
     }
 
-    // A MemberView names a view by contract, independent of the provider's
-    // local export IDs. Publish that entry point over the same query and body.
+    /// Publishes the common mount point and keeps verb dispatch on the
+    /// provider's own exported handlers. Member lookup resolves names across
+    /// plans, so each name must have exactly one implementation.
     pub(super) fn provide(&mut self, root: &str, output: &Ty) -> Result<()> {
         let fail = || Error::error("", "PLAN-14", "missing interface implementation");
         let path = contract_path(None, output);
@@ -189,62 +190,44 @@ impl<'a> Lower<'a, '_> {
             self.contract(None, output)?;
             self.plan.interface.requires.remove(&id).ok_or_else(fail)?
         };
-        for (&verb, contract) in &def.verbs {
-            let mut export = self
+        for contract in def.verbs.values() {
+            let implementation = self
                 .plan
                 .interface
                 .verbs
                 .values()
                 .find(|v| v.name == contract.name)
-                .ok_or_else(fail)?
-                .clone();
-            let mut handler = self.plan.handlers[&export.handler].clone();
-            handler.exported_verb = Some(verb);
-            export.handler = HandlerId(verb.0);
-            self.plan.handlers.insert(export.handler, handler);
-            self.plan.interface.verbs.insert(verb, export);
+                .ok_or_else(fail)?;
+            if implementation.argument_row_type != contract.argument_row_type
+                || implementation.result != contract.result
+            {
+                return Err(fail());
+            }
         }
-        let local = self
-            .lock
-            .views
-            .active
-            .get(&format!("{root}.[UI]"))
-            .ok_or_else(fail)?;
-        let mut view = self.plan.views[&ViewId(*local)].clone();
         let alias = ViewId(id.0);
-        let tid = TemplateId(id.0);
-        let original = view.template.replace(tid).ok_or_else(fail)?;
-        let mut template = self.plan.templates[&original].clone();
-        template.view = alias;
-        self.plan.templates.insert(tid, template);
-        let labels = self
-            .plan
-            .labels
-            .iter()
-            .filter_map(|(target, label)| match target {
-                LabelTarget::TemplateExistence { template, node } if *template == original => {
-                    Some((
-                        LabelTarget::TemplateExistence {
-                            template: tid,
-                            node: *node,
-                        },
-                        label.clone(),
-                    ))
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        self.plan.labels.extend(labels);
-        self.plan.interface.outputs.insert(
-            alias,
-            ExportOutput {
-                name: export("[UI]"),
-                row_type: view.row_type,
-                fields: Map::new(),
-                label: view.label.clone(),
-            },
+        let local = ViewId(
+            *self
+                .lock
+                .views
+                .active
+                .get(&format!("{root}.[UI]"))
+                .ok_or_else(fail)?,
         );
-        self.plan.views.insert(alias, view);
+        let row_type = def.queries[&ExportQueryId(id.0)].row_type;
+        self.member_view(local, alias, row_type)?;
+        // Several interfaces can share this implementation. Each needs
+        // its view ID for discovery, but name resolution needs one export.
+        if self.plan.interface.provides.is_empty() {
+            self.plan.interface.outputs.insert(
+                alias,
+                ExportOutput {
+                    name: export("[UI]"),
+                    row_type,
+                    fields: Map::new(),
+                    label: self.plan.views[&alias].label.clone(),
+                },
+            );
+        }
         self.plan.interface.provides.insert(id, def);
         Ok(())
     }

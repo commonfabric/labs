@@ -27,7 +27,7 @@ impl<'a> Checker<'a, '_> {
                     t.element_types
                         .iter()
                         .map(|e| {
-                            c.annotation(
+                            c.type_argument(
                                 e.as_ts_type()
                                     .ok_or_else(|| c.bad(s, "write a fixed tuple"))?,
                             )

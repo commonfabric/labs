@@ -218,16 +218,26 @@ pub(super) fn inventory(
                 .insert(name.clone(), f.clone());
         }
     }
-    // An application with constant inputs still needs one stable owner.
+    // The host seeds a singleton for each bound relation. A provider with
+    // constant inputs still needs one owner for its per-row instance handle.
     if needs_owner {
         let path = format!("{root}/PerSpace");
-        rows.entry(path.clone()).or_insert_with(|| Row {
-            path,
-            scope: Scope::PerSpace,
-            fields: Map::new(),
-            collection: None,
-            input: None,
-            key: None,
+        rows.entry(path.clone()).or_insert_with(|| {
+            let name = "[instanceOwner]";
+            d.exports.push(format!("input:{root}.{name}"));
+            d.exports.push(format!("state:{root}.{name}"));
+            let mut owner = Field::new(Ty::Bool);
+            owner
+                .attributes
+                .push(("Default".into(), Some(Ty::Boolean(true))));
+            Row {
+                path,
+                scope: Scope::PerSpace,
+                fields: Map::from([(name.into(), owner)]),
+                collection: None,
+                input: None,
+                key: None,
+            }
         });
     }
     // A reference shares the relation of its collection even when the
@@ -444,7 +454,7 @@ impl Lower<'_, '_> {
         Ok(Some(id))
     }
 
-    /// Resolves the writer by lexical binding and then by permanent handler ID.
+    /// Resolves each writer by lexical binding into one clause of alternatives.
     fn writer(
         &mut self,
         path: &str,
@@ -455,33 +465,48 @@ impl Lower<'_, '_> {
             return Ok(None);
         };
         let fail = || policy_error(&format!("expected a declared handler on {path}"));
-        let Ty::Writer(key) = t else {
-            return Err(fail());
+        let writers = match t {
+            Ty::Tuple(items) if !items.is_empty() => items.as_slice(),
+            _ => std::slice::from_ref(t),
         };
-        let Some(Expression::CallExpression(call)) = self.graph.initializer(key) else {
-            return Err(fail());
-        };
-        let handler = self
-            .handlers
-            .get(&(key.0.clone(), call.span.start))
-            .ok_or_else(fail)?;
-        let atom = PolicyAtom {
-            kind: atom_kind::HANDLER,
-            parameters: vec![AtomParameter::Int {
-                value: i64::from(handler.0),
-            }],
-            guards: Default::default(),
-            evidence: Default::default(),
-        };
+        let mut alternatives = Set::new();
+        for writer in writers {
+            let Ty::Writer(key) = writer else {
+                return Err(fail());
+            };
+            let Some(Expression::CallExpression(call)) = self.graph.initializer(key) else {
+                return Err(fail());
+            };
+            let handler = self
+                .handlers
+                .get(&(key.0.clone(), call.span.start))
+                .ok_or_else(fail)?;
+            alternatives.insert(PolicyAtom {
+                kind: atom_kind::HANDLER,
+                parameters: vec![AtomParameter::Int {
+                    value: i64::from(handler.0),
+                }],
+                guards: Default::default(),
+                evidence: Default::default(),
+            });
+        }
         let mut policy = empty_policy();
         if let Some(id) = base {
             policy.confidentiality = self.plan.policies[&id].confidentiality.clone();
         }
+        // Replacing another writer's evidence requires an explicit floor
+        // for the acting principal on the new value.
+        if alternatives.len() > 1
+            && f.attributes
+                .iter()
+                .any(|(n, _)| n == "AuthoredByCurrentUser")
+        {
+            policy.integrity = IntegrityExpr::Atom {
+                atom: current_principal(atom_kind::AUTHORED_BY),
+            };
+        }
         policy.authorized_writers = Some(Confidentiality {
-            clauses: [PolicyClause {
-                alternatives: [atom].into(),
-            }]
-            .into(),
+            clauses: [PolicyClause { alternatives }].into(),
         });
         Ok(Some(self.install_policy(path, "authorizedWriters", policy)))
     }
