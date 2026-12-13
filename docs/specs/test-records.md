@@ -491,10 +491,11 @@ to that exact workflow ref. **People** hold per-person service accounts
 (`test-records-gh-<username>`, the login lowercased)
 with create on their own `submissions/local/<username>/` folders, minted
 by a dispatch-gated workflow and delivered sealed to a
-requester-generated X25519 identity. Minting revokes the account's
-previous keys before the new one exists — a person holds one live key,
-never two, and re-requesting is how a lost or compromised key is
-rotated — and a daily
+requester-generated X25519 identity. Each of a person's machines holds
+a key of its own. A mint revokes, before the new key exists, the key the
+requesting machine is replacing, or every key of the account when asked
+to, which is how a lost or compromised key is rotated; an account at
+IAM's limit of ten keys also loses its oldest. A daily
 janitor disables accounts after a month without pull-request activity
 in any reporting repository and re-enables them on return. The accounts
 live in a project of their own, `cf-test-record-keys`, which holds

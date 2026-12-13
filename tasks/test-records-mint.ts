@@ -11,7 +11,7 @@
  * recipient's fingerprint.
  *
  *   deno run -A tasks/test-records-mint.ts --recipient <string>
- *     --username <github-login> --out <dir>
+ *     --username <github-login> --revoke <all|none|key-id> --out <dir>
  */
 
 import { delay } from "@std/async/delay";
@@ -27,6 +27,8 @@ import {
   DATASET_PREFIXES,
   KEY_HOLDER_PROJECT,
   LABS_STORE,
+  parseRevocation,
+  type Revocation,
 } from "./test-records-config.ts";
 
 /**
@@ -251,17 +253,21 @@ export function isAccountNotVisible(
   return text.includes(email) && text.includes("does not exist");
 }
 
+/** How many user-managed keys IAM lets one service account hold. */
+export const KEYS_PER_ACCOUNT = 10;
+
 /**
  * Mints one key and returns the key file JSON with cf_username added.
- * Every user-managed key the account held is revoked before the new one
- * is created: a person holds one live key, so re-requesting rotates, and
- * a lost or compromised key stops working as early as it can rather than
- * as late as it can.
+ * Each machine holds a key of its own, so before the new key is created
+ * the mint revokes what `revocation` names: the key this machine is
+ * replacing, every key (the response to a leak), or none (a machine
+ * with no key yet). An account at IAM's limit also loses its oldest
+ * keys, by when they were created.
  *
- * Revoking first is also what makes a failure part way through leave
- * nothing behind. A mint that fails after creating a key would leave one
- * nobody holds, live, counting against the ten a service account may
- * have and visible to no one. A revoke that fails leaves the person with
+ * Revoking first is also what makes a refused revocation leave nothing
+ * behind. Creating first would leave a key nobody holds, live, counting
+ * against the ten a service account may have and visible to no one. A
+ * revoke that fails leaves the person with
  * the key they already had, and a mint that fails after revoking leaves
  * them with none — which their next test run tells them, and which
  * running the setup command again fixes.
@@ -270,6 +276,7 @@ export async function mintKey(
   client: GcpClient,
   email: string,
   username: string,
+  revocation: Revocation,
 ): Promise<string> {
   const account =
     `${IAM}/projects/${KEY_HOLDER_PROJECT}/serviceAccounts/${email}`;
@@ -285,10 +292,23 @@ export async function mintKey(
       }`,
     );
   }
-  const superseded = ((before.json as { keys?: { name?: string }[] })
-    .keys ?? [])
-    .map((key) => key.name)
-    .filter((name): name is string => typeof name === "string");
+  const held = ((before.json as {
+    keys?: { name?: string; validAfterTime?: string }[];
+  }).keys ?? [])
+    .flatMap(({ name, validAfterTime }) =>
+      name === undefined ? [] : [{ name, created: validAfterTime ?? "" }]
+    )
+    .sort((a, b) => a.created < b.created ? -1 : a.created > b.created ? 1 : 0);
+  const named = held.filter((key) =>
+    revocation === "all" ||
+    (revocation !== "none" && key.name.endsWith(`/keys/${revocation.keyId}`))
+  );
+  const kept = held.filter((key) => !named.includes(key));
+  const excess = kept.length - (KEYS_PER_ACCOUNT - 1);
+  const superseded = [
+    ...named,
+    ...kept.slice(0, Math.max(excess, 0)),
+  ].map((key) => key.name);
 
   for (const name of superseded) {
     const deleted = await gcp(client, "DELETE", `${IAM}/${name}`);
@@ -336,11 +356,12 @@ export async function mintKey(
 }
 
 const USAGE = "usage: test-records-mint.ts --recipient <string> " +
-  "--username <github-login> --out <dir>";
+  "--username <github-login> --revoke <all|none|key-id> --out <dir>";
 
 export interface MintRunOptions {
   recipient: string;
   username: string;
+  revoke: Revocation;
   out: string;
   client: GcpClient;
 
@@ -376,7 +397,7 @@ export async function runMint(options: MintRunOptions): Promise<string> {
     await ensurePersonFolder(client, bucket, dataset, username, email);
     console.log(`folder ready: ${dataset}/submissions/local/${username}/`);
   }
-  const keyFile = await mintKey(client, email, username);
+  const keyFile = await mintKey(client, email, username, options.revoke);
   const sealed = await seal(recipient, new TextEncoder().encode(keyFile));
   const fingerprint = await recipientFingerprint(recipient);
   await Deno.mkdir(out, { recursive: true });
@@ -396,9 +417,17 @@ export async function runMint(options: MintRunOptions): Promise<string> {
 /** Parses the command line; undefined means a malformed one. */
 export function parseMintArgs(
   argsIn: readonly string[],
-): { recipient: string; username: string; out: string } | undefined {
+):
+  | {
+    recipient: string;
+    username: string;
+    revoke: Revocation;
+    out: string;
+  }
+  | undefined {
   let recipient: string | undefined;
   let username: string | undefined;
+  let revoke: Revocation | undefined;
   let out: string | undefined;
   const args = [...argsIn];
   while (args.length > 0) {
@@ -410,7 +439,14 @@ export function parseMintArgs(
         recipient = value.trim();
         break;
       case "--username":
-        username = value.trim();
+        // Not trimmed: the workflow names its concurrency group with the
+        // login as typed, so a login with stray spaces would mint outside
+        // the group its account's other mints share.
+        username = value;
+        break;
+      case "--revoke":
+        revoke = parseRevocation(value.trim());
+        if (revoke === undefined) return undefined;
         break;
       case "--out":
         out = value;
@@ -419,10 +455,13 @@ export function parseMintArgs(
         return undefined;
     }
   }
-  if (recipient === undefined || username === undefined || out === undefined) {
+  if (
+    recipient === undefined || username === undefined ||
+    revoke === undefined || out === undefined
+  ) {
     return undefined;
   }
-  return { recipient, username, out };
+  return { recipient, username, revoke, out };
 }
 
 /**
