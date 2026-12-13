@@ -15,7 +15,6 @@ import { dirname, fromFileUrl, join, resolve } from "@std/path";
 
 import { sha256 } from "@commonfabric/content-hash";
 
-import { prerenderWindow } from "../../ui/src/v2/test-utils/prerender.ts";
 import { createSpace, instantiate } from "../integration/directory.ts";
 import { SigningKey } from "../src/identity/mod.ts";
 import { RowDriver } from "../src/driver/mod.ts";
@@ -23,13 +22,23 @@ import { buildFixture } from "../scripts/native-fixture.ts";
 import { prepareShell, resolveFirst } from "../src/boot/assets.ts";
 import { firstScreen } from "../src/boot/mod.ts";
 import { encodeMessage, MAX_FRAME_BYTES } from "../src/protocol/mod.ts";
+import { type HistorySession, spaceHistory } from "./history.ts";
 import { developmentOrigins } from "./origins.ts";
-import { openLocalSession, type SessionSigners } from "./session.ts";
+import {
+  connectDirectory,
+  openLocalSession,
+  type SessionSigners,
+} from "./session.ts";
 import { spaceIndex, spaceRoutes } from "./space.ts";
 import { binarySocket, handshake } from "./ws-deflate.ts";
 
 /** Keeps each upstream in sequence until its one-use browser socket opens. */
-function relay(upstream: WebSocket, remove: () => void) {
+function relay(
+  upstream: WebSocket,
+  remove: () => void,
+  history?: HistorySession,
+  reopen?: (origin?: string) => Promise<WebSocket>,
+) {
   const queued: Uint8Array[] = [];
   let waiting = 0;
   const cookie = "row=" + crypto.randomUUID();
@@ -38,19 +47,79 @@ function relay(upstream: WebSocket, remove: () => void) {
     upstream.close();
   }, 30000);
   let peer: ReturnType<typeof binarySocket> | undefined;
-  upstream.onmessage = (event) => {
-    const bytes = new Uint8Array(event.data);
-    if (peer) peer.send(bytes);
-    else if (queued.length < 256 && waiting + bytes.length <= MAX_FRAME_BYTES) {
-      queued.push(bytes);
-      waiting += bytes.length;
-    } else upstream.close();
-  };
-  upstream.onclose = () => {
-    clearTimeout(expire);
-    remove();
-    peer?.close();
-  };
+  let closed = false;
+  let running: Promise<void> | undefined;
+
+  /** Reestablishes the engine after a directory operation retires its clients. */
+  async function reconnect() {
+    const next = await reopen!(history?.origin);
+    if (closed) {
+      next.close();
+      return;
+    }
+    upstream = next;
+    attach();
+  }
+
+  /** Keeps the browser connection stable across signed engine sessions. */
+  function attach() {
+    upstream.onmessage = (event) => {
+      const bytes = new Uint8Array(event.data);
+      history?.received(bytes);
+      if (peer) peer.send(bytes);
+      else if (
+        queued.length < 256 && waiting + bytes.length <= MAX_FRAME_BYTES
+      ) {
+        queued.push(bytes);
+        waiting += bytes.length;
+      } else upstream.close();
+    };
+    upstream.onclose = () => {
+      clearTimeout(expire);
+      remove();
+      if (!peer || closed || !reopen) return peer?.close();
+      reconnect().then(
+        () => peer?.control({ reset: true }),
+        () => peer?.close(),
+      );
+    };
+  }
+  attach();
+
+  /** A new engine starts its own sequence at the requested baseline. */
+  async function command(message: string) {
+    const switchView = message !== "refresh";
+    if (switchView) {
+      upstream.onclose = null;
+      upstream.close();
+    }
+    let result;
+    try {
+      result = await history!.command(message, (value) => {
+        if (closed) history!.confirm(false);
+        else peer?.control(value);
+      });
+    } catch (error) {
+      result = {
+        error: error instanceof Error ? error.message : "History unavailable",
+        active: history!.activeId,
+      };
+    }
+    if (switchView && !closed) await reconnect();
+    peer?.control(result);
+  }
+  function control(message: string) {
+    if (!history) return false;
+    if (history.reviewing && (message === "confirm" || message === "cancel")) {
+      history.confirm(message === "confirm");
+      return true;
+    }
+    if (running) return false;
+    running = command(message).catch(() => peer?.close()).finally(() => {
+      running = undefined;
+    });
+    return true;
+  }
   return {
     cookie,
     connect(request: Request, socket: Duplex) {
@@ -63,7 +132,14 @@ function relay(upstream: WebSocket, remove: () => void) {
       if (!upgrade) return new Response(null, { status: 400 });
       clearTimeout(expire);
       remove();
-      socket.once("close", () => upstream.close());
+      socket.once("close", () => {
+        closed = true;
+        upstream.close();
+        history?.confirm(false);
+        void Promise.resolve(running).then(() => history?.close()).catch(
+          console.error,
+        );
+      });
       socket.write(upgrade.response);
       peer = binarySocket(socket, upgrade.compress, (bytes) => {
         if (
@@ -71,11 +147,18 @@ function relay(upstream: WebSocket, remove: () => void) {
           upstream.bufferedAmount + bytes.length > MAX_FRAME_BYTES * 2
         ) return false;
         if (!(bytes.buffer instanceof ArrayBuffer)) return false;
-        upstream.send(
-          new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.length),
+        const payload = new Uint8Array(
+          bytes.buffer,
+          bytes.byteOffset,
+          bytes.length,
         );
-        return true;
-      });
+        try {
+          upstream.send(history?.route(payload) ?? payload);
+          return true;
+        } catch {
+          return false;
+        }
+      }, history ? control : undefined);
       for (const bytes of queued.splice(0)) peer.send(bytes);
     },
   };
@@ -131,6 +214,7 @@ async function handler(
     name: string;
     dir: string;
     native: string | string[];
+    history?: ReturnType<typeof spaceHistory>[];
   }[],
   build: Awaited<ReturnType<typeof browserBuild>>,
   origins: ReadonlyMap<string, string>,
@@ -139,6 +223,10 @@ async function handler(
   viewerCount: number,
   signers: SessionSigners,
 ) {
+  // deno-lint-ignore cf-imports/no-inline-module-import -- Only HTTP rendering needs the DOM and its environment-reading WebSocket library.
+  const { prerenderWindow } = await import(
+    "../../ui/src/v2/test-utils/prerender.ts"
+  );
   const authorities = new Set(origins.values());
   const module = await WebAssembly.compile(build[0]);
   const shell = prepareShell(...build, cacheAssets);
@@ -146,7 +234,11 @@ async function handler(
     await Promise.all(routes.map(async (route) =>
       [
         route.path,
-        { ...await manifest(route.dir), native: route.native },
+        {
+          ...await manifest(route.dir),
+          native: route.native,
+          history: route.history,
+        },
       ] as const
     )),
   );
@@ -217,7 +309,16 @@ async function handler(
     );
     const generation = crypto.randomUUID();
     const live = (space ? url.pathname : "") + "/live/" + generation;
-    const session = relay(socket, () => sessions.delete(live));
+    const history = route.history?.[viewer]?.();
+    const session = relay(
+      socket,
+      () => sessions.delete(live),
+      history,
+      space
+        ? async (url = origin) =>
+          (await connectDirectory(url, viewer, signers)).socket
+        : undefined,
+    );
     sessions.set(live, session);
     const window = prerenderWindow();
     try {
@@ -230,6 +331,7 @@ async function handler(
       const response = shell.response(screen, {
         generation,
         live,
+        history: !!history,
         viewer,
         viewers,
         localEditors: planHash === root ? plans[0].localEditors : undefined,
@@ -468,7 +570,36 @@ export async function provision(
     await Deno.writeTextFile(spaces, JSON.stringify(ids));
   }
   const child = await startNative(resources, nativeConfig, seed, command);
-  return { child, ids, signers };
+  /** Opens a private browser engine after the snapshot has been rewound. */
+  const start = async (
+    stack: AsyncDisposableStack,
+    directory: string,
+    space: string,
+    actor: string,
+    id: bigint,
+  ) => {
+    const job = new Deno.Command(loader.fixture, {
+      args: ["--preview"],
+      stdin: "piped",
+    }).spawn();
+    const writer = job.stdin.getWriter();
+    const path = join(directory, "spaces", "data", space, "space.sqlite");
+    await writer.write(
+      new TextEncoder().encode(JSON.stringify([path, actor, String(id)])),
+    );
+    await writer.close();
+    if (!(await job.status).success) {
+      throw new Error("Cannot materialize the branch");
+    }
+    return (await startNative(
+      stack,
+      { ...nativeConfig, data_dir: directory },
+      seed,
+      command,
+    )).native;
+  };
+
+  return { child, ids, signers, data, start };
 }
 
 /** Reserves the configured port for the shell and keeps the native port private. */
@@ -521,7 +652,7 @@ export async function serve(argv = Deno.args) {
     Deno.addSignalListener(signal, stop);
     resources.defer(() => Deno.removeSignalListener(signal, stop));
   }
-  const { child, ids, signers } = await provision(
+  const { child, ids, signers, data, start } = await provision(
     resources,
     // Home is the principal's own space. Each viewer signs an independent
     // genesis and grants no other viewer access.
@@ -532,13 +663,21 @@ export async function serve(argv = Deno.args) {
     ),
     multi ? undefined : config.data_dir,
   );
-  const running = routes.map((route, i) => ({
-    ...route,
-    ...child,
-    native: home !== undefined && route.path === "/home"
-      ? ids.slice(i).map((id) => child.native + "/spaces/" + id)
-      : child.native + "/spaces/" + ids[i],
-  }));
+  const running = routes.map((route, i) => {
+    const personal = home !== undefined && route.path === "/home";
+    const spaces = personal ? ids.slice(i) : [ids[i]];
+    const urls = spaces.map((id) => child.native + "/spaces/" + id);
+    return {
+      ...route,
+      ...child,
+      native: personal ? urls : urls[0],
+      history: multi
+        ? spaces.map((id, owner) =>
+          spaceHistory(resources, start, data, urls[owner], id, signers, owner)
+        )
+        : undefined,
+    };
+  });
   const handle = await handler(
     running,
     build,

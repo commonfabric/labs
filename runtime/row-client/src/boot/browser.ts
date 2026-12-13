@@ -9,6 +9,7 @@ import { openWorkerCore } from "../worker/mod.ts";
 import { adoptFirst, firstTransport } from "./mod.ts";
 import { registerComponents } from "./components.ts";
 import { editorCodec } from "./editors.ts";
+import { mountHistory } from "./history.ts";
 import { reloadForUpdate } from "./reload.ts";
 import { selectViewer } from "./viewer.ts";
 
@@ -35,6 +36,38 @@ const codec = editorCodec(
 );
 let submission: PromiseWithResolvers<void> | undefined;
 const actions: string[] = [];
+let toolbar: ReturnType<typeof mountHistory> | undefined;
+let subscription = first.sub.subId;
+let branch: bigint | undefined;
+let baseline: PromiseWithResolvers<void> | undefined;
+let loaded = false;
+let drained: PromiseWithResolvers<void> | undefined;
+
+/** Waits for both worker computation and authoritative event receipts. */
+async function settled() {
+  if (submission) await submission.promise;
+  if (events.actions.length) {
+    drained = Promise.withResolvers<void>();
+    await drained.promise;
+  }
+}
+
+/** Each engine session starts at sequence one and owns a fresh view lifetime. */
+function show(id?: bigint) {
+  listener.connected(false);
+  host.unmount(subscription);
+  branch = id;
+  baseline = Promise.withResolvers<void>();
+  loaded = false;
+  host.subscribe({
+    ...first.sub,
+    branch,
+    subId: ++subscription,
+    includeChanges: false,
+  });
+  listener.connected(true);
+  return baseline.promise;
+}
 
 /** Captures labels before focus changes, including gestures queued behind a delivery. */
 class BrowserHost extends RowClientHost {
@@ -115,8 +148,16 @@ export const host = new BrowserHost({
       }
     },
     decodeSubmit(bytes) {
-      const result = codec.decodeSubmit(bytes);
-      if (result.event) events.track(result.event, actions[0]);
+      const decoded = codec.decodeSubmit(bytes);
+      const result = decoded.event && branch !== undefined
+        ? { ...decoded, event: { ...decoded.event, branch } }
+        : decoded;
+      if (result.event) {
+        if (result.subId !== subscription) {
+          throw new Error("Retired event binding");
+        }
+        events.track(result.event, actions[0]);
+      }
       finishGesture();
       return result;
     },
@@ -124,6 +165,10 @@ export const host = new BrowserHost({
   onOutcome(outcome) {
     events.settle(outcome);
     if (outcome.kind === "busy") replay();
+    if (drained && !events.actions.length) {
+      drained.resolve();
+      drained = undefined;
+    }
   },
   renderer: { components: first.components },
   entryCounter: {
@@ -146,8 +191,20 @@ export const host = new BrowserHost({
       return reply;
     },
   },
+  onLoadingChange(id, loading) {
+    if (id === subscription) loaded = !loading;
+  },
+  onSubscriptionRefused() {
+    baseline?.reject(new Error("View unavailable at this position"));
+  },
   onTick(changes) {
-    if (counts.tick !== 1) return;
+    if (counts.tick !== 1) {
+      if (baseline && loaded) {
+        baseline.resolve();
+        baseline = undefined;
+      } else if (!baseline) void toolbar?.refresh();
+      return;
+    }
     performance.mark("row-first-tick", { detail: changes });
     performance.mark("row-interactive", { detail: worker.transferred });
     document.body.dataset.ready = "true";
@@ -157,6 +214,7 @@ export const host = new BrowserHost({
     );
     live.binaryType = "arraybuffer";
     live.onopen = () => {
+      if (config.history) toolbar = mountHistory(root, live, settled, show);
       try {
         replay();
       } catch (error) {
@@ -170,6 +228,13 @@ export const host = new BrowserHost({
       for (const bytes of queue.splice(0)) live.send(bytes);
     };
     live.onmessage = async (event) => {
+      if (typeof event.data === "string") {
+        if (JSON.parse(event.data).reset) {
+          listener.connected(false);
+          listener.connected(true);
+        } else toolbar?.receive(event.data);
+        return;
+      }
       const bytes = new Uint8Array(event.data);
       if (bytes[5] !== 16 && bytes[5] !== 19) return listener.receive(bytes);
       const end = decodeControl(bytes);
@@ -204,7 +269,11 @@ export const host = new BrowserHost({
         root.before(notice);
       });
     };
-    live.onclose = () => listener.connected(false);
+    live.onclose = () => {
+      listener.connected(false);
+      drained?.reject(new Error("Session closed"));
+      baseline?.reject(new Error("Session closed"));
+    };
   },
   releaseCore() {
     clearTimeout(retry);
