@@ -229,6 +229,7 @@ async function seed(origin: string, dir: string, topics: SnapshotTopic[]) {
           clientEventId,
           handler,
           instance: instance.instanceId,
+          planHash: manifest.root,
           space: metadata.spaceId,
           createdAtMs: Date.now(),
           arguments: argument(batch, relation),
@@ -242,21 +243,17 @@ async function seed(origin: string, dir: string, topics: SnapshotTopic[]) {
         ) {
           throw new Error(`${name} batch at ${i}: ${JSON.stringify(outcome)}`);
         }
-        const allocations = new FrameReader(outcome.allocations, "payload");
-        const count = allocations.u32();
-        if (count !== batch.length) {
+        if (outcome.minted.length !== batch.length) {
           throw new Error(
-            `Expected ${batch.length} allocations, received ${count}`,
+            `Expected ${batch.length} minted rows, received ${outcome.minted.length}`,
           );
         }
-        for (let j = 0; j < count; j++) {
-          allocations.bytes(32);
-          if (allocations.u64() !== BigInt(j)) {
+        outcome.minted.forEach((entry, j) => {
+          if (entry.ordinal !== BigInt(j)) {
             throw new Error("Unexpected allocation order");
           }
-          ids.push(allocations.bytes(32));
-        }
-        allocations.end();
+          ids.push(Uint8Array.fromHex(entry.id));
+        });
         i = end;
       }
       console.log(name, ids.length);

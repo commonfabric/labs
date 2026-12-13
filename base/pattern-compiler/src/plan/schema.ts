@@ -1110,6 +1110,7 @@ const exit = tagged({
   BranchIf: [2, { condition: u32, yes: branch, no: branch }],
   Return: [3, { value: option(u32) }],
   Fault: [4, { reason: u32 }],
+  InvalidValue: [5],
 });
 
 /** Exit. */
