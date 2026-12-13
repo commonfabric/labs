@@ -1,7 +1,7 @@
 //! Decodes a private scratch image with the native store. The store can
 //! recover journals on open, so the input backup never enters this process.
 
-use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject, journal_path};
+use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject};
 use commonfabric_core_ir::plan::executable_hash;
 use commonfabric_core_oplib::text::Text;
 use commonfabric_core_store::{
@@ -17,6 +17,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value as Json, json};
 use std::{collections::BTreeMap, error::Error};
 
+mod following;
 mod sections;
 use commonfabric_core_identity::MlDsa65Did;
 
@@ -85,7 +86,7 @@ fn main() -> Result<()> {
     let mut versions = Vec::new();
     let mut creators = BTreeMap::new();
     let mut active = None;
-    let store = if journal_path(&store).exists() {
+    let store = if store.space_genesis()?.is_some() {
         let space = SpaceInstance::open(store, true)?;
         space_id = Some(space.space_id());
         let owner = db.query_row(
@@ -97,7 +98,7 @@ fn main() -> Result<()> {
             .changes(PrincipalId(owner))
             .map_err(|_| "Missing member history")?
         {
-            changes.push(json!({"position":c.at,"by":hex(&c.by.0),"cause":format!("{:?}",c.cause),
+            changes.push(json!({"position":c.at,"by":c.by.map(|by|hex(&by.0)),"cause":format!("{:?}",c.cause),
                 "subject":match c.subject {Subject::Everyone=>String::new(),Subject::Principal(id)=>hex(&id.0)},
                 "before":c.before.map(|v|v as u8),"role":c.after.map(|v|v as u8)}));
         }
@@ -122,6 +123,7 @@ fn main() -> Result<()> {
     } else {
         store
     };
+    let mut store = store;
     let labels = LabelStore::open(&store)?;
     let mut dictionary = BTreeMap::new();
     for result in db
@@ -265,6 +267,19 @@ fn main() -> Result<()> {
             }
         }
     }
+    let server = std::env::args()
+        .nth(2)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse())
+        .transpose()?;
+    following::inspect(
+        &db,
+        &mut store,
+        space_id,
+        server,
+        std::env::args().nth(3),
+        &mut report,
+    )?;
     println!("{report}");
     Ok(())
 }

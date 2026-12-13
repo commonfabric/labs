@@ -18,6 +18,8 @@ import {
   encodeSpaceMessage,
   type EventMessage,
   type EventOutcome,
+  FrameReader,
+  FrameWriter,
   genesisSigningBytes,
   inviteArguments,
   outcomeQuery,
@@ -34,6 +36,8 @@ import {
   committed,
   receive,
 } from "../../row-client/conformance/matrix.ts";
+import { readValue } from "../../row-client/src/protocol/outcome.ts";
+import { provision } from "../../row-client/demo/serve.ts";
 import { run, withServer } from "../../row-client/integration/browser.ts";
 import {
   browserSupport,
@@ -53,10 +57,8 @@ import {
   joinRowSpace,
   leaveRowSpace,
   membershipTarget,
-  ownEntry,
   personalDirectory,
   resumeRun,
-  singleton,
 } from "../src/row/mod.ts";
 import { installGlobals } from "./browser-globals.ts";
 import {
@@ -99,7 +101,7 @@ async function link(disk: ReturnType<typeof storage>, seed: Bytes) {
   const device = await DeviceIdentity.link(
     disk,
     () => Promise.resolve(new SigningKey(seed)),
-    BigInt(Date.now() + 10000),
+    BigInt(Date.now() + 120000),
     (verb, bytes) => {
       expect(verb).toBe("record-delegation");
       records.push(bytes);
@@ -274,7 +276,7 @@ async function reload(
       "tab",
       {
         async connect(principal) {
-          expect(await open(socket, identity, device)).toMatchObject({
+          expect(await open(socket, identity, device, null)).toMatchObject({
             kind: "welcome",
             principal,
           });
@@ -382,13 +384,11 @@ async function reload(
 async function directory(
   dir: string,
   owner: string,
-  principal: string,
-  { plan, outsider }: { plan?: string; outsider?: string },
+  personalSeed?: Bytes,
 ) {
   await Deno.mkdir(dir, { recursive: true });
   const seed = crypto.getRandomValues(new Uint8Array(32));
   const identity = new SigningKey(seed).did;
-  const peer = new SigningKey().did;
   const config = join(dir, "server.json");
   const assets = join(dir, "public");
   await publishFiles(assets, {
@@ -397,28 +397,20 @@ async function directory(
     "worker.js": Uint8Array.of(32),
     "commonfabric_core_wasm.wasm": Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0),
   });
-  await Deno.writeFile(join(dir, "seed"), seed, { mode: 0o600 });
-  await Deno.writeFile(
-    join(dir, "pair"),
-    crypto.getRandomValues(new Uint8Array(32)),
-    { mode: 0o600 },
-  );
-  await Deno.writeTextFile(join(dir, "revocations"), "[]");
-  let configData;
-  if (plan) {
-    const space = crypto.getRandomValues(new Uint8Array(32)).toHex();
+  if (personalSeed) {
+    await Deno.writeFile(join(dir, "viewer-0.seed"), personalSeed, {
+      mode: 0o600,
+    });
     const lock = JSON.parse(await Deno.readTextFile(join(dir, "root.lock")));
     const relation = lock.relations.active["entry#Home/PerSpace"];
     const field = lock.fields[relation].active.owner;
-    configData = {
-      space,
-      database: join(dir, "store.sqlite"),
+    const settings = {
+      lineage: lock.lineage,
       plans: [
-        plan,
+        join(dir, "root.plan"),
         ...JSON.parse(await Deno.readTextFile(join(dir, "manifest.json"))).links
           .map((link: { plan: string }) => join(dir, link.plan)),
       ],
-      pattern_owners: { [space]: principal },
       bootstrap: {
         inputs: ["input", "state"].map(
           (prefix) => [
@@ -429,40 +421,39 @@ async function directory(
         ),
         rows: [{
           relation,
-          subject: principal,
+          subject: owner,
           fields: { [field]: { context: "principal" } },
         }],
       },
     };
-  } else {
-    await Deno.writeTextFile(
-      join(dir, "creation.json"),
-      JSON.stringify({
-        creators: { [owner]: 1 },
-        invitation_lifetime_ms: 120000,
-        invitation_by_secret: true,
-      }),
-    );
-    configData = { plans_dir: dir, spaces: [] };
+    await Deno.writeTextFile(join(dir, "demo.json"), JSON.stringify(settings));
+    return async (server: string, visit: (d: Deployment) => Promise<void>) => {
+      await using resources = new AsyncDisposableStack();
+      const { child, signers } = await provision(
+        resources,
+        [{ dir, owner: 0 }],
+        dir,
+        server,
+      );
+      await visit({ identity: signers.identity, url: child.native });
+    };
   }
+  await Deno.writeFile(join(dir, "seed"), seed, { mode: 0o600 });
+  await Deno.writeTextFile(
+    join(dir, "creation.json"),
+    JSON.stringify({
+      creators: { [owner]: 1 },
+      invitation_lifetime_ms: 120000,
+      invitation_by_secret: true,
+    }),
+  );
   await Deno.writeTextFile(
     config,
     JSON.stringify({
       listen: "127.0.0.1:0",
       server: identity,
-      principals: [
-        ...new Set([owner, principal, ...(outsider ? [outsider] : [])]),
-      ],
       static_dir: assets,
-      ...configData,
-      known_peers: { [peer]: "127.0.0.1:0" },
-      peer_secrets: { [peer]: join(dir, "pair") },
-      peer_homes: [{
-        issuer: principal,
-        peer,
-        generation: 0,
-        journal: join(dir, "revocations"),
-      }],
+      data_dir: dir,
     }),
   );
   return (server: string, visit: (d: Deployment) => Promise<void>) =>
@@ -586,8 +577,9 @@ async function grant(
 async function installation(
   d: Deployment,
   token: Bytes,
+  space: string,
 ): Promise<Installed> {
-  const response = await fetch(d.url + "/api/bootstrap", {
+  const response = await fetch(d.url + "/spaces/" + space + "/api/bootstrap", {
     headers: { Authorization: "Bearer " + token.toHex() },
   });
   const info = await response.json();
@@ -695,8 +687,53 @@ async function openPersonal(
     const personal = personalDirectory({
       principal: device.principal,
       description,
-      read: (view, key) =>
-        driver.read(view, { instance, projection: [key] }, description),
+      async read(view) {
+        const exp = description.exports.find((e) =>
+          e.id === view && e.kind !== "verb"
+        )!;
+        const slot = lock.views.active["entry#Home." + exp.name];
+        const first = await driver.subscribe(2, undefined, {
+          instance,
+          view: slot,
+          once: true,
+        });
+        if (first.kind !== "first") throw new Error("Missing Home baseline");
+        // The engine supplies the session and executable coordinates followed by
+        // private state and one view. Check the coordinates before projecting it.
+        const ids = new FrameReader(first.identifiers, "payload");
+        ids.identifier();
+        expect(ids.text()).toBe(device.principal);
+        expect(ids.identifier()).toBe(home.space);
+        expect(ids.identifier()).toBe(instance);
+        expect(ids.bytes(32).toHex()).toBe(description.planHash);
+        expect(ids.u32()).toBe(slot);
+        const rows = new FrameReader(first.rows, "payload");
+        // Skip each state row (relation, id, version, label, optional occurrence
+        // and expiry) and its labeled fields. The remaining bytes are view edits.
+        rows.list(() => {
+          rows.bytes(48);
+          if (rows.bool()) rows.u64();
+          if (rows.bool()) rows.u64();
+          rows.list(() => {
+            rows.bytes(8);
+            if (rows.bool()) readValue(rows);
+          });
+        });
+        const body = new FrameWriter("payload");
+        body.u32(0);
+        body.bytes(rows.rest());
+        const metadata = new FrameWriter("payload");
+        metadata.u32(2);
+        metadata.bytes(Uint8Array.fromHex(instance));
+        metadata.bytes(Uint8Array.fromHex(description.planHash));
+        metadata.u32(view);
+        metadata.u8(0);
+        return decodeRows(
+          { ...first, identifiers: metadata.finish(), rows: body.finish() },
+          2,
+          description,
+        );
+      },
       invoke(name, args, id) {
         const handler = lock.handlers.active["model.ts#" + name];
         return driver.invoke(
@@ -714,18 +751,16 @@ async function openPersonal(
   }
 }
 
-/** Reads the real role and own-entry flag. Supply the SPACE-9 column in the
- * fixture for deployments whose `me` schema contains only those two fields. */
+/** Tracks submissions while reading membership through the shell's real target. */
 async function openTarget(
   d: Deployment,
   target: Instance,
   device: DeviceIdentity,
-  membershipId: string,
 ) {
   const connection = await connect(d);
   const { socket } = connection;
   const principal = device.principal;
-  expect(await open(socket, d.identity, device)).toMatchObject({
+  expect(await open(socket, d.identity, device, null)).toMatchObject({
     kind: "welcome",
     principal,
   });
@@ -745,25 +780,6 @@ async function openTarget(
     outcomes,
     room: {
       ...room,
-      async me() {
-        const found = await driver.resolve(`cf://${authority}/${did}/~space`);
-        if (found.kind === "notFound") return;
-        if (found.kind !== "found" || found.entity !== target.instance) {
-          throw new Error("Target instance unconfirmed");
-        }
-        const fields = new Map(
-          singleton(await driver.read(1, { instance: target.instance })),
-        );
-        const own = fields.get(2);
-        if (own?.value?.kind === "bool" && own.value.value && !fields.has(3)) {
-          expect(() => ownEntry(fields)).toThrow("membership identifier");
-          fields.set(3, {
-            ...own,
-            value: { kind: "bytes", value: Uint8Array.fromHex(membershipId) },
-          });
-        }
-        return ownEntry(fields);
-      },
       async send(handler: number, args: Bytes, id: string) {
         const outcome = await room.send(handler, args, id);
         outcomes.push(outcome);
@@ -799,8 +815,6 @@ describe("row-shell-live", () => {
       const room = await directory(
         join(dir, "room"),
         owner.did,
-        principal.did,
-        { outsider: outsider.did },
       );
       const entry = new URL(
         "../../../patterns-row/system/home/",
@@ -816,12 +830,12 @@ describe("row-shell-live", () => {
       const personal = await directory(
         out,
         principal.did,
-        principal.did,
-        { plan: join(out, "root.plan") },
+        seed,
       );
       const both = (visit: (a: Deployment, b: Deployment) => Promise<void>) =>
         room(server, (a) => personal(server, (b) => visit(a, b)));
       const lock = JSON.parse(await Deno.readTextFile(join(out, "root.lock")));
+
       expect(await checkSender(out)).toBe(
         lock.handlers.active["model.ts#offer"],
       );
@@ -832,8 +846,7 @@ describe("row-shell-live", () => {
       let first: EventOutcome;
       let firstDelegate: string;
       let firstRun: string;
-      const old = "ab".repeat(16);
-      const next = "cd".repeat(16);
+      let old: string;
       const token = crypto.getRandomValues(new Uint8Array(32));
       await both(async (a, b) => {
         await using admin = await connect(a);
@@ -849,13 +862,18 @@ describe("row-shell-live", () => {
         target = await createSpace(admin.socket, owner);
         if (access === "everyone") await grant(admin.socket, target, owner);
         await grant(admin.socket, target, owner, principal.did);
-        home = await installation(b, welcome.token);
+        home = await installation(
+          b,
+          welcome.token,
+          parseDid(principal.did)!.toHex(),
+        );
         const { device, delegate } = await newDevice(seed);
         firstDelegate = delegate;
         await using session = await openPersonal(b, home, device, lock);
         const { personal } = session;
-        await using remote = await openTarget(a, target, device, old);
+        await using remote = await openTarget(a, target, device);
         const { room } = remote;
+        old = (await room.me())!.membershipId;
         await joinRowSpace(room, personal);
         expect(await personal.spaces()).toEqual([{
           did: room.did,
@@ -867,7 +885,6 @@ describe("row-shell-live", () => {
           a,
           { ...target, instance: "00".repeat(32) },
           device,
-          old,
         );
         await expect(wrong.room.me()).rejects.toThrow(
           "Target instance unconfirmed",
@@ -919,7 +936,7 @@ describe("row-shell-live", () => {
         }
         await using session = await openPersonal(b, home, device, lock);
         const { personal } = session;
-        await using remote = await openTarget(a, target, device, next);
+        await using remote = await openTarget(a, target, device);
         const { room } = remote;
         expect(await room.me()).toBeUndefined();
         if (access === "private") {
@@ -959,8 +976,9 @@ describe("row-shell-live", () => {
           a,
           target,
           third.device,
-          next,
         );
+        const next = (await secondTarget.room.me())!.membershipId;
+        expect(next).not.toBe(old);
         await resumeRun(secondSession.personal, secondTarget.room, accepted.id);
         expect(secondTarget.outcomes).toEqual([]);
         expect(await personal.offers()).toEqual([]);
@@ -1002,7 +1020,6 @@ describe("row-shell-live", () => {
           a,
           target,
           third.device,
-          "ef".repeat(16),
         );
         await joinRowSpace(
           fresh.room,
@@ -1018,8 +1035,10 @@ describe("row-shell-live", () => {
           remote.outcomes[0].clientEventId,
         );
         expect(await personal.pending()).toEqual([]);
+        const finalId = (await fresh.room.me())!.membershipId;
+        expect([old, next]).not.toContain(finalId);
         expect((await personal.spaces()).map((r) => r.membershipId)).toEqual([
-          "ef".repeat(16),
+          finalId,
         ]);
       });
     } finally {
@@ -1051,10 +1070,11 @@ describe("row-shell-live", () => {
         consumed = secret;
         await using guest = await connect(deployment);
         const { socket } = guest;
-        expect(await open(socket, deployment.identity, device)).toMatchObject({
-          kind: "welcome",
-          principal,
-        });
+        expect(await open(socket, deployment.identity, device, null))
+          .toMatchObject({
+            kind: "welcome",
+            principal,
+          });
         socket.send(
           encodeResolution({
             kind: "resolve",

@@ -55,14 +55,24 @@ export async function open(
   socket: WebSocket,
   identity: string,
   device: DeviceIdentity,
-  core = browserSupport,
+  core: typeof browserSupport | null = browserSupport,
 ) {
   const challenge = decodeControl(await receive(socket));
   if (challenge.kind !== "challenge") throw new Error("Missing challenge");
-  const proof = device.open(new URL(socket.url), identity, challenge, core);
+  const proof = device.open(
+    new URL(socket.url),
+    identity,
+    challenge,
+    core ?? browserSupport,
+  );
   assert(proof.message.signingKey !== device.principal);
   assert(proof.message.chain.length === 1);
-  socket.send(encodeControl(proof.message));
+  // A row client receives projected fields. An engine receives dictionaries.
+  socket.send(
+    encodeControl(
+      core ? proof.message : { ...proof.message, clientKind: "row" },
+    ),
+  );
   const reply = decodeControl(await receive(socket));
   if (reply.kind === "welcome") proof.accept(reply);
   return reply;

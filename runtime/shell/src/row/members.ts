@@ -17,6 +17,7 @@ import {
   inviteArguments,
   type ResultValue,
   type ReviewedVerb,
+  type RowEdit,
   spaceArguments,
   spaceVerbs,
 } from "@commonfabric/row-client/protocol";
@@ -106,6 +107,74 @@ export function committed(outcome: EventOutcome) {
   }
 }
 
+/** Reads every page in view order for a membership review. */
+async function* reviewRows(
+  driver: DeviceConnection["driver"],
+  description: Described,
+  instance: string,
+  view: number,
+) {
+  let cursor: Bytes = new Uint8Array();
+  const seen = new Set<string>();
+  for (;;) {
+    const rows = await driver.read(view, {
+      instance,
+      window: { count: 1024, cursor },
+    }, description);
+    let last: string | undefined;
+    for (const edit of rows.edits) {
+      if (edit.kind === "place") last = edit.id;
+      if (edit.kind === "update") yield edit;
+    }
+    if (!rows.hasMore) return;
+    if (!last || seen.has(last)) {
+      throw new Error("Incomplete membership review");
+    }
+    seen.add(last);
+    cursor = Uint8Array.fromHex(last);
+  }
+}
+
+/** Identifies the issuer by the declared field name in the owner view. */
+function followLabel(
+  edit: Extract<RowEdit, { kind: "update" }>,
+  owner: string,
+) {
+  const fields = new Map<string, ResultValue>();
+  for (const column of edit.fields.values()) {
+    if (column?.value) fields.set(column.field.name, column.value);
+  }
+  const issuer = fields.get("issuer") ?? fields.get("owner");
+  if (issuer?.kind !== "bytes") throw new Error("Missing follow issuer");
+  if (didFromDigest(issuer.value) !== owner) return;
+  const active = fields.get("active"),
+    withdrawn = fields.get("withdrawn"),
+    holds = fields.get("holds"),
+    status = fields.get("status") ?? fields.get("state");
+  if (
+    active?.kind === "bool" && !active.value ||
+    withdrawn?.kind === "bool" && withdrawn.value ||
+    holds?.kind === "bool" && !holds.value ||
+    status?.kind === "text" &&
+      ["unfollowed", "withdrawn", "suspended"].includes(
+        status.value.toLowerCase(),
+      )
+  ) return;
+  const lineage = fields.get("lineage"), publisher = fields.get("publisher");
+  const source = fields.get("sourceSpace") ?? fields.get("source");
+  const name = lineage?.kind === "bytes" && lineage.value.length
+    ? "Lineage " + lineage.value.toHex()
+    : "Standing follow";
+  const parts = [name];
+  if (source?.kind === "bytes" && source.value.length) {
+    parts.push("Source " + didFromDigest(source.value));
+  }
+  if (publisher?.kind === "bytes" && publisher.value.length) {
+    parts.push("Publisher " + didFromDigest(publisher.value));
+  }
+  return parts.join(" · ");
+}
+
 /** Shows owner-only member and invitation lists with the corresponding actions. */
 export async function membersPanel(
   panel: HTMLElement,
@@ -147,6 +216,54 @@ export async function membersPanel(
     }
     return rows.edits.filter((r) => r.kind === "update").map((r) => r.fields);
   }
+
+  /** Checks the current role even for a grant to an existing owner. */
+  async function membershipReview(name: string, next?: string) {
+    const details = [name];
+    let owner = false;
+    for await (const row of reviewRows(driver, description, instance, 3)) {
+      const subject = row.fields.get(1)?.value, role = row.fields.get(2)?.value;
+      if (subject?.kind !== "bytes" || role?.kind !== "enum") {
+        throw new Error("Invalid member");
+      }
+      if (
+        (subject.value.length ? didFromDigest(subject.value) : "Everyone") !==
+          name
+      ) continue;
+      owner = roles[role.value] === "owner";
+      details.push("Current role: " + roles[role.value]);
+      break;
+    }
+    details.push(next ? "New role: " + next : "Remove membership");
+    if (owner) {
+      const view = description.exports.find((e) =>
+        e.kind !== "verb" && e.name === "follows"
+      );
+      const labels = [];
+      if (view) {
+        for await (
+          const row of reviewRows(driver, description, instance, view.id)
+        ) {
+          const label = followLabel(row, name);
+          if (label) labels.push(label);
+        }
+      }
+      if (labels.length) {
+        details.push(
+          "These follows will continue running after this owner leaves or is demoted unless an owner unfollows them.",
+        );
+        for (const label of labels) details.push("• " + label);
+      } else if (view) {
+        details.push("No active follows recorded by this owner.");
+      } else {
+        details.push(
+          "This space does not list follows. Any active follows continue unless an owner unfollows them.",
+        );
+      }
+    }
+    return details.join("\n");
+  }
+
   for (const fields of await listing(3)) {
     const subject = fields.get(1)?.value, role = fields.get(2)?.value;
     if (subject?.kind !== "bytes" || role?.kind !== "enum") {
@@ -160,7 +277,7 @@ export async function membersPanel(
       await review(
         spaceVerbs.revoke,
         spaceArguments(new Map([[1, subject]])),
-        name,
+        await membershipReview(name),
       );
       await refresh();
     });
@@ -189,7 +306,7 @@ export async function membersPanel(
           [2, { kind: "enum", value }],
         ]),
       ),
-      [principal, roles[value], warning].join("\n"),
+      [await membershipReview(principal, roles[value]), warning].join("\n"),
     );
     await refresh();
   });

@@ -34,16 +34,170 @@ function create(file: string, sql: string) {
   }
 }
 
-function hashes(dir: string) {
+function hashes(dir: string): Record<string, unknown> {
   return Object.fromEntries(
     Array.from(
       Deno.readDirSync(dir),
-      ({ name }) => [name, sha256(Deno.readFileSync(join(dir, name))).toHex()],
+      (
+        { name, isDirectory },
+      ) => [
+        name,
+        isDirectory
+          ? hashes(join(dir, name))
+          : sha256(Deno.readFileSync(join(dir, name))).toHex(),
+      ],
     ),
   );
 }
 
 describe("Compiled space inspection", () => {
+  it("verifies publication chains and signed installations on private copies", {
+    ignore:
+      Deno.permissions.querySync({ name: "run", command: "cargo" }).state !==
+        "granted",
+  }, () => {
+    using tools = backup();
+    using data = backup();
+    const fixture = buildDecoder(tools.dir, "fixture");
+    const decoder = buildDecoder(tools.dir);
+    const result = new Deno.Command(fixture, { args: [data.file, "--follow"] })
+      .outputSync();
+    if (!result.success) {
+      throw new Error(new TextDecoder().decode(result.stderr));
+    }
+    const serverDid = new TextDecoder().decode(result.stdout).trim();
+    const publicationSource = data.file + ".source";
+    const inspect = (
+      path = data.file,
+      options = { serverDid, publicationSource },
+    ) => {
+      const before = hashes(data.dir);
+      const report = inspectCompiledRowSpace(
+        path,
+        undefined,
+        decoder,
+        path === data.file ? options : undefined,
+      );
+      expect(hashes(data.dir)).toEqual(before);
+      expect(report.sha256[""]).toBe(sha256(Deno.readFileSync(path)).toHex());
+      return report;
+    };
+    const source = inspect(publicationSource);
+    expect(source.publications[0]).toMatchObject({
+      valid: true,
+      number: 1,
+      deprecated: true,
+    });
+    expect(source.releaseStatements.map((s) => s.valid)).toEqual([
+      true,
+      true,
+      true,
+      true,
+    ]);
+    expect(source.releaseStatements.map((s) => s.action)).toMatchObject([
+      { kind: "release" },
+      { kind: "deprecate" },
+      { kind: "hand-over" },
+      { kind: "retract", target: 1 },
+    ]);
+    const report = inspect();
+    expect(report.followHistoryValid).toBe(true);
+    const owner = report.succession[0].owner;
+    expect(report.succession[0].admittedBy).toBe("owner");
+    expect(report.succession[1]).toMatchObject({
+      admittedBy: "follow",
+      valid: true,
+      number: 1,
+    });
+    expect(report.follows[0]).toMatchObject({
+      owner,
+      installedNumber: 1,
+      installedRecordMatches: true,
+      status: "suspended",
+    });
+    expect(report.standingFollows[0]).toMatchObject({
+      owner,
+      status: "active",
+    });
+    expect(report.upgradeRecords[0]).toMatchObject({
+      valid: true,
+      server: serverDid,
+      owner,
+      signatureValid: true,
+      followHeld: true,
+      reachValid: true,
+      successionMatches: true,
+      releaseValid: true,
+      releaseDigest: source.releaseStatements[0].digest,
+      difference: {
+        added: [{ item: "Sender(HandlerId(2))" }],
+        removed: [],
+        changed: [],
+      },
+    });
+    expect(
+      inspect(data.file, { serverDid: String(owner), publicationSource })
+        .upgradeRecords[0].valid,
+    ).toBe(false);
+    expect(
+      inspectCompiledRowSpace(data.file, undefined, decoder).upgradeRecords[0],
+    ).toMatchObject({
+      valid: null,
+      serverPinned: false,
+      signatureValid: true,
+      releaseValid: null,
+    });
+
+    const generation = data.file + ".upgrade-0000000000000002";
+    const link = generation + "/succession";
+    const original = Deno.readFileSync(link);
+    const shifted = original.slice();
+    // The third big-endian u64 records the cutover batch.
+    shifted[23] ^= 1;
+    Deno.writeFileSync(link, shifted);
+    const detached = inspect();
+    expect(detached.succession[1].valid).toBe(false);
+    expect(detached.upgradeRecords[0]).toMatchObject({
+      signatureValid: true,
+      successionMatches: false,
+      valid: false,
+    });
+    Deno.writeFileSync(link, original);
+    Deno.renameSync(generation, generation + ".missing");
+    expect(inspect().succession[0].valid).toBe(false);
+    Deno.renameSync(generation + ".missing", generation);
+
+    const flip =
+      "SET statement=CAST(substr(statement,1,length(statement)-1) || CASE WHEN substr(statement,-1)=x'00' THEN x'01' ELSE x'00' END AS BLOB)";
+    create(
+      publicationSource,
+      "UPDATE release_statements " + flip + " WHERE sequence=3",
+    );
+    expect(inspect(publicationSource).releaseStatements.map((s) => s.valid))
+      .toEqual([true, true, false, false]);
+    create(
+      publicationSource,
+      "UPDATE release_statements " + flip + " WHERE sequence=1",
+    );
+    expect(inspect().upgradeRecords[0].releaseValid).toBe(false);
+    create(
+      publicationSource,
+      "UPDATE release_statements SET statement=x'00' WHERE sequence=1",
+    );
+    expect(inspect().upgradeRecords[0].releaseValid).toBe(false);
+    create(data.file, "UPDATE upgrade_records " + flip);
+    const changed = inspect();
+    expect(changed.upgradeRecords[0]).toMatchObject({
+      valid: false,
+      signatureValid: false,
+    });
+    expect(changed.succession[1].valid).toBe(false);
+    create(data.file, "DELETE FROM follow_log WHERE sequence=2");
+    expect(inspect().upgradeRecords[0].followHeld).toBe(false);
+    create(data.file, "UPDATE upgrade_records SET statement=x'00'");
+    expect(inspect().upgradeRecords[0].valid).toBe(false);
+  });
+
   it("distinguishes the legacy revision schema without creating a missing database", () => {
     using data = backup();
     create(
@@ -100,9 +254,9 @@ describe("Compiled space inspection", () => {
       create(
         data.file,
         `
-      CREATE TABLE acts_for(ingress,issuer,delegation); INSERT INTO acts_for VALUES(1,'issuer','link');
-      CREATE TABLE delegations(id,secret_token); INSERT INTO delegations VALUES('link','redacted');
-      CREATE TABLE revocations(id); INSERT INTO revocations VALUES('retired');`,
+      CREATE TABLE acts_for(ingress,issuer,delegation,secret_token); INSERT INTO acts_for VALUES(1,'issuer','link','redacted');
+      INSERT INTO delegations VALUES('issuer','link',x'01');
+      INSERT INTO revocations VALUES('issuer','retired',x'02');`,
       );
       const before = hashes(data.dir);
       expect(isCompiledRowSpace(data.file)).toBe(true);
@@ -122,8 +276,16 @@ describe("Compiled space inspection", () => {
         issuer: "issuer",
         delegation: "link",
       }]);
-      expect(inspection.delegations).toEqual([{ id: "link" }]);
-      expect(inspection.revocations).toEqual([{ id: "retired" }]);
+      expect(inspection.delegations).toEqual([{
+        issuer: "issuer",
+        id: "link",
+        statement: "01",
+      }]);
+      expect(inspection.revocations).toEqual([{
+        issuer: "issuer",
+        target: "retired",
+        statement: "02",
+      }]);
       expect(inspection.revisions[0]).toMatchObject({
         lineage: "01".repeat(32),
         hash: inspection.plans[0].hash,
@@ -227,9 +389,9 @@ describe("Compiled space inspection", () => {
           labels: { declared: { id: 0, label: inspection.dictionary[0] } },
         }],
       });
-      expect(spaceMeta.batchHead).toBe(1);
-      expect(batchLog[0]).toMatchObject({
-        batch: 1,
+      expect(spaceMeta.batchHead).toBe(3);
+      expect(batchLog[2]).toMatchObject({
+        batch: 3,
         priorValueCount: 1,
         header: { coarse_time_ms: 102 },
         events: [{
@@ -241,7 +403,7 @@ describe("Compiled space inspection", () => {
         }],
       });
       expect(inspection.outbox[0]).toMatchObject({
-        batch: 1,
+        batch: 3,
         idempotency_key: "04".repeat(32),
       });
       expect(inspection.attempts[0]).toMatchObject({
