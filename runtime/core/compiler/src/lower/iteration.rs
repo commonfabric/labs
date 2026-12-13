@@ -11,6 +11,18 @@ impl<'a> Lower<'a, '_> {
         initial: Option<Value>,
         mut step: impl FnMut(&mut Self, &mut Frame, Value) -> Result<Trace>,
     ) -> Result<Option<Value>> {
+        self.iterate_indexed(f, array, initial, |this, inner, item, _| {
+            step(this, inner, item)
+        })
+    }
+
+    pub(super) fn iterate_indexed(
+        &mut self,
+        f: &mut Frame,
+        array: Value,
+        initial: Option<Value>,
+        mut step: impl FnMut(&mut Self, &mut Frame, Value, ValueId) -> Result<Trace>,
+    ) -> Result<Option<Value>> {
         let TypeDef::Array { element } = self.plan.types[array.ty.0 as usize] else {
             return Err(f.fail("expected an array"));
         };
@@ -58,7 +70,7 @@ impl<'a> Lower<'a, '_> {
             array.trace.clone(),
         );
         let mut trace = array.trace;
-        trace.extend(step(self, &mut inner, item)?);
+        trace.extend(step(self, &mut inner, item, zero.id)?);
         f.merge_bindings(&inner);
         if !f.pure {
             f.branch.extend(inner.branch.clone());
@@ -372,6 +384,26 @@ impl<'a> Lower<'a, '_> {
         }))
     }
 
+    pub(super) fn regex(&mut self, f: &Frame, e: &Expression) -> Result<ConstantId> {
+        let Expression::RegExpLiteral(r) = e.get_inner_expression() else {
+            return Err(f.fail("expected a regular expression literal"));
+        };
+        let flags = r.regex.flags;
+        if flags.intersects(RegExpFlags::D | RegExpFlags::V | RegExpFlags::Y) {
+            return Err(f.fail("unsupported regex flags"));
+        }
+        let id = ConstantId(self.plan.constants.len() as u32);
+        self.plan.constants.push(Constant::Regex {
+            source: r.regex.pattern.text.as_str().into(),
+            global: flags.contains(RegExpFlags::G),
+            ignore_case: flags.contains(RegExpFlags::I),
+            multiline: flags.contains(RegExpFlags::M),
+            dot_all: flags.contains(RegExpFlags::S),
+            unicode: flags.contains(RegExpFlags::U),
+        });
+        Ok(id)
+    }
+
     pub(super) fn intrinsic(&mut self, f: &mut Frame, c: &'a CallExpression<'a>) -> Result<Value> {
         let args = c
             .arguments
@@ -382,6 +414,10 @@ impl<'a> Lower<'a, '_> {
             })
             .collect::<Result<Vec<_>>>()?;
         let target = self.graph.operation(&f.file, c)?.clone();
+        if matches!(&target,Ty::Builtin(n) if n=="String") {
+            let value = self.expr(f, args[0])?;
+            return self.stringify(f, value);
+        }
         if let Ty::Author(n) = &target {
             return self.search(f, c, &args, n);
         }
@@ -395,16 +431,33 @@ impl<'a> Lower<'a, '_> {
         let bool_ty = self.ty(TypeDef::Bool);
         let int = self.ty(TypeDef::Int);
         match (receiver.as_ref(), name.as_str()) {
-            (Ty::Builtin(_), "max" | "isSafeInteger") => {
+            (Ty::Number | Ty::Numeric(_), "toString") if args.is_empty() => {
+                let value = self.expr(f, m.object())?;
+                return self.stringify(f, value);
+            }
+            (Ty::Builtin(owner), _) if owner == "Math" => {
+                let op = match name.as_str() {
+                    "floor" => Op::MathFloor,
+                    "ceil" => Op::MathCeil,
+                    "round" => Op::MathRound,
+                    "trunc" => Op::MathTrunc,
+                    "abs" => Op::MathAbs,
+                    "min" => Op::MathMin,
+                    "max" => Op::MathMax,
+                    _ => return Err(f.fail("unsupported math method")),
+                };
                 let values = args
                     .iter()
                     .map(|e| self.expr(f, e))
                     .collect::<Result<_>>()?;
-                return Ok(if name == "max" {
-                    self.library(f, Op::MathMax, TypeDef::Number, values)
-                } else {
-                    self.library(f, Op::NumberIsSafeInteger, TypeDef::Bool, values)
-                });
+                return Ok(self.library(f, op, TypeDef::Number, values));
+            }
+            (Ty::Builtin(_), "isSafeInteger") => {
+                let values = args
+                    .iter()
+                    .map(|e| self.expr(f, e))
+                    .collect::<Result<_>>()?;
+                return Ok(self.library(f, Op::NumberIsSafeInteger, TypeDef::Bool, values));
             }
             (Ty::Builtin(_), "from") => {
                 let set = self.expr(f, args[0])?;
@@ -418,22 +471,7 @@ impl<'a> Lower<'a, '_> {
                 ));
             }
             (Ty::Regex, "test") => {
-                let Expression::RegExpLiteral(r) = m.object() else {
-                    return Err(f.fail("expected a regular expression literal"));
-                };
-                let flags = r.regex.flags;
-                if flags.intersects(RegExpFlags::D | RegExpFlags::V | RegExpFlags::Y) {
-                    return Err(f.fail("unsupported regex flags"));
-                }
-                let id = ConstantId(self.plan.constants.len() as u32);
-                self.plan.constants.push(Constant::Regex {
-                    source: r.regex.pattern.text.as_str().into(),
-                    global: flags.contains(RegExpFlags::G),
-                    ignore_case: flags.contains(RegExpFlags::I),
-                    multiline: flags.contains(RegExpFlags::M),
-                    dot_all: flags.contains(RegExpFlags::S),
-                    unicode: flags.contains(RegExpFlags::U),
-                });
+                let id = self.regex(f, m.object())?;
                 let v = self.expr(f, args[0])?;
                 return Ok(f.push(
                     bool_ty,
@@ -455,9 +493,58 @@ impl<'a> Lower<'a, '_> {
         {
             return Ok(value);
         }
-        let mut array = self.expr(f, m.object())?;
+        let mut array = if let Some(Binding::Field(n)) = self.binding(f, m.object())
+            && let Some(slot) = self.state.get(&n)
+            && let TypeDef::Reference {
+                kind: RefKind::Members { interface },
+            } = self.plan.types[self.plan.inputs[&slot.input].ty.0 as usize]
+        {
+            let input = slot.input;
+            let query = QueryId(input.0);
+            let element = self.ty(TypeDef::Reference {
+                kind: RefKind::Instance { interface },
+            });
+            self.plan.queries.entry(query).or_insert_with(|| QueryDef {
+                parameters: vec![],
+                nodes: vec![QueryNode {
+                    row_type: element,
+                    operator: Operator::Input {
+                        input,
+                        arguments: Map::new(),
+                    },
+                }],
+                output: QueryEdge {
+                    node: NodeId(0),
+                    row_type: element,
+                },
+                viewer_dependent: false,
+                inputs: [ViewInput::Binding { input }].into(),
+                identity: ElementIdentity::Input { from: NodeId(0) },
+                row_set_mode: RowSetMode::Strict,
+                evaluation: Evaluation::Recompute,
+                guards: vec![],
+            });
+            let trace = self.read(f, &n, c.span)?.trace;
+            f.push(
+                self.ty(TypeDef::Array { element }),
+                Operation::Query {
+                    query,
+                    arguments: vec![],
+                    cardinality: Cardinality::Many,
+                },
+                trace,
+            )
+        } else {
+            self.expr(f, m.object())?
+        };
         if name == "has" || name == "get" || name == "set" {
             let key = self.expr(f, args[0])?;
+            let key = match self.plan.types[array.ty.0 as usize] {
+                TypeDef::Map { key: ty, .. } | TypeDef::Set { element: ty } => {
+                    self.cast_value(f, key, ty)?
+                }
+                _ => key,
+            };
             array.trace.extend(key.trace);
             let map = array.id;
             let (ty, op) = match self.plan.types[array.ty.0 as usize] {
@@ -638,7 +725,7 @@ impl<'a> Lower<'a, '_> {
         }
         let arg = args.first().ok_or_else(|| f.fail("missing callback"))?;
         let probe = if name == "includes" {
-            let value = self.expr(f, arg)?;
+            let value = self.expected(f, arg, element)?;
             if let Some(start) = args.get(1) {
                 let start = self.expr(f, start)?;
                 array.trace.extend(start.trace);
@@ -656,6 +743,35 @@ impl<'a> Lower<'a, '_> {
         } else {
             None
         };
+        // Loop-carried writable handles have no provable reference origin.
+        // Snapshot fields used by a read-only predicate before entering it.
+        let mut snapshots = Map::new();
+        if !f.pure
+            && !self
+                .graph
+                .facts
+                .writes
+                .contains(&(f.file.clone(), arg.span().start))
+            && let Expression::ArrowFunctionExpression(cb) = arg.get_inner_expression()
+        {
+            let span = cb.body.span;
+            let mut reads = Map::new();
+            for (_, m) in self.graph.sources[f.file.as_str()]
+                .accesses
+                .range(span.start..span.end)
+            {
+                let name = m.property.name.as_str();
+                if matches!(self.binding(f, &m.object), Some(Binding::State))
+                    && self.state.get(name).is_some_and(|s| s.field.is_some())
+                {
+                    reads.insert(name.to_owned(), m.span);
+                }
+            }
+            for (name, span) in reads {
+                let v = self.read(f, &name, span)?;
+                snapshots.insert(name, v);
+            }
+        }
         let init = match name.as_str() {
             "map" | "filter" => {
                 let ty = if name == "map" {
@@ -681,6 +797,7 @@ impl<'a> Lower<'a, '_> {
         };
         Ok(self
             .iterate(f, array, Some(init.clone()), |this, inner, item| {
+                inner.snapshots.extend(snapshots.clone());
                 let test = if let Some(probe) = &probe {
                     this.binary(inner, item.clone(), "===", probe.clone())?
                 } else {

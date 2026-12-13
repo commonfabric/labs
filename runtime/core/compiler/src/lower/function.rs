@@ -32,6 +32,7 @@ pub(super) struct Frame {
     pub id: FunctionId,
     pub env: Map<Key, Binding>,
     pub slots: Map<String, Value>,
+    pub snapshots: Map<String, Value>,
     pub context: Map<String, Value>,
     pub event: Option<Value>,
     pub events: Map<String, (FieldId, TypeId)>,
@@ -60,6 +61,7 @@ impl Frame {
             returns: None,
             env: Map::new(),
             slots: Map::new(),
+            snapshots: Map::new(),
             context: Map::new(),
             event: None,
             events: Map::new(),
@@ -200,6 +202,7 @@ impl<'a> Lower<'a, '_> {
             || !effects.removes.is_empty()
             || !effects.writes_through_parameters.is_empty()
             || !effects.creates.is_empty()
+            || !effects.sends.is_empty()
             || !effects.context.is_empty();
         if frame.pure && writes {
             return Err(frame.fail("write in pure function"));
@@ -234,7 +237,7 @@ impl<'a> Lower<'a, '_> {
             t => t
                 .fields()
                 .cloned()
-                .ok_or_else(|| f.fail("use a record or void event"))?,
+                .unwrap_or_else(|| Map::from([("value".into(), Field::new(t.clone()))])),
         };
         let mut fields = Map::new();
         for (i, (name, field)) in event.iter().enumerate() {
@@ -278,6 +281,9 @@ impl<'a> Lower<'a, '_> {
                 return Err(f.fail("use fixed handler parameters"));
             }
             match i {
+                0 if args[0].fields().is_none() && !event.is_empty() => {
+                    f.bind(&p.pattern, Binding::EventField("value".into()))?
+                }
                 0 => f.bind(&p.pattern, Binding::Event)?,
                 1 => {
                     for name in args[1]
@@ -290,6 +296,16 @@ impl<'a> Lower<'a, '_> {
                             .get(name)
                             .ok_or_else(|| f.fail("unknown handler state field"))?;
                         if let Some(input) = slot.writable {
+                            let input = if matches!(
+                                self.plan.types[self.plan.inputs[&slot.input].ty.0 as usize],
+                                TypeDef::Reference {
+                                    kind: RefKind::Instance { .. }
+                                }
+                            ) {
+                                slot.input
+                            } else {
+                                input
+                            };
                             let v = f.param(self.plan.inputs[&input].ty);
                             state.insert(ParameterId(v.id.0), input);
                             f.slots.insert(name.clone(), v);
@@ -383,6 +399,9 @@ impl<'a> Lower<'a, '_> {
     }
 
     pub(super) fn read(&mut self, f: &mut Frame, name: &str, span: Span) -> Result<Value> {
+        if let Some(v) = f.snapshots.get(name) {
+            return Ok(v.clone());
+        }
         let slot = self
             .state
             .get(name)
@@ -427,7 +446,14 @@ impl<'a> Lower<'a, '_> {
             .slots
             .get(name)
             .ok_or_else(|| f.fail("unbound state field"))?;
-        if f.pure {
+        if f.pure
+            || matches!(
+                self.plan.types[v.ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Instance { .. }
+                }
+            )
+        {
             if !matches!(
                 self.plan.types[v.ty.0 as usize],
                 TypeDef::Reference {
@@ -465,7 +491,7 @@ impl<'a> Lower<'a, '_> {
         LabelExpr::Join { terms }
     }
 
-    fn sink(
+    pub(super) fn sink(
         &mut self,
         f: &Frame,
         span: Span,
@@ -510,6 +536,26 @@ impl<'a> Lower<'a, '_> {
         self.sinks.last_mut().unwrap()
     }
 
+    fn write_value(
+        &mut self,
+        f: &mut Frame,
+        name: &str,
+        span: Span,
+        e: &'a Expression<'a>,
+    ) -> Result<()> {
+        let slot = self
+            .state
+            .get(name)
+            .ok_or_else(|| f.fail("unknown state field"))?;
+        let field = slot.field.ok_or_else(|| f.fail("use a singleton field"))?;
+        let def = self.plan.relations[&slot.relation].fields[&field]
+            .ty
+            .clone();
+        let ty = self.read_type(&def);
+        let value = self.expected(f, e, ty)?;
+        self.write(f, name, span, value)
+    }
+
     fn write(&mut self, f: &mut Frame, name: &str, span: Span, value: Value) -> Result<()> {
         let reference = f
             .slots
@@ -523,14 +569,10 @@ impl<'a> Lower<'a, '_> {
         let slot = &self.state[name];
         let rel = &self.plan.relations[&slot.relation];
         let def = rel.fields[&slot.field.ok_or_else(|| f.fail("use a singleton field"))?].clone();
-        self.sink(
-            f,
-            span,
-            name,
-            value.trace,
-            &rel.policies.clone(),
-            Some(&def),
-        );
+        let policies = rel.policies.clone();
+        let ty = self.read_type(&def.ty);
+        let value = self.cast_value(f, value, ty)?;
+        self.sink(f, span, name, value.trace, &policies, Some(&def));
         f.effect(Operation::FieldSet {
             reference,
             value: value.id,
@@ -701,6 +743,23 @@ impl<'a> Lower<'a, '_> {
             Expression::BooleanLiteral(b) => {
                 Ok(self.literal(f, TypeDef::Bool, Literal::Bool { value: b.value }))
             }
+            Expression::TemplateLiteral(template) => {
+                let mut parts = vec![];
+                for (i, q) in template.quasis.iter().enumerate() {
+                    let text = crate::frontend::template(q)
+                        .ok_or_else(|| f.fail("invalid template escape"))?;
+                    parts.push(self.literal(f, TypeDef::String, Literal::String { value: text }));
+                    if let Some(e) = template.expressions.get(i) {
+                        let v = self.expr(f, e)?;
+                        parts.push(self.stringify(f, v)?);
+                    }
+                }
+                Ok(if parts.len() == 1 {
+                    parts.remove(0)
+                } else {
+                    self.library(f, Op::StringConcat, TypeDef::String, parts)
+                })
+            }
             Expression::StringLiteral(l) => Ok(self.literal(
                 f,
                 TypeDef::String,
@@ -780,6 +839,11 @@ impl<'a> Lower<'a, '_> {
                     && let Some(m) = c.callee.as_member_expression()
                 {
                     let (op, ty) = match method.as_str() {
+                        "repeat" => (Op::StringRepeat, TypeDef::String),
+                        "padStart" => (Op::StringPadStart, TypeDef::String),
+                        "padEnd" => (Op::StringPadEnd, TypeDef::String),
+                        "lastIndexOf" => (Op::StringLastIndexOf, TypeDef::Number),
+                        "replace" => (Op::StringReplace, TypeDef::String),
                         "trim" => (Op::StringTrim, TypeDef::String),
                         "trimStart" => (Op::StringTrimStart, TypeDef::String),
                         "trimEnd" => (Op::StringTrimEnd, TypeDef::String),
@@ -798,7 +862,23 @@ impl<'a> Lower<'a, '_> {
                             ));
                         }
                     };
+                    let replace = method == "replace";
                     let mut args = vec![self.expr(f, m.object())?];
+                    if replace
+                        && let [search, repl] = c.arguments.as_slice()
+                        && let Some(search) = search.as_expression()
+                        && matches!(search.get_inner_expression(), Expression::RegExpLiteral(_))
+                    {
+                        let regex = self.regex(f, search)?;
+                        args.push(
+                            self.expr(
+                                f,
+                                repl.as_expression()
+                                    .ok_or_else(|| f.fail("expected replacement"))?,
+                            )?,
+                        );
+                        return Ok(self.library_regex(f, Op::RegExpReplace, ty, args, Some(regex)));
+                    }
                     for arg in &c.arguments {
                         args.push(
                             self.expr(
@@ -876,6 +956,7 @@ impl<'a> Lower<'a, '_> {
             id: f.id,
             env: f.env.clone(),
             slots: f.slots.clone(),
+            snapshots: f.snapshots.clone(),
             context: f.context.clone(),
             event: f.event.clone(),
             events: f.events.clone(),
@@ -921,11 +1002,7 @@ impl<'a> Lower<'a, '_> {
         branches: [&'a Expression<'a>; 2],
         span: Span,
     ) -> Result<Value> {
-        if self.plan.types[condition.ty.0 as usize] != TypeDef::Bool {
-            return Err(self
-                .graph
-                .error(&f.file, span, "PLAN-61", "use a boolean condition"));
-        }
+        let condition = self.truthy(f, condition)?;
         let missing = branches.iter().any(|e| self.undefined(f, e));
         let mut trace = condition.trace.clone();
         let mut result = None;
@@ -977,12 +1054,54 @@ impl<'a> Lower<'a, '_> {
         ))
     }
 
+    pub(super) fn stringify(&mut self, f: &mut Frame, value: Value) -> Result<Value> {
+        Ok(match self.plan.types[value.ty.0 as usize] {
+            TypeDef::String => value,
+            TypeDef::Number => self.library(f, Op::NumberToString, TypeDef::String, vec![value]),
+            TypeDef::Int => self.library(f, Op::IntToString, TypeDef::String, vec![value]),
+            TypeDef::Bool => {
+                let mut arm = |i, text: &str| -> Result<_> {
+                    let mut frame = self.branch_frame(f, i)?;
+                    let v = self.literal(
+                        &mut frame,
+                        TypeDef::String,
+                        Literal::String { value: text.into() },
+                    );
+                    Ok(Box::new(frame.arm(v.ty, Some(v.id))))
+                };
+                let yes = arm(0, "true")?;
+                let no = arm(1, "false")?;
+                f.push(
+                    self.ty(TypeDef::String),
+                    Operation::If {
+                        condition: value.id,
+                        yes,
+                        no,
+                    },
+                    value.trace,
+                )
+            }
+            _ => return Err(f.fail("expected a printable scalar")),
+        })
+    }
+
     pub(super) fn library(
         &mut self,
         f: &mut Frame,
         op: Op,
         ty: TypeDef,
         values: Vec<Value>,
+    ) -> Value {
+        self.library_regex(f, op, ty, values, None)
+    }
+
+    fn library_regex(
+        &mut self,
+        f: &mut Frame,
+        op: Op,
+        ty: TypeDef,
+        values: Vec<Value>,
+        regex: Option<ConstantId>,
     ) -> Value {
         let arguments = values.iter().map(|v| v.id).collect();
         let trace = values.into_iter().flat_map(|v| v.trace).collect();
@@ -991,7 +1110,7 @@ impl<'a> Lower<'a, '_> {
             Operation::Library {
                 op: LibraryOpId(op as u32),
                 arguments,
-                regex: None,
+                regex,
             },
             trace,
         )
@@ -1524,9 +1643,10 @@ impl<'a> Lower<'a, '_> {
                         &a.right,
                     );
                 }
-                let v = if a.operator.as_str() == "=" {
-                    self.expr(f, &a.right)?
-                } else {
+                if a.operator.as_str() == "=" {
+                    return self.write_value(f, name, a.span, &a.right);
+                }
+                let v = {
                     let old = self.read(f, name, a.span)?;
                     let rhs = self.expr(f, &a.right)?;
                     self.binary(f, old, a.operator.as_str().trim_end_matches('='), rhs)?
@@ -1563,6 +1683,20 @@ impl<'a> Lower<'a, '_> {
                     one,
                 )?;
                 self.write(f, name, u.span, v)
+            }
+            Expression::CallExpression(c)
+                if matches!(self.graph.operation(&f.file, c)?, Ty::Verb(_)) =>
+            {
+                let Expression::StaticMemberExpression(m) = c.callee.get_inner_expression() else {
+                    return Err(f.fail("call an instance verb"));
+                };
+                let receiver = self.expr(f, &m.object)?;
+                let (receiver, interface, verb, ty) =
+                    self.member_verb(f, receiver, m.property.name.as_str())?;
+                let args = self.event_values(f, interface, verb, ty, c)?;
+                let event = self.event_record(f, ty, args);
+                self.send_member(f, c.span, receiver, interface, verb, event);
+                Ok(())
             }
             Expression::CallExpression(c) if self.graph.writes(&f.file, c) => {
                 let Some(m) = c.callee.as_member_expression() else {
@@ -1638,8 +1772,7 @@ impl<'a> Lower<'a, '_> {
                     .ok_or_else(|| f.fail("write one argument"))?;
                 match self.graph.operation(&f.file, c)? {
                     Ty::Method(_, method) if method == "set" => {
-                        let value = self.expr(f, arg)?;
-                        self.write(f, &name, c.span, value)
+                        self.write_value(f, &name, c.span, arg)
                     }
                     Ty::Method(_, method) if method == "push" => self.create(f, &name, c.span, arg),
                     _ => Err(f.fail("unsupported write operation")),

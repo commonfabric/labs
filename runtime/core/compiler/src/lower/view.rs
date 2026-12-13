@@ -4,6 +4,7 @@ use super::*;
 mod application;
 mod list;
 mod selection;
+mod style;
 
 struct Projection {
     item: bool,
@@ -11,6 +12,7 @@ struct Projection {
     values: Vec<(FieldId, Value)>,
     holes: Map<HoleId, Hole>,
     nodes: u32,
+    deferred: Map<FieldId, TypeId>,
 }
 
 impl Projection {
@@ -21,6 +23,7 @@ impl Projection {
             values: vec![],
             holes: Map::new(),
             nodes: 0,
+            deferred: Map::new(),
         }
     }
 
@@ -67,6 +70,84 @@ impl<'a> Lower<'a, '_> {
         ))
     }
 
+    fn member_event(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        m: &'a StaticMemberExpression<'a>,
+        call: Option<&'a CallExpression<'a>>,
+    ) -> Result<EventBinding> {
+        let v = self.expr(f, &m.object)?;
+        let (member, interface, verb, ty) = self.member_verb(f, v, m.property.name.as_str())?;
+        let handler = self.member_handlers[&(interface, verb)];
+        let TypeDef::Row { mut fields } = self.plan.types[ty.0 as usize].clone() else {
+            return Err(f.fail("expected an event row"));
+        };
+        let receiver = FieldId(fields.len() as u32);
+        let mut arguments = Map::new();
+        if let Some(c) = call {
+            for (field, v) in self.event_values(f, interface, verb, ty, c)? {
+                arguments.insert(field, EventArgument::Column { field: p.column(v) });
+            }
+        } else {
+            for (i, n) in self.event_names[&(interface, verb)].iter().enumerate() {
+                arguments.insert(
+                    FieldId(i as u32),
+                    EventArgument::Payload {
+                        name: n.as_str().into(),
+                    },
+                );
+            }
+        }
+        fields.insert(receiver, field_type(member.ty));
+        arguments.insert(
+            receiver,
+            EventArgument::Column {
+                field: p.column(member.clone()),
+            },
+        );
+        let argument_row_type = self.ty(TypeDef::Row {
+            fields: fields.clone(),
+        });
+        if !self.plan.handlers.contains_key(&handler) {
+            let mut inner = self.frame(&f.file, false);
+            let row = inner.param(argument_row_type);
+            let mut values = Map::new();
+            for (field, def) in fields {
+                let trace = [self.influence(&inner, "event", m.span, None, true)].into();
+                values.insert(
+                    field,
+                    inner.push(def.ty, Operation::RowGet { row: row.id, field }, trace),
+                );
+            }
+            let target = values.remove(&receiver).unwrap();
+            let event = self.event_record(&mut inner, ty, values);
+            self.send_member(&mut inner, m.span, target, interface, verb, event);
+            let result = self.ty(TypeDef::Unit);
+            let function = self.finish(inner, result, true)?;
+            let effects = self.plan.functions[function.0 as usize].effects.clone();
+            self.plan.handlers.insert(
+                handler,
+                HandlerDef {
+                    function,
+                    argument_row_type,
+                    state: Map::new(),
+                    result,
+                    exported_verb: None,
+                    effects,
+                },
+            );
+        }
+        Ok(EventBinding {
+            target: EventBindingTarget::Handler { handler },
+            argument_row_type,
+            arguments,
+            lookups: vec![],
+            session_reads: Set::new(),
+            prediction: Prediction::ConfirmedOnly,
+        })
+    }
+
     fn event(
         &mut self,
         f: &mut Frame,
@@ -88,6 +169,17 @@ impl<'a> Lower<'a, '_> {
             } else {
                 (self.verb(f, e)?, None)
             };
+        if handler.is_none() {
+            let callee = invocation.map_or(e, |c| &c.callee);
+            if let Expression::StaticMemberExpression(m) = callee.get_inner_expression()
+                && matches!(
+                    self.graph.checked(&f.file, m.object.span())?,
+                    Ty::Instance(_)
+                )
+            {
+                return self.member_event(f, p, m, invocation.map(|v| &**v));
+            }
+        }
         let handler = handler.ok_or_else(|| {
             self.graph
                 .error(&f.file, e.span(), "PLAN-18", "unresolved event handler")
@@ -109,6 +201,16 @@ impl<'a> Lower<'a, '_> {
                 }
             }
         }
+        let lookups = h
+            .effects
+            .reads
+            .queries
+            .iter()
+            .map(|&query| EventLookup {
+                query,
+                parameters: Map::new(),
+            })
+            .collect();
         let event_fields = self.events[&handler].clone();
         let mut arguments = Map::new();
         if let Some(c) = invocation {
@@ -164,7 +266,7 @@ impl<'a> Lower<'a, '_> {
             target: EventBindingTarget::Handler { handler },
             argument_row_type,
             arguments,
-            lookups: vec![],
+            lookups,
             session_reads,
             prediction: Prediction::ConfirmedOnly,
         })
@@ -200,6 +302,10 @@ impl<'a> Lower<'a, '_> {
                     .map(|path| TemplateId(self.lock.templates.active[path]));
                 self.region(f, p, e, ids)
             }
+            Some(e) if matches!(self.graph.checked(&f.file, e.span())?, Ty::Instance(_)) => {
+                let v = self.expr(f, e)?;
+                self.mount(f, p, v)
+            }
             Some(Expression::ComputedMemberExpression(m)) => self.child_call(f, p, m),
             Some(Expression::JSXElement(x)) => self.element(f, p, x),
             Some(Expression::JSXFragment(x)) => {
@@ -223,6 +329,36 @@ impl<'a> Lower<'a, '_> {
                     .error(&f.file, other.span(), "PLAN-61", "return JSX for UI"))
             }
         }
+    }
+
+    fn projection_field(&self, ty: TypeId) -> FieldType {
+        if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize]
+            && self.is_instance(value)
+        {
+            FieldType {
+                optional: true,
+                ..field_type(value)
+            }
+        } else {
+            field_type(ty)
+        }
+    }
+
+    fn inactive_value(&self, f: &Frame, ty: TypeId) -> Result<Literal> {
+        Ok(match &self.plan.types[ty.0 as usize] {
+            TypeDef::Bool => Literal::Bool { value: false },
+            TypeDef::Int => Literal::Int { value: 0 },
+            TypeDef::Number => Literal::Number {
+                value: Number::new(0.),
+            },
+            TypeDef::String => Literal::String { value: "".into() },
+            TypeDef::Optional { .. } => Literal::None,
+            TypeDef::Array { .. } => Literal::Array { elements: vec![] },
+            TypeDef::Enum { cases } => Literal::Enum {
+                tag: *cases.keys().next().ok_or_else(|| f.fail("empty enum"))?,
+            },
+            _ => return Err(f.fail("bind the event reference before the conditional")),
+        })
     }
 
     fn region(
@@ -255,6 +391,7 @@ impl<'a> Lower<'a, '_> {
             let root = self.template_root(&mut inner, &mut arm, branch)?;
             self.install_template(id, root, &mut arm);
             p.values = arm.values;
+            p.deferred.extend(arm.deferred);
             // A region shares its parent's row. Evaluate its computed columns
             // together on the selected edge, leaving unused holes inert.
             let mut computed = p.values[start..]
@@ -266,20 +403,16 @@ impl<'a> Lower<'a, '_> {
             }
             let mut inactive = self.branch_frame(f, index as u32)?;
             let mut empty = vec![];
-            for (_, v) in &computed {
-                let literal = match self.plan.types[v.ty.0 as usize] {
-                    TypeDef::Bool => Literal::Bool { value: false },
-                    TypeDef::String => Literal::String { value: "".into() },
-                    TypeDef::Number => Literal::Number {
-                        value: Number::new(0.),
-                    },
-                    TypeDef::Optional { .. } => Literal::None,
-                    TypeDef::Enum { ref cases } => Literal::Enum {
-                        tag: *cases.keys().next().ok_or_else(|| f.fail("empty enum"))?,
-                    },
-                    TypeDef::Array { .. } => Literal::Array { elements: vec![] },
-                    _ => return Err(f.fail("bind the event reference before the conditional")),
-                };
+            for (field, v) in &mut computed {
+                if matches!(
+                    self.plan.types[v.ty.0 as usize],
+                    TypeDef::Reference { .. } | TypeDef::Record { .. } | TypeDef::Union { .. }
+                ) {
+                    p.deferred.insert(*field, v.ty);
+                    let ty = self.optional(v.ty);
+                    *v = self.cast_value(&mut inner, v.clone(), ty)?;
+                }
+                let literal = self.inactive_value(f, v.ty)?;
                 let constant = self.constant(v.ty, literal);
                 empty.push(inactive.push(v.ty, Operation::Constant { constant }, Trace::new()));
             }
@@ -351,10 +484,12 @@ impl<'a> Lower<'a, '_> {
                 JSXChild::ExpressionContainer(c) => {
                     if let Some(e) = c.expression.as_expression() {
                         let inner = e.get_inner_expression();
-                        if matches!(self.graph.checked(&f.file, inner.span())?, Ty::View)
-                            || self
-                                .lists
-                                .contains_key(&(f.file.clone(), inner.span().start))
+                        if matches!(
+                            self.graph.checked(&f.file, inner.span())?,
+                            Ty::View | Ty::Instance(_)
+                        ) || self
+                            .lists
+                            .contains_key(&(f.file.clone(), inner.span().start))
                         {
                             nodes.push(self.template_root(f, p, Some(inner))?);
                             continue;
@@ -372,6 +507,21 @@ impl<'a> Lower<'a, '_> {
         Ok(nodes)
     }
 
+    fn mount(&mut self, f: &mut Frame, p: &mut Projection, v: Value) -> Result<TemplateNode> {
+        let (member, interface) = self.instance(f, v)?;
+        p.nodes += 1;
+        Ok(TemplateNode::MemberView {
+            member: p.hole(
+                member,
+                SinkClass::ComponentProperty {
+                    property: "member".into(),
+                },
+            ),
+            interface,
+            view: ViewId(interface.0),
+        })
+    }
+
     fn element(
         &mut self,
         f: &mut Frame,
@@ -379,6 +529,22 @@ impl<'a> Lower<'a, '_> {
         x: &'a JSXElement<'a>,
     ) -> Result<TemplateNode> {
         let open = &x.opening_element;
+        if let Some(symbol) = self.graph.sources[f.file.as_str()]
+            .refs
+            .get(&open.name.span().start)
+            && let Some(binding) = f.env.get(&(f.file.clone(), *symbol)).cloned()
+        {
+            let v = match binding {
+                Binding::Local(v) => Some(v),
+                Binding::Field(n) => Some(self.read(f, &n, open.span)?),
+                _ => None,
+            };
+            if let Some(v) = v
+                && self.is_instance(v.ty)
+            {
+                return self.mount(f, p, v);
+            }
+        }
         let JSXElementName::Identifier(id) = &open.name else {
             return self.child_element(f, p, x);
         };
@@ -395,7 +561,14 @@ impl<'a> Lower<'a, '_> {
                 return Err(f.fail("use a named attribute"));
             };
             let key = id.name.as_str();
-            let key = if key == "className" { "class" } else { key };
+            let key = match key {
+                "className" => "class",
+                "strokeWidth" => "stroke-width",
+                "strokeLinecap" => "stroke-linecap",
+                "strokeLinejoin" => "stroke-linejoin",
+                "fillRule" => "fill-rule",
+                _ => key,
+            };
             let value = match &a.value {
                 Some(JSXAttributeValue::ExpressionContainer(c)) => {
                     let e = c
@@ -412,17 +585,21 @@ impl<'a> Lower<'a, '_> {
                         }
                         continue;
                     }
-                    let sink = if component || matches!(key, "disabled" | "value" | "checked") {
-                        SinkClass::ComponentProperty {
-                            property: key.into(),
-                        }
-                    } else if matches!(key, "href" | "src") {
-                        SinkClass::Url
+                    if key == "style" {
+                        self.style(f, p, e)?
                     } else {
-                        SinkClass::Attribute
-                    };
-                    Attribute::Hole {
-                        hole: p.hole(self.expr(f, e)?, sink),
+                        let sink = if matches!(key, "href" | "src") {
+                            SinkClass::Url
+                        } else if component || matches!(key, "disabled" | "value" | "checked") {
+                            SinkClass::ComponentProperty {
+                                property: key.into(),
+                            }
+                        } else {
+                            SinkClass::Attribute
+                        };
+                        Attribute::Hole {
+                            hole: p.hole(self.expr(f, e)?, sink),
+                        }
                     }
                 }
                 Some(JSXAttributeValue::StringLiteral(l)) => {
@@ -484,6 +661,34 @@ impl<'a> Lower<'a, '_> {
         let mut parameters = vec![];
         let mut inputs = Set::new();
         let mut collections = Map::new();
+        let mut instance_sources = Map::new();
+        for (&start, app) in &self.applications {
+            if let Some(t) = self.graph.facts.instance_args.get(&(file.into(), start)) {
+                instance_sources.insert(
+                    start,
+                    (
+                        SubPlanUseId(self.lock.derived_sites.active[&app.site]),
+                        t.clone(),
+                    ),
+                );
+            }
+        }
+        let mut handles = Map::new();
+        for (start, (sub_plan, t)) in instance_sources {
+            let interface = self.contract(None, &t)?;
+            let element = self.ty(TypeDef::Reference {
+                kind: RefKind::Instance { interface },
+            });
+            let ty = self.ty(TypeDef::Array { element });
+            let array = f.param(ty);
+            parameters.push(Parameter {
+                id: ParameterId(array.id.0),
+                source: ParameterSource::Caller,
+                ty,
+            });
+            handles.insert(ParameterId(array.id.0), (sub_plan, element));
+            self.instances.insert(start, array);
+        }
         // Apply receives source arrays before scalar query arguments.
         for (name, input, relation) in self
             .state
@@ -520,6 +725,39 @@ impl<'a> Lower<'a, '_> {
             });
             inputs.insert(ViewInput::Binding { input });
             f.slots.insert(name.clone(), v);
+        }
+        for (name, slot) in &self.state {
+            let ty = self.plan.inputs[&slot.input].ty;
+            if let TypeDef::Reference {
+                kind: RefKind::Instance { interface },
+            } = self.plan.types[ty.0 as usize]
+            {
+                for field in self.plan.interface.requires[&interface].outputs.values() {
+                    let label = String::from_utf16(&field.name.current.to_utf16())
+                        .map_err(|_| f.fail("invalid output name"))?;
+                    let input =
+                        InputId(self.lock.exports.active[&format!("member:{root}.{name}.{label}")]);
+                    let ty = field.ty.ty;
+                    self.plan.inputs.insert(
+                        input,
+                        InputDef {
+                            ty,
+                            kind: InputKind::Value,
+                            default: None,
+                            requires_integrity: field.ty.requires_integrity,
+                        },
+                    );
+                    let value = f.param(ty);
+                    f.slots.insert(format!("{name}.{label}"), value.clone());
+                    self.projections.insert((name.clone(), label), input);
+                    parameters.push(Parameter {
+                        id: ParameterId(value.id.0),
+                        source: ParameterSource::Input { input },
+                        ty,
+                    });
+                    inputs.insert(ViewInput::Binding { input });
+                }
+            }
         }
         if let Some(param) = body.params.items.first() {
             if param.initializer.is_some() {
@@ -713,7 +951,7 @@ impl<'a> Lower<'a, '_> {
             let mut entries = vec![];
             let output = projection.values.first().map(|(_, v)| (v.id, e));
             for (id, v) in projection.values {
-                if fields.insert(id, field_type(v.ty)).is_some() {
+                if fields.insert(id, self.projection_field(v.ty)).is_some() {
                     return Err(f.fail("duplicate projection field"));
                 }
                 entries.push(RecordEntry {
@@ -724,6 +962,7 @@ impl<'a> Lower<'a, '_> {
             let row_type = self.ty(TypeDef::Row {
                 fields: fields.clone(),
             });
+            self.resolve_captures(file, view, row_type, projection.deferred)?;
             let row = f.push(
                 row_type,
                 Operation::RecordNew { fields: entries },
@@ -771,6 +1010,20 @@ impl<'a> Lower<'a, '_> {
                 dynamic,
             });
             let mut scans = Set::new();
+            let mut bound = vec![];
+            parameters.retain(|p| {
+                if p.source == ParameterSource::Caller
+                    && let Some(&source) = handles.iter().find_map(|(id, source)| {
+                        (live.get(&ValueId(id.0)) == Some(&ValueId(p.id.0))).then_some(source)
+                    })
+                {
+                    bound.push(source);
+                    false
+                } else {
+                    true
+                }
+            });
+            let prefix = bound.len();
             parameters.retain(|p| {
                 if let ParameterSource::Input { input } = p.source
                     && let Some(&relation) = collections.get(&input)
@@ -796,7 +1049,43 @@ impl<'a> Lower<'a, '_> {
                 }
                 true
             });
-            if !indexed && template.is_none() {
+            for (i, (sub_plan, ty)) in bound.into_iter().enumerate() {
+                let owner = RelationId(self.lock.relations.active[&format!("{root}/PerSpace")]);
+                let row_type = self.plan.relations[&owner].row_type;
+                inputs.insert(ViewInput::Relation { relation: owner });
+                let node = NodeId(nodes.len() as u32);
+                let scan = QueryNode {
+                    row_type,
+                    operator: Operator::Scan { relation: owner },
+                };
+                let from = QueryEdge { node, row_type };
+                let source = QueryId(sub_plan.0);
+                self.plan.queries.insert(
+                    source,
+                    QueryDef {
+                        parameters: parameters.clone(),
+                        nodes: vec![scan.clone()],
+                        output: QueryEdge {
+                            node: NodeId(0),
+                            row_type,
+                        },
+                        inputs: inputs.clone(),
+                        viewer_dependent: inputs.contains(&ViewInput::Viewer),
+                        identity: ElementIdentity::Input { from: NodeId(0) },
+                        row_set_mode: RowSetMode::Strict,
+                        evaluation: Evaluation::Recompute,
+                        guards: vec![],
+                    },
+                );
+                nodes.push(scan);
+                let node = NodeId(nodes.len() as u32);
+                nodes.push(QueryNode {
+                    row_type: ty,
+                    operator: Operator::PerRow { from, sub_plan },
+                });
+                sources.insert(i, QueryEdge { node, row_type: ty });
+            }
+            if prefix == 0 && !indexed && template.is_none() {
                 self.select_sources(
                     &base,
                     output,
@@ -853,7 +1142,7 @@ impl<'a> Lower<'a, '_> {
             };
             let node = NodeId(nodes.len() as u32);
             nodes.push(QueryNode { row_type, operator });
-            let derived = if !indexed && scans.is_empty() {
+            let derived = if prefix == 0 && !indexed && scans.is_empty() {
                 self.plan.functions[function.0 as usize]
                     .result_label
                     .clone()
@@ -904,7 +1193,30 @@ impl<'a> Lower<'a, '_> {
                     label: label.clone(),
                 },
             );
-            if template.is_none() {
+            if template.is_some() {
+                let def = &self.plan.queries[&query];
+                self.plan.interface.queries.insert(
+                    ExportQueryId(view.0),
+                    ExportQuery {
+                        name: export(&name),
+                        query,
+                        parameters: def.parameters.clone(),
+                        row_type,
+                        work: work(
+                            def.inputs
+                                .iter()
+                                .filter_map(|i| {
+                                    if let ViewInput::Relation { relation } = i {
+                                        Some(*relation)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect(),
+                        ),
+                    },
+                );
+            } else {
                 self.plan.interface.outputs.insert(
                     view,
                     ExportOutput {
@@ -1158,6 +1470,10 @@ fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<(
         | ArrayReverse { array: value } => visit(value),
         ArrayNew { elements }
         | Library {
+            arguments: elements,
+            ..
+        }
+        | Query {
             arguments: elements,
             ..
         }

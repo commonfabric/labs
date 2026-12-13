@@ -569,6 +569,88 @@ pub fn language() -> Table {
             ]),
         },
     );
+    for (name, element, attributes) in [
+        ("cf-theme", "CFTheme", vec![("theme", "?theme")]),
+        ("cf-screen", "CFScreen", vec![("scrollable", "?boolean")]),
+        ("cf-card", "CFCard", vec![("clickable", "?boolean")]),
+        (
+            "cf-badge",
+            "CFBadge",
+            vec![
+                ("color", "?string"),
+                ("variant", "?string"),
+                ("size", "?string"),
+                ("removable", "?boolean"),
+            ],
+        ),
+        (
+            "cf-avatar",
+            "CFAvatar",
+            vec![
+                ("src", "?string"),
+                ("name", "?string"),
+                ("alt", "?string"),
+                ("size", "?string"),
+            ],
+        ),
+        (
+            "cf-profile-badge",
+            "CFProfileBadge",
+            vec![
+                ("profile", "?CellLike<any>"),
+                ("size", "?string"),
+                ("fallbackName", "?string"),
+                ("showName", "?boolean"),
+            ],
+        ),
+        (
+            "cf-code-editor",
+            "CFCodeEditor",
+            vec![
+                ("value", "?string"),
+                ("language", "?string"),
+                ("disabled", "?boolean"),
+                ("readonly", "?boolean"),
+                ("placeholder", "?string"),
+                ("wordWrap", "?boolean"),
+                ("lineNumbers", "?boolean"),
+                ("oncf-input", "?any"),
+                ("oncf-change", "?any"),
+            ],
+        ),
+        (
+            "cf-cell-link",
+            "CFCellLink",
+            vec![
+                ("link", "?string"),
+                ("label", "?string"),
+                ("cell", "?CellLike<any>"),
+            ],
+        ),
+        (
+            "cf-submit-input",
+            "CFSubmitInput",
+            vec![
+                ("value", "?string"),
+                ("initialValue", "?string"),
+                ("placeholder", "?string"),
+                ("buttonText", "?string"),
+                ("multiline", "?boolean"),
+                ("rows", "?number"),
+                ("disabled", "?boolean"),
+                ("oncf-submit", "?any"),
+                ("oncf-input", "?any"),
+            ],
+        ),
+    ] {
+        components.insert(
+            name,
+            Component {
+                element,
+                attributes: attributes.into_iter().collect(),
+            },
+        );
+    }
     let mut standard: Names<Names<Operation>> = Names::new();
     // Positional signatures use n (number), i (bigint), s (string),
     // r (string or regex), k (key), t (element), c (concat input),
@@ -968,7 +1050,7 @@ pub fn language() -> Table {
         exports,
         members,
         components,
-        native: "article aside blockquote div h1 h2 h3 h4 h5 h6 li nav ol p section span ul button form textarea img input label a main header footer strong em b i code pre small br hr table thead tbody tr td th select option details summary".split_whitespace().collect(),
+        native: "article aside blockquote div h1 h2 h3 h4 h5 h6 li nav ol p section span ul button form textarea img input label a main header footer strong em b i code pre small br hr table thead tbody tr td th select option details summary time progress svg path circle rect line g".split_whitespace().collect(),
         standard,
         writes,
     }

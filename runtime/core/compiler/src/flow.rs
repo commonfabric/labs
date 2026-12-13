@@ -358,6 +358,17 @@ pub(crate) fn derive(
                         blocks.push(&a.body)
                     }
                 }
+                Operation::Query { query, .. } => {
+                    effects.reads.queries.insert(*query);
+                }
+                Operation::SendMember {
+                    interface, verb, ..
+                } => {
+                    effects.sends.insert(EventTarget::Member {
+                        interface: *interface,
+                        verb: *verb,
+                    });
+                }
                 Operation::RowCreate { relation, .. } => {
                     effects.creates.insert(*relation);
                 }
@@ -383,8 +394,10 @@ pub(crate) fn derive(
                     let e = &plan.functions[function.0 as usize].effects;
                     effects.context.extend(e.context.iter().cloned());
                     effects.creates.extend(&e.creates);
+                    effects.sends.extend(e.sends.iter().cloned());
                     effects.writes.extend(e.writes.iter().cloned());
                     effects.removes.extend(&e.removes);
+                    effects.reads.queries.extend(&e.reads.queries);
                     effects.reads.relations.extend(&e.reads.relations);
                     effects.reads.fields.extend(e.reads.fields.iter().cloned());
                     for (from, to) in [

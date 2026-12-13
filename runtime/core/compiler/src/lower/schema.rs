@@ -133,6 +133,7 @@ pub(super) fn inventory(
     root: &str,
     state: &Fields,
     d: &mut Declarations,
+    needs_owner: bool,
 ) -> std::result::Result<Vec<Row>, String> {
     let mut rows = Map::new();
     let mut borrowed = Set::new();
@@ -141,7 +142,16 @@ pub(super) fn inventory(
         let scope = scope(f).map_err(|e| format!("{e} on {name}"))?;
         declare_policies(&path, f, d).map_err(|e| e.message)?;
         d.exports.push(format!("input:{path}"));
+        interface::declare(&f.ty, d).map_err(|e| e.message)?;
+        if let Ty::Instance(t) = &f.ty {
+            for (field, def) in t.fields().into_iter().flatten() {
+                if !matches!(def.ty, Ty::Verb(_) | Ty::View) {
+                    d.exports.push(format!("member:{path}.{field}"));
+                }
+            }
+        }
         if let Ty::Array(element, _) = &f.ty
+            && !matches!(element.as_ref(), Ty::Instance(_))
             && let Some(fields) = element.fields()
         {
             if let Ty::Row(key, _) = element.as_ref()
@@ -207,6 +217,18 @@ pub(super) fn inventory(
                 .fields
                 .insert(name.clone(), f.clone());
         }
+    }
+    // An application with constant inputs still needs one stable owner.
+    if needs_owner {
+        let path = format!("{root}/PerSpace");
+        rows.entry(path.clone()).or_insert_with(|| Row {
+            path,
+            scope: Scope::PerSpace,
+            fields: Map::new(),
+            collection: None,
+            input: None,
+            key: None,
+        });
     }
     // A reference shares the relation of its collection even when the
     // referring field comes first. A standalone row owns a separate scope.
@@ -499,7 +521,7 @@ impl Lower<'_, '_> {
         floor
     }
 
-    fn requirement(&mut self, path: &str, f: &Field) -> Result<Option<PolicyId>> {
+    pub(super) fn requirement(&mut self, path: &str, f: &Field) -> Result<Option<PolicyId>> {
         let Some(t) = attribute(f, "RequiresIntegrity") else {
             return Ok(None);
         };
@@ -631,6 +653,28 @@ impl Lower<'_, '_> {
                     kind: RefKind::RowRef {
                         row_type: *row_type,
                     },
+                }
+            }
+            Ty::Instance(t) => TypeDef::Reference {
+                kind: RefKind::Instance {
+                    interface: self.contract(None, t)?,
+                },
+            },
+            Ty::Pattern(i, o) => TypeDef::Reference {
+                kind: RefKind::PatternRef {
+                    interface: self.contract(Some(i), o)?,
+                },
+            },
+            Ty::Array(element, _) if matches!(&**element, Ty::Instance(_)) => {
+                let Ty::Instance(t) = &**element else {
+                    unreachable!()
+                };
+                let interface = self.contract(None, t)?;
+                self.ty(TypeDef::Reference {
+                    kind: RefKind::Instance { interface },
+                });
+                TypeDef::Reference {
+                    kind: RefKind::Members { interface },
                 }
             }
             Ty::Array(element, _) => TypeDef::Array {
@@ -775,6 +819,12 @@ impl Lower<'_, '_> {
                         }
                     }
                     Some(Ty::Boolean(value)) => Some(Literal::Bool { value: *value }),
+                    Some(Ty::Tuple(items))
+                        if items.is_empty()
+                            && matches!(self.plan.types[ty.0 as usize], TypeDef::Array { .. }) =>
+                    {
+                        Some(Literal::Array { elements: vec![] })
+                    }
                     Some(_) => return Err(policy_error("unsupported default")),
                     None => None,
                 }
@@ -935,6 +985,18 @@ impl Lower<'_, '_> {
                                 },
                             )
                         }
+                        TypeDef::Reference {
+                            kind:
+                                RefKind::Instance { .. }
+                                | RefKind::PatternRef { .. }
+                                | RefKind::Members { .. },
+                        } => (
+                            value_ty,
+                            InputKind::Reference {
+                                reads: Set::new(),
+                                writes: Set::new(),
+                            },
+                        ),
                         _ => (value_ty, InputKind::Value),
                     };
                     self.plan.inputs.insert(

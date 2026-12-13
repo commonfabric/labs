@@ -201,6 +201,17 @@ impl PlanLock {
         Ok(lock)
     }
 
+    /// Resolve the entry export through the view namespace. Export and
+    /// view IDs are distinct permanent reservations in a version 1 lock.
+    pub fn root_view_id(&self) -> Option<u32> {
+        self.exports.active.keys().find_map(|key| {
+            self.views
+                .active
+                .get(key.strip_prefix("root-view:")?)
+                .copied()
+        })
+    }
+
     /// Writes two-space JSON and one terminal newline.
     pub fn to_json(&self) -> Result<String, LockError> {
         let mut lock = self.clone();
@@ -229,6 +240,19 @@ impl PlanLock {
                     .bytes()
                     .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
             "invalid lineage",
+        )?;
+        let roots = self
+            .exports
+            .active
+            .keys()
+            .filter_map(|key| key.strip_prefix("root-view:"))
+            .collect::<Vec<_>>();
+        require(
+            roots.is_empty()
+                || (roots.len() == 1
+                    && roots[0].ends_with(".[UI]")
+                    && self.views.active.contains_key(roots[0])),
+            "invalid root view",
         )?;
         let mut reserved = BTreeSet::new();
         let namespaces = [

@@ -200,7 +200,7 @@ pub(super) fn declarations<'a>(
                     .range((body_file.clone(), span.start, 0)..(body_file.clone(), span.end, 0))
                 {
                     if matches!(method,Ty::Method(_,name) if name=="map")
-                        && matches!(graph.facts.expressions.get(&(module.clone(),*start,*end)),Some(Ty::Array(t,_)) if **t==Ty::View)
+                        && matches!(graph.facts.expressions.get(&(module.clone(),*start,*end)),Some(Ty::Array(t,_)) if matches!(&**t,Ty::View|Ty::Instance(_)))
                     {
                         let list = format!("{path}/list/{}", lists.len());
                         decl.views.push(list.clone());
@@ -287,6 +287,9 @@ pub(super) fn declarations<'a>(
                     owner.push_str(&format!("/const:{name}"));
                 }
             }
+            if let Some(suffix) = graph.facts.instance_sites.get(&(body_file.clone(), *start)) {
+                owner.push_str(suffix);
+            }
             let site = format!("{root}{owner}/apply:{target}");
             if !application_sites.insert(site.clone()) {
                 return Err(graph.error(
@@ -321,11 +324,20 @@ pub(super) fn declarations<'a>(
             .collect::<Set<_>>();
         let mut handlers = vec![];
         let mut sites = Map::new();
-        for ((module, start, _), (_, op, _)) in graph
+        for ((module, start, _), (call, op, _)) in graph
             .facts
             .calls
             .range((body_file.clone(), span.start, 0)..(body_file.clone(), span.end, 0))
         {
+            if matches!(op,Ty::Method(_,name) if name=="slice")
+                && call.arguments.iter().any(
+                    |arg| matches!(arg,Argument::UnaryExpression(u) if u.operator.as_str()=="-"),
+                )
+            {
+                let path = format!("{root}/slice/{}", sites.len());
+                decl.derived_sites.push(path.clone());
+                sites.insert((module.clone(), *start), path);
+            }
             if matches!(op, Ty::Author(name) if name == "nearest") {
                 let path = format!("{root}/nearest/{}", sites.len());
                 decl.derived_sites.push(path.clone());
@@ -456,12 +468,18 @@ pub(super) fn storage(
     patterns: &mut Map<String, Pattern>,
     sequence: &[String],
     decl: &mut Declarations,
+    facts: &crate::types::Facts,
 ) -> Result<()> {
     let mut owners = Map::<String, schema::Owners>::new();
     for root in sequence.iter().rev() {
         let pattern = patterns.get_mut(root).unwrap();
         let sources = owners.remove(root).unwrap_or_default();
-        pattern.rows = schema::inventory(&sources, root, &pattern.state, decl)
+        let needs_owner = pattern.applications.keys().any(|&start| {
+            facts
+                .instance_args
+                .contains_key(&(pattern.body_file.clone(), start))
+        });
+        pattern.rows = schema::inventory(&sources, root, &pattern.state, decl, needs_owner)
             .map_err(|message| Error::error(&pattern.body_file, "PLAN-50", message))?;
         for app in pattern.applications.values() {
             owners

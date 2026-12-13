@@ -75,7 +75,12 @@ impl<'a> Checker<'a, '_> {
         let target = match &open.name {
             JSXElementName::Identifier(n) => {
                 tag = n.name.as_str();
-                None
+                c.source()
+                    .refs
+                    .get(&n.span.start)
+                    .and_then(|s| c.values.get(&(c.file.clone(), *s)))
+                    .filter(|t| matches!(t, T::Instance(_)))
+                    .cloned()
             }
             JSXElementName::IdentifierReference(id) => Some(c.identifier(id)?),
             JSXElementName::MemberExpression(m) => Some(c.component(m)?),
@@ -86,7 +91,11 @@ impl<'a> Checker<'a, '_> {
         let mut props = Fields::new();
         let mut special = Map::new();
         if let Some(t) = target {
-            if let T::Pattern(input, _) = t {
+            if matches!(t, T::Instance(_)) {
+                if !open.attributes.is_empty() || !x.children.is_empty() {
+                    return Err(c.error(open.span, "mount an instance without props"));
+                }
+            } else if let T::Pattern(input, _) = t {
                 match &open.name {
                     JSXElementName::IdentifierReference(id) => {
                         c.application(open.span.start, id, None)
@@ -129,7 +138,7 @@ impl<'a> Checker<'a, '_> {
                 "id",
                 "aria-label",
                 "role",
-                "style",
+                "slot",
             ] {
                 props.insert(n.into(), Field::new(T::String.optional()));
             }
@@ -148,8 +157,51 @@ impl<'a> Checker<'a, '_> {
                     props.insert(n.into(), Field::new(T::String));
                 }
             }
-            if tag == "a" {
-                props.insert("href".into(), Field::new(T::String.optional()));
+            special.insert("style", "style");
+            let strings: &[&str] = match tag {
+                "a" => &["href", "target", "rel"],
+                "time" => &["dateTime", "datetime"],
+                "svg" => &["viewBox", "xmlns", "preserveAspectRatio"],
+                "path" => &["d"],
+                _ => &[],
+            };
+            for &name in strings {
+                props.insert(name.into(), Field::new(T::String.optional()));
+            }
+            if matches!(tag, "svg" | "path" | "circle" | "rect" | "line" | "g") {
+                for name in [
+                    "fill",
+                    "stroke",
+                    "strokeWidth",
+                    "stroke-width",
+                    "stroke-linecap",
+                    "stroke-linejoin",
+                    "strokeLinecap",
+                    "strokeLinejoin",
+                    "fill-rule",
+                    "fillRule",
+                    "transform",
+                    "opacity",
+                    "width",
+                    "height",
+                    "x",
+                    "y",
+                    "cx",
+                    "cy",
+                    "r",
+                    "rx",
+                    "ry",
+                    "x1",
+                    "y1",
+                    "x2",
+                    "y2",
+                ] {
+                    special.insert(name, "number | string");
+                }
+            }
+            if tag == "progress" {
+                special.insert("max", "number | string");
+                special.insert("value", "number | string");
             }
         }
         let mut supplied = Set::new();
@@ -191,9 +243,37 @@ impl<'a> Checker<'a, '_> {
                             T::View
                         }
                     };
+                    if let Some(T::Instance(contract)) = want
+                        && let Some(JSXAttributeValue::ExpressionContainer(expr)) = &a.value
+                        && let Some(Expression::Identifier(id)) = expr
+                            .expression
+                            .as_expression()
+                            .map(Expression::get_inner_expression)
+                        && let Some((_, symbol)) = c.symbol(id)
+                        && let Some(AstKind::VariableDeclarator(d)) = c.source().decls.get(&symbol)
+                        && let Some(Expression::CallExpression(call)) =
+                            d.init.as_ref().map(Expression::get_inner_expression)
+                        && c.facts
+                            .applications
+                            .contains_key(&(c.file.clone(), call.span.start))
+                    {
+                        let start = call.span.start;
+                        c.facts
+                            .instance_args
+                            .insert((c.file.clone(), start), (**contract).clone());
+                        c.facts
+                            .instance_sites
+                            .entry((c.file.clone(), open.span.start))
+                            .or_default()
+                            .push_str(&format!("/{k}:{}", id.name));
+                    }
                     if let Some(w) = want {
                         c.require(&actual, w, a.span)?
                     } else if !match special.get(k) {
+                        Some(&"style") => {
+                            matches!(actual.present().wide(), T::String | T::Record(_))
+                        }
+                        Some(&"theme") => matches!(actual.wide(), T::String | T::Record(_)),
                         Some(_) if k.starts_with("on") => {
                             matches!(
                                 actual.present(),
