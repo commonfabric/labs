@@ -1,9 +1,9 @@
 /**
  * When a FabriChat manager drops a notice it holds: once the notice's
  * recipient is on the room's roster, the sender's next join of the room drops
- * it, and not before, an offer that adds them included; the sender's next act
- * drops a notice of a room the catalog says is deleted; and a join of a room
- * the sender holds no notice of reads no roster.
+ * it, and not before; the sender's next act drops a notice of a room the
+ * catalog says is deleted; and a join of a room the sender holds no notice of
+ * reads no roster.
  */
 
 import { expect } from "@std/expect";
@@ -267,30 +267,6 @@ describe("fabrichat-notice-prune", () => {
     await heard.promise;
     cancel();
     await senders.runtime.idle();
-    expect(await storedNoticesOf(room)).toEqual([recipient.did()]);
-
-    await senderJoins(senders.runtime, senders.home, room);
-
-    expect(await storedNoticesOf(room)).toEqual([]);
-  });
-
-  it("keeps a notice an offer adds its recipient for, until the sender next joins the room", async () => {
-    // The offer adds the recipient to the room's participants by an event of
-    // its own, which could fail, so the notice stays until the roster lists
-    // them.
-
-    const room = await createGroup("offered", [recipient.did()]);
-    const profile = senders.runtime.getCellFromLink(
-      recipients.home.key("profiles").key(0).resolveAsCell()
-        .getAsNormalizedFullLink(),
-    );
-
-    await send(senders.runtime, senders.home, ["chatManager", "offerRoom"], {
-      requestId: "offer-recipient",
-      room: senders.runtime.getCellFromLink(room.getAsNormalizedFullLink()),
-      profile,
-    });
-
     expect(await storedNoticesOf(room)).toEqual([recipient.did()]);
 
     await senderJoins(senders.runtime, senders.home, room);

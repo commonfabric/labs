@@ -3,9 +3,7 @@
  * room's space doesn't admit: a manager in a person's Home can come to carry
  * their `PersonalSpace` label. Nothing the room records about itself reads
  * the manager, so a send, a reaction, and a retitle still land; only what the
- * room derives from the manager is refused. That an add lands too is something only a room
- * in a space other than the test's own shows, so
- * `../../integration/fabrichat-labeled-manager-multi-runtime.test.ts` checks it.
+ * room derives from the manager is refused.
  */
 import {
   type AddIntegrity,
@@ -20,8 +18,12 @@ import type { ParticipantRoster } from "../loom/participants.tsx";
 import type { SharedSpaceCatalogStorage } from "../shared-space/shared-space-catalog.ts";
 import { FabriChatManagerCore } from "./manager.tsx";
 import { FabriChatMessageRow } from "./message-row.tsx";
-import { type ComposerState, type MessagesValue } from "./room-records.tsx";
-import { FabriChatRoomCore, type RoomManager } from "./room.tsx";
+import {
+  type ComposerState,
+  type JoiningManager,
+  type MessagesValue,
+} from "./room-records.tsx";
+import { FabriChatRoomCore } from "./room.tsx";
 import {
   CHAT_REACT_ACTION,
   CHAT_REACT_SURFACE,
@@ -55,7 +57,10 @@ const HOME_LABEL = {
 } as const;
 
 /** The part of a manager a room reaches, carrying `HOME_LABEL`. */
-type LabeledManager = Confidential<RoomManager, readonly [typeof HOME_LABEL]>;
+type LabeledManager = Confidential<
+  JoiningManager,
+  readonly [typeof HOME_LABEL]
+>;
 
 const sendGesture = { surface: CHAT_SEND_SURFACE, action: CHAT_SEND_ACTION };
 const reactGesture = { surface: CHAT_REACT_SURFACE, action: CHAT_REACT_ACTION };
@@ -67,7 +72,7 @@ const retitleGesture = {
 const typed = (text: string) => ({ type: "click", target: { value: text } });
 
 /** A manager's room-facing part, as a document carrying `HOME_LABEL`. */
-const LabelManager = pattern<{ manager: RoomManager }, LabeledManager>(
+const LabelManager = pattern<{ manager: JoiningManager }, LabeledManager>(
   ({ manager }) => manager as LabeledManager,
 );
 
@@ -97,11 +102,8 @@ export default pattern((input) => {
   } as ManagerArg);
   const manager = LabelManager({
     manager: {
-      offerRoom: core.offerRoom,
-      requests: core.requests,
-      people: core.people,
       joinRoom: core.joinRoom,
-    } as RoomManager,
+    } as JoiningManager,
   });
   const self = roomLinkOf(input[SELF]);
   const room = FabriChatRoomCore({

@@ -71,12 +71,6 @@ export const CHAT_START_SURFACE = "ChatStartSurface";
 /** The reviewed action starting a conversation is, on `CHAT_START_SURFACE`. */
 export const CHAT_START_ACTION = "ChatStart";
 
-/** The reviewed surface a member is added to a room from. */
-export const CHAT_ADD_MEMBER_SURFACE = "ChatAddMemberSurface";
-
-/** The reviewed action adding a member is, on `CHAT_ADD_MEMBER_SURFACE`. */
-export const CHAT_ADD_MEMBER_ACTION = "ChatAddMember";
-
 /** The reviewed surface a room is retitled from. */
 export const CHAT_RETITLE_SURFACE = "ChatRetitleSurface";
 
@@ -602,12 +596,18 @@ export type ChatRequestOutcome =
     status: "done";
 
     /**
-     * The entry it produced; absent for `forget`, `offerRoom` and a `joinRoom`
-     * marked `ifListed`.
+     * The entry it produced; absent for `forget` and a `joinRoom` marked
+     * `ifListed`.
      */
     entry?: ChatIndexEntry;
 
-    /** How `offerRoom` told the member of the room; absent for the others. */
+    /**
+     * How the manager told a member of a room it offered them. No act records
+     * it; it stays a field a stored outcome may carry.
+     */
+    // TODO(stage-4-offer-room): Remove, with `ChatOfferDelivery`, once
+    // `offerRoom` leaves the manager's output, in the change that removes
+    // `createGroup`'s `members` and breaks Home's contract.
     delivery?: ChatOfferDelivery;
 
     /** When the manager recorded the outcome, where it has dated it. */
@@ -656,52 +656,6 @@ export type ChatRefusalCode = "space-own-chat" | "shared-inbox";
  * deliver, since no profile of theirs it knows points at an inbox.
  */
 export type ChatOfferDelivery = "offered" | "noticed";
-
-/**
- * How an added member was told of the room: as their adder's manager told
- * them, or `access-only`, not told at all, because the adder had no manager to
- * tell them when they added them, or theirs refused to.
- */
-export type AddMemberDelivery = ChatOfferDelivery | "access-only";
-
-/** The outcome of an add to a room's space, by its `requestId`. */
-export type AddMemberOutcome =
-  | {
-    /** The person was admitted, or held the access already. */
-    status: "done";
-
-    /**
-     * How they were told of the room; absent until the adder's manager has
-     * decided.
-     */
-    delivery?: AddMemberDelivery;
-
-    /**
-     * Why the adder's manager refused to tell them of the room, where it did,
-     * which makes `delivery` `access-only`.
-     */
-    deliveryRefusal?: string;
-  }
-  | {
-    /** The add was refused, and nothing was granted. */
-    status: "refused";
-
-    /** Why, for a person to read. */
-    reason: string;
-
-    /**
-     * Which refusal it is, for a client to act on, where a client has one to
-     * take; absent for the others.
-     */
-    code?: AddMemberRefusalCode;
-  };
-
-/**
- * A refusal of an add a client can act on, which stays the same whatever its
- * `reason` says. `direct-room`: the room is a direct room, whose space keeps
- * its two members.
- */
-export type AddMemberRefusalCode = "direct-room";
 
 /** The outcome of a retitle of a room, by its `requestId`. */
 export type SetTitleOutcome =
@@ -760,16 +714,6 @@ export type SetThreadTitleRefusalCode =
   | "not-member"
   | "invalid-title"
   | "not-a-root";
-
-/**
- * The `requestId` under which an add to the room in `space` asks the adder's
- * manager to offer the room, given the add's own `requestId`, which the offer
- * carries as its `id`. It names the room as well as the add, so adds to two
- * rooms under one `requestId` neither share an outcome in the manager nor
- * replace each other's offer in a share inbox.
- */
-export const addMemberOfferId = (space: string, requestId: string): string =>
-  JSON.stringify(["addMember", space, requestId]);
 
 /**
  * The `kind` of a room's own space, as the space declares it, and as an offer

@@ -4,12 +4,11 @@
  * has a Home stand-in with a real profile, which points at a real private inbox
  * or at a piece that takes no offers, and the inbox's space can stop admitting
  * other people, or be deleted, before the sender's runtime has read it. Where a
- * profile points decides nothing the sender records: an add naming such a
- * person reads `offered`, lists them on the room's roster by their profile,
- * and queues no notice for them, and a group naming them lists them too, and
- * still offers the room to its other members. A serving loop reads a space as
- * its OWNER does, so it finds the inbox in a space that no longer admits the
- * sender, and delivers the offer.
+ * profile points decides nothing the sender records: a group naming such a
+ * person lists them on the room's roster by their profile, queues no notice for
+ * them, and still offers the room to its other members. A serving loop reads a
+ * space as its OWNER does, so it finds the inbox in a space that no longer
+ * admits the sender, and delivers the offer.
  *
  * No toolshed or browser required (Deno workers + in-process storage server).
  */
@@ -39,13 +38,9 @@ const ROOT_PATH = join(import.meta.dirname!, "..");
 /** Whether this run's harness serves handlers from a serving loop. */
 const SERVER_EXECUTION = resolveServerExecution();
 
-// The reviewed actions a start and an add are admitted from, as
-// `../system/fabrichat/schemas.tsx` names them.
+// The reviewed action a start is admitted from, as
+// `../system/fabrichat/schemas.tsx` names it.
 const START_ACTION = { surface: "ChatStartSurface", action: "ChatStart" };
-const ADD_MEMBER_ACTION = {
-  surface: "ChatAddMemberSurface",
-  action: "ChatAddMember",
-};
 
 /** The address of a cell, as `MultiRuntimeSession.link()` returns one. */
 type CellAddress = Awaited<ReturnType<MultiRuntimeSession["link"]>>;
@@ -56,13 +51,6 @@ const linkTo = (address: CellAddress) => ({
     "link@1": { id: address.id, path: address.path, space: address.space },
   },
 });
-
-/**
- * The id an add to the room in `space` keys its offer by, as
- * `addMemberOfferId()` in `../system/fabrichat/schemas.tsx` composes it.
- */
-const addMemberOfferId = (space: string, requestId: string): string =>
-  JSON.stringify(["addMember", space, requestId]);
 
 describe("fabrichat offers to an inbox that takes none", () => {
   let harness: MultiRuntimeHarness;
@@ -150,41 +138,6 @@ describe("fabrichat offers to an inbox that takes none", () => {
         id === JSON.stringify([session.identity.did(), offerId])
       );
 
-  /** Sends Ada's add of `session`'s person to a new room, and returns both. */
-  const addToNewRoom = async (
-    key: string,
-    session: MultiRuntimeSession,
-  ): Promise<{ room: CellAddress; requestId: string; offerId: string }> => {
-    await ada.send("createGroup", {
-      requestId: `room-${key}`,
-      title: key,
-      members: [],
-    }, START_ACTION);
-    await harness.settle();
-    const room = await ada.link(["requests", `room-${key}`, "entry", "room"]);
-    const requestId = `add-${key}`;
-    await ada.send(
-      "addMember",
-      { requestId, profile: linkTo(await session.link(["profiles", 0])) },
-      ADD_MEMBER_ACTION,
-      { piece: room },
-    );
-    return {
-      room,
-      requestId,
-      offerId: addMemberOfferId(room.space, requestId),
-    };
-  };
-
-  /** The `delivery` of Ada's add `requestId` to `room`. */
-  const deliveryOf = async (
-    requestId: string,
-    room: CellAddress,
-  ): Promise<unknown> =>
-    await ada.read(["$VIEWS", "room", "addRequests", requestId, "delivery"], {
-      piece: room,
-    });
-
   /** Ada's new group naming `session`'s person and Carol, once Carol has it. */
   const groupWithCarol = async (
     key: string,
@@ -208,23 +161,6 @@ describe("fabrichat offers to an inbox that takes none", () => {
       await rosterLists(room, carolProfile)
     );
     return { room, requestId };
-  };
-
-  /**
-   * Expects an add of `session`'s person to read `offered`, to list them on
-   * the room's roster, and to queue no notice for them, and returns the add.
-   */
-  const expectAddListed = async (
-    key: string,
-    session: MultiRuntimeSession,
-  ): Promise<{ room: CellAddress; requestId: string; offerId: string }> => {
-    const added = await addToNewRoom(key, session);
-    await harness.settleUntil(async () =>
-      await rosterLists(added.room, await session.link(["profiles", 0]))
-    );
-    expect(await deliveryOf(added.requestId, added.room)).toBe("offered");
-    expect(await noticeWaits(session, added.offerId)).toBe(false);
-    return added;
   };
 
   /**
@@ -339,73 +275,54 @@ describe("fabrichat offers to an inbox that takes none", () => {
   });
 
   it("offers the room to a member whose inbox takes offers", async () => {
-    const { room, requestId, offerId } = await addToNewRoom("working", carol);
+    const carolProfile = await carol.link(["profiles", 0]);
+    const requestId = "group-working";
+    await ada.send("createGroup", {
+      requestId,
+      title: "working",
+      members: [],
+      profiles: [linkTo(carolProfile)],
+    }, START_ACTION);
+    await harness.settle();
+    const room = await ada.link(["requests", requestId, "entry", "room"]);
     await harness.settleUntil(async () =>
-      await inboxHolds(carol, carolInbox, offerId) &&
-      await rosterLists(room, await carol.link(["profiles", 0]))
+      await inboxHolds(carol, carolInbox, requestId) &&
+      await rosterLists(room, carolProfile)
     );
-    expect(await deliveryOf(requestId, room)).toBe("offered");
-    expect(await noticeWaits(carol, offerId)).toBe(false);
+    expect(await noticeWaits(carol, requestId)).toBe(false);
   });
 
   describe("a member whose inbox pointer names a piece with no `receive`", () => {
-    it("reads `offered` for an add, and lists them on the roster with no notice", async () => {
-      await expectAddListed("pieceless", pieceless);
-    });
-
     it("lists them on a group's roster, and offers the room to its other member", async () => {
       await expectGroupListed("pieceless", pieceless);
     });
   });
 
   describe("a member whose inbox pointer names text at `receive`", () => {
-    it("reads `offered` for an add, and lists them on the roster with no notice", async () => {
-      await expectAddListed("texted", texted);
-    });
-
     it("lists them on a group's roster, and offers the room to its other member", async () => {
       await expectGroupListed("texted", texted);
     });
   });
 
   describe("a member whose inbox pointer names an object at `receive`", () => {
-    it("reads `offered` for an add, and lists them on the roster with no notice", async () => {
-      await expectAddListed("objected", objected);
-    });
-
     it("lists them on a group's roster, and offers the room to its other member", async () => {
       await expectGroupListed("objected", objected);
     });
   });
 
-  it("reads `offered` for a member whose inbox pointer names a stored stream marker at `receive`", async () => {
-    const { room, requestId, offerId } = await addToNewRoom("marked", marked);
-    await harness.settleUntil(async () =>
-      await rosterLists(room, await marked.link(["profiles", 0]))
-    );
-    expect(await deliveryOf(requestId, room)).toBe("offered");
-    expect(await noticeWaits(marked, offerId)).toBe(false);
+  describe("a member whose inbox pointer names a stored stream marker at `receive`", () => {
+    it("lists them on a group's roster, and offers the room to its other member", async () => {
+      await expectGroupListed("marked", marked);
+    });
   });
 
   describe("a member whose inbox is in a deleted space", () => {
-    it("reads `offered` for an add, and lists them on the roster with no notice", async () => {
-      await expectAddListed("deleted", deleted);
-    });
-
     it("lists them on a group's roster, and offers the room to its other member", async () => {
       await expectGroupListed("deleted", deleted);
     });
   });
 
   describe("a member whose inbox is in a space that doesn't admit the sender", () => {
-    it("lists them on the roster for an add, and sends what the runtime running the offer can", async () => {
-      const { offerId } = await expectAddListed("closed", closed);
-      if (!SERVER_EXECUTION) return;
-      await harness.settleUntil(async () =>
-        await inboxHolds(closed, closedInbox, offerId)
-      );
-    });
-
     it("lists them on a group's roster, and offers the room to its other member", async () => {
       const requestId = await expectGroupListed("closed", closed);
       if (!SERVER_EXECUTION) return;

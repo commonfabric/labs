@@ -63,29 +63,8 @@ interface ChatRoomOutput {
   sendReaction: Stream<{ message: Cell<ChatMessage>; emoji: string }>;
   deleteReaction: Stream<{ message: Cell<ChatMessage>; reaction: Cell<ChatReaction> }>;
 
-  /**
-   * Admits someone to the room's space, from a trusted gesture, and has the
-   * reader's manager tell them of the room.
-   */
-  addMember: Stream<{
-    requestId: string;
-    target?: { value: string };
-    profile?: Cell<ChatProfile>;
-  }>;
-
-  /** Whether this reader can add someone to the room's space. */
+  /** Whether this reader may offer the room's space to someone. */
   canAdd: PerSession<boolean>;
-
-  /** The outcome of each of this reader's adds, by its `requestId`. */
-  addRequests: Record<
-    string,
-    | {
-      status: "done";
-      delivery?: "offered" | "noticed" | "access-only";
-      deliveryRefusal?: string;
-    }
-    | { status: "refused"; reason: string; code?: "direct-room" }
-  >;
 
   /** Sets the room's title, which every member shares. */
   setTitle: Stream<{ requestId: string; title: string }>;
@@ -140,15 +119,14 @@ created in it by whatever sets the space up, and that space's root stays its
 own. Either way, a room can also be shown in any other social space, through a
 placement and an adapter, and there the other space's root stays the root.
 
-When the manager creates a space for a conversation, the creator and each
-other member hold OWNER. Its access list MUST NOT contain the `"*"`
-wildcard, so a room is not open to principals its space hasn't admitted,
-except for a group room its creator makes joinable by its link (see
-[`createGroup`](ChatManagerOutput.md#creategrouprequestid-string-members-string-profiles-cellchatprofile-title-string-joinablebylink-boolean)):
-that one grants `"*"` WRITE, and its address is all that keeps it private. A
-direct room is never joinable by its link. A room in
-an existing space takes the space's access list as it is, and adds nothing to
-it.
+When the manager creates a space for a conversation, the creator and each other
+member hold OWNER. Its access list MUST NOT contain the `"*"` wildcard, so a
+room is not open to principals its space hasn't admitted: a group admits more
+people by the invitation links its space issues (see [offering a social
+space](../../features/private-inbox.md#offering-a-social-space-from-the-host)).
+A room whose space grants `"*"` anyway admits anyone who has its address, at the
+level that entry grants. A room in an existing space takes the space's access
+list as it is, and adds nothing to it.
 
 ## Membership
 
@@ -160,19 +138,20 @@ event in the room's space, which needs WRITE. A member with only READ can read t
 needs no event, but can't send or react.
 
 A room keeps no membership of its own. Who is in its space, and with what
-access, is the space's business: its access list changes through the space's
-own tools, such as the CLI's `cf acl`, and, for a group room in a space of its
-own, through the room's [`addMember`](#addmemberrequestid-string-target--value-string--profile-cellchatprofile), from
-which any OWNER admits someone else as OWNER. Its root lists its
-participants' profiles, claims each member contributes by joining the space: a
-room in a space of its own is that root, and keeps them itself, each added
-through [`addParticipant`](#addparticipantprofile-cellchatprofile); a room in
-an existing social space keeps none, and its participants are those that
-space's root keeps (`wish({ query: "#default" })`), which joining the room adds
-to. The two can disagree:
-a member who has never joined has no entry, and an entry whose principal has
-lost access stays until it's cleaned up. A consumer MUST NOT treat an entry as
-proof of access, and reads `members` to learn who the members are.
+access, is the space's business: its access list changes through the space's own
+tools, such as the CLI's `cf acl`, and the offers, removals and invitation links
+a host makes for the space as a whole, such as the labs shell's people panel
+([offering a social
+space](../../features/private-inbox.md#offering-a-social-space-from-the-host)).
+The room itself offers no way to admit anyone. Its root lists its participants'
+profiles, claims each member contributes by joining the space: a room in a space
+of its own is that root, and keeps them itself, each added through
+[`addParticipant`](#addparticipantprofile-cellchatprofile); a room in an
+existing social space keeps none, and its participants are those that space's
+root keeps (`wish({ query: "#default" })`), which joining the room adds to. The
+two can disagree: a member who has never joined has no entry, and an entry whose
+principal has lost access stays until it's cleaned up. A consumer MUST NOT treat
+an entry as proof of access, and reads `members` to learn who the members are.
 
 A direct room's space is meant to keep its two members. Nothing in the room adds
 anyone, but the room can't stop its space's OWNER from granting someone else
@@ -234,10 +213,10 @@ space.
   can't read the access list: before it arrives, and to a reader the list
   doesn't admit. A client uses it to name each member, by their first profile,
   to tell which of them is the reader, whose `principal` is the reader's own,
-  and to leave the members out of its own add control. For a room that is its
-  space's root, `members` is the member set the space offers; a room in an
-  existing social space derives the same set from that space's access list and
-  the participants it lists.
+  and to leave the members out of a picker of people to offer the space to. For
+  a room that is its space's root, `members` is the member set the space offers;
+  a room in an existing social space derives the same set from that space's
+  access list and the participants it lists.
 - **`messages`** is a [`ChatMessageList`](ChatMessageList.md): how many messages
   the room holds, the span of their times, `latest`, the newest messages of
   the main conversation, and `threads`, each thread's reply count and latest
@@ -271,19 +250,14 @@ space.
   it, so an empty list says the room has no messages. A client reads an absent
   `messageRights` as no rights to any message, and offers none of the controls
   that act on one.
-- **`canAdd`** says whether the reader can add someone to the room's space: the
-  room is a group room in a space of its own, and their access is OWNER. It is
-  false in a direct room, whose space keeps its two members, and in a space's
-  own chat. A client offers its own add control only where it holds.
-- **`addRequests`** holds the outcome of each of the reader's
-  [`addMember`](#addmemberrequestid-string-target--value-string--profile-cellchatprofile)
-  requests, by its `requestId`, and for each add that is done, how the person
-  added was told of the room, once that is decided. It reads the verdicts from
-  the reader's own manager, so it is the reader's alone, like the outcomes it
-  holds.
+- **`canAdd`** says whether the reader may offer the room's space to someone:
+  the room is a group room in a space of its own, and their access is OWNER. It
+  is false in a direct room, whose space keeps its two members, and in a space's
+  own chat. A client offers its own control for offering the space, as through a
+  host's share verbs, only where it holds.
 - **`titleRequests`** holds the outcome of each of the reader's
   [`setTitle`](#settitlerequestid-string-title-string) requests, by its
-  `requestId`. Like `addRequests`, it is the reader's alone.
+  `requestId`. It is the reader's alone.
 - **`threadTitleRequests`** holds the outcome of each of the reader's
   [`setThreadTitle`](#setthreadtitlerequestid-string-root-cellchatmessage-title-string)
   requests, by its `requestId`, and is the reader's alone.
@@ -310,12 +284,12 @@ and the difference matters to a client:
   `participants`, and the streams. These are the room: a link to the room names them,
   and passing the link around, to another component or another person, passes
   the room.
-- **`PerUser`**: one instance per user, which follows them across sessions.
-  That is `members`, which each user derives under their own access, and
-  `addRequests`, `titleRequests` and `threadTitleRequests`, the outcomes of the
-  reader's own adds and retitles. Read access is a property of the principal,
-  so every session of one user derives the same members. Passing the room's
-  link to someone else passes none of these: they read their own.
+- **`PerUser`**: one instance per user, which follows them across sessions. That
+  is `members`, which each user derives under their own access, and
+  `titleRequests` and `threadTitleRequests`, the outcomes of the reader's own
+  retitles. Read access is a property of the principal, so every session of one
+  user derives the same members. Passing the room's link to someone else passes
+  none of these: they read their own.
 - **`PerSession`**: one instance per session. That is `canSend`, `canAdd`,
   `viewer`, and `messageRights`, which each session derives from the reader's
   own access and profile, and the `#profile` wish of the room's that finds
@@ -413,18 +387,17 @@ These rules hold for every stream:
   says only whether the room is one a manager can take the sender into, and
   only the join's own event, which writes nothing in the room's space, reads
   whether the sender has a manager: such a manager is still told of the join.
-- A message act the room refuses writes nothing, and its run fails with a
-  reason a person can read. A send that awaits its handling, as a reviewed act
-  does, is rejected with that reason, and under server execution it is the
-  event's error consequence (see [events](../server-side-execution/events.md)).
-  The room's rendering offers only acts the viewer can take, so a refusal is
-  how a client learns that an event it sent broke the stream's rules, a
-  payload of the wrong shape included. An act that would change nothing, such
-  as adding a reaction that is already there, is no refusal: it succeeds and
-  writes nothing. An add's outcome is recorded in `addRequests`, a retitle's in
-  `titleRequests`, and a thread's retitle's in `threadTitleRequests`, each
-  `refused` with a reason and a code. A
-  client checks an event against the stream's rules before sending it (see
+- A message act the room refuses writes nothing, and its run fails with a reason
+  a person can read. A send that awaits its handling, as a reviewed act does, is
+  rejected with that reason, and under server execution it is the event's error
+  consequence (see [events](../server-side-execution/events.md)). The room's
+  rendering offers only acts the viewer can take, so a refusal is how a client
+  learns that an event it sent broke the stream's rules, a payload of the wrong
+  shape included. An act that would change nothing, such as adding a reaction
+  that is already there, is no refusal: it succeeds and writes nothing. A
+  retitle's outcome is recorded in `titleRequests`, and a thread's retitle's in
+  `threadTitleRequests`, each `refused` with a reason and a code. A client
+  checks an event against the stream's rules before sending it (see
   [`clients.md`](clients.md#writing-the-reviewed-gesture-requirement)).
 - A refused event is spent: it is not retried.
 
@@ -618,95 +591,22 @@ which profile they now select.
 A client never toggles: it sends whichever of the two the person asked for, so a
 repeated or delayed event can't undo what the person meant.
 
-### `addMember(requestId: string, target?: { value: string }, profile?: Cell<ChatProfile>)`
-
-- `requestId: string` — Chosen by the sender, and unique among its adds. The
-  outcome is recorded under it in `addRequests`, and sending the same event
-  again with it changes nothing. The rendered add control's click carries none,
-  and is given one of its own.
-- `target.value?: string` — The chat address of the person to admit: a
-  principal's DID, as the room's add control holds it.
-- `profile?: Cell<ChatProfile>` — The person's profile, theirs by
-  `profileOwnerOf()`, as the reader's manager lists it in its `people`. Given
-  with `target.value`, the two must name the same person; given alone, the
-  person whose own profile it is is the one to admit.
-
-Admits someone to a room's space, and has the reader's chat manager
-([`ChatManagerOutput`](ChatManagerOutput.md)) tell them of the room. Unlike the
-streams in the table, it takes a gesture of its own, and it is in `[VIEWS]`
-with them.
-
-- **Admitted:** as a trusted gesture on `ChatAddMemberSurface`, from the room's
-  rendered add control, which takes an address or a pick from the people the
-  reader's manager lists in `askedPeople` who aren't in the room yet, once its
-  "Add people from your chats" control has sent the manager `askForPeople`, or
-  from a client's own control through the sanctioned issuing path (see
-  [`clients.md`](clients.md#the-sanctioned-issuing-path)), from an OWNER of the
-  room's space, for a group room in a space of its own.
-- **Effect:** grants the principal OWNER on the room's space, so they too may
-  add others. Granting someone the OWNER they already hold changes nothing.
-  Then, in an event of its own, so that the add reads nothing of the manager,
-  for the reason a write that joins a room doesn't (see the rules every stream
-  holds to), for a reader with a manager the room sends the manager's
-  [`offerRoom`](ChatManagerOutput.md#offerroomrequestid-string-room-cellchatroomoutput-member-string-profile-cellchatprofile),
-  naming the person and the `profile` when the add has one, under a
-  `requestId` composed of the room's space and the add's own. The manager
-  offers them the room through their profile's share inbox, or, given only
-  their address, through the profiles the rosters of the reader's direct room
-  with them and of this room list for them, and otherwise produces a notice
-  for them. An add with no manager to send to,
-  because the reader has none or theirs hasn't resolved yet, tells the person
-  nothing more.
-- **Refused:** a direct room, whose space keeps its two members; an address
-  that is not a principal's DID, a `profile` that attests no principal or
-  names someone other than `target.value`, a sender without OWNER, a room that
-  shares an existing space, and anything the space's access list refuses. The
-  rendering tells the reader what came of their latest add, and how the
-  person was told of the room once that is decided, and shows a direct room
-  no add control.
-- **Outcome:** recorded in `addRequests`: `done`, or `refused` with a `reason`
-  for a person to read. A direct room's refusal also carries the `code`
-  `direct-room`, which stays the same whatever the `reason` says; the others
-  carry none. An add sent without the gesture admits no one: granting access
-  requires a trusted gesture, so it records `refused`, with a `reason` that
-  says so.
-- **Delivery:** a `done` add carries `delivery`, how the person was told of
-  the room: `offered`, handed to the manager's event that sends it to the
-  share inboxes their profiles point at, which says nothing of whether any
-  does or whether it arrived; `noticed`,
-  a notice in the manager's `outgoingNotices`
-  for a client to deliver; or `access-only`, told nothing, so that the adder
-  has to send them the room's link. An add with no manager to send to records
-  `access-only` in that event: the reader has no manager, or theirs hasn't
-  resolved yet. Nothing is ever offered for such an add, even once a manager
-  resolves, since nothing runs then to send it. Otherwise
-  `delivery` is the manager's verdict, which `addRequests` reads from the
-  manager's `requests` while the manager keeps it, and is absent until it is
-  recorded and once the manager has discarded it
-  ([`ChatManagerOutput`](ChatManagerOutput.md#facts)). A
-  manager that refuses to tell anyone of the room, as it does for a room its
-  catalog doesn't list, makes it `access-only`, with the manager's `reason` as
-  `deliveryRefusal`. The manager records a verdict for every `offerRoom` it
-  receives, so every add that is done gets a `delivery` eventually, either at
-  once or when the verdict lands, and an absent one means the verdict is still
-  coming or has been discarded.
-
 ### `addParticipant(profile: Cell<ChatProfile>)`
 
 - `profile: Cell<ChatProfile>` — A person's profile, as the live cell in its
   own space.
 
-Adds a profile to the participants of the room's space: for a room in a space
-of its own, to those it keeps itself, and for a room in an existing social
-space, through that space's root's own `addParticipant`, which a root that keeps
-no participants doesn't offer, and then the profile is added to nothing. Unlike the streams in the table, it
-takes no `requestId`: a profile already listed is not added again, so a repeat
-changes nothing. Like them, and like `addMember`, it is in `[VIEWS]`. Any
-participant may add any profile, so an entry is a claim. A member's chat
-manager adds its user when it creates or accepts the room, and a host lists its
-user with [`joinAsViewer`](#joinasviewer), or by sending their profile here, as
-the labs shell does when they open a room whose participants list none of
-their profiles
+Adds a profile to the participants of the room's space: for a room in a space of
+its own, to those it keeps itself, and for a room in an existing social space,
+through that space's root's own `addParticipant`, which a root that keeps no
+participants doesn't offer, and then the profile is added to nothing. Unlike the
+streams in the table, it takes no `requestId`: a profile already listed is not
+added again, so a repeat changes nothing. Like them, it is in `[VIEWS]`. Any
+participant may add any profile, so an entry is a claim. A member's chat manager
+adds its user when it creates or accepts the room, and a host lists its user
+with [`joinAsViewer`](#joinasviewer), or by sending their profile here, as the
+labs shell does when they open a room whose participants list none of their
+profiles
 ([`private-inbox.md`](../../features/private-inbox.md#joining-a-space-the-user-visits)).
 
 - **Admitted:** without a reviewed gesture.
@@ -742,11 +642,12 @@ it is in `[VIEWS]`.
 - `title: string` — The new title, exactly as the person saw it when they set
   it. It must have some text in it: a string, not empty or only whitespace.
 
-Sets the room's title, which every member shares: the `title` the room's
-`about` shows (see [`ChatRoomAbout`](ChatRoomAbout.md)), and the name a
-manager's list shows it by, read through the room's link (see
-[`ChatIndexEntry`](ChatIndexEntry.md#fields)). Like `addMember`, it takes a
-gesture of its own, records its outcome, and is in `[VIEWS]`.
+Sets the room's title, which every member shares: the `title` the room's `about`
+shows (see [`ChatRoomAbout`](ChatRoomAbout.md)), and the name a manager's list
+shows it by, read through the room's link (see
+[`ChatIndexEntry`](ChatIndexEntry.md#fields)). Unlike the streams in the table,
+it takes a gesture of its own and records its outcome, and it is in `[VIEWS]`
+with them.
 
 - **Admitted:** as a trusted gesture on `ChatRetitleSurface`, from the room's
   rendered retitle control, or from a client's own control through the
@@ -825,12 +726,10 @@ it takes no `requestId`, since a repeat changes nothing, and it is in
   adapter's rendering embeds it, so a composer is always the room's own surface.
 - **`[VIEWS]`** holds a `room` group with the facts and streams above, for hosts
   that draw natively. It includes `replyShape`, `messages`, `canSend`, `viewer`,
-  `messageRights`, `addMember` with `canAdd` and
-  `addRequests`, `setTitle` with `titleRequests`, `setThreadTitle` with
-  `threadTitleRequests`, and `ensureFileStore` with
-  `fileStore`. A client uses it to show
-  a room outside any container. Inside a container, it reads the placement's
-  `chat` group instead
+  `messageRights`, `canAdd`, `setTitle` with `titleRequests`, `setThreadTitle`
+  with `threadTitleRequests`, and `ensureFileStore` with `fileStore`. A client
+  uses it to show a room outside any container. Inside a container, it reads the
+  placement's `chat` group instead
   ([`FabriChatPlacement.md`](FabriChatPlacement.md#outputs)).
 
 ## Implementation-defined behavior

@@ -1,7 +1,7 @@
 /**
  * A production room over flat bindings in a synthetic Home wrapper chain: a
- * send, an add that asks the viewer's manager to tell the person added of the
- * room, and an update of the room's code, opened again in a fresh session. The manager is public, or root-private: its core document declares
+ * send, and an update of the room's code, opened again in a fresh session.
+ * The manager is public, or root-private: its core document declares
  * the viewer's `PersonalSpace` label over all of it, in their home space, as a
  * real Home's manager can. The room lives in another space, so every labeled
  * read the room makes of a root-private manager comes from outside the room's
@@ -13,7 +13,6 @@ import { expect } from "@std/expect";
 import { fromFileUrl } from "@std/path";
 
 import { Identity } from "@commonfabric/identity";
-import { aclDocId } from "@commonfabric/memory/acl";
 import {
   type Cell,
   getPatternIdentityRef,
@@ -46,51 +45,6 @@ import { writeOwnProfile } from "./own-profile-fixture.ts";
 
 const owner = await Identity.fromPassphrase("fabrichat-manager-roles");
 const PATTERNS = fromFileUrl(new URL("..", import.meta.url));
-
-// A stand-in for a principal, a base58btc key as a principal's is.
-const BOB = "did:key:z6MkBob";
-
-// The reviewed actions a start and an add are admitted from, as
-// `../system/fabrichat/schemas.tsx` names them.
-const START_ACTION = { surface: "ChatStartSurface", action: "ChatStart" };
-const ADD_MEMBER_ACTION = {
-  surface: "ChatAddMemberSurface",
-  action: "ChatAddMember",
-};
-
-/**
- * `event` as a click on a control of `action` delivers it: carrying the
- * reviewed action, and marked as the renderer marks a click it delivers.
- */
-const trustedClick = (
-  action: { surface: string; action: string },
-  event: Record<string, unknown>,
-): Record<string, unknown> => {
-  const click = {
-    type: "click",
-    ...event,
-    provenance: reviewedActionProvenance("dom", action),
-  };
-  markRendererTrustedEvent(click);
-  return click;
-};
-
-/**
- * The id an add to the room in `space` keys its offer by, as
- * `addMemberOfferId()` in `../system/fabrichat/schemas.tsx` composes it.
- */
-const addMemberOfferId = (space: string, requestId: string): string =>
-  JSON.stringify(["addMember", space, requestId]);
-
-// Reads a manager's room entries with each room as a link, not a copy.
-const roomEntriesSchema = {
-  type: "array",
-  items: {
-    type: "object",
-    properties: { room: { type: "unknown", asCell: ["cell"] } },
-    required: ["room"],
-  },
-} as const satisfies JSONSchema;
 
 /** A refusal CFC prepare reported. */
 type Refusal = Extract<RuntimeTelemetryMarker, { type: "cfc.prepare-reject" }>;
@@ -152,21 +106,6 @@ describe("FabriChat flat manager sends", () => {
     await server?.close();
   });
 
-  /** Writes a profile named `name`, under `cause`, in a space of its own. */
-  const writeProfile = async (cause: string, name: string) => {
-    const space = await runtime.createSpace({});
-    const tx = runtime.edit();
-    const profile = runtime.getCell(space, cause, {
-      type: "object",
-      properties: { name: { type: "string" } },
-      ifc: { addIntegrity: ["fabrichat-test-profile"] },
-    }, tx);
-    profile.set({ name });
-    runtime.prepareTxForCommit(tx);
-    expect((await tx.commit().settled).error).toBeUndefined();
-    return profile;
-  };
-
   /**
    * Writes the viewer's Home in their home space: their manager's core, which
    * lists `people`, behind the wrapper and document-valued link Home keeps to
@@ -174,7 +113,7 @@ describe("FabriChat flat manager sends", () => {
    * `profile`. The wrapper's `[UI]` links the core's, as Home's manager does,
    * and is the slot a `#chatManager` wish reads for its view. A `labeled` core
    * declares the viewer's `PersonalSpace` label over all of it. Returns the
-   * wrapper and the core's `offerRoom`.
+   * wrapper.
    */
   const writeHome = async (
     labeled: boolean,
@@ -243,109 +182,7 @@ describe("FabriChat flat manager sends", () => {
     );
     runtime.prepareTxForCommit(tx);
     expect((await tx.commit().settled).error).toBeUndefined();
-    return { wrapper, offerRoom };
-  };
-
-  /**
-   * Creates a group room as the root of a space of its own, from a production
-   * manager of the viewer's that `profile` starts chats as, and returns the
-   * room. That manager only creates the room: Home's root names another as the
-   * one the room's `#chatManager` wish reaches.
-   */
-  const createGroup = async (profile: Cell<unknown>) => {
-    const home = owner.did();
-    const program = {
-      ...await resolveLocalProgram(
-        (resolver) => runtime.harness.resolve(resolver),
-        {
-          main: fromFileUrl(
-            new URL("../system/fabrichat/manager.tsx", import.meta.url),
-          ),
-          root: PATTERNS,
-        },
-      ),
-      mainExport: "FabriChatManagerCore",
-    };
-    const tx = runtime.edit();
-    const pattern = await runtime.patternManager.compilePattern(program, {
-      space: home,
-      tx,
-    });
-    const creator = runtime.run(
-      tx,
-      pattern,
-      { myProfile: profile, sessionProfile: profile },
-      runtime.getCell(home, "group creator", undefined, tx),
-    );
-    runtime.prepareTxForCommit(tx);
-    expect((await tx.commit().settled).error).toBeUndefined();
-    await creator.pull();
-    const startTx = runtime.edit();
-    creator.withTx(startTx).key("createGroup").send(
-      trustedClick(START_ACTION, {
-        requestId: "g-team",
-        title: "Team",
-        members: [],
-      }),
-    );
-    expect((await startTx.commit().settled).error).toBeUndefined();
-    await runtime.idle();
-    const entries = await creator.key("rooms").asSchema(roomEntriesSchema)
-      .pull();
-    expect(entries?.length).toBe(1);
-    const room = entries![0].room.resolveAsCell();
-    await room.pull();
-    await runtime.idle();
-    return room;
-  };
-
-  /**
-   * Adds Bob to a group room whose viewer's manager is `labeled` or not, and
-   * lists Bob among its people, rendering the room as a viewer would before and
-   * after the add, and reports what came of it: the offers the manager's
-   * `offerRoom` received, the room's `addRequests`, and whom the room's space
-   * grants.
-   */
-  const addBob = async (labeled: boolean) => {
-    const profile = await writeOwnProfile(
-      runtime,
-      await runtime.createSpace({}),
-      "viewer profile",
-      "Viewer",
-    );
-    const bobProfile = await writeProfile("bob profile", "Bob");
-    const { offerRoom } = await writeHome(labeled, profile, {
-      [BOB]: [bobProfile],
-    });
-    const offers: Record<string, unknown>[] = [];
-    runtime.scheduler.addEventHandler((_tx, event) => {
-      offers.push(event);
-    }, offerRoom.getAsNormalizedFullLink());
-    const room = await createGroup(profile);
-    const space = room.getAsNormalizedFullLink().space;
-    await render(room);
-    await runtime.idle();
-
-    const addTx = runtime.edit();
-    room.withTx(addTx).key("addMember").send(
-      trustedClick(ADD_MEMBER_ACTION, {
-        requestId: "add-bob",
-        target: { value: BOB },
-      }),
-    );
-    expect((await addTx.commit().settled).error).toBeUndefined();
-    await runtime.idle();
-    await render(room);
-    await runtime.idle();
-    const addRequests = await room.key("addRequests").asSchema({
-      type: "object",
-      additionalProperties: true,
-    }).pull();
-    const acl = (await server.readDocument(
-      space as Parameters<typeof server.readDocument>[0],
-      aclDocId(space) as Parameters<typeof server.readDocument>[1],
-    ))?.value;
-    return { space, offers, addRequests, acl };
+    return { wrapper };
   };
 
   for (const discovered of [false, true]) {
@@ -417,42 +254,6 @@ describe("FabriChat flat manager sends", () => {
       });
     }
   }
-
-  it("offers a room to a member added through a public manager's discovered flat bindings", async () => {
-    const { space, offers, addRequests, acl } = await addBob(false);
-
-    expect(acl).toMatchObject({ [BOB]: "OWNER" });
-    expect(offers).toHaveLength(1);
-    expect(offers[0]).toMatchObject({
-      requestId: addMemberOfferId(space, "add-bob"),
-      member: BOB,
-      room: { "/": { "link@1": { space } } },
-    });
-    expect(addRequests).toEqual({ "add-bob": { status: "done" } });
-    expect(refusals).toEqual([]);
-  });
-
-  it("offers a room to a member added through a root-private manager's discovered flat bindings", async () => {
-    const { space, offers, addRequests, acl } = await addBob(true);
-
-    expect(acl).toMatchObject({ [BOB]: "OWNER" });
-    expect(offers).toHaveLength(1);
-    expect(offers[0]).toMatchObject({
-      requestId: addMemberOfferId(space, "add-bob"),
-      member: BOB,
-      room: { "/": { "link@1": { space } } },
-    });
-
-    // Everything the room stores of the manager's data lands in the viewer's
-    // own documents: the picker's list of the people `candidatesForUser`
-    // reads from the manager, and the `outcomes` that merge the manager's
-    // verdicts into `addRequests`, both in their per-user ones. A user or
-    // session document may hold its own principal's personal data
-    // (§8.12.4), so the add refuses nothing and is listed as done, as it is
-    // through a public manager.
-    expect(addRequests).toEqual({ "add-bob": { status: "done" } });
-    expect(refusals).toEqual([]);
-  });
 
   describe("a room whose code changes", () => {
     // A room is created from room.tsx, and its code then changes to the

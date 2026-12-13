@@ -317,8 +317,8 @@ describe("fabrichat-manager", () => {
     });
   });
 
-  it("grants everyone WRITE on a group room made joinable by its link", async () => {
-    const { send, rooms } = await startManager();
+  it("refuses a group room made joinable by its link, and creates no space", async () => {
+    const { send, manager, rooms } = await startManager();
 
     await send("createGroup", {
       requestId: "g-1",
@@ -326,16 +326,15 @@ describe("fabrichat-manager", () => {
       members: [CAROL],
       joinableByLink: true,
     });
-    const space = rooms()[0].room.getAsNormalizedFullLink().space;
-    expect(
-      (await server.readDocument(
-        space as Parameters<typeof server.readDocument>[0],
-        aclDocId(space) as Parameters<typeof server.readDocument>[1],
-      ))?.value,
-    ).toEqual({
-      [home]: "OWNER",
-      [CAROL]: "OWNER",
-      "*": "WRITE",
+    const requests = manager.key("requests").get() as Record<
+      string,
+      unknown
+    >;
+    expect(requests["g-1"]).toMatchObject({
+      status: "refused",
+      reason:
+        "A group can't admit everyone who has its link. Invite people with an invitation link instead.",
     });
+    expect(rooms()).toEqual([]);
   });
 });

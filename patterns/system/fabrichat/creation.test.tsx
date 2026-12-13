@@ -453,12 +453,7 @@ export default pattern(() => {
       // A request already decided changes nothing when it arrives again.
       {
         action: group.createGroup,
-        event: {
-          requestId: "g-1",
-          title: "Changed",
-          members: [BOB],
-          joinableByLink: true,
-        },
+        event: { requestId: "g-1", title: "Changed", members: [BOB] },
         trustedUi: startGesture,
       },
       {
@@ -555,6 +550,26 @@ export default pattern(() => {
           shownRefusal(group[UI]) ===
             'block:A group\'s members must be principals. Received: ["junk"]' &&
           group.rooms.length === 1
+        ),
+      },
+      // A group asked to admit everyone who has its link is refused, and
+      // creates no room: its space admits people by invitation links instead.
+      {
+        action: group.createGroup,
+        event: {
+          requestId: "g-by-link",
+          title: "Open",
+          members: [CAROL],
+          joinableByLink: true,
+        },
+        trustedUi: startGesture,
+      },
+      {
+        assertion: assert(() =>
+          reasonOf(groupRequests, "g-by-link") ===
+            "A group can't admit everyone who has its link. Invite people with an invitation link instead." &&
+          group.rooms.length === 1 &&
+          recipientsOf(groupNotices) === CAROL
         ),
       },
       // A request missing what its stream needs is refused, with why, rather
