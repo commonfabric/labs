@@ -28,16 +28,17 @@ resolve after commit or redelivery. Failures reject and stop subsequent steps. A
 fresh client for the same principal can repeat the original request without a
 progress record.
 
-| Operation | Identifier            | Ordered steps                              |
-| --------- | --------------------- | ------------------------------------------ |
-| Join      | 16-byte invitation ID | `redeem`, `record-home-space`, `open-root` |
-| Leave     | 32-byte space ID      | `leave`, `remove-home-space`               |
-| Offer     | 16-byte invitation ID | `offer-invite`, `deliver-offer`            |
+| Operation | Identifier                                      | Ordered steps                              |
+| --------- | ----------------------------------------------- | ------------------------------------------ |
+| Join      | 16-byte invitation ID                           | `redeem`, `record-home-space`, `open-root` |
+| Leave     | 32-byte space ID and 8-byte membership position | `leave`, `remove-home-space`               |
+| Offer     | 16-byte invitation ID                           | `offer-invite`, `deliver-offer`            |
 
-Each ID is SHA-256 over the UTF-8 prefix
-`commonfabric/home/v1\0<decimal subject byte length>\0`, the subject bytes and
-the UTF-8 step. Each `\0` denotes one zero byte. Home rows store identifiers as
-lowercase hex. Reuse the same terms and title on retry.
+The [shared step encoder](steps.ts) is available at
+`@commonfabric/pattern-language/home-steps`. Each ID is SHA-256 over the UTF-8
+prefix `commonfabric/home/v1\0<decimal subject byte length>\0`, the subject
+bytes and the UTF-8 step. Each `\0` denotes one zero byte. Home rows store
+identifiers as lowercase hex. Reuse the same terms and title on retry.
 
 The caller supplies the reviewed offer terms and an invitation ID generated once
 for that offer. The receiver's 32-byte principal ID identifies their Home. An
@@ -45,11 +46,17 @@ open invitation's secret goes only to redemption. The join client returns the
 role and root address from redemption and waits for the root's first frame. This
 protocol requires a target with a designated root.
 
-The leave adapter must confirm removal or absence of the caller's own entry. A
-generic refusal alone is insufficient. The space instance checks current
-membership before consulting leave receipts. A new membership after rejoining
-the same space needs a distinct leave identifier if the old receipt still
-applies.
+Pass `runLeaveProtocol(client, spaceId, membershipPosition)` the positive
+`bigint` position that established the principal's current entry. For a join,
+retain `positions.space` from the committed redemption receipt. An owner can
+also read `at` from the corresponding entry creation in the `~space` changes
+view. Both leave steps append this position as an unsigned little-endian 64-bit
+integer to the space ID to form the subject.
+
+Keep the original position with the leave request across devices and retries,
+even after the entry disappears. A later join establishes a new position. The
+leave adapter must confirm removal or absence of the caller's own entry. A
+generic refusal alone is insufficient.
 
 ## Native verification and integration limits
 

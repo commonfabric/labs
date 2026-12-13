@@ -119,14 +119,19 @@ async function withSpaces(run: (call: Call) => Promise<void>) {
 function client(
   call: Call,
   cut?: "redeem" | "leave" | "offer-invite",
+  expectedInvitation = invitationId,
 ): JoinClient<string> & LeaveClient & OfferClient {
-  function step(id: Uint8Array, name: string, subject = invitationId) {
-    expect(id).toEqual(deriveProtocolEventId(subject, name));
+  function step(id: Uint8Array, name: string) {
+    expect(id).toEqual(deriveProtocolEventId(expectedInvitation, name));
     return id.toHex();
   }
   return {
     async invite(id, terms) {
-      expect(terms).toEqual({ ...offer, uses: 1 });
+      expect(terms).toEqual({
+        ...offer,
+        invitationId: expectedInvitation,
+        uses: 1,
+      });
       await call(
         "invite",
         step(id, "offer-invite"),
@@ -149,6 +154,7 @@ function client(
     },
     async redeem(space, id, invitation, secret) {
       expect(space).toEqual(spaceId);
+      expect(invitation).toEqual(expectedInvitation);
       expect(secret).toBeUndefined();
       const reply = await call(
         "redeem",
@@ -177,17 +183,36 @@ function client(
     },
     async leave(space, id) {
       expect(space).toEqual(spaceId);
-      await call("leave", step(id, "leave", spaceId));
+      await call("leave", id.toHex());
       if (cut === "leave") throw new Error("Disconnected");
     },
     async removeSpace(id, row) {
-      await call(
-        "removeSpace",
-        step(id, "remove-home-space", spaceId),
-        row.spaceId,
-      );
+      expect(row.spaceId).toBe(spaceId.toHex());
+      await call("removeSpace", id.toHex(), row.spaceId);
     },
   };
+}
+
+/** Retries on fresh clients with the position saved before removal. */
+async function leaveWithLostReply(call: Call, expected: string) {
+  const position = BigInt(await call("membership"));
+  const sent: string[][] = [];
+  const send: Call = (...fields) => {
+    sent.push(fields);
+    return call(...fields);
+  };
+  await expect(
+    runLeaveProtocol(client(send, "leave"), spaceId, position),
+  )
+    .rejects.toThrow("Disconnected");
+  expect(await call("read", "spaces")).toBe(expected);
+  await runLeaveProtocol(client(send), spaceId, position);
+  expect(await call("read", "spaces")).toBe("");
+  await runLeaveProtocol(client(send), spaceId, position);
+  expect(await call("read", "spaces")).toBe("");
+  const [target, , home] = sent;
+  expect(sent).toEqual([target, target, home, target, home]);
+  return [target[1], home[1]];
 }
 
 describe("Home protocols", () => {
@@ -198,9 +223,35 @@ describe("Home protocols", () => {
     expect(deriveProtocolEventId(new Uint8Array([1]), "ab")).not.toEqual(
       deriveProtocolEventId(new Uint8Array([1, 97]), "b"),
     );
-    expect(deriveProtocolEventId(spaceId, "leave")).not.toEqual(
-      deriveProtocolEventId(spaceId, "remove-home-space"),
-    );
+  });
+
+  it("includes all eight bytes of the membership position in both leave steps", async () => {
+    const sent: string[][] = [];
+    const device = client((...fields) => {
+      sent.push(fields);
+      return Promise.resolve("ok");
+    });
+    const subject = Uint8Array.fromHex(spaceId.toHex() + "0807060504030201");
+    await runLeaveProtocol(device, spaceId, 0x0102_0304_0506_0708n);
+    expect(sent).toEqual([
+      ["leave", deriveProtocolEventId(subject, "leave").toHex()],
+      [
+        "removeSpace",
+        deriveProtocolEventId(subject, "remove-home-space").toHex(),
+        spaceId.toHex(),
+      ],
+    ]);
+  });
+
+  it("rejects invalid membership positions before either leave step", async () => {
+    const device = client(() => {
+      throw new Error("Unexpected write");
+    });
+    for (const position of [-1n, 0n, 1n << 64n]) {
+      await expect(runLeaveProtocol(device, spaceId, position)).rejects.toThrow(
+        RangeError,
+      );
+    }
   });
 
   it("stops on a refusal before writing Home or opening a root", async () => {
@@ -212,7 +263,9 @@ describe("Home protocols", () => {
     await expect(
       runJoinProtocol(refused, { spaceId, invitationId, title: "Room" }),
     ).rejects.toThrow("Refused");
-    await expect(runLeaveProtocol(refused, spaceId)).rejects.toThrow("Refused");
+    await expect(runLeaveProtocol(refused, spaceId, 1n)).rejects.toThrow(
+      "Refused",
+    );
     await expect(runOfferProtocol(refused, offer)).rejects.toThrow("Refused");
     expect(sent).toEqual(["redeem", "leave", "invite"]);
   });
@@ -251,7 +304,7 @@ describe("Home protocols", () => {
   });
 
   it(
-    "resumes across devices and lists offline offers on the first subscription",
+    "lists offline offers and retries lost leave replies before and after rejoining",
     { ignore: !native },
     async () => {
       await withSpaces(async (call) => {
@@ -297,12 +350,20 @@ describe("Home protocols", () => {
         expect(await call("read", "activeOffers")).toBe("");
         expect(await call("read", "inboxSummary")).toBe("0");
 
-        await expect(runLeaveProtocol(client(call, "leave"), spaceId)).rejects
-          .toThrow("Disconnected");
+        const firstIds = await leaveWithLostReply(call, expected);
+        const second = new Uint8Array(16).fill(10);
+        const device = client(call, undefined, second);
+        await runOfferProtocol(device, { ...offer, invitationId: second });
+        expect(
+          await runJoinProtocol(device, {
+            spaceId,
+            invitationId: second,
+            title: "Room",
+          }),
+        ).toBe("first");
         expect(await call("read", "spaces")).toBe(expected);
-        await runLeaveProtocol(client(call), spaceId);
-        await runLeaveProtocol(client(call), spaceId);
-        expect(await call("read", "spaces")).toBe("");
+        const secondIds = await leaveWithLostReply(call, expected);
+        expect(new Set([...firstIds, ...secondIds]).size).toBe(4);
       });
     },
   );
@@ -720,8 +781,11 @@ fn main() {
                     .unwrap();
                 assert_eq!(result.role, Role::Reader);
                 assert_eq!(result.root_instance, Some(ROOT));
-                assert_eq!(target.redemptions(ISSUER).unwrap().len(), 1);
-                assert_eq!(target.invitations(ISSUER, 20).unwrap()[0].remaining_uses, 0);
+                let receipts = target.redemptions(ISSUER).unwrap();
+                assert_eq!(receipts.iter().filter(|r| r.invitation_id == bytes(id)).count(), 1);
+                let invitations = target.invitations(ISSUER, 20).unwrap();
+                let invitation = invitations.iter().find(|i| i.id == bytes(id)).unwrap();
+                assert_eq!(invitation.remaining_uses, 0);
                 let address = result.root_instance.unwrap().map(|b| format!("{b:02x}")).concat();
                 format!("reader {address}")
             }
@@ -740,6 +804,14 @@ fn main() {
                 assert_eq!(bytes::<32>(address), ROOT);
                 assert!(!root.first(&target, ROOT, "[UI]").is_empty());
                 "first".into()
+            }
+            ["membership"] => {
+                let change = target.changes(ISSUER).unwrap().last().unwrap();
+                assert_eq!(change.subject, Subject::Principal(OWNER));
+                assert_eq!(change.before, None);
+                assert_eq!(change.after, Some(Role::Reader));
+                assert!(matches!(change.cause, ChangeCause::Redemption(_)));
+                change.at.to_string()
             }
             ["leave", event] => {
                 let outcome = target

@@ -1,6 +1,6 @@
 /** A single-use invitation whose fragment never enters the event journal. */
 
-import { createHasher } from "@commonfabric/content-hash";
+import { deriveProtocolEventId } from "@commonfabric/pattern-language/home-steps";
 import { parseAddressStrict } from "@commonfabric/row-client/address";
 import type { Bytes } from "@commonfabric/row-client/protocol";
 
@@ -36,17 +36,6 @@ export interface InvitationClient {
   redeem(
     request: Invitation & { verb: "redeem"; clientEventId: string },
   ): Promise<void>;
-}
-
-/** Matches the cross-device join protocol's first step for a 16-byte ID. */
-function redemptionId(id: string) {
-  const hash = createHasher();
-  const encode = new TextEncoder();
-  const bytes = Uint8Array.fromHex(id);
-  hash.update(encode.encode(`commonfabric/home/v1\0${bytes.length}\0`));
-  hash.update(bytes);
-  hash.update(encode.encode("redeem"));
-  return hash.digest().toHex();
 }
 
 /** Keeps only decoded bytes alive between explicit user actions. */
@@ -85,7 +74,10 @@ function invitation(
       try {
         await client.redeem({
           verb: "redeem",
-          clientEventId: redemptionId(invitationId),
+          clientEventId: deriveProtocolEventId(
+            Uint8Array.fromHex(invitationId),
+            "redeem",
+          ).toHex(),
           ...request,
         });
       } catch {

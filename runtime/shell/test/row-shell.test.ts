@@ -5,6 +5,7 @@ import {
   hostChannel,
   hostProofBytes,
 } from "@commonfabric/lib-shell/row";
+import { deriveProtocolEventId } from "@commonfabric/pattern-language/home-steps";
 import {
   type Bytes,
   decodeSpaceMessage,
@@ -422,11 +423,17 @@ describe("Row shell browser", () => {
     expect(wire).toEqual([]);
     expect(page.requests).toEqual([]);
     await join.onclick!({ isTrusted: true });
+    const clientEventId = deriveProtocolEventId(
+      Uint8Array.fromHex(invitationId),
+      "redeem",
+    ).toHex();
+    expect(clientEventId).toBe(
+      "38ed2a1eafa289c2933e2938da4e1fcd1b2abf46e62f4101a4c2b8df7ea815ce",
+    );
     expect(wire).toEqual([{
       verb: "redeem",
       address,
-      clientEventId:
-        "38ed2a1eafa289c2933e2938da4e1fcd1b2abf46e62f4101a4c2b8df7ea815ce",
+      clientEventId,
       arguments: { invitationId, secret },
     }]);
     expect(buffers[0]).toEqual(new Uint8Array(secret.length));
