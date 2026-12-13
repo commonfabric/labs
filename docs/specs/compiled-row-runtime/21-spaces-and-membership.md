@@ -298,7 +298,7 @@ struct MembershipChange {
 | A change of the access-control list ends every session of the space, including the session of the owner who made it | SPACE-15 | T-SPACE-6 | E-055 |
 | A recovery or a restore brings back a member who was removed | SPACE-9, SPACE-20 | T-SPACE-8 | E-056 |
 | An agent that acts for an owner adds a member the owner never saw | SPACE-18 | T-SPACE-7 | E-064 |
-| A reviewed verb of the space instance has no template, so no evidence can be formed for it, and a tool that administers a space sends it with none | SPACE-25 | T-SPACE-12 | E-051, E-064 |
+| A reviewed verb of the space instance has no template, so no evidence can be formed for it, and a tool that administers a space sends it with none | SPACE-25 | T-SPACE-12 | E-031, E-064 |
 | A member added to a space reads what was shared there earlier, and nobody who shared it was told | SPACE-18 | T-SPACE-7 | E-057 |
 | A deleted space is told apart from a missing one by a principal with no role, or its identifier is taken by a new space | SPACE-23 | T-SPACE-9 | E-026 |
 | A server lists its spaces or a principal's spaces to a caller | SPACE-24 | T-SPACE-10 | E-043 |
