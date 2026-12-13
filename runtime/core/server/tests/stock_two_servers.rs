@@ -159,11 +159,18 @@ fn populate(path: &Path) -> PlanHash {
     hash
 }
 
+#[derive(Debug, PartialEq)]
+enum PeerWork {
+    Decoded(u64),
+    Pushed(usize),
+    ExecutionLimit,
+}
+
 struct Server {
     child: Child,
     socket: PathBuf,
     http: SocketAddr,
-    decoded: mpsc::Receiver<u64>,
+    work: mpsc::Receiver<PeerWork>,
 }
 
 impl Drop for Server {
@@ -189,9 +196,9 @@ impl Server {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let (work, decoded) = mpsc::channel();
+        let (report, work) = mpsc::channel();
         let mut server = Self {
-            decoded,
+            work,
             child,
             socket: PathBuf::new(),
             http: ([127, 0, 0, 1], 0).into(),
@@ -202,8 +209,15 @@ impl Server {
             let mut address = None;
             for line in BufReader::new(err).lines().map_while(Result::ok) {
                 if let Some(count) = line.strip_prefix("Peer stage rows_decoded=") {
-                    let _ = work.send(count.parse().unwrap());
+                    let _ = report.send(PeerWork::Decoded(count.parse().unwrap()));
                     continue;
+                }
+                if let Some(count) = line.strip_prefix("Peer push rows=") {
+                    let _ = report.send(PeerWork::Pushed(count.parse().unwrap()));
+                    continue;
+                }
+                if line.starts_with("Execution refused ") && line.ends_with(" error=Limit") {
+                    let _ = report.send(PeerWork::ExecutionLimit);
                 }
                 eprintln!("{line}");
                 if let Some(addr) = line.strip_prefix("Compiled-row server listening on ") {
@@ -220,6 +234,10 @@ impl Server {
         });
         (server.socket, server.http) = recv.recv_timeout(LIMIT).expect("stock server startup");
         server
+    }
+
+    fn next_work(&self) -> PeerWork {
+        self.work.recv_timeout(LIMIT).expect("Peer work report")
     }
 
     fn stop(mut self) {
@@ -562,8 +580,12 @@ mod application {
     use super::*;
     use commonfabric_core_exec::{Datum, Value, client::Event};
     use commonfabric_core_kernel::LabelDictionary;
-    use commonfabric_core_server::protocol::{
-        ClientMessage, ReadOptions, ServerMessage, SubscribeMessage, UnsubscribeMessage, ViewWindow,
+    use commonfabric_core_server::{
+        auth::did,
+        protocol::{
+            ClientMessage, ReadOptions, Resolve, Resolved, ResolvedMessage, ServerMessage,
+            SubscribeMessage, UnsubscribeMessage, ViewWindow,
+        },
     };
 
     type Socket = WebSocket<std::net::TcpStream>;
@@ -734,7 +756,9 @@ mod application {
                                 labels: Default::default(),
                                 expiry: None,
                                 version: 0,
-                                occurrence: None,
+                                // A live append assigns dense occurrence positions.
+                                // Seed them so only the new row needs a write.
+                                occurrence: Some((i as u64).to_be_bytes().to_vec()),
                                 fields: [
                                     (fixture::KEY.0, Stored::Int(value)),
                                     (fixture::COUNT.0, Stored::Int(20007)),
@@ -935,8 +959,26 @@ mod application {
 
     fn insert(server: &Server, space: Key, instance: Key, hash: PlanHash, n: u8) {
         let mut socket = connect(server, 5);
-        let first = subscribe(&mut socket, space, instance, 0);
-        assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+        // Resolve the writer's instance without subscribing to the full collection.
+        let resolve = Resolve {
+            request_id: 1,
+            address: format!(
+                "cf://{}/{}/cfrow1:{}",
+                server.http,
+                did(&space),
+                hex(&instance)
+            ),
+        };
+        socket
+            .send(Message::Binary(resolve.encode().unwrap().into()))
+            .unwrap();
+        let Message::Binary(bytes) = socket.read().unwrap() else {
+            panic!("Expected instance resolution")
+        };
+        assert!(matches!(
+            ResolvedMessage::decode(&bytes).unwrap().result,
+            Resolved::Found { entity, .. } if entity == instance
+        ));
         let datum = |value| Datum::new(Value::Int(value), LabelDictionary::new().public());
         let event = Event {
             subscription: 1,
@@ -1092,6 +1134,8 @@ mod application {
 
     #[test]
     fn m10_3_stock_live_index_seeks_two_rows_at_both_scales() {
+        use PeerWork::{Decoded, Pushed};
+
         let mut baseline = None;
         let query = signed_parameter(3, 2, 64, ParameterId(1), Stored::Int(10007));
         for count in [100, 10_000] {
@@ -1107,7 +1151,7 @@ mod application {
             let (status, body) = reader.stage("read", &signed(3, 2));
             assert_eq!(status, 200);
             assert!(RemoteStageResponse::decode(&body).unwrap().rows.is_empty());
-            assert_eq!(provider.decoded.recv_timeout(LIMIT).unwrap(), 0);
+            assert_eq!(provider.next_work(), Decoded(0));
 
             bytes.store(0, Ordering::Relaxed);
             let start = Instant::now();
@@ -1121,15 +1165,9 @@ mod application {
                 assert_eq!(row.fields[&fixture::KEY].value, Some(Stored::Int(10007)));
                 assert_eq!(&row.id.as_bytes()[..8], &(i as u64 + 1).to_be_bytes());
             }
-            let decoded = provider.decoded.recv_timeout(LIMIT).unwrap();
-            println!(
-                "{}",
-                json!({
-                    "milestone":"M10.3", "rows":count, "rows_decoded":decoded,
-                    "wire_bytes":wire_bytes, "elapsed_us":elapsed.as_micros(),
-                    "plan":"hand-built", "source":"seeded", "processes":2, "records":image.rows.len()
-                })
-            );
+            let Decoded(decoded) = provider.next_work() else {
+                panic!("Expected indexed stage read")
+            };
             assert_eq!(decoded, 2);
             assert!(wire_bytes > 0);
             assert_eq!(*baseline.get_or_insert(wire_bytes), wire_bytes);
@@ -1144,15 +1182,33 @@ mod application {
                 ] {
                     assert_eq!(reader.stage("read", &invalid).0, 403);
                 }
-                let mut socket = connect(&reader, 3);
-                let params =
-                    [1u32.to_le_bytes().as_slice(), &[2], &10007i64.to_le_bytes()].concat();
-                let first = read(&mut socket, SPACE, consumer[0], 0, 1, false, params);
-                rows(first, 1, false, &[7, 7]);
-                insert(&provider, SOURCE, source[0], hash, 8);
-                insert(&provider, SOURCE, source[0], hash, 7);
-                rows(next(&mut socket), 2, false, &[7]);
             }
+            let mut socket = connect(&reader, 3);
+            let params = [1u32.to_le_bytes().as_slice(), &[2], &10007i64.to_le_bytes()].concat();
+            let first = read(&mut socket, SPACE, consumer[0], 0, 1, false, params);
+            assert!(matches!(first, ServerMessage::First(_)));
+            rows(first, 1, false, &[7, 7]);
+            assert_eq!(provider.next_work(), Decoded(2));
+            insert(&provider, SOURCE, source[0], hash, 8);
+            // Wait for the unchanged projection to advance on the same lease.
+            assert_eq!(provider.next_work(), Decoded(2));
+            assert_eq!(provider.next_work(), Pushed(2));
+            insert(&provider, SOURCE, source[0], hash, 7);
+            assert_eq!(provider.next_work(), Decoded(3));
+            assert_eq!(provider.next_work(), Pushed(3));
+            let update = next(&mut socket);
+            assert!(matches!(update, ServerMessage::Frame(_)));
+            rows(update, 2, false, &[7]);
+            println!(
+                "{}",
+                json!({
+                    "milestone":"M10.3", "rows":count, "rows_decoded":decoded,
+                    "wire_bytes":wire_bytes, "elapsed_us":elapsed.as_micros(),
+                    "live_pushes":2, "live_records":3,
+                    "plan":"hand-built", "source":"seeded", "processes":2, "records":image.rows.len()
+                })
+            );
+            drop(socket);
             reader.stop();
             provider.stop();
         }

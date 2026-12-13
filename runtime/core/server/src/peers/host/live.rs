@@ -1,10 +1,9 @@
 //! Serves indexed exports on the registered space writer. Each lease watches
-//! the writer's own view and rechecks the durable grant before every push.
+//! the space position and rechecks the durable grant before every push.
 
 use super::*;
 use crate::{
     http::{HttpState, PlanAssets},
-    protocol::{ClientMessage, ServerMessage, SubscribeMessage, ViewWindow},
     runtime::browser::Endpoint,
     session::Session,
 };
@@ -14,6 +13,7 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_store::schema::{Index, RelationKey};
+use tokio::time::Instant;
 
 pub(super) struct ExportSource {
     binding: Arc<Binding>,
@@ -27,12 +27,21 @@ struct Binding {
     parameters: Vec<ParameterId>,
     scope: Scope,
     trust_sessions: bool,
+    head: tokio::sync::Mutex<Option<Head>>,
 }
 
+struct Head {
+    generation: u64,
+    position: u64,
+    next_check: Instant,
+}
+
+/// Pins the writer for the lifetime of a peer lease or consumer.
 pub(super) struct Watch {
     state: Arc<HttpState>,
     endpoint: Endpoint,
     session: Arc<Session>,
+    _output: tokio::sync::mpsc::Receiver<crate::session::Outbound>,
 }
 
 impl Watch {
@@ -40,16 +49,14 @@ impl Watch {
         state: &Arc<HttpState>,
         endpoint: &Endpoint,
         viewer: PrincipalId,
-    ) -> Outcome<(Self, tokio::sync::mpsc::Receiver<crate::session::Outbound>)> {
+    ) -> Outcome<Self> {
         let (session, output) = endpoint.queue.connect(viewer).ok_or(Refusal)?;
-        Ok((
-            Self {
-                state: state.clone(),
-                endpoint: endpoint.clone(),
-                session,
-            },
-            output,
-        ))
+        Ok(Self {
+            state: state.clone(),
+            endpoint: endpoint.clone(),
+            session,
+            _output: output,
+        })
     }
 }
 
@@ -69,6 +76,7 @@ impl ExportSource {
                 index: SearchIndexId(config.index),
                 parameters: config.parameters.into_iter().map(ParameterId).collect(),
                 trust_sessions: config.trust_sessions,
+                head: Default::default(),
                 scope: Scope {
                     grantee: config.peer.parse::<MlDsa65Did>()?.digest(),
                     resource: decode_hex(&config.resource).ok_or("Invalid resource")?,
@@ -124,6 +132,7 @@ impl ExportSource {
         if !subscribe {
             return Ok(Reply::Rows(image));
         }
+        let watch = Watch::attach(&state, &endpoint, PrincipalId(q.viewer().digest()))?;
         let token = pool.stop.child_token();
         {
             let mut leases = self.leases.lock().map_err(invalid)?;
@@ -143,7 +152,7 @@ impl ExportSource {
                     _ = state.stopping.cancelled() => {},
                     _ = token.cancelled() => {},
                     _ = tokio::time::sleep(Duration::from_millis(expiry.saturating_sub(now()))) => {},
-                    _ = source.binding.watch(&state, endpoint, &q, &peer, (instance, id), baseline) => {},
+                    _ = source.binding.watch(&watch, &q, &peer, (instance, id), baseline) => {},
                 }
                 if let Ok(mut leases) = source.leases.lock() {
                     leases.remove(&id);
@@ -386,62 +395,64 @@ impl Binding {
         Ok((lease, image, *root.id.as_bytes()))
     }
 
+    /// Waits for a commit beyond the last acknowledged image. The queue exposes
+    /// a position read but no commit signal. Bound idle work to one metadata
+    /// read every 25 ms per active space, shared across all of its leases.
+    async fn wait_for_advance(&self, watch: &Watch, image: &RemoteStageResponse) -> Outcome<()> {
+        loop {
+            let mut head = self.head.lock().await;
+            if head
+                .as_ref()
+                .is_none_or(|h| h.generation != image.generation || Instant::now() >= h.next_check)
+            {
+                let current = watch
+                    .state
+                    .peer_read(&watch.endpoint.queue, |store| {
+                        store.reader()?.read(|s| {
+                            let head = s.image_positions()?;
+                            Ok(Head {
+                                generation: head.generation,
+                                position: head.space_position,
+                                next_check: Instant::now() + Duration::from_millis(25),
+                            })
+                        })
+                    })
+                    .await
+                    .map_err(disconnected)?
+                    .map_err(disconnected)?;
+                *head = Some(current);
+            }
+            let current = head.as_ref().ok_or(Refusal)?;
+            if current.generation != image.generation {
+                return Err(Unavailable(Missing::Generation));
+            }
+            if current.position > image.source_position {
+                return Ok(());
+            }
+            let next = current.next_check;
+            drop(head);
+            tokio::time::sleep_until(next).await;
+        }
+    }
+
     async fn watch(
         self: &Arc<Self>,
-        state: &Arc<HttpState>,
-        endpoint: Endpoint,
+        watch: &Watch,
         q: &Query,
         peer: &Peer,
         (instance, id): (Key, Key),
         mut image: RemoteStageResponse,
     ) -> Outcome<()> {
-        let (watch, mut output) =
-            Watch::attach(state, &endpoint, PrincipalId(q.viewer().digest()))?;
-        let queue = &watch.endpoint.queue;
-        let request = SubscribeMessage {
-            sub_id: 1,
-            request_id: 1,
-            space: queue.id.clone(),
-            instance: instance.to_vec(),
-            view: self.view.0,
-            parameters: vec![],
-            window: ViewWindow {
-                cursor: vec![],
-                count: 65536,
-            },
-            held_plan_hashes: vec![self.plan.0],
-            positions: None,
-            include_changes: false,
-        };
-        watch.session.expect_reply();
-        queue
-            .request(watch.session.clone(), ClientMessage::Subscribe(request), 0)
-            .map_err(invalid)?;
-        state.notify_queue(queue);
         let mut first_push = true;
         loop {
-            let wake = tokio::select! {
+            tokio::select! {
                 _ = watch.session.closed.cancelled() => break,
                 _ = watch.session.finished.cancelled() => break,
-                wake = output.recv() => wake.ok_or(Refusal)?,
-            };
-            let message = watch.session.next_write(Some(wake));
-            if watch.session.begin_resync() {
-                queue.resync(watch.session.acting.id);
-                state.notify_queue(queue);
+                result = self.wait_for_advance(watch, &image) => result?,
             }
-            let Some(bytes) = message else {
-                continue;
-            };
-            if matches!(
-                ServerMessage::decode(&bytes),
-                Ok(ServerMessage::Refusal(_)) | Err(_)
-            ) {
+            let (lease, next, root) = self.read(&watch.state, &watch.endpoint, q, id).await?;
+            if root != instance || next.source_position <= image.source_position {
                 return Err(Refusal);
-            }
-            let (lease, next, _) = self.read(state, &watch.endpoint, q, id).await?;
-            if next.source_position <= image.source_position {
-                continue;
             }
             let retained: BTreeSet<_> = next.rows.iter().map(|r| r.id).collect();
             let mut edits: Vec<_> = image
@@ -490,6 +501,9 @@ impl Binding {
             })
             .await
             .map_err(invalid)??;
+            if std::env::var_os("CF_ROW_PEER_WORK").is_some() {
+                eprintln!("Peer push rows={}", next.rows.len());
+            }
             first_push = false;
             image = next;
         }
