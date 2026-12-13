@@ -10,7 +10,7 @@ use std::{
 };
 
 use commonfabric_core_abi::session::{ClientKind, Closing, Control, Limits, Nonce, Open, Refused};
-use commonfabric_core_exec::roles::role;
+
 use commonfabric_core_identity::{Revocation, SigningKey, verify_principal_signature};
 use commonfabric_core_store::events::{AdmissionConfig, PrincipalId};
 use commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE;
@@ -18,17 +18,35 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::{
-    HostResult,
-    auth::{Auth, hex},
-    protocol::MAX_FRAME_BYTES,
-};
+use crate::{HostResult, auth::hex, protocol::MAX_FRAME_BYTES};
 
 /// A deployment can change its feature requirements while clients are connected.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Features {
     pub offers: Vec<String>,
     pub requires: Vec<String>,
+}
+
+impl Features {
+    pub fn validate(&self) -> HostResult<()> {
+        if !self.requires.iter().any(|name| name == "base")
+            || !missing(&self.requires, &self.offers).is_empty()
+            || self.offers.iter().any(|name| name.is_empty())
+            || (Control::Challenge {
+                nonce: [0; 16],
+                identity: crate::auth::did(&[0; 32]),
+                time: 0,
+                offers: self.offers.clone(),
+                requires: self.requires.clone(),
+            })
+            .encode()
+            .is_none()
+        {
+            return Err("Invalid feature configuration".into());
+        }
+        Ok(())
+    }
 }
 
 impl Default for Features {
@@ -51,6 +69,7 @@ pub struct Build {
 /// Durations are in milliseconds. A reverse proxy supplies the configured
 /// public authority unchanged in Host.
 pub struct SessionConfig {
+    pub limits: crate::queue::Limits,
     /// Delegated sessions require explicit caps and a home-space provider.
     pub delegations: Option<chain::Policy>,
     pub authority: Option<String>,
@@ -66,10 +85,11 @@ impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             authority: None,
-            delegations: None,
+            delegations: Some(chain::Policy::local()),
             lifetime_ms: 3_600_000,
             valid_for_ms: 60_000,
             features: Features::default(),
+            limits: Default::default(),
             builds: vec![],
             server_build: env!("CARGO_PKG_VERSION").into(),
             events_per_second: crate::queue::Limits::default()
@@ -203,7 +223,7 @@ impl Registry {
 }
 
 pub(crate) struct Deployment {
-    key: SigningKey,
+    pub(crate) key: SigningKey,
     pub config: SessionConfig,
     pub sessions: Sessions,
 }
@@ -315,7 +335,6 @@ impl Deployment {
 
     pub fn open(
         &self,
-        auth: &Auth,
         nonce: &Nonce,
         authority: &str,
         m: Open,
@@ -328,14 +347,8 @@ impl Deployment {
             now(),
         )
         .map_err(|_| invalid())?;
-        // RULING-PENDING(IDENT-12) RULING-PENDING(IDENT-17)
-        if !verified.supports_principal_only()
-            || role(verified.access_principal(), auth.signers()).is_none()
-        {
-            return Err(invalid());
-        }
         let acting = verified.principal().to_string();
-        let principal = PrincipalId(verified.principal().digest());
+
         let requirements = Requirements {
             understands: m.understands,
             requires: m.requires,
@@ -404,8 +417,8 @@ impl Deployment {
         };
         Ok((
             Lease {
+                authority: authority.to_owned(),
                 sessions: self.sessions.clone(),
-                principal,
                 public_id,
                 engine: matches!(m.kind, ClientKind::Engine(_)),
                 signing_key: m.signing_key,
@@ -421,8 +434,9 @@ impl Deployment {
 }
 
 pub(crate) struct Lease {
+    pub authority: String,
     sessions: Sessions,
-    pub principal: PrincipalId,
+
     pub public_id: [u8; 32],
     pub engine: bool,
     signing_key: String,

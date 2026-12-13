@@ -1,6 +1,5 @@
 //! Installs verified instances and sequences their authenticated events.
 
-pub(crate) mod across;
 mod demand;
 pub(crate) mod diagnostics;
 mod dispatch;
@@ -303,10 +302,7 @@ impl BrowserBindings {
             admission: Arc::new(std::sync::RwLock::new(assets.clone())),
             assets,
             seed,
-            roots: roots::Roots {
-                roles: SpaceRoles::provisioned(principals.iter().copied()),
-                ..Default::default()
-            },
+            roots: Default::default(),
             principals,
             routes: Default::default(),
             indexes: BTreeMap::new(),
@@ -2143,10 +2139,6 @@ impl ExecSpaceCore {
         self.bindings.roots.space = space;
         self.bindings.roots.homes = homes;
     }
-    pub(crate) fn connections(&self) -> Arc<SpaceIdentity> {
-        self.bindings.connections.clone()
-    }
-
     pub fn new(assets: Arc<PlanAssets>, principals: Vec<PrincipalId>, seed: Bootstrap) -> Self {
         Self::bind(
             assets.clone(),
@@ -2165,11 +2157,6 @@ impl<B: Bindings> ExecSpaceCore<B> {
             }
             self.source_changed = false;
         }
-        Ok(())
-    }
-
-    pub(crate) fn cache_members(&mut self, store: &Store) -> HostResult<()> {
-        self.members = Some(crate::plans::open(store, 32)?);
         Ok(())
     }
 
@@ -2228,6 +2215,7 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
 
     fn open(&mut self, store: &mut Store) -> HostResult<()> {
         self.refresh_installation(store)?;
+        store.prepare_instances()?;
         self.bindings.preinstall(store)?;
         self.assets.install(store)?;
         self.bindings.open(store)?;
@@ -2606,13 +2594,6 @@ impl Receipts {
         let generation = slot.as_ref().unwrap().generation;
         drop(slot);
         Ok((generation, handle))
-    }
-
-    pub(crate) fn reject(&self, key: Retry, session: SessionId) {
-        let mut pending = self.pending.lock().expect("outcome admissions");
-        if pending.get(&key) == Some(&session) {
-            pending.remove(&key);
-        }
     }
 
     pub(crate) fn query(&mut self, key: Retry) -> HostResult<crate::protocol::SettledState> {

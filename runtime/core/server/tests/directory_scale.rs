@@ -6,6 +6,9 @@
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
 #[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
+#[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
 
@@ -20,7 +23,7 @@ use commonfabric_core_server::{
     HostResult,
     auth::{Auth, PROTOCOL, did, hex},
     directory::{CreationPolicy, Directory},
-    http::{serve_directory, serve_multi},
+    http::serve_directory,
     lifecycle::{
         SessionConfig,
         chain::{Policy, Revocations},
@@ -509,7 +512,7 @@ impl Client {
         n: u8,
         lineage: commonfabric_core_ir::plan::LineageId,
     ) -> Self {
-        let mut g = genesis(n, 1, n.into());
+        let mut g = genesis(n, 1, 7);
         g.genesis.root = Some(lineage);
         g.genesis.signature = key(n)
             .try_sign(&g.genesis.signing_bytes())
@@ -595,13 +598,11 @@ async fn pattern_server(
 ) -> (Server, commonfabric_core_ir::plan::LineageId) {
     let plan = contention_plan();
     commonfabric_core_verify::verify_plan(&plan).unwrap();
-    let settings = json!({"creators": {(did(&id(1))): spaces}, "plans":["root.plan"]});
+    let settings = json!({"creators": {(did(&id(1))): spaces}});
     fs::write(path.join("creation.json"), settings.to_string()).unwrap();
-    fs::write(
-        path.join("root.plan"),
-        commonfabric_core_ir::plan::encode_executable(&plan).unwrap(),
-    )
-    .unwrap();
+    for n in 10..10 + spaces as u8 {
+        installed::root(path, n, &key(1), &plan);
+    }
     (Server::start(path, 99).await, plan.header.lineage)
 }
 
@@ -770,10 +771,9 @@ async fn ninety_three_creation_spaces_bound_neighbor_p95_under_full_fuel_load() 
     )
     .await;
     let mut hot = neighbors.pop().unwrap();
-    let mut writer = Client {
-        socket: server.connect(1).await,
-        ..hot
-    };
+    // Each session resolves its own target before the first invocation.
+    let mut writer = Client::create(server.connect(1).await, server.addr, 102, lineage).await;
+    assert_eq!(writer.root, hot.root);
     assert_eq!(neighbors.len(), 92);
     join_all(neighbors.iter_mut().map(Client::measure)).await;
     writer.measure().await;

@@ -17,7 +17,7 @@ import {
 } from "@commonfabric/row-client/protocol";
 
 import { receive } from "../../row-client/conformance/matrix.ts";
-import { withServer } from "../../row-client/integration/browser.ts";
+import { withShellDirectory as withServer } from "../../row-client/integration/browser.ts";
 import { buildFixture } from "../../row-client/scripts/native-fixture.ts";
 import {
   assetPath,

@@ -6,6 +6,9 @@
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
 #[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
+#[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
 
@@ -15,23 +18,21 @@ use commonfabric_core_identity::{
     Covered, Delegation, DelegationId, Kind, MlDsa65Did, Revocation, Role as Ceiling, Scope,
     Target, verify_principal_signature,
 };
-use commonfabric_core_ir::plan::{encode_executable, executable_hash};
+use commonfabric_core_ir::plan::executable_hash;
 use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_server::{
     HostResult,
     auth::{Auth, PROTOCOL},
-    exec_core::ExecSpaceCore,
-    http::{HttpConfig, PlanAssets, serve},
+    http::serve_directory,
     lifecycle::{SessionConfig, Sessions, chain::*, open_bytes, renew_bytes, welcome_bytes},
     protocol::{ReasonClass, ServerMessage},
-    queue::{Space, SpaceConfig},
 };
 use commonfabric_core_store::{
     binding::Store,
     events::{Admission, EventAdmission, EventOutcome, EventTarget, PrincipalId},
 };
 use futures_util::{SinkExt, StreamExt};
-use socket::{LIMIT, Socket, get_with_bearer, hex, key};
+use socket::{Socket, get_with_bearer, hex, key};
 use std::{
     collections::BTreeSet,
     fs,
@@ -155,7 +156,7 @@ fn t_ident_3_and_13_gesture_is_bound_to_the_authenticated_device() {
         session.event(
             1,
             &did(8),
-            &SpaceRoles::home(id(1)),
+            &home(id(1)),
             &Event {
                 reviewed: true,
                 evidence: Some(Gesture {
@@ -195,7 +196,7 @@ fn t_ident_4_agent_uses_only_issuer_membership_partition_and_read_ceiling() {
         confidentiality: vec![vec![Atom::User(did(n).to_string())]],
         ..Default::default()
     };
-    let members = SpaceRoles::provisioned([id(1)]).with_owner(id(2));
+    let members = roles(id(2), Some(id(1)));
     let read = |space: &MlDsa65Did, label: &Label| {
         session
             .read(1, space, &members, label, |actor, _| actor == id(1))
@@ -221,7 +222,7 @@ fn t_ident_4_agent_uses_only_issuer_membership_partition_and_read_ceiling() {
         Err(ReasonClass::NotFound)
     );
     assert_eq!(
-        session.event(1, &space, &SpaceRoles::home(id(2)), &event()),
+        session.event(1, &space, &home(id(2)), &event()),
         Err(ReasonClass::NotFound)
     );
     for denied in [
@@ -249,7 +250,7 @@ fn t_ident_4_agent_uses_only_issuer_membership_partition_and_read_ceiling() {
 fn t_ident_5_no_reviewed_action_even_for_an_owner() {
     let link = issue(1, 2, Kind::ActsFor, Scope::ALL, 0, Some(500));
     let session = verify_open(&open(2, &[link], None, b"c"), b"c", Some(&policy()), 1).unwrap();
-    let members = SpaceRoles::home(id(1));
+    let members = home(id(1));
     let copied = key(1).try_sign(b"review").unwrap();
     let action = |e| session.event(1, &did(8), &members, &e);
     assert_eq!(
@@ -292,13 +293,7 @@ fn t_ident_7_and_8_profile_isolation_and_stated_scope() {
     assert_eq!(profile.access_principal(), id(3));
     let visible = |session: &Verified, n| {
         session
-            .read(
-                1,
-                &did(n),
-                &SpaceRoles::home(id(n)),
-                &Label::default(),
-                |_, _| true,
-            )
+            .read(1, &did(n), &home(id(n)), &Label::default(), |_, _| true)
             .unwrap()
     };
     assert!(!visible(&profile, 1));
@@ -311,7 +306,7 @@ fn t_ident_7_and_8_profile_isolation_and_stated_scope() {
     let person = verify_open(&open(1, &[], Some(scope), b"c"), b"c", None, 1).unwrap();
     assert!(visible(&person, 1));
     assert!(!visible(&person, 3));
-    let home = SpaceRoles::home(id(1));
+    let home = home(id(1));
     let secret = Label {
         confidentiality: vec![vec![Atom::User(did(1).to_string())]],
         ..Default::default()
@@ -329,7 +324,7 @@ fn t_ident_7_and_8_profile_isolation_and_stated_scope() {
 
 #[test]
 fn t_ident_6_and_12_event_time_and_commit_order() {
-    let members = SpaceRoles::home(id(1));
+    let members = home(id(1));
     for revoke_first in [true, false] {
         let policy = policy();
         let link = issue(1, 2, Kind::Represents, Scope::ALL, 10, Some(100));
@@ -417,40 +412,30 @@ impl Server {
     async fn start(policy: Policy, dir: tempfile::TempDir) -> Self {
         let public = dir.path().join("public");
         fs::create_dir_all(&public).unwrap();
-        let path = dir.path().join("view.plan");
-        fs::write(&path, encode_executable(&fixture::fixture()).unwrap()).unwrap();
-        let plans = Arc::new(PlanAssets::load(&[path]).unwrap());
-        let auth = Auth::new(did(99), [did(1), did(3)], 0, LIMIT, 4)
-            .unwrap()
-            .with_sessions(
-                key(99),
-                SessionConfig {
-                    delegations: Some(policy),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        let sessions = auth.sessions().unwrap();
-        let space = Space::start(
-            SpaceConfig {
-                id: vec![1; 32],
-                database: dir.path().join("space.sqlite"),
-                limits: Default::default(),
+        installed::root(dir.path(), 1, &key(1), &fixture::fixture());
+        installed::writer(dir.path(), 1, 3);
+        let auth = Auth::new(
+            key(99),
+            SessionConfig {
+                delegations: Some(policy),
+                ..Default::default()
             },
-            ExecSpaceCore::new(plans.clone(), auth.principals(), Default::default()),
         )
         .unwrap();
+        let sessions = auth.sessions();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, done) = oneshot::channel();
-        let task = tokio::spawn(serve(
+        let task = tokio::spawn(serve_directory(
             listener,
-            HttpConfig {
-                static_dir: public,
-                plans,
-                auth,
+            public,
+            auth,
+            dir.path().join("spaces"),
+            Default::default(),
+            commonfabric_core_server::compile::CompileConfig {
+                mode: commonfabric_core_server::compile::CompileMode::InProcess,
+                ..Default::default()
             },
-            space,
             async {
                 let _ = done.await;
             },
@@ -493,12 +478,16 @@ impl Server {
         else {
             panic!()
         };
-        let m = open(
+        let mut m = open(
             signer,
             links,
             scope,
             &open_bytes(&nonce, &identity, &self.addr.to_string()),
         );
+        m.kind = ClientKind::Engine(commonfabric_core_abi::session::CoreSupport {
+            formats: vec![1],
+            profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
+        });
         send(&mut socket, Control::Open(m)).await;
         let reply = receive(&mut socket).await;
         if let Control::Welcome {
@@ -518,12 +507,23 @@ impl Server {
     }
 
     async fn subscribe(&self, s: Socket, token: &[u8; 32]) -> (Socket, Vec<u8>) {
-        let (status, bytes) = get_with_bearer(self.addr, "/api/bootstrap", Some(&hex(token))).await;
+        let (status, bytes) = get_with_bearer(
+            self.addr,
+            &format!("{}/api/bootstrap", installed::prefix(1)),
+            Some(&hex(token)),
+        )
+        .await;
         assert_eq!(status, 200);
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let instance = hex::decode(body["instances"][0]["instanceId"].as_str().unwrap()).unwrap();
-        let (s, mut first) =
-            socket::subscription(s, vec![1; 32], instance, false, fixture::VIEW.0).await;
+        let (s, mut first) = socket::subscription(
+            s,
+            installed::id(1).to_vec(),
+            instance,
+            false,
+            fixture::VIEW.0,
+        )
+        .await;
         // The public session identifier is freshly random for engine connections;
         // C.6 plan-free Row deliveries use the deterministic 73-byte header.
         if first.dictionaries.identifiers.len() != 73 {
@@ -628,11 +628,18 @@ async fn t_ident_6_and_11_four_links_renewal_revocation_and_restore() {
     let original = Server::start(policy.clone(), tempfile::tempdir().unwrap()).await;
     let dir = original.shutdown().await;
     let backup = tempfile::tempdir().unwrap();
-    fs::copy(
-        dir.path().join("space.sqlite"),
-        backup.path().join("space.sqlite"),
-    )
-    .unwrap();
+    fn copy_directory(source: &std::path::Path, destination: &std::path::Path) {
+        fs::create_dir_all(destination).unwrap();
+        for entry in fs::read_dir(source).unwrap().map(Result::unwrap) {
+            let dest = destination.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_directory(&entry.path(), &dest);
+            } else {
+                fs::copy(entry.path(), dest).unwrap();
+            }
+        }
+    }
+    copy_directory(dir.path(), backup.path());
     let server = Server::start(policy.clone(), dir).await;
     let start = now();
     let end = start + 60000;
@@ -689,9 +696,13 @@ async fn t_ident_6_and_11_four_links_renewal_revocation_and_restore() {
         }
     ));
     assert_eq!(
-        get_with_bearer(server.addr, "/api/bootstrap", Some(&hex(&token)))
-            .await
-            .0,
+        get_with_bearer(
+            server.addr,
+            &format!("{}/api/bootstrap", installed::prefix(1)),
+            Some(&hex(&token))
+        )
+        .await
+        .0,
         401
     );
     assert!(matches!(
@@ -719,7 +730,7 @@ async fn t_ident_6_and_11_four_links_renewal_revocation_and_restore() {
 }
 
 #[tokio::test]
-async fn t_ident_8_principal_only_sockets_refuse_unenforceable_bounds() {
+async fn t_ident_8_directory_accepts_narrowed_scopes_and_agents() {
     let server = Server::start(policy(), tempfile::tempdir().unwrap()).await;
     let scope = Scope {
         role: Ceiling::Reader,
@@ -727,19 +738,48 @@ async fn t_ident_8_principal_only_sockets_refuse_unenforceable_bounds() {
     };
     assert!(matches!(
         server.connect(1, &[], Some(scope)).await.1,
-        Control::Refused {
-            reason: Refused::Authentication,
-            ..
-        }
+        Control::Welcome { .. }
     ));
     let start = now();
     let agent = issue(1, 2, Kind::ActsFor, Scope::ALL, start, Some(start + 60000));
     assert!(matches!(
         server.connect(2, &[agent], None).await.1,
-        Control::Refused {
-            reason: Refused::Authentication,
-            ..
-        }
+        Control::Welcome { .. }
     ));
     server.shutdown().await;
+}
+
+struct Members {
+    _db: commonfabric_core_store::binding::Store,
+    roles: SpaceRoles,
+    _dir: tempfile::TempDir,
+}
+impl std::ops::Deref for Members {
+    type Target = SpaceRoles;
+    fn deref(&self) -> &SpaceRoles {
+        &self.roles
+    }
+}
+fn home(owner: PrincipalId) -> Members {
+    roles(owner, None)
+}
+fn roles(owner: PrincipalId, writer: Option<PrincipalId>) -> Members {
+    use commonfabric_core_store::{
+        binding::Store,
+        members::{Role, Subject},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Store::open(dir.path().join("roles")).unwrap();
+    db.set_member(Subject::Principal(owner), Some(Role::Owner))
+        .unwrap();
+    if let Some(w) = writer {
+        db.set_member(Subject::Principal(w), Some(Role::Writer))
+            .unwrap();
+    }
+    let roles = SpaceRoles::new(db.members());
+    Members {
+        _db: db,
+        roles,
+        _dir: dir,
+    }
 }

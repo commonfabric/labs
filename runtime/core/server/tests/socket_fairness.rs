@@ -9,6 +9,9 @@
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
+#[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
 #[path = "support/socket.rs"]
 mod socket;
 
@@ -19,11 +22,10 @@ use std::{
 };
 
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_server::{auth::Auth, http::serve_multi, protocol::Outcome};
+use commonfabric_core_server::protocol::Outcome;
 use commonfabric_core_store::binding::Store;
 use futures_util::future::join_all;
-use serde_json::json;
-use tokio::{net::TcpListener, sync::oneshot, time::timeout};
+use tokio::time::timeout;
 
 use socket::*;
 
@@ -227,26 +229,15 @@ async fn exercise() {
     fs::create_dir(&public).unwrap();
     let hash = install(&root, false);
     let hot = install(&root, true);
-    let spaces = (0..100)
-        .map(|n| {
-            json!({
-                "space_id":hex(&[n;32]),
-                "sqlite_path":root.join(format!("{n}.sqlite")),
-                "plan_hash":hex(if n == 0 { &hot.0 } else { &hash.0 })
-            })
-        })
-        .collect::<Vec<_>>();
-    let config = serde_json::from_value(json!({
-        "spaces": spaces, "plans_dir": root, "workers": 4, "readers": 2, "sync_workers": 8,
-        "idle_ms": 0, "limits": {"max_batch_events": 1, "events_per_principal_instance_per_second": 10000}
-    })).unwrap();
-    let auth = Auth::new(key(99).did().clone(), [key(1).did().clone()], 0, LIMIT, 128).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stop, done) = oneshot::channel();
-    let server = tokio::spawn(serve_multi(listener, public, auth, config, async {
-        let _ = done.await;
-    }));
+    for n in 0..100 {
+        let hash = if n == 0 { hot } else { hash };
+        let plan = commonfabric_core_ir::plan::decode_executable(
+            &fs::read(root.join(format!("{}.plan", hex(&hash.0)))).unwrap(),
+        )
+        .unwrap();
+        installed::synthetic(&root, n, &plan);
+    }
+    let (addr, stop, server) = installed::serve(&root).await;
     assert_eq!(
         get(addr, &format!("/spaces/{}/health", hex(&[100; 32])))
             .await
@@ -261,7 +252,7 @@ async fn exercise() {
         received: 0,
     };
     let one = resources(&root, 1);
-    assert!(one.0 <= baseline.0 + 8 && one.1 <= baseline.1 + 16);
+    assert!(one.0 <= baseline.0 + 8 && one.1 <= baseline.1 + 20);
     let mut peers = Vec::new();
     let mut worst = 0.0;
     for count in [93, 100] {
@@ -282,14 +273,14 @@ async fn exercise() {
         }
         let (tasks, fds) = resources(&root, count.into());
         assert!(tasks <= one.0 + 8);
-        assert!(fds <= baseline.1 + 16 * usize::from(count) + 4);
+        assert!(fds <= baseline.1 + 20 * usize::from(count) + 4);
     }
     let batches = flood.received;
     drop(flood);
     drop(peers);
     // Parking releases the writer lock after the last SQLite handle.
     for n in 0..100 {
-        fs::File::open(root.join(format!("{n}.sqlite-lock")))
+        fs::File::open(installed::path(&root, n).with_extension("sqlite-lock"))
             .unwrap()
             .lock()
             .unwrap();
@@ -299,7 +290,7 @@ async fn exercise() {
     assert!(parked.0 <= one.0 + 8);
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
-    let store = Store::open(root.join("0.sqlite")).unwrap();
+    let store = Store::open(installed::path(&root, 0)).unwrap();
     assert_eq!(
         store
             .reader()

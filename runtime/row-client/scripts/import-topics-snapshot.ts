@@ -1,6 +1,6 @@
 /**
  * Imports a public board into a fresh local space using the row server's
- * development signer. The snapshot supplies display names. The authenticated
+ * signed directory. The snapshot supplies display names. The authenticated
  * importer owns the new audits and the server supplies their timestamps.
  */
 
@@ -18,6 +18,8 @@ import {
   FrameReader,
   FrameWriter,
 } from "../src/protocol/mod.ts";
+import { provision } from "../demo/serve.ts";
+import { connectDirectory, type SessionSigners } from "../demo/session.ts";
 import { build } from "./build-browser.ts";
 
 const root = fromFileUrl(new URL("../../../", import.meta.url));
@@ -151,41 +153,24 @@ function receive(socket: WebSocket) {
 }
 
 /** Submits ordered batches and uses only committed row IDs for later edges. */
-async function seed(origin: string, dir: string, topics: SnapshotTopic[]) {
+async function seed(
+  origin: string,
+  dir: string,
+  topics: SnapshotTopic[],
+  signers: SessionSigners,
+) {
   const lock = parsePlanLock(
     await Deno.readTextFile(resolve(dir, "instance.lock")),
   );
   const relation = lock.relations.active["entry#Topics.topics"];
   const plan = decodeExecutablePlan(
-    await Deno.readFile(resolve(dir, "topics.plan")),
+    await Deno.readFile(resolve(dir, "instance.plan")),
   );
   const verbs = new Map(
     [...plan.interface.verbs.values()].map((v) => [v.name.current, v.handler]),
   );
-  const metadata = await (await fetch(origin + "/api/bootstrap")).json();
-  const headers = { Origin: origin };
-  // The workspace DOM library omits Deno's handshake options.
-  const LocalSocket = WebSocket as typeof WebSocket & {
-    new (
-      url: string,
-      options: { headers: HeadersInit; protocols: string[] },
-    ): WebSocket;
-  };
-  const socket = new LocalSocket(origin.replace("http:", "ws:") + "/ws", {
-    headers,
-    protocols: ["cf-row-v1"],
-  });
-  socket.binaryType = "arraybuffer";
+  const { socket, metadata } = await connectDirectory(origin, 0, signers);
   try {
-    const challenge = await receive(socket);
-    if (typeof challenge !== "string") throw new Error("Missing challenge");
-    const proof = await fetch(origin + "/auth/dev/0", {
-      method: "POST",
-      headers: { ...headers, "Content-Type": "application/json" },
-      body: challenge,
-    });
-    if (!proof.ok) throw new Error("Development signer refused the challenge");
-    socket.send((await proof.json()).proof);
     const submit = async (name: Verb, rows: Field[][]) => {
       const handler = verbs.get(name);
       if (handler === undefined) throw new Error(`Missing verb ${name}`);
@@ -308,12 +293,11 @@ export async function importTopics(
   exercise?: (origin: string) => Promise<void>,
   compiler: "ts" | "rust" = "ts",
 ) {
-  const database = resolve(dir, "space.sqlite");
   await Deno.mkdir(dir, { recursive: true });
   for await (const _entry of Deno.readDir(dir)) {
     throw new Error("Choose a fresh output directory.");
   }
-  const [, ...args] = await build(
+  const args = await build(
     resolve(root, "base/pattern-language/survey/topics/ui.tsx"),
     dir,
     "127.0.0.1:0",
@@ -322,14 +306,6 @@ export async function importTopics(
     undefined,
     compiler,
   );
-  const config = args.at(-1)!;
-  const plan = resolve(dir, "topics.plan");
-  await Deno.rename(resolve(dir, "instance.plan"), plan);
-  const settings = JSON.parse(await Deno.readTextFile(config));
-  await Deno.writeTextFile(
-    config,
-    JSON.stringify({ ...settings, database, plans: [plan] }, null, 2),
-  );
   const core = resolve(root, "runtime/core");
   const status = await new Deno.Command("cargo", {
     cwd: core,
@@ -337,39 +313,27 @@ export async function importTopics(
   }).spawn().status;
   if (!status.success) throw new Error("Server build failed");
   const command = resolve(core, "target/release/commonfabric-row-server");
-  const server = new Deno.Command(command, { args, stderr: "piped" }).spawn();
-  const stream = server.stderr.pipeThrough(new TextDecoderStream());
-  try {
-    let log = "";
-    for await (const chunk of stream.values({ preventCancel: true })) {
-      log += chunk;
-      if (/listening on 127\.0\.0\.1:\d+\n/.test(log)) break;
-    }
-    const address = log.match(/listening on (127\.0\.0\.1:\d+)/)?.[1];
-    if (!address) throw new Error(log);
-    const origin = "http://" + address;
-    const drain = stream.pipeTo(
-      new WritableStream({
-        write(text) {
-          console.error(text.trimEnd());
-        },
-      }),
+  {
+    await using resources = new AsyncDisposableStack();
+    const { child, ids, signers } = await provision(
+      resources,
+      [{ dir }],
+      dir,
+      command,
     );
-    try {
-      const start = performance.now();
-      await seed(origin, dir, topics);
-      console.log({ importMs: performance.now() - start });
-      await exercise?.(origin);
-    } finally {
-      server.kill("SIGTERM");
-      await drain;
-    }
-  } finally {
-    await server.status;
-    const file = await Deno.stat(database).catch(() => undefined);
-    if (file) console.log({ sqliteBytes: file.size });
+    const start = performance.now();
+    await seed(child.native + "/spaces/" + ids[0], dir, topics, signers);
+    console.log({ importMs: performance.now() - start });
+    await exercise?.(child.native);
   }
-  if (!exercise) console.log([command, ...args].join(" "));
+  const [space] = JSON.parse(
+    await Deno.readTextFile(resolve(dir, "demo-spaces.json")),
+  );
+  const file = await Deno.stat(
+    resolve(dir, "spaces", "data", space, "space.sqlite"),
+  );
+  console.log({ sqliteBytes: file.size });
+  if (!exercise) console.log(args.join(" "));
 }
 
 if (import.meta.main) {

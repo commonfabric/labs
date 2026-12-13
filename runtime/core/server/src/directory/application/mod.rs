@@ -126,9 +126,15 @@ impl Live {
         peer: &Peer,
         instance: [u8; 32],
         installed: &InstancePlan,
+        skip: bool,
     ) -> Option<Projection> {
-        self.execution()
-            .project_for(peer.session.principal, Some(peer), instance, installed)
+        self.execution().project_for(
+            peer.session.principal,
+            Some(peer),
+            instance,
+            installed,
+            skip,
+        )
     }
 }
 
@@ -139,6 +145,7 @@ impl Execution<'_> {
         peer: Option<&Peer>,
         instance: [u8; 32],
         installed: &InstancePlan,
+        skip: bool,
     ) -> Option<Projection> {
         let plan = &installed.plan;
         let principal = actor.0;
@@ -266,6 +273,21 @@ impl Execution<'_> {
         };
         let mut labels = LabelDictionary::new();
         let clearance = crate::describe::clearance(actor, &store);
+        // Skip queries operate on the visible set before windowing. Keep
+        // exact queries and invocation inputs intact for their release check.
+        if skip {
+            let mut visible = Vec::new();
+            for row in rows {
+                let class = store
+                    .dictionary()
+                    .resolve(store.label(row.row.labels.existence)?)
+                    .ok()?;
+                if !plan.relations[&row.relation].allow_skip || clearance.allows(class) {
+                    visible.push(row);
+                }
+            }
+            rows = visible;
+        }
         for binding in bindings.values() {
             let Source::Value(value) = &binding.source else {
                 return None;

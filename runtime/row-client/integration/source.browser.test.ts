@@ -64,12 +64,17 @@ async function selectRoot(dir: string, fixture: string, text: string) {
     config,
     JSON.stringify({
       listen: "127.0.0.1:0",
-      space: "01".repeat(32),
-      plans: [join(dir, "instance.plan")],
-      database: join(dir, "space.sqlite"),
       static_dir: join(dir, "public"),
-      bootstrap: expected.bootstrap,
+      data_dir: dir,
       compile: { mode: "isolated" },
+    }),
+  );
+  await Deno.writeTextFile(
+    join(dir, "demo.json"),
+    JSON.stringify({
+      lineage: JSON.parse(expected.lock).lineage,
+      plans: [join(dir, "instance.plan")],
+      bootstrap: expected.bootstrap,
     }),
   );
   const found = {
@@ -238,7 +243,11 @@ describe("source", { ignore: unitOnly }, () => {
           saved.kind !== "accepted" || saved.outcome.kind !== "committed" ||
           saved.outcome.result.kind !== "value" ||
           saved.outcome.result.value.kind !== "bytes"
-        ) throw new Error("Expected a committed installation digest");
+        ) {
+          throw new Error(
+            "Expected a committed installation digest, got " + saved.kind,
+          );
+        }
         expect(saved.outcome.result.value.value).toHaveLength(32);
         expect(saved).toEqual({
           kind: "accepted",
@@ -250,7 +259,7 @@ describe("source", { ignore: unitOnly }, () => {
             kind: "committed",
             requestId: expect.any(Number),
             generation: 0n,
-            positions: { space: 0n },
+            positions: { space: 2n },
             minted: [],
             result: {
               kind: "value",

@@ -42,7 +42,7 @@ export async function checkBundle(survey: string) {
     const manifest = JSON.parse(
       await Deno.readTextFile(dir + "/manifest.json"),
     );
-    const config = JSON.parse(await Deno.readTextFile(dir + "/server.json"));
+    const config = JSON.parse(await Deno.readTextFile(dir + "/demo.json"));
     const [main, ...children] = manifest.plans;
     expect(main.hash).toBe(manifest.root);
     expect(children).toHaveLength(2);

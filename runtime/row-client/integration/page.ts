@@ -1,6 +1,7 @@
 /** Boots the registered components and the Wasm host against a development space. */
 
 import "./components.ts";
+import { browserFixture, connectDirectory } from "../demo/session.ts";
 import { browserCoreCodec } from "../../core/abi/browser-codec.ts";
 import {
   bindWasmCore,
@@ -16,23 +17,12 @@ import {
 } from "../src/mod.ts";
 
 const viewer = Number(new URL(location.href).searchParams.get("viewer"));
-const [metadata, wasm] = await Promise.all([
-  fetch("/api/bootstrap").then((r) => r.json()),
+const { origin, signers } = browserFixture(viewer);
+const [{ metadata, socket }, wasm] = await Promise.all([
+  connectDirectory(origin, viewer, signers),
   WebAssembly.instantiateStreaming(fetch("/commonfabric_core_wasm.wasm"), {}),
 ]);
 const [instance] = metadata.instances;
-const socket = new WebSocket("ws://" + location.host + "/ws", "cf-row-v1");
-const challenge = await new Promise<string>((resolve, reject) => {
-  socket.addEventListener("message", (e) => resolve(e.data), { once: true });
-  socket.addEventListener("error", reject, { once: true });
-});
-const auth = await fetch("/auth/dev/" + viewer, {
-  method: "POST",
-  headers: { "Content-Type": "application/json" },
-  body: challenge,
-});
-if (!auth.ok) throw new Error("Authentication failed");
-socket.send((await auth.json()).proof);
 const transport = new WebSocketRowTransport(socket);
 const root = document.querySelector("main")!;
 const held: EventMessage[] = [];

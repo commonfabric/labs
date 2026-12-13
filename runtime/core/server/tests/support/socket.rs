@@ -12,10 +12,7 @@ use commonfabric_core_exec::{Datum, Value, client::Event};
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::plan::{HandlerId, PlanHash};
 use commonfabric_core_kernel::LabelDictionary;
-use commonfabric_core_server::{
-    auth::{Challenge, PROTOCOL},
-    protocol::*,
-};
+use commonfabric_core_server::{auth::PROTOCOL, protocol::*};
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -45,7 +42,28 @@ impl std::ops::DerefMut for Socket {
 }
 
 pub(super) async fn bootstrap(addr: SocketAddr, prefix: &str, plan: Option<PlanHash>) -> [u8; 32] {
-    let (status, body) = get(addr, &format!("{prefix}/api/bootstrap")).await;
+    let (session, token) = open_engine(format!("ws://{addr}/ws"), 1).await;
+    let instance = lookup(addr, prefix, plan, token).await;
+    drop(session);
+    instance
+}
+async fn lookup(
+    addr: SocketAddr,
+    prefix: &str,
+    plan: Option<PlanHash>,
+    token: [u8; 32],
+) -> [u8; 32] {
+    let n = if prefix.is_empty() {
+        1
+    } else {
+        u8::from_str_radix(&prefix[8..10], 16).unwrap()
+    };
+    let (status, body) = get_with_bearer(
+        addr,
+        &format!("/spaces/{}/api/bootstrap", hex(&key(n).did().digest())),
+        Some(&hex(&token)),
+    )
+    .await;
     assert_eq!(status, 200);
     let metadata: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let items = metadata["instances"].as_array().unwrap();
@@ -58,6 +76,7 @@ pub(super) async fn bootstrap(addr: SocketAddr, prefix: &str, plan: Option<PlanH
     assert_ne!(hex(id.as_bytes()), row["planHash"]);
     *id.as_bytes()
 }
+#[allow(dead_code)]
 pub(super) const LIMIT: Duration = Duration::from_secs(30);
 
 pub(super) fn hex(id: &[u8]) -> String {
@@ -77,13 +96,21 @@ pub(super) async fn get_with_bearer(
     path: &str,
     token: Option<&str>,
 ) -> (u16, Vec<u8>) {
+    request(addr, "GET", path, token).await
+}
+pub(super) async fn request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+) -> (u16, Vec<u8>) {
     let auth = token
         .map(|token| format!("Authorization: Bearer {token}\r\n"))
         .unwrap_or_default();
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream
         .write_all(
-            format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n")
+            format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n")
                 .as_bytes(),
         )
         .await
@@ -104,26 +131,62 @@ pub(super) async fn receive(socket: &mut Socket) -> ServerMessage {
     ServerMessage::decode(&bytes).unwrap()
 }
 
-pub(super) async fn authenticate(addr: SocketAddr, n: u8, signer: u8) -> Socket {
-    authenticate_url(format!("ws://{addr}/spaces/{}/ws", hex(&[n; 32])), signer).await
+#[allow(dead_code)]
+pub(super) async fn authenticate(addr: SocketAddr, _n: u8, signer: u8) -> Socket {
+    authenticate_url(format!("ws://{addr}/ws"), signer).await
 }
 
 pub(super) async fn authenticate_url(url: String, signer: u8) -> Socket {
+    open_engine(url, signer).await.0
+}
+pub(super) async fn open_engine(url: String, signer: u8) -> (Socket, [u8; 32]) {
     let mut request = url.into_client_request().unwrap();
     request
         .headers_mut()
         .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
     let (mut socket, _) = connect_async(request).await.unwrap();
-    let challenge: Challenge =
-        serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-    let proof = challenge
-        .proof(&key(signer), key(99).did().as_str())
+    use commonfabric_core_abi::session::{ClientKind, Control, CoreSupport, Open};
+    use commonfabric_core_server::lifecycle::open_bytes;
+    let Control::Challenge {
+        nonce, identity, ..
+    } = Control::decode(&socket.next().await.unwrap().unwrap().into_data()).unwrap()
+    else {
+        panic!()
+    };
+    let authority = socket.get_ref().get_ref().peer_addr().unwrap().to_string();
+    let open = Control::Open(Open {
+        kind: ClientKind::Engine(CoreSupport {
+            formats: vec![1],
+            profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
+        }),
+        understands: vec!["base".into()],
+        requires: vec![],
+        client_nonce: [8; 16],
+        signing_key: key(signer).did().to_string(),
+        signature: key(signer)
+            .try_sign(&open_bytes(&nonce, &identity, &authority))
+            .unwrap()
+            .to_vec(),
+        chain: vec![],
+        scope: None,
+        client: None,
+    });
+    socket
+        .send(Message::Binary(open.encode().unwrap().into()))
+        .await
         .unwrap();
-    socket.send(Message::Text(proof.into())).await.unwrap();
-    Socket {
-        inner: socket,
-        instance: [0; 32],
-    }
+    let Some(Control::Welcome { token, .. }) =
+        Control::decode(&socket.next().await.unwrap().unwrap().into_data())
+    else {
+        panic!("Expected welcome")
+    };
+    (
+        Socket {
+            inner: socket,
+            instance: [0; 32],
+        },
+        token,
+    )
 }
 
 pub(super) async fn connect(
@@ -144,19 +207,22 @@ pub(super) async fn connect_view(
     paint: bool,
     view: u32,
 ) -> (Socket, FirstMessage) {
-    let mut socket = authenticate(addr, n, signer).await;
-    // Sending the proof does not pin the writer. The server handles the ping
-    // after attaching the session, so a zero-idle pool cannot park during bootstrap.
-    socket
-        .send(Message::Ping(Default::default()))
-        .await
-        .unwrap();
-    assert_eq!(
-        socket.next().await.unwrap().unwrap(),
-        Message::Pong(Default::default())
-    );
-    let instance = bootstrap(addr, &format!("/spaces/{}", hex(&[n; 32])), Some(hash)).await;
-    subscription(socket, vec![n; 32], instance.to_vec(), paint, view).await
+    let (socket, token) = open_engine(format!("ws://{addr}/ws"), signer).await;
+    let instance = lookup(
+        addr,
+        &format!("/spaces/{}", hex(&[n; 32])),
+        Some(hash),
+        token,
+    )
+    .await;
+    subscription(
+        socket,
+        key(n).did().digest().to_vec(),
+        instance.to_vec(),
+        paint,
+        view,
+    )
+    .await
 }
 
 #[allow(dead_code)]
@@ -167,7 +233,7 @@ pub(super) async fn connect_root(
 ) -> (Socket, FirstMessage) {
     subscription(
         authenticate_url(format!("ws://{addr}/ws"), signer).await,
-        vec![1; 32],
+        key(1).did().digest().to_vec(),
         bootstrap(addr, "", Some(hash)).await.to_vec(),
         false,
         fixture::VIEW.0,
@@ -230,7 +296,7 @@ pub(super) fn browser_event(socket: &Socket, space: u8, hash: PlanHash, id: &[u8
     Event {
         subscription: 1,
         id: id.to_vec(),
-        space: vec![space; 32],
+        space: key(space).did().digest().to_vec(),
         instance: socket.instance.to_vec(),
         plan: hash,
         handler: HandlerId(0),
@@ -292,7 +358,7 @@ pub(super) fn open_files(root: &Path) -> Vec<String> {
     let mut files = paths
         .iter()
         .filter(|p| p.starts_with(root) && p.extension().is_some_and(|s| s == "sqlite"))
-        .map(|p| p.file_name().unwrap().to_str().unwrap().to_owned())
+        .map(|p| p.display().to_string())
         .collect::<Vec<_>>();
     files.sort();
     files.dedup();

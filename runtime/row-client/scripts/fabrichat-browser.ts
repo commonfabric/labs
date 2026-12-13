@@ -13,7 +13,6 @@ import { developmentOrigins } from "../demo/origins.ts";
 import { decodeServerMessage } from "../src/protocol/mod.ts";
 import { commitGesture, transfers } from "./browser-transfers.ts";
 import { build } from "./build-browser.ts";
-import { buildFixture } from "./native-fixture.ts";
 
 export { commitGesture };
 
@@ -244,10 +243,6 @@ export async function launch(
       pattern,
     );
     if (args.out) return;
-    const { fixture } = await buildFixture(
-      dir,
-      join(root, "runtime/row-client/demo/fixtures.rs"),
-    );
     const child = new Deno.Command(server, {
       args: [
         ...Array.from(origins.keys()).flatMap((
@@ -255,7 +250,7 @@ export async function launch(
         ) => ["--dev-origin", origin]),
         ...params,
       ],
-      env: { ROW_FIXTURE_SERVER: fixture },
+
       stderr: "piped",
     }).spawn();
     const ready = Promise.withResolvers<string>();

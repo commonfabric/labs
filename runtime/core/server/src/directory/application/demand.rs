@@ -144,6 +144,7 @@ impl Activation {
                 Some(peer),
                 self.site.instance,
                 &self.installed,
+                false,
             )
             .ok_or(ReasonClass::Policy)?;
         let (session, _) = viewer.policy.session(&viewer.session, 0, &viewer.labels)?;

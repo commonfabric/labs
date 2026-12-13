@@ -3,21 +3,14 @@
  * Start with `deno run -A --frozen runtime/row-client/scripts/history-demo.ts`.
  */
 
+import { parseArgs } from "@std/cli/parse-args";
 import { join } from "@std/path";
 
-import { receive } from "../conformance/matrix.ts";
+import { createSpace, instantiate } from "../integration/directory.ts";
 import { run, withServer } from "../integration/browser.ts";
 import { RowDriver } from "../src/driver/mod.ts";
-import { authenticateSocket, sessionSocket } from "../src/host/transport.ts";
-import { parseDid, SigningKey } from "../src/identity/mod.ts";
-import {
-  decodeSpaceMessage,
-  encodeSpaceMessage,
-  genesisSigningBytes,
-  type ResultValue,
-  spaceArguments,
-  spaceVerbs,
-} from "../src/protocol/mod.ts";
+import { SigningKey } from "../src/identity/mod.ts";
+import { spaceArguments } from "../src/protocol/mod.ts";
 
 const source = `
 import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
@@ -32,41 +25,6 @@ export const LunchPoll = pattern((s:PatternState<Poll>)=>({
   Tacos:tacos(s), Ramen:ramen(s), Pizza:pizza(s)
 }));
 `;
-
-/** Creates a space with a fresh genesis key and no installed plans. */
-async function create(url: string, identity: string, key: SigningKey) {
-  const signer = new SigningKey();
-  const genesis = {
-    space: parseDid(signer.did)!.toHex(),
-    firstOwner: parseDid(key.did)!.toHex(),
-    createdAtMs: BigInt(Date.now()),
-  };
-  const socket = await sessionSocket(url, identity);
-  const closed = Promise.withResolvers<void>();
-  socket.onclose = () => closed.resolve();
-  try {
-    await authenticateSocket(socket, { identity, key });
-    socket.send(
-      encodeSpaceMessage({
-        kind: "create",
-        requestId: 1,
-        genesis: {
-          ...genesis,
-          signature: signer.sign(genesisSigningBytes(genesis)).toHex(),
-        },
-      }),
-    );
-    const message = decodeSpaceMessage(await receive(socket));
-    if (
-      message.kind !== "created" || message.result.kind !== "created" ||
-      message.result.space !== genesis.space
-    ) throw new Error("Space creation failed");
-    return genesis.space;
-  } finally {
-    socket.close();
-    await closed.promise;
-  }
-}
 
 /** Compiles the fixture and seeds it through ordinary exported verbs. */
 async function seed(driver: RowDriver) {
@@ -88,21 +46,7 @@ async function seed(driver: RowDriver) {
     );
   }
   const { lineage } = JSON.parse(new TextDecoder().decode(result.lock));
-  const fields = new Map<number, ResultValue>([
-    [1, { kind: "bytes", value: Uint8Array.fromHex(lineage) }],
-    [2, { kind: "record", fields: new Map() }],
-    [3, { kind: "bool", value: false }],
-  ]);
-  const created = await driver.call(
-    spaceVerbs.instantiate,
-    spaceArguments(fields),
-    { instance: await driver.spaceInstance() },
-  );
-  if (
-    created.kind !== "committed" || created.result.kind !== "value" ||
-    created.result.value.kind !== "bytes"
-  ) throw new Error("Instantiation failed " + created.kind);
-  const instance = created.result.value.value.toHex();
+  const instance = await instantiate(driver, lineage, false);
   const description = await driver.describe(instance);
   const view = description.exports.find((e) =>
     e.kind !== "verb" && e.name === "votes"
@@ -148,6 +92,7 @@ export async function withHistoryDemo(
   visit: (
     demo: { url: URL; reader: RowDriver; instance: string; view: number },
   ) => Promise<void>,
+  { port = 0, devOrigin }: { port?: number; devOrigin?: string } = {},
 ) {
   const dir = await Deno.makeTempDir({ prefix: "row-history-" });
   try {
@@ -167,12 +112,11 @@ export async function withHistoryDemo(
     await Deno.writeTextFile(
       config,
       JSON.stringify({
-        listen: "127.0.0.1:0",
+        listen: "127.0.0.1:" + port,
         server: identity,
-        principals: [key.did],
+        dev_origins: devOrigin ? [devOrigin] : [],
         static_dir: assets,
-        spaces: [],
-        plans_dir: dir,
+        data_dir: dir,
       }),
     );
     await run(Deno.execPath(), [
@@ -204,7 +148,7 @@ li{display:block;padding:12px;border-bottom:1px solid #edf0f0}li:before{counter-
       ["--compile-mode", "in-process", config],
       async (host) => {
         const url = new URL("http://" + host);
-        const space = await create(url.origin, identity, key);
+        const { space } = await createSpace(url.origin, identity, key);
         const reader = await RowDriver.connectDirectory(
           url.origin,
           key,
@@ -234,16 +178,23 @@ li{display:block;padding:12px;border-bottom:1px solid #edf0f0}li:before{counter-
 }
 
 if (import.meta.main) {
+  const args = parseArgs(Deno.args, { string: ["port", "dev-origin"] });
+  const port = Number(args.port ?? 0);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error("Invalid port");
+  }
+  const devOrigin = args["dev-origin"];
   await withHistoryDemo(async ({ url }) => {
+    const link = devOrigin ? new URL(url.hash, devOrigin) : url;
     const stop = Promise.withResolvers<void>();
     const close = () => stop.resolve();
     Deno.addSignalListener("SIGINT", close);
     Deno.addSignalListener("SIGTERM", close);
     console.log(
-      "Private local owner link (expires when this process stops)\n" + url.href,
+      "Private owner link (expires when this process stops)\n" + link.href,
     );
     await stop.promise;
     Deno.removeSignalListener("SIGINT", close);
     Deno.removeSignalListener("SIGTERM", close);
-  });
+  }, { port, devOrigin });
 }

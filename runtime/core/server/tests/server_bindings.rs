@@ -89,6 +89,12 @@ fn first(
 fn installs_shared_lineage_libraries_and_sends_only_unheld_dependencies() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path().join("db")).unwrap();
+    store
+        .set_member(
+            commonfabric_core_store::members::Subject::Principal(actor().principal),
+            Some(commonfabric_core_store::members::Role::Owner),
+        )
+        .unwrap();
     let mut root = fixture();
     let mut plans = Vec::new();
     for n in [1, 2] {
@@ -202,6 +208,12 @@ fn a_predictable_create_keeps_only_the_requested_window_as_history_grows() {
     let lineage = plan.header.lineage;
     let plans = assets(dir.path(), &[plan.clone()]);
     let mut store = Store::open(dir.path().join("db")).unwrap();
+    store
+        .set_member(
+            commonfabric_core_store::members::Subject::Principal(actor().principal),
+            Some(commonfabric_core_store::members::Role::Owner),
+        )
+        .unwrap();
     store.install_plan(&plan).unwrap();
     let relation = RelationKey {
         lineage: plan.header.lineage,
@@ -344,6 +356,12 @@ fn remote_members_read_the_installed_interface_in_occurrence_order() {
         .unwrap();
     let mut core = ExecSpaceCore::new(plans, vec![actor().principal], seed);
     let mut store = Store::open(dir.path().join("db")).unwrap();
+    store
+        .set_member(
+            commonfabric_core_store::members::Subject::Principal(actor().principal),
+            Some(commonfabric_core_store::members::Role::Owner),
+        )
+        .unwrap();
     core.open(&mut store).unwrap();
     store
         .write(|w| {
@@ -419,6 +437,12 @@ fn resolves_typed_principal_and_row_references_per_partition() {
     ];
     let mut core = ExecSpaceCore::new(plans, principals, seed);
     let mut store = Store::open(dir.path().join("db")).unwrap();
+    store
+        .set_member(
+            commonfabric_core_store::members::Subject::Principal(actor().principal),
+            Some(commonfabric_core_store::members::Role::Owner),
+        )
+        .unwrap();
     core.open(&mut store).unwrap();
     let read = |relation| {
         store
@@ -484,6 +508,12 @@ fn initial_projection_withholds_private_component_values_and_keeps_public_text()
     let plans = assets(dir.path(), &[plan.clone()]);
     let mut core = ExecSpaceCore::new(plans, vec![actor().principal], Bootstrap::default());
     let mut store = Store::open(dir.path().join("db")).unwrap();
+    store
+        .set_member(
+            commonfabric_core_store::members::Subject::Principal(actor().principal),
+            Some(commonfabric_core_store::members::Role::Owner),
+        )
+        .unwrap();
     core.open(&mut store).unwrap();
     let key = RelationKey {
         lineage: plan.header.lineage,

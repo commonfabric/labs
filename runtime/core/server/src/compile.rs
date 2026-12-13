@@ -139,10 +139,21 @@ impl Queue {
         config: &CompileConfig,
         now: Instant,
     ) -> Result<&mut Quota, CompileError> {
-        let quota = self
-            .quotas
-            .get_mut(&principal)
-            .ok_or(CompileError::Forbidden)?;
+        // Only authenticated callers reach the pool. Bound recent identities
+        // independently of the job queue, retaining every live rate window.
+        const TRACKED: usize = 4096;
+        if self.quotas.len() >= TRACKED && !self.quotas.contains_key(&principal) {
+            self.quotas.retain(|_, q| {
+                q.queued != 0
+                    || q.arrivals
+                        .back()
+                        .is_some_and(|t| now.duration_since(*t) < MINUTE)
+            });
+            if self.quotas.len() >= TRACKED {
+                return Err(CompileError::BUSY);
+            }
+        }
+        let quota = self.quotas.entry(principal).or_default();
         quota.check(config, now)?;
         if self.jobs.len() >= config.queue_capacity {
             return Err(CompileError::BUSY);
@@ -210,11 +221,8 @@ pub struct CompilePool {
 }
 
 impl CompilePool {
-    /// Starts a fixed set of workers. The allowlist bounds quota state.
-    pub fn new(
-        config: CompileConfig,
-        principals: impl IntoIterator<Item = PrincipalId>,
-    ) -> HostResult<Self> {
+    /// Starts a fixed set of workers with per-caller quotas.
+    pub fn new(config: CompileConfig) -> HostResult<Self> {
         if config.workers == 0
             || config.queue_capacity == 0
             || config.queued_per_principal == 0
@@ -235,10 +243,7 @@ impl CompilePool {
             child,
             config,
             queue: Mutex::new(Queue {
-                quotas: principals
-                    .into_iter()
-                    .map(|p| (p, Quota::default()))
-                    .collect(),
+                quotas: Default::default(),
                 jobs: VecDeque::new(),
                 stopping: false,
             }),

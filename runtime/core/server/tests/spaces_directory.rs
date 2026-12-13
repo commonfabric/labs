@@ -6,6 +6,9 @@
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
 #[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
+#[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
 
@@ -24,7 +27,7 @@ use commonfabric_core_server::{
     HostResult,
     auth::{Auth, PROTOCOL, did},
     directory::{CreationPolicy, Directory},
-    http::{serve_directory, serve_multi},
+    http::serve_directory,
     lifecycle::{
         SessionConfig,
         chain::{Policy, Revocations},
@@ -748,16 +751,12 @@ async fn t_space_12_every_reviewed_verb_rejects_mismatched_evidence_across_resta
 
 #[tokio::test]
 async fn t_space_1_a_root_requires_a_matching_installed_plan() {
-    use commonfabric_core_ir::plan::{LineageId, encode_executable};
+    use commonfabric_core_ir::plan::LineageId;
     let dir = tempfile::tempdir().unwrap();
     let mut plan = fixture::fixture();
     fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
-    fs::write(
-        dir.path().join("root.plan"),
-        encode_executable(&plan).unwrap(),
-    )
-    .unwrap();
-    let settings = serde_json::json!({"creators": {(did(&id(1))): 1}, "plans":["root.plan"]});
+    installed::root(dir.path(), 10, &key(1), &plan);
+    let settings = serde_json::json!({"creators": {(did(&id(1))): 1}});
     fs::write(dir.path().join("creation.json"), settings.to_string()).unwrap();
     let lineage = plan.header.lineage;
     let mut g = genesis(10, 1, 7);

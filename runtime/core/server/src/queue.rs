@@ -2,16 +2,12 @@
 
 mod admission;
 mod worker;
-pub(crate) use worker::{Running, journal};
+pub(crate) use worker::{Paused, Running, journal};
 
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
-    sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc as thread_channel,
-    },
+    sync::{Arc, Condvar, Mutex, mpsc as thread_channel},
     thread::{self, JoinHandle},
     time::Instant,
 };
@@ -100,7 +96,7 @@ pub struct SpaceConfig {
 /// A running space worker. Shutdown drains all requests already in its queue.
 pub struct Space {
     pub(crate) queue: Arc<Queue>,
-    pub(crate) database: PathBuf,
+
     worker: Option<JoinHandle<HostResult<()>>>,
 }
 
@@ -117,9 +113,9 @@ impl Space {
             }
         })?;
         match startup.recv()? {
-            Ok(database) => Ok(Self {
+            Ok(_) => Ok(Self {
                 queue,
-                database,
+
                 worker: Some(worker),
             }),
             Err(error) => {
@@ -153,7 +149,7 @@ impl SpaceConfig {
         self.limits.validate()?;
         Ok(Arc::new(Queue {
             pooled,
-            connected: AtomicBool::new(false),
+
             id: self.id.clone(),
             limits: self.limits.clone(),
             slots: Arc::new(Semaphore::new(self.limits.max_sessions)),
@@ -201,7 +197,7 @@ impl Limits {
 
 pub(crate) struct Queue {
     pooled: bool,
-    connected: AtomicBool,
+
     pub id: Identifier,
     limits: Limits,
     slots: Arc<Semaphore>,
@@ -235,14 +231,14 @@ struct Request<T> {
 
 enum Pending {
     Pattern(PatternCommand, usize),
-    Rule(Box<AdmittedRequest>),
+
     Event(Request<Box<AdmittedRequest>>),
     View(Request<ClientMessage>),
 }
 
 enum Turn {
     Pattern(PatternCommand),
-    Rule(Box<AdmittedRequest>),
+
     Events(Vec<(Arc<Session>, AdmittedRequest)>, Work),
     View(Request<ClientMessage>),
     Closed(Vec<Arc<Session>>),
@@ -253,22 +249,6 @@ enum Turn {
 
 /// A fixed prefix of a browser queue, including any ingress reservation.
 pub(crate) struct Step(Turn, bool);
-
-impl Step {
-    pub(crate) fn needs_sync(&self) -> bool {
-        self.1
-            || matches!(
-                self.0,
-                Turn::Events(..)
-                    | Turn::Rule(_)
-                    | Turn::Pattern(PatternCommand::Install { .. })
-                    | Turn::View(Request {
-                        message: ClientMessage::DesignateRoot { .. },
-                        ..
-                    })
-            )
-    }
-}
 
 struct CloseOnExit<'a>(&'a Queue);
 
@@ -295,6 +275,7 @@ impl Queue {
     pub fn connect(
         &self,
         principal: PrincipalId,
+        signer: PrincipalId,
     ) -> Option<(Arc<Session>, mpsc::Receiver<Outbound>)> {
         let mut state = self.state.lock().expect("queue lock");
         if state.stopping || state.done {
@@ -303,14 +284,15 @@ impl Queue {
         let slot = self.slots.clone().try_acquire_owned().ok()?;
         state.next_session = state.next_session.checked_add(1)?;
         let id = SessionId(state.next_session);
-        let (session, output) = Session::new(
+        let (session, output) = Session::authenticated(
             ActingSession { id, principal },
+            signer,
             self.limits.max_outbound_messages,
             self.limits.max_outbound_bytes,
             slot,
         );
         state.sessions.insert(id, session.clone());
-        self.connected.store(true, Ordering::Release);
+
         Some((session, output))
     }
 
@@ -319,15 +301,8 @@ impl Queue {
         let mut state = self.state.lock().expect("queue lock");
         if let Some(closed) = state.sessions.remove(&session.acting.id) {
             state.closed.push(closed);
-            self.connected
-                .store(!state.sessions.is_empty(), Ordering::Release);
         }
         self.wake.notify_one();
-    }
-
-    pub fn is_ready(&self) -> bool {
-        let state = self.state.lock().expect("queue lock");
-        !state.stopping && !state.done
     }
 
     /// Reserves the save's ingress under the same lock that orders invocations.
@@ -594,87 +569,6 @@ impl Queue {
         true
     }
 
-    /// Enqueues a verified clock transition in admission order. The reserved
-    /// session number has no socket or outbound delivery.
-    pub(crate) fn schedule(&self, rule: &commonfabric_core_exec::rules::Rule) -> HostResult<bool> {
-        let commonfabric_core_exec::rules::Trigger::Schedule { due_ms } = rule.trigger else {
-            return Err("Expected a clock trigger".into());
-        };
-        let mut key = b"rule\0clock".to_vec();
-        key.extend(rule.target.instance);
-        key.extend(rule.id.to_be_bytes());
-        key.extend(due_ms.to_be_bytes());
-        let session = ActingSession {
-            id: SessionId(0),
-            principal: PrincipalId(rule.principal),
-        };
-        let message = EventMessage {
-            client_event_id: key,
-            space: self.id.clone(),
-            instance: rule.target.instance.to_vec(),
-            plan: Some(rule.plan),
-            handler: rule.target.handler,
-            created_at_ms: 0.0,
-            owning_row: None,
-            arguments: vec![],
-            session_values: vec![],
-            dependencies: vec![],
-            evidence: None,
-        };
-        let mut state = self.state.lock().unwrap();
-        let admission = state.admission.as_mut().ok_or("Space closed")?;
-        let now = i64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_secs(),
-        )?
-        .saturating_mul(1000)
-        .max(admission.last_time);
-        let entry = match admission.events.admit(
-            session.principal,
-            rule.target,
-            Some(message.client_event_id.clone()),
-            now,
-            now,
-        )? {
-            Some(Admission::New(entry)) => entry,
-            Some(Admission::Redelivery { .. } | Admission::InFlight { .. }) => return Ok(true),
-            None => return Ok(false),
-            _ => return Err("Rule admission failed".into()),
-        };
-        let mut request = AdmittedRequest::new(
-            session,
-            message,
-            entry,
-            now,
-            EventInput {
-                plan_hash: rule.plan,
-                arguments: vec![],
-                fuel: rule.cost.fuel.try_into()?,
-            },
-        )?;
-        request.rule = Some(commonfabric_core_ir::plan::RuleId(rule.id));
-        if request.byte_len() > self.limits.batch_bytes()
-            || request.fuel() > self.limits.max_batch_fuel
-            || request.byte_len() > self.limits.max_queue_bytes
-        {
-            return Err("Rule exceeds configured limits".into());
-        }
-        if self.full(&state, request.byte_len()) {
-            state
-                .admission
-                .as_mut()
-                .unwrap()
-                .events
-                .release(&request.entry);
-            return Ok(false);
-        }
-        state.admission.as_mut().unwrap().last_time = now;
-        state.queued_bytes += request.byte_len();
-        state.pending.push_back(Pending::Rule(Box::new(request)));
-        Ok(true)
-    }
-
     pub(crate) fn source_changed(&self, id: SessionId) {
         let mut state = self.state.lock().expect("queue lock");
         if state.sessions.contains_key(&id) {
@@ -708,13 +602,6 @@ impl Queue {
         let turn = match state.pending.front() {
             _ if !state.closed.is_empty() => Turn::Closed(std::mem::take(&mut state.closed)),
             Some(Pending::Event(_)) => self.next_batch(state),
-            Some(Pending::Rule(_)) => {
-                let Some(Pending::Rule(request)) = state.pending.pop_front() else {
-                    unreachable!()
-                };
-                state.queued_bytes -= request.byte_len();
-                Turn::Rule(request)
-            }
             Some(Pending::Pattern(..)) => {
                 let Some(Pending::Pattern(command, size)) = state.pending.pop_front() else {
                     unreachable!()
@@ -737,11 +624,6 @@ impl Queue {
             None => return None,
         };
         Some((turn, reserve))
-    }
-
-    /// Called under the scheduler lock, independently of SQLite retry lookups.
-    pub(crate) fn idle(&self) -> bool {
-        !self.connected.load(Ordering::Acquire)
     }
 
     fn next_batch(&self, state: &mut State) -> Turn {
@@ -804,3 +686,7 @@ pub(crate) fn rejected(class: ReasonClass) -> Outcome {
         reason: Reason::new(class),
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/worker/batching.rs"]
+mod batching;

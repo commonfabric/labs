@@ -16,6 +16,9 @@ import { dirname, fromFileUrl, join, resolve } from "@std/path";
 import { sha256 } from "@commonfabric/content-hash";
 
 import { prerenderWindow } from "../../ui/src/v2/test-utils/prerender.ts";
+import { createSpace, instantiate } from "../integration/directory.ts";
+import { SigningKey } from "../src/identity/mod.ts";
+import { RowDriver } from "../src/driver/mod.ts";
 import { buildFixture } from "../scripts/native-fixture.ts";
 import { prepareShell, resolveFirst } from "../src/boot/assets.ts";
 import { firstScreen } from "../src/boot/mod.ts";
@@ -134,7 +137,7 @@ async function handler(
   cacheAssets: boolean,
   space: string | undefined,
   viewerCount: number,
-  signers?: SessionSigners,
+  signers: SessionSigners,
 ) {
   const authorities = new Set(origins.values());
   const module = await WebAssembly.compile(build[0]);
@@ -246,28 +249,11 @@ async function handler(
   };
 }
 
-/** Prefers an executable release build unless the fixture selects its own server. */
-function nativeServer() {
-  const override = Deno.env.get("ROW_FIXTURE_SERVER");
-  if (override !== undefined) return override;
-  const target = new URL("../../core/target/", import.meta.url);
-  const release = new URL("release/commonfabric-row-server", target);
-  try {
-    const info = Deno.statSync(release);
-    if (info.isFile && (info.mode === null || (info.mode & 0o111) !== 0)) {
-      return release;
-    }
-  } catch (error) {
-    if (!(error instanceof Deno.errors.NotFound)) throw error;
-  }
-  return new URL("debug/commonfabric-row-server", target);
-}
-
 /** Keeps each native listener private and ties its lifetime to the shell. */
 async function startNative(
   resources: AsyncDisposableStack,
   config: object,
-  principals: string | undefined,
+  seed: string,
   command: string | URL,
 ) {
   const local = await Deno.makeTempFile();
@@ -279,9 +265,8 @@ async function startNative(
   const child = new Deno.Command(
     command,
     {
-      args: principals === undefined
-        ? [local]
-        : ["--dev-principals", principals, local],
+      args: ["--compile-mode", "in-process", local],
+      env: { CF_ROW_SIGNING_SEED_FILE: seed },
       stderr: "piped",
     },
   ).spawn();
@@ -322,10 +307,174 @@ async function startNative(
   return { native: await ready.promise, status: child.status };
 }
 
+/** Creates the signed directory used by the shell and direct browser tests. */
+export async function provision(
+  resources: AsyncDisposableStack,
+  routes: { dir: string; owner?: number }[],
+  directory?: string,
+  command?: string | URL,
+  beforeInstall?: (db: string) => Promise<void>,
+) {
+  const temp = await Deno.makeTempDir();
+  resources.defer(() => Deno.remove(temp, { recursive: true }));
+  const loader = await buildFixture(
+    temp,
+    fromFileUrl(new URL("./fixtures.rs", import.meta.url)),
+  );
+
+  command ??= Deno.env.get("ROW_FIXTURE_SERVER") ?? loader.server;
+  const data = directory ?? temp;
+  const seed = join(data, "deployment.seed");
+  const key = async (path: string) => {
+    try {
+      await Deno.writeFile(path, crypto.getRandomValues(new Uint8Array(32)), {
+        createNew: true,
+        mode: 0o600,
+      });
+    } catch (e) {
+      if (!(e instanceof Deno.errors.AlreadyExists)) throw e;
+    }
+    return new SigningKey(await Deno.readFile(path));
+  };
+  const identity = (await key(seed)).did;
+  const keys = await Promise.all(
+    [0, 1].map((i) => key(join(data, "viewer-" + i + ".seed"))),
+  );
+  const signers = { identity, keys };
+  const viewers = keys.map((k) => k.did);
+  const nativeConfig = {
+    static_dir: join(routes[0].dir, "public"),
+    data_dir: data,
+  };
+  const creators: Record<string, number> = {};
+  for (const { owner } of routes) {
+    const did = viewers[owner ?? 0];
+    creators[did] = (creators[did] ?? 0) + 1;
+  }
+  await Deno.writeTextFile(
+    join(data, "creation.json"),
+    JSON.stringify({ creators }),
+  );
+  const spaces = join(data, "demo-spaces.json");
+  let ids: string[] = [];
+  try {
+    ids = JSON.parse(await Deno.readTextFile(spaces));
+  } catch (e) {
+    if (!(e instanceof Deno.errors.NotFound)) throw e;
+  }
+  if (!ids.length) {
+    const installs = await Promise.all(routes.map(async (route) => {
+      const settings = JSON.parse(
+        await Deno.readTextFile(join(route.dir, "demo.json")),
+      );
+      for (const row of settings.bootstrap?.rows ?? []) {
+        if (typeof row.subject === "number") row.subject = viewers[row.subject];
+      }
+      return { ...settings, owner: route.owner };
+    }));
+    {
+      await using setup = new AsyncDisposableStack();
+      const { native } = await startNative(setup, nativeConfig, seed, command);
+      for (const item of installs) {
+        ids.push(
+          (await createSpace(
+            native,
+            identity,
+            keys[item.owner ?? 0],
+            item.lineage,
+            item.owner === undefined ? viewers[1] : undefined,
+            item.owner === undefined ? undefined : keys[item.owner],
+          )).space,
+        );
+      }
+    }
+    const load = async (seedRows: boolean) => {
+      for (const [i, item] of installs.entries()) {
+        const db = join(data, "spaces", "data", ids[i], "space.sqlite");
+        if (!seedRows) await beforeInstall?.(db);
+        const job = new Deno.Command(loader.fixture, {
+          stdin: "piped",
+          stdout: "piped",
+          stderr: "inherit",
+        }).spawn();
+        const writer = job.stdin.getWriter();
+        await writer.write(
+          new TextEncoder().encode(
+            JSON.stringify([
+              db,
+              item.plans,
+              item.libraries ?? [],
+              item.owner === undefined ? viewers : [viewers[item.owner]],
+              seedRows ? item.bootstrap : null,
+              !!item.source,
+            ]),
+          ),
+        );
+        await writer.close();
+        const result = await job.output();
+        if (!result.success) throw new Error("Fixture initialization failed");
+        if (!seedRows) {
+          item.inputs = JSON.parse(new TextDecoder().decode(result.stdout));
+        }
+      }
+    };
+    await load(false);
+    {
+      await using setup = new AsyncDisposableStack();
+      const { native } = await startNative(setup, nativeConfig, seed, command);
+      for (const [i, item] of installs.entries()) {
+        if (item.inputs === null) continue;
+        const driver = await RowDriver.connectDirectory(
+          native,
+          keys[item.owner ?? 0],
+          identity,
+          ids[i],
+        );
+        try {
+          if (item.source) {
+            const { entry, modules, hash } = item.source;
+            const encoder = new TextEncoder();
+            const { result } = await driver.save(
+              {
+                entry,
+                modules: new Map(
+                  Object.entries<string>(modules).map((
+                    [name, text],
+                  ) => [name, encoder.encode(text)]),
+                ),
+                lock: await Deno.readFile(join(routes[i].dir, "instance.lock")),
+              },
+              "check",
+              hash,
+              {
+                condition: { kind: "first" },
+                clientEventId: crypto.getRandomValues(new Uint8Array(32))
+                  .toHex(),
+              },
+            );
+            if (
+              result.kind !== "accepted" || result.outcome.kind !== "committed"
+            ) {
+              throw new Error("Demo save failed " + result.kind);
+            }
+          }
+          await instantiate(driver, item.lineage, true, item.inputs);
+        } finally {
+          await driver.close();
+        }
+      }
+    }
+    await load(true);
+    await Deno.writeTextFile(spaces, JSON.stringify(ids));
+  }
+  const child = await startNative(resources, nativeConfig, seed, command);
+  return { child, ids, signers };
+}
+
 /** Reserves the configured port for the shell and keeps the native port private. */
-export async function serve(signers?: SessionSigners, argv = Deno.args) {
+export async function serve(argv = Deno.args) {
   const args = parseArgs(argv, {
-    string: ["dev-origin", "dev-principals", "_"],
+    string: ["dev-origin", "_"],
     collect: ["dev-origin"],
     boolean: ["cache-assets"],
     unknown(arg) {
@@ -339,7 +488,7 @@ export async function serve(signers?: SessionSigners, argv = Deno.args) {
   }
   const { dev_origins, ...config } = JSON.parse(await Deno.readTextFile(path));
   const origins = developmentOrigins(args["dev-origin"], dev_origins);
-  const principals = args["dev-principals"];
+
   const match = typeof config.listen === "string" &&
     /^127\.0\.0\.1:(\d+)$/.exec(config.listen);
   if (!match || Number(match[1]) > 65535) {
@@ -349,13 +498,10 @@ export async function serve(signers?: SessionSigners, argv = Deno.args) {
   const routes = multi
     ? spaceRoutes(dirname(path), config.space, config.instances)
     : [{ path: "/", name: "", dir: dirname(path), fixture: false }];
-  const count = signers?.viewers.length ?? Number(principals ?? 2);
-  if (multi && (!Number.isInteger(count) || count < 1 || count > 64)) {
-    throw new Error("Expected between 1 and 64 development viewers.");
-  }
+  const count = 2;
   const home = config.home_root;
   if (home !== undefined) {
-    if (!multi || signers || typeof home !== "string" || !home) {
+    if (!multi || typeof home !== "string" || !home) {
       throw new Error(
         "Expected a home root directory for a development space.",
       );
@@ -375,90 +521,24 @@ export async function serve(signers?: SessionSigners, argv = Deno.args) {
     Deno.addSignalListener(signal, stop);
     resources.defer(() => Deno.removeSignalListener(signal, stop));
   }
-  let fixture: { dir: string; command: string } | undefined;
-  if (home || routes.some((route) => route.fixture)) {
-    if (count !== 2 || signers) {
-      throw new Error("Fixtures require two development viewers.");
-    }
-    const dir = await Deno.makeTempDir();
-    resources.defer(() => Deno.remove(dir, { recursive: true }));
-    const loader = await buildFixture(
-      dir,
-      fromFileUrl(new URL("./fixtures.rs", import.meta.url)),
-    );
-    fixture = { dir, command: loader.fixture };
-  }
-  const running = [];
-  const installations = [];
-  const databases = new Set<string>();
-  for (const [index, route] of routes.entries()) {
-    const settings = multi
-      ? JSON.parse(await Deno.readTextFile(join(route.dir, "server.json")))
-      : config;
-    if (route.fixture && fixture) {
-      // Seeded rows refer to the ephemeral signers of this launch.
-      const template = settings.fixture_template;
-      settings.database = join(fixture.dir, index + ".db");
-      if (template) await Deno.copyFile(template, settings.database);
-    }
-    if (multi) {
-      const database = resolve(settings.database);
-      if (databases.has(database)) {
-        throw new Error("Each instance needs its own database.");
-      }
-      databases.add(database);
-    }
-    // Only the outer shell accepts proxy origins.
-    delete settings.dev_origins;
-    if (home && fixture) {
-      const { root, plans } = await manifest(route.dir);
-      for (const { hash, file } of plans) {
-        if (!/^[0-9a-f]{64}$/.test(hash)) throw new Error("Invalid plan hash.");
-        await Deno.copyFile(
-          join(route.dir, file),
-          join(fixture.dir, hash + ".plan"),
-        );
-      }
-      installations.push({
-        settings,
-        root,
-        libraries: plans.slice(1).map(({ hash }: { hash: string }) => hash),
-      });
-      continue;
-    }
-    const child = await startNative(
-      resources,
-      settings,
-      multi && !signers ? String(count) : principals,
-      route.fixture && fixture ? fixture.command : nativeServer(),
-    );
-    running.push({ ...route, ...child });
-  }
-  if (home && fixture) {
-    const root = installations.pop()!;
-    const child = await startNative(
-      resources,
-      {
-        plans_dir: fixture.dir,
-        home_plan_hash: root.root,
-        home_bootstrap: root.settings.bootstrap,
-        static_dir: root.settings.static_dir,
-        installations,
-      },
-      String(count),
-      fixture.command,
-    );
-    const scoped = (id: string) => child.native + "/spaces/" + id;
-    const addresses: number[][] = JSON.parse(
-      await Deno.readTextFile(join(fixture.dir, "addresses.json")),
-    );
-    for (const [i, route] of routes.entries()) {
-      const native = i === installations.length
-        ? addresses.map((bytes) => scoped(Uint8Array.from(bytes).toHex()))
-        : scoped(installations[i].settings.space);
-      running.push({ ...route, native, status: child.status });
-    }
-  }
+  const { child, ids, signers } = await provision(
+    resources,
+    // Home is the principal's own space. Each viewer signs an independent
+    // genesis and grants no other viewer access.
+    routes.flatMap((route) =>
+      home !== undefined && route.path === "/home"
+        ? [0, 1].map((owner) => ({ ...route, owner }))
+        : [route]
+    ),
+    multi ? undefined : config.data_dir,
+  );
+  const running = routes.map((route, i) => ({
+    ...route,
+    ...child,
+    native: home !== undefined && route.path === "/home"
+      ? ids.slice(i).map((id) => child.native + "/spaces/" + id)
+      : child.native + "/spaces/" + ids[i],
+  }));
   const handle = await handler(
     running,
     build,

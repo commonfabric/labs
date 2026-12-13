@@ -10,8 +10,6 @@ pub mod auth;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod compile;
 #[cfg(not(target_arch = "wasm32"))]
-pub mod config;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod connectors;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod describe;
@@ -38,3 +36,6 @@ pub mod source;
 /// A failure reported to the host operator.
 #[cfg(not(target_arch = "wasm32"))]
 pub type HostResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+#[cfg(test)]
+extern crate self as commonfabric_core_server;

@@ -126,14 +126,6 @@ pub struct SpaceDirectory {
 }
 
 impl SpaceDirectory {
-    /// Preallocates exactly the operator's registration count.
-    pub(crate) fn with_capacity(count: usize) -> Self {
-        Self {
-            entries: Vec::with_capacity(count),
-            deadlines: Vec::new(),
-        }
-    }
-
     /// Registers a space without opening its file.
     pub fn register(
         &mut self,
@@ -327,6 +319,7 @@ fn compact(schedule: &mut ParkSchedule) {
 
 mod application;
 mod create;
+mod engine;
 mod receipts;
 mod review;
 mod routing;

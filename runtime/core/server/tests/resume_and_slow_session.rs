@@ -5,24 +5,22 @@
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
 #[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
+#[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
 
-use std::{fs, net::SocketAddr, sync::Arc, time::Instant};
+use std::{fs, net::SocketAddr, time::Instant};
 
 use commonfabric_core_abi::Core;
 use commonfabric_core_exec::{Datum, Value};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_server::{
-    HostResult,
-    auth::Auth,
-    exec_core::ExecSpaceCore,
-    http::{HttpConfig, PlanAssets, serve},
-    protocol::*,
-    queue::{Limits, Space, SpaceConfig},
+    HostResult, auth::Auth, http::serve_directory, protocol::*, queue::Limits,
 };
-use commonfabric_core_store::{binding::Store, events::PrincipalId, log::trim_batch_log};
+use commonfabric_core_store::{binding::Store, log::trim_batch_log};
 use futures_util::SinkExt;
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
 use tokio_tungstenite::tungstenite::Message;
@@ -83,42 +81,34 @@ impl Server {
         let mut plan = plan();
         plan.relations.get_mut(&fixture::REL).unwrap().scope = scope;
         let hash = executable_hash(&plan).unwrap();
-        let path = dir.path().join("view.plan");
-        fs::write(&path, encode_executable(&plan).unwrap()).unwrap();
-        let plans = Arc::new(PlanAssets::load(&[path]).unwrap());
-        let signers = [key(1).did().clone(), key(2).did().clone()];
-        let principals = signers.iter().map(|id| PrincipalId(id.digest())).collect();
-        let core = ExecSpaceCore::new(plans.clone(), principals, Default::default());
-        let space = Space::start(
-            SpaceConfig {
-                id: vec![1; 32],
-                database: dir.path().join("space.sqlite"),
+        let instance = installed::root(dir.path(), 1, &key(1), &plan);
+        installed::writer(dir.path(), 1, 2);
+        let auth = Auth::new(
+            key(99),
+            commonfabric_core_server::lifecycle::SessionConfig {
                 limits: Limits {
                     max_outbound_messages: 1,
                     max_outbound_bytes,
                     ..Default::default()
                 },
+                ..Default::default()
             },
-            core,
         )
         .unwrap();
-        let auth = Auth::new(key(99).did().clone(), signers, 0, LIMIT, 64).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, done) = oneshot::channel();
-        let task = tokio::spawn(serve(
+        let task = tokio::spawn(serve_directory(
             listener,
-            HttpConfig {
-                static_dir: public,
-                plans,
-                auth,
-            },
-            space,
+            public,
+            auth,
+            dir.path().join("spaces"),
+            Default::default(),
+            Default::default(),
             async {
                 let _ = done.await;
             },
         ));
-        let instance = bootstrap(addr, "", Some(hash)).await;
         Self {
             dir,
             addr,
@@ -150,7 +140,7 @@ impl Server {
         let request = ClientMessage::Subscribe(SubscribeMessage {
             sub_id,
             request_id: if positions.is_some() { 2 } else { 1 },
-            space: vec![1; 32],
+            space: installed::id(1).to_vec(),
             instance: self.instance.to_vec(),
             view: fixture::VIEW.0,
             parameters: vec![],
@@ -318,7 +308,7 @@ async fn t_server_18_stale_or_unretained_position_falls_back_to_full_window() {
     server.commit(&mut writer, 11, 128).await;
     server.commit(&mut writer, 12, 128).await;
     let dir = server.stop().await;
-    let mut store = Store::open(dir.path().join("space.sqlite")).unwrap();
+    let mut store = Store::open(installed::path(dir.path(), 1)).unwrap();
     assert_eq!(trim_batch_log(&mut store, 2).unwrap(), 1);
     assert_eq!(trim_batch_log(&mut store, 2).unwrap(), 2);
     store.park().unwrap();
@@ -409,6 +399,9 @@ async fn slow_session() {
             _ => panic!("Unexpected slow session reply"),
         }
         apply(&mut client, delivery);
+        if previous == u64::from(BATCHES) && skipped == 0 {
+            break;
+        }
     }
     let peer = server.commit(&mut writer, BATCHES + 1, 128).await;
     let next = receive(&mut slow).await;

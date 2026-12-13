@@ -6,12 +6,18 @@ use serde::Serialize;
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Installation {
     owner: [u8; 32],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    imports: Vec<Vec<u8>>,
     bindings: BTreeSet<[u32; 3]>,
     #[serde(default)]
     rows: Vec<SeedRow>,
     #[serde(default)]
     members: BTreeMap<u32, MemberInput>,
     relations: BTreeMap<u32, (u8, Option<u32>, Option<u32>)>,
+}
+
+pub(crate) fn imports(bytes: &[u8]) -> HostResult<Vec<Vec<u8>>> {
+    Ok(serde_json::from_slice::<Installation>(bytes)?.imports)
 }
 
 pub(super) struct State {
@@ -33,6 +39,32 @@ pub(crate) fn configured(
     Ok(store
         .reader()?
         .read(|s| s.instance(Id::from_bytes(state.owner)))?)
+}
+
+/// Recovers the root bindings from the same durable installation as the plan.
+pub(crate) fn bindings(store: &Store, lineage: LineageId) -> HostResult<Bootstrap> {
+    let mut seed = Bootstrap::default();
+    let lineages: BTreeSet<_> = store
+        .retained_plans()?
+        .into_iter()
+        .map(|p| p.header.lineage)
+        .collect();
+    for installed in lineages {
+        if let Some(bytes) = store.installation(installed)? {
+            let Installation {
+                bindings,
+                rows,
+                members,
+                ..
+            } = serde_json::from_slice(&bytes)?;
+            seed.inputs.extend(bindings);
+            seed.members.extend(members);
+            if installed == lineage {
+                seed.rows = rows;
+            }
+        }
+    }
+    Ok(seed)
 }
 
 impl BrowserBindings {
@@ -86,10 +118,28 @@ impl BrowserBindings {
             }
             let owner = match &previous {
                 Some(prior) => prior.owner,
-                None => *store.configured_instance(lineage)?.as_bytes(),
+                None => match store.reader()?.read(|s| s.root_instance())? {
+                    Some(root) if root.lineage == lineage => *root.id.as_bytes(),
+                    _ => *store.configured_instance(lineage)?.as_bytes(),
+                },
             };
             let root = self.assets.root(*hash).is_some();
+            // Same-lineage declarations are executable dependencies, not
+            // independent relation schemas. Keep their bytes with the bindings.
+            let imports = if let Some(prior) = &previous {
+                prior.imports.clone()
+            } else if root {
+                self.assets
+                    .entries
+                    .iter()
+                    .filter(|(hash, _)| self.assets.installed_plan(**hash).is_none())
+                    .map(|(_, asset)| encode_executable(asset.installed.verified().executable()))
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                vec![]
+            };
             let current = Installation {
+                imports,
                 owner,
                 bindings: self
                     .seed

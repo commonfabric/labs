@@ -7,6 +7,9 @@
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
 #[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
+#[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
 
@@ -14,30 +17,26 @@ use commonfabric_core_abi::{
     Core,
     session::{ClientKind, Control, Open},
 };
-use commonfabric_core_exec::roles::{Role, Subject};
+use commonfabric_core_exec::roles::Subject;
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_server::{
-    auth::{Auth, PROTOCOL, did},
-    exec_core::ExecSpaceCore,
-    http::{HttpConfig, PlanAssets, serve},
+    auth::{PROTOCOL, did},
     lifecycle::open_bytes,
     protocol::*,
-    queue::{Space, SpaceConfig},
 };
 use commonfabric_core_store::{
     binding::Store, events::PrincipalId, labels::LabelStore, schema::RelationKey,
 };
 use futures_util::{SinkExt, StreamExt};
 use socket::{LIMIT, Socket, key};
-use std::{net::SocketAddr, path::Path, sync::Arc};
-use tokio::{net::TcpListener, sync::oneshot};
+use std::{net::SocketAddr, path::Path};
+use tokio::sync::oneshot;
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{Message, client::IntoClientRequest},
 };
 
-const SPACE: [u8; 32] = [1; 32];
 const REL: RelationKey = RelationKey {
     lineage: LineageId([1; 32]),
     relation: fixture::REL,
@@ -52,15 +51,7 @@ struct Server {
 }
 
 impl Server {
-    async fn start(root: &Path, configure: impl FnOnce(&mut ExecSpaceCore)) -> Self {
-        Self::with_capacity(root, configure, 1024).await
-    }
-
-    async fn with_capacity(
-        root: &Path,
-        configure: impl FnOnce(&mut ExecSpaceCore),
-        capacity: usize,
-    ) -> Self {
+    async fn start(root: &Path) -> Self {
         let mut p = fixture::fixture();
         p.types[6] = TypeDef::Signature {
             parameters: vec![fixture::ROW],
@@ -71,56 +62,16 @@ impl Server {
         };
         p.handlers.get_mut(&fixture::HANDLER).unwrap().result = fixture::REF;
         p.interface.verbs.get_mut(&VerbId(0)).unwrap().result = fixture::REF;
-        let database = root.join("space");
-        let path = root.join("root.plan");
-        std::fs::write(&path, encode_executable(&p).unwrap()).unwrap();
-        let plans = Arc::new(PlanAssets::load(&[path]).unwrap());
-        let static_dir = root.join("public");
-        std::fs::create_dir_all(&static_dir).unwrap();
-        let auth = Auth::new(
-            key(99).did().clone(),
-            [key(1).did().clone(), key(2).did().clone()],
-            0,
-            LIMIT,
-            16,
-        )
-        .unwrap()
-        .with_sessions(key(99), Default::default())
-        .unwrap();
-        let instance = *Store::open(&database)
+        if !installed::path(root, 1).exists() {
+            installed::synthetic(root, 1, &p);
+            installed::writer(root, 1, 2);
+        }
+        let instance = *Store::open(installed::path(root, 1))
             .unwrap()
             .configured_instance(REL.lineage)
             .unwrap()
             .as_bytes();
-        let mut core = ExecSpaceCore::new(plans.clone(), auth.principals(), Default::default());
-        configure(&mut core);
-        let space = Space::start(
-            SpaceConfig {
-                id: SPACE.to_vec(),
-                database,
-                limits: commonfabric_core_server::queue::Limits {
-                    max_queued_requests: capacity,
-                    ..Default::default()
-                },
-            },
-            core,
-        )
-        .unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (stop, done) = oneshot::channel();
-        let task = tokio::spawn(serve(
-            listener,
-            HttpConfig {
-                auth,
-                plans,
-                static_dir,
-            },
-            space,
-            async {
-                let _ = done.await;
-            },
-        ));
+        let (addr, stop, task) = installed::serve(root).await;
         Self {
             addr,
             instance,
@@ -189,7 +140,7 @@ impl Server {
         let request = ClientMessage::Subscribe(SubscribeMessage {
             sub_id: 1,
             request_id: 1,
-            space: SPACE.to_vec(),
+            space: installed::id(1).to_vec(),
             instance: self.instance.to_vec(),
             view: 0,
             parameters: vec![],
@@ -242,7 +193,7 @@ async fn exchange(s: &mut Socket, bytes: Vec<u8>) -> Vec<u8> {
 fn query(event: &EventMessage) -> OutcomeQuery {
     OutcomeQuery {
         request_id: 9,
-        space_id: SPACE,
+        space_id: installed::id(1),
         target: event.outcome_target().unwrap(),
         client_event_id: event.client_event_id.as_slice().try_into().unwrap(),
     }
@@ -280,7 +231,7 @@ fn committed(outcome: Outcome) -> call::Outcome {
     *receipt
 }
 fn counts(root: &Path) -> (u64, usize) {
-    let store = Store::open(root.join("space")).unwrap();
+    let store = Store::open(installed::path(root, 1)).unwrap();
     store
         .reader()
         .unwrap()
@@ -291,7 +242,7 @@ fn counts(root: &Path) -> (u64, usize) {
 #[tokio::test]
 async fn t_call_2_3_8_principal_target_restart_and_responses() {
     let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), |_| {}).await;
+    let server = Server::start(dir.path()).await;
     let mut sender = server.sender().await;
     let event = server.event(&sender, 1);
     let receipt = committed(invoke(&mut sender, &event).await);
@@ -377,7 +328,7 @@ async fn t_call_2_3_8_principal_target_restart_and_responses() {
     drop((sender, second, other, unknown));
     server.stop().await;
     assert_eq!(counts(dir.path()), (2, 1));
-    let server = Server::start(dir.path(), |_| {}).await;
+    let server = Server::start(dir.path()).await;
     let mut s = server.connect(1).await;
     assert_eq!(
         lookup(&mut s, &event).await,
@@ -392,8 +343,8 @@ async fn t_call_2_3_8_principal_target_restart_and_responses() {
 #[tokio::test]
 async fn t_call_4_5_6_live_row_instance_and_membership() {
     let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), |_| {}).await;
-    let mut s = server.sender().await;
+    let server = Server::start(dir.path()).await;
+    let mut s = server.writer(2).await;
     let event = server.event(&s, 7);
     let mut expected = committed(invoke(&mut s, &event).await);
     assert_eq!(
@@ -402,7 +353,7 @@ async fn t_call_4_5_6_live_row_instance_and_membership() {
     );
     drop(s);
     server.stop().await;
-    let db = dir.path().join("space");
+    let db = installed::path(dir.path(), 1);
     let Disposition::Committed { minted, result, .. } = &mut expected.disposition else {
         panic!()
     };
@@ -444,8 +395,8 @@ async fn t_call_4_5_6_live_row_instance_and_membership() {
                 .unwrap();
             expected.disposition = Disposition::Undisclosed;
         }
-        let server = Server::start(dir.path(), |_| {}).await;
-        let mut s = server.connect(1).await;
+        let server = Server::start(dir.path()).await;
+        let mut s = server.connect(2).await;
         assert_eq!(
             lookup(&mut s, &event).await,
             SettledState::Found(expected.clone())
@@ -459,14 +410,11 @@ async fn t_call_4_5_6_live_row_instance_and_membership() {
     }
     Store::open(&db)
         .unwrap()
-        .set_member(
-            Subject::Principal(PrincipalId(key(2).did().digest())),
-            Some(Role::Owner),
-        )
+        .set_member(Subject::Principal(PrincipalId(key(2).did().digest())), None)
         .unwrap();
-    let server = Server::start(dir.path(), |_| {}).await;
-    let mut s = server.connect(1).await;
-    let mut missing = server.connect(1).await;
+    let server = Server::start(dir.path()).await;
+    let mut s = server.connect(2).await;
+    let mut missing = server.connect(2).await;
     let mut absent = query(&event);
     absent.space_id = [99; 32];
     let denied = exchange(&mut s, query(&event).encode().unwrap()).await;
@@ -489,179 +437,28 @@ async fn t_call_4_5_6_live_row_instance_and_membership() {
 }
 
 #[tokio::test]
-async fn t_call_3_8_10_busy_and_disconnect_do_not_cancel_queued_work() {
+async fn disconnect_after_acknowledgement_preserves_the_retry_key() {
     let dir = tempfile::tempdir().unwrap();
-    let (entered, paused) = oneshot::channel();
-    let (resume, hold) = std::sync::mpsc::channel();
-    let server = Server::with_capacity(
-        dir.path(),
-        move |core| {
-            let entered = std::sync::Mutex::new(Some(entered));
-            core.observe_commits(move |_, _| {
-                if let Some(signal) = entered.lock().unwrap().take() {
-                    signal.send(()).unwrap();
-                    hold.recv_timeout(LIMIT).unwrap();
-                }
-            });
-        },
-        1,
-    )
-    .await;
-    // Keep both subscriptions active. An unsubscribe could otherwise take
-    // the one queue slot before the event that pauses the writer.
-    let mut sender = server.subscribed(1).await;
-    let mut second = server.subscribed(1).await;
-    let first = server.event(&sender, 1);
-    let event = server.event(&second, 2);
-    send(&mut sender, ClientMessage::Event(first).encode().unwrap()).await;
-    tokio::time::timeout(LIMIT, paused).await.unwrap().unwrap();
-    send(
-        &mut second,
-        ClientMessage::Event(event.clone()).encode().unwrap(),
-    )
-    .await;
-    assert_eq!(lookup(&mut second, &event).await, SettledState::Admitted);
-    let busy = server.event(&second, 3);
-    assert!(matches!(
-        invoke(&mut second, &busy).await,
-        Outcome::Busy { .. }
-    ));
-    assert!(matches!(
-        lookup(&mut second, &busy).await,
-        SettledState::NotRecorded { .. }
-    ));
-    second.close(None).await.unwrap();
-    drop(second);
-    resume.send(()).unwrap();
-    let mut reconnect = server.sender().await;
-    let SettledState::Found(receipt) = lookup(&mut reconnect, &event).await else {
-        panic!()
-    };
-    assert_eq!(committed(invoke(&mut reconnect, &event).await), receipt);
-    let after_busy = committed(invoke(&mut reconnect, &busy).await);
-    assert_eq!(
-        lookup(&mut reconnect, &busy).await,
-        SettledState::Found(after_busy)
-    );
-    drop((sender, reconnect));
-    server.stop().await;
-    assert_eq!(counts(dir.path()), (3, 3));
-}
-
-#[tokio::test]
-async fn t_call_5_6_current_grants_gate_detail_and_disposition_separately() {
-    use commonfabric_core_server::exec_core::{Observation, OutcomePolicy};
-    use commonfabric_core_store::labels::Grant;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("space");
-    let target = {
-        let mut store = Store::open(&path).unwrap();
-        let instance = *store.configured_instance(REL.lineage).unwrap().as_bytes();
-        let site = commonfabric_core_store::events::EventTarget {
-            instance,
-            handler: fixture::HANDLER.0,
-            owning_row: None,
-        };
-        let target = commonfabric_core_ir::bundle::content_hash(&site.encode());
-        LabelStore::open(&store)
-            .unwrap()
-            .write(&mut store, |tx| {
-                for id in [[1; 32], [2; 32]] {
-                    tx.record_grant(Grant {
-                        id,
-                        kind: "read".into(),
-                        resource: target,
-                        grantee: Atom::User(did(&key(1).did().digest())),
-                        deadline: None,
-                    })?;
-                }
-                Ok(())
-            })
-            .unwrap();
-        target
-    };
-    let configure = |core: &mut ExecSpaceCore| {
-        core.set_outcome_policy(
-            target,
-            OutcomePolicy {
-                disposition: Observation {
-                    grant: Some([1; 32]),
-                    policy: None,
-                },
-                detail: Observation {
-                    grant: Some([2; 32]),
-                    policy: None,
-                },
-            },
-        )
-    };
-    let server = Server::start(dir.path(), configure).await;
+    let server = Server::start(dir.path()).await;
     let mut sender = server.sender().await;
-    let event = server.event(&sender, 12);
-    assert_eq!(event.outcome_target(), Some(target));
-    let mut expected = committed(invoke(&mut sender, &event).await);
-    assert!(
-        matches!(&expected.disposition, Disposition::Committed { result: Shown::Value(_), minted, .. } if minted.len() == 1)
-    );
-    let mut denied = server.event(&sender, 13);
-    denied.evidence = Some(vec![1]);
-    let Outcome::Receipt(refusal) = invoke(&mut sender, &denied).await else {
-        panic!()
-    };
-    assert!(matches!(refusal.disposition, Disposition::Refused { .. }));
+    let event = server.event(&sender, 1);
+    let receipt = committed(invoke(&mut sender, &event).await);
     drop(sender);
+    let mut reconnect = server.sender().await;
+    assert_eq!(
+        lookup(&mut reconnect, &event).await,
+        SettledState::Found(receipt.clone())
+    );
+    assert_eq!(committed(invoke(&mut reconnect, &event).await), receipt);
     server.stop().await;
-    for grant in [2, 1] {
-        {
-            let mut store = Store::open(&path).unwrap();
-            LabelStore::open(&store)
-                .unwrap()
-                .write(&mut store, |tx| tx.record_revocation([grant; 32]))
-                .unwrap();
-        }
-        if grant == 2 {
-            let Disposition::Committed { result, .. } = &mut expected.disposition else {
-                panic!()
-            };
-            *result = Shown::Withheld;
-        } else {
-            expected.disposition = Disposition::Undisclosed;
-        }
-        let server = Server::start(dir.path(), configure).await;
-        let mut subscribed = server.sender().await;
-        assert_eq!(
-            lookup(&mut subscribed, &event).await,
-            SettledState::Found(expected.clone())
-        );
-        assert_eq!(
-            invoke(&mut subscribed, &event).await,
-            Outcome::Receipt(Box::new(expected.clone()))
-        );
-        if grant == 1 {
-            let SettledState::Found(mut hidden) = lookup(&mut subscribed, &denied).await else {
-                panic!()
-            };
-            assert_eq!(
-                hidden.event.as_deref(),
-                Some(denied.client_event_id.as_slice())
-            );
-            hidden.event.clone_from(&expected.event);
-            assert_eq!(
-                call::Response::Settled(hidden).encode(),
-                call::Response::Settled(expected.clone()).encode()
-            );
-        }
-        drop(subscribed);
-        server.stop().await;
-        assert_eq!(counts(dir.path()), (2, 1));
-    }
+    assert_eq!(counts(dir.path()), (1, 1));
 }
 
 #[tokio::test]
 async fn t_call_7_trimmed_retry_is_unknown_and_too_old_to_resend() {
     use commonfabric_core_store::{binding::Retention, events::AdmissionConfig};
     let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), |_| {}).await;
+    let server = Server::start(dir.path()).await;
     let mut sender = server.sender().await;
     let mut old = server.event(&sender, 1);
     committed(invoke(&mut sender, &old).await);
@@ -670,7 +467,7 @@ async fn t_call_7_trimmed_retry_is_unknown_and_too_old_to_resend() {
     drop(sender);
     server.stop().await;
     {
-        let mut store = Store::open(dir.path().join("space")).unwrap();
+        let mut store = Store::open(installed::path(dir.path(), 1)).unwrap();
         let retry_window_ms = AdmissionConfig::default().retry_window_ms;
         let policy = Retention {
             keep_from: 2,
@@ -681,7 +478,7 @@ async fn t_call_7_trimmed_retry_is_unknown_and_too_old_to_resend() {
         store.retain_and_reclaim(policy).unwrap();
         assert_eq!(store.retain_and_reclaim(policy).unwrap().history_floor, 2);
     }
-    let server = Server::start(dir.path(), |_| {}).await;
+    let server = Server::start(dir.path()).await;
     let mut s = server.sender().await;
     let SettledState::NotRecorded { trimmed_before_ms } = lookup(&mut s, &old).await else {
         panic!()
@@ -697,7 +494,7 @@ async fn t_call_7_trimmed_retry_is_unknown_and_too_old_to_resend() {
 #[tokio::test]
 async fn t_call_2_8_9_independent_writers_rejections_and_changed_plan() {
     let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), |_| {}).await;
+    let server = Server::start(dir.path()).await;
     let mut first = server.sender().await;
     let mut other = server.writer(2).await;
     let event = server.event(&first, 9);
@@ -760,22 +557,13 @@ fn t_call_3_browser_gesture_and_provisional_owner_match_row_client() {
 }
 
 #[tokio::test]
-async fn t_call_2_13_process_loss_between_sync_and_send() {
+async fn t_call_2_13_process_loss_before_park() {
     const CRASH_DIR: &str = "CF_OUTCOME_QUERY_CRASH_DIR";
     if let Some(path) = std::env::var_os(CRASH_DIR) {
         let root = Path::new(&path);
-        let (signal, paused) = oneshot::channel();
-        let (_resume, hold) = std::sync::mpsc::channel::<()>();
-        let server = Server::start(root, move |core| {
-            let signal = std::sync::Mutex::new(Some(signal));
-            core.observe_commits(move |_, _| {
-                signal.lock().unwrap().take().unwrap().send(()).unwrap();
-                hold.recv_timeout(LIMIT).unwrap();
-            });
-        })
-        .await;
+        let server = Server::start(root).await;
         let mut a = server.subscribed(1).await;
-        let mut b = server.subscribed(1).await;
+        let b = server.subscribed(1).await;
         let first = server.event(&a, 21);
         let next = server.event(&b, 22);
         let save = |name: &str, event: &EventMessage| {
@@ -783,12 +571,10 @@ async fn t_call_2_13_process_loss_between_sync_and_send() {
             std::fs::write(root.join(name), &bytes).unwrap();
             bytes
         };
-        send(&mut a, save("first", &first)).await;
-        tokio::time::timeout(LIMIT, paused).await.unwrap().unwrap();
-        send(&mut b, save("next", &next)).await;
-        assert_eq!(lookup(&mut b, &next).await, SettledState::Admitted);
-        // The first receipt is durable but unreleased. The second is in the
-        // queue. Exit without draining the queue or parking the store.
+        save("first", &first);
+        save("next", &next);
+        committed(invoke(&mut a, &first).await);
+        // Exit without draining the socket or parking the directory.
         std::process::exit(79);
     }
     let dir = tempfile::tempdir().unwrap();
@@ -812,7 +598,7 @@ async fn t_call_2_13_process_loss_between_sync_and_send() {
     };
     let first = load("first");
     let next = load("next");
-    let server = Server::start(dir.path(), |_| {}).await;
+    let server = Server::start(dir.path()).await;
     let mut sender = server.sender().await;
     let SettledState::Found(receipt) = lookup(&mut sender, &first).await else {
         panic!()

@@ -75,8 +75,6 @@ async function rebuildFixture(dir: string) {
   const command = [
     fromFileUrl(new URL("../demo/serve.ts", import.meta.url)),
     "--cache-assets",
-    "--dev-principals",
-    "2",
     config,
   ];
   expect(decoder.decode(result.stdout).trimEnd().split("\n").at(-1)).toBe(

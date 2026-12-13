@@ -9,7 +9,7 @@
 //! `app.fire(1, on("cf-input", "cf-input", json!({"value": "tea"}))).await`
 //! delivers component detail. Omit `nth` to require a unique match.
 
-use super::{bundle, socket::*};
+use super::{bundle, installed, socket::*};
 use std::{
     collections::BTreeMap,
     fs,
@@ -25,7 +25,7 @@ use commonfabric_core_compiler::{
     isolated::{read_frame, write_frame},
 };
 use commonfabric_core_ir::plan::PlanHash;
-use commonfabric_core_server::{HostResult, auth::Auth, protocol::*};
+use commonfabric_core_server::{HostResult, protocol::*};
 use futures_util::SinkExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -312,7 +312,6 @@ pub struct Harness {
     viewers: Vec<Viewer>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<HostResult<()>>,
-    peer: Option<(SocketAddr, oneshot::Sender<()>, JoinHandle<HostResult<()>>)>,
     _dir: tempfile::TempDir,
 }
 
@@ -320,15 +319,6 @@ impl Harness {
     /// Serve one space with plan defaults. Signers are test key seeds and
     /// can repeat to open independent sessions for the same principal.
     pub async fn install(plan: CompiledPlan, signers: &[u8]) -> Self {
-        Self::with_home(plan, signers, None, false).await
-    }
-
-    pub async fn with_home(
-        plan: CompiledPlan,
-        signers: &[u8],
-        home: Option<&CompiledPlan>,
-        split: bool,
-    ) -> Self {
         assert!(!signers.is_empty());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap();
@@ -355,46 +345,27 @@ impl Harness {
             })
             .collect();
         inputs.retain(|[_, r, f]| !unbound.contains(&(*r, *f)));
-        let mut config = json!({
-            "spaces":[{"space_id":hex(&[SPACE;32]), "sqlite_path":path.join("space.sqlite"),
-                "plan_hash":write(&plan.plan_hash, &plan.plan_bytes), "libraries":libraries}],
-            "plans_dir":path,
-            "bootstrap":{"inputs":inputs}
-        });
-        if let Some(h) = home {
-            config["home_plan_hash"] = json!(write(&h.plan_hash, &h.plan_bytes));
-            config["home_bootstrap"] = json!({"inputs":bundle::singleton_inputs(&h.updated_lock)});
-        }
-        let auth = || {
-            Auth::new(
-                key(99).did().clone(),
-                signers.iter().map(|&n| key(n).did().clone()),
-                0,
-                LIMIT,
-                64,
-            )
-            .unwrap()
-        };
-        let (peer, link) = if split {
-            let (send, receive) = commonfabric_core_server::config::RootLink::pair();
-            let home_config = json!({
-                "spaces":[],
-                "plans_dir":path,
-                "home_plan_hash":config["home_plan_hash"].take(),
-                "home_bootstrap":config.as_object_mut().unwrap().remove("home_bootstrap").unwrap()
-            });
-            (
-                Some(bundle::serve_linked(&path, home_config, auth(), Some(send)).await),
-                Some(receive),
-            )
-        } else {
-            (None, None)
-        };
-        let (addr, stop, task) = if split {
-            bundle::serve_linked(&path, config, auth(), link).await
-        } else {
-            bundle::serve(&path, config, auth()).await
-        };
+        let hash = write(&plan.plan_hash, &plan.plan_bytes);
+        let assets = commonfabric_core_server::http::PlanAssets::with_libraries(
+            &[path.join(format!("{hash}.plan"))],
+            &libraries
+                .iter()
+                .map(|h| path.join(format!("{h}.plan")))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        installed::seed(
+            &path,
+            SPACE,
+            &verified,
+            assets,
+            signers,
+            commonfabric_core_server::exec_core::Bootstrap {
+                inputs,
+                ..Default::default()
+            },
+        );
+        let (addr, stop, task) = installed::serve(&path).await;
         let root = plan.updated_lock.views.active[&format!("{}.[UI]", plan.root)];
         let hash = PlanHash(plan.plan_hash);
         let mut viewers = Vec::new();
@@ -408,41 +379,9 @@ impl Harness {
             viewers,
             stop,
             task,
-            peer,
+
             _dir: dir,
         }
-    }
-
-    pub async fn open_home(&mut self, signer: u8, home: &CompiledPlan) -> usize {
-        let principal = key(signer).did().to_string();
-        let space = commonfabric_core_exec::wish::home_space(principal);
-        let socket = authenticate_url(
-            format!(
-                "ws://{}/spaces/{}/ws",
-                self.peer.as_ref().map_or(self.addr, |peer| peer.0),
-                hex(&space)
-            ),
-            signer,
-        )
-        .await;
-        let view = home.updated_lock.views.active[&format!("{}.[UI]", home.root)];
-        let (socket, first) = subscription(socket, space.to_vec(), vec![], false, view).await;
-        self.viewers.push(Viewer::start(socket, first, signer));
-        self.viewers.len() - 1
-    }
-
-    pub async fn change_home(&mut self, home: usize, reader: usize, gesture: Gesture<'_>) {
-        let submission = self.submit(home, gesture);
-        let viewer = &mut self.viewers[home];
-        viewer
-            .send(ClientMessage::Event(submission.event.unwrap()))
-            .await;
-        assert!(matches!(
-            viewer.frame().await.outcomes[0].kind,
-            Outcome::Committed { .. }
-        ));
-        let delta = self.viewers[reader].frame().await;
-        assert!(delta.deltas.iter().any(|d| d.request_id.is_none()));
     }
 
     pub fn view(&self, index: usize) -> &View {
@@ -506,34 +445,5 @@ impl Harness {
         drop(self.viewers);
         self.stop.send(()).unwrap();
         self.task.await.unwrap().unwrap();
-        if let Some((_, stop, task)) = self.peer {
-            stop.send(()).unwrap();
-            task.await.unwrap().unwrap();
-        }
-    }
-}
-
-impl Harness {
-    pub async fn designate_current(&mut self, owner: usize, event: u8, designate: bool) -> Outcome {
-        let viewer = &mut self.viewers[owner];
-        let id = commonfabric_core_exec::wish::home_space(key(viewer.signer).did().to_string());
-        viewer
-            .send(ClientMessage::DesignateRoot {
-                client_event_id: vec![event; 32],
-                space: id.to_vec(),
-                instance: designate.then(|| viewer.socket.instance.to_vec()),
-            })
-            .await;
-        let ServerMessage::Frame(frame) =
-            timeout(LIMIT, receive(&mut viewer.socket)).await.unwrap()
-        else {
-            panic!("Expected designation receipt")
-        };
-        frame.outcomes[0].kind.clone()
-    }
-
-    pub async fn receive_change(&mut self, reader: usize) {
-        let frame = self.viewers[reader].frame().await;
-        assert!(frame.deltas.iter().any(|d| d.request_id.is_none()));
     }
 }

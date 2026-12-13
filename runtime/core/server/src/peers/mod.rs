@@ -2,12 +2,10 @@
 //! The host owns space routing, admission, clocks and the single writer.
 
 mod client;
-pub mod host;
 mod node;
 mod wire;
 
 pub use client::{Peer, Pending, RemoteMirror};
-pub use host::{Node, PeerPool};
 pub use node::{
     Access, Incoming, Notice, Publication, Query, Reply, Request, RevocationLease,
     RevocationMirror, Revoked,

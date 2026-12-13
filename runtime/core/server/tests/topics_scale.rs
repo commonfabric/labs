@@ -7,6 +7,9 @@
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
 #[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
+#[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
 
@@ -19,15 +22,14 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::LabelDictionary;
-use commonfabric_core_server::{auth::Auth, http::serve_multi, protocol::*};
+use commonfabric_core_server::protocol::*;
 use futures_util::SinkExt;
-use serde_json::json;
 use socket::*;
 use std::{
     fs,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::{net::TcpListener, sync::oneshot, time::timeout};
+use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 
 const COUNT: usize = 4222;
@@ -69,7 +71,7 @@ async fn submit(
     let mut event = Event {
         subscription: 1,
         id: sequence.to_le_bytes().to_vec(),
-        space: vec![1; 32],
+        space: installed::id(1).to_vec(),
         instance: socket.instance.to_vec(),
         plan: hash,
         handler,
@@ -171,23 +173,22 @@ async fn exercise() {
         compiled.plan_bytes,
     )
     .unwrap();
-    let config = serde_json::from_value(json!({
-        "spaces": [{
-            "space_id": hex(&[1;32]),
-            "sqlite_path": root.join("board.sqlite"),
-            "plan_hash": hex(&hash.0)
-        }],
-        "plans_dir": root, "workers": 1, "readers": 1, "idle_ms": 0,
-        "bootstrap": {"inputs": inputs}
-    }))
+    let assets = commonfabric_core_server::http::PlanAssets::load(&[
+        root.join(format!("{}.plan", hex(&hash.0)))
+    ])
     .unwrap();
-    let auth = Auth::new(key(99).did().clone(), [key(1).did().clone()], 0, LIMIT, 64).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stop, done) = oneshot::channel();
-    let task = tokio::spawn(serve_multi(listener, public, auth, config, async {
-        let _ = done.await;
-    }));
+    installed::seed(
+        &root,
+        1,
+        &plan,
+        assets,
+        &[1],
+        commonfabric_core_server::exec_core::Bootstrap {
+            inputs,
+            ..Default::default()
+        },
+    );
+    let (addr, stop, task) = installed::serve(&root).await;
     let mut importer = authenticate(addr, 1, 1).await;
     importer.instance = bootstrap(addr, &format!("/spaces/{}", hex(&[1; 32])), Some(hash)).await;
     let mut ids = vec![];

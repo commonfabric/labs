@@ -9,7 +9,8 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { commitGesture, transfers } from "../scripts/browser-transfers.ts";
 import { build } from "../scripts/build-browser.ts";
-import { chrome, root, unitOnly, withServer, withShell } from "./browser.ts";
+import { provision } from "../demo/serve.ts";
+import { chrome, root, unitOnly, withShell } from "./browser.ts";
 import { type Wire, withProxy } from "./wire.ts";
 
 /** Builds a fresh root with its own database and the real native compiler. */
@@ -195,22 +196,39 @@ describe("compiled instances", { ignore: unitOnly }, () => {
   it("edits Rust Topics on the direct native connection", async () => {
     const dir = await Deno.makeTempDir();
     try {
-      const [, ...args] = await install(dir, "topics", "ui");
-      await withServer(
+      await install(dir, "topics", "ui");
+      const folder = join(dir, "topics");
+      await using resources = new AsyncDisposableStack();
+      const { child, ids, signers } = await provision(
+        resources,
+        [{ dir: folder }],
+        folder,
         new URL("runtime/core/target/debug/commonfabric-row-server", root),
-        args,
-        (local) =>
-          chrome(async (page) => {
-            const errors: string[] = [];
-            const sockets = observe(page, errors);
-            await page.goto("http://" + local);
-            await page.getByText("0 filed", { exact: true }).waitFor();
-            expect(await page.locator("#boot").count()).toBe(0);
-            await discuss(page, sockets[0]);
-            expect(sockets).toHaveLength(1);
-            expect(errors).toEqual([]);
-          }),
       );
+      await chrome(async (page) => {
+        const seed = (await Deno.readFile(join(folder, "viewer-0.seed")))
+          .toHex();
+        await page.addInitScript(({ origin, value }) => {
+          if (location.origin === origin) {
+            sessionStorage.setItem("row-fixture", value);
+          }
+        }, {
+          origin: child.native,
+          value: JSON.stringify({
+            seed,
+            identity: signers.identity,
+            space: ids[0],
+          }),
+        });
+        const errors: string[] = [];
+        const sockets = observe(page, errors);
+        await page.goto(child.native);
+        await page.getByText("0 filed", { exact: true }).waitFor();
+        expect(await page.locator("#boot").count()).toBe(0);
+        await discuss(page, sockets[0]);
+        expect(sockets).toHaveLength(1);
+        expect(errors).toEqual([]);
+      });
     } finally {
       await Deno.remove(dir, { recursive: true });
     }

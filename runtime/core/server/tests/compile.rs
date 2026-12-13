@@ -25,7 +25,7 @@ const A: PrincipalId = PrincipalId([1; 32]);
 const B: PrincipalId = PrincipalId([2; 32]);
 
 fn pool(config: CompileConfig) -> CompilePool {
-    CompilePool::new(config, [A, B]).unwrap()
+    CompilePool::new(config).unwrap()
 }
 
 fn local() -> CompileConfig {
@@ -117,10 +117,8 @@ fn rate_is_per_principal_across_requests_and_has_a_retry_time() {
         first.blocking_recv().unwrap().unwrap(),
         second.blocking_recv().unwrap().unwrap()
     );
-    assert_eq!(
-        service.submit(PrincipalId([3; 32]), &input).unwrap_err(),
-        CompileError::Forbidden
-    );
+    let third = service.submit(PrincipalId([3; 32]), &input).unwrap();
+    assert!(third.blocking_recv().unwrap().is_ok());
 }
 
 #[test]
@@ -221,16 +219,13 @@ fn principal_and_global_queue_caps_exclude_running_work() {
     .unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
     let third = PrincipalId([3; 32]);
-    let service = CompilePool::new(
-        CompileConfig {
-            workers: 1,
-            queue_capacity: 2,
-            queued_per_principal: 1,
-            executable: Some(program),
-            ..Default::default()
-        },
-        [A, B, third],
-    )
+    let service = CompilePool::new(CompileConfig {
+        workers: 1,
+        queue_capacity: 2,
+        queued_per_principal: 1,
+        executable: Some(program),
+        ..Default::default()
+    })
     .unwrap();
     let input = request("export {}").encode().unwrap();
     let running = service.submit(A, &input).unwrap();
@@ -267,6 +262,15 @@ fn only_the_current_space_owner_can_save_or_upgrade_a_verified_lineage() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path().join("space")).unwrap();
     let mut sequencer = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+    use commonfabric_core_exec::roles::{Role, SpaceRoles, Subject};
+    let owner = |n, p| {
+        let mut db = Store::open(dir.path().join(n)).unwrap();
+        db.set_member(Subject::Principal(p), Some(Role::Owner))
+            .unwrap();
+        db
+    };
+    let a = owner("a", A);
+    let b = owner("b", B);
     let mut plan = new_plan(LineageId([42; 32]));
     for (index, ty) in [TypeDef::Unit, TypeDef::Int].into_iter().enumerate() {
         plan.types.push(ty);
@@ -285,7 +289,7 @@ fn only_the_current_space_owner_can_save_or_upgrade_a_verified_lineage() {
         };
         let mut space = PatternSpace {
             id: [7; 32],
-            roles: commonfabric_core_exec::roles::SpaceRoles::default().with_owner(A),
+            roles: SpaceRoles::new(a.members()),
         };
         let mut staged = Vec::new();
         let mut handler = |event: &QueuedEvent, _: &mut OverlayView<'_>| {
@@ -294,8 +298,7 @@ fn only_the_current_space_owner_can_save_or_upgrade_a_verified_lineage() {
                 .stage_upgrade(event, &installed, |authority, offer| {
                     staged.push((event.principal, authority, offer.verified().hash()));
                     // The next event sees the changed ownership in the accepted prefix.
-                    space.roles =
-                        commonfabric_core_exec::roles::SpaceRoles::default().with_owner(B);
+                    space.roles = SpaceRoles::new(b.members());
                     Ok(EventOverlay::new(EventOutcome::Accepted(vec![])))
                 })
         };
@@ -351,13 +354,13 @@ fn t_life_14_one_upgrade_decision_site() {
 async fn authenticated_diagnostics_and_quotas_are_private_and_leave_spaces_parked() {
     use std::time::Duration;
 
+    use commonfabric_core_abi::session::{ClientKind, Control, Open};
     use commonfabric_core_identity::SigningKey;
     use commonfabric_core_server::{
-        auth::{Auth, Challenge, PROTOCOL},
-        http::serve_multi_with_compiler,
+        auth::{Auth, PROTOCOL},
+        http::serve_directory,
     };
     use futures_util::{SinkExt, StreamExt};
-    use serde_json::json;
     use tokio::{net::TcpListener, sync::oneshot, time::timeout};
     use tokio_tungstenite::{
         connect_async,
@@ -368,30 +371,19 @@ async fn authenticated_diagnostics_and_quotas_are_private_and_leave_spaces_parke
     let db = dir.path().join("parked.sqlite");
     let public = dir.path().join("public");
     fs::create_dir(&public).unwrap();
-    let config = serde_json::from_value(json!({
-        "spaces": [{"space_id": "01".repeat(32), "plan_hash": "02".repeat(32), "sqlite_path": db}],
-        "plans_dir": dir.path(),
-    }))
-    .unwrap();
     let key = |n| SigningKey::from_seed(&[n; 32]);
     let server = key(3).did().clone();
     let limit = Duration::from_secs(10);
-    let auth = Auth::new(
-        server.clone(),
-        [key(1).did().clone(), key(2).did().clone()],
-        0,
-        limit,
-        8,
-    )
-    .unwrap();
+    let auth = Auth::new(key(3), Default::default()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, done) = oneshot::channel();
-    let service = tokio::spawn(serve_multi_with_compiler(
+    let service = tokio::spawn(serve_directory(
         listener,
         public,
         auth,
-        config,
+        dir.path().join("data"),
+        Default::default(),
         CompileConfig {
             max_frame_bytes: 4096,
             per_minute: 1,
@@ -409,18 +401,47 @@ async fn authenticated_diagnostics_and_quotas_are_private_and_leave_spaces_parke
         http.headers_mut()
             .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
         let (mut socket, _) = connect_async(http).await.unwrap();
-        let challenge: Challenge =
-            serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-        let proof = challenge.proof(&key(n), expected_server).unwrap();
-        socket.send(Message::Text(proof.into())).await.unwrap();
+        let Control::Challenge {
+            nonce, identity, ..
+        } = Control::decode(&socket.next().await.unwrap().unwrap().into_data()).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(identity, expected_server);
+        let open = Control::Open(Open {
+            kind: ClientKind::Row,
+            signing_key: key(n).did().to_string(),
+            signature: key(n)
+                .try_sign(&commonfabric_core_server::lifecycle::open_bytes(
+                    &nonce,
+                    &identity,
+                    &addr.to_string(),
+                ))
+                .unwrap()
+                .to_vec(),
+            understands: vec!["base".into()],
+            requires: vec![],
+            chain: vec![],
+            scope: None,
+            client: None,
+            client_nonce: [n; 16],
+        });
+        socket
+            .send(Message::Binary(open.encode().unwrap().into()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            Control::decode(&socket.next().await.unwrap().unwrap().into_data()),
+            Some(Control::Welcome { .. })
+        ));
         let bytes = request(source).encode().unwrap();
         let _ = socket.send(Message::Binary(bytes.into())).await;
         socket.next().await.and_then(Result::ok)
     };
     timeout(limit, async {
-        assert!(!matches!(
+        assert!(matches!(
             send(4, "export {}").await,
-            Some(Message::Binary(_) | Message::Text(_))
+            Some(Message::Binary(_))
         ));
         let (bad, good) = tokio::join!(send(1, "const ="), send(2, "export {}"));
         let decode =

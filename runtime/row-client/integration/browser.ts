@@ -1,6 +1,7 @@
 /** Disposable Chrome and build helpers for the row-client integration suite. */
 
 import type { Page } from "playwright-core";
+import { localSessions } from "../demo/session.ts";
 
 /** The member's unit-test command grants only Cargo execution. The full
  * integration command uses deno test -A and must have a working browser. */
@@ -94,6 +95,31 @@ export async function withServer(
   visit: (local: string) => Promise<void>,
   env?: Record<string, string>,
 ) {
+  // External fidelity probes select a number of development viewers. Keep
+  // their private signing keys here and start the same signed binary.
+  if (args[0] === "--dev-principals") {
+    const config = JSON.parse(await Deno.readTextFile(args[2]));
+    // deno-lint-ignore cf-imports/no-inline-module-import -- Load the native fixture builder only for development probes.
+    const { provision } = await import("../demo/serve.ts");
+    await using resources = new AsyncDisposableStack();
+    const dir = config.data_dir;
+    const { child, signers, ids } = await provision(
+      resources,
+      [{ dir }],
+      dir,
+      command,
+    );
+    localSessions.set(child.native, {
+      origin: child.native + "/spaces/" + ids[0],
+      signers,
+    });
+    try {
+      await visit(new URL(child.native).host);
+    } finally {
+      localSessions.delete(child.native);
+    }
+    return;
+  }
   const child = new Deno.Command(command, {
     cwd: root,
     env,
@@ -128,4 +154,32 @@ export async function withServer(
     if (log.includes("listening on")) child.kill("SIGTERM");
     await Promise.all([child.status, drain]);
   }
+}
+
+/** The live shell fixture owns a temporary directory and the deployment seed.
+ * Forward only the listener and asset settings to the signed directory. */
+export async function withShellDirectory(
+  command: string | URL,
+  args: string[],
+  visit: (local: string) => Promise<void>,
+  env: Record<string, string>,
+) {
+  const path = args.at(-1)!;
+  const { listen, static_dir, server } = JSON.parse(
+    await Deno.readTextFile(path),
+  );
+  const data_dir = path.slice(0, path.lastIndexOf("/"));
+  const policy = data_dir + "/creation.json";
+  const { creators, invitation_lifetime_ms, invitation_by_secret } = JSON.parse(
+    await Deno.readTextFile(policy),
+  );
+  await Deno.writeTextFile(
+    policy,
+    JSON.stringify({ creators, invitation_lifetime_ms, invitation_by_secret }),
+  );
+  await Deno.writeTextFile(
+    path,
+    JSON.stringify({ listen, static_dir, server, data_dir }),
+  );
+  await withServer(command, args, visit, env);
 }

@@ -15,7 +15,7 @@ use commonfabric_core_abi::space::{CreateResult, Genesis, PROOF_BYTES};
 use commonfabric_core_exec::space_instance::{self, PrincipalId, SpaceInstance};
 use commonfabric_core_identity::{PRINCIPAL_SIGNATURE_LEN, verify_principal_signature};
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_store::{binding::Store, instances::Instance};
+use commonfabric_core_store::binding::Store;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as SpaceMutex, OwnedMutexGuard};
 
@@ -24,7 +24,6 @@ use crate::{
     HostResult,
     auth::{decode_hex, did, hex},
     connectors::{OutboxDispatcher, Registry as Effects},
-    http::PlanAssets,
     resolve::space_instance,
 };
 
@@ -38,8 +37,6 @@ pub struct CreationPolicy {
     #[serde(default)]
     pub sender_role: bool,
     #[serde(default)]
-    pub plans: Vec<PathBuf>,
-    #[serde(default)]
     pub invitation_by_secret: bool,
     #[serde(default)]
     pub invitation_lifetime_ms: i64,
@@ -52,7 +49,6 @@ enum Registration {
         genesis: [u8; 32],
         instance: SpaceId,
         generation: u64,
-        rooted: bool,
     },
     Deleted,
     #[serde(skip)]
@@ -62,6 +58,7 @@ enum Registration {
 }
 
 pub(super) struct Live {
+    pub engine: Option<super::engine::Engine>,
     pub core: SpaceInstance,
     pub application: super::application::Worker,
     pub journal: PathBuf,
@@ -97,6 +94,7 @@ impl Live {
             reader: std::cell::RefCell::new(reader),
             instance,
             generation,
+            engine: None,
             position: 1,
             subscribers: BTreeMap::new(),
         }
@@ -104,6 +102,7 @@ impl Live {
 
     fn park(self) -> HostResult<()> {
         // Both the projection reader and the receipt reader must close before parking.
+        drop(self.engine);
         drop(self.reader);
         drop(self.application);
         self.core.into_store()?.park()?;
@@ -358,7 +357,6 @@ pub(crate) struct Shared {
     pub(super) deliveries: Arc<tokio::sync::Semaphore>,
     root: PathBuf,
     pub(super) policy: CreationPolicy,
-    plans: PlanAssets,
     registry: Arc<Mutex<Registry>>,
     // Join the timer and close all stores before releasing the file lock.
     _sweeper: Sweeper,
@@ -391,7 +389,21 @@ impl Directory {
     /// Finishes interrupted deletions before admitting any session. A missing
     /// published database is a storage error and must never be initialized.
     pub fn open(path: &Path, policy: CreationPolicy) -> HostResult<Self> {
-        let plans = PlanAssets::load(&policy.plans)?;
+        Self::with_effects(path, policy, Default::default())
+    }
+
+    pub fn with_effects(
+        path: &Path,
+        policy: CreationPolicy,
+        effects: Arc<Effects>,
+    ) -> HostResult<Self> {
+        if policy
+            .creators
+            .keys()
+            .any(|did| crate::auth::parse_did(did).is_none())
+        {
+            return Err("Invalid creator DID".into());
+        }
         fs::create_dir_all(path)?;
         let root = path.canonicalize()?;
         let lock = File::options()
@@ -430,7 +442,6 @@ impl Directory {
             slots.push((id, SpaceSlot::new(record)));
         }
 
-        let effects = crate::config::directory_effects(&root);
         let resume = reconcile(&root, &policy, &effects, &mut slots)?;
         for (id, slot) in slots {
             if let Registration::Active { owner, .. } = slot.record {
@@ -457,7 +468,6 @@ impl Directory {
             deliveries: Arc::new(tokio::sync::Semaphore::new(8)),
             root,
             policy,
-            plans,
             registry,
             _sweeper: sweeper,
             _lock: lock,
@@ -642,7 +652,7 @@ impl SpaceSlot {
 }
 
 impl Shared {
-    pub(super) async fn turn(&self, id: SpaceId, create: bool) -> Option<Turn> {
+    pub(crate) async fn turn(&self, id: SpaceId, create: bool) -> Option<Turn> {
         loop {
             let lookup = self
                 .registry
@@ -744,21 +754,6 @@ impl Shared {
         let Ok(created_at_ms) = i64::try_from(g.created_at_ms) else {
             return Ok(None);
         };
-        let root = if let Some(lineage) = g.root {
-            let mut plans = self
-                .plans
-                .roots()
-                .filter(|(_, asset)| asset.installed.verified().header.lineage == lineage);
-            let Some((&plan, _)) = plans.next() else {
-                return Ok(None);
-            };
-            if plans.next().is_some() {
-                return Ok(None);
-            }
-            Some((lineage, plan))
-        } else {
-            None
-        };
         let path = self.data(id);
         if path.try_exists()? {
             remove_data(&self.root, id)?;
@@ -766,24 +761,6 @@ impl Shared {
         fs::create_dir(&path)?;
         let mut store = Store::open(path.join("space.sqlite"))?;
         let instance = *space_instance(&store)?.as_bytes();
-        let root = if let Some((lineage, plan)) = root {
-            store.prepare_instances()?;
-            self.plans.install(&mut store)?;
-            let row = Instance {
-                id: store.configured_instance(lineage)?,
-                owner: None,
-                plan,
-                lineage,
-            };
-            store.write(|w| {
-                w.initialize_root(Some(actor))?;
-                w.install_root_candidate(row)?;
-                w.set_root(Some(row.id))
-            })?;
-            Some(row)
-        } else {
-            None
-        };
         let journal = space_instance::journal_path(&store);
         let reader = store.reader()?;
         let application = super::application::Worker::new(&mut store)?;
@@ -810,9 +787,34 @@ impl Shared {
                 genesis: digest,
                 instance,
                 generation,
-                rooted: root.is_some(),
             },
             Live::new(core, application, journal, reader, instance, generation),
         )))
+    }
+}
+
+impl Shared {
+    pub(crate) fn bootstrap(
+        &self,
+        mut turn: Turn,
+        peer: &super::Peer,
+    ) -> Option<serde_json::Value> {
+        turn.slot.wake(self, turn.id).ok()?;
+        let live = turn.slot.live.as_ref()?;
+        if !peer.access(live)?.can_read() || !peer.verified.unrestricted() {
+            return None;
+        }
+        let root = live
+            .reader
+            .borrow_mut()
+            .read(|s| s.root_instance())
+            .ok()??;
+        let installed = live.instance_plan(peer, *root.id.as_bytes(), None)?;
+        let view = crate::http::root_view(&installed.plan)
+            .or_else(|| installed.plan.interface.outputs.keys().next().copied())?;
+        peer.ids.lock().unwrap().sent(turn.id, *root.id.as_bytes());
+        Some(serde_json::json!({"spaceId":hex(&turn.id),"instances":[{
+            "instanceId":hex(root.id.as_bytes()),"planHash":hex(&installed.hash.0),"rootViewId":view.0
+        }]}))
     }
 }

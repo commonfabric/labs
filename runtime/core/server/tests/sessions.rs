@@ -6,6 +6,9 @@
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
 #[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
+#[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
 
@@ -16,20 +19,19 @@ use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_server::{
     auth::{Auth, PROTOCOL},
-    exec_core::ExecSpaceCore,
-    http::{HttpConfig, PlanAssets, serve},
+    http::serve_directory,
     lifecycle::{
         Features, SessionConfig, Sessions, description_bytes, open_bytes, renew_bytes,
         welcome_bytes,
     },
     protocol::{ClientMessage, ServerMessage, SubscribeMessage, ViewWindow, with_generation},
-    queue::{Limits as QueueLimits, Space, SpaceConfig},
+    queue::Limits as QueueLimits,
 };
 use commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use socket::{LIMIT, Socket, get, get_with_bearer, hex, key};
-use std::{fs, net::SocketAddr, sync::Arc, time::Duration};
+use std::{fs, net::SocketAddr, time::Duration};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
 use tokio_tungstenite::{
     connect_async,
@@ -83,51 +85,36 @@ impl Server {
     async fn run(dir: tempfile::TempDir, id: u8, challenge: Duration, lifetime_ms: u64) -> Self {
         let public = dir.path().join("public");
         fs::create_dir_all(&public).unwrap();
-        let path = dir.path().join("view.plan");
-        fs::write(&path, encode_executable(&plan()).unwrap()).unwrap();
-        let plans = Arc::new(PlanAssets::load(&[path]).unwrap());
+        installed::synthetic(dir.path(), id, &plan());
         let auth = Auth::new(
-            key(99).did().clone(),
-            [key(1).did().clone()],
-            0,
-            challenge,
-            4,
-        )
-        .unwrap()
-        .with_sessions(
             key(99),
             SessionConfig {
-                lifetime_ms,
-                server_build: "server-x".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let sessions = auth.sessions().unwrap();
-        let space = Space::start(
-            SpaceConfig {
-                id: vec![id; 32],
-                database: dir.path().join("space.sqlite"),
                 limits: QueueLimits {
                     max_outbound_messages: 1,
                     max_outbound_bytes: 96 * 1024,
                     ..Default::default()
                 },
+                lifetime_ms,
+                server_build: "server-x".into(),
+                ..Default::default()
             },
-            ExecSpaceCore::new(plans.clone(), auth.principals(), Default::default()),
         )
-        .unwrap();
+        .unwrap()
+        .with_challenge_limits(challenge, 4);
+        let sessions = auth.sessions();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, done) = oneshot::channel();
-        let task = tokio::spawn(serve(
+        let task = tokio::spawn(serve_directory(
             listener,
-            HttpConfig {
-                static_dir: public,
-                plans,
-                auth,
+            public,
+            auth,
+            dir.path().join("spaces"),
+            Default::default(),
+            commonfabric_core_server::compile::CompileConfig {
+                mode: commonfabric_core_server::compile::CompileMode::InProcess,
+                ..Default::default()
             },
-            space,
             async {
                 let _ = done.await;
             },
@@ -207,11 +194,21 @@ impl Server {
         (s, welcome)
     }
     async fn reader(&self) -> (Socket, Control) {
-        let (mut s, welcome) = self.connect().await;
+        let (mut s, mut m) = self.challenge().await;
+        m.kind = ClientKind::Engine(CoreSupport {
+            formats: vec![1],
+            profiles: vec![BOOTSTRAP_EXECUTION_PROFILE.0],
+        });
+        let welcome = exchange(&mut s, m).await;
         let Control::Welcome { token, .. } = &welcome else {
             panic!()
         };
-        let (status, body) = get_with_bearer(self.addr, "/api/bootstrap", Some(&hex(token))).await;
+        let (status, body) = get_with_bearer(
+            self.addr,
+            &format!("{}/api/bootstrap", installed::prefix(1)),
+            Some(&hex(token)),
+        )
+        .await;
         assert_eq!(status, 200);
         let metadata: serde_json::Value = serde_json::from_slice(&body).unwrap();
         s.instance = hex::decode(metadata["instances"][0]["instanceId"].as_str().unwrap())
@@ -263,7 +260,7 @@ async fn subscribe(
     let mut bytes = ClientMessage::Subscribe(SubscribeMessage {
         sub_id,
         request_id: sub_id,
-        space: vec![1; 32],
+        space: installed::id(1).to_vec(),
         instance: s.instance.to_vec(),
         view: fixture::VIEW.0,
         parameters: vec![],
@@ -287,6 +284,7 @@ async fn subscribe(
 }
 fn event(s: &Socket, size: usize) -> Vec<u8> {
     let mut event = socket::browser_event(s, 1, executable_hash(&plan()).unwrap(), &[42]);
+    event.space = installed::id(1).to_vec();
     event.arguments.insert(
         DATA.0,
         Datum::new(
@@ -346,6 +344,10 @@ async fn t_conn_3_retires_only_incompatible_sessions() {
     let server = Server::start().await;
     let (mut old, _) = server.reader().await;
     let (mut kept, mut m) = server.challenge().await;
+    m.kind = ClientKind::Engine(CoreSupport {
+        formats: vec![1],
+        profiles: vec![BOOTSTRAP_EXECUTION_PROFILE.0],
+    });
     m.understands.push("next".into());
     let welcome = exchange(&mut kept, m).await;
     assert!(matches!(welcome, Control::Welcome { .. }));
@@ -494,7 +496,7 @@ async fn t_conn_6_restoring_an_older_file_exposes_the_regression_and_replays_onc
     subscribe(&mut s, 1, None).await;
     let dir = initial.shutdown().await;
     let backup = dir.path().join("backup.sqlite");
-    let database = dir.path().join("space.sqlite");
+    let database = installed::path(dir.path(), 1);
     fs::copy(&database, &backup).unwrap();
 
     let server = Server::run(dir, 1, LIMIT, 60000).await;
@@ -511,11 +513,18 @@ async fn t_conn_6_restoring_an_older_file_exposes_the_regression_and_replays_onc
 
     // This restore deliberately omits the generation bump. The client has to
     // see the actual older position even though its generation still matches.
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = format!("{}{suffix}", database.display());
+        if std::path::Path::new(&sidecar).exists() {
+            fs::remove_file(sidecar).unwrap();
+        }
+    }
     fs::copy(backup, database).unwrap();
     let server = Server::run(dir, 1, LIMIT, 60000).await;
     let (mut s, _) = server.reader().await;
-    let ServerMessage::First(older) = subscribe(&mut s, 1, Some((0, held))).await else {
-        panic!()
+    let response = subscribe(&mut s, 1, Some((0, held))).await;
+    let ServerMessage::First(older) = response else {
+        panic!("{response:?}")
     };
     assert_eq!(older.positions.space, 0);
     let ServerMessage::First(fresh) = subscribe(&mut s, 2, None).await else {
@@ -549,11 +558,23 @@ async fn t_conn_7_renewal_keeps_sequence_and_expires_the_header_token() {
     else {
         panic!()
     };
-    assert_eq!(get(server.addr, "/api/bootstrap").await.0, 401);
     assert_eq!(
         get(
             server.addr,
-            &format!("/api/bootstrap?token={}", hex(&token))
+            &format!("{}/api/bootstrap", installed::prefix(1))
+        )
+        .await
+        .0,
+        401
+    );
+    assert_eq!(
+        get(
+            server.addr,
+            &format!(
+                "{}/api/bootstrap?token={}",
+                installed::prefix(1),
+                hex(&token)
+            )
         )
         .await
         .0,
@@ -573,7 +594,7 @@ async fn t_conn_7_renewal_keeps_sequence_and_expires_the_header_token() {
         get_with_bearer(server.addr, &path, Some(&hex(&other_token)))
             .await
             .0,
-        403
+        404
     );
     other.close(None).await.unwrap();
     let renewal = Control::Renew {
@@ -602,9 +623,13 @@ async fn t_conn_7_renewal_keeps_sequence_and_expires_the_header_token() {
         }
     ));
     assert_eq!(
-        get_with_bearer(server.addr, "/api/bootstrap", Some(&hex(&token)))
-            .await
-            .0,
+        get_with_bearer(
+            server.addr,
+            &format!("{}/api/bootstrap", installed::prefix(1)),
+            Some(&hex(&token))
+        )
+        .await
+        .0,
         401
     );
     server.shutdown().await;
@@ -622,9 +647,13 @@ async fn t_conn_7_renewal_keeps_sequence_and_expires_the_header_token() {
         }
     ));
     assert_eq!(
-        get_with_bearer(server.addr, "/api/bootstrap", Some(&hex(&token)))
-            .await
-            .0,
+        get_with_bearer(
+            server.addr,
+            &format!("{}/api/bootstrap", installed::prefix(1)),
+            Some(&hex(&token))
+        )
+        .await
+        .0,
         401
     );
     server.shutdown().await;
@@ -645,11 +674,15 @@ async fn t_conn_11_overflow_keeps_outcomes_and_replaces_both_windows_in_order() 
     assert!(frame.deltas.is_empty());
     assert_eq!(frame.outcomes[0].client_event_id, [42]);
     for id in 1..=2 {
+        let ServerMessage::Frame(delta) = socket::receive(&mut s).await else {
+            panic!()
+        };
+        assert_eq!(delta.deltas[0].sub_id, id);
         let ServerMessage::First(first) = ServerMessage::decode(&packet(&mut s).await).unwrap()
         else {
             panic!()
         };
-        assert_eq!(first.seq, 3 + u64::from(id));
+        assert_eq!(first.seq, 3 + 2 * u64::from(id));
         assert_eq!(first.sub_id, id);
         assert_eq!(first.positions.space, 1);
     }
@@ -753,7 +786,11 @@ async fn t_conn_12_description_is_signed_and_independent_of_spaces() {
             retry_window_ms,
             challenges,
             refusals,
-            get(server.addr, "/api/bootstrap").await,
+            get(
+                server.addr,
+                &format!("{}/api/bootstrap", installed::prefix(1)),
+            )
+            .await,
         ));
         server.shutdown().await;
         assert!(matches!(

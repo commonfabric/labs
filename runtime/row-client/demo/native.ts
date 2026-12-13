@@ -11,19 +11,20 @@ import {
   RowClientHost,
   WebSocketRowTransport,
 } from "../src/mod.ts";
-import { openSession } from "./session.ts";
+import { browserFixture, openSession } from "./session.ts";
 
 const url = new URL(location.href);
 const viewer = Number(url.searchParams.get("viewer"));
+const { origin, signers } = browserFixture(viewer);
 const editors = JSON.parse(
   document.getElementById("editors")?.textContent ?? "{}",
 );
 const { frame, planHash, sub, request, sessionId, socket, viewers } =
   await openSession(
-    url.origin,
+    origin,
     viewer,
     { root: editors, index: Number(url.searchParams.get("instance")) },
-    (url) => new WebSocket(url, "cf-row-v1"),
+    signers,
   );
 const root = document.getElementById("app")!;
 registerComponents();

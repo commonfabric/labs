@@ -48,12 +48,6 @@ pub(super) struct Sink {
     bindings: Vec<Binding>,
 }
 
-impl Sink {
-    pub(super) fn has_headers(&self) -> bool {
-        !self.headers.is_empty()
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Protocol {

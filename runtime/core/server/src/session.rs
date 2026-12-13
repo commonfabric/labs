@@ -5,7 +5,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use commonfabric_core_abi::source::SourceMessage;
 use commonfabric_core_exec::label_test::Authenticate;
 use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_store::events::PrincipalId;
@@ -149,16 +148,7 @@ impl Authenticate for Session {
 }
 
 impl Session {
-    pub fn new(
-        acting: ActingSession,
-        max_messages: usize,
-        max_bytes: usize,
-        slot: OwnedSemaphorePermit,
-    ) -> (Arc<Self>, mpsc::Receiver<Outbound>) {
-        Self::authenticated(acting, acting.principal, max_messages, max_bytes, slot)
-    }
-
-    fn authenticated(
+    pub(crate) fn authenticated(
         acting: ActingSession,
         signing_key: PrincipalId,
         max_messages: usize,
@@ -205,17 +195,6 @@ impl Session {
         }
         busy.insert(id.to_vec());
         false
-    }
-
-    /// Leaves room for the outcomes of requests already sent to the worker.
-    /// Only this connection's read loop waits for outbound capacity.
-    pub fn has_reply_capacity(&self) -> bool {
-        let output = self.output.lock().expect("session output lock");
-        output.handoff.is_none()
-            && output.replies_due < output.max_messages
-            && (output.replies_due == 0 || output.max_bytes >= crate::protocol::MAX_FRAME_BYTES)
-            && output.pending.is_empty()
-            && !output.subscriptions.values().any(|s| s.needs_resync)
     }
 
     pub fn expect_reply(&self) {
@@ -369,18 +348,6 @@ impl Session {
             replies == 0,
             positions(&message),
         );
-    }
-
-    /// Source replies share the transport sequence and outbound limits with views.
-    pub fn send_source(&self, mut message: SourceMessage) {
-        match &mut message {
-            SourceMessage::SourceReply { seq: n, .. }
-            | SourceMessage::SavePatternResult { seq: n, .. } => *n = 1,
-            _ => return,
-        }
-        let mut output = self.output.lock().expect("session output lock");
-        output.replies_due = output.replies_due.saturating_sub(1);
-        self.deliver(&mut output, message.encode(), false, vec![]);
     }
 
     fn deliver(
