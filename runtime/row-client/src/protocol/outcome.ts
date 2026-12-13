@@ -118,7 +118,7 @@ function fixed(w: FrameWriter, id: string): void {
 }
 
 /** Decodes the same depth-bounded stored value as the Rust ABI. */
-function readValue(r: FrameReader, depth = 0): ResultValue {
+export function readValue(r: FrameReader, depth = 0): ResultValue {
   if (depth >= 32) throw new RangeError("Nested result exceeds depth limit");
   const child = () => readValue(r, depth + 1);
   switch (r.u8()) {

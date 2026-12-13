@@ -66,6 +66,18 @@ pub(super) struct Read<'a> {
 }
 
 impl Read<'_> {
+    fn check_existence(&self) -> HostResult<()> {
+        if !crate::describe::visible(
+            self.store,
+            self.actor.principal,
+            self.labels,
+            Id::from_bytes(self.policy.instance),
+        ) {
+            return Err("Instance unavailable".into());
+        }
+        Ok(())
+    }
+
     fn positions(&self, plan: &ExecutablePlan, demand: &Demand, view: ViewId) -> Positions {
         let pos = self.root.positions();
         let revision = |r| self.revisions.get(&key(plan, r)).copied().unwrap_or(0);
@@ -118,6 +130,7 @@ impl Read<'_> {
         worlds: &mut Worlds,
         historical: bool,
     ) -> HostResult<world::Output> {
+        self.check_existence()?;
         if demand.remote.is_empty() {
             return Ok(Default::default());
         }
@@ -138,6 +151,7 @@ impl Read<'_> {
         demand: &mut Demand,
         projection: &mut world::Projection,
     ) -> HostResult<world::Output> {
+        self.check_existence()?;
         self.evaluate_at(verified, demand, projection, false)
     }
 
@@ -218,6 +232,14 @@ impl Read<'_> {
                     &bindings,
                     &authority,
                 );
+                // The executor invokes this only for a schema-authorized skip.
+                // Keep audit counts off the reader's wire (LABEL-40).
+                let skipped = std::cell::Cell::new(0usize);
+                let audit = |_: &commonfabric_core_exec::RowKey| {
+                    skipped.set(skipped.get() + 1);
+                    Ok(())
+                };
+                evaluator.audit = Some(&audit);
                 let provider = match provider::Provider::load(
                     self, &evaluator, demand, snapshot, dictionary,
                 ) {
@@ -360,6 +382,12 @@ impl Read<'_> {
                         .ok_or(Refusal::Missing)?
                         .rows)
                 });
+                if skipped.get() != 0 && !historical {
+                    eprintln!(
+                        "Row-set read skipped {} withheld contributors",
+                        skipped.get()
+                    );
+                }
                 if walk.is_ok() {
                     let Ok(bindings) = provider.dependencies(&result) else {
                         return Ok(Err(Refusal::Refused));

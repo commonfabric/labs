@@ -67,6 +67,25 @@ impl<'a> Reader<'a> {
         self.finish()
     }
 
+    /// Accepts required tags from 1 through N once each in any order.
+    #[cfg(feature = "tooling")]
+    pub fn fields<const N: usize>(mut self) -> Result<[&'a [u8]; N]> {
+        let mut values = [None; N];
+        for _ in 0..self.count(65_536, 5)? {
+            let index = usize::from(self.byte()?).wrapping_sub(1);
+            let size = self.u32()? as usize;
+            let value = self.take(size)?;
+            if index < N && values[index].replace(value).is_some() {
+                return Err(Error::Encoding);
+            }
+        }
+        self.finish()?;
+        if values.contains(&None) {
+            return Err(Error::Encoding);
+        }
+        Ok(values.map(Option::unwrap))
+    }
+
     pub fn payload(bytes: &'a [u8]) -> Self {
         Self(bytes)
     }
@@ -75,6 +94,11 @@ impl<'a> Reader<'a> {
         let (bytes, rest) = self.0.split_at_checked(len).ok_or(Error::Encoding)?;
         self.0 = rest;
         Ok(bytes)
+    }
+
+    #[cfg(feature = "tooling")]
+    pub fn remaining(&self) -> &'a [u8] {
+        self.0
     }
 
     pub fn rest(self) -> &'a [u8] {

@@ -254,12 +254,21 @@ export function encodeMessage(message: RowMessage): Bytes {
   ) {
     throw new TypeError("Mixed space generations");
   }
+  const extensions: [number, Bytes][] = [];
   if (generation !== undefined) {
     const field = new FrameWriter("payload");
     field.u64(generation);
-    return writer.finishMessage([[2, field.finish()]]);
+    extensions.push([2, field.finish()]);
   }
-  return writer.finishMessage();
+  if (message.kind === "subscribe") {
+    if (message.once) extensions.push([3, Uint8Array.of(1)]);
+    if (message.projection !== undefined) {
+      const field = new FrameWriter("payload");
+      field.list(distinct([...message.projection]), (id) => field.u32(id));
+      extensions.push([4, field.finish()]);
+    }
+  }
+  return writer.finishMessage(extensions);
 }
 
 /** Decodes one complete envelope, skipping unsupported kinds and fields. */
@@ -282,13 +291,41 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
     message.kind === "subscribe"
   ) {
     let generation: bigint | undefined;
+    let once: boolean | undefined;
+    let projection: number[] | undefined;
     reader.endMessage((tag, value) => {
+      if (message.kind === "subscribe" && (tag === 3 || tag === 4)) {
+        const field = new FrameReader(value, "payload");
+        if (tag === 3) {
+          if (once !== undefined) throw new TypeError("Duplicate once flag");
+          once = field.bool();
+        } else {
+          if (projection !== undefined) {
+            throw new TypeError("Duplicate projection");
+          }
+          projection = distinct(field.list(() => field.u32()));
+        }
+        return field.end();
+      }
       if (tag !== 2) return;
       if (generation !== undefined || value.length !== 8) {
         throw new TypeError("Invalid generation");
       }
       generation = new FrameReader(value, "payload").u64();
     });
+    if (message.kind === "subscribe") {
+      if (generation !== undefined && !message.positions) {
+        throw new TypeError("Missing generation positions");
+      }
+      return {
+        ...message,
+        ...(generation !== undefined && message.positions
+          ? { positions: { ...message.positions, generation } }
+          : {}),
+        ...(once ? { once } : {}),
+        ...(projection ? { projection } : {}),
+      };
+    }
     if (generation !== undefined) {
       if (message.kind === "frame") {
         return {

@@ -13,6 +13,8 @@ pub mod compile;
 pub mod config;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod connectors;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod describe;
 pub mod directory;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod exec_core;
