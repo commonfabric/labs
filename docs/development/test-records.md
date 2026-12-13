@@ -381,9 +381,11 @@ Locally, the entry point that owns the run stamps the spool with the
 context at start (commit, branch, dirty flag, machine, agent label), holds
 an advisory file lock the kernel releases on any process death, and ships
 one gzipped object at the end — exactly one attempt, warning and moving on
-if it fails. An entry point that wraps one command (`run-recorded`,
-`records-local`) passes a signal asking it to stop on to that command, and
-ships the run once the command has ended. Every opted-in run also sweeps the spool root and ships any
+if it fails. A line on standard error names the repository and the store
+each run shipped went to. An entry point that wraps one command
+(`run-recorded`, `records-local`) passes a signal asking it to stop on to
+that command, and ships the run once the command has ended. Every opted-in
+run also sweeps the spool root and ships any
 spool whose owner's lock is free. Object names are deterministic, so
 shipping twice collides on create rather than writing a second copy. The CI
 area holds some second copies from before the relay dated each attempt by its

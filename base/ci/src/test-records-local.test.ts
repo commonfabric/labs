@@ -1023,8 +1023,40 @@ describe("test-records-local", () => {
         await gunzipToText(requests[0]!.body.slice(payload.start, payload.end)),
       ).toContain('"n":"proof > rises"');
       expect(await listSpools(root)).toEqual([]);
-      expect(errors).toEqual([]);
+      expect(errors).toEqual([
+        "test records: shipped a run of commonfabric/bakery to " +
+        "gs://cf-ci-metadata/bakery/test-records",
+      ]);
     });
+
+    for (
+      const [what, status] of [
+        ["the store refuses", 403],
+        ["the store already holds", 412],
+      ] as const
+    ) {
+      it(`claims to have shipped nothing for a run ${what}`, async () => {
+        const keyPath = join(root, "key.json");
+        await Deno.writeTextFile(keyPath, JSON.stringify(KEY));
+        const warned: string[] = [];
+        await main(["--", "probe"], {
+          repository: BAKERY,
+          env: (name) => {
+            if (name === "CF_TEST_RECORDS_KEY_FILE") return keyPath;
+            if (name === "CF_TEST_RECORDS_SPOOL_ROOT") return root;
+            return undefined;
+          },
+          spawn: fakeSpawn({ success: true, code: 0, signal: null }),
+          ship: {
+            mintToken: () => Promise.resolve("stub-token"),
+            fetchImpl: () => Promise.resolve(new Response("no", { status })),
+            warn: (message) => warned.push(message),
+          },
+        });
+        expect(errors).toEqual([]);
+        expect(warned).toHaveLength(1);
+      });
+    }
 
     it("names to the command the directory it was started in as the root, not the working tree's root", async () => {
       // The command's tests name their files relative to that directory, as
@@ -1113,6 +1145,7 @@ describe("test-records-local", () => {
         spawn: fakeSpawn({ success: true, code: 0, signal: null }, started),
       });
       expect(code).toBe(0);
+      expect(errors).toEqual([]);
       expect(started).toEqual([["probe", [], Deno.cwd(), {}]]);
       expect(root).not.toBe(Deno.cwd());
     });

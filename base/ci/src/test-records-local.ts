@@ -359,12 +359,12 @@ async function placedResults(
 /**
  * Ships one spool: gathers its fragments and the records its results files
  * come to, uploads one gzipped object under the key holder's own prefix in
- * the repository's store, and deletes the directory. Returns true when the
- * spool was shipped (or was already in the store) and deleted. One attempt;
- * failure leaves the spool for a later sweep. The spool root is shared by
- * every repository a person runs tests in, so a spool stamped with another
- * repository's name is left, silently, for that repository's own sweep, and
- * false returned.
+ * the repository's store, says so on standard error, and deletes the
+ * directory. Returns true when the spool was shipped (or was already in the
+ * store) and deleted. One attempt; failure leaves the spool for a later
+ * sweep. The spool root is shared by every repository a person runs tests
+ * in, so a spool stamped with another repository's name is left, silently,
+ * for that repository's own sweep, and false returned.
  */
 export async function shipSpool(
   dir: string,
@@ -408,6 +408,13 @@ export async function shipSpool(
     });
     if (result === "exists") {
       warn(`${name} was already in the store; treating it as shipped`);
+    } else {
+      // On standard error, since a program may be reading what the command
+      // a recorder wraps writes to standard output.
+      console.error(
+        `test records: shipped a run of ${repository.name} to ` +
+          `gs://${repository.store.bucket}/${repository.store.records}`,
+      );
     }
     await deleteSpool(dir);
     return true;
