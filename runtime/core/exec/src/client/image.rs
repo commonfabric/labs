@@ -474,13 +474,10 @@ fn bind_inputs(
                     let Constant::Value { value, .. } = &plan.constants[c.0 as usize] else {
                         return Err(Refusal::InvalidInput);
                     };
-                    fields.insert(
-                        column,
-                        crate::eval::constant_datum(
-                            value,
-                            &world.field_labels[&(field.relation, column)],
-                        ),
-                    );
+                    // A plan literal has public provenance. Reads add the
+                    // field floor. Storing that floor as prior data would taint
+                    // every other write in a blind overwrite's atomic batch.
+                    fields.insert(column, crate::eval::constant_datum(value, public));
                 }
             }
             world.rows.insert(

@@ -105,6 +105,17 @@ impl Trees {
     pub fn contains(&self, id: u32) -> bool {
         self.trees.contains_key(&id)
     }
+
+    /// Resolves a committed gesture against its originating child mount.
+    pub(super) fn session_world(&self, event: &Pending) -> Option<&World> {
+        self.trees
+            .get(&event.subscription)?
+            .active
+            .iter()
+            .find(|context| context.hash == event.plan && context.instance == event.instance)
+            .map(|context| &context.world)
+    }
+
     pub fn remove(&mut self, id: u32) {
         self.trees.remove(&id);
     }

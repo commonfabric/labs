@@ -268,17 +268,6 @@ pub(super) fn dependencies(
     (dependencies, causes)
 }
 
-pub(super) fn local(plan: &ExecutablePlan, entry: &Staged) -> bool {
-    let key = match &entry.change {
-        RowChange::Set(key, ..)
-        | RowChange::Create(key, ..)
-        | RowChange::Remove(key)
-        | RowChange::MoveAfter(key, _) => key,
-        _ => return false,
-    };
-    plan.relations[&key.relation].scope == Scope::PerSession
-}
-
 impl Pending {
     /// Replays at the original event time with the current authenticated clearance.
     pub(super) fn replay(
@@ -294,19 +283,33 @@ impl Pending {
         }
         let handler = self.handler?;
         let event_session = replay.session.at_event_time(self.time);
-        let run = Evaluator::new(
+        let bindings = PlanTable::new();
+        let authority = PlanTable::new();
+        let mut evaluator = Evaluator::new(
             replay.plan,
             world,
             &event_session,
             replay.identity,
-            &PlanTable::new(),
-            &PlanTable::new(),
-        )
-        .run_handler(handler, self.args.clone(), self.ordinal, labels, BUDGET);
-        let Ok(run) = run else {
+            &bindings,
+            &authority,
+        );
+        // Replay the session inputs the server received, even after another edit.
+        evaluator.session_inputs = Some(&self.session_values);
+        let Ok(mut run) =
+            evaluator.run_handler(handler, self.args.clone(), self.ordinal, labels, BUDGET)
+        else {
             failed.insert(self.id.clone());
             return None;
         };
+        for state in replay.local {
+            if state.ordinal > self.ordinal
+                && state.space == self.space
+                && state.plan == self.plan
+                && state.instance == self.instance
+            {
+                run.changes.retain(|edit| !state.replaces(edit));
+            }
+        }
         crate::runtime::apply_rows(world, &run.changes, replay.session.partition());
         Some(run)
     }

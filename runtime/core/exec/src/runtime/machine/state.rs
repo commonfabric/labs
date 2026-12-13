@@ -717,6 +717,12 @@ impl Machine<'_, '_, '_> {
             }
         }
         self.branch_on()?;
+        // A confirmed server transaction has already admitted its durable
+        // writes. Keep their dependencies above, but only the browser's
+        // session edits can leave this replay, under full local admission.
+        if self.environment.committed_session {
+            changes.retain(|entry| entry.is_session(self.plan));
+        }
         let admission = self.branch.clone();
         let overwrite = admission
             .as_ref()

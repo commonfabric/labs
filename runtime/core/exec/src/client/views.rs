@@ -974,7 +974,6 @@ pub(super) fn guarded_editor(
     field: &FieldUse,
     labels: &mut LabelDictionary,
 ) -> bool {
-    let world = evaluator.world;
     let plan = evaluator.plan();
     let mut found = false;
     for view in plan.views.values() {
@@ -1048,10 +1047,7 @@ pub(super) fn guarded_editor(
             {
                 return false;
             }
-            let Some((key, id)) = world.inputs.get(&input) else {
-                return false;
-            };
-            let Some(value) = world.rows.get(key).and_then(|r| r.fields.get(id)) else {
+            let Ok(value) = evaluator.input(input, labels) else {
                 return false;
             };
             if !plan.templates.values().any(|t| {
@@ -1059,7 +1055,7 @@ pub(super) fn guarded_editor(
                     && t.holes.values().any(|hole| {
                         hole.field.0 == copy.field
                             && plan.text_editor(hole).is_some_and(|editor| {
-                                render::bound_text(editor, evaluator, value, labels)
+                                render::bound_text(editor, evaluator, &value, labels)
                             })
                     })
             }) {
