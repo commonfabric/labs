@@ -82,7 +82,7 @@ function session(
 }
 
 /** Reads the installed declarations from a hash-checked executable. */
-function discover(first: FirstMessage, hash: string) {
+function discover(first: FirstMessage, hash: string, fallback?: Uint8Array) {
   const plans = new FrameReader(first.plans, "payload");
   const count = plans.u32();
   for (let i = 0; i < count; i++) {
@@ -91,6 +91,10 @@ function discover(first: FirstMessage, hash: string) {
     if (key === hash && sha256(bytes).toHex() === hash) {
       return decodeExecutablePlan(bytes);
     }
+  }
+  // CONN-1 / READ-12: authenticated row clients receive no plan bytes on First.
+  if (fallback && sha256(fallback).toHex() === hash) {
+    return decodeExecutablePlan(fallback);
   }
   throw new Error("Missing row executable");
 }
@@ -102,6 +106,7 @@ export async function connectRowAdapter(
   server: string,
   bound: RowObservation,
   planHash?: string,
+  planBytes?: Uint8Array,
 ) {
   const principal = key.did;
   const driver = await RowDriver.connect(url, key, server, planHash);
@@ -113,7 +118,7 @@ export async function connectRowAdapter(
     driver.unsubscribe(sub);
     const { id, space } = session(first, driver, principal, root.rootViewId);
     check(bound, bound.label({ kind: "interface", planHash: root.planHash }));
-    const plan = discover(first, root.planHash);
+    const plan = discover(first, root.planHash, planBytes);
     const verbs = new Map(
       [...plan.interface.verbs.values()].map((v) => [v.name.current, v]),
     );

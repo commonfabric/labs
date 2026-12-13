@@ -29,6 +29,7 @@ async function withServer(
     server: string,
     a: SigningKey,
     b: SigningKey,
+    planBytes: Uint8Array,
   ) => Promise<void>,
 ) {
   const dir = await Deno.makeTempDir();
@@ -41,7 +42,10 @@ async function withServer(
     expect(installed.success).toBe(true);
     const a = new SigningKey();
     const b = new SigningKey();
-    const serverDid = new SigningKey().did;
+    const seed = crypto.getRandomValues(new Uint8Array(32));
+    const serverDid = new SigningKey(seed).did;
+    const file = join(dir, "deployment.seed");
+    await Deno.writeFile(file, seed, { mode: 0o600 });
     const space = "01".repeat(32);
     await Deno.mkdir(join(dir, "public"));
     const config = join(dir, "server.json");
@@ -59,6 +63,7 @@ async function withServer(
       }),
     );
     const child = new Deno.Command(server, {
+      env: { CF_ROW_SIGNING_SEED_FILE: file },
       args: ["--compile-mode", "in-process", config],
       stderr: "piped",
     }).spawn();
@@ -77,8 +82,9 @@ async function withServer(
         },
       }),
     );
+    const planBytes = await Deno.readFile(join(dir, "root.plan"));
     try {
-      await run(await listening.promise, serverDid, a, b);
+      await run(await listening.promise, serverDid, a, b, planBytes);
     } finally {
       stopServer(child);
       await Promise.all([child.status, logs]);
@@ -90,7 +96,7 @@ async function withServer(
 
 describe("Harness row adapter", () => {
   it("isolates signed sessions and checks views and verb outcomes before disclosure", async () => {
-    await withServer(async (url, server, a, b) => {
+    await withServer(async (url, server, a, b, planBytes) => {
       let restricted = false;
       const policy: RowObservation = {
         ceiling: [],
@@ -103,12 +109,26 @@ describe("Harness row adapter", () => {
             : {};
         },
       };
-      const alice = await connectRowAdapter(url, a, server, policy);
+      const alice = await connectRowAdapter(
+        url,
+        a,
+        server,
+        policy,
+        undefined,
+        planBytes,
+      );
       try {
-        const bob = await connectRowAdapter(url, b, server, {
-          ceiling: [],
-          label: () => ({}),
-        });
+        const bob = await connectRowAdapter(
+          url,
+          b,
+          server,
+          {
+            ceiling: [],
+            label: () => ({}),
+          },
+          undefined,
+          planBytes,
+        );
         try {
           expect(alice.principal).toBe(a.did);
           expect(bob.principal).toBe(b.did);
