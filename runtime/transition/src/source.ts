@@ -6,10 +6,12 @@ import * as sqlite from "jsr:@db/sqlite@0.13.0";
 
 import { createHasher } from "@commonfabric/content-hash";
 import {
+  type FabricValue,
   isFabricPlainObject,
   taggedHashStringOf,
 } from "@commonfabric/data-model";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
+import { isPlainObject } from "@commonfabric/js-values/types";
 import { aclDocId, isACL } from "@commonfabric/memory/acl";
 import {
   isCfcLabelDocumentContent,
@@ -20,7 +22,6 @@ import {
 import {
   decodedLinkOf,
   type EntityDocument,
-  getAtPath,
   hashEntityValue,
   parseScope,
   reconstructDocument,
@@ -31,7 +32,9 @@ import {
 } from "@commonfabric/state-inspector";
 import { utf8Compare } from "@commonfabric/text/utf8";
 
+import type { Binding } from "./identity.ts";
 import { carryMaps } from "./maps.ts";
+import { topicViews } from "./topic-inventory.ts";
 import type { Options } from "./transition.ts";
 
 /** A deployment's inventory pins a pattern and the schema of its durable cell. */
@@ -54,6 +57,11 @@ export interface SourceRow {
   schemaHash?: string;
   reason?: string;
   document?: EntityDocument;
+  label?: "explicit" | "space-governed";
+  person?: string;
+  parent?: string;
+  index?: number;
+  resultId?: string;
 }
 
 /** The two independent file digests for one run. */
@@ -146,6 +154,13 @@ export async function guarded<T>(
  * SQLITE_OPEN_READONLY. Immutable mode suppresses even WAL index creation.
  */
 export function immutable(path: string): SpaceDb {
+  if (
+    Deno.realPathSync(path).split("/").some((p) =>
+      p.toLowerCase() === "cf-snapshots"
+    )
+  ) {
+    throw new Error("Open a temporary copy outside the archive");
+  }
   const db = new sqlite.Database(
     toFileUrl(path).href + "?mode=ro&immutable=1",
     {
@@ -173,19 +188,27 @@ export function immutable(path: string): SpaceDb {
   };
 }
 
-/** Only an explicit public value label with no more restrictive descendants fits. */
-function labelReason(space: SpaceDb, doc: EntityDocument, rootHash: string) {
-  if (doc.cfc === undefined) return "missing-label";
+/** An absent envelope inherits space access. An incomplete one fails closed. */
+function checkLabel(
+  space: SpaceDb,
+  doc: EntityDocument,
+  row: SourceRow,
+  rootHash?: string,
+) {
+  if (doc.cfc === undefined) {
+    row.label = "space-governed";
+    return;
+  }
   if (
-    !isReadableStoredCfcEnvelope(doc.cfc) || doc.cfc.schemaHash !== rootHash
+    !isReadableStoredCfcEnvelope(doc.cfc) || !rootHash ||
+    doc.cfc.schemaHash !== rootHash
   ) return "unmapped-label";
   const entries = storedCfcEnvelopeEntries(doc.cfc);
   if (
     !entries.some((e) =>
-      e.path.length === 0 &&
-      (e.observes === undefined || e.observes === "value")
+      !e.path.length && (e.observes === undefined || e.observes === "value")
     )
-  ) return "missing-label";
+  ) return "missing-root-label";
   for (const entry of entries) {
     let label = entry.label;
     if (isCfcLabelReference(label)) {
@@ -196,10 +219,39 @@ function labelReason(space: SpaceDb, doc: EntityDocument, rootHash: string) {
       ) return "unmapped-label";
       label = value;
     }
-    if (label.confidentiality?.length || label.integrity?.length) {
-      return "unmapped-label";
+    if (label.integrity?.length) return "unmapped-label";
+    if (label.confidentiality?.length) {
+      const [atom] = label.confidentiality;
+      if (
+        label.confidentiality.length !== 1 || entry.path.length ||
+        !isPlainObject(atom) ||
+        atom.type !== "https://commonfabric.org/cfc/atom/User" ||
+        typeof atom.subject !== "string" || !atom.subject ||
+        Object.keys(atom).length !== 2 ||
+        (row.person && row.person !== atom.subject)
+      ) return "unmapped-label";
+      row.person = atom.subject;
     }
   }
+  row.label = "explicit";
+}
+
+/** Fingerprints the exact stored value, including inline records. */
+function eligible(
+  space: SpaceDb,
+  row: SourceRow,
+  doc: EntityDocument,
+  root?: string,
+) {
+  row.document = doc;
+  const reason = checkLabel(space, doc, row, root);
+  if (reason) return reason;
+  if (isFabricPlainObject(doc.value) && Object.hasOwn(doc.value, "$UI")) {
+    return "view";
+  }
+  const result = hashEntityValue(doc.value);
+  if ("error" in result) return "incompatible";
+  row.fingerprint = result.hash;
 }
 
 /** Resolves the owner and external schema through the same snapshot. */
@@ -228,35 +280,102 @@ function classify(
   const declaration = candidates.length === 1 ? candidates[0] : undefined;
   row.kind = declaration?.kind ?? row.pattern ?? "unknown";
   const scope = parseScope(row.scope);
-  if (scope.kind !== "space") {
+  if (scope.kind === "user") row.person = scope.principal;
+  else if (scope.kind !== "space") {
     return scope.kind === "session" ? "session" : "unsupported-scope";
   }
   if (!declaration || !row.pattern || !schema || !row.schemaHash) {
-    return "unclassified";
+    return "missing-carry-map";
   }
   if (declaration.state) return declaration.state;
-  if (isFabricPlainObject(doc.value) && Object.hasOwn(doc.value, "$UI")) {
-    return "view";
+  if (!carryMaps.some((m) => m.kind === row.kind)) return "missing-carry-map";
+  if (
+    row.kind === "fabrichat" && isFabricPlainObject(doc.value) &&
+    Object.hasOwn(doc.value, "recipient")
+  ) {
+    const subject = doc.value.recipient;
+    if (
+      typeof subject !== "string" || !subject ||
+      (row.person && row.person !== subject)
+    ) return "unmapped-label";
+    row.person = subject;
   }
-  const label = labelReason(space, doc, taggedHashStringOf(schema.root));
-  if (label) return label;
-  const result = hashEntityValue(doc.value);
-  if ("error" in result) return "incompatible";
-  row.fingerprint = result.hash;
+  return eligible(space, row, doc, taggedHashStringOf(schema.root));
 }
 
-/** Observes current documents while the immutable reader is open. */
-export type Observer = (
-  row: Readonly<SourceRow>,
+/** Accepts only whole documents in the same space. */
+function local(value: FabricValue, legacy: string) {
+  const link = decodedLinkOf(value);
+  if (
+    link && !link.path?.length && (!link.space || link.space === legacy) &&
+    (!link.scope || link.scope === "space")
+  ) return link.id;
+}
+
+/** Expands only declared result schemas into arguments and ordered replies. */
+function thread(
+  space: SpaceDb,
+  legacy: string,
+  view: SourceRow,
   read: ReturnType<typeof spaceDocumentReader>,
-) => void;
+) {
+  const id = local(view.document?.argument, legacy);
+  const base = {
+    file: view.file,
+    scope: "space",
+    history: 0,
+    pattern: view.pattern,
+    schemaHash: view.schemaHash,
+    resultId: view.id,
+  };
+  const topic: SourceRow = { ...base, kind: "topics", id: id ?? view.id };
+  const rows = [topic];
+  function classifyPart(row: SourceRow, doc?: EntityDocument) {
+    if (!doc) return "missing-reference";
+    try {
+      const schema = storedSchemaOf(doc, read);
+      return eligible(
+        space,
+        row,
+        doc,
+        schema ? taggedHashStringOf(schema.root) : undefined,
+      );
+    } catch {
+      return "incompatible";
+    }
+  }
+  const doc = id ? read(id) : undefined;
+  topic.reason = classifyPart(topic, doc);
+  if (!id || !doc) return rows;
+  const value = doc.value;
+  if (!isFabricPlainObject(value) || !Array.isArray(value.comments)) {
+    topic.reason ??= "incompatible";
+    return rows;
+  }
+  for (const [index, entry] of value.comments.entries()) {
+    const linked = decodedLinkOf(entry);
+    const ref = local(entry, legacy);
+    const row: SourceRow = {
+      ...base,
+      id: ref ?? id,
+      kind: "comments",
+      parent: id,
+      index,
+    };
+    rows.push(row);
+    if (linked) row.reason = classifyPart(row, ref ? read(ref) : undefined);
+    else row.reason = classifyPart(row, { ...doc, value: entry });
+    if (topic.reason || topic.person) row.reason ??= "missing-reference";
+  }
+  return rows;
+}
 
 /** Reconstructs the default branch, keeping history separate from current values. */
 export function snapshot(
   path: string,
   sourceSpace: string,
-  catalog: readonly Declaration[],
-  observe?: Observer,
+  catalog: readonly Declaration[] = topicViews,
+  records?: { binding?: string; root?: string },
 ) {
   const space = immutable(path);
   try {
@@ -265,6 +384,42 @@ export function snapshot(
     const read = spaceDocumentReader(space);
     const aclId = aclDocId(sourceSpace);
     let acl;
+    const parts = new Map<string, SourceRow>();
+    const inline: SourceRow[] = [];
+    const bindings: Binding[] = [];
+    const profiles: { legacy: string; root: string }[] = [];
+    if (records?.binding) {
+      const value = read(records.binding)?.value;
+      if (
+        isFabricPlainObject(value) && value.legacy === sourceSpace &&
+        typeof value.signature === "string" &&
+        typeof value.publicKey === "string" &&
+        typeof value.mldsa65Did === "string" &&
+        (value.bytes === undefined || typeof value.bytes === "string")
+      ) {
+        bindings.push({
+          legacy: sourceSpace,
+          signature: value.signature,
+          publicKey: value.publicKey,
+          mldsa65Did: value.mldsa65Did,
+          bytes: value.bytes,
+        });
+      } else if (value !== undefined) {
+        bindings.push({
+          legacy: sourceSpace,
+          signature: "",
+          publicKey: "",
+          mldsa65Did: "",
+        });
+      }
+    }
+    if (records?.root) {
+      const value = read(records.root)?.value;
+      profiles.push({
+        legacy: sourceSpace,
+        root: typeof value === "string" ? value : "",
+      });
+    }
     for (const { id, scope, revisions } of visibleRevisionRows(space)) {
       const row: SourceRow = {
         file,
@@ -278,14 +433,40 @@ export function snapshot(
       } catch {
         row.reason = "incompatible";
       }
+      if (
+        row.kind === "topic-view" && row.reason === "view" && scope === "space"
+      ) {
+        for (const part of thread(space, sourceSpace, row, read)) {
+          if (
+            part.id === part.parent ||
+            part.reason === "missing-reference" && !part.document
+          ) inline.push(part);
+          else if (parts.has(part.id)) {
+            parts.get(part.id)!.reason = "ambiguous-reference";
+          } else parts.set(part.id, part);
+        }
+      }
       if (id === aclId && scope === "space") acl = row.document?.value;
-      observe?.(row, read);
       // Excluded views and histories can occupy gigabytes. Only eligible
       // values participate in projection and field comparison.
       if (row.reason) delete row.document;
       rows.push(row);
     }
-    return { rows, acl: isACL(acl) ? acl : undefined };
+    for (const [i, row] of rows.entries()) {
+      if (row.scope !== "space") continue;
+      const part = parts.get(row.id);
+      if (part) {
+        // A link cannot opt an independently classified cell into a different map.
+        if (row.reason !== "missing-carry-map") {
+          row.reason ??= "ambiguous-reference";
+          continue;
+        }
+        part.history = row.history;
+        rows[i] = part;
+      }
+    }
+    for (const row of inline) rows.push(row);
+    return { rows, acl: isACL(acl) ? acl : undefined, bindings, profiles };
   } finally {
     space.close();
   }
@@ -295,35 +476,37 @@ export function snapshot(
 export function readCopies(
   options: Options,
   paths: string[],
-  observe?: Observer,
 ) {
   const copies = new Map<string, ReturnType<typeof snapshot>>();
   const principals = new Set<string>();
+  const seen = new Set<string>();
   for (const path of paths) {
     const file = basename(path);
     const config = options.spaces[file];
-    if (
-      !Object.hasOwn(options.spaces, file) || !config.legacy ||
-      !/^[0-9a-f]{64}$/.test(config.space)
-    ) throw new Error("Missing or invalid space inventory for " + file);
-    const copy = snapshot(path, config.legacy, config.catalog, (row, read) => {
-      observe?.(row, read);
-      const scope = parseScope(row.scope);
-      if (scope.kind === "user" && scope.principal) {
-        principals.add(scope.principal);
-      }
-      const map = (options.maps ?? carryMaps).find((m) => m.kind === row.kind);
-      for (const field of Object.values(map?.fields ?? {})) {
-        if (field.type !== "principal") continue;
-        const id = getAtPath(row.document?.value, field.path);
-        if (typeof id === "string") principals.add(id);
-      }
-    });
+    if (!Object.hasOwn(options.spaces, file) || !config.legacy) {
+      throw new Error("Missing space inventory");
+    }
+    if (seen.has(config.legacy)) throw new Error("Duplicate source space");
+    seen.add(config.legacy);
+    const copy = snapshot(
+      path,
+      config.legacy,
+      config.catalog,
+      config.home,
+    );
+    for (const row of copy.rows) {
+      if (row.person) principals.add(row.person);
+    }
     copies.set(file, copy);
     for (const id of Object.keys(copy.acl ?? {})) principals.add(id);
   }
   if (Object.keys(options.spaces).length !== copies.size) {
     throw new Error("Incomplete source inventory");
   }
-  return { copies, principals };
+  return {
+    copies,
+    principals,
+    bindings: [...copies.values()].flatMap((c) => c.bindings),
+    profiles: [...copies.values()].flatMap((c) => c.profiles),
+  };
 }

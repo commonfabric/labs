@@ -1,4 +1,4 @@
-/** Runs a frozen transition inventory against an isolated row deployment. */
+/** Runs the offline transition against a new local signed directory. */
 
 import { parseArgs } from "@std/cli/parse-args";
 
@@ -11,49 +11,52 @@ import {
   runTransition,
   TransitionFailure,
 } from "./mod.ts";
+import type { Review } from "./src/transition.ts";
 
-/** Reads seeds locally and emits a single report on standard output. */
+/** Displays all exact subjects and roles, including temporary verification roles. */
+export function confirmMembers(review: readonly Review[]) {
+  console.error(JSON.stringify(review, null, 2));
+  console.error(
+    "Grant these roles and revoke all temporary roles after checking? Type yes to confirm.",
+  );
+  if (!Deno.stdin.isTerminal()) return false;
+  const input = new Uint8Array(16);
+  const n = Deno.stdin.readSync(input);
+  return !!n && new TextDecoder().decode(input.subarray(0, n)).trim() === "yes";
+}
+
+/** Reads only the transition principal's signing seed. */
 export async function runCli(args: string[]) {
   const flags = parseArgs(args, {
-    string: ["source", "target", "carry", "config", "identity", "viewer"],
-    collect: ["viewer"],
-    boolean: ["rehearsal", "verify", "json"],
-    unknown: (arg) => {
-      throw new Error("Unknown argument " + arg);
+    string: ["source", "target", "carry", "config", "identity"],
+    boolean: ["rehearsal", "json"],
+    unknown: () => {
+      throw new Error("Unexpected transition option");
     },
   });
   const { source, target, carry, config } = flags;
-  if (
-    !source || !target || !carry || !config ||
-    (flags.verify && !flags.viewer?.length)
-  ) {
+  if (!source || !target || !carry || !config) {
     throw new Error(
-      "Expected --source DB_OR_DIR --target URL --carry KINDS --config INVENTORY [--identity SEED] [--verify --viewer SEED ...] [--rehearsal] [--json]",
+      "Expected --source COPIES --target NEW_DIRECTORY --carry KINDS --config INVENTORY [--identity SEED] [--rehearsal] [--json]",
     );
   }
-  const inventory: Inventory = JSON.parse(await Deno.readTextFile(config));
+  const { spaces, authority, controls }: Inventory = JSON.parse(
+    await Deno.readTextFile(config),
+  );
   const report = await runTransition({
-    server: inventory.server,
-    createdAtMs: inventory.createdAtMs,
-    spaces: inventory.spaces,
-    addresses: inventory.addresses,
-    bindings: inventory.bindings,
-    profiles: inventory.profiles,
-    controls: inventory.controls,
     source,
-    url: target,
-    carry: carry.split(","),
+    target,
+    spaces,
+    authority,
+    controls,
     key: await readKey(flags.identity),
+    carry: carry.split(","),
     rehearsal: flags.rehearsal,
-    viewers: flags.verify
-      ? await Promise.all(flags.viewer.map((file) => readKey(file)))
-      : undefined,
+    confirm: confirmMembers,
   });
-  const failed = report.viewers.some((v) => v.differences.length) ||
-    report.items.some((i) => i.reason === "unresolved-commit");
   return {
     output: flags.json ? JSON.stringify(report) : formatReport(report),
-    status: failed ? 1 : 0,
+    status: report.viewers.some((v) => v.differences.length) ? 1 : 0,
   };
 }
 
@@ -63,19 +66,13 @@ if (import.meta.main) {
     console.log(output);
     Deno.exitCode = status;
   } catch (error) {
-    const message = describeFailure(error);
-    const integrity = error instanceof TransitionFailure
-      ? error.integrity
-      : undefined;
     console.error(
-      Deno.args.includes("--json")
-        ? JSON.stringify({ error: message, integrity })
-        : [
-          message,
-          ...(integrity ?? []).map((i) =>
-            JSON.stringify(i.file) + " SHA-256 " + i.before + " → " + i.after
-          ),
-        ].join("\n"),
+      JSON.stringify({
+        error: describeFailure(error),
+        integrity: error instanceof TransitionFailure
+          ? error.integrity
+          : undefined,
+      }),
     );
     Deno.exitCode = 1;
   }

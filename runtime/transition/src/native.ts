@@ -1,6 +1,9 @@
-/** Local native Topics deployment with field projections for parity checks. */
+/** Builds ordinary pattern bundles and runs a local signed directory. */
 
 import { fromFileUrl, join } from "@std/path";
+
+import { SigningKey } from "../../row-client/src/identity/mod.ts";
+import type { Pattern } from "./directory.ts";
 
 const root = fromFileUrl(new URL("../../../", import.meta.url));
 
@@ -24,40 +27,26 @@ export async function buildServer(dir: string, release = false) {
     ],
   }).output();
   if (!result.success) throw new Error(new TextDecoder().decode(result.stderr));
-  const compiled = await new Deno.Command(
-    join(target, profile, "commonfabric-compiler"),
-    {
-      cwd: dir,
-      args: [
-        "--compile",
-        join(root, "patterns-row/apps/topics/ui.tsx"),
-        "--out-dir",
-        "app",
-        "--init-lock",
-        "app.lock",
-      ],
-    },
-  ).output();
-  if (!compiled.success) {
-    throw new Error(new TextDecoder().decode(compiled.stderr));
-  }
-  const lock = JSON.parse(Deno.readTextFileSync(join(dir, "app.lock")));
-  const inputs: number[][] = [];
-  for (const scope of ["PerSpace", "PerUser", "PerSession"]) {
-    const relation = lock.relations.active["entry#Topics/" + scope];
-    const fields: Record<string, number> = lock.fields[relation].active;
-    for (const [name, field] of Object.entries(fields)) {
-      for (const prefix of ["state", "input"]) {
-        const id = lock.exports.active[prefix + ":entry#Topics." + name];
-        if (id !== undefined) inputs.push([id, relation, field]);
-      }
+  const patterns: Record<string, Pattern> = Object.create(null);
+  for (
+    const name of ["topics", "lunch-poll", "fabrichat", "notes", "directory"]
+  ) {
+    const source = join(root, "runtime/transition/patterns", name + ".ts");
+    const out = join(dir, name);
+    const lock = out + ".lock";
+    const compiled = await new Deno.Command(
+      join(target, profile, "commonfabric-compiler"),
+      {
+        cwd: dir,
+        args: ["--compile", source, "--out-dir", out, "--init-lock", lock],
+      },
+    ).output();
+    if (!compiled.success) {
+      throw new Error(new TextDecoder().decode(compiled.stderr));
     }
+    patterns[name] = { source, lock, plan: join(out, "root.plan") };
   }
-  return {
-    binary: join(target, profile, "commonfabric-row-server"),
-    plan: join(dir, "app/root.plan"),
-    inputs,
-  };
+  return { binary: join(target, profile, "commonfabric-row-server"), patterns };
 }
 
 /** A failed startup may have already terminated the child. */
@@ -93,7 +82,9 @@ export async function serveNative<T>(
         if (address) ready.resolve("http://" + address[1]);
       },
       close() {
-        ready.reject(new Error("Native server exited before listening"));
+        ready.reject(
+          new Error("Native server exited before listening " + log),
+        );
       },
     }),
   );
@@ -104,4 +95,44 @@ export async function serveNative<T>(
     stop(child);
     await Promise.all([child.status, output]);
   }
+}
+
+/** Launches an empty directory whose signers are fixed before it listens. */
+export async function serveDirectory<T>(
+  dir: string,
+  binary: string,
+  creator: string,
+  signers: string[],
+  limit: number,
+  run: (server: { url: string; server: string }) => Promise<T>,
+) {
+  Deno.mkdirSync(dir, { mode: 0o700 });
+  const seed = crypto.getRandomValues(new Uint8Array(32));
+  const server = new SigningKey(seed).did;
+  const privateFile = join(dir, "server.seed");
+  Deno.writeFileSync(privateFile, seed, { mode: 0o600 });
+  const config = join(dir, "server.json");
+  const assets = join(dir, "public");
+  Deno.mkdirSync(assets);
+  Deno.writeTextFileSync(
+    join(dir, "creation.json"),
+    JSON.stringify({ creators: { [creator]: limit }, plans: [] }),
+  );
+  Deno.writeTextFileSync(
+    config,
+    JSON.stringify({
+      listen: "127.0.0.1:0",
+      server,
+      principals: [creator, ...signers],
+      static_dir: assets,
+      spaces: [],
+      plans_dir: dir,
+    }),
+  );
+  return await serveNative(
+    binary,
+    config,
+    privateFile,
+    (url) => run({ url, server }),
+  );
 }

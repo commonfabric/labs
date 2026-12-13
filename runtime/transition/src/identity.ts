@@ -28,7 +28,7 @@ export interface Binding {
   bytes?: string;
 }
 
-/** Root delegations and bindings come from the operator's trusted inventory. */
+/** Current root delegations and bindings read from frozen Home documents. */
 export interface Records {
   bindings?: readonly Binding[];
   profiles?: readonly { legacy: string; root: string }[];

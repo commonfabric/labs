@@ -1,195 +1,179 @@
-# Offline transition client
+# Offline row transition
 
-Use this client for the
-[deployment transition](../../docs/specs/compiled-row-runtime/13-lifecycle-and-migration.md#the-transition).
-It calls ordinary verbs on an isolated compiled-row server. The operator
-provisions the target spaces, memberships, installations and transition
-principal before running it. The client does not create spaces or issue grants.
+The tool reads frozen memory v2 copies and builds a new, stopped, signed row
+directory. It requires Deno, Cargo, the locked Rust workspace and a private
+working directory. Use an absolute `CARGO_TARGET_DIR` outside the checkpoint
+tree to reuse builds.
 
-## Measure one Topics snapshot locally
+## Cutover procedure
 
-Run from the repository root with the Rust toolchain for `runtime/core`. The
-target directory is an existing scratch parent outside the archive tree. The
-runner creates and removes a private child containing the copy, local signing
-seeds and databases. It builds the locked release compiler and server, uses
-loopback, and emits aggregate JSON. See the
-[rehearsal report](REHEARSAL-REPORT.md) for interpretation.
-
-```sh
-deno run --config deno.jsonc -A --frozen runtime/transition/rehearsal.ts \
-  --snapshot /copies/space.sqlite.gz --target-dir /tmp --full --json
-```
-
-Use a plain checkpointed `.sqlite` or a gzip archive. Full is the default.
-Replace `--full` with `--limit 50` to bound writes to the first 50 eligible
-topics and their comments. Both modes scan all scoped heads. Omit `--json` for
-indentation. The runner checks the input digest and sidecars on exit, including
-on failure.
-
-The built-in catalog identifies four legacy Topic result layouts. The `scan`
-section counts the durable arguments and comments reached through those views.
-They have no approved label mapping. The `actual` section counts ordinary
-per-document writes. `actual.dispositions` records the outcome for topics and
-comments separately. When neither kind carries rows, `actual.compared` is false.
-Use `--require-actual-carry` for a release gate. It exits 1 unless both topics
-and comments each carry at least one actual row. If the inventory legitimately
-omits one kind, add `--allow-empty-kind comments` or `--allow-empty-kind topics`
-once. The report records the exception in `strict.allowedEmpty` and lists every
-required kind with no carried rows in `strict.missing`. Comparison differences
-still fail the run. Synthetic rows never count toward the gate.
-
-An optional separate `synthetic` measurement uses generated public records with
-matching text lengths, whitespace classes and thread sizes. It uses fresh
-identities and its own database. Its results cannot establish source parity.
-
-For eligible per-document layouts, pass `--inventory /private/space.json`.
-Supply `legacy` and `catalog` from one space in the inventory below, the
-verified `bindings` array, and `owner` and `member` paths to their row seed
-files. These replace the built-in catalog and viewer defaults. The runner
-generates an outsider and a separate writer. Check the ACL and bindings before
-interpreting roles. Source comparison differences cause a nonzero exit.
-
-## Rehearse on copies
-
-1. Prepare checkpointed memory v2 copies of every space at one synced position.
-   Pass a single database or a flat directory of `.sqlite`, `.sqlite3` and `.db`
-   files. The reader uses immutable read-only SQLite and refuses copies with
-   WAL, shared memory or rollback journal files. It checks each whole file's
-   SHA-256 before and after the run, including on failure.
-2. Prepare the trusted inventory below. Keep seeds, profile controls, the report
-   and the target server's database outside the source directory. Give the
-   writer permission to call the selected verbs. Use distinct viewer identities
-   to check access, including at least one reader and one outsider.
-3. Run from the repository root. **Rehearsal writes to the selected target.**
-   Use a fresh, disposable deployment for each new rehearsal.
+1. Stop admission, drain and sync the old runtime. Copy each checkpointed
+   database into a private directory. Include the deciding Home records for
+   every person or profile to carry. Keep the original databases untouched.
+2. Prepare the inventory below. Keep the transition principal's ML-DSA-65 seed
+   separate from the source. Only that principal's seed is an input.
+3. Run from the repository root with a fresh target path. Redirect the report to
+   a private file. It includes identifiers, public control statements and field
+   values for any differences.
 
 ```sh
+umask 077
 deno run -A --frozen runtime/transition/cli.ts \
-  --source /copies --target https://rehearsal.example.org \
-  --config /private/inventory.json --identity /private/writer.seed \
-  --carry topics,comments --rehearsal --verify \
-  --viewer /private/owner.seed --viewer /private/member.seed \
-  --viewer /private/outsider.seed --json
+  --source "$copies" --config "$inventory" --target "$new_directory" \
+  --identity "$transition_seed" --carry topics,comments,lunch-poll,fabrichat \
+  --json > "$report"
 ```
 
-Use an HTTPS origin without a trailing slash, or HTTP on loopback. Seed files
-contain 32 raw bytes or 64 hexadecimal digits. The writer defaults to
-`CF_ROW_IDENTITY`. Omit `--json` for a readable summary. Protect both formats as
-they can contain source data, identifiers and differences. The JSON report also
-includes verified profile controls, event IDs and creation receipts.
+4. Inspect the proposed member lists on the terminal, including the temporary
+   roles and directory readers. Enter `yes` to approve. Cancellation or closed
+   input stops the run before any grant. Discard an incomplete deployment. A
+   retry requires a new target.
+5. Review the report and decide whether to open the result. Exit status 1
+   indicates failure or a comparison difference. A successful process may still
+   report omissions. Keep the old deployment stopped if the new one opens.
+   Otherwise discard the new deployment and resume the old one.
 
-Inspect per-kind omissions, refusals, identity decisions and viewer differences.
-A successful exit permits reported omissions. A verification discrepancy,
-unresolved committed creation, source integrity failure or operational error
-exits nonzero. To resume after interruption, use exactly the same inventory,
-copies, seeds, controls and target while the server still accepts the event
-time. Stable event IDs let the server return the original receipts. On a `busy`
-response the client waits for the server's requested interval and resubmits the
-same event once. A second `busy` counts as a refusal.
+The tool starts an empty `commonfabric-row-server` on loopback. Only the
+transition and generated verification keys are on the initial sign-in list. The
+server receives signed genesis requests, pattern saves, instantiations,
+application calls and membership changes over CRAB. Each grant and revoke has
+its own server nonce and signed terminal evidence. The tool revokes each
+temporary member after checking and leaves each carried space. A wildcard role
+still applies to anyone eligible to sign in.
 
-For cutover, stop admission across the deployment, drain admitted events, sync
-and take new copies. Run again without `--rehearsal` against a fresh, closed
-target. The owner reviews the report before opening it. If rejected, discard the
-target and resume the original runtime. Once opened, keep the old databases
-unwritten for the agreed archive period and repair issues on the new deployment.
+The server stops before the final integrity check. The tool then writes
+`open.json` for a separate, owner-controlled start. It lists the transition key
+and the carried directory readers, excluding temporary keys. Keep the server
+seed, directory data and client plans together. The operator supplies routing
+for the inventory's authority and determines sign-in policy for additional users
+of wildcard spaces. The tool never opens the deployment for users. Keep the
+transition key while the directory exists.
 
 ## Inventory
 
-Replace the placeholders and set `createdAtMs` to the run's start time in Unix
-milliseconds. Pin the server's ML-DSA-65 DID. Each key in `spaces` is a source
-basename. Use the old space DID for its ACL and the target space and instance
-identifiers in lowercase hex. The plan file must match the installed executable.
+The keys under `spaces` are exact input filenames. The following illustrates the
+shape with placeholders for source identifiers and document coordinates.
 
 ```json
 {
-  "server": "<server DID>",
-  "createdAtMs": 0,
+  "authority": "rows.example.org",
+  "controls": "/private/controls",
   "spaces": {
-    "board.sqlite": {
-      "legacy": "<source space DID>",
-      "space": "<64 hex digits>",
+    "board.sqlite": { "legacy": "<old board DID>" },
+    "person.sqlite": {
+      "legacy": "<Ed25519 person DID>",
+      "home": { "binding": "<current binding document ID>" }
+    },
+    "profile.sqlite": {
+      "legacy": "<Ed25519 profile DID>",
+      "home": { "root": "<current root document ID>" }
+    },
+    "poll.sqlite": {
+      "legacy": "<old poll DID>",
       "catalog": [
         {
-          "pattern": "<board identity>",
-          "schemaHash": "<topic hash>",
-          "kind": "topics"
-        },
-        {
-          "pattern": "<board identity>",
-          "schemaHash": "<comment hash>",
-          "kind": "comments"
+          "pattern": "<patternIdentity.identity>",
+          "schemaHash": "<canonical stored schema hash>",
+          "kind": "lunch-poll"
         }
-      ],
-      "installations": {
-        "topics": { "plan": "/plans/root.plan", "instance": "<instance ID>" },
-        "comments": {
-          "plan": "/plans/root.plan",
-          "instance": "<same instance ID>"
-        }
-      }
+      ]
     }
-  },
-  "bindings": [
-    {
-      "legacy": "<Ed25519 DID>",
-      "publicKey": "<1952-byte ML-DSA-65 public key in hex>",
-      "mldsa65Did": "<bound DID>",
-      "signature": "<64-byte Ed25519 signature in hex>"
-    }
-  ]
+  }
 }
 ```
 
-- Match `patternIdentity.identity` on the document or its local result owner and
-  `taggedHashStringOf` of the schema resolved by the state inspector. Each pair
-  must be unique. Mark excluded kinds of state with `"state": "derived"`,
-  `"view"`, `"pending"` or `"effect"` in the catalog. Only current space-scoped
-  values with an explicit public root label, matching root schema hash and no
-  restrictive label entries qualify.
-- Export bindings from the deciding Home service's frozen pre-cutover records.
-  The client checks each signed statement and derives the DID from the public
-  key. Optional `bytes` gives the exact statement in hex. The signature alone
-  cannot establish when the service accepted the binding. For profiles, supply
-  `profiles` as an array of objects with `legacy` and `root` (signed Home root
-  delegation bytes in hex). Set `controls` to an existing private directory.
-  Keep the signed public control files for retries. The profile signing keys are
+The deciding service must identify its current record coordinates. This checkout
+has no production Home binding registry to discover them. The reader uses the
+current space-scoped document at each supplied coordinate, including patches. A
+signed historical revision cannot substitute for a missing or invalid current
+value. Trust the checkpoint and its coordinates only after checking their
+provenance. Choosing a different document can select a different decision.
+
+- A binding document's value has `legacy`, `publicKey` (hex), `mldsa65Did`,
+  `signature` (hex) and optionally `bytes` (hex). Verification checks the
+  earlier signature, key digest and principal. Inventory-level binding arrays
+  cannot supply identities.
+- A profile root value is the hex-encoded full, unexpired Ed25519 memory
+  delegation to its person. The tool verifies it and makes a fresh profile with
+  an IDENT-11 control to the carried person. An existing private `controls`
+  directory retains only public statements for retry. The profile signing key is
   discarded.
-- The optional `addresses` object maps old space IDs to new root addresses. An
-  installation may give a different output name in `view` and a creation site in
-  `site` to select one minted row when a verb creates several.
+- The report includes `principalMap`, identity failures, omitted member entries
+  and item coordinates. Homes, spaces without a valid ACL and spaces without a
+  carried owner are skipped. The transition owns a separate directory. Its
+  server-side view compares the authenticated viewer with the typed recipient of
+  each address.
 
-## Carry contracts
+## Carry maps and checks
 
-Each row below describes one source document. The view must preserve row IDs.
-The columns are listed in permanent field order. The authenticated writer is the
-issuer. Historical names are text and no timestamp is synthesized.
+An omitted catalog selects the [Topics result pairs](src/topic-inventory.ts). An
+explicit catalog replaces that list. A declaration matches both the source
+pattern identity and the canonical stored schema hash. Direct durable cells use
+the kind names below. Results with kind `topic-view` and state `view` select
+their local argument and its ordered comment list. The result itself stays
+behind. The reader follows only declared whole-document links, also accepts
+inline replies, and uses creation receipts for parent references.
 
-| Kind       | Source fields               | Verb        | View and columns                                           |
-| ---------- | --------------------------- | ----------- | ---------------------------------------------------------- |
-| topics     | createdBy.name, body, title | file        | topics (author, body, continuation, issuer, number, title) |
-| comments   | author.name, body, topic    | comment     | comments (author, continuation, issuer, text, topic)       |
-| lunch-poll | title                       | addOption   | options (title)                                            |
-| fabrichat  | name, text                  | submit      | messages (name, text)                                      |
-| home       | role, spaceId, title        | recordSpace | spaces (role, rootAddress, spaceId, title)                 |
+| Kind                 | Source fields                                                 | Verb and projection |
+| -------------------- | ------------------------------------------------------------- | ------------------- |
+| topics               | title, body, createdBy.name or createdByName                  | file, topics        |
+| comments             | body, author.name or authorName, parent from list or topic    | comment, comments   |
+| lunch-poll           | title of a durable option                                     | addOption, options  |
+| fabrichat            | name and text of a message                                    | submit, messages    |
+| fabrichat (personal) | name, text and recipient from scope, label or recipient field | deliver, notes      |
 
-Comments require a carried topic in the same installation and a declared local
-reference or source ID. Retracted comments are omitted. For both topics and
-comments, verification appends every continuation string to the initial text in
-order before comparing the body. Home resolves the space ID and address through
-`addresses`. Text resembling a link stays text.
+The [bundled row patterns](patterns/) implement these ordinary write and read
+interfaces. They are standalone applications with limited fields. They do not
+install the full UI bundles under `patterns-row/`, migrate poll votes or
+reconstruct chat attachments. Topic text uses continuation fields to preserve
+long bodies. The event issuer is always the transition principal. A recorded
+author name is data.
 
-Check the installed interface before choosing a kind. Some fidelity entries
-expose only UI or counts, or keep a handler private. A missing verb is a skip. A
-missing projection for a carried kind or a truncated delivery (one window of up
-to 65,536 rows) fails verification. Viewer checks reopen the source, resolve ACL
-access through verified identities and read live views on separate signed
-sessions. Each visible field and checked issuer counts as one match. Each
-correctly hidden entity counts as one visibility match.
+Q24 assigns an absent envelope to space access with bottom confidentiality and
+integrity. Explicit public labels and supported personal messages are counted
+separately from that default. For personal messages a single root User subject
+and any user scope or recipient must agree. The destination uses a typed
+ML-DSA-65 recipient and a server-side viewer filter. It does not recreate a
+native CFC envelope. Unknown restrictions, explicit integrity, incomplete
+envelopes and unsupported personal destinations stay behind. The report
+separates `missingCarryMap`, `unmappedLabels`, `explicit` and `spaceGoverned`
+per kind, with reasons for history and other exclusions.
 
-[mod.ts](mod.ts) exposes `runTransition`, custom `CarryMap` definitions,
-`formatReport` and `verifyTransition(options, report)` for a fresh check without
-replaying writes. Run
-`deno test -A --frozen runtime/transition/test/transition.test.ts` from the
-root. The suite builds the locked native compiler and server and exercises
-SQLite fixtures against the
-[shipped Topics entry](../../patterns-row/apps/topics/ui.tsx).
+Verification is mandatory. Independent sessions use one generated key per
+represented role and an additional outsider. The verifier rereads the
+checkpoint, checks visibility against its ACL, and compares projected fields,
+issuers and minted references across all pages. Named-person rows appear in
+`unchecked` because a role alone cannot read them.
+
+### Large boards
+
+The evaluator limits an unwindowed result to 4,096 rows before the server
+applies a subscription cursor. The tool instantiates the saved Topics pattern
+again in the same space when a whole thread would take either view past that
+limit. Each instance has its own numbering and directory address. Replies beyond
+the limit in a single discussion are reported as `view-capacity`. Each viewer
+check covers every instance.
+
+## Offline Topics rehearsal
+
+```sh
+deno run -A --frozen runtime/transition/rehearsal.ts \
+  --snapshot "$copy" --target-dir "$scratch" --full --require-actual-carry --json
+```
+
+Use a copy named after its space DID with extension `.sqlite` or `.sqlite.gz`.
+The scratch parent must already exist outside the archive. Use `--limit N`
+instead of `--full` for a bounded selection. Strict mode requires at least one
+committed entity of each kind unless one is explicitly exempted with
+`--allow-empty-kind`.
+
+The rehearsal hashes the input and opens only a private immutable copy. It scans
+the full board, requires an ACL with an owner and copies current documents,
+schemas and label references into a disposable board. A generated owner and
+reader have signed bindings in separate test Homes. This measures real data
+carry and view parity with test membership. It establishes no authority for the
+archived members. The runner removes scratch databases and the target on exit.
+See the [measured results](REHEARSAL-REPORT.md).
+
+Run `deno test -A --frozen runtime/transition/` from the repository root for the
+signed directory and inspector tests.
