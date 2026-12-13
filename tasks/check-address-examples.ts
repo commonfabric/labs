@@ -120,6 +120,30 @@ export const EXEMPTIONS: readonly Exemption[] = [
     reason: "a pattern import with a toolshed host and a named space",
   },
   {
+    file: "docs/specs/compiled-row-runtime/18-addresses.md",
+    example: "cf://bakery.example/did:peer:3zQmBakerySpace",
+    reason:
+      "shortened illustrative ML-DSA-65 space identifier noted as abbreviated for the page",
+  },
+  {
+    file: "docs/specs/compiled-row-runtime/18-addresses.md",
+    example: "cf://bakery.example/did:peer:3zQmBakerySpace/orders",
+    reason:
+      "shortened illustrative ML-DSA-65 space identifier noted as abbreviated for the page",
+  },
+  {
+    file: "docs/specs/compiled-row-runtime/18-addresses.md",
+    example: "cf://bakery.example/did:peer:3zQmBakerySpace/orders/add",
+    reason:
+      "shortened illustrative ML-DSA-65 space identifier noted as abbreviated for the page",
+  },
+  {
+    file: "docs/specs/compiled-row-runtime/18-addresses.md",
+    example: "cf://bakery.example/did:peer:3zQmBakerySpace/~space/members",
+    reason:
+      "shortened illustrative ML-DSA-65 space identifier noted as abbreviated for the page",
+  },
+  {
     file: "docs/specs/pattern-imports/implementation-plan.md",
     example: "cf://<host>/<space>/<ref>",
     reason: "the host-qualified pattern import grammar",
