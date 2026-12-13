@@ -1,5 +1,8 @@
-//! Native peer routing. A source owns the SQLite writer for its entire
-//! lifetime. Consumers submit viewer-signed stages through a private socket.
+//! Multiplexes authenticated stages and independent leased projections over pinned routes.
+
+mod live;
+mod scheduler;
+pub(crate) use scheduler::Scheduler;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -79,13 +82,17 @@ struct Source {
     parameters: Vec<ParameterId>,
     scope: Scope,
     leases: BTreeMap<Key, (u64, Query)>,
+    trust_sessions: bool,
 }
 
 impl Source {
     fn open(config: PeerExport, public: &Path) -> HostResult<Self> {
         let id = space_digest(&config.space_id).ok_or("Invalid peer space")?;
         let hash = PlanHash(decode_hex(&config.plan_hash).ok_or("Invalid peer plan")?);
-        let store = Store::open(private(&config.sqlite_path, public)?)?;
+        let store = Store::open(private(
+            config.sqlite_path.as_deref().ok_or("Missing source path")?,
+            public,
+        )?)?;
         let bytes = store
             .reader()?
             .read(|s| s.plan_bytes(hash))?
@@ -114,14 +121,21 @@ impl Source {
                 grant: decode_hex(&config.grant).ok_or("Invalid export grant")?,
             },
             leases: BTreeMap::new(),
+            trust_sessions: config.trust_sessions,
         })
     }
 
     // The installed interface fixes column identities, types and index order.
     // A signed request may narrow the projection within that interface.
-    fn shape(&self, plan: &ExecutablePlan, q: &Query) -> Outcome<Shape> {
-        let output = plan.interface.outputs.get(&self.view).ok_or(Refusal)?;
-        let view = &plan.views[&self.view];
+    fn shape(
+        view_id: ViewId,
+        index: SearchIndexId,
+        parameters: &[ParameterId],
+        plan: &ExecutablePlan,
+        q: &Query,
+    ) -> Outcome<Shape> {
+        let output = plan.interface.outputs.get(&view_id).ok_or(Refusal)?;
+        let view = &plan.views[&view_id];
         let query = &plan.queries[&view.query];
         let relation = match view.kept {
             Some(id) => id,
@@ -158,11 +172,10 @@ impl Source {
                 },
             );
         }
-        let Some(IndexDef::Ordered { keys }) = plan.relations[&relation].indexes.get(&self.index)
-        else {
+        let Some(IndexDef::Ordered { keys }) = plan.relations[&relation].indexes.get(&index) else {
             return Err(Refusal);
         };
-        for (&arg, key) in self.parameters.iter().zip(keys) {
+        for (&arg, key) in parameters.iter().zip(keys) {
             let OrderColumn::Field { field } = key.column else {
                 return Err(Refusal);
             };
@@ -179,6 +192,9 @@ impl Source {
         gap: Option<&commonfabric_core_exec::mirror::RepairRequest>,
         subscribe: bool,
     ) -> Outcome<Reply> {
+        if q.attested && !self.trust_sessions {
+            return Err(Refusal);
+        }
         if q.stage.export_view != self.view {
             return Err(Unavailable(Missing::Binding));
         }
@@ -192,7 +208,13 @@ impl Source {
                 index: self.index,
                 parameters: self.parameters.clone(),
             },
-            &self.shape(verified.executable(), q)?,
+            &Self::shape(
+                self.view,
+                self.index,
+                &self.parameters,
+                verified.executable(),
+                q,
+            )?,
         )?;
         let policy = LeasePolicy {
             id,
@@ -405,11 +427,11 @@ impl std::ops::Deref for Connection {
 #[derive(Default)]
 struct Delivery {
     epoch: u64,
-    active: Option<Subscription>,
+    active: BTreeMap<Key, Subscription>,
 }
 
 struct Subscription {
-    digest: Key,
+    wake: Option<Arc<tokio::sync::Notify>>,
     projection: Key,
     mirror: RemoteMirror,
     dependency: FenceDependency,
@@ -429,6 +451,10 @@ pub struct PeerPool {
     key: Arc<SigningKey>,
     routes: BTreeMap<MlDsa65Did, Route>,
     sources: BTreeMap<Key, Mutex<Option<Source>>>,
+    live: BTreeMap<Key, live::ExportSource>,
+    inputs: scheduler::Inputs,
+    http: std::sync::OnceLock<std::sync::Weak<crate::http::HttpState>>,
+    workers: Arc<Semaphore>,
     homes: Arc<Homes>,
     sessions: Sessions,
     stop: CancellationToken,
@@ -438,6 +464,18 @@ pub struct PeerPool {
 }
 
 impl PeerPool {
+    pub(crate) fn attach(&self, state: std::sync::Weak<crate::http::HttpState>) {
+        let _ = self.http.set(state);
+    }
+
+    fn state(&self) -> Outcome<Arc<crate::http::HttpState>> {
+        self.http
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .filter(|s| !s.stopping.is_cancelled())
+            .ok_or(Unavailable(Missing::Unreachable))
+    }
+
     fn route(&self, remote: &MlDsa65Did) -> Outcome<&Route> {
         self.routes.get(remote).ok_or(Refusal)
     }
@@ -507,11 +545,25 @@ impl PeerPool {
         Ok(peer)
     }
 
-    fn serve(&self, live: Arc<Connection>, incoming: mpsc::Receiver<Incoming>) {
+    fn serve(self: &Arc<Self>, live: Arc<Connection>, incoming: mpsc::Receiver<Incoming>) {
         for call in incoming {
-            if self.stop.is_cancelled()
-                || call.handle(|peer, req| self.dispatch(peer, req)).is_err()
+            if self.stop.is_cancelled() {
+                break;
+            }
+            // Preserve wire order for notices. Independent sources can read in
+            // parallel, with inline dispatch providing backpressure at capacity.
+            if matches!(call.request, Request::Stage(_) | Request::Subscribe(_))
+                && let Ok(permit) = self.workers.clone().try_acquire_owned()
             {
+                let pool = self.clone();
+                self.tasks.spawn_blocking_on(
+                    move || {
+                        let _permit = permit;
+                        let _ = call.handle(|peer, req| pool.dispatch(peer, req));
+                    },
+                    &self.runtime,
+                );
+            } else if call.handle(|peer, req| self.dispatch(peer, req)).is_err() {
                 break;
             }
         }
@@ -522,8 +574,16 @@ impl PeerPool {
         let _ = live.socket.shutdown(Shutdown::Both);
         if let Ok(route) = self.route(live.remote())
             && let Ok(mut cached) = route.connection.lock()
+            && cached.take_if(|p| Arc::ptr_eq(p, live)).is_some()
+            && let Ok(mut state) = route.mirror.lock()
         {
-            cached.take_if(|p| Arc::ptr_eq(p, live));
+            state.epoch += 1;
+            for sub in state.active.values_mut() {
+                if let Some(wake) = &sub.wake {
+                    sub.mirror.projection().release();
+                    wake.notify_one();
+                }
+            }
         }
     }
 
@@ -561,6 +621,23 @@ impl PeerPool {
         remote: &MlDsa65Did,
         queries: &[Query],
     ) -> Outcome<Vec<Outcome<RemoteStageResponse>>> {
+        // A subscription reply includes the signed stage image. Request the
+        // lease in that same wave so no second snapshot or per-input RTT is needed.
+        if queries.iter().any(|q| q.listener.is_some()) {
+            if queries.iter().any(|q| q.listener.is_none()) {
+                return Err(Refusal);
+            }
+            let epoch = self.route(remote)?.mirror.lock().map_err(invalid)?.epoch;
+            let replies = self.call(remote, |peer| peer.subscribe_all(queries, now))?;
+            return Ok(queries
+                .iter()
+                .zip(replies)
+                .map(|(q, result)| {
+                    let key = self.install(remote, q, epoch, result?)?;
+                    self.image(remote, key)
+                })
+                .collect());
+        }
         let mut replies = self.call(remote, |peer| peer.fanout(queries))?;
         for (reply, query) in replies.iter_mut().zip(queries) {
             if matches!(reply, Err(Unavailable(Missing::Unreachable))) {
@@ -570,14 +647,27 @@ impl PeerPool {
         Ok(replies)
     }
 
-    /// Replaces the route's active mirror unless an intervening notice
-    /// invalidated the in-flight lease.
+    /// A native submission owns its projection until release or expiry.
     pub fn subscribe(self: &Arc<Self>, remote: &MlDsa65Did, query: &Query) -> Outcome<()> {
-        let route = self.route(remote)?;
-        let epoch = route.mirror.lock().map_err(invalid)?.epoch;
+        let epoch = self.route(remote)?.mirror.lock().map_err(invalid)?.epoch;
         let mirror = self.call(remote, |peer| peer.subscribe(query, now))?;
+        self.install(remote, query, epoch, mirror).map(|_| ())
+    }
+
+    fn install(
+        self: &Arc<Self>,
+        remote: &MlDsa65Did,
+        query: &Query,
+        epoch: u64,
+        mirror: RemoteMirror,
+    ) -> Outcome<Key> {
+        let route = self.route(remote)?;
+        let (key, wake) = match &query.listener {
+            Some((key, wake)) => (*key, Some(wake.clone())),
+            None => (content_hash(&query.encode()?), None),
+        };
         let next = Subscription {
-            digest: content_hash(&query.encode()?),
+            wake,
             projection: content_hash(&query.stage.encode()?),
             mirror,
             until: query.until_ms,
@@ -590,27 +680,54 @@ impl PeerPool {
                 relied_rows: vec![],
             },
         };
-        let old = {
+        let (prior, accepted) = {
             let mut state = route.mirror.lock().map_err(invalid)?;
-            if state.epoch != epoch {
-                return Err(Refusal);
+            state.active.retain(|_, s| s.until > now());
+            if state.epoch != epoch
+                || (state.active.len() >= 256 && !state.active.contains_key(&key))
+            {
+                (Some(next), false)
+            } else {
+                (state.active.insert(key, next), true)
             }
-            state.active.replace(next)
         };
-        if let Some(prior) = old
+        if let Some(prior) = prior
             && let Ok(peer) = self.connect(remote)
         {
             let _ = prior.mirror.release(&peer);
+        }
+        accepted.then_some(key).ok_or(Unavailable(Missing::Lease))
+    }
+
+    fn release(&self, remote: &MlDsa65Did, key: Key) -> Outcome<()> {
+        let route = self.route(remote)?;
+        let active = route
+            .mirror
+            .lock()
+            .map_err(invalid)?
+            .active
+            .remove(&key)
+            .ok_or(Refusal)?;
+        let peer = route.connection.lock().map_err(invalid)?.clone();
+        if let Some(peer) = peer {
+            active.mirror.release(&peer)?;
         }
         Ok(())
     }
 
     /// Rechecks the lease and clearance locally, including during an outage.
     pub fn mirror(&self, remote: &MlDsa65Did, submission: &[u8]) -> Outcome<RemoteStageResponse> {
+        self.image(remote, content_hash(submission))
+    }
+
+    fn image(&self, remote: &MlDsa65Did, key: Key) -> Outcome<RemoteStageResponse> {
         let mut state = self.route(remote)?.mirror.lock().map_err(invalid)?;
-        let active = state.active.as_mut().ok_or(Unavailable(Missing::Lease))?;
-        if active.digest != content_hash(submission) {
-            return Err(Refusal);
+        let active = state
+            .active
+            .get_mut(&key)
+            .ok_or(Unavailable(Missing::Lease))?;
+        if now() >= active.until {
+            return Err(Unavailable(Missing::Lease));
         }
         let scope = active.mirror.scope();
         let reader = Reader {
@@ -654,7 +771,7 @@ impl PeerPool {
         Ok(proof)
     }
 
-    fn dispatch(&self, peer: &Peer, request: Request) -> Outcome<Reply> {
+    fn dispatch(self: &Arc<Self>, peer: &Peer, request: Request) -> Outcome<Reply> {
         let space = match &request {
             Request::Stage(q) | Request::Subscribe(q) => q.stage.source_space,
             Request::Fence(d) => d.space_id,
@@ -663,6 +780,9 @@ impl PeerPool {
             Request::Notice(_) | Request::Record(..) => return self.notice(peer, request),
             Request::Spend(_) => return Err(Refusal),
         };
+        if let Some(source) = self.live.get(&space) {
+            return source.dispatch(self, peer, request);
+        }
         self.sources
             .get(&space)
             .ok_or(Unavailable(Missing::Space))?
@@ -705,21 +825,44 @@ impl PeerPool {
             }
             Request::Notice(notice) => {
                 let mut slot = self.route(peer.remote())?.mirror.lock().map_err(invalid)?;
-                if matches!(notice, Notice::Revoke { .. }) {
-                    slot.epoch += 1;
-                }
-                if let Some(active) = slot.active.as_mut() {
-                    if let Notice::Revoke {
-                        space, generation, ..
-                    } = &notice
-                        && (*space != active.dependency.space_id
-                            || *generation != active.dependency.expected_generation)
-                    {
-                        return Ok(Reply::Ack);
+                match notice {
+                    Notice::Revoke {
+                        space,
+                        generation,
+                        target,
+                    } => {
+                        slot.epoch += 1;
+                        for active in slot.active.values_mut().filter(|a| {
+                            a.dependency.space_id == space
+                                && a.dependency.expected_generation == generation
+                        }) {
+                            active.mirror.apply(
+                                peer,
+                                Notice::Revoke {
+                                    space,
+                                    generation,
+                                    target,
+                                },
+                                now(),
+                            )?;
+                            if let Some(wake) = &active.wake {
+                                wake.notify_one();
+                            }
+                        }
                     }
-                    active.mirror.apply(peer, notice, now())?;
-                } else if !matches!(notice, Notice::Revoke { .. }) {
-                    return Err(Refusal);
+                    Notice::Push(id, _) | Notice::Heartbeat(id, _) => {
+                        let active = slot
+                            .active
+                            .values_mut()
+                            .find(|a| a.mirror.id == id)
+                            .ok_or(Refusal)?;
+                        let result = active.mirror.apply(peer, notice, now());
+                        if let Some(wake) = &active.wake {
+                            wake.notify_one();
+                        }
+                        result?;
+                    }
+                    Notice::Home(_) => return Err(Refusal),
                 }
             }
             _ => return Err(Refusal),
@@ -809,11 +952,21 @@ impl Node {
                 acts_for_ms: LEASE_MS,
             });
         }
-        let auth = auth.with_sessions(SigningKey::from_seed(&seed), sessions)?;
+        let mut auth = auth.with_sessions(SigningKey::from_seed(&seed), sessions)?;
+        let inputs = scheduler::Inputs::new(config.peer_inputs, &routes)?;
+        let mut live = BTreeMap::new();
         let mut sources = BTreeMap::new();
         for export in config.peer_exports {
             if !routes.contains_key(&export.peer.parse::<MlDsa65Did>()?) {
                 return Err("Unpinned export reader".into());
+            }
+            let space = space_digest(&export.space_id).ok_or("Invalid source space")?;
+            if live.contains_key(&space) || sources.contains_key(&space) {
+                return Err("Duplicate peer source".into());
+            }
+            if export.sqlite_path.is_none() {
+                live.insert(space, live::ExportSource::new(export)?);
+                continue;
             }
             let source = Source::open(export, &public)?;
             if sources
@@ -827,6 +980,10 @@ impl Node {
             key,
             routes,
             sources,
+            live,
+            inputs,
+            http: Default::default(),
+            workers: Arc::new(Semaphore::new(16)),
             homes,
             sessions: auth.sessions().ok_or("Missing HTTP deployment identity")?,
             stop: CancellationToken::new(),
@@ -834,6 +991,7 @@ impl Node {
             runtime: tokio::runtime::Handle::current(),
             capacity: Arc::new(Semaphore::new(64)),
         });
+        auth.peers = Some(pool.clone());
         let address = if let Some(addr) = config.peer_listen {
             let listener = TcpListener::bind(addr).await?;
             let address = listener.local_addr()?;
@@ -1082,11 +1240,11 @@ mod local {
         let roles = state.consumers.roles(id).await.map_err(status)?;
         tokio::task::spawn_blocking(move || {
             let pool = &state.pool;
-            if action == "mirror" || action == "fence" {
+            if matches!(action.as_str(), "mirror" | "fence" | "release") {
                 let (viewer, dependency) = {
                     let state = pool.route(&remote)?.mirror.lock().map_err(invalid)?;
-                    let active = state.active.as_ref().ok_or(Refusal)?;
-                    if active.digest != content_hash(&body) || now() >= active.until {
+                    let active = state.active.get(&content_hash(&body)).ok_or(Refusal)?;
+                    if now() >= active.until {
                         return Err(Refusal);
                     }
                     (
@@ -1096,6 +1254,10 @@ mod local {
                 };
                 if !role(viewer, &roles).is_some_and(Role::can_read) {
                     return Err(Refusal);
+                }
+                if action == "release" {
+                    pool.release(&remote, content_hash(&body))?;
+                    return Ok(vec![]);
                 }
                 let result = if action == "mirror" {
                     pool.mirror(&remote, &body)?.encode()
@@ -1113,6 +1275,9 @@ mod local {
             let Request::Stage(q) = Request::decode(&link, Kind::Stage, &body)? else {
                 return Err(Refusal);
             };
+            if q.attested {
+                return Err(Refusal);
+            }
             let viewer = PrincipalId(q.viewer().digest());
             let allowed = || role(viewer, &roles).is_some_and(Role::can_read) && now() < q.until_ms;
             if !allowed() {

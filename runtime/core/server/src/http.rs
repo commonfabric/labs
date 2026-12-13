@@ -71,6 +71,8 @@ pub(crate) mod socket;
 const WRITE_DEADLINE: Duration = Duration::from_secs(10);
 const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
+type StoreRead = Box<dyn FnOnce(&Store) + Send>;
+
 /// Verified plan files supplied by the operator for HTTP delivery.
 #[derive(Default)]
 pub struct PlanAssets {
@@ -79,6 +81,7 @@ pub struct PlanAssets {
     libraries: BTreeSet<PlanHash>,
     registered: BTreeSet<PlanHash>,
     generation_only: bool,
+    store_read: Mutex<Option<StoreRead>>,
 }
 
 pub(crate) struct PlanAsset {
@@ -340,6 +343,15 @@ impl PlanAssets {
     }
 
     pub(crate) fn bootstrap(self: &Arc<Self>, store: &Store) -> HostResult<Vec<serde_json::Value>> {
+        if let Some(read) = self
+            .store_read
+            .lock()
+            .map_err(|_| "Space read fault")?
+            .take()
+        {
+            read(store);
+            return Ok(Vec::new());
+        }
         if self.generation_only {
             let generation = store
                 .reader()?
@@ -698,7 +710,7 @@ async fn build_asset(State(state): State<Arc<HttpState>>, request: Request) -> R
         .into_response()
 }
 
-struct HttpState {
+pub(crate) struct HttpState {
     builds: Builds,
     sources: Mutex<BTreeMap<SourceKey, SourceSession>>,
     // Bound large bundles waiting for serialization across all spaces.
@@ -713,7 +725,7 @@ struct HttpState {
     static_dir: PathBuf,
     auth: Auth,
     connections: TaskTracker,
-    stopping: CancellationToken,
+    pub(crate) stopping: CancellationToken,
 }
 
 /// Serves the configured assets and WebSockets until the shutdown signal.
@@ -946,6 +958,9 @@ async fn listen(
         connections: connections.clone(),
         stopping: stopping.clone(),
     });
+    if let Some(pool) = &state.auth.peers {
+        pool.attach(Arc::downgrade(&state));
+    }
     let router = router
         .route("/.well-known/cf-server", get(socket::description))
         .route("/api/compile", get(compile_socket))
@@ -1024,7 +1039,50 @@ async fn serve_connection(stream: TcpStream, router: Router, stopping: Cancellat
 type Route = Path<BTreeMap<String, String>>;
 
 impl HttpState {
-    fn notify_queue(&self, queue: &Queue) {
+    /// Pins a registered writer while the peer owns a live subscription.
+    pub(crate) async fn peer_endpoint(&self, id: SpaceId) -> HostResult<Endpoint> {
+        match &self.routes {
+            Routes::Single(e) if e.queue.id == id => Ok(e.clone()),
+            Routes::Multi { pool, .. } if pool.has_sessions(id) => pool
+                .access(id, |root| root.endpoint().cloned())
+                .await?
+                .ok_or_else(|| "Missing peer endpoint".into()),
+            _ => Err("Unknown peer space".into()),
+        }
+    }
+
+    /// Runs an immutable read at the writer's instance-resolution boundary.
+    /// Only the typed result leaves the queue. No writer or reader is retained.
+    pub(crate) async fn peer_read<T: Send + 'static>(
+        &self,
+        queue: &Queue,
+        read: impl FnOnce(&Store) -> T + Send + 'static,
+    ) -> HostResult<T> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let assets = PlanAssets {
+            store_read: Mutex::new(Some(Box::new(move |store| {
+                let _ = tx.send(read(store));
+            }))),
+            ..Default::default()
+        };
+        let (reply, done) = tokio::sync::oneshot::channel();
+        queue
+            .pattern(
+                PatternCommand::Instances {
+                    assets: Arc::new(assets),
+                    reply,
+                },
+                0,
+            )
+            .map_err(|_| "Space read unavailable")?;
+        self.notify_queue(queue);
+        tokio::select! {
+            _ = self.stopping.cancelled() => Err("Space stopping".into()),
+            result = done => { result??; Ok(rx.await?) }
+        }
+    }
+
+    pub(crate) fn notify_queue(&self, queue: &Queue) {
         if let Routes::Multi { pool, .. } = &self.routes {
             pool.notify(queue.id.as_slice().try_into().expect("registered space"));
         }
@@ -1410,8 +1468,116 @@ async fn compile_once(
 /// writer. The session negotiates deployment-wide support at open. Individual
 /// deliveries can bring in additional plans from any attached space.
 struct WebSocket {
-    inner: RawSocket,
+    inner: Transport,
     kind: Option<ClientKind>,
+}
+
+type WriteRequest = (Message, tokio::sync::oneshot::Sender<()>);
+
+enum Transport {
+    Direct(Box<RawSocket>),
+    Scheduled {
+        incoming: mpsc::Receiver<Result<Message, axum::Error>>,
+        outgoing: mpsc::Sender<WriteRequest>,
+    },
+}
+
+impl Transport {
+    async fn recv(&mut self) -> Option<Result<Message, axum::Error>> {
+        match self {
+            Self::Direct(socket) => socket.recv().await,
+            Self::Scheduled { incoming, .. } => incoming.recv().await,
+        }
+    }
+
+    async fn send(&mut self, message: Message) -> Result<(), ()> {
+        match self {
+            Self::Direct(socket) => socket.send(message).await.map_err(|_| ()),
+            Self::Scheduled { outgoing, .. } => {
+                let (done, reply) = tokio::sync::oneshot::channel();
+                outgoing.send((message, done)).await.map_err(|_| ())?;
+                reply.await.map_err(|_| ())
+            }
+        }
+    }
+}
+
+/// Owns the single writer on a socket carrying both local and remote views.
+/// Session control stays unsequenced. Only a successful welcome enables reads.
+async fn multiplex(
+    mut socket: RawSocket,
+    pool: Arc<crate::peers::PeerPool>,
+    incoming: mpsc::Sender<Result<Message, axum::Error>>,
+    mut outgoing: mpsc::Receiver<WriteRequest>,
+) -> Option<()> {
+    use crate::peers::host::Scheduler;
+
+    let mut scheduler: Option<Scheduler> = None;
+    let mut kind = None;
+    let mut seq = 0u64;
+    loop {
+        let (message, ack) = tokio::select! {
+            result = async {
+                let permit = incoming.reserve().await.ok()?;
+                Some((permit, socket.recv().await?))
+            } => {
+                let (permit, message) = result?;
+                if let Ok(Message::Binary(bytes)) = &message {
+                    if let Some(scheduler) = &mut scheduler {
+                        if scheduler.route(bytes)? {
+                            continue;
+                        }
+                    } else if kind.is_none() && let Some(Control::Open(open)) = Control::decode(bytes) {
+                        kind = Some(open.kind);
+                    }
+                }
+                permit.send(message);
+                continue;
+            }
+            result = outgoing.recv() => {
+                let (message, done) = result?;
+                if let Message::Binary(bytes) = &message
+                    && bytes.get(5) == Some(&15)
+                    && let Some(Control::Welcome { token, .. }) = Control::decode(bytes)
+                {
+                    let engine = matches!(kind, Some(ClientKind::Engine(_)));
+                    scheduler = Some(Scheduler::new(&pool, token, engine)?);
+                }
+                (message, Some(done))
+            }
+            packet = async { scheduler.as_mut()?.next().await }, if scheduler.is_some() => {
+                let bytes = packet?;
+                if let Some(ClientKind::Engine(core)) = &kind
+                    && matches!(bytes.get(5), Some(4 | 5))
+                    && !supports_delivery(core, &bytes)
+                {
+                    let closing = Control::Closing { reason: Closing::Features, retry_after_ms: None };
+                    let _ = timeout(WRITE_DEADLINE, socket.send(Message::Binary(closing.encode()?.into()))).await;
+                    return None;
+                }
+                (Message::Binary(bytes.into()), None)
+            }
+        };
+        let message = match message {
+            Message::Binary(bytes) if !matches!(bytes.get(5), Some(13..=19)) => {
+                let mut bytes = bytes.to_vec();
+                if bytes.get(5) == Some(&4) && ack.is_some() {
+                    scheduler.as_ref()?.bind_local(&mut bytes)?;
+                }
+                seq = seq.checked_add(1)?;
+                bytes.get_mut(10..18)?.copy_from_slice(&seq.to_le_bytes());
+                Message::Binary(bytes.into())
+            }
+            other => other,
+        };
+        timeout(WRITE_DEADLINE, socket.send(message))
+            .await
+            .ok()?
+            .ok()?;
+        if let Some(done) = ack {
+            let _ = done.send(());
+        }
+    }
 }
 
 impl WebSocket {
@@ -1451,19 +1617,19 @@ impl WebSocket {
 
 /// Adapts only the deployment endpoint. The compiler and development sockets
 /// use the raw WebSocket and their own handshakes.
-struct WebSocketUpgrade(RawUpgrade);
+struct WebSocketUpgrade(RawUpgrade, Option<Arc<crate::peers::PeerPool>>);
 
 impl WebSocketUpgrade {
     fn protocols(self, protocols: [&'static str; 1]) -> Self {
-        Self(self.0.protocols(protocols))
+        Self(self.0.protocols(protocols), self.1)
     }
 
     fn max_message_size(self, size: usize) -> Self {
-        Self(self.0.max_message_size(size))
+        Self(self.0.max_message_size(size), self.1)
     }
 
     fn max_frame_size(self, size: usize) -> Self {
-        Self(self.0.max_frame_size(size))
+        Self(self.0.max_frame_size(size), self.1)
     }
 
     fn on_upgrade<F, Fut>(self, callback: F) -> Response
@@ -1471,8 +1637,22 @@ impl WebSocketUpgrade {
         F: FnOnce(WebSocket) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        self.0
-            .on_upgrade(move |inner| callback(WebSocket { inner, kind: None }))
+        self.0.on_upgrade(move |socket| async move {
+            let Some(pool) = self.1.filter(|pool| pool.schedules()) else {
+                return callback(WebSocket {
+                    inner: Transport::Direct(Box::new(socket)),
+                    kind: None,
+                })
+                .await;
+            };
+            let (tx, incoming) = mpsc::channel(1);
+            let (outgoing, rx) = mpsc::channel(1);
+            let inner = Transport::Scheduled { incoming, outgoing };
+            tokio::select! {
+                _ = callback(WebSocket { inner, kind: None }) => {},
+                _ = multiplex(socket, pool, tx, rx) => {},
+            }
+        })
     }
 }
 
@@ -1539,7 +1719,8 @@ async fn websocket(
         return status.into_response();
     }
     if state.auth.deployment.is_some() {
-        return socket::upgrade(state, headers, WebSocketUpgrade(upgrade));
+        let pool = state.auth.peers.clone();
+        return socket::upgrade(state, headers, WebSocketUpgrade(upgrade, pool));
     }
     let target = match state.target(&path) {
         Ok(id) => id,
