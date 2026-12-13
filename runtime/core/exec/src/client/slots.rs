@@ -73,8 +73,13 @@ pub(super) struct EventSource {
     pub binding: EventBinding,
 }
 
-/// Child singleton rows are synthesized per mount. Retain only the bound
-/// private slots after a commit, leaving captured rows to server deltas.
+// An independently installed child sends its session inputs to the same
+// durable instance that receives its events. Local mounts own their own rows.
+fn child_owner(policy: &BrowserPolicy, plan: PlanHash, mount: Id) -> [u8; 32] {
+    *policy.targets.get(&plan).unwrap_or(&mount).as_bytes()
+}
+
+/// Retain only bound private slots after a commit. Server deltas update captured rows.
 pub(super) fn bound_user_edit(
     plan: &crate::VerifiedPlan,
     policy: &BrowserPolicy,
@@ -93,7 +98,12 @@ pub(super) fn bound_user_edit(
                 .values()
                 .any(|slot| slot.relation == key.relation && slot.field == *field)
         })
-        && *key == session_key(owner, key.relation, policy.partition)
+        && *key
+            == session_key(
+                child_owner(policy, plan.hash(), Id::from_bytes(owner)),
+                key.relation,
+                policy.partition,
+            )
 }
 
 fn explicit(instance: &mut InstanceRef) -> &mut u32 {
@@ -616,7 +626,7 @@ impl render::Snapshot for Library<'_> {
                     return Err(Refusal::InvalidInput);
                 }
                 let row = session_key(
-                    *collection.as_bytes(),
+                    child_owner(self.policy, hash, collection),
                     field.relation,
                     self.policy.partition,
                 );

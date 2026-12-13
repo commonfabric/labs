@@ -105,6 +105,7 @@ struct Evidence {
 }
 
 struct FixtureBindings {
+    instance: [u8; 32],
     plan: InstalledPlan,
     restricted: u32,
     sessions: BTreeMap<SessionId, Viewer>,
@@ -178,10 +179,14 @@ impl Bindings for FixtureBindings {
     }
     fn event_preparer(&self) -> EventPreparer {
         let hash = self.plan.verified().hash().0;
+        let instance = self.instance;
         Box::new(move |_, message| {
             let (_, action, named): (i64, Action, Option<Viewer>) =
                 serde_json::from_slice(&message.arguments).ok()?;
-            if message.instance != hash || message.handler != handler(&action) {
+            if message.instance != instance
+                || message.plan != Some(hash)
+                || message.handler != handler(&action)
+            {
                 return None;
             }
             Some(EventInput {
@@ -204,7 +209,7 @@ impl Bindings for FixtureBindings {
         req: wire::SubscribeMessage,
     ) -> HostResult<ViewReply<FirstMessage>> {
         let plan = self.plan.verified();
-        assert_eq!(req.instance, plan.hash().0);
+        assert_eq!(req.instance, self.instance);
         let viewer = snapshot(read.store(), plan.executable().header.lineage)
             .unwrap()
             .viewer(&actor.principal.0)
@@ -371,6 +376,7 @@ impl Bindings for FixtureBindings {
 }
 
 struct Service {
+    instance: [u8; 32],
     address: std::net::SocketAddr,
     barrier: mpsc::Receiver<()>,
     resume: mpsc::Sender<()>,
@@ -484,6 +490,7 @@ impl Subject {
         self
     }
     fn start(&mut self) -> Result<(), SubjectError> {
+        let instance = self.seed.instance()?;
         drop(self.seed.store.take());
         let dir = self.seed.dir.path();
         let verified = self.seed.plan.as_ref().unwrap().verified();
@@ -503,6 +510,7 @@ impl Subject {
         let (ready, barrier) = mpsc::channel();
         let (resume, go) = mpsc::channel();
         let bindings = FixtureBindings {
+            instance,
             plan: InstalledPlan::install(&bytes, hash).map_err(backend)?,
             restricted: self.seed.restricted_class,
             sessions: Default::default(),
@@ -546,6 +554,7 @@ impl Subject {
             },
         ));
         self.service = Some(Service {
+            instance,
             address,
             barrier,
             resume,
@@ -579,7 +588,7 @@ impl Subject {
             sub_id: 1,
             request_id: 1,
             space: SPACE.to_vec(),
-            instance: service.hash.0.to_vec(),
+            instance: service.instance.to_vec(),
             view: *mask,
             parameters: vec![],
             window: window(),
@@ -642,9 +651,10 @@ impl LunchPollSubject for Subject {
                 id.extend(request.retry_key.unwrap_or(self.counter).to_le_bytes());
                 ids.push(id.clone());
                 let event = wire::EventMessage {
+                    plan: Some(service.hash.0),
                     client_event_id: id,
                     space: SPACE.to_vec(),
-                    instance: service.hash.0.to_vec(),
+                    instance: service.instance.to_vec(),
                     handler: handler(&request.action),
                     created_at_ms: SystemTime::now()
                         .duration_since(UNIX_EPOCH)
@@ -740,6 +750,7 @@ impl LunchPollSubject for Subject {
     }
     fn reopen_from_disk(&mut self) -> Result<(), SubjectError> {
         self.stop();
+        self.seed.reopen_from_disk()?;
         self.start()
     }
     fn read_observations(&mut self, v: Viewer) -> Result<Observations, SubjectError> {

@@ -21,7 +21,7 @@ import { prepareShell, resolveFirst } from "../src/boot/assets.ts";
 import { firstScreen } from "../src/boot/mod.ts";
 import { encodeMessage, MAX_FRAME_BYTES } from "../src/protocol/mod.ts";
 import { developmentOrigins } from "./origins.ts";
-import { openSession, type SessionSigners } from "./session.ts";
+import { openLocalSession, type SessionSigners } from "./session.ts";
 import { spaceIndex, spaceRoutes } from "./space.ts";
 import { binarySocket, handshake } from "./ws-deflate.ts";
 
@@ -203,22 +203,13 @@ async function handler(
       return new Response(null, { status: 400 });
     }
     const origin = Array.isArray(native) ? native[viewer] : native;
-    const headers = { Origin: new URL(origin).origin };
-    const LocalSocket = WebSocket as typeof WebSocket & {
-      new (
-        url: URL,
-        options: { headers: HeadersInit; protocols: string[] },
-      ): WebSocket;
-    };
-    const { frame, planHash, sub, socket, viewers } = await openSession(
+    const { frame, planHash, sub, socket, viewers } = await openLocalSession(
       origin,
       viewer,
       {
         index,
         root: plans.find((plan: { hash: string }) => plan.hash === root),
       },
-      (url) => new LocalSocket(url, { headers, protocols: ["cf-row-v1"] }),
-      headers,
       signers,
     );
     const generation = crypto.randomUUID();

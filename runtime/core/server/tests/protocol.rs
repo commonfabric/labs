@@ -51,6 +51,7 @@ fn vectors() -> Vec<RowMessage> {
         })),
         RowMessage::Client(Unsubscribe(UnsubscribeMessage { sub_id: 1 })),
         RowMessage::Client(Event(EventMessage {
+            plan: None,
             client_event_id: hex("00d8"),
             space: hex("0100"),
             instance: hex("0080"),
@@ -231,7 +232,10 @@ fn event_plan_tag_is_optional_unique_and_exactly_one_hash_long() {
         panic!("Expected the event vector")
     };
     let plain = ClientMessage::Event(event.clone()).encode().unwrap();
-    let expected = RowMessage::Client(ClientMessage::Event(event.with_plan([0xab; 32])));
+    let expected = RowMessage::Client(ClientMessage::Event(EventMessage {
+        plan: Some([0xab; 32]),
+        ..event
+    }));
     let mut field = vec![1, 32, 0, 0, 0];
     field.extend([0xab; 32]);
     assert_eq!(

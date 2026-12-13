@@ -328,7 +328,7 @@ impl BrowserBindings {
         self.identity = Some(store.space_identity()?);
         self.install_roots(store)?;
         let mut initial = Vec::new();
-        for (_, asset) in self.assets.instances() {
+        for (_, asset) in self.assets.installed_plans() {
             for &principal in &self.principals {
                 for def in asset.installed.verified().executable().policies.values() {
                     initial.push(confidentiality(def, &subject(principal))?);
@@ -364,7 +364,7 @@ impl BrowserBindings {
                 )?,
             );
         }
-        for (_, asset) in self.assets.instances() {
+        for (_, asset) in self.assets.installed_plans() {
             let verified = asset.installed.verified();
             let plan = verified.executable();
             let state = &self.installations[&plan.header.lineage];
@@ -568,7 +568,7 @@ fn window(request: &crate::protocol::ViewWindow) -> HostResult<ViewWindow> {
 }
 
 pub(crate) fn is_refresh(message: &EventMessage) -> bool {
-    HandlerId(message.handler) == views::REFRESH && message.invocation().1.is_empty()
+    HandlerId(message.handler) == views::REFRESH && message.arguments.is_empty()
 }
 
 impl BrowserBindings {
@@ -591,7 +591,7 @@ impl BrowserBindings {
         } else {
             "event"
         };
-        report(&hash.0, view, phase, "evaluate", error);
+        report(Some(hash), view, phase, "evaluate", error);
     }
 
     fn evaluate(
@@ -729,7 +729,7 @@ impl BrowserBindings {
         }
         let argument = if rule.is_none() {
             let Some(event) = commonfabric_core_abi::Core::resolved_arguments(
-                message.invocation().1,
+                &message.arguments,
                 &dictionary.public(),
                 &resolved,
             ) else {
@@ -952,7 +952,7 @@ impl BrowserBindings {
                     return Err("Ambiguous child state binding".into());
                 }
             }
-            if demand.children.contains(&hash) && self.assets.instance(hash).is_some() {
+            if demand.children.contains(&hash) && self.assets.installed_plan(hash).is_some() {
                 policy.targets.insert(
                     hash,
                     Id::from_bytes(self.installations[&child.header.lineage].owner),
@@ -1341,7 +1341,7 @@ impl BrowserBindings {
                     |id| id == sub,
                 ) {
                     report(
-                        &demand.subscription.plan.0,
+                        Some(demand.subscription.plan),
                         Some(demand.subscription.view),
                         "delivery",
                         "refresh",
@@ -1380,7 +1380,7 @@ impl Bindings for BrowserBindings {
     }
 
     fn current_event(&self, event: &AdmittedRequest, hash: PlanHash) -> bool {
-        self.assets.instance(hash).is_some_and(|asset| {
+        self.assets.installed_plan(hash).is_some_and(|asset| {
             let lineage = asset.installed.verified().header.lineage;
             self.installations[&lineage].owner == event.target.instance
         })
@@ -1553,7 +1553,7 @@ impl Bindings for BrowserBindings {
             }
             let verified = self
                 .assets
-                .instance(hash)
+                .installed_plan(hash)
                 .ok_or("Unknown instance")?
                 .installed
                 .verified();
@@ -1656,9 +1656,9 @@ impl Bindings for BrowserBindings {
             let &lineage = targets.get(message.instance.as_slice())?;
             let assets = admission.read().ok()?;
             let (&hash, asset) = assets
-                .instances()
+                .installed_plans()
                 .find(|(_, asset)| asset.installed.verified().header.lineage == lineage)?;
-            let plan_hash = message.invocation().0.unwrap_or(hash.0);
+            let plan_hash = message.plan?;
             let verified = asset.installed.verified();
             if assets.root(hash).is_none()
                 && (!supplied.contains_key(&actor.principal.0) || is_refresh(message))
@@ -1687,7 +1687,7 @@ impl Bindings for BrowserBindings {
                 return None;
             }
             let mut arguments = vec![LoggedArgument {
-                value: message.invocation().1.to_vec(),
+                value: message.arguments.clone(),
                 label: 0,
             }];
             if !message.session_values.is_empty() {
@@ -2082,6 +2082,7 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         event: &[u8],
         instance: Option<&[u8]>,
     ) -> HostResult<bool> {
+        self.refresh_installation(store)?;
         let Some(image) = self.image.as_mut() else {
             return Ok(false);
         };

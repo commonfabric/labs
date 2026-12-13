@@ -154,6 +154,8 @@ impl<'a> Provider<'a> {
                 let Value::Array(items) = &*array.value else {
                     return Err("Expected collection input".into());
                 };
+                let collection =
+                    Id::from_bytes(demand.subscription.instance.as_slice().try_into()?);
                 let rows = items
                     .iter()
                     .enumerate()
@@ -162,7 +164,7 @@ impl<'a> Provider<'a> {
                         let id = mint(
                             read.identity,
                             &Cause::Occurrence {
-                                collection: Id::from_bytes(demand.subscription.plan.0),
+                                collection,
                                 ingress: u64::from(input.0),
                                 ordinal,
                             },

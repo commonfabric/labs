@@ -327,12 +327,21 @@ impl ReferenceSubject {
         Ok(result)
     }
 
+    fn instance(&self) -> Result<[u8; 32], SubjectError> {
+        let id = self
+            .store()
+            .configured_instance(self.key(PROFILES).lineage)
+            .map_err(backend)?;
+        Ok(*id.as_bytes())
+    }
+
     fn perform(&mut self, requests: &[Request]) -> Result<Commit, SubjectError> {
         if requests.is_empty() {
             return Ok(Commit::default());
         }
         let snapshot = self.snapshot()?;
         let labels = LabelStore::open(self.store()).map_err(backend)?;
+        let instance = self.instance()?;
         let store = self.store.take().unwrap();
         store.take_work();
         let mut journal = File::options()
@@ -360,7 +369,7 @@ impl ReferenceSubject {
         let mut recorded = BTreeMap::new();
         for request in requests {
             let target = EventTarget {
-                instance: hash,
+                instance,
                 handler: handler(&request.action),
                 owning_row: None,
             };

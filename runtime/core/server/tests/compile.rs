@@ -276,7 +276,7 @@ fn only_the_current_space_owner_can_save_or_upgrade_a_verified_lineage() {
             principal: principal.0,
             plan_hash: artifact.hash.0,
             ingress: 3 * index as u64 + offset,
-            target: artifact.hash.0.to_vec(),
+            target: b"upgrade".to_vec(),
             arguments: vec![],
             evidence: Some(A.0.to_vec()),
             retry_key: None,

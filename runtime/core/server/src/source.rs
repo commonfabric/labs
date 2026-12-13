@@ -201,18 +201,14 @@ impl<'a> PatternService<'a> {
         }
         let size = offer.size;
         let (reply, saved) = oneshot::channel();
-        self.queue.install(
-            actor,
-            offer.saved.source.plan_hash,
-            size,
-            |admission, time| PatternCommand::Install {
+        self.queue
+            .install(actor, size, |admission, time| PatternCommand::Install {
                 admission,
                 time,
                 space: self.space.clone(),
                 offer: Box::new(offer),
                 reply,
-            },
-        )?;
+            })?;
         if let Some(notify) = self.notify {
             notify();
         }

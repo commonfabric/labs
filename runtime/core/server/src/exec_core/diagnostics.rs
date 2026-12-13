@@ -1,6 +1,6 @@
 //! Reports execution sites without formatting application data or host errors.
 
-use super::{SubscribeMessage, ViewId};
+use super::{PlanHash, SubscribeMessage, ViewId};
 use commonfabric_core_exec::Refusal;
 use std::{error::Error, fmt};
 
@@ -40,7 +40,7 @@ impl fmt::Display for Failure {
 impl Error for Failure {}
 
 fn diagnostic(
-    plan: &[u8],
+    plan: Option<PlanHash>,
     view: Option<ViewId>,
     phase: &'static str,
     step: &'static str,
@@ -54,16 +54,12 @@ fn diagnostic(
         .and_then(|f| f.view)
         .or(view)
         .map_or_else(|| "none".into(), |v| v.0.to_string());
-    let hash = if plan.len() == 32 {
-        crate::auth::hex(&plan[..6])
-    } else {
-        "invalid".into()
-    };
+    let hash = plan.map_or_else(|| "unknown".into(), |hash| crate::auth::hex(&hash.0[..6]));
     format!("Execution refused phase={phase} step={step} plan={hash} view={view} error={variant}")
 }
 
 pub(super) fn report(
-    plan: &[u8],
+    plan: Option<PlanHash>,
     view: Option<ViewId>,
     phase: &'static str,
     step: &'static str,
@@ -77,13 +73,7 @@ pub(crate) fn subscription(
     step: &'static str,
     error: &(dyn Error + 'static),
 ) {
-    report(
-        &request.instance,
-        Some(ViewId(request.view)),
-        "delivery",
-        step,
-        error,
-    );
+    report(None, Some(ViewId(request.view)), "delivery", step, error);
 }
 
 #[cfg(test)]
@@ -94,7 +84,7 @@ mod tests {
     fn diagnostics_use_only_plan_metadata_and_fixed_variants() {
         let describe = |error: &(dyn Error + 'static)| {
             diagnostic(
-                &[0xab; 32],
+                Some(PlanHash([0xab; 32])),
                 Some(ViewId(99)),
                 "delivery",
                 "subscribe",

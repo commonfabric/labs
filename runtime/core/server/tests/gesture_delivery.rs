@@ -607,7 +607,7 @@ async fn mapped_click_passes_the_second_row_only() {
     }
     let result = app.fire(0, click("Bump").nth(1)).await;
     let event = result.submission.event.unwrap();
-    let args = event_arguments(event.invocation().1, &LabelDictionary::new().public()).unwrap();
+    let args = event_arguments(&event.arguments, &LabelDictionary::new().public()).unwrap();
     let Value::Record(fields) = &*args.value else {
         panic!("Expected event arguments")
     };

@@ -2890,6 +2890,38 @@ async fn t_addr_9_root_and_created_row_survive_upgrade_restore_and_a_second_depl
 }
 
 #[tokio::test]
+async fn a_browser_event_requires_the_version_that_supplied_its_handler() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(CompileMode::InProcess);
+    let server = RootServer::open(dir.path(), &pool).await;
+    let original = executable_hash(&fixture::fixture()).unwrap();
+    let (mut socket, _) = connect_root(server.addr, original, 1).await;
+    let event = browser_event(&socket, 1, original, b"version");
+    let encoded = Core::encode_event(&event).unwrap();
+    let ClientMessage::Event(mut request) = ClientMessage::decode(&encoded).unwrap() else {
+        panic!("Expected a browser event")
+    };
+    assert_eq!(request.plan.take(), Some(original.0));
+    socket
+        .send(Message::Binary(
+            ClientMessage::Event(request).encode().unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome(&mut socket, b"version").await,
+        Outcome::Refused { .. }
+    ));
+    socket.send(Message::Binary(encoded.into())).await.unwrap();
+    assert!(matches!(
+        outcome(&mut socket, b"version").await,
+        Outcome::Committed { .. }
+    ));
+    drop(socket);
+    server.close().await;
+}
+
+#[tokio::test]
 async fn stale_event_returns_plan_changed_on_the_same_root_after_save() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool(CompileMode::InProcess);

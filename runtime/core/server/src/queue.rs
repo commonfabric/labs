@@ -334,7 +334,6 @@ impl Queue {
     pub(crate) fn install(
         &self,
         actor: PrincipalId,
-        hash: commonfabric_core_ir::plan::PlanHash,
         size: usize,
         command: impl FnOnce(AdmittedEvent, i64) -> PatternCommand,
     ) -> Result<(), SaveError> {
@@ -344,8 +343,10 @@ impl Queue {
         }
         let admission = state.admission.as_mut().ok_or(SaveError::Busy)?;
         let now = admission.now().map_err(|_| SaveError::Busy)?;
+        // A source save reserves ingress without a retry key. SourceInstall
+        // supplies its own system target when it builds the log record.
         let target = EventTarget {
-            instance: hash.0,
+            instance: [0; 32],
             handler: 0,
             owning_row: None,
         };
@@ -592,7 +593,7 @@ impl Queue {
             return Err("Expected a clock trigger".into());
         };
         let mut key = b"rule\0clock".to_vec();
-        key.extend(rule.plan);
+        key.extend(rule.target.instance);
         key.extend(rule.id.to_be_bytes());
         key.extend(due_ms.to_be_bytes());
         let session = ActingSession {
@@ -602,7 +603,8 @@ impl Queue {
         let message = EventMessage {
             client_event_id: key,
             space: self.id.clone(),
-            instance: rule.plan.to_vec(),
+            instance: rule.target.instance.to_vec(),
+            plan: Some(rule.plan),
             handler: rule.target.handler,
             created_at_ms: 0.0,
             owning_row: None,

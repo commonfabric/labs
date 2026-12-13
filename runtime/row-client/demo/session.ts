@@ -126,7 +126,7 @@ export async function openSession(
 export function openLocalSession(
   origin: string,
   viewer: number,
-  target: { hash: string; rootViewId?: number },
+  target: Parameters<typeof openSession>[2],
   signers?: SessionSigners,
 ) {
   const headers = { Origin: new URL(origin).origin };

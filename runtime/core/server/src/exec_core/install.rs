@@ -63,7 +63,7 @@ impl BrowserBindings {
                 return Err("Unknown seed relation".into());
             }
         }
-        for (hash, asset) in self.assets.instances() {
+        for (hash, asset) in self.assets.installed_plans() {
             let plan = asset.installed.verified().executable();
             let lineage = plan.header.lineage;
             let descriptor = store.installation(lineage)?;

@@ -211,8 +211,8 @@ pub(super) async fn subscription(
     (socket, first)
 }
 
-pub(super) async fn send_event(socket: &mut Socket, space: u8, hash: PlanHash, id: &[u8]) {
-    let event = Event {
+pub(super) fn browser_event(socket: &Socket, space: u8, hash: PlanHash, id: &[u8]) -> Event {
+    Event {
         subscription: 1,
         id: id.to_vec(),
         space: vec![space; 32],
@@ -233,7 +233,11 @@ pub(super) async fn send_event(socket: &mut Socket, space: u8, hash: PlanHash, i
         )]
         .into(),
         dependencies: vec![],
-    };
+    }
+}
+
+pub(super) async fn send_event(socket: &mut Socket, space: u8, hash: PlanHash, id: &[u8]) {
+    let event = browser_event(socket, space, hash, id);
     socket
         .send(Message::Binary(Core::encode_event(&event).unwrap().into()))
         .await

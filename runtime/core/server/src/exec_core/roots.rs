@@ -85,7 +85,7 @@ impl BrowserBindings {
     pub(super) fn install_roots(&mut self, store: &mut Store) -> HostResult<()> {
         store.prepare_instances()?;
         let mut instances = Vec::new();
-        for (&hash, asset) in self.assets.instances() {
+        for (&hash, asset) in self.assets.installed_plans() {
             let lineage = asset.installed.verified().header.lineage;
             instances.push(Instance {
                 id: Id::from_bytes(self.installations[&lineage].owner),
@@ -148,7 +148,7 @@ impl BrowserBindings {
 
     pub(super) fn root_required(&self) -> bool {
         self.roots.homes.contains_key(&self.roots.space)
-            || self.assets.instances().any(|(_, asset)| {
+            || self.assets.installed_plans().any(|(_, asset)| {
                 asset.installed.verified().inputs.values().any(|i| {
                     i.wish
                         .as_ref()

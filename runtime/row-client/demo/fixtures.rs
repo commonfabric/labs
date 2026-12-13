@@ -2,7 +2,7 @@
 
 use commonfabric_core_exec::client::{self, ConfirmedRow};
 use commonfabric_core_ir::{
-    identity::{Cause, Id, Partition, mint},
+    identity::{Cause, Partition, mint},
     plan::*,
 };
 use commonfabric_core_kernel::LabelDictionary;
@@ -63,7 +63,7 @@ fn install(
     db.install_plan(&plan)?;
     let identity = db.space_identity()?;
     let lineage = plan.header.lineage;
-    let owner = executable_hash(&plan)?.0;
+    let owner = db.configured_instance(lineage)?;
 
     let mut labels = LabelStore::open(&db)?;
     let private = labels.write(&mut db, |tx| {
@@ -83,7 +83,7 @@ fn install(
         let state = mint(
             &identity,
             &Cause::State {
-                owner: Id::from_bytes(owner),
+                owner,
                 site: SiteId(site),
                 partition: Partition::Space,
             },
@@ -110,7 +110,7 @@ fn install(
         let mut row = Row {
             id: *id.as_bytes(),
             partition: 0,
-            owner,
+            owner: *owner.as_bytes(),
             issuer: None,
             expiry: None,
             version: 0,

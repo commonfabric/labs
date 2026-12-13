@@ -55,13 +55,16 @@ refusal (6), stream (7), and designateRoot (12). The
   core resolves each reference against the mounted row or one of its reference
   fields. Missing or ill-typed arguments refuse only that gesture. The reply is
   a render batch followed by an optional u32 subscription number and a blob
-  containing the complete CRAB `event` message. The event's `arguments` blob is
-  a list of u32 field numbers and values. A reference target prefixes that list
-  with u32 0xffffffff and one target — tag 0 with u32 handler and captured value
-  list, tag 1 with a 32-byte verb handle, or tag 2 with row target and u32
-  field. The session input blob is empty or a list of row target, u32 field, and
-  value triples. An expected refusal succeeds with a Refused command and no
-  outbound event.
+  containing the complete CRAB `event` message. The instance identifier names
+  the durable event target. Tagged field 1 carries the 32-byte hash of the plan
+  that supplied the binding. The field may occur only once. Outcome tag 4
+  (`plan-changed`) has no payload and cancels prediction for the stale event.
+  The event's `arguments` blob is a list of u32 field numbers and values. A
+  reference target prefixes that list with u32 0xffffffff and one target — tag 0
+  with u32 handler and captured value list, tag 1 with a 32-byte verb handle, or
+  tag 2 with row target and u32 field. The session input blob is empty or a list
+  of row target, u32 field, and value triples. An expected refusal succeeds with
+  a Refused command and no outbound event.
 - `tick` accepts only the binary64 host time and replies with a render batch.
   When a future stored deadline exists, the earliest one follows the batch as
   u64 seconds. The host schedules another paint at that deadline, even if the
@@ -141,6 +144,10 @@ transport carries unchanged.
   count, then the policy record. A nonempty frame identifiers blob is a list of
   u32 subscription and policy record pairs. A split frame carries the full
   dictionary. Each fragment installs only its subscriptions' policy records.
+  When a policy carries child slots or member bindings, their tables follow the
+  policy records in subscription order. If any child has a durable event target,
+  one more table per policy follows in the same order. Each entry pairs a
+  32-byte child plan hash with a 32-byte instance ID.
 - A first or correlated delta carries the subscribe or window request ID it
   answers. Zero on a delta denotes an unsolicited update. The server checks the
   requested slice and the browser applies the same window to its confirmed query

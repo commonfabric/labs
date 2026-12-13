@@ -81,7 +81,7 @@ fn opens_metadata_and_keeps_indexed_windows_out_of_the_relation_image() {
         }
     };
     unloaded(&core);
-    let request = scan_request(hash);
+    let request = scan_request(store.configured_instance(plan.header.lineage).unwrap());
     let mut labels = LabelStore::open(&store).unwrap();
     core.prepare_view(&mut store, &labels, actor, &request)
         .unwrap();
@@ -157,7 +157,7 @@ fn catalog_follows_hashes_and_mounted_interface_children_without_extra_roots() {
         BrowserSubscription {
             id: 1,
             space: vec![1; 32],
-            instance: hash.0.to_vec(),
+            instance: vec![2; 32],
             plan: hash,
             view: VIEW,
             params: vec![],
@@ -268,12 +268,12 @@ fn certification_floors_require_one_named_policy() {
     }
 }
 
-fn scan_request(hash: PlanHash) -> SubscribeMessage {
+fn scan_request(instance: Id) -> SubscribeMessage {
     SubscribeMessage {
         sub_id: 1,
         request_id: 1,
         space: vec![1; 32],
-        instance: hash.0.to_vec(),
+        instance: instance.as_bytes().to_vec(),
         view: VIEW.0,
         parameters: vec![],
         window: WireWindow {
@@ -310,7 +310,7 @@ fn cold_scan_and_installed_image_deliver_the_same_rows() {
     core.open(&mut store).unwrap();
     let mut labels = LabelStore::open(&store).unwrap();
     let mut subscribe = |sub_id| {
-        let mut request = scan_request(hash);
+        let mut request = scan_request(store.configured_instance(plan.header.lineage).unwrap());
         request.sub_id = sub_id;
         core.prepare_view(&mut store, &labels, actor, &request)
             .unwrap();
@@ -361,10 +361,13 @@ fn only_imports_share_the_stateful_roots_lineage() {
     let parent = write(dir.path(), &root);
     let linked = PlanAssets::with_libraries(&[path(parent)], &[path(hash)]).unwrap();
     assert_eq!(
-        linked.instances().map(|(&id, _)| id).collect::<Vec<_>>(),
+        linked
+            .installed_plans()
+            .map(|(&id, _)| id)
+            .collect::<Vec<_>>(),
         [parent]
     );
-    assert!(linked.instance(hash).is_none());
+    assert!(linked.installed_plan(hash).is_none());
     let mut other = child.clone();
     other.constants[0] = Constant::Value {
         ty: INT,

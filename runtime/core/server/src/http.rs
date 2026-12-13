@@ -278,7 +278,7 @@ impl PlanAssets {
     /// Catalog assets can be shared by spaces at different durable positions.
     pub(crate) fn current(self: &Arc<Self>, store: &Store) -> HostResult<Arc<Self>> {
         let mut replacements = BTreeMap::new();
-        for (&hash, asset) in self.instances() {
+        for (&hash, asset) in self.installed_plans() {
             let lineage = asset.installed.verified().header.lineage;
             if let Some(row) = crate::exec_core::install::configured(store, lineage)?
                 && row.plan != hash
@@ -296,7 +296,7 @@ impl PlanAssets {
         let mut next = Self::default();
         let mut pending = BTreeMap::new();
         let mut stack = Vec::new();
-        for (&hash, _) in self.instances() {
+        for (&hash, _) in self.installed_plans() {
             let version = *replacements.get(&hash).unwrap_or(&hash);
             if self.registered.contains(&hash) {
                 next.registered.insert(version);
@@ -382,16 +382,16 @@ impl PlanAssets {
 
     /// Only an explicitly registered library with its own lineage gets
     /// independent durable state and exported event targets.
-    pub(crate) fn instance(&self, hash: PlanHash) -> Option<&PlanAsset> {
+    pub(crate) fn installed_plan(&self, hash: PlanHash) -> Option<&PlanAsset> {
         self.entries
             .get(&hash)
             .filter(|_| !self.libraries.contains(&hash) || self.registered.contains(&hash))
     }
 
-    pub(crate) fn instances(&self) -> impl Iterator<Item = (&PlanHash, &PlanAsset)> {
+    pub(crate) fn installed_plans(&self) -> impl Iterator<Item = (&PlanHash, &PlanAsset)> {
         self.order
             .iter()
-            .filter_map(|hash| self.instance(*hash).map(|asset| (hash, asset)))
+            .filter_map(|hash| self.installed_plan(*hash).map(|asset| (hash, asset)))
     }
 
     /// Resolves the plans a client without a cache would receive (LABEL-96).
@@ -437,7 +437,7 @@ impl PlanAssets {
 
     /// Installs the verified executables when the worker opens its store.
     pub fn install(&self, store: &mut Store) -> HostResult<()> {
-        for (_, asset) in self.instances() {
+        for (_, asset) in self.installed_plans() {
             store.install_plan(asset.installed.verified().executable())?;
         }
         Ok(())

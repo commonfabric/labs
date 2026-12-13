@@ -530,6 +530,7 @@ async fn expect_subscription(socket: &mut Socket, sub_id: u32) {
 
 fn event(id: u8) -> EventMessage {
     EventMessage {
+        plan: None,
         client_event_id: vec![id],
         space: SPACE.to_vec(),
         instance: vec![8; 32],

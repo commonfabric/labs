@@ -112,8 +112,8 @@ reads. Large values still use external blob slots.
 
 The two T-VIEW-74 tests run by default. Their empty-body fixture reads 62
 binding rows and decodes 50 at every size. A fresh one-row seek, including both
-ends of the visibility range, reads 12 / 14 / 16 pages at all three history
-sizes. The 50-row seek reads 13 / 16 / 18 pages at 100 edits and 13 / 15 / 17 at
-1,000 and 10,000 edits. The tests allow one additional level per end per tenfold
-increase and at most two more pages for the remaining 49 rows. Rewriting the
-window can move its last row across one leaf boundary.
+ends of the visibility range, reads 13 / 15 / 17 pages at 100 / 1,000 / 10,000
+topics across all three history sizes. Seven pages hold the SQLite schema,
+including the membership tables. The tests allow one additional level per end
+per tenfold increase and at most two more pages for the remaining 49 rows.
+Rewriting the window can move its last row across one leaf boundary.

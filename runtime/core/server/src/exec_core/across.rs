@@ -40,13 +40,25 @@ impl Source {
         session: BrowserSession,
         request: SubscribeMessage,
     ) -> HostResult<FirstMessage> {
-        let hash = PlanHash(request.instance.as_slice().try_into()?);
+        let id = Id::from_bytes(request.instance.as_slice().try_into()?);
+        let row = space
+            .store()
+            .reader()?
+            .read(|s| s.instance(id))?
+            .filter(|row| row.owner.is_none())
+            .ok_or("Unknown export instance")?;
+        let hash = row.plan;
         let verified = assets
             .root(hash)
             .ok_or("Unknown instance")?
             .installed
             .verified();
         let plan = verified.executable();
+        if plan.header.lineage != row.lineage
+            || space.store().configured_instance(row.lineage)? != id
+        {
+            return Err("Unknown export instance".into());
+        }
         if request.view != self.view.0
             || !request.parameters.is_empty()
             || !request.window.cursor.is_empty()
@@ -101,6 +113,7 @@ impl Source {
         )?;
         let identity = space.store().space_identity()?;
         let policy = BrowserPolicy {
+            instance: *id.as_bytes(),
             partition: partition(actor.principal),
             position: LabelStore::open(space.store())?.position(),
             time: std::time::SystemTime::now()
