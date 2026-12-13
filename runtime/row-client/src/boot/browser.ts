@@ -2,10 +2,14 @@
 
 import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
 import { RowClientHost, type RowTransportListener } from "../host/mod.ts";
+import { PendingEventsStore } from "../host/pending-events.ts";
+import { decodeControl } from "../protocol/mod.ts";
+import type { RenderEvent } from "../render/mod.ts";
 import { openWorkerCore } from "../worker/mod.ts";
 import { adoptFirst, firstTransport } from "./mod.ts";
 import { registerComponents } from "./components.ts";
 import { editorCodec } from "./editors.ts";
+import { reloadForUpdate } from "./reload.ts";
 import { selectViewer } from "./viewer.ts";
 
 const root = document.querySelector("main")!;
@@ -14,6 +18,62 @@ const first = await adoptFirst(root, config);
 root.replaceChildren();
 registerComponents();
 selectViewer(root, config.viewers, config.viewer);
+
+// A history entry survives reload and isolates simultaneous tabs for one
+// principal. Each adoption starts with fresh rows and subscription positions.
+const tab = history.state?.cfTab ?? crypto.randomUUID();
+history.replaceState({ ...history.state, cfTab: tab }, "");
+const events = new PendingEventsStore(
+  config.identity ?? location.origin,
+  config.viewers[config.viewer],
+  tab,
+);
+const codec = editorCodec(
+  browserCoreCodec,
+  first.sub.instance,
+  config.localEditors,
+);
+let submission: PromiseWithResolvers<void> | undefined;
+const actions: string[] = [];
+
+/** Captures labels before focus changes, including gestures queued behind a delivery. */
+class BrowserHost extends RowClientHost {
+  override submit(gesture: RenderEvent) {
+    if (root.inert) return;
+    const element = document.activeElement;
+    actions.push(
+      element?.getAttribute("aria-label")?.trim() ||
+        element?.closest("button,cf-button")?.textContent?.trim() ||
+        gesture.eventType + " " + gesture.bindingIndex,
+    );
+    submission ??= Promise.withResolvers<void>();
+    super.submit(gesture);
+  }
+}
+
+/** The host processes submissions in order, even across asynchronous worker calls. */
+function finishGesture() {
+  actions.shift();
+  if (!actions.length) {
+    submission?.resolve();
+    submission = undefined;
+  }
+}
+
+let retry: ReturnType<typeof setTimeout> | undefined;
+
+/** Retries stored events only when their busy deadline permits it. */
+function replay() {
+  clearTimeout(retry);
+  if (socket?.readyState !== WebSocket.OPEN) return;
+  const deadline = events.replay((bytes) => {
+    socket!.send(bytes);
+    return true;
+  });
+  if (deadline !== undefined) {
+    retry = setTimeout(replay, Math.max(0, deadline - Date.now()));
+  }
+}
 
 const started = performance.now();
 const workerUrl = config.workerUrl ?? URL.createObjectURL(
@@ -40,11 +100,31 @@ const mounted = new MutationObserver(() => {
 const closeSession = () => host.close();
 
 /** The host that owns the adopted subscription and its live transport. */
-export const host = new RowClientHost({
+export const host = new BrowserHost({
   root,
   document: first.document,
   sessionId: config.session,
-  codec: editorCodec(browserCoreCodec, first.sub.instance, config.localEditors),
+  codec: {
+    ...codec,
+    encodeGesture(gesture) {
+      try {
+        return codec.encodeGesture(gesture);
+      } catch (error) {
+        finishGesture();
+        throw error;
+      }
+    },
+    decodeSubmit(bytes) {
+      const result = codec.decodeSubmit(bytes);
+      if (result.event) events.track(result.event, actions[0]);
+      finishGesture();
+      return result;
+    },
+  },
+  onOutcome(outcome) {
+    events.settle(outcome);
+    if (outcome.kind === "busy") replay();
+  },
   renderer: { components: first.components },
   entryCounter: {
     count(entry) {
@@ -77,12 +157,57 @@ export const host = new RowClientHost({
     );
     live.binaryType = "arraybuffer";
     live.onopen = () => {
+      try {
+        replay();
+      } catch (error) {
+        console.error("Cannot read unconfirmed actions", error);
+        const warning = document.createElement("p");
+        warning.setAttribute("role", "alert");
+        warning.textContent =
+          "Saved actions could not be checked. Storage is unavailable or damaged.";
+        root.before(warning);
+      }
       for (const bytes of queue.splice(0)) live.send(bytes);
     };
-    live.onmessage = (event) => listener.receive(new Uint8Array(event.data));
+    live.onmessage = async (event) => {
+      const bytes = new Uint8Array(event.data);
+      if (bytes[5] !== 16 && bytes[5] !== 19) return listener.receive(bytes);
+      const end = decodeControl(bytes);
+      if (end.kind !== "closing" && end.kind !== "refused") return;
+      if (
+        end.reason !== "update-required" &&
+        !(end.kind === "closing" && end.reason === "features")
+      ) return;
+      root.inert = true;
+      clearTimeout(retry);
+      // A submitted gesture may still be in the worker when closing arrives.
+      if (submission) await submission.promise;
+      const reload = () => {
+        history.replaceState({ ...history.state, cfUpdate: true }, "");
+        location.reload();
+      };
+      reloadForUpdate(end, events, reload, (actions, proceed) => {
+        const notice = document.createElement("section");
+        notice.setAttribute("role", "alert");
+        notice.textContent =
+          "The update is paused. These actions are unconfirmed and could not be saved.";
+        const list = document.createElement("ol");
+        for (const { label, clientEventId } of actions) {
+          const item = document.createElement("li");
+          item.textContent = label + " (" + clientEventId + ")";
+          list.append(item);
+        }
+        const button = document.createElement("button");
+        button.textContent = "Reload without saving";
+        button.onclick = proceed;
+        notice.append(list, button);
+        root.before(notice);
+      });
+    };
     live.onclose = () => listener.connected(false);
   },
   releaseCore() {
+    clearTimeout(retry);
     mounted.disconnect();
     removeEventListener("pagehide", closeSession);
     worker.close();

@@ -15,15 +15,18 @@ use axum::{
     Extension, Json, Router,
     body::{Body, Bytes},
     extract::{
-        ConnectInfo, Path, Request, State, WebSocketUpgrade,
-        ws::{Message, WebSocket},
+        ConnectInfo, Path, Request, State, WebSocketUpgrade as RawUpgrade,
+        ws::{Message, WebSocket as RawSocket},
     },
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
     serve::Listener,
 };
-use commonfabric_core_abi::source::{SaveResult, SourceMessage, SourceResult};
+use commonfabric_core_abi::{
+    session::{ClientKind, Closing, Control, CoreSupport},
+    source::{SaveResult, SourceMessage, SourceResult},
+};
 use commonfabric_core_exec::roles::{Role, SpaceRoles, role};
 use commonfabric_core_ir::plan::{
     ExecutablePlan, PlanHash, SubPlanTarget, TemplateNode, ViewId, decode_executable, decode_plan,
@@ -477,7 +480,225 @@ struct SourceSession {
 
 type SourceKey = ([u8; 32], Vec<u8>);
 
+/// The public directory contains a current manifest and immutable copies of
+/// its inventory. Only verified bytes enter a running listener's snapshot.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BuildManifest {
+    identifier: String,
+    formats: Vec<u32>,
+    profiles: Vec<String>,
+    files: Vec<BuildFile>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BuildFile {
+    name: String,
+    path: String,
+    sha256: String,
+    length: usize,
+    content_type: String,
+}
+
+const BUILD_FILES: [(&str, &str); 4] = [
+    ("commonfabric_core_wasm.wasm", "application/wasm"),
+    ("index.html", "text/html;charset=utf-8"),
+    ("main.js", "text/javascript"),
+    ("worker.js", "text/javascript"),
+];
+
+/// The first startup without a previously active build starts its grace
+/// period. Later restarts keep the same deadline, even if the policy changed.
+#[derive(Serialize, serde::Deserialize, PartialEq)]
+struct Retention {
+    lifetime_ms: u64,
+    until: Option<u64>,
+}
+
+#[derive(Default)]
+struct Builds {
+    files: BTreeMap<String, (&'static str, Bytes)>,
+    current: Option<Bytes>,
+}
+
+fn digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex(&Sha256::digest(bytes))
+}
+
+fn manifest_path(hash: &str) -> String {
+    format!("/assets/{hash}/build-manifest.json")
+}
+
+fn asset_bytes(dir: &std::path::Path, path: &str) -> HostResult<Bytes> {
+    let file = dir.join(
+        path.strip_prefix('/')
+            .ok_or("Expected absolute asset path")?,
+    );
+    if file.canonicalize()? != file || !file.is_file() {
+        return Err("Invalid build asset location".into());
+    }
+    Ok(fs::read(file)?.into())
+}
+
+impl Builds {
+    fn register(
+        &mut self,
+        dir: &std::path::Path,
+        path: &str,
+    ) -> HostResult<crate::lifecycle::Build> {
+        let hash = path
+            .strip_prefix("/assets/")
+            .and_then(|p| p.strip_suffix("/build-manifest.json"))
+            .filter(|h| crate::auth::decode_hex::<32>(h).is_some())
+            .ok_or("Invalid build manifest location")?;
+        let bytes = asset_bytes(dir, path)?;
+        let manifest: BuildManifest = serde_json::from_slice(&bytes)?;
+        if digest(&bytes) != hash
+            || manifest.identifier.is_empty()
+            || manifest.formats.is_empty()
+            || manifest.formats.contains(&0)
+            || manifest.profiles.is_empty()
+            || manifest
+                .profiles
+                .iter()
+                .any(|p| crate::auth::decode_hex::<32>(p).is_none())
+            || manifest.files.len() != BUILD_FILES.len()
+        {
+            return Err("Invalid build manifest".into());
+        }
+        for (file, (name, media)) in manifest.files.into_iter().zip(BUILD_FILES) {
+            if file.name != name
+                || file.content_type != media
+                || file.length == 0
+                || crate::auth::decode_hex::<32>(&file.sha256).is_none()
+                || file.path != format!("/assets/{}/{name}", file.sha256)
+            {
+                return Err("Invalid build file".into());
+            }
+            let data = match self.files.entry(file.path.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let data = asset_bytes(dir, &file.path)?;
+                    if digest(&data) != file.sha256 {
+                        return Err("Build file digest mismatch".into());
+                    }
+                    entry.insert((media, data))
+                }
+            };
+            if data.1.len() != file.length {
+                return Err("Build file length mismatch".into());
+            }
+        }
+        self.files.insert(path.into(), ("application/json", bytes));
+        Ok(crate::lifecycle::Build {
+            identifier: manifest.identifier,
+            formats: manifest.formats,
+            profiles: manifest.profiles,
+            manifest: path.into(),
+        })
+    }
+
+    /// Publishes the current build first. Explicit registrations follow in
+    /// operator order. Retired manifests stay pinned across process restarts.
+    fn load(dir: &std::path::Path, auth: &mut Auth) -> HostResult<Self> {
+        let mut builds = Self::default();
+        let mut paths = Vec::new();
+        if dir.join("build-manifest.json").try_exists()? {
+            let bytes = asset_bytes(dir, "/build-manifest.json")?;
+            paths.push(manifest_path(&digest(&bytes)));
+            builds.current = Some(bytes);
+        }
+        let Some(deployment) = &mut auth.deployment else {
+            for path in paths {
+                builds.register(dir, &path)?;
+            }
+            return Ok(builds);
+        };
+        let config = &mut deployment.config;
+        for build in &config.builds {
+            if !paths.contains(&build.manifest) {
+                paths.push(build.manifest.clone());
+            }
+        }
+        let index = dir.join("assets/retained.json");
+        let mut retained: BTreeMap<String, Retention> = if index.try_exists()? {
+            serde_json::from_slice(&asset_bytes(dir, "/assets/retained.json")?)?
+        } else {
+            BTreeMap::new()
+        };
+        let now = crate::lifecycle::now();
+        let mut changed = false;
+        for path in &paths {
+            let lifetime = config.lifetime_ms.saturating_add(config.valid_for_ms);
+            let entry = Retention {
+                lifetime_ms: retained
+                    .get(path)
+                    .map_or(lifetime, |old| old.lifetime_ms.max(lifetime)),
+                until: None,
+            };
+            if retained.get(path) != Some(&entry) {
+                retained.insert(path.clone(), entry);
+                changed = true;
+            }
+        }
+        retained.retain(|path, entry| {
+            if paths.contains(path) {
+                return true;
+            }
+            let until = entry.until.get_or_insert_with(|| {
+                changed = true;
+                now.saturating_add(entry.lifetime_ms)
+            });
+            if now >= *until {
+                changed = true;
+                return false;
+            }
+            paths.push(path.clone());
+            true
+        });
+        // The manifest itself supplies all advertised metadata.
+        let listed = paths
+            .iter()
+            .map(|path| builds.register(dir, path))
+            .collect::<HostResult<Vec<_>>>()?;
+        if changed {
+            let file = tempfile::NamedTempFile::new_in(dir.join("assets"))?;
+            serde_json::to_writer(file.as_file(), &retained)?;
+            file.as_file().sync_all()?;
+            file.persist(index)?;
+        }
+        config.builds = listed;
+        Ok(builds)
+    }
+}
+
+async fn build_asset(State(state): State<Arc<HttpState>>, request: Request) -> Response {
+    let path = request.uri().path();
+    let (media, bytes, cache) = if path == "/build-manifest.json" {
+        let Some(data) = &state.builds.current else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        ("application/json", data, "no-store")
+    } else if let Some((media, bytes)) = state.builds.files.get(path) {
+        (*media, bytes, "public, max-age=31536000, immutable")
+    } else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, media),
+            (header::CACHE_CONTROL, cache),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        bytes.clone(),
+    )
+        .into_response()
+}
+
 struct HttpState {
+    builds: Builds,
     sources: Mutex<BTreeMap<SourceKey, SourceSession>>,
     // Bound large bundles waiting for serialization across all spaces.
     source_reads: Semaphore,
@@ -617,7 +838,16 @@ async fn listen(
     compile: CompileConfig,
     shutdown: impl Future<Output = ()> + Send,
 ) -> HostResult<()> {
-    let auth = auth.provision(&static_dir)?;
+    let mut auth = auth.provision(&static_dir)?;
+    let builds = match Builds::load(&static_dir, &mut auth) {
+        Ok(builds) => builds,
+        Err(error) => {
+            if let Some(space) = space {
+                space.shutdown().await?;
+            }
+            return Err(error);
+        }
+    };
     let compile_frame = compile.max_frame_bytes;
     let slots = compile
         .workers
@@ -647,6 +877,7 @@ async fn listen(
             .route("/health", get(socket::alive)),
     };
     let state = Arc::new(HttpState {
+        builds,
         sources: Mutex::default(),
         source_reads: Semaphore::new(8),
         compiler,
@@ -671,6 +902,8 @@ async fn listen(
             }),
         )
         .route("/plans/{file}", get(plan))
+        .route("/build-manifest.json", get(build_asset))
+        .route("/assets/{*path}", get(build_asset))
         .fallback(static_file)
         .with_state(state.clone());
     let mut shutdown = pin!(shutdown);
@@ -1048,7 +1281,7 @@ async fn compile_socket(
     State(state): State<Arc<HttpState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    upgrade: WebSocketUpgrade,
+    upgrade: RawUpgrade,
 ) -> Response {
     if let Err(status) = check_socket(&state, peer, &headers) {
         return status.into_response();
@@ -1079,7 +1312,7 @@ async fn compile_socket(
 
 async fn compile_once(
     state: &HttpState,
-    mut socket: WebSocket,
+    mut socket: RawSocket,
     slot: tokio::sync::OwnedSemaphorePermit,
 ) {
     let Some(principal) = authenticate(&state.auth, &mut socket).await else {
@@ -1107,18 +1340,140 @@ async fn compile_once(
     let _ = timeout(WRITE_DEADLINE, socket.send(message)).await;
 }
 
+/// A deployment socket binds the capabilities from the first open to the
+/// writer. The session negotiates deployment-wide support at open. Individual
+/// deliveries can bring in additional plans from any attached space.
+struct WebSocket {
+    inner: RawSocket,
+    kind: Option<ClientKind>,
+}
+
+impl WebSocket {
+    async fn recv(&mut self) -> Option<Result<Message, axum::Error>> {
+        let message = self.inner.recv().await?;
+        if self.kind.is_none()
+            && let Ok(Message::Binary(bytes)) = &message
+            && let Some(Control::Open(open)) = Control::decode(bytes)
+        {
+            self.kind = Some(open.kind);
+        }
+        Some(message)
+    }
+
+    async fn send(&mut self, message: Message) -> Result<(), ()> {
+        if let Some(ClientKind::Engine(core)) = &self.kind
+            && let Message::Binary(bytes) = &message
+            && matches!(bytes.get(5), Some(4 | 5))
+            && !supports_delivery(core, bytes)
+        {
+            let closing = Control::Closing {
+                reason: Closing::Features,
+                retry_after_ms: None,
+            };
+            let bytes = closing.encode().expect("closing message");
+            self.inner
+                .send(Message::Binary(bytes.into()))
+                .await
+                .map_err(|_| ())?;
+            // End the exchange and release its lease without writing the delivery.
+            let _ = self.inner.send(Message::Close(None)).await;
+            return Err(());
+        }
+        self.inner.send(message).await.map_err(|_| ())
+    }
+}
+
+/// Adapts only the deployment endpoint. The compiler and development sockets
+/// use the raw WebSocket and their own handshakes.
+struct WebSocketUpgrade(RawUpgrade);
+
+impl WebSocketUpgrade {
+    fn protocols(self, protocols: [&'static str; 1]) -> Self {
+        Self(self.0.protocols(protocols))
+    }
+
+    fn max_message_size(self, size: usize) -> Self {
+        Self(self.0.max_message_size(size))
+    }
+
+    fn max_frame_size(self, size: usize) -> Self {
+        Self(self.0.max_frame_size(size))
+    }
+
+    fn on_upgrade<F, Fut>(self, callback: F) -> Response
+    where
+        F: FnOnce(WebSocket) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.0
+            .on_upgrade(move |inner| callback(WebSocket { inner, kind: None }))
+    }
+}
+
+fn supports_delivery(core: &CoreSupport, bytes: &[u8]) -> bool {
+    use crate::protocol::ServerMessage;
+    use commonfabric_core_ir::plan::decode_hashed_executable;
+    fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
+        let (field, rest) = bytes.split_first_chunk::<N>()?;
+        *bytes = rest;
+        Some(*field)
+    }
+
+    // A frame begins with its sequence and plan blob. Avoid decoding row
+    // payloads on the steady-state path with an empty dictionary.
+    if bytes.get(5) == Some(&5)
+        && matches!(
+            bytes.get(18..),
+            Some([0, 0, 0, 0, ..] | [4, 0, 0, 0, 0, 0, 0, 0, ..])
+        )
+    {
+        return true;
+    }
+    let plans = match ServerMessage::decode(bytes) {
+        Ok(ServerMessage::First(first)) => first.dictionaries.plans,
+        Ok(ServerMessage::Frame(frame)) => frame.dictionaries.plans,
+        _ => return false,
+    };
+    if plans.is_empty() {
+        return true;
+    }
+    let mut table = plans.as_slice();
+    let Some(count) = take(&mut table) else {
+        return false;
+    };
+    for _ in 0..u32::from_le_bytes(count) {
+        let (Some(hash), Some(len)) = (take::<32>(&mut table), take::<4>(&mut table)) else {
+            return false;
+        };
+        let Some((payload, rest)) = table.split_at_checked(u32::from_le_bytes(len) as usize) else {
+            return false;
+        };
+        let Ok((plan, actual)) = decode_hashed_executable(payload) else {
+            return false;
+        };
+        if actual.0 != hash
+            || !core.formats.contains(&plan.header.format_version)
+            || !core.profiles.contains(&plan.header.execution_profile.0)
+        {
+            return false;
+        }
+        table = rest;
+    }
+    table.is_empty()
+}
+
 async fn websocket(
     State(state): State<Arc<HttpState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     path: Route,
-    upgrade: WebSocketUpgrade,
+    upgrade: RawUpgrade,
 ) -> Response {
     if let Err(status) = check_socket(&state, peer, &headers) {
         return status.into_response();
     }
     if state.auth.deployment.is_some() {
-        return socket::upgrade(state, headers, upgrade);
+        return socket::upgrade(state, headers, WebSocketUpgrade(upgrade));
     }
     let target = match state.target(&path) {
         Ok(id) => id,
@@ -1182,7 +1537,7 @@ async fn websocket(
 /// Completes the connection's text handshake before reading application frames.
 async fn authenticate(
     auth: &Auth,
-    socket: &mut WebSocket,
+    socket: &mut RawSocket,
 ) -> Option<commonfabric_core_store::events::PrincipalId> {
     let challenge = auth.challenge()?;
     let deadline = challenge.expires.into();
@@ -1359,7 +1714,7 @@ impl Connection {
         true
     }
 
-    async fn run(&mut self, mut socket: WebSocket, mut output: mpsc::Receiver<Outbound>) {
+    async fn run(&mut self, mut socket: RawSocket, mut output: mpsc::Receiver<Outbound>) {
         let mut saves = JoinSet::new();
         let mut changes = match &self.state.routes {
             Routes::Multi { pool, .. }
@@ -1669,7 +2024,11 @@ async fn static_file(State(state): State<Arc<HttpState>>, request: Request) -> R
     let Ok(path) = tokio::fs::canonicalize(state.static_dir.join(target.as_ref())).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if !path.starts_with(&state.static_dir) || !path.is_file() {
+    if !path.starts_with(&state.static_dir)
+        || !path.is_file()
+        || path.starts_with(state.static_dir.join("assets"))
+        || path == state.static_dir.join("build-manifest.json")
+    {
         return StatusCode::NOT_FOUND.into_response();
     }
     match ServeFile::new(path).try_call(request).await {

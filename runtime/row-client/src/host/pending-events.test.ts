@@ -1,0 +1,228 @@
+import { expect } from "@std/expect";
+
+import { describe, it } from "@commonfabric/test-support/test";
+
+import { reloadForUpdate } from "../boot/reload.ts";
+import {
+  type Bytes,
+  encodeMessage,
+  type EndSession,
+  type EventMessage,
+} from "../protocol/mod.ts";
+import {
+  PendingEventsStore,
+  type UnconfirmedAction,
+} from "./pending-events.ts";
+
+function storage() {
+  const data = new Map<string, string>();
+  return {
+    data,
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem: (key: string, value: string) => data.set(key, value),
+    removeItem: (key: string) => data.delete(key),
+  };
+}
+
+const update = {
+  kind: "refused",
+  reason: "update-required",
+  features: ["next"],
+} as const;
+const closing = { kind: "closing", reason: "features" } as const;
+const labels = ["Create entry", "Rename entry", "Confirm change"];
+
+function events(): EventMessage[] {
+  return ["01", "02", "03"].map((clientEventId, i) => ({
+    kind: "event",
+    clientEventId,
+    space: i === 2 ? "bb" : "aa",
+    instance: "ab",
+    handler: i,
+    createdAtMs: 123,
+    arguments: Uint8Array.of(i, 255),
+    sessionValues: Uint8Array.of(1, 2),
+    dependencies: i === 1 ? ["01"] : [],
+    evidence: Uint8Array.of(7),
+  }));
+}
+
+function track(store: PendingEventsStore) {
+  events().forEach((event, i) => store.track(event, labels[i]));
+}
+
+function sent(store: PendingEventsStore, now = 1) {
+  const bytes: Bytes[] = [];
+  store.replay((message) => {
+    bytes.push(message);
+    return true;
+  }, now);
+  return bytes;
+}
+
+describe("pending-events", () => {
+  for (const end of [update, closing]) {
+    it("replays three exact wire images after " + end.reason, () => {
+      const disk = storage();
+      const open = () => new PendingEventsStore("server", "actor", "tab", disk);
+      const original = open();
+      track(original);
+      let reloads = 0;
+      reloadForUpdate(end, original, () => {
+        expect(disk.data.size).toBe(1);
+        reloads++;
+      }, () => {
+        throw new Error("Unexpected prompt");
+      });
+      expect(reloads).toBe(1);
+      const after = open();
+      expect(sent(after)).toEqual(events().map(encodeMessage));
+      expect(sent(after)).toEqual([]);
+      expect(after.actions.map((a) => a.label)).toEqual(labels);
+      for (const [i, event] of events().entries()) {
+        const outcome = {
+          kind: "committed",
+          generation: 1n,
+          clientEventId: event.clientEventId,
+          positions: { space: BigInt(i + 1) },
+          minted: [],
+          result: { kind: "withheld" },
+        } as const;
+        after.settle(outcome);
+        after.settle(outcome);
+        expect(sent(open())).toEqual(events().slice(i + 1).map(encodeMessage));
+      }
+      expect(disk.data.size).toBe(0);
+    });
+  }
+
+  it("keeps busy attempts, orders dependencies and forgets refused actions", () => {
+    const disk = storage();
+    const open = () => new PendingEventsStore("server", "actor", "tab", disk);
+    const before = open();
+    track(before);
+    expect(before.persist().saved).toBe(true);
+    const after = open();
+    sent(after);
+    after.settle({ clientEventId: "01", kind: "busy", retryAfterMs: 20 }, 1);
+    expect(sent(after, 20)).toEqual([]);
+    expect(sent(after, 21)).toEqual(events().slice(0, 2).map(encodeMessage));
+    after.settle({
+      clientEventId: "01",
+      kind: "rejected",
+      reason: { class: "policy" },
+    });
+    after.reconnect();
+    expect(sent(after)).toEqual([encodeMessage(events()[2])]);
+    const [text] = disk.data.values();
+    expect(Object.keys(JSON.parse(text)[0]).sort()).toEqual(
+      ["bytes", "clientEventId", "instance", "label", "space"],
+    );
+    expect(sent(open())).toEqual([encodeMessage(events()[2])]);
+  });
+
+  it("keeps actions separate across principals, deployments and tabs", () => {
+    const disk = storage();
+    const first = new PendingEventsStore("one", "user", "tab", disk);
+    track(first);
+    first.persist();
+    expect(sent(new PendingEventsStore("two", "user", "tab", disk))).toEqual(
+      [],
+    );
+    expect(sent(new PendingEventsStore("one", "other", "tab", disk))).toEqual(
+      [],
+    );
+    expect(sent(new PendingEventsStore("one", "user", "next", disk))).toEqual(
+      [],
+    );
+    expect(sent(new PendingEventsStore("one", "user", "tab", disk)))
+      .toHaveLength(3);
+  });
+
+  for (const fault of ["read", "quota", "silent write"]) {
+    it(
+      "waits for a choice with the full action list on " + fault + " failure",
+      () => {
+        const pending = new PendingEventsStore("origin", "actor", "tab", {
+          ...storage(),
+          getItem() {
+            if (fault === "read") throw new Error("unavailable");
+            return null;
+          },
+          setItem() {
+            if (fault === "quota") {
+              throw new DOMException("Full", "QuotaExceededError");
+            }
+          },
+        });
+        track(pending);
+        let reloads = 0;
+        let choose: (() => void) | undefined;
+        let reported: readonly UnconfirmedAction[] = [];
+        reloadForUpdate(
+          update,
+          pending,
+          () => reloads++,
+          (actions, proceed) => {
+            reported = actions;
+            choose = proceed;
+          },
+        );
+        expect(reloads).toBe(0);
+        expect(reported).toEqual(
+          events().map(({ clientEventId, space, instance }, i) => ({
+            clientEventId,
+            space,
+            instance,
+            label: labels[i],
+          })),
+        );
+        expect(pending.actions).toEqual(reported);
+        choose!();
+        choose!();
+        expect(reloads).toBe(1);
+      },
+    );
+  }
+
+  it("preserves the original snapshot when stored routing metadata is inconsistent", () => {
+    const disk = storage();
+    const open = () => new PendingEventsStore("server", "actor", "tab", disk);
+    const first = open();
+    track(first);
+    first.persist();
+    const [[key, text]] = disk.data;
+    const records = JSON.parse(text);
+    records[2].space = "ee";
+    const corrupt = JSON.stringify(records);
+    disk.setItem(key, corrupt);
+    const fresh = open();
+    let sends = 0;
+    expect(() =>
+      fresh.replay(() => {
+        sends++;
+        return true;
+      })
+    ).toThrow();
+    expect(sends).toBe(0);
+    expect(fresh.persist().saved).toBe(false);
+    expect(disk.getItem(key)).toBe(corrupt);
+  });
+
+  it("leaves restart, expiry and other refusals to the session transport", () => {
+    const disk = storage();
+    const store = new PendingEventsStore("server", "actor", "tab", disk);
+    track(store);
+    const ends: EndSession[] = [{ kind: "closing", reason: "expired" }, {
+      kind: "closing",
+      reason: "restart",
+    }, { kind: "refused", reason: "features", features: ["future"] }];
+    const fail = () => {
+      throw new Error("Unexpected reload");
+    };
+    for (const end of ends) {
+      expect(reloadForUpdate(end, store, fail, fail)).toBe(false);
+    }
+    expect(disk.data.size).toBe(0);
+  });
+});
