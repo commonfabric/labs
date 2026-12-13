@@ -345,8 +345,19 @@ archive.
   are carried only as data, where the rewritten pattern has a field for
   them, and nothing treats them as the issuer or the time of the event. A
   carry map names, for each label class of source document it accepts, the
-  verb and the destination. A source document with no label, or with a
-  label class the carry map does not name, is not carried.
+  verb and the destination. A source document with no label is of the
+  class _no label_, which a carry map names as it names any class. Such a
+  document is governed by its space (D38). The source adds no
+  confidentiality and no integrity to the carried value and the tool gives
+  it no label, so in a destination that declares no policy a principal
+  with the `reader` role or higher reads it and a principal with the
+  `writer` role or higher changes it through the pattern's verbs
+  ([SPACE-10](21-spaces-and-membership.md#members-and-roles)), as the
+  carried member relation gives those roles (LIFE-76, LIFE-77). A policy
+  the destination declares applies to it as to any event's argument. Its
+  destination is in the space that the document's own space is carried
+  as. A source document with a label class the carry map does not name is
+  not carried.
 - **LIFE-35.** What was carried is checked against the source. For each kind
   on the carry list and a stated set of viewers, the fields of each carried
   entity, read through today's runtime on the copy, are compared with what
@@ -750,13 +761,17 @@ an outcome, a retry key, and a place in the batch log
   thing left behind. The check of LIFE-35 runs for three viewers with
   different access. The tool holds sessions of the transition principal and
   of the principals it makes for the check and no other key, and the
-  originals are unchanged.
+  originals are unchanged. A source document with no label is carried
+  where the carry map names that class. In a destination that declares
+  no policy, a carried member with the `reader` role reads it, one with
+  the `writer` role changes it through the pattern's verb, and a
+  principal with no role gets the refusal a missing space gets.
 - **T-LIFE-6. What is not carried.** A source value with the shape of a
-  reference in a data field stays data. A source document with no label,
-  and one whose label class the carry map does not name, are not carried
-  and are reported. A source value the destination's type cannot hold is
-  left out, and the rest of the transition completes. A 64-bit integer and
-  the text of that integer have different fingerprints.
+  reference in a data field stays data. A source document whose label class
+  the carry map does not name is not carried and is reported. A source value
+  the destination's type cannot hold is left out, and the rest of the
+  transition completes. A 64-bit integer and the text of that integer have
+  different fingerprints.
 - **T-LIFE-7. Carried rows are handler rows.** A carried entity's rows
   equal the rows the same verb writes for any client that sends the same
   arguments: their labels, and the transition principal as issuer. After
@@ -946,11 +961,6 @@ first two are parked until the milestone on lifecycle.
 - **The carry list and the list of rewritten patterns** are the owner's to
   choose, and neither is chosen. The transition tool and the rewrite are
   sized by them.
-- **Data written with no label.** LIFE-34 carries no document that has no
-  label. A deployment whose data was written before labels existed
-  carries nothing unless the data is labeled before the stop of LIFE-36,
-  or unless a carry map may name the class "no label" and the owner
-  accepts, per kind, the label the verb gives. The owner decides which.
 - **Authorship of carried data.** A carried entity is issued by the
   transition principal (LIFE-34), so the person who wrote it under today's
   runtime cannot later act on it as its issuer. If that is wanted for a

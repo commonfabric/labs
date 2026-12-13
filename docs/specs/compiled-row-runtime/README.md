@@ -173,9 +173,10 @@ open to review.
 | D35 | The command line is a binary in Rust on a client library in Rust, separate from the command line of the runtime this engine replaces, and takes its name at the cutover. The agent harness, the mount, and the shell keep the TypeScript row client. | Proposed |
 | D36 | One connection carries several sessions, each opened by its own proof and each one principal, so a client acts as a person and as the person's profiles on one connection. | Proposed |
 | D37 | A person may let a profile read as the person, by a delegation from the person to the profile. What is read keeps the person's label, and nothing is written as the person. It holds in every deployment, and a scope finer than a delegation's scope states is left open. | Ruled |
-| D38 | A pattern's later versions reach a space as releases that the pattern's publisher signs and a space's owner follows, per lineage and per space. The server installs a release on an occasion, with no session sending it, and the upgrade acts as the owner who recorded the follow, with the publisher and the release in its record. | Proposed |
-| D39 | An upgrade under a follow never puts in force more than an owner accepted: what a release adds past its own rows is installed inactive, and what widens something accepted waits for an owner. | Proposed |
-| D40 | A grant carries to a successor by the identifier it names or by a succession statement. A release statement is a succession statement, a follow names the publisher for its owners' statements, and nothing carries across two lineages. | Proposed |
+| D38 | Data that the runtime this engine replaces wrote with no label is governed by its space when it is carried. Whoever may read the space reads it, and whoever may write the space writes it. The transition adds no label to it. | Ruled |
+| D39 | A pattern's later versions reach a space as releases that the pattern's publisher signs and a space's owner follows, per lineage and per space. The server installs a release on an occasion, with no session sending it, and the upgrade acts as the owner who recorded the follow, with the publisher and the release in its record. | Proposed |
+| D40 | An upgrade under a follow never puts in force more than an owner accepted: what a release adds past its own rows is installed inactive, and what widens something accepted waits for an owner. | Proposed |
+| D41 | A grant carries to a successor by the identifier it names or by a succession statement. A release statement is a succession statement, a follow names the publisher for its owners' statements, and nothing carries across two lineages. | Proposed |
 
 ## Conventions
 
