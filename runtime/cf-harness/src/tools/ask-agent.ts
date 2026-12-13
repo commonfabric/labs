@@ -3,8 +3,9 @@
  * which reads the web in the read-only session it is handed, or a logged-in
  * agent, which reads exactly one locked-down session. A question that hands
  * a logged-in agent hits of the person's data released to its site starts a
- * reader instead, which does not scroll. The main agent gives the schema of
- * the answer it wants, and gets back a typed value or nothing.
+ * reader instead, which does not scroll outside a reading run. The main agent
+ * gives the schema of the answer it wants, and gets back a typed value or
+ * nothing.
  *
  * A question carries everything the main agent has read, so it goes only to
  * an agent whose ceiling admits that.
@@ -101,7 +102,7 @@ const INPUT_SCHEMA: JSONSchema = {
       type: "array",
       items: { type: "string" },
       description:
-        "Value references the agent may read. For a research agent: values state_need released to the task, which your question names by their references, such as a postal code to search near. For a logged-in agent: values from loom_search_released for its session's site, which it reads without scrolling, such as a code inside a message the site sent.",
+        "Value references the agent may read. For a research agent: values state_need released to the task, which your question names by their references, such as a postal code to search near. For a logged-in agent: values from loom_search_released for its session's site, which it reads without scrolling, such as a code inside a message the site sent. In a reading run, only the one reference your task gives you to what its need asks for, with which a logged-in agent may still scroll.",
     },
   },
   required: ["role", "session", "question", "answer"],

@@ -756,6 +756,22 @@ row, so that `none` rests on CFS sending a row for every source it asked. No
 ruling here makes the snapshot current: the conformance statement's §12 records the gap until the snapshot is
 regenerated at a commit that holds the section.
 
+Two later parts of the same work also admit more than the snapshot's pin, which
+predates §13.13.19, at the strict default with no default-off dial. Neither
+satisfies step 4 above. The first is the reading run. With `at`, a need releases
+to another site or to the task what a signed-in session at the named site
+showed. specs#125 rules it (BD36), as an exception to S1 of §13.13.19.11. That
+the run's reader scrolls, and that the run holds by reference a need's text that
+a page influenced, are specs#126's, which is pending. A reading run starts only
+for a browser host that declares that it keeps the scopes these runs work in.
+That declaration says what the host can do, and is no dial. The second is the
+consent checker's answer. The checker names the one consent of the run that
+covers an action, a need or a start, as specs#126 has it, where specs#125 has it
+answer true or false. An action, need or start that it finds one of the person's
+requests covers therefore goes on when the job's standing grant ends. The
+deciding sites of both carry the marker naming specs#126. The gap closes when
+the snapshot is regenerated at a commit that holds the rulings.
+
 The labels and provenance of `web_fetch` in runs that do not browse
 (`runtime/cf-harness/src/cfc-web-fetch.ts`, the picture write in
 `runtime/cf-harness/src/tools/web-fetch.ts`, the `web_fetch` observation in

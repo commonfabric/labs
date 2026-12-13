@@ -2,8 +2,10 @@
  * The logged-in agent's view of its one locked-down session, which a reader
  * and a checker share: reading the page, its prose and its elements, and
  * nothing that changes it. A reader holds values released to the session's
- * site, and does not scroll, since the page observes a scroll. The session
- * is the agent's by construction, so no call names one.
+ * site, and does not scroll, since the page observes a scroll, but for one of
+ * a reading run (CFC BD36), whose only such value is its need's text, which was
+ * released to the site before the run started. The session is the agent's by
+ * construction, so no call names one.
  */
 
 import type { JSONSchema } from "@commonfabric/api";

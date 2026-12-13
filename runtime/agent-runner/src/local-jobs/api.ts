@@ -19,8 +19,9 @@
  *   the slot held for them when the lane has at least two slots.
  *   `quotedContext` is a JSON object the model receives in a user message
  *   before the task. Harness guidance may follow the snapshot. When present,
- *   `context` is job metadata. Jobs that browse in sessions exclude both
- *   fields from their model input.
+ *   `context` is job metadata. Otherwise the model receives `context`, less
+ *   the command host's ids, in its instructions. The main agent of a browsing
+ *   run that a job starts receives neither field.
  *   A follow-up replaces that snapshot, clearing it if the field is omitted.
  *   `context.browsingScope`, when present, names the conversation whose
  *   browsing scope the job's sessions belong to, a nonempty string of at
@@ -36,8 +37,8 @@
  *   top-level context string or a string member of its array, as given or
  *   with each payment card number described as the store writes it, so a value
  *   shaped like a card number also matches the jobs that hold another ending
- *   in the same four digits: a `context` is shown to models as the person's
- *   screen, and the store holds it described. Values
+ *   in the same four digits: the store holds a `context` described, since
+ *   one given without `quotedContext` is shown to models. Values
  *   may be empty and have at most 4,096 UTF-16 code units; names and cursor ids
  *   are nonempty and have at most 200. `nextCursor` is the id of the last
  *   returned job when more match, otherwise null; pass it as
@@ -81,8 +82,9 @@
  *
  * The API hands out jobs, messages and events as the store holds them, so no
  * answer holds a payment card number: the store describes each, by words that
- * show only its last four digits, in every string it writes but those that
- * hold ids, tokens, digests, codes and labels (`./store.ts`). Only the
+ * show only its last four digits, in every string and field name it writes
+ * but those that hold ids, tokens, digests, codes and labels (`./store.ts`).
+ * Only the
  * browser host's stream carries a number the person wrote, into the field it
  * is entered in.
  *

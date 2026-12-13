@@ -31,9 +31,9 @@
  * person's sources comes to the error `consent-ended` instead of an outcome,
  * and keeps its count. A need rests on the consent the consent checker names
  * as covering it, or, where no checker judged it, on the run's standing grant
- * while it holds one. Of a released
- * value the main agent reads the closed forms, and holds every other string by
- * a value reference.
+ * while it holds one. Of a value that a search found, released to the task, the
+ * main agent reads the closed forms, and holds every other string by a value
+ * reference. It holds so every form of one released to a site.
  */
 
 import type { JSONSchema } from "@commonfabric/api";
@@ -190,7 +190,7 @@ const INPUT_SCHEMA: JSONSchema = {
     at: {
       type: "string",
       description:
-        "Only where the value is in the person's account at a site and not in their data: that https site, such as https://benefits.example. A run of its own reads it there, signed in as the person, and the site learns what you ask for.",
+        "Only where the value is in the person's account at a site and not in their data: that https site, such as https://benefits.example. A run of its own reads it there, signed in as the person, and the site learns what you ask for. You hold the value by reference, whatever its form.",
     },
   },
   required: ["what", "level", "schema", "why", "to"],
@@ -205,7 +205,7 @@ export const stateNeedTool: HarnessToolDefinition<
     toolId: "state_need",
     title: "State Need",
     description:
-      "State that the task needs something of the person's that their words name and do not contain, and have it found in their data and released at the precision and in the form you state: to the task, or to one locked-down session's site. State a need only where a reasonable person who gave this task would expect that data to be used for it and would not be surprised. You learn whether a value was released, read its booleans, numbers, dates and listed strings, and hold any other string as a value reference.",
+      "State that the task needs something of the person's that their words name and do not contain, and have it found in their data and released at the precision and in the form you state: to the task, or to one locked-down session's site. State a need only where a reasonable person who gave this task would expect that data to be used for it and would not be surprised. You learn whether a value was released. Of one found in their data and released to the task, you read its booleans, numbers, dates and listed strings, and hold any other string as a value reference. One released to a session's site, or read at a site with at, you hold as value references alone.",
     effectClass: "side-effect",
     inputSchema: INPUT_SCHEMA,
     tags: ["loom", "browsing"],

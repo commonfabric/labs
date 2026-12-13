@@ -85,7 +85,10 @@ import {
 import type { BrowsingStartReceipt } from "../contracts/browsing-receipt.ts";
 import type { HarnessToolDefinition } from "./types.ts";
 
-/** A need whose value the starter supplies, as a call states it. */
+/**
+ * A need of the task's, as a call states it, with the value the starter found
+ * or the site to read it at: one of `value` and `at`, and not both.
+ */
 export interface StartBrowsingNeedInput {
   what?: string;
   level?: string;
@@ -93,10 +96,17 @@ export interface StartBrowsingNeedInput {
   why?: string;
   to?: unknown;
 
-  /** The value, as the starter found it, at the need's level. */
+  /**
+   * The value, as the starter found it, at the need's level. The main agent
+   * reads its closed forms where it goes to the task.
+   */
   value?: unknown;
 
-  /** In place of `value`: the site whose signed-in session shows it. */
+  /**
+   * In place of `value`: the site whose signed-in session shows it, where a
+   * reading run reads it before the browsing run starts. The main agent is
+   * given it by reference, whatever its form.
+   */
   at?: unknown;
 }
 
@@ -187,7 +197,7 @@ const INPUT_SCHEMA: JSONSchema = {
       type: "array",
       items: NEED_SCHEMA,
       description:
-        "What the task needs of the person's that you already found, each at the coarsest precision and in the narrowest form that serve it.",
+        "What the task needs of the person's: each with the value you already found, or with the site whose signed-in account shows it (at), and at the coarsest precision and in the narrowest form that serve it.",
     },
     continues: {
       type: "boolean",

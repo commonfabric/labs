@@ -4229,21 +4229,25 @@ applies them in this order:
    than a fixed amount of work to check is refused.
 2. **A basis, for a need to the task.** The need is `uninfluenced` when the
    label of the main agent's context holds no caveat. Otherwise the consent
-   checker is asked whether the person's request covers the need, and its `true`
-   is recorded as `NeedConsented`. With neither, the tool answers with the error
-   `refused` before any search. Once its basis is settled, a need for the task
-   is counted before anything is searched, and a run counts at most eight; the
-   ninth is `refused` too. A need keeps its count once its search has read the
-   person's sources, whether it comes to a value, to `none`, to `failed`, or to
-   a refusal of what it read (`unlabeled-hit`, `not-the-persons-alone`,
-   `consent-ended`), since each says something of their data; one whose search
-   told nothing, or that stopped with an exception, gives it back. A refusal
-   before the search tells only of the need and of what its agent had read, and
-   nothing of the person's data. A need to a site takes no basis: R-declassify
-   decides it. Once the standing grant a need rests on has ended, a need that
-   has been searched comes to no outcome, a value, `none` or `failed`, but to
-   the refusal `consent-ended`. One that the consent checker found a request of
-   the person's covers does not rest on the grant.
+   checker names the one of the run's consents that covers the need, as it does
+   for an action, or `none`. The verdict is recorded as `NeedConsented`, which
+   holds the need, the consent named (`intentId`) and the checker's run
+   (`assessor`), and the need's release rests on that consent. With neither, the
+   tool answers with the error `refused` before any search. Once its basis is
+   settled, a need for the task is counted before anything is searched, and a
+   run counts at most eight; the ninth is `refused` too. A need keeps its count
+   once its search has read the person's sources, whether it comes to a value,
+   to `none`, to `failed`, or to a refusal of what it read (`unlabeled-hit`,
+   `not-the-persons-alone`, `consent-ended`), since each says something of their
+   data; one whose search told nothing, or that stopped with an exception, gives
+   it back. A refusal before the search tells only of the need and of what its
+   agent had read, and nothing of the person's data. A need to a site whose
+   value the search finds takes no basis: R-declassify decides it. The exception
+   is a need that names, with `at`, a site its value is read at (below), which
+   takes a basis whatever its destination. Once the standing grant a need rests
+   on has ended, a need that has been searched comes to no outcome, a value,
+   `none` or `failed`, but to the refusal `consent-ended`. One that the consent
+   checker found a request of the person's covers does not rest on the grant.
 3. **The search.** `loom search` runs with `what` as its query. A search that
    finds nothing answers `none`. A search that gave no answer is an error and
    not an outcome, as it is for `loom_search_released`: `failed` when the search
