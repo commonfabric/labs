@@ -115,7 +115,7 @@ and its state.
   what the database and the journal say:
 
   | Found at start | Action |
-| --- | --- |
+  | --- | --- |
   | A request with no attempt reserved | Dispatch from step 2 |
   | An attempt reserved, no egress record, the sink honors idempotency keys | Send again with the same key |
   | An attempt reserved, no egress record, the sink does not | Fence the request. It is not sent again. It is shown to the space's owner for reconciliation, and its response is of kind `unknown`. |

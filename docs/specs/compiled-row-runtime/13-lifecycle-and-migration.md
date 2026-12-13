@@ -280,6 +280,38 @@ archive.
   reference between two carried entities becomes a reference to the new
   identifier. A reference to something that was not carried is left out
   and reported.
+- **LIFE-76.** A principal is carried as an ML-DSA-65 principal
+  ([IDENT-23](22-identity-and-delegation.md#principals)) or not at all.
+  The tool reads, from the record that decides it in today's runtime, the
+  binding of each Ed25519 principal, and writes the identifier of the
+  bound ML-DSA-65 key wherever a carried member entry, label, or
+  user-scope value named that principal. A principal with no binding is
+  not carried: what names it is left out and reported. A profile, whose
+  key no one holds, is carried with a key the tool makes for it: the tool
+  verifies the profile's earlier root statement, signs a control
+  statement ([IDENT-11](22-identity-and-delegation.md#representing-a-principal))
+  to the person that statement named, as carried, and discards the key.
+  The report holds the map from each earlier identifier to its new one,
+  for a product that keeps principals outside a space. The engine reads
+  no binding and no earlier statement at any time.
+- **LIFE-77.** The tool makes a carried space as any client does
+  (LIFE-28). For each one it makes a key, signs a genesis that names the
+  transition principal as first owner, and sends `create`
+  ([SPACE-5](21-spaces-and-membership.md#what-a-space-is)), so the space
+  has a new identifier (LIFE-31). As owner it saves the rewritten
+  patterns and calls their verbs. It then sends a `grant` for each
+  carried member, with the principals of LIFE-76, and `leave`. The
+  evidence for those grants is of the kind `terminal`
+  ([SPACE-25](21-spaces-and-membership.md#the-space-instance)): the tool
+  shows the operator the member lists it carries, and the operator's
+  confirmation at its prompt is the gesture. A space whose carried
+  members hold no owner is not carried. A home space is not carried,
+  because only its person can sign its genesis: each person creates
+  theirs after this engine opens. The tool writes the addresses of the
+  carried spaces each person is a member of as rows of a space it makes
+  for that purpose, each row readable by its person, and a product reads
+  them from there. When the tool has finished, the transition principal
+  holds a role in that one space and in no other.
 - **LIFE-32.** A value becomes a reference only where the carry map says
   the field is one. A value that merely has the shape of a reference is
   carried as data.
@@ -403,7 +435,7 @@ an outcome, a retry key, and a place in the batch log
   a save may carry either, both, or neither:
 
   | | The claim (LIFE-54) | The condition (LIFE-64) |
-| --- | --- | --- |
+  | --- | --- | --- |
   | What the client states | The hash of the plan it expects the compile to give | The revision it read from the space |
   | What it is compared with | The plan the server compiled from this bundle | What the space holds when the event commits |
   | What a mismatch means | The client's compiler and the server's differ, or the bundle changed on the way | Someone else saved after the editor read |
@@ -425,7 +457,7 @@ an outcome, a retry key, and a place in the batch log
   owner:
 
   | View | Rows |
-| --- | --- |
+  | --- | --- |
   | `lineages` | Each lineage the space holds: its identifier, the hash of the plan it runs, its revision, whether it has a bundle, the bundle's identity, and its succession (LIFE-62) |
   | `instances` | Each instance: its identifier, its lineage, the row that owns it where one does, the principal that made it, and the position it was made at |
   | `branches` | Each branch: its identifier, the position it was made from, and the principal that made it |
@@ -493,7 +525,7 @@ an outcome, a retry key, and a place in the batch log
 ## Failure modes this design rules out
 
 | Failure | Prevented by | Found by | Evidence |
-  | --- | --- | --- | --- |
+| --- | --- | --- | --- |
 | A rewritten pattern lets a person act whom the original kept out | LIFE-39 to LIFE-41 | T-LIFE-9 | B-131 |
 | One writable value shared by two children has no counterpart | The migration cases; D6 | T-LIFE-10 | B-132 |
 | Membership, order, and item identity of a collection, and field-level labels of nested values, are lost | The migration cases; module 05 | T-LIFE-10 | B-133 |
@@ -503,6 +535,8 @@ an outcome, a retry key, and a place in the batch log
 | An importer and the live handlers produce different rows from the same events | LIFE-28: there is no importer, and the tool calls the handlers | T-LIFE-7 | B-137 |
 | An import leaves a sequence where the next value collides with an imported one | LIFE-28, LIFE-31, and system-minted identity (D5) | T-LIFE-7 | B-138, A-023 |
 | A value shaped like a capability is imported as one | LIFE-32 | T-LIFE-6 | B-139 |
+| Principals are carried under keys of the earlier kind, so the engine has to accept those keys and their bindings for as long as it runs | LIFE-76 | T-LIFE-23 | E-065 |
+| A carried space is created or given its members by a path only the transition has, which then stays in the server | LIFE-77 | T-LIFE-23 | E-054 |
 | A label comparison with no baseline accepts a downgrade | LIFE-34 | T-LIFE-6 | B-140 |
 | A bridge emits an address the old reference parser refuses | LIFE-26: there is no bridge. LIFE-52 | T-LIFE-11 | B-141 |
 | A fingerprint maps two different values to one | LIFE-33 | T-LIFE-6 | B-142 |
@@ -674,6 +708,22 @@ an outcome, a retry key, and a place in the batch log
   effect, and leaves the main line's positions unchanged. A `save` that
   names the branch reports the upgrade's changes and installs nothing on
   the main line. A `reader` is refused `history` and `branches`.
+- **T-LIFE-23. Principals and spaces through the transition.** A copy
+  holds a person with a binding, a person with none, a profile, a home
+  space, and a social space with both people and the profile as members.
+  After the transition the bound person opens a session with the
+  ML-DSA-65 key, reads in the social space what the original let them
+  read, creates a home space, and finds the social space's address in
+  the rows the tool left for them and no row left for anyone else. The
+  person with no binding is in no member relation and is in the report.
+  The profile's person opens a session as the profile with the new
+  control statement, and the tool's key for the profile is found
+  nowhere. A session opened with the earlier key, alone or in the bound
+  form, is refused. The report maps each earlier identifier to its new
+  one. Every space the tool made has a signed genesis and a recorded
+  `grant` with evidence for each carried member, and the transition
+  principal holds a role only in the space of LIFE-77's last sentence. A
+  run of the tool with its input closed makes no grant.
 
 ## Interfaces to other modules
 

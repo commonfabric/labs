@@ -57,12 +57,12 @@ lists what does.
 
   ```text
   cf://bakery.example
-  cf://bakery.example/did:key:z6MkhBakerySpace
-  cf://bakery.example/did:key:z6MkhBakerySpace/orders
-  cf://bakery.example/did:key:z6MkhBakerySpace/orders/add
-  cf://bakery.example/did:key:z6MkhBakerySpace/~space/members
-  cf://bakery.example/did:key:z6MkhBakerySpace/cfrow1:9f2c...41/flavor
-  cf://bakery.example/did:key:z6MkhBakerySpace/cfrow1:9f2c...41/tasters/0/name
+  cf://bakery.example/did:peer:3zQmBakerySpace
+  cf://bakery.example/did:peer:3zQmBakerySpace/orders
+  cf://bakery.example/did:peer:3zQmBakerySpace/orders/add
+  cf://bakery.example/did:peer:3zQmBakerySpace/~space/members
+  cf://bakery.example/did:peer:3zQmBakerySpace/cfrow1:9f2c...41/flavor
+  cf://bakery.example/did:peer:3zQmBakerySpace/cfrow1:9f2c...41/tasters/0/name
   ```
 
   The row identifiers in these examples are shortened for the page.
@@ -93,7 +93,10 @@ lists what does.
 
 - **ADDR-6.** A row identifier is written as `cfrow1:` followed by its 32
   bytes in lowercase hexadecimal. An instance is designated by the
-  identifier of its instance row.
+  identifier of its instance row. This holds for the root instance as for
+  any other: its identifier is minted when the instance is made
+  ([DATA-17](05-data-model.md#identity)), is not the hash of its plan,
+  and stays when its lineage is upgraded.
 - **ADDR-7.** A _name_ designates what the space's `names` relation binds
   it to (ADDR-17). An address with a name is resolved when it is used and
   may designate another entity later. A reference stored in a row, an
@@ -141,10 +144,10 @@ lists what does.
   reference is never sent in a message and never stored.
 
   ```text
-  base       cf://bakery.example/did:key:z6MkhBakerySpace/orders
-  typed      add                  -> .../did:key:z6MkhBakerySpace/add
-  typed      ./orders/add         -> .../did:key:z6MkhBakerySpace/orders/add
-  typed      /did:key:z6MkOther   -> cf://bakery.example/did:key:z6MkOther
+  base       cf://bakery.example/did:peer:3zQmBakerySpace/orders
+  typed      add                  -> .../did:peer:3zQmBakerySpace/add
+  typed      ./orders/add         -> .../did:peer:3zQmBakerySpace/orders/add
+  typed      /did:peer:3zQmOther   -> cf://bakery.example/did:peer:3zQmOther
   ```
 
 - **ADDR-13.** There is one reader and one writer of addresses in each
@@ -207,8 +210,9 @@ lists what does.
 - **ADDR-20.** No address of the runtime this engine replaces resolves
   ([LIFE-31](13-lifecycle-and-migration.md#the-transition)), and the
   reader refuses its forms: an address with no scheme, an address with a
-  member or a qualifier after the entity, and a space written as a name
-  that is not an identifier.
+  member or a qualifier after the entity, a space written as a name that
+  is not an identifier, and a space written as the identifier of an
+  Ed25519 key ([IDENT-23](22-identity-and-delegation.md#principals)).
 - **ADDR-21.** A link of a product that designates something in a space
   contains the canonical address as one percent-encoded component. A
   product adds its own state, such as which panel is open, beside the

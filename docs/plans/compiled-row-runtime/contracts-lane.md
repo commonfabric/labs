@@ -42,12 +42,15 @@ against a space the transition wrote.
 
 ## Work packages
 
-C.1 and C.4 start first and need no engine. The other packages each need
-the milestone they name and the packages they name. Packages that own
-different files run at the same time.
+C.0 comes before any other package and before the core lane adds a message, a
+field of an outcome, a check of ownership, or a check of a signature. C.1 and
+C.4 start with it and need no engine. The other packages each need the milestone
+they name and the packages they name. Packages that own different files run at
+the same time.
 
 | Package | Needs | Owns |
 | --- | --- | --- |
+| C.0 What the other packages are built on | M3 | The message envelope, the root instance's row, the outcome record, the role function, the identity library's use |
 | C.1 Vectors and the row-client driver | M1 | The vector files and a test driver |
 | C.2 Sessions | M3, C.1 | The handshake in the server and the client transport |
 | C.3 Builds and assets | M8, C.2 | The manifest and the engine client's reload |
@@ -66,6 +69,47 @@ different files run at the same time.
 | C.16 The agent harness | M9, C.6, C.7, C.9 | `runtime/cf-harness/` |
 | C.17 The home pattern and the shipped protocols | M7, C.10 | The patterns that list a person's spaces and offers |
 | C.18 The conformance kit | C.2 to C.11 | A scripted run for clients outside this repository |
+
+### C.0 What the other packages are built on
+
+- [ ] **Goal.** Five properties that every later package and every later
+      milestone of the core lane relies on, each of which is cheap while
+      little is built on it:
+      1. Every message has a kind, a length, and tagged fields a reader
+         skips (CONN-2, CONN-6).
+      2. The root instance is a row with a minted identifier, like every
+         other instance, and nothing names an instance by a plan's hash
+         (ADDR-6).
+      3. The recorded outcome is a record that holds a result value, the
+         rows created, and a reason class, and a reason is never free
+         text (CALL-11 to CALL-14).
+      4. One function of the core, from a principal and a space to a
+         role, makes every check of what a principal may do, and the
+         member relation has its place in the monotone plane (SPACE-9,
+         SPACE-15).
+      5. A principal is an ML-DSA-65 identifier, every signature is
+         verified through the identity library, a session keeps its
+         signing key apart from its principal, and no field's limit is
+         below a signature's length (IDENT-1, IDENT-4, IDENT-23).
+- **Read first.** The requirements named above, with their sections.
+  The hybrid identity specification (`docs/specs/hybrid-identity.md`).
+- **Files owned.** The message codec in `runtime/core/abi/` and its
+  TypeScript counterpart, the instance table and the outcome record in
+  `runtime/core/store/`, a new `runtime/core/identity/`, and the one
+  module of the core that returns a role.
+- **Rules.** This package adds no message and no verb. The handshake is
+  C.2, the outcome query is C.7, and the member relation's verbs are
+  C.8. Until C.8 fills the member relation, the role function reads the
+  one owner each space has, and it is still the only code that does. A
+  marker is spelled as rule 7 of [the plan](README.md) says.
+- **Tests.** T-CONN-1 for the envelope, T-ADDR-9 for the root instance
+  through an upgrade, T-CALL-1 for a result and T-CALL-8 for reasons,
+  and T-IDENT-13.
+- **Done when.** A search of the sources finds no decoder that reads a
+  message by position alone, no use of a plan's hash as an instance, no
+  outcome built from a string, no check of ownership outside the role
+  function, and no verification of a signature outside the identity
+  library.
 
 ### C.1 Vectors and the row-client driver
 
@@ -181,10 +225,11 @@ different files run at the same time.
 
 ### C.9 Identity and delegation
 
-- [ ] **Goal.** Delegations, chains, control statements in both forms,
-      the session's principal, the narrowing of a session that acts for
-      another, a session's stated scope, and revocation recorded in the
-      issuer's home space (IDENT-1 to IDENT-22, apart from IDENT-21).
+- [ ] **Goal.** The identity library in Rust for ML-DSA-65 principals,
+  delegations, chains, control statements, the session's principal, the
+  narrowing of a session that acts for another, a session's stated scope, and
+  revocation recorded in the issuer's home space (IDENT-1 to IDENT-23, apart
+  from IDENT-21).
 - **Read first.** Identity and delegation. Server host: SERVER-13 to
   SERVER-15.
 - **Files owned.** `base/identity/` for the TypeScript library,
@@ -193,7 +238,7 @@ different files run at the same time.
 - **Rules.** Every rule of this module has a row with no ruling. Each
   site carries its marker (rule 7 of [the plan](README.md)).
 - **Tests.** T-IDENT-2 to T-IDENT-8, T-IDENT-11, T-IDENT-12. T-IDENT-1
-  with C.1.
+  with C.1, and T-IDENT-13 with C.0.
 
 ### C.10 Invitations and senders
 

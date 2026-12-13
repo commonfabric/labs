@@ -134,5 +134,7 @@ something others depend on. Each is confirmed by the owner before it runs.
   the conformance kit of [the contracts lane](contracts-lane.md), or the
   owner has recorded for that surface that the deployment moves without
   it.
+- Every person and profile to be carried has a binding in the record
+  that decides it, or is in the report as left behind (LIFE-76).
 - A client older than the cutover is refused with `update-required`, and
   no client of the replaced runtime can open a session (CONN-7).

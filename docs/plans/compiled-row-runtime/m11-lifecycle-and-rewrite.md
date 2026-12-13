@@ -133,8 +133,12 @@ M11.1's parity harness and M11.6's skill exist.
   or taken off the list, and the owner decides which. The tool never writes
   to a database it reads. A thing it cannot carry is left out and reported,
   and does not stop the run (LIFE-30). It carries nothing as a reference
-  because it looks like one (LIFE-32).
-- **Tests.** T-LIFE-5, T-LIFE-6, T-LIFE-7.
+  because it looks like one (LIFE-32). It carries a principal as the
+  identifier of its bound ML-DSA-65 key (LIFE-76), and it makes each
+  carried space with `create`, `grant`, and `leave` (LIFE-77). The
+  identity library's check of an earlier statement is called from this
+  package and from nowhere in the engine.
+- **Tests.** T-LIFE-5, T-LIFE-6, T-LIFE-7, T-LIFE-23.
 
 ### M11.5 The tools
 

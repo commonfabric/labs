@@ -245,11 +245,18 @@ may read is not withheld because another part is confidential.
   client knows how long an uncertain event can still be resolved. A
   record that a product needs for longer is a row its pattern writes, and
   not the outcome.
-- **CALL-23.** The recorded outcome, as its principal can retrieve it, is
-  the _receipt_ of the event. The engine signs no receipt and issues no
-  token for one. A party other than the sender that needs to know an
-  action took effect reads the rows the action wrote, under its own
-  access.
+- **CALL-23.** The recorded outcome, as its principal can retrieve it, is the
+  _receipt_ of the event, and it gives three things. An action runs at most once
+  for one client event identifier, for as long as the engine runs: a second
+  sending within the retry window finds the record (STORE-15), and one after it
+  is refused (STORE-17). The result is stored with the record, in the
+  transaction that commits the handler's writes (STORE-19), so no position
+  exists at which the action took effect and its result is not recorded. And a
+  client that derives the identifier from what caused the action, as
+  [EFFECT-43](10-effects-and-agents.md#tools) does for a tool call, sends the
+  same event however often the cause is handled. The engine signs no receipt and
+  issues no token for one. A party other than the sender that needs to know an
+  action took effect reads the rows the action wrote, under its own access.
 
 ### A commit and an effect
 

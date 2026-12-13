@@ -26,11 +26,30 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
 
 ### Principals
 
-- **IDENT-1.** A principal is an identifier of a public key, in the formats
-  of one identity library. The server, the core's hosts, and every client
-  this repository ships verify signatures and statements with that library
-  and with no other code. A space's identifier is such an identifier too
+- **IDENT-1.** A principal is the identifier of an ML-DSA-65 key, and a
+  signature by a principal is that key followed by its ML-DSA-65
+  signature, both as the hybrid identity specification
+  (`docs/specs/hybrid-identity.md`) defines an ML-DSA-65 identifier and
+  an ML-DSA-65 principal's signature. One identity library implements
+  them, in TypeScript and in Rust, and each implementation reads that
+  specification's vectors. The server, the core's hosts, and every client
+  this repository ships verify signatures and statements with that
+  library and with no other code. A space's identifier is such an
+  identifier too
   ([SPACE-1](21-spaces-and-membership.md#what-a-space-is)).
+- **IDENT-23.** The engine accepts no other identifier and no other
+  signature. An identifier of an Ed25519 key names no principal and no
+  space. A bare Ed25519 signature, a signature in the bound form, a
+  binding statement, and a replacement statement are refused wherever a
+  signature is read: when a session opens, in a genesis, in a delegation,
+  in a revocation, in evidence of a gesture, and in a server's
+  description. Every key that the engine or a client of it makes is an
+  ML-DSA-65 key: a person's, a device's, a space's, a profile's, an
+  agent's, and a deployment's. A principal signs what opens an exchange
+  or outlasts one, which are the statements in that list, and signs no
+  event. No limit on the length of a field or a message is below what
+  `open` needs for a chain of four delegations
+  ([IDENT-7](#a-delegation)).
 - **IDENT-2.** A principal is a person, a profile, an agent, or a service.
   The identifier does not say which, and no check reads the kind. The four
   differ in how they come to act:
@@ -133,10 +152,10 @@ enum Covered<T> { All, Only(Vec<T>) }
   permitted, and no expiry. The profile's key signs it and is then
   discarded. The person, and each device that represents the person,
   opens a session as the profile by presenting the control statement at
-  the head of the chain. The identity library verifies a control statement
-  in the form this module defines and in the root form the identity
-  package already issues for a profile, and gives the server the same
-  verified value for both.
+  the head of the chain. A control statement has this one form. A
+  profile of the runtime this engine replaces is carried with a new key
+  and a new statement
+  ([LIFE-76](13-lifecycle-and-migration.md#the-transition)).
 - **IDENT-12.** A session is one principal and has no other principal's
   access. A session open as a profile does not read what its person may
   read, and a session open as the person does not read what the profile
@@ -268,15 +287,16 @@ social space, and a profile exists so that it does not.
 | A harness cannot bound what a model is shown, because the bound is checked only in the client | IDENT-17 | T-IDENT-8 | E-064 |
 | A server that cannot reach the issuer's home goes on accepting a revoked delegation | IDENT-21 | T-IDENT-10 | E-062 |
 | Two implementations verify a statement differently | IDENT-1 | T-IDENT-1 | E-065 |
-| A profile whose key was discarded cannot be carried into this engine, or is carried by trusting an unverified mapping | IDENT-11 | T-IDENT-11 | E-062 |
+| The engine accepts a signature by a key of the earlier kind, so whoever can forge one acts as any principal that ever had such a key | IDENT-23 | T-IDENT-13 | E-065 |
+| A profile whose key was discarded cannot be carried into this engine, or is carried by trusting an unverified mapping | IDENT-11, LIFE-76 | T-IDENT-11, T-LIFE-23 | E-062 |
 
 ## Tests
 
-- **T-IDENT-1. Vectors.** A file of delegations, chains, control
-  statements in both forms, and revocations, each with the result a
-  verifier returns, is verified by the Rust library and by the TypeScript
-  library with equal results. Every refused vector differs from an
-  accepted one in one part.
+- **T-IDENT-1. Vectors.** The vectors of the hybrid identity
+  specification, and a file of delegations, chains, control statements,
+  and revocations, each with the result a verifier returns, are verified
+  by the Rust library and by the TypeScript library with equal results.
+  Every refused vector differs from an accepted one in one part.
 - **T-IDENT-2. Chains.** A chain is refused when a link has a wider list
   of spaces, a higher role, a verb its predecessor lacks, a looser bound
   on reads, a later expiry, a predecessor that forbids further delegation,
@@ -329,11 +349,21 @@ social space, and a profile exists so that it does not.
   the lease. With the second server unreachable past the lease, a new
   session with a chain from that issuer is refused, and a session with no
   chain is not affected.
-- **T-IDENT-11. A profile from the earlier form.** A control statement in
-  the root form the identity package issues, with the vectors of that
-  package, opens a session as the profile. A statement in that form with
-  an expiry, with a policy, with a command other than the whole space, or
-  with an issuer that differs from its subject is refused.
+- **T-IDENT-11. A profile.** A control statement opens a session as the
+  profile for the person it names and for a device that represents that
+  person. A statement with an expiry, with a scope narrower than every
+  space and verb, with a role below `owner`, with an issuer that is not
+  the profile, or in the root form of the runtime this engine replaces is
+  refused.
+- **T-IDENT-13. One kind of key.** For a session's opening, a genesis, a
+  delegation, a revocation, evidence of a gesture, and a server's
+  description: a signature by an ML-DSA-65 principal is accepted, and a
+  bare Ed25519 signature, a signature in the bound form with a valid
+  binding, and an ML-DSA-65 signature made as another principal with the
+  same key are each refused. A `create` whose space is an identifier of
+  an Ed25519 key is refused, and so is a `grant` to one. A search of the
+  engine's sources finds no Ed25519 verification outside the transition
+  tool.
 - **T-IDENT-12. Races.** A revocation and an event from the revoked
   session are admitted to one batch in each order: the event commits only
   when it precedes the revocation in the batch, and the outcome is the
@@ -382,10 +412,10 @@ proposed behind a marker that names the requirement.
   needs a new key under the same identifier, or a new identifier that
   every member relation accepts in place of the old. The identity library
   decides the form. Until it does, a person's identifier is one key.
-- **Keeping a profile's identifier.** IDENT-11 accepts the root form so
-  that a profile keeps its identifier and its contacts. The alternative
-  is that the transition tool gives every profile a new identifier and
-  maps the old one, and the engine verifies one form only.
+- **A later key for a principal.** The hybrid identity specification
+  leaves unspecified the statement by which a principal hands its
+  authority to a later ML-DSA-65 key. Replacing a root key waits for
+  it.
 - **What an agent may be given.** IDENT-14 lets a person delegate
   standing access. Whether an agent should instead hold access only for
   the length of one request is a rule of

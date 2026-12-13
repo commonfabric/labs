@@ -34,6 +34,7 @@ one.
 | An unreadable row gets the refusal a missing one gets | DATA-61, LABEL-33 | Resolution, description, redemption, and a deleted space use one result |
 | Only the space's owner saves or upgrades a pattern | LIFE-59 | "The owner" is defined in SPACE-12, and the ruling then covers every owner |
 | Who may read a plan's source | LABEL-96 | Who may describe an interface follows it |
+| Identifiers, keys, and signatures are those of the hybrid identity specification, and a later runtime that breaks compatibility drops Ed25519 principals and their bindings | `docs/specs/hybrid-identity.md`, in pull request commonfabric/labs#10546 until it merges. D30 | IDENT-1 and IDENT-23 take the ML-DSA-65 identifier and signature and nothing else |
 | A row with no ruling is built as proposed, marked, and behind a setting where it relaxes a rule | Module 08, rule 7 of the plan | Every rule of modules 21 to 23 on principals and members is built this way |
 
 ## Proposed decisions
@@ -51,7 +52,7 @@ alternative is what was considered and not taken.
 | D27 | A device acts as its person, an agent acts as itself with its issuer's access, and a profile acts as itself | Every delegated session acts as the issuer. Or every delegated session acts as the delegate | A device is the person's own instrument and must not appear in labels. An agent's writes are not the person's, and a policy has to be able to tell | IDENT-9 to IDENT-17, and the table in "Which principal acts" |
 | D28 | Sharing is built from a role, a grant, a delegation, an invitation, and the `sender` role, and products hold the rest | Offers, inboxes, and room allocation as services of the server | Each of those is state with an owner and a label, which is what a space is for. The engine then names no product | SHARE-1 to SHARE-19 |
 | D29 | A save's condition on the lineage's revision, separate from the claim about the plan's hash | One check, on the hash of the plan the space runs | Two editors who change only comments produce equal plans, so a hash does not see the second one overwrite the first | LIFE-63 to LIFE-66 |
-| D30 | Principals keep their identifiers, and a profile keeps its identifier through the control statement already issued for it | New identifiers for profiles, mapped by the transition tool | A profile's key was discarded, so no new statement can be signed for it. The existing statement says exactly what a control statement says | IDENT-11, T-IDENT-11 |
+| D31 | The transition carries a principal as the identifier of its bound ML-DSA-65 key, gives a carried profile a new key, and makes carried spaces as an ordinary client | The engine holds bindings and accepts the bound form. Or a host operation writes carried spaces and their members | D30 rules out the first, and D19 the second. A principal with no binding, and a home space, are left behind | LIFE-76, LIFE-77 |
 
 ## New primitives
 
@@ -95,9 +96,9 @@ and an implementer does not settle one silently.
 | | Question | Module |
 | --- | --- | --- |
 | Q1 | In a social space, is the acting principal the profile or the person? D27 proposes the profile, which changes what the runtime being replaced records | 22 |
-| Q2 | Does a profile keep its identifier (D30), or does the transition give it a new one? | 22 |
+| Q2 | Is a home space's data carried at all? LIFE-77 leaves it, because only a person can create a home space, and leaves each person the addresses of their carried spaces | 13 |
 | Q3 | May an agent hold standing access under a delegation, or only access for the length of one request? | 22, 10 |
-| Q4 | How is a root key replaced when it is lost or exposed, and what does every member relation then accept? | 22 |
+| Q4 | How is a root key replaced when it is lost or exposed? The hybrid identity specification leaves the statement for a later key unspecified | 22 |
 | Q5 | When every owner of a space has lost their keys, may the operator name a new owner, and what record does that leave? | 21 |
 | Q6 | May a home space have readers and writers, or only its person and senders? | 21 |
 | Q7 | Is a space's root lineage enough to say what the space is for, or does a space carry a kind? | 21 |
@@ -151,6 +152,7 @@ above:
 | A listing of a server's spaces or a principal's spaces | D25, SPACE-24 |
 | A space named by a word from which a key is derived | D24, ADDR-20 |
 | An address, a session, or a link of the runtime being replaced | D19, LIFE-31, ADDR-20 |
+| An identifier, a signature, or a binding of an Ed25519 key | D30, IDENT-23 |
 | A message that cancels an event | CALL-26 |
 | A copy of a space's file served by the server | LIFE-74 |
 | A role for a service or an operator by configuration | D26, SPACE-14 |

@@ -82,7 +82,7 @@ Whether a view's rows are files or one file is an
 
 ```text
 <mount>/
-  did:key:z6MkhBakerySpace/       one directory per space
+  did:peer:3zQmBakerySpace/       one directory per space
     ~root/                        the root instance
     ~space/                       the space instance
       names/                      one of its views

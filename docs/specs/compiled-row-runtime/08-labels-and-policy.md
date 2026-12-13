@@ -457,7 +457,7 @@ none (D6).
   A requirement can be stated in three places:
 
   | Where | Stated by | What it requires |
-| --- | --- | --- |
+  | --- | --- | --- |
   | The field | The schema of the pattern that owns it | What any write to the field must carry |
   | The reference | Whoever passes it | What a write through this reference must carry, in addition. A reference passed for reading only states a requirement its recipient cannot meet. |
   | The input | The recipient's plan | What the supplier of a reference must carry before the recipient writes through it |

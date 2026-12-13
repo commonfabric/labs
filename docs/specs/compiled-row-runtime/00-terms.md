@@ -7,7 +7,7 @@ defined once, here or in the module that owns it, and the module is named.
 ## People and places
 
 - **Principal.** An identity that acts: a person, a profile, a service, or
-  an agent. It is the identifier of a public key
+  an agent. It is the identifier of an ML-DSA-65 key
   ([22](22-identity-and-delegation.md)).
 - **Space.** A set of state with one member relation, one or more owners,
   one sequencer, and one database file ([21](21-spaces-and-membership.md)).

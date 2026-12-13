@@ -103,7 +103,9 @@ against the registered components (T-CLIENT-1).
 
 The transport and the session are [Server host](11-server-host.md)'s. This
 section fixes what a client and a server say to each other once a session is
-open.
+open. Every message is framed with its kind, its length, and tagged fields
+that a reader can skip
+([CONN-6](17-connection-and-compatibility.md#features)).
 
 | Message | Direction | Carries |
 | --- | --- | --- |
@@ -184,7 +186,9 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
   answered `busy`, as SERVER-53 states, and the client sends it again
   after the stated time.
 
-An event ends in one of five outcomes, and the client acts on each:
+An event ends in one of five outcomes, and the client acts on each.
+[Invocation and outcomes](20-invocation-and-outcomes.md#what-an-outcome-holds)
+states what a committed outcome and a refusal carry:
 
 | Outcome | Sent when | What the client does |
 | --- | --- | --- |
@@ -523,13 +527,13 @@ it. This is the one case in which a rendered tree is stored. Verifying by
 recomputing the disclosure set is a row in
 [Rulings needed](08-labels-and-policy.md#rulings-needed).
 
-- **CLIENT-65.** Evidence of a gesture is produced by the shell's own
-  surface, outside every pattern's elements, and is signed with the session
-  principal's key. The signature covers the plan hash, the template hash, the
-  action node, the session's handles for the instance and the owning row
-  the action belongs to, the positions the surface was drawn at, the digest
-  of the disclosed values, the values the person entered, a nonce the
-  server issued, and the time of the gesture.
+- **CLIENT-65.** Evidence of a gesture is produced by the shell's own surface,
+  outside every pattern's elements, and is signed with the session's signing key
+  ([IDENT-4](22-identity-and-delegation.md#principals)). The signature covers
+  the plan hash, the template hash, the action node, the session's handles for
+  the instance and the owning row the action belongs to, the positions the
+  surface was drawn at, the digest of the disclosed values, the values the
+  person entered, a nonce the server issued, and the time of the gesture.
 - **CLIENT-80.** When the server issues a nonce for a review, it records
   with the nonce the instance, the owning row, the template hash, the
   action node, and the positions of the review. When it verifies evidence

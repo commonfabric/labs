@@ -53,11 +53,12 @@ the retrieval of [Invocation and outcomes](20-invocation-and-outcomes.md).
   to decide which product draws a space reads the root lineage from the
   `space` view (SPACE-16), and a lineage cannot be claimed by a space that
   does not run a plan of it.
-- **SPACE-4.** A space is created by the `create` message and by nothing
-  else. Opening, resolving, subscribing to, or sending an event to an
-  identifier that no space has creates nothing and returns the refusal of
-  [DATA-61](05-data-model.md#references). A server's configuration lists
-  no space into existence: the setup tool
+- **SPACE-4.** A space is created by the `create` message and by nothing else.
+  The transition tool sends it as any client does
+  ([LIFE-77](13-lifecycle-and-migration.md#the-transition)). Opening, resolving,
+  subscribing to, or sending an event to an identifier that no space has creates
+  nothing and returns the refusal of [DATA-61](05-data-model.md#references). A
+  server's configuration lists no space into existence: the setup tool
   ([LIFE-49](13-lifecycle-and-migration.md#tools)) sends `create` like any
   client.
 - **SPACE-5.** `create` is sent on a session that is open with the server
@@ -160,7 +161,10 @@ enum CreateResult {
   falls below what a subscription needs receives a `refusal` for that
   subscription in the frame of the batch that changed the role, and no
   later frame carries the space's rows to it. A session whose principal's
-  role rises needs no new connection.
+  role rises needs no new connection. One function of the core, from a
+  principal and a space to a role, makes every such check. No other code
+  in the core or the server reads the member relation, a list, or
+  configuration to decide what a principal may do.
 
 ```rust
 // Shown for illustration only.

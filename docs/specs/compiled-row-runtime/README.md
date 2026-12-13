@@ -48,7 +48,7 @@ proposed and marked, and the owner rules on it after the build.
 | The CFC specification in `commonfabric/specs` | Kept, and the authority |
 | `runtime/ui`: the `cf-*` components | Kept, and bound to templates through handles. Most of its source files import `runtime-client`, `runner`, or `html` today. Before any component is bound it is moved onto an interface of handles and services that imports none of them, and the components that exist only to show cells are retired ([09](09-client-and-rendering.md)). |
 | `runtime/shell`, `runtime/lib-shell`, `runtime/navigation` | Kept as the application around the engine. The shell loads the WebAssembly build, signs gesture evidence, and draws confirmation surfaces ([09](09-client-and-rendering.md)). Its views import the replaced packages today and are moved onto the browser host. |
-| `base/identity`: principals, keys, signatures | Kept as the format. The core verifies the same signatures, and delegations are specified in [22](22-identity-and-delegation.md). |
+| `base/identity`: principals, keys, signatures | Kept as the one identity library, for ML-DSA-65 principals alone. The core verifies with it from Rust, and delegations are specified in [22](22-identity-and-delegation.md). |
 | Language-model, blob, and connector services | Kept, and reached as connectors ([10](10-effects-and-agents.md)) |
 | `runtime/cli`, `runtime/fuse`, `runtime/state-inspector` | Kept as surfaces, and pointed at the new protocol ([13](13-lifecycle-and-migration.md), [17](17-connection-and-compatibility.md) to [20](20-invocation-and-outcomes.md)). [24](24-surfaces.md) lists what each needs. |
 | `runtime/cf-harness`: the agent harness | Kept as a surface: a client with its own principal that acts for a person ([10](10-effects-and-agents.md), [22](22-identity-and-delegation.md)) |
@@ -158,7 +158,8 @@ open to review.
 | D27 | A device represents its person, and its session acts as the person. An agent or a service acts for a principal as itself: its writes carry its own integrity, and its access is the issuer's, narrowed by the delegation. A profile acts as itself through its person. | Proposed |
 | D28 | The engine's primitives for sharing are a role, a grant, a delegation, an invitation, and a role that sends without reading. Offers, inboxes, rosters, lists of spaces, and meeting rooms are protocols of products, and the engine names no product. | Proposed |
 | D29 | A save may carry a condition on the revision of the lineage it changes, tested at commit. It is separate from the claim about the compiled plan's hash. | Proposed |
-| D30 | Principals keep their identifiers through the transition. A profile keeps its identifier because the identity library verifies its control statement in the form already issued. | Proposed |
+| D30 | Every principal and every space is the identifier of an ML-DSA-65 key. The engine accepts no identifier, signature, or binding of an Ed25519 key. | Ruled |
+| D31 | The transition carries a principal as the identifier of its bound ML-DSA-65 key and gives a carried profile a new key. It makes carried spaces as an ordinary client, and a home space is created by its person. | Proposed |
 
 ## Conventions
 
