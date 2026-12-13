@@ -17,6 +17,7 @@ use commonfabric_core_ir::plan::{ProfileHash, encode_executable};
 use commonfabric_core_server::{
     HostResult,
     auth::{Auth, PROTOCOL},
+    exec_core::ExecSpaceCore,
     http::{HttpConfig, PlanAssets, serve},
     lifecycle::{SessionConfig, description_bytes, open_bytes},
     protocol::*,
@@ -149,12 +150,62 @@ impl Server {
         Self { addr, stop, task }
     }
 
+    async fn start_real(dir: &Path) -> Self {
+        let public = dir.join("public-real");
+        fs::create_dir_all(&public).unwrap();
+        let mut plan = fixture::fixture();
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
+        let plan_path = dir.join("root.plan");
+        fs::write(&plan_path, encode_executable(&plan).unwrap()).unwrap();
+        let plans = Arc::new(PlanAssets::load(&[plan_path]).unwrap());
+        let auth = Auth::new(key(99).did().clone(), [key(1).did().clone()], 0, LIMIT, 4)
+            .unwrap()
+            .with_sessions(
+                key(99),
+                SessionConfig {
+                    lifetime_ms: 90_000,
+                    valid_for_ms: 2_000,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let space = Space::start(
+            SpaceConfig {
+                id: vec![1; 32],
+                database: dir.join("real-space.sqlite"),
+                limits: Default::default(),
+            },
+            ExecSpaceCore::new(plans.clone(), auth.principals(), Default::default()),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, done) = oneshot::channel();
+        let task = tokio::spawn(serve(
+            listener,
+            HttpConfig {
+                static_dir: public,
+                auth,
+                plans,
+            },
+            space,
+            async {
+                let _ = done.await;
+            },
+        ));
+        Self { addr, stop, task }
+    }
+
     async fn shutdown(self) {
         self.stop.send(()).unwrap();
         self.task.await.unwrap().unwrap();
     }
 
     async fn subscribe(&self, kind: ClientKind, resume: bool) -> Vec<u8> {
+        self.subscribe_instance(kind, resume, vec![2; 32]).await
+    }
+
+    async fn subscribe_instance(&self, kind: ClientKind, resume: bool, instance: Vec<u8>) -> Vec<u8> {
         let mut request = format!("ws://{}/ws", self.addr)
             .into_client_request()
             .unwrap();
@@ -193,7 +244,7 @@ impl Server {
             sub_id: 1,
             request_id: 1,
             space: vec![1; 32],
-            instance: vec![2; 32],
+            instance,
             view: 0,
             parameters: vec![],
             window: ViewWindow {
@@ -260,19 +311,44 @@ async fn t_conn_8_checks_each_plan_on_first_and_resume_and_keeps_rows_plan_free(
         ));
     }
     core.profiles.push([7; 32]);
-    let packet = server.subscribe(ClientKind::Engine(core), false).await;
+    let packet = server.subscribe(ClientKind::Engine(core.clone()), false).await;
     let ServerMessage::First(engine) = ServerMessage::decode(&packet).unwrap() else {
         panic!()
     };
     assert!(engine.dictionaries.plans.len() > 4);
+    assert_eq!(engine.rows, vec![9, 8, 7]);
+    // C.6 routes ClientKind::Row through verified structural PlanAssets (READ-12),
+    // so a synthetic OtherProfile without installed PlanAssets refuses without
+    // emitting Closing::Features (CONN-19).
     let packet = server.subscribe(ClientKind::Row, false).await;
-    let ServerMessage::First(row) = ServerMessage::decode(&packet).unwrap() else {
+    assert!(!matches!(
+        Control::decode(&packet),
+        Some(Control::Closing {
+            reason: Closing::Features,
+            ..
+        })
+    ));
+    server.shutdown().await;
+
+    // Against a real installed plan, ClientKind::Row receives identical rows
+    // with zero plan bytes (CONN-19 / READ-12).
+    let real = Server::start_real(dir.path()).await;
+    let engine_packet = real
+        .subscribe_instance(ClientKind::Engine(core), false, vec![])
+        .await;
+    let ServerMessage::First(real_engine) = ServerMessage::decode(&engine_packet).unwrap() else {
         panic!()
     };
-    assert_eq!(row.rows, vec![9, 8, 7]);
-    assert_eq!(row.rows, engine.rows);
+    assert!(real_engine.dictionaries.plans.len() > 4);
+    let row_packet = real
+        .subscribe_instance(ClientKind::Row, false, vec![])
+        .await;
+    let ServerMessage::First(row) = ServerMessage::decode(&row_packet).unwrap() else {
+        panic!()
+    };
+    assert_eq!(row.rows, real_engine.rows);
     assert_eq!(row.dictionaries.plans, 0u32.to_le_bytes());
-    server.shutdown().await;
+    real.shutdown().await;
 }
 
 fn publish(dir: &Path, name: &str, data: &[u8]) -> String {
