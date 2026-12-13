@@ -442,10 +442,14 @@ ends.
 - **LANG-55.** An element name that resolves to none of a known component,
   a pattern, a pattern reference (LANG-89), and a member of a collection
   of instances (LANG-84) is a compile error.
-- **LANG-56.** An event attribute is bound to a verb, to a handler applied
-  to its state, or to a field reference. The arguments are expressions over
-  the row and the view's values. An event attribute the compiler cannot
-  bind is a compile error.
+- **LANG-56.** An event attribute is bound to a verb reference (LANG-111),
+  which a handler applied to its state is, or to a field reference. It is
+  written as the reference, where the component's event is the event the
+  reference takes, or as an arrow function whose body is one call of a
+  verb reference, as `() => cast({ option, color })`. The call's arguments
+  are expressions over the row, the view's values, and the arrow's
+  parameter, which is the component's event. An event attribute the
+  compiler cannot bind is a compile error.
 - **LANG-93.** An action on one item of a list passes the item: the
   attribute's argument is the row, as in `onCheck={toggle({ item })}`,
   which the compiler passes as a reference (DATA-10). The handler then
@@ -528,6 +532,30 @@ ends.
   send against the interface's field and verb, as it declares a write
   through an input (LABEL-45), and the write is admitted or refused at
   commit like any write through a reference (D6).
+- **LANG-111.** A _verb reference_ is typed `Verb<Event>` (DATA-79). An
+  expression gives one in three ways: a handler applied to its state, as
+  `rate({ ratings })`; a verb read from an instance or a member through
+  its interface (LANG-85); and an input typed `Verb<Event>`. The record a
+  handler is applied to has each field of the handler's `State`. A field
+  given as a field, a row, or a collection is bound by reference
+  (LANG-59), and a field given as any other value is bound as that value.
+  A verb reference is used in four ways. A handler calls it with an
+  event, which sends the event (LANG-41). An event attribute is bound to
+  it (LANG-56). The pattern function returns it as a property of its
+  result, which exports it as a verb under the property's name (LANG-42).
+  It is passed as an input of a sub-pattern, an instance, or a pattern
+  reference. No derived value calls one, no row holds one, and no event
+  carries one.
+- **LANG-112.** A verb reference passed as an input keeps the state it was
+  bound to, and no event sent through it changes that state. A host can
+  therefore hand a kind an operation that acts on one message for one
+  participant, and the kind can act on no other. A handler applied inside
+  a view to a row of a list or to a value the view computes is different:
+  that state is computed where the view is shown and reaches the handler
+  as an event's arguments do, so it proves nothing (LANG-32). A handler
+  that the pattern function returns is applied to fields, collections,
+  and inputs of the pattern, and to nothing a view computes.
+
 A pattern is also a value. A host that is handed a kind after it was
 compiled can store it, pass it on, and make instances of it:
 
@@ -654,10 +682,11 @@ a checker of its own, by the rules of this section.
   | An interface that declares a row (LANG-8), as the type of a value | `Row` |
   | An array of a row type, in declared state or as an input | `Collection` |
   | `Writable<T>` | `FieldRef` |
+  | `Verb<Event>` | `VerbRef` (LANG-111) |
   | A function type, as the type of an input (LANG-60) | `QueryRef` |
   | `Map<K, V>` and `Set<T>`, local to a function | `Map`, `Set` |
   | `unknown` | `Opaque` (LANG-21) |
-  | `void`, and `undefined` as a function's whole result | `Unit` |
+  | `void`, as a function's whole result and as the type of an event that carries nothing, and `undefined` as a function's whole result | `Unit` |
 
   The scope, default, and policy types, `Kept`, `Text`, `Anchor`,
   `Vector`, `PatternRef`, and the type a guard narrows to are types of the
@@ -1062,6 +1091,16 @@ implementation plan sets out.
   type of the interface that extends both, and a pattern declared by its
   function's parameter, whose outputs have the type of the function's
   result. Each accepted fixture passes plain evaluation.
+- **T-LANG-22. Verb references.** A host applies a kind and binds, as one
+  of its inputs, a handler applied to one message and one participant.
+  The kind's button sends through that input, and the event acts on that
+  message for that participant. An event a client sends to the same input
+  with other state in its arguments acts on the same message. An event
+  attribute bound to an arrow function that calls a verb reference sends
+  the arguments the arrow computes. A verb reference as a field of a row
+  type, as part of an event's type, and called in a derived value each
+  fail to compile, as does a returned handler applied to a value its view
+  computes.
 
 ## Interfaces to other modules
 

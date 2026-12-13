@@ -417,12 +417,15 @@ name.
   upgrade that would break stored state.
 
 - **DATA-79.** A verb reference names a verb of an instance, or a handler
-  with its state bound. It can be bound as an input of an instance and of
-  a pattern reference, as a `publish` that a host hands to a kind it does
-  not name. Calling it in a handler sends its event (CORE-102), and binding
-  it to an event attribute sends the gesture's event to it (LANG-56). It
-  grants nothing: the event it sends is admitted or refused like any
-  other.
+  with its state bound. It holds the instance, the handler, and a
+  reference or a value for each field of the handler's state that the
+  handler's plan leaves open (PLAN-98). It is stored only in a binding
+  (DATA-33), and the values it holds keep their labels there. It can be
+  bound as an input of an instance and of a pattern reference, as a
+  `publish` that a host hands to a kind it does not name. Calling it in
+  a handler sends its event (CORE-102), and binding it to an event
+  attribute sends the gesture's event to it (LANG-56). It grants nothing:
+  the event it sends is admitted or refused like any other.
 - **DATA-80.** An instance is removed as a row is. A handler removes it
   through a reference to it, admitted as DATA-55 says against the
   instance's owner, and its state rows and bindings go with it (DATA-53).

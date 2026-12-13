@@ -195,7 +195,7 @@ struct Plan {
 | Queries | Operator graphs for derived values, for the lookups handlers make, and for rule triggers | The executor |
 | Constants | Regular expressions and large constant values, each once. A function names one by index. | The verifier, which checks each regular expression against the supported subset and compiles it once at installation |
 | Functions | Bodies in the function representation | The reference interpreter, the executor |
-| Handlers | For each handler: its function, its event and result types, its state references, whether it is an exported verb, whether it is bound (PLAN-97), and its declared reads, writes, creations, effects, and sends | The sequencer, the verifier |
+| Handlers | For each handler: its function, its event and result types, its state, field by field, as a field, a collection, or an input of the instance, or as open (PLAN-98), whether it is an exported verb, whether it is bound (PLAN-97), and its declared reads, writes, creations, effects, and sends | The sequencer, the verifier |
 | Rules | For each rule: its trigger query, its handler, whether it fires for every occurrence or for the latest state, its principal, and its budget | The rule engine |
 | Effect nodes | For each effect: the sink's name, the request function, the response type, whether it is repeatable, and the handler that receives the response | The outbox |
 | Templates | Element trees with holes, regions, keyed lists, component bindings, and event bindings. Each event binding lists the lookups its handler performs, the session-scope fields it reads, and whether it can be predicted ([CLIENT-49](09-client-and-rendering.md) to CLIENT-53). | The client, the server when it fills a first frame, and the verifier (CORE-101) |
@@ -232,14 +232,27 @@ struct Plan {
   names. A binding to a handler that is not in the plan is a compile
   error.
 - **PLAN-97.** A handler's entry is marked _bound_ exactly when an event
-  binding of the plan's templates names the handler, or the plan gives
-  the handler out as a verb reference (DATA-79). The mark is separate
+  binding of the plan's templates, a `verb.bind` instruction, or an input
+  binding of a sub-plan use names the handler (PLAN-98). The mark is separate
   from the mark of an exported verb, and a handler may have both, one, or
   neither. The verifier computes the mark from the templates and the
   functions, and rejects a plan whose stated mark differs. There is no
   second table of handlers that a view may fire and no second kind of
   identifier for them: an event names a handler of the instance's plan,
   and the two marks say who may send to it (CORE-108).
+- **PLAN-98.** A field of a handler's state is either fixed by the plan,
+  as a field, a collection, or an input of the instance the handler
+  belongs to, or _open_, and bound where the handler is applied. A
+  binding of an open field is a reference or a value of the field's
+  type. An exported verb has no open field. An event binding that names
+  a handler lists an expression for each open field beside the
+  expressions for its arguments, and the two are computed and sent the
+  same way. `verb.bind` and an input binding of a sub-plan use give a
+  binding for each open field, and the verb reference they make holds
+  those bindings. The verifier checks each binding's type against the
+  field's, checks that `send.verb` is given an event of the reference's
+  event type, and rejects a `VerbRef` as the type of a field of a row
+  type, of an event, or of a parameter of a pure function.
 - **PLAN-19.** A plan refers to another plan only by hash, in a sub-plan
   use. Installing a plan installs the plans it uses. The same sub-plan used
   at two sites is stored once.
@@ -393,6 +406,7 @@ enum Type {
     Union(Vec<(Tag, TypeId)>),
     Row(RowTypeId),                    // a reference to a row
     FieldRef(RowTypeId, FieldId),
+    VerbRef(TypeId),                   // the type of the event it takes
     Collection(RowTypeId),
     QueryRef(SignatureId),
     Map(TypeId, TypeId), Set(TypeId),  // local to one function
@@ -456,7 +470,7 @@ The instructions, by group:
 | Queries | `query(id, args)`: runs a query of the plan with arguments and gives its rows as an array, or one row that may be absent |
 | Writes | `row.create(relation, record)`, `row.set(row, field, value)`, `row.remove(row)`, `field.set(ref, value)`, `coll.append`, `coll.insert`, `coll.move`, `coll.remove`, `instance.create(use, bindings)` |
 | Pattern references | `pattern.ref(use)` gives a reference to a plan the plan names. `pattern.bind(ref, bindings)` gives one with more inputs bound, and faults on an input already bound. `instance.create_ref(site, ref, bindings)` makes an instance of the plan a reference names (PLAN-88). `label.meets(value, requirement)` tests the integrity a value carries (LANG-91). `reason.of(input)` gives a guarded input's reason (VIEW-81). |
-| Events and effects | `send(handler, event)`, `enqueue(effect, request)`, and `send.member(instance, verb, event)`, which sends an event to a verb of an interface for an instance held by reference, checked against the verb's event type (LANG-85), and `send.verb(ref, event)`, which sends one through a verb reference (DATA-79) |
+| Events and effects | `send(handler, event)`, `enqueue(effect, request)`, and `send.member(instance, verb, event)`, which sends an event to a verb of an interface for an instance held by reference, checked against the verb's event type (LANG-85), and `send.verb(ref, event)`, which sends one through a verb reference (DATA-79). `verb.bind(handler, bindings)` gives a verb reference to a handler of the plan, and `verb.member(instance, verb)` gives one to a verb of an interface for an instance held by reference (PLAN-98). |
 | Context | `ctx.principal`, `ctx.time`, `ctx.random`, `ctx.owner`, in a handler only |
 | Control | `block`, `if`, `switch`, `loop`, `br`, `br_if`, `return`, `fault(reason)`, `local.get`, `local.set`, `call(function, args)` |
 
