@@ -113,13 +113,14 @@ writer moves the pointer.
   the relation of an acceptable replacement as not built.
 - Answered by: FOLLOW-24, FOLLOW-31 to FOLLOW-34.
 
-### F-021 A piece nobody opens is never updated
+### F-021 A piece that nobody opens and no serving runtime starts is never updated
 - Found: Read. Reconciliation runs when a client opens a piece
-  (`PiecesController.openPiece`, `getPieceCell` with `open.reconcile`) and
-  nowhere on a schedule. The header of `source-reconciler.ts` and the
-  "Status" section of the lifecycle specification both state it. Two
-  pieces of one pattern in one space run two versions for as long as only
-  one of them is opened.
+  (`PiecesController.openPiece`, `getPieceCell` with `open.reconcile`),
+  and on a serving runtime before a piece's first start in a tenure
+  (F-023). It runs nowhere on a schedule. The header of
+  `source-reconciler.ts` and the "Status" section of the lifecycle
+  specification both state it. Two pieces of one pattern in one space run
+  two versions for as long as only one of them is opened or started.
 - Answered by: LIFE-15, FOLLOW-15, FOLLOW-21, FOLLOW-23.
 
 ### F-022 A client event that starts a piece does not follow its origin
@@ -262,13 +263,21 @@ writer moves the pointer.
   and the `CF-Released-At` header were added so that a piece refuses a
   release earlier than the one it runs
   (`docs/specs/pattern-imports/pattern-updates.md`, "End-to-end identity
-  check").
+  check"). One exception is kept: where the runtime cannot load the source
+  the piece runs, and the piece's history records no move from the offer
+  to that source, the earlier release is taken as a rescue
+  (`keepsRunningSource` in `source-reconciler.ts`).
 - Answered by: FOLLOW-3, FOLLOW-20.
 
-### F-072 A host that states no release time leaves pieces on old source and reports nothing
-- Found: Read. An answer with no release time is treated as earlier than a
-  recorded one. `docs/development/space-clone-rehearsal.md` says nothing
-  reports it. The time is a setting of the host's deployment.
+### F-072 A host that states no release time cannot move a piece that runs a release with a stated time, and nothing reports it
+- Found: Read. `isEarlierRelease` orders an offer only where the running
+  source has a known release time. An offer with no time is then earlier
+  than the running release and is refused, so the piece stays on its old
+  source. Where the running source has no known time, offers are not
+  ordered and any is taken, until a release that offers that same source
+  confirms it at a stated time, which the piece keeps from then on.
+  `docs/development/space-clone-rehearsal.md` says nothing reports the
+  refusal. The time is a setting of the host's deployment.
 - Answered by: FOLLOW-5, FOLLOW-44, FOLLOW-51.
 
 ### F-081 Data under a moved key or cause becomes unreachable, and nothing throws

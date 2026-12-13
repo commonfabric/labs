@@ -242,10 +242,11 @@ M11.1's parity harness and M11.6's skill exist.
 - [ ] **Goal.** A pattern's owner publishes a lineage and its releases. A
       space whose owner follows the lineage installs each later release
       whole, as one upgrade event that no session sends, with what it
-      adds recorded, and every grant that
+      adds recorded. Each grant of
       [the table of FOLLOW-36](../../specs/compiled-row-runtime/25-releases-and-following.md#what-carries-to-a-successor)
-      lists holds for the successor. A replacement map passes grants to
-      the pattern that replaces another.
+      carries to the successor as its row's check allows, and what
+      FOLLOW-38 lists does not carry. A replacement map passes the grants
+      of FOLLOW-58 to the pattern that replaces another.
 - **Needs.** M11.8, [C.11](contracts-lane.md), and the statement vectors
   of [C.1](contracts-lane.md). The cases on two servers need
   [M10.4](m10-two-servers.md).
@@ -276,23 +277,25 @@ M11.1's parity harness and M11.6's skill exist.
   standing follow and the operator's command (FOLLOW-54, FOLLOW-55). The
   replacement map (FOLLOW-56 to FOLLOW-58). The rows of
   [Rulings needed](../../specs/compiled-row-runtime/25-releases-and-following.md#rulings-needed)
-  that the owner ruled are built as ruled: a release is installed whole
-  (FOLLOW-32), a follow goes on after its issuer leaves (FOLLOW-12), and
-  any session of an owner records one with no evidence (FOLLOW-10). Each
-  open row is built as proposed, and each site is marked with its
-  requirement, as `RULING-PENDING(FOLLOW-28)` is for what a follow
-  conveys. The follow relaxes nothing and has no
-  setting. The parts of FOLLOW-37 and FOLLOW-58 that let a statement by
-  hash hold for another plan are LABEL-97 and stay behind
-  `successor_trust`. With the setting off, a follow still installs
-  releases and a replacement map still passes sink bindings. No occasion
-  compiles, fetches, verifies, or migrates on the path that opens a space
-  (FOLLOW-18). The event holds
-  the statements and the material it installs, so a replay of the log
-  sends no message (FOLLOW-21). The server signs the upgrade record with
-  its own key and holds no key of the issuer (FOLLOW-29). A `save` and a
-  recompilation of a followed lineage are refused at the site that
-  admits a save (FOLLOW-13).
+  that the owner ruled are built as ruled and carry no marker: who
+  records a follow (FOLLOW-10), a follow whose issuer left (FOLLOW-12),
+  the acting principal (FOLLOW-27), whole installation (FOLLOW-32), the
+  installer of a rule (FOLLOW-34), the standing follow (FOLLOW-55), and
+  the replacement map (FOLLOW-56 to FOLLOW-58). Each open row is built
+  as proposed, and each site is marked with its requirement, as
+  `RULING-PENDING(FOLLOW-28)` is for what a follow conveys. The follow
+  relaxes nothing and has no setting. The parts of FOLLOW-37 and
+  FOLLOW-58 that let a statement by hash hold for another plan are
+  LABEL-97 and stay behind `successor_trust` until that row is ruled.
+  With the setting off, a follow still installs releases and a
+  replacement map still passes sink bindings. No occasion compiles,
+  fetches, verifies, or migrates on the path that opens a space
+  (FOLLOW-18). The event holds the statements and the material it
+  installs, so a replay of the log sends no message (FOLLOW-21). The
+  server signs the upgrade record with its own key and holds no key of
+  the issuer (FOLLOW-29). A `save` and a recompilation of a followed
+  lineage are refused at the site that admits a save, and a `save` with
+  `check` is not (FOLLOW-13).
 - **Tests.** T-FOLLOW-2 to T-FOLLOW-15, T-LABEL-34, and T-IDENT-15.
   T-LIFE-14's case of a release with no follow.
 - **Done when.** The tests pass, T-FOLLOW-5 holds its bound on the work

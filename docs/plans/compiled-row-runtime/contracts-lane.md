@@ -64,7 +64,7 @@ same time.
 | C.9 Identity and delegation | C.8 | Statements, chains, revocation |
 | C.10 Invitations and senders | C.9, M8 for evidence | Invitations, redemption, the `sender` role |
 | C.11 Administration | M7, C.8, and M11.3 for branches | Revisions, conditions, lineages, instances, branches |
-| C.12 The command line | C.5 to C.7, then each of C.8 to C.11 for its commands | A client library and the `cf-row` binary, both in Rust |
+| C.12 The command line | C.5 to C.7, then each of C.8 to C.11 for its commands, and [M11.9](m11-lifecycle-and-rewrite.md) for the commands of FOLLOW-53 | A client library and the `cf-row` binary, both in Rust |
 | C.13 The inspector and the mount | M2 for the inspector, C.6 and C.7 for the mount | `runtime/state-inspector/`, `runtime/fuse/` |
 | C.14 Across servers | M10, C.8, C.9 | The two-server cases |
 | C.15 The shell | M8, C.3, C.9, C.10 | Device keys, the join page, reload |

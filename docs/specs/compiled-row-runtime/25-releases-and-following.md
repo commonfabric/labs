@@ -273,10 +273,13 @@ following space has none in the publisher's.
   following space's queue (LIFE-10 to LIFE-15), which the server host
   submits as it submits a rule's firing
   ([VIEW-63](07-queries-views-and-rules.md)). Its ingress identifier is
-  derived from the follow's identifier and the release's number, so any
-  number of occasions give one event, and a second submission returns the
-  recorded outcome
-  ([CALL-8](20-invocation-and-outcomes.md#the-states-of-an-event)). The
+  derived from the follow's identifier, the release's number, and the
+  lineage's revision that was read when the release was staged
+  (LIFE-64). Any number of occasions that staged against one revision
+  therefore give one event, and a second submission returns the recorded
+  outcome
+  ([CALL-8](20-invocation-and-outcomes.md#the-states-of-an-event)). A
+  release staged again after the revision changed is a new event. The
   event holds the statements it relied on and the material, and the batch
   log records them, so a replay installs the release with no source and no
   network (LIFE-55).
@@ -536,8 +539,10 @@ statement.
   source is what makes the earlier modules available when the source is
   not.
 - **FOLLOW-48.** Two occasions at once give one event (FOLLOW-21). An
-  owner's `apply` and an upgrade under the follow for one release are one
-  ingress identifier where both name the follow, and otherwise the second
+  owner's `apply` is the owner's own event with its own identifier, also
+  for a release that an event under the follow was refused for, so it
+  runs the upgrade again and never returns that refusal. Where an `apply`
+  and an event under the follow are queued for one release, the second
   to commit is refused by the revision it read (FOLLOW-22).
 
 ### A pattern replaced by another
@@ -569,7 +574,8 @@ pattern to the other.
   replacement map takes effect as a release does: by one event that the
   server submits, with the follow's issuer as its acting principal,
   admitted under the conditions of FOLLOW-22, with an ingress identifier
-  derived from the follow's identifier and the statement's digest. It
+  derived from the follow's identifier, the statement's digest, and the
+  revision read, as FOLLOW-21 derives a release's. It
   takes effect this way only where the replacement's publisher is the
   follow's publisher and the mode is `auto`. Otherwise it waits for an
   owner's `apply`. A publisher that an owner follows can already put any
@@ -633,7 +639,7 @@ claim that a follower is safe from a publisher it chose to follow.
 | --- | --- | --- |
 | A publisher turns hostile, or its key is taken | A release cannot loosen a label or break a consumer (LIFE-12). It binds no sink and no input, changes no member, and writes with no principal's integrity (FOLLOW-28, FOLLOW-34). Each release's difference in reach is recorded and shown (FOLLOW-33). A hold, `review`, `unfollow`, and FOLLOW-47. A hand-over suspends every follow (FOLLOW-12) | By the owner's ruling a release is installed whole, so a publisher is trusted for the lineage's code as an owner is. New handlers, views, verbs that admit senders, rules, and more fields into a sink already bound all run at a follower's first occasion after the hold |
 | A release reads or sends more | A new sink and a new input have no binding until an owner makes one (FOLLOW-34). A sink's ceiling is checked at every request ([EFFECT-2](10-effects-and-agents.md)). The difference is recorded and shown (FOLLOW-33) | A release may send more fields to a sink already bound, within the sink's ceiling |
-| A principal replays, races, or withholds the occasion | No principal sends the event. One ingress identifier for each follow and release (FOLLOW-21). Any occasion serves, an owner's included | A release is installed no sooner than a space's next occasion |
+| A principal replays, races, or withholds the occasion | No principal sends the event. One ingress identifier for each follow, release, and revision staged against (FOLLOW-21). Any occasion serves, an owner's included | A release is installed no sooner than a space's next occasion |
 | A server forges an upgrade record | A record admits nothing: the release statement is the publisher's and the follow is the owner's (FOLLOW-29). The inspector checks both (FOLLOW-30) | A server is trusted for the spaces it holds, here as for every event in their logs. Forgery by the holding server is found afterward and not prevented |
 | The source's server forges, reorders, or hides a release | Statements are signed by the publisher and chained by digest (FOLLOW-3, FOLLOW-8). `conflict` (FOLLOW-20) | It can withhold the newest releases, which a follower cannot tell from none being published |
 | A follower is brought back to an earlier, vulnerable release | Release numbers only rise, and the installed number is in the monotone plane (FOLLOW-20, FOLLOW-46) | A publisher may publish old code as a new release, which is the first row |
@@ -659,7 +665,7 @@ claim that a follower is safe from a publisher it chose to follow.
 | An update that the stored data cannot pass is offered again at every open, and the instance never opens | FOLLOW-18, FOLLOW-24 | T-FOLLOW-8 | F-051, F-052 |
 | The work of an update at open grows with the stored data, and past a size the update is refused for good | FOLLOW-18, FOLLOW-23, LIFE-8 | T-FOLLOW-5 | F-061, F-062 |
 | Two hosts that serve two versions move an instance back and forth | FOLLOW-3, FOLLOW-20 | T-FOLLOW-4 | F-071 |
-| A host that states no release time leaves instances on old code and reports nothing | FOLLOW-5, FOLLOW-44, FOLLOW-51 | T-FOLLOW-12 | F-072 |
+| A host that states no release time cannot move an instance that runs a release with a stated time, and nothing reports that it stayed on old code | FOLLOW-5, FOLLOW-44, FOLLOW-51 | T-FOLLOW-12 | F-072 |
 | A refused update looks the same as an instance that follows | FOLLOW-24, FOLLOW-51 | T-FOLLOW-8 | F-053 |
 | State is lost because an update moved a key, and the schema check passed | LIFE-1 to LIFE-5, LIFE-11 | T-LIFE-1, T-LIFE-4 | F-081, F-082, F-083 |
 | A failed swap leaves the old code running under a record that names the new | FOLLOW-26, LIFE-13 | T-FOLLOW-13 | F-091 |
@@ -752,8 +758,10 @@ claim that a follower is safe from a publisher it chose to follow.
   The check that admits an upgrade is called from one site.
   The upgrade record's signature verifies with the server's key, and a
   record with another server's signature, with a release statement the
-  publisher did not sign, or for a follow that the log shows withdrawn is
-  reported by the inspector (FOLLOW-12, FOLLOW-27 to FOLLOW-30).
+  publisher did not sign, with a plan whose hash is not one the statement
+  names, for a follow that the log shows withdrawn, or for a follow that
+  the log records after the link is reported by the inspector (FOLLOW-12,
+  FOLLOW-27 to FOLLOW-30).
 - **T-FOLLOW-8. Modes, holds, and refusals.** Under `auto` with a hold of
   one hour, a release is installed when the clock passes the source's
   recorded time by an hour and not before, whatever a statement was built
@@ -763,9 +771,11 @@ claim that a follower is safe from a publisher it chose to follow.
   on a branch changes the branch alone. A release that one instance's row
   cannot pass is refused: every instance runs the earlier plan, the state
   is `refused` with the class, the source's log is unchanged, and the
-  release is not submitted again on the next ten occasions. A later
-  release that the row passes is then installed (FOLLOW-22, FOLLOW-24,
-  FOLLOW-25, FOLLOW-26).
+  release is not submitted again on the next ten occasions. After the
+  row is corrected, an owner's `apply` of the same release runs the
+  upgrade and commits, and does not return the recorded refusal. In a
+  second run, a later release that the row passes is installed
+  (FOLLOW-22, FOLLOW-24, FOLLOW-25, FOLLOW-26, FOLLOW-48).
 - **T-FOLLOW-9. Reach.** A release adds a sink, a verb that admits
   senders, a write through a reference, and a rule, and sends one more
   field into a sink already bound. Under a follow in the mode `auto` it
