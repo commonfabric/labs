@@ -12,20 +12,29 @@ use commonfabric_core_store::{
 };
 
 use super::{
-    ChangeCause, MembershipChange, Record, ReviewEvidence, Role, Session, SpaceInstance,
-    SpaceVerbId, Subject, VerifiedReview,
+    ChangeCause, InvitationId, Invite, MembershipChange, Record, ReviewEvidence, Role, Session,
+    SpaceInstance, SpaceVerbId, Subject, VerifiedReview,
 };
 
-/// Complete arguments of the four built-in verbs.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SpaceVerb {
+/// Complete arguments of a reserved verb. Secrets live only for this call.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum SpaceVerb<'a> {
     Grant(Subject, Role),
     Revoke(Subject),
     Leave,
     Delete([u8; 32]),
+    Invite(Invite<'a>),
+    Withdraw(InvitationId),
+    Redeem(InvitationId, Option<&'a [u8]>),
 }
 
-impl SpaceVerb {
+impl std::fmt::Debug for SpaceVerb<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.id().fmt(f)
+    }
+}
+
+impl SpaceVerb<'_> {
     /// Returns the handler used for retry and review binding.
     pub fn id(self) -> SpaceVerbId {
         match self {
@@ -33,14 +42,26 @@ impl SpaceVerb {
             Self::Revoke(_) => SpaceVerbId::Revoke,
             Self::Leave => SpaceVerbId::Leave,
             Self::Delete(_) => SpaceVerbId::Delete,
+            Self::Invite(_) => SpaceVerbId::Invite,
+            Self::Withdraw(_) => SpaceVerbId::Withdraw,
+            Self::Redeem(..) => SpaceVerbId::Redeem,
         }
     }
 
-    /// Encodes the ABI event record in field order. Field 1 holds the
-    /// subject key (empty for everyone) or confirmation, field 2 the role.
+    /// Encodes review arguments in field order. Invitation secrets are
+    /// represented only by their digest.
     pub fn arguments(self) -> Vec<u8> {
         let mut bytes = Vec::new();
         let key: &[u8] = match &self {
+            Self::Invite(args) => return args.review_bytes(),
+            Self::Withdraw(id) => return id.to_vec(),
+            Self::Redeem(id, secret) => {
+                bytes.extend(id);
+                if let Some(secret) = secret {
+                    bytes.extend(content_hash(secret));
+                }
+                return bytes;
+            }
             Self::Leave => return 0u32.to_le_bytes().to_vec(),
             Self::Delete(id) => id,
             Self::Grant(subject, _) | Self::Revoke(subject) => match subject {
@@ -84,6 +105,19 @@ impl SpaceInstance {
         evidence: Option<&ReviewEvidence>,
         now_ms: i64,
     ) -> binding::Result<Outcome> {
+        if matches!(
+            verb,
+            SpaceVerb::Invite(_) | SpaceVerb::Withdraw(_) | SpaceVerb::Redeem(..)
+        ) {
+            return self.invoke_invitation(
+                crypto,
+                session,
+                client_event_id,
+                verb,
+                evidence,
+                now_ms,
+            );
+        }
         let actor = session.principal;
         let Some(role) = self.role(actor) else {
             return Ok(not_found(client_event_id));
@@ -115,8 +149,8 @@ impl SpaceInstance {
         };
         let (proof, change) = match decision {
             Ok((proof, change)) => {
-                let position = self.changes.len() as u64
-                    + u64::from(change.is_some() || id == SpaceVerbId::Delete);
+                let position =
+                    self.position + u64::from(change.is_some() || id == SpaceVerbId::Delete);
                 receipt.disposition = Disposition::Committed {
                     positions: Positions {
                         space: position,
@@ -142,15 +176,15 @@ impl SpaceInstance {
         Ok(receipt)
     }
 
-    fn other_owner(&self, subject: Subject) -> bool {
-        self.subjects.iter().any(|&candidate| {
-            candidate != subject
-                && self
-                    .store
-                    .members()
-                    .get(candidate)
-                    .is_some_and(|m| m.role.is_owner())
+    pub(super) fn owners(&self) -> impl Iterator<Item = super::PrincipalId> + '_ {
+        self.subjects.iter().filter_map(|&subject| match subject {
+            Subject::Principal(id) if self.role(id) == Some(Role::Owner) => Some(id),
+            _ => None,
         })
+    }
+
+    fn other_owner(&self, subject: Subject) -> bool {
+        self.owners().any(|id| Subject::Principal(id) != subject)
     }
 
     // RULING-PENDING(SPACE-13). No transition may remove the final owner
@@ -164,6 +198,9 @@ impl SpaceInstance {
         let guard = || Reason::new(ReasonClass::Guard);
         let actor = session.principal;
         let (subject, after, cause) = match verb {
+            SpaceVerb::Invite(_) | SpaceVerb::Withdraw(_) | SpaceVerb::Redeem(..) => {
+                return Err(guard());
+            }
             SpaceVerb::Grant(subject, role) => {
                 if (subject == Subject::Everyone && role.is_owner())
                     || (role == Role::Sender && !self.sender_role_enabled)
@@ -197,7 +234,7 @@ impl SpaceInstance {
             return Err(guard());
         }
         let change = (before != after).then_some(MembershipChange {
-            at: self.changes.len() as u64 + 1,
+            at: self.position + 1,
             by: actor,
             subject,
             before,

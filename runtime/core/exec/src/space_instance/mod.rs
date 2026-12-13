@@ -2,7 +2,9 @@
 //! writer lock before routing any messages or evaluating stored plans.
 
 mod evidence;
+mod invitations;
 mod journal;
+mod sender;
 mod verbs;
 mod views;
 
@@ -19,8 +21,10 @@ pub use commonfabric_core_store::{
     members::{Member, Members, Role, Subject},
 };
 pub use evidence::*;
+pub use invitations::*;
 pub use journal::journal_path;
 use journal::{Journal, Record};
+pub use sender::*;
 pub use verbs::*;
 pub use views::*;
 
@@ -28,14 +32,25 @@ pub use views::*;
 pub const SPACE_INSTANCE: &str = "~space";
 
 /// Fixed views exposed by the reserved entity.
-pub const SPACE_VIEWS: [&str; 4] = ["me", "space", "members", "changes"];
+pub const SPACE_VIEWS: [&str; 7] = [
+    "me",
+    "space",
+    "members",
+    "changes",
+    "invitation",
+    "invitations",
+    "redemptions",
+];
 
 /// Built-in verb names and permanent wire identifiers for description.
-pub const SPACE_VERBS: [(&str, SpaceVerbId); 4] = [
+pub const SPACE_VERBS: [(&str, SpaceVerbId); 7] = [
     ("grant", SpaceVerbId::Grant),
     ("revoke", SpaceVerbId::Revoke),
     ("leave", SpaceVerbId::Leave),
     ("delete", SpaceVerbId::Delete),
+    ("invite", SpaceVerbId::Invite),
+    ("withdraw", SpaceVerbId::Withdraw),
+    ("redeem", SpaceVerbId::Redeem),
 ];
 
 /// Immutable fields from the genesis admitted by the directory.
@@ -62,6 +77,8 @@ pub struct SpaceInstance {
     journal: Journal,
     metadata: Space,
     sender_role_enabled: bool,
+    position: u64,
+    sharing: invitations::Sharing,
     changes: Vec<MembershipChange>,
     subjects: HashSet<Subject>,
     receipts: HashMap<(PrincipalId, SpaceVerbId, Vec<u8>), Outcome>,
@@ -109,6 +126,8 @@ impl SpaceInstance {
                 deleted: false,
             },
             sender_role_enabled,
+            position: 1,
+            sharing: Default::default(),
             subjects: HashSet::from([founder]),
             changes: vec![MembershipChange {
                 at: 1,
@@ -127,12 +146,15 @@ impl SpaceInstance {
         while let Some(record) = space.journal.read()? {
             space.index(record)?;
         }
+        space.recover_invitation()?;
         // The store restores its own journal first. Only the final projection
         // can still be missing when a process stops between the two syncs.
         let last = space.changes.last().unwrap();
         let current = space.store.members().get(last.subject);
         if current.map(|m| m.role) != last.after {
-            if current.map(|m| m.role) != last.before {
+            if matches!(last.cause, ChangeCause::Redemption(_))
+                || current.map(|m| m.role) != last.before
+            {
                 return Err(Error::Format("Inconsistent member projection"));
             }
             space.store.set_member(last.subject, last.after)?;
@@ -150,6 +172,7 @@ impl SpaceInstance {
                 return Err(Error::Format("Inconsistent member position"));
             }
         }
+        space.check_invitation_projection()?;
         Ok(space)
     }
 
@@ -193,7 +216,9 @@ impl SpaceInstance {
         self.journal.append(&record)?;
         let previous = self.changes.len();
         self.index(record)?;
-        if let Some(change) = self.changes.get(previous) {
+        if let Some(change) = self.changes.get(previous)
+            && !matches!(change.cause, ChangeCause::Redemption(_))
+        {
             self.store.set_member(change.subject, change.after)?;
         }
         self.fenced = false;
@@ -205,6 +230,8 @@ impl SpaceInstance {
             return Err(Error::Format("Unexpected record after space deletion"));
         }
         match record {
+            Record::Prepare(pending) => self.sharing.prepare(pending)?,
+            Record::Resolve(resolution) => self.resolve_invitation(resolution)?,
             Record::Issue(nonce, issued) => {
                 if self.nonces.insert(nonce, issued).is_some() {
                     return Err(Error::Format("Duplicate review nonce"));
@@ -222,15 +249,7 @@ impl SpaceInstance {
                     self.consume(proof.nonce)?;
                 }
                 if let Some(change) = change {
-                    if change.at != self.changes.len() as u64 + 1 {
-                        return Err(Error::Format("Missing space change"));
-                    }
-                    if change.after.is_some() {
-                        self.subjects.insert(change.subject);
-                    } else {
-                        self.subjects.remove(&change.subject);
-                    }
-                    self.changes.push(change);
+                    self.index_change(change)?;
                 }
                 if verb == SpaceVerbId::Delete && proof.is_some() {
                     self.metadata.deleted = true;
@@ -248,6 +267,20 @@ impl SpaceInstance {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn index_change(&mut self, change: MembershipChange) -> Result<()> {
+        if change.at != self.position + 1 {
+            return Err(Error::Format("Missing space change"));
+        }
+        if change.after.is_some() {
+            self.subjects.insert(change.subject);
+        } else {
+            self.subjects.remove(&change.subject);
+        }
+        self.position = change.at;
+        self.changes.push(change);
         Ok(())
     }
 
