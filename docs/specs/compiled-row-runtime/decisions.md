@@ -40,6 +40,7 @@ one.
 | A session open as a profile records its writes as the profile, and nothing another principal reads names the person | The owner | IDENT-9, IDENT-11, and IDENT-12 stand as written |
 | A pattern test is compiled from the pattern language and run with no browser, and tests in a browser are the framework's own | The owner. D34 | LIFE-78 to LIFE-82, and LIFE-40 asks for no browser |
 | A person's key may delegate the person's reads to a profile, and it holds in every deployment with no setting | The owner. D37 | IDENT-24. A scope finer than IDENT-6 states stays open |
+| Data written with no label is governed by its space: whoever may read the space reads it, and whoever may write the space writes it | The owner. D38 | LIFE-34 carries a source document of the class "no label", and the tool gives it no label |
 | A row with no ruling is built as proposed, marked, and behind a setting where it relaxes a rule | Module 08, rule 7 of the plan | Every rule of modules 21 to 23 on principals and members is built this way |
 
 ## Proposed decisions
@@ -126,7 +127,6 @@ and an implementer does not settle one silently.
 | Q21 | May a pattern ask its host to move to another instance, set a title, or open a location outside, and through what? No module covers it | 24, 09 |
 | Q22 | May a host's own native control produce evidence of a gesture, as the shell's surface and a terminal's prompt do? | 21, 24 |
 | Q23 | Does the cutover wait until every person to be carried has a binding, or is a person with none left out of every member relation and asked to join again (LIFE-76)? | 13 |
-| Q24 | Is data written with no label carried? LIFE-34 leaves it behind, and a rehearsal on a copy of a real space found no label on any document of the kinds to be carried. Either the data is labeled in the runtime this engine replaces before it stops, or a carry map may name the class "no label" and the owner accepts, per kind, the label the rewritten pattern's verb gives | 13 |
 | Q25 | May a deployment restrict which principals open a session at all? CONN-23 lets configuration bound who creates a space and nothing else, so that `everyone` and an invitation by secret admit a principal the operator never listed | 17 |
 
 ## Rulings the CFC specification has to make
