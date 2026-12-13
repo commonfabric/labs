@@ -26,6 +26,14 @@ pub enum SpaceVerbId {
     Recover = 6,
     Withdraw = 7,
     Redeem = 8,
+    Instantiate = 9,
+    Bind = 10,
+    Remove = 11,
+    Forget = 12,
+    Branch = 13,
+    Merge = 14,
+    Discard = 15,
+    Undo = 16,
 }
 
 /// Surface on which the person reviewed the complete arguments.
@@ -107,6 +115,15 @@ pub struct VerifiedReview {
 /// Exclusive access to the review journal of a single open space.
 pub struct ReviewNonceStore<'a>(&'a mut SpaceInstance);
 
+impl SpaceVerbId {
+    fn reviewed(self) -> bool {
+        matches!(
+            self,
+            Self::Grant | Self::Revoke | Self::Delete | Self::Invite | Self::Recover
+        )
+    }
+}
+
 impl SpaceInstance {
     /// Borrows this space's review service for the duration of a request.
     pub fn reviews(&mut self) -> ReviewNonceStore<'_> {
@@ -142,12 +159,7 @@ impl SpaceInstance {
         if review.space_id != self.space_id() {
             return Err(field(1));
         }
-        if review.verb_id != verb
-            || matches!(
-                verb,
-                SpaceVerbId::Leave | SpaceVerbId::Withdraw | SpaceVerbId::Redeem
-            )
-        {
+        if review.verb_id != verb || !verb.reviewed() {
             return Err(field(2));
         }
         if review.args_digest != args_digest {
@@ -188,12 +200,7 @@ impl ReviewNonceStore<'_> {
         if space.space_id() != space_id || space.role(principal).is_none() {
             return Err(refuse(ReasonClass::NotFound));
         }
-        if acts_for
-            || matches!(
-                verb_id,
-                SpaceVerbId::Leave | SpaceVerbId::Withdraw | SpaceVerbId::Redeem
-            )
-        {
+        if acts_for || !verb_id.reviewed() {
             return Err(refuse(ReasonClass::Evidence));
         }
         let expires_at_ms = now_ms
