@@ -212,7 +212,7 @@ struct MembershipChange {
   adds `lineages` and `instances`, and
   [Releases and following](25-releases-and-following.md#views-verbs-and-commands)
   adds `publications`, `releases`, and `follows`, with the verbs that
-  change them. `follow` is a reviewed action as SPACE-18 defines one.
+  change them. None of those verbs is a reviewed action.
 - **SPACE-17.** The space instance exports these verbs. Each is admitted
   only from an owner, except `leave`:
 

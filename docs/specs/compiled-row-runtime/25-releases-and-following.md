@@ -37,7 +37,7 @@ instances of a lineage in a space run one plan, and one event moves them
 | --- | --- | --- |
 | The publisher | The principal that publishes a lineage's releases, from the space that holds its source | Which plan is the next version |
 | An owner of the following space | Any principal with the `owner` role there ([SPACE-12](21-spaces-and-membership.md#members-and-roles)) | Whether the space follows, and in which mode |
-| The issuer of a follow | The owner whose gesture recorded the follow | Nothing more. Upgrades under the follow act as this principal, whatever role it holds later |
+| The issuer of a follow | The owner whose event recorded the follow | Nothing more. Upgrades under the follow act as this principal, whatever role it holds later |
 | The occasion | Whatever made the server look: a space waking, a pushed change, a time passing | Nothing. No principal sends an upgrade under a follow |
 
 The publisher has no role in the following space, and an owner of the
@@ -140,30 +140,31 @@ following space has none in the publisher's.
   | Lineage | The lineage it covers |
   | Source | The address of the source space ([Addresses](18-addresses.md)) |
   | Publisher | The principal whose statements it accepts |
-  | Issuer | The owner whose gesture recorded it |
+  | Issuer | The owner that was the acting principal of the `follow` that recorded it |
   | Mode | `auto` or `review` |
   | Hold | The time a release waits before `auto` installs it |
   | Keeps source | Whether each release's bundle is copied where the publication offers it |
   | Installed | The highest release number installed under it, and that release's statement digest |
-  | Evidence | The evidence of the issuer's gesture |
+  | Recorded by | The position of the `follow` event, and the delegate where its session acted for the issuer ([IDENT-16](22-identity-and-delegation.md#acting-for-a-principal)) |
 
   A space has at most one follow of a lineage that is not withdrawn. A
   follow covers a lineage in a space and never one instance (LIFE-15).
 - **FOLLOW-10.** The verb `follow` of the space instance records a follow.
-  It is admitted from an owner, as a reviewed action
-  ([SPACE-18](21-spaces-and-membership.md#the-space-instance)): with
-  evidence of a person's gesture
-  ([SPACE-25](21-spaces-and-membership.md#the-space-instance)) on a
-  surface that showed the source, the lineage, the publisher, the mode,
-  the hold, that the publisher's later releases will be installed whole
-  with no owner present (FOLLOW-32), that this goes on after the person
-  leaves the space (FOLLOW-12), and what the source's server learns
-  (FOLLOW-43). A
-  session with an `acts-for` link therefore records none
-  ([IDENT-15](22-identity-and-delegation.md#acting-for-a-principal)). A
-  `follow` for a lineage that has a follow replaces it, and its sender
-  becomes the issuer. The record keeps the evidence itself, and the server
-  shows it to owners only.
+  It is admitted from an owner and needs no evidence of a gesture. The
+  owner ruled this. A session with an `acts-for` link records one where
+  the `owner` role and the verb are within its scope
+  ([IDENT-14](22-identity-and-delegation.md#acting-for-a-principal)), so
+  an agent does, and the command line does whether or not its input is a
+  terminal. The command line's `follow` prints, before it sends, the
+  source, the lineage, the publisher, the mode, the hold, that the
+  publisher's later releases will be installed whole with no owner
+  present (FOLLOW-32), that this goes on after the issuer leaves the
+  space (FOLLOW-12), and what the source's server learns (FOLLOW-43). A
+  surface that offers `follow` to a person shows the same. A `follow` for
+  a lineage that has a follow replaces it, and its acting principal
+  becomes the issuer. Tying a follow that an agent records to what the
+  person asked for is the direction the owner set and is not specified
+  here ([Open questions](#open-questions)).
 - **FOLLOW-11.** The verb `unfollow` withdraws a follow. It is admitted
   from any owner and needs no evidence. A withdrawn follow never holds
   again. The lineage keeps the plan it runs, and a `save` to it is
@@ -195,7 +196,7 @@ following space has none in the publisher's.
   for that lineage or by a standing follow (FOLLOW-55).
 - **FOLLOW-55.** A _standing follow_ is a record in the monotone plane of
   a space, made by the verb `follow` with no lineage. It is admitted as
-  FOLLOW-10 says, on a surface that showed that every pattern a member
+  FOLLOW-10 says, and the command line prints that every pattern a member
   brings in by a reference will take its publisher's later releases. It
   holds an issuer, a mode, a hold, and whether source is kept. While it is
   not withdrawn, the installation of a lineage from a pattern reference
@@ -341,8 +342,8 @@ following space has none in the publisher's.
   ([XSPACE-16](12-across-spaces-and-servers.md#messages-between-servers)).
   It is part of the succession (LIFE-62), readable where the succession
   is. It states which server installed which release under which follow.
-  It is no proof that the issuer agreed: the follow's evidence is, and a
-  server's signature admits nothing by itself.
+  It is no proof that the issuer agreed: the `follow` event in the space's
+  log is, and a server's signature admits nothing by itself.
 - **FOLLOW-30.** The inspector checks each link of a succession that a
   follow admitted: the server's signature, the release statement against
   the follow's publisher, the plan's hash against the statement, and that
@@ -416,8 +417,8 @@ rows is computed, recorded, and shown, and none of it is held back.
   place of whoever installed it: the check on the installer passes while
   the follow is not withdrawn, and the check on the principal the rule
   runs as is unchanged. An `unfollow` makes the owner who sent it the
-  installer of each rule that the follow's releases installed. This last
-  rule is proposed, and is a row of [Rulings needed](#rulings-needed).
+  installer of each rule that the follow's releases installed. The owner
+  ruled this.
 - **FOLLOW-35.** A `save` with `check`, and `publish`, report the
   difference in reach between the release before and the plan offered. A
   loosened label, an incompatible type, and a broken consumer are refused
@@ -573,9 +574,8 @@ pattern to the other.
   follow's publisher and the mode is `auto`. Otherwise it waits for an
   owner's `apply`. A publisher that an owner follows can already put any
   code in a release of the followed lineage (FOLLOW-32), so a map that
-  this publisher signs gives it nothing more in that space. This
-  requirement and the next are proposed, and each is a row of
-  [Rulings needed](#rulings-needed).
+  this publisher signs gives it nothing more in that space. The owner
+  ruled this requirement and the next.
 - **FOLLOW-58.** The event installs the replacement's lineage where the
   space lacks it (FOLLOW-14), and records a follow of it with the issuer,
   the mode, the hold, and the keeping of source of the follow of the
@@ -602,7 +602,7 @@ pattern to the other.
   | --- | --- | --- |
   | `publications` | Each publication of the space: the lineage, the publisher, the audience, and the number of its newest release | Owners |
   | `releases` | FOLLOW-7 | The audience |
-  | `follows` | Each follow: its parts except the evidence, its issuer's present role, whether it holds and why not, its state, the staged release with its changes and its difference in reach, the difference in reach of each release installed, the deprecation and its replacement map where there is one, and the standing follow where there is one | Owners |
+  | `follows` | Each follow: its parts, its issuer's present role, whether it holds and why not, its state, the staged release with its changes and its difference in reach, the difference in reach of each release installed, the deprecation and its replacement map where there is one, and the standing follow where there is one | Owners |
 
   A follow's state is one of `current`, `staged`, `waiting`, `refused`,
   `unavailable`, `conflict`, and `suspended`.
@@ -612,7 +612,7 @@ pattern to the other.
   | --- | --- | --- | --- |
   | `publish` | A release statement, and the audience the first time | An owner who is the publisher, with no `acts-for` link | FOLLOW-4 |
   | `retract`, `deprecate`, `hand-over` | The statement | As `publish` | FOLLOW-6 |
-  | `follow` | The source, the lineage, the publisher, the mode, the hold, and whether source is kept. With no lineage: the mode, the hold, and whether source is kept | An owner, as a reviewed action | FOLLOW-10, FOLLOW-55 |
+  | `follow` | The source, the lineage, the publisher, the mode, the hold, and whether source is kept. With no lineage: the mode, the hold, and whether source is kept | An owner | FOLLOW-10, FOLLOW-55 |
   | `unfollow` | A lineage, or the standing follow | An owner | FOLLOW-11 |
   | `apply` | A lineage and a release number, or a lineage and a deprecation that holds a replacement map | An owner | FOLLOW-25, FOLLOW-57 |
 
@@ -640,10 +640,10 @@ claim that a follower is safe from a publisher it chose to follow.
 | A hold is skipped by a statement dated early | A statement holds no time. The hold runs from the time the source recorded (FOLLOW-5, FOLLOW-22) | A publisher that controls the source's server sets that time |
 | Following tells the publisher who follows | FOLLOW-7, FOLLOW-43 | The source's operator sees which servers, and for `members` which principals, read a publication |
 | An owner records a follow and is then removed | Any owner withdraws or replaces a follow, the surface that removes an owner shows the follows that owner recorded, and the removed principal gets nothing from it (FOLLOW-12, FOLLOW-28) | By the owner's ruling the follow goes on. A publisher that a removed owner chose installs releases until another owner withdraws the follow |
-| A member brings in a pattern whose publisher is hostile, under a standing follow | A standing follow is an owner's reviewed action (FOLLOW-55). `unfollow` of the lineage. What DATA-72 lets a member bring in | Later releases of that pattern are installed with no owner having seen its publisher |
+| A member brings in a pattern whose publisher is hostile, under a standing follow | Only an owner records a standing follow (FOLLOW-55). `unfollow` of the lineage. What DATA-72 lets a member bring in | Later releases of that pattern are installed with no owner having seen its publisher |
 | A publisher maps the grants of a trusted pattern onto another pattern | Only the followed publisher's map takes effect with no owner, and that publisher could put the same code in a release (FOLLOW-57). What passes is the table of FOLLOW-58 | A sink binding and an owner's statement made for one pattern hold for a pattern the owner has not seen |
 | An operator wakes spaces to force a release | A wake is an occasion and installs only what the space's own follow admits (FOLLOW-54) | An operator decides when the cost of a wake is paid, as it decides when a server restarts |
-| An agent hands a space to a publisher | `follow` is a reviewed action (FOLLOW-10) | An agent with the `owner` role in scope can still `save` and `apply`, as LIFE-59 lets it |
+| An agent hands a space to a publisher | The agent's delegation has to hold the `owner` role and the verb `follow` in its scope (IDENT-14). The follow records the delegate (FOLLOW-9), shows in the `follows` view, and is withdrawn by any owner | By the owner's ruling an agent with that scope makes a space follow any publisher, whose releases are then installed whole. An agent with the `owner` role in scope can also `save` and `apply`, as LIFE-59 lets it. Tying the follow to what the person asked for is not specified |
 | A revoked device publishes | `publish` needs a session, which a revoked chain does not open (IDENT-20) | A release published before the revocation stands until the publisher retracts it |
 
 ## Failure modes this design rules out
@@ -692,9 +692,14 @@ claim that a follower is safe from a publisher it chose to follow.
   for a lineage with no publication. With `everyone`, any principal reads.
   The source's positions, rows, and views are equal before and after a
   thousand reads from ten following spaces (FOLLOW-7, FOLLOW-43).
-- **T-FOLLOW-4. A follow.** `follow` without evidence, from a `writer`,
-  and from a session with an `acts-for` link and the widest scope is
-  refused. A second `follow` replaces the first and changes the issuer.
+- **T-FOLLOW-4. A follow.** `follow` from a `writer` is refused. With no
+  evidence, `follow` commits from an owner's session, from the command
+  line with its input not a terminal, and from a session with an
+  `acts-for` link whose scope holds the `owner` role and the verb, and
+  the record of the last names the delegate. From such a session whose
+  scope does not hold the verb it is refused. The command prints what
+  FOLLOW-10 lists before it sends. A second `follow` replaces the first
+  and changes the issuer.
   `unfollow` from a second owner commits with no evidence, and the same
   follow does not hold after a recovery to a position before it. A `save`
   and a recompilation of a followed lineage are refused with class `guard`
@@ -861,10 +866,10 @@ claim that a follower is safe from a publisher it chose to follow.
 - [Across spaces and servers](12-across-spaces-and-servers.md) carries
   the `releases` view and the material request.
 - [Spaces and membership](21-spaces-and-membership.md) defines the space
-  instance, the `owner` role, and evidence for a reviewed verb.
+  instance and the `owner` role.
 - [Identity and delegation](22-identity-and-delegation.md) defines the
-  chain that signs a statement and the session that may not record a
-  follow.
+  chain that signs a statement and what a session that acts for an owner
+  may send.
 - [Surfaces](24-surfaces.md) lists which surface needs which part.
 
 ## Rulings needed
@@ -873,8 +878,10 @@ Every row is also in
 [the tables of module 08](08-labels-and-policy.md#rulings-needed). A row
 the owner ruled is built as ruled and is still filed with the CFC
 specification. Every other row is built as proposed and marked. The only
-relaxation among them is LABEL-97, which stays behind `successor_trust`,
-and the link a replacement map makes between two lineages is part of it.
+relaxation among them is LABEL-97, which stays behind `successor_trust`
+until it is ruled, and the link a replacement map makes between two
+lineages is part of it. The owner ruled that the setting is removed when
+LABEL-97 is ruled, so that no deployment decides it a second time.
 
 ### Ruled by the owner
 
@@ -883,20 +890,20 @@ and the link a replacement map makes between two lineages is part of it.
 | The acting principal of an upgrade under a follow | FOLLOW-27: the follow's issuer, with the publisher and the release in the record | The principal whose session was the occasion. A principal that stands for the space. The publisher |
 | A follow whose issuer is no longer an owner | FOLLOW-12: it goes on, and the issuer stays the acting principal | It is suspended until another owner records it |
 | What a release under a follow may add | FOLLOW-32: it is installed whole, and a follow is consent to the publisher's later reach | What is new is installed without effect and what is wider waits for an owner. Any increase holds the whole release |
+| Who records a follow | FOLLOW-10: any session of an owner, an agent's and the command line's included, with no evidence of a gesture | A reviewed action that only a person's gesture admits |
 | Lineages that arrive by a pattern reference | FOLLOW-55: an owner may record once that each follows the publisher its home names | Each needs an owner's own `follow` |
-| A statement that passes grants to a replacement pattern | FOLLOW-56: it is wanted | Nothing carries across two lineages |
+| The installer of a rule that a release adds | FOLLOW-34: the follow, and after `unfollow` the owner who withdrew it | The follow's issuer, so the rule stops when that principal leaves while the follow goes on |
+| A statement that passes grants to a replacement pattern | FOLLOW-56 to FOLLOW-58: a replacement map. The followed publisher's own map takes effect as a release does, and it passes sink bindings, verbs in a delegation's scope, and statements by hash. No instance and no row moves | Nothing carries across two lineages. Every map waits for an owner. Bindings of inputs and consumers pass too |
+| The setting `successor_trust` | It is removed when LABEL-97 is ruled | It stays, so that an operator can turn the rule off for a deployment |
 
 ### Open
 
 | Item | Proposed here | Alternatives |
 | --- | --- | --- |
 | What a follow conveys | FOLLOW-28: the admission of one kind of event, and no integrity | The issuer's integrity for what the upgrade writes |
-| The installer of a rule that a release adds | FOLLOW-34: the follow, and after `unfollow` the owner who withdrew it | The follow's issuer, so the rule stops when that principal leaves while the follow goes on |
-| How a replacement map takes effect, and what it passes | FOLLOW-57, FOLLOW-58: as a release does, for the followed publisher's own map, and it passes sink bindings, verbs in a delegation's scope, and statements by hash | Every map waits for an owner. Bindings of inputs and consumers pass too |
 | A release statement as a succession statement, and a follow as naming who states successions | FOLLOW-37, LABEL-97 | Every statement by hash is issued again for every release |
 | Who reads a publication and its material | FOLLOW-7: the audience the publisher declared | Whoever may receive the plan in the source (LABEL-96) |
 | What a follower's read tells the source | FOLLOW-43, under the ruling that a subscription across spaces is a flow to the source | A read that names the following space, so a publisher can count followers |
-| Whether `follow` is a reviewed action | FOLLOW-10: it is | Any session of an owner records one, an agent's included |
 
 ## Open questions
 
@@ -905,11 +912,19 @@ and the link a replacement map makes between two lineages is part of it.
   deprecated lineage to its replacement, and whether forwarding verbs and
   derived views of the earlier data are wanted beside the map, is not
   designed.
-- **Whether `follow` needs a gesture.** FOLLOW-10 makes it a reviewed
-  action, so a service that sets up a space for a person cannot make the
-  space follow, and neither can an agent. Since a release is installed
-  whole (FOLLOW-32), a follow gives a publisher what an owner's own
-  `save` gives. The alternative admits `follow` from any owner's session.
+- **A follow that an agent records, and what the person asked for.**
+  FOLLOW-10 admits `follow` from an agent's session with nothing that
+  ties it to the person's request. The owner set the direction: an agent
+  acts on what the person authorized in their own words, by the machinery
+  a trusted surface uses for a gesture. The CFC specification has the
+  parts: a value a person submits on a direct-command surface carries
+  provenance that the runtime mints, and a trusted agent refines that
+  root intent into narrower ones (§6.4 and the worked example of §13.6.1,
+  with the atoms `UserSurfaceInput` and `PromptSlotBound`). How this
+  engine carries such an intent from a person's words to a `follow`, and
+  whether the reviewed actions of
+  [SPACE-18](21-spaces-and-membership.md#the-space-instance) then take
+  it in place of a gesture, is not designed.
 - **Releases for more than one execution profile.** A statement names one
   set of plans. A publisher that serves followers on two formats or
   profiles (PLAN-13) publishes two releases in turn, and a follower that

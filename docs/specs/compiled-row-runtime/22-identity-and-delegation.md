@@ -226,11 +226,12 @@ enum Covered<T> { All, Only(Vec<T>) }
   ([SPACE-18](21-spaces-and-membership.md#the-space-instance)), issues no
   invitation that a gesture must review
   ([SHARE-5](23-sharing-and-invitations.md#an-invitation)), deletes no
-  space, records no follow, and publishes no release
-  ([FOLLOW-4, FOLLOW-10](25-releases-and-following.md#publishing)). It issues no delegation for its issuer and records no revocation
-  for it. Within its scope it may do everything else, which with the
-  `owner` role includes a save
-  ([LIFE-59](13-lifecycle-and-migration.md)).
+  space, and publishes no release
+  ([FOLLOW-4](25-releases-and-following.md#publishing)). It issues no
+  delegation for its issuer and records no revocation for it. Within its
+  scope it may do everything else, which with the `owner` role includes a
+  save ([LIFE-59](13-lifecycle-and-migration.md)) and a follow
+  ([FOLLOW-10](25-releases-and-following.md#following)).
 - **IDENT-16.** Every event of a session with an `acts-for` link records,
   with the event, the delegate of the last such link and the identifier of
   each delegation in the chain. The record is readable where the event's
@@ -292,7 +293,8 @@ enum Covered<T> { All, Only(Vec<T>) }
   it. A release statement is signed as a session's key signs evidence
   (IDENT-9): by the signing key, with a chain of `represents` links whose
   first issuer is the publisher. A session with an `acts-for` link
-  publishes no release and records no follow (IDENT-15).
+  publishes no release (IDENT-15), and records a follow where its scope
+  holds the verb (FOLLOW-10).
 
 ### Which principal acts
 
@@ -433,8 +435,8 @@ social space, and a profile exists so that it does not.
   `open` as a link of a chain, and as a `reads-for` delegation: each is
   refused. The publisher's own key opens a session and names the
   following space: it has no role there. A session with an `acts-for`
-  link and the `owner` role in scope sends `follow` and `publish`, and
-  each is refused, while its `save` commits.
+  link and the `owner` role in scope sends `publish`, which is refused,
+  while its `follow` and its `save` commit.
 - **T-IDENT-12. Races.** A revocation and an event from the revoked
   session are admitted to one batch in each order: the event commits only
   when it precedes the revocation in the batch, and the outcome is the

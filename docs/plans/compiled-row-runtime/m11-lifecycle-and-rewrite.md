@@ -277,10 +277,11 @@ M11.1's parity harness and M11.6's skill exist.
   replacement map (FOLLOW-56 to FOLLOW-58). The rows of
   [Rulings needed](../../specs/compiled-row-runtime/25-releases-and-following.md#rulings-needed)
   that the owner ruled are built as ruled: a release is installed whole
-  (FOLLOW-32), and a follow goes on after its issuer leaves (FOLLOW-12).
-  Each open row is built as proposed, and each site is marked with its
-  requirement, as `RULING-PENDING(FOLLOW-34)` is for the installer of a
-  rule that a release adds. The follow relaxes nothing and has no
+  (FOLLOW-32), a follow goes on after its issuer leaves (FOLLOW-12), and
+  any session of an owner records one with no evidence (FOLLOW-10). Each
+  open row is built as proposed, and each site is marked with its
+  requirement, as `RULING-PENDING(FOLLOW-28)` is for what a follow
+  conveys. The follow relaxes nothing and has no
   setting. The parts of FOLLOW-37 and FOLLOW-58 that let a statement by
   hash hold for another plan are LABEL-97 and stay behind
   `successor_trust`. With the setting off, a follow still installs
