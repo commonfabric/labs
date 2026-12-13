@@ -1,4 +1,4 @@
-//! The directory writer serializes admission, commit and publication. Outbound
+//! Each space writer serializes admission, commit and publication. Outbound
 //! queues preserve that order across sockets, including a principal's own event.
 
 use std::{
@@ -18,8 +18,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Directory, SpaceId,
-    create::Live,
+    SpaceId,
+    create::{Live, Shared, SpaceSlot, Turn},
     views::{self, Demand},
 };
 use crate::{
@@ -161,23 +161,37 @@ fn frame() -> FrameMessage {
     }
 }
 
-impl Directory {
+impl Shared {
+    /// Queue on the destination before consuming a blocking worker permit.
+    pub(crate) async fn route(&self, peer: &Peer, request: &Request) -> Option<Turn> {
+        let id = match request {
+            Request::Create(m) => m.genesis.space_id,
+            _ => request
+                .space(&peer.subs.lock().expect("session subscriptions"))?
+                .try_into()
+                .ok()?,
+        };
+        self.turn(
+            id,
+            matches!(request, Request::Create(_)) && peer.verified.unrestricted(),
+        )
+        .await
+    }
+
     pub(crate) fn dispatch(
-        &mut self,
+        &self,
+        turn: Option<Turn>,
         peer: &Arc<Peer>,
         request: Request,
         extensions: Options,
         compiler: &CompilePool,
     ) -> HostResult<()> {
-        if self.fenced {
-            return Err("Directory needs recovery".into());
-        }
         let actor = peer.session.principal;
         if let Request::Create(m) = &request {
             let result = if !peer.verified.unrestricted() {
                 CreateResult::Refused
             } else {
-                self.create(actor, &m.genesis)
+                self.create(actor, &m.genesis, turn.ok_or("Missing reservation")?)
                     .unwrap_or(CreateResult::Busy {
                         retry_after_ms: 1000,
                     })
@@ -193,24 +207,42 @@ impl Directory {
             );
             return Ok(());
         }
-        let id = request
-            .space(&peer.subs.lock().expect("session subscriptions"))
-            .and_then(|bytes| SpaceId::try_from(bytes).ok());
-        let Some(id) = id else {
+        let Some(mut turn) = turn else {
             peer.refuse(&request);
             return Ok(());
         };
+        let id = turn.id;
+        let slot = &mut turn.slot;
+        if !peer.verified.covers(&id) {
+            peer.refuse(&request);
+            return Ok(());
+        }
+        slot.wake(self, id)?;
+        let result = self.serve(slot, peer, request, extensions, compiler);
+        slot.last_activity = std::time::Instant::now();
+        result
+    }
+
+    fn serve(
+        &self,
+        slot: &mut SpaceSlot,
+        peer: &Arc<Peer>,
+        request: Request,
+        extensions: Options,
+        compiler: &CompilePool,
+    ) -> HostResult<()> {
+        let Some(live) = slot.live.as_mut() else {
+            peer.refuse(&request);
+            return Ok(());
+        };
+        let actor = peer.session.principal;
+        let id = live.core.space_id();
         let path = self.data(id);
-        let Some(live) = self.live.get_mut(&id) else {
-            peer.refuse(&request);
-            return Ok(());
-        };
         let branch = extensions.branch;
         let membership = peer.access(live);
         let invitation = matches!(&request,Request::View(ClientMessage::Subscribe(m),o) if m.instance == live.instance && m.view==5 && o.once)
             || matches!(&request,Request::View(ClientMessage::Event(m),_) if m.instance == live.instance && m.handler==SpaceVerbId::Redeem as u32);
         if peer.registry.principal(&peer.token).is_none()
-            || !peer.verified.covers(&id)
             || membership.is_none() && !invitation
             || invitation
                 && (branch.is_some() || peer.session.acts_for || !peer.verified.owner_metadata())
@@ -260,10 +292,14 @@ impl Directory {
             Request::View(ClientMessage::Subscribe(m), options)
                 if access.can_read() || options.once =>
             {
-                let mut subs = peer.subs.lock().expect("session subscriptions");
-                if subs.contains_key(&m.sub_id)
-                    || subs.len() >= Limits::default().max_subscriptions_per_session
-                {
+                // A socket dispatches one request at a time. Other writers can
+                // only remove subscriptions while this projection runs.
+                let available = {
+                    let subs = peer.subs.lock().expect("session subscriptions");
+                    !subs.contains_key(&m.sub_id)
+                        && subs.len() < Limits::default().max_subscriptions_per_session
+                };
+                if !available {
                     None
                 } else if let Some(mut demand) = Demand::new(live, peer, m, options, branch) {
                     let mut dictionaries = frame().dictionaries;
@@ -284,7 +320,10 @@ impl Directory {
                     });
                     let bytes = with_generation(first.encode()?, live.generation)?;
                     if !options.once {
-                        subs.insert(m.sub_id, id.to_vec());
+                        peer.subs
+                            .lock()
+                            .expect("session subscriptions")
+                            .insert(m.sub_id, id.to_vec());
                         live.subscribers.retain(|_, s| s.peer.strong_count() != 0);
                         live.subscribers
                             .entry(peer.id)
@@ -378,12 +417,12 @@ impl Directory {
                 let result = match live.settle(&path, peer, m, branch, compiler) {
                     Ok(result) => result,
                     Err(error) => {
-                        self.fenced = true;
                         for subscriber in live.subscribers.values() {
                             if let Some(peer) = subscriber.peer.upgrade() {
                                 peer.closed.cancel();
                             }
                         }
+                        slot.fence();
                         return Err(error);
                     }
                 };
@@ -410,7 +449,7 @@ impl Directory {
                     },
                 )?;
                 if live.core.deleted() {
-                    self.delete(id)?;
+                    self.delete(id, slot)?;
                 }
                 return Ok(());
             }
@@ -419,34 +458,33 @@ impl Directory {
                     peer.refuse(&request);
                     return Ok(());
                 };
-                self.fenced = true;
-                let live = self.live.remove(&id).expect("live directory entry");
-                let (mut live, kind, changed) = live.application_event(peer, m, &self.policy)?;
-                if let crate::protocol::Outcome::Receipt(r) = &kind
-                    && let crate::protocol::Disposition::Committed { positions, .. } =
-                        &r.disposition
-                    && let Some(key) = Retry::from_message(actor, m)
-                {
-                    super::receipts::provenance(
+                return slot.update(|live| {
+                    let (mut live, kind, changed) =
+                        live.application_event(peer, m, &self.policy)?;
+                    if let crate::protocol::Outcome::Receipt(r) = &kind
+                        && let crate::protocol::Disposition::Committed { positions, .. } =
+                            &r.disposition
+                        && let Some(key) = Retry::from_message(actor, m)
+                    {
+                        super::receipts::provenance(
+                            peer,
+                            &path.join(super::receipts::name(key)),
+                            positions.space,
+                        )?;
+                    }
+                    let event = EventOutcome {
+                        client_event_id: m.client_event_id.clone(),
+                        kind,
+                    };
+                    live.publish(
                         peer,
-                        &path.join(super::receipts::name(key)),
-                        positions.space,
+                        Some(event),
+                        changed,
+                        None,
+                        Publication::Application(instance),
                     )?;
-                }
-                let event = EventOutcome {
-                    client_event_id: m.client_event_id.clone(),
-                    kind,
-                };
-                live.publish(
-                    peer,
-                    Some(event),
-                    changed,
-                    None,
-                    Publication::Application(instance),
-                )?;
-                self.live.insert(id, live);
-                self.fenced = false;
-                return Ok(());
+                    Ok(live)
+                });
             }
             Request::Outcome(m) if !peer.verified.bounded() && !peer.session.acts_for => {
                 let key = Retry {
@@ -486,6 +524,11 @@ enum Publication {
 }
 
 impl Live {
+    pub(super) fn active_subscriptions(&mut self) -> usize {
+        self.subscribers.retain(|_, s| s.peer.strong_count() != 0);
+        self.subscribers.values().map(|s| s.demands.len()).sum()
+    }
+
     pub(super) fn branch(&self, peer: &Peer, id: u64) -> Option<BranchView> {
         if !peer.access(self)?.is_owner() {
             return None;
@@ -522,7 +565,6 @@ impl Live {
 
                 let mut batch = frame();
                 let mut ended = Vec::new();
-                let mut subs = peer.subs.lock().expect("session subscriptions");
                 subscriber.demands.retain(|&sub, demand| {
                     if branch.is_some() && branch != demand.branch {
                         return true;
@@ -540,7 +582,6 @@ impl Live {
                                 return true;
                             }
                             ended.push((sub, demand.request));
-                            subs.remove(&sub);
                             return false;
                         }
                         (None, Publication::Application(_)) => return true,
@@ -565,7 +606,6 @@ impl Live {
                         true
                     } else {
                         ended.push((sub, demand.request));
-                        subs.remove(&sub);
                         false
                     }
                 });
@@ -575,7 +615,13 @@ impl Live {
                 if batch.outcomes.is_empty() && batch.deltas.is_empty() && ended.is_empty() {
                     return !subscriber.demands.is_empty();
                 }
-                match batch.encode_batch(self.generation, &ended) {
+                let reply = batch.encode_batch(self.generation, &ended);
+                // Queue the end before another space can reuse the same ID.
+                let mut subs = peer.subs.lock().expect("session subscriptions");
+                for (sub, _) in ended {
+                    subs.remove(&sub);
+                }
+                match reply {
                     Ok(bytes) => peer.send(bytes),
                     Err(_) => peer.closed.cancel(),
                 }

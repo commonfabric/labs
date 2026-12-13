@@ -629,14 +629,18 @@ impl Routing {
         size: usize,
     ) -> Result<Option<Vec<u8>>, Closing> {
         if let Routes::Directory(directory) = &state.routes {
-            let directory = directory.clone();
+            let directory = directory
+                .lock()
+                .map_err(|_| Closing::Restart)?
+                .shared
+                .clone();
             let peer = self.directory.as_ref().ok_or(Closing::Restart)?.0.clone();
+            let turn = directory.route(&peer, &request).await;
             let sessions = state.auth.sessions().ok_or(Closing::Restart)?;
             let token = lease.token;
             let compiler = state.compiler.clone();
             state
                 .lookup(move || {
-                    let mut directory = directory.lock().map_err(|_| Closing::Restart)?;
                     if sessions.principal(&token)
                         != Some(commonfabric_core_store::events::PrincipalId(
                             peer.verified.principal().digest(),
@@ -645,7 +649,7 @@ impl Routing {
                         return Err(Closing::Authority);
                     }
                     directory
-                        .dispatch(&peer, request, extensions, &compiler)
+                        .dispatch(turn, &peer, request, extensions, &compiler)
                         .map_err(|_| Closing::Restart)
                 })
                 .await
