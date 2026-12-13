@@ -21,6 +21,10 @@ interface Analysis {
   links: [number, number[]][];
   /** Input, relation and field IDs. */
   inputs: number[][];
+  /** Singleton columns that require an explicit binding to override a wish. */
+  wishes: [number, number][];
+  /** Member input IDs paired with a default ordering field. */
+  collections: [number, number][];
   /** Session fields eligible for local updates. */
   localEditors: number[][];
 }

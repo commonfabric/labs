@@ -11,6 +11,7 @@ import type {
   SeedRow,
   Sessions,
 } from "../../../../runtime/row-client/scripts/fabrichat-browser.ts";
+import { linkTool } from "../../../../runtime/row-client/scripts/native-fixture.ts";
 import { decodeServerMessage } from "../../../../runtime/row-client/src/protocol/mod.ts";
 
 const actor = { principal: true };
@@ -120,7 +121,10 @@ async function check(
   const second = (fn: () => Promise<void>) =>
     commitGesture(sessions.connections[1], fn);
   const draft = alice.locator("footer cf-textarea textarea");
-  const profile = alice.locator("cf-input input");
+  for (const page of sessions.pages) {
+    expect(await page.locator("nav").getByText("Mira", { exact: true }).count())
+      .toBe(1);
+  }
   const last = alice.locator("article").last();
   const scenario = Deno.env.get("CHAT_CASE") ?? "read";
   for (const page of sessions.pages) {
@@ -202,7 +206,6 @@ async function check(
     return;
   }
   if (scenario === "offers") {
-    await second(() => bob.locator("cf-input input").fill("Mira"));
     await second(() => other("👍 0").last().click());
     await alice.getByText("● Mira").waitFor();
     await gesture(() => button("↗ Greenhouse").click());
@@ -215,7 +218,6 @@ async function check(
     expect(await other("Accept invitation").count()).toBe(0);
     return;
   }
-  await gesture(() => profile.fill("Anna"));
   if (scenario === "react") {
     await gesture(() => button("👍 0").last().click());
     await other("👍 1").waitFor();
@@ -244,7 +246,6 @@ async function check(
         getComputedStyle(el).backgroundColor
       ),
     ).toBe("rgb(241, 245, 250)");
-    await second(() => bob.locator("cf-input input").fill("Anna"));
     await second(() => other("👍 1").click());
     await button("👍 2 ✓").waitFor();
     await gesture(() => button("👍 2 ✓").click());
@@ -255,7 +256,6 @@ async function check(
     return;
   }
   if (scenario === "obliterate" || scenario === "lifecycle") {
-    await second(() => bob.locator("cf-input input").fill("Mira"));
     await second(() => bob.locator("footer textarea").fill("For moderation"));
     await second(() => other("Send").click());
     await last.getByText("For moderation").waitFor();
@@ -294,6 +294,7 @@ async function check(
     await gesture(() => button("Reply in thread").click());
     await other("2 replies").waitFor();
     await alice.locator("aside").getByText("At the gate").waitFor();
+    expect(await alice.locator("aside textarea").inputValue()).toBe("");
     expect(await bob.getByText("At the gate").count()).toBe(0);
     return;
   }
@@ -307,6 +308,7 @@ async function check(
   await gesture(() => button("Send").click());
   await bob.getByText("Hello", { exact: true }).waitFor();
   await last.locator("blockquote").getByText("When can we meet?").waitFor();
+  expect(await draft.inputValue()).toBe("");
   expect(
     await bob.locator("section").getByText("Meet at the north gate.").count(),
   ).toBe(2);
@@ -330,144 +332,166 @@ async function check(
 const base = import.meta.dirname!;
 const work = base + "/.work";
 
+/** Builds the conversation with three live attachment providers. */
+export async function buildConversation(dir: string, bind = false) {
+  await Deno.mkdir(dir, { recursive: true });
+  const members = bind ? work + "/members" : dir + "/members";
+  const compiler = bind
+    ? work + "/target/debug/commonfabric-compiler"
+    : await linkTool(base + "/members.rs", members, "commonfabric-compiler", [
+      "--offline",
+      "-p",
+      "commonfabric-core-server",
+      "-p",
+      "commonfabric-core-compiler",
+    ]);
+  // Keep collection ordinals stable when adding a standalone input.
+  const overrides = bind
+    ? [{
+      relation: "/PerUser",
+      fields: { profile: { 0: "Mira", 1: { context: "principal" } } },
+      attest: ["profile"],
+    }]
+    : [];
+  const seed = dir + "/seed.json";
+  await Deno.writeTextFile(
+    seed,
+    JSON.stringify({
+      rows: [
+        ...rows.map((row) => ({ ...row, singleton: false })),
+        ...overrides,
+      ],
+    }),
+  );
+  const client = base + "/../../../../runtime/row-client";
+  const build = new Deno.Command(Deno.execPath(), {
+    args: [
+      "run",
+      "--frozen",
+      "-A",
+      client + "/scripts/build-browser.ts",
+      base + "/main.tsx",
+      dir,
+      "--compiler=rust",
+      "--bootstrap",
+      seed,
+    ],
+  });
+  if (!(await build.spawn().status).success) {
+    throw new Error("Native browser build failed.");
+  }
+  const config = dir + "/server.json";
+  const settings = JSON.parse(await Deno.readTextFile(config));
+  const lock = JSON.parse(await Deno.readTextFile(dir + "/instance.lock"));
+  // Use the collection populated by the provider installer.
+  const input = lock.exports.active["input:entry#FabriChat.attachments"];
+  expect(typeof input).toBe("number");
+  settings.bootstrap.members = {
+    [input]: { collection: Array(32).fill(8), order: 0 },
+  };
+  if (!bind) settings.fixture_template = settings.database;
+  const { plans } = JSON.parse(
+    await Deno.readTextFile(dir + "/manifest.json"),
+  );
+  // An imported child shares the chat lineage and cannot own durable state.
+  // Replay the reserved IDs under one fresh lineage per installed provider.
+  // The compiler emits all exports, including the three independent leaves.
+  const providers: {
+    plan: { file: string; hash: string };
+    ordinal: number;
+    index: number;
+  }[] = [];
+  for (const [kind, name] of implementations) {
+    const root = "pieces.tsx#" + name;
+    const relation = lock.relations.active[root + "/PerSpace"];
+    const inputs = [];
+    for (const [field, id] of Object.entries(lock.fields[relation].active)) {
+      for (const prefix of ["input", "state"]) {
+        const key = prefix + ":" + root + "." + field;
+        inputs.push([lock.exports.active[key], relation, id]);
+      }
+    }
+    for (const input of inputs) settings.bootstrap.inputs.push(input);
+    const rootViewId = lock.views.active[root + ".[UI]"];
+    const ordinal = rows.findIndex((r) => r.id === kind);
+    const output = dir + "/" + name;
+    const reserved = output + ".lock";
+    await Deno.writeTextFile(
+      reserved,
+      JSON.stringify({
+        ...lock,
+        lineage: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+      }),
+    );
+    const build = new Deno.Command(
+      compiler,
+      {
+        stderr: "inherit",
+        args: [
+          "--compile",
+          base + "/main.tsx",
+          "--check-lock",
+          reserved,
+          "--out-dir",
+          output,
+        ],
+      },
+    );
+    if (!(await build.output()).success) {
+      throw new Error("Provider compilation failed");
+    }
+    const { links } = JSON.parse(
+      await Deno.readTextFile(output + "/manifest.json"),
+    );
+    const provider = links.find((p: { root: string }) => p.root === root);
+    if (!provider) throw new Error("Missing provider " + name);
+    const file = name + "/" + provider.plan;
+    settings.plans.push(dir + "/" + file);
+    const plan = {
+      name: root,
+      inputs,
+      rootViewId,
+      links: [],
+      hash: String(provider.planHash),
+      file,
+    };
+    const index = plans.length;
+    plans.push(plan);
+    providers.push({ plan, ordinal, index });
+  }
+  await Deno.writeTextFile(
+    dir + "/manifest.json",
+    JSON.stringify({ root: plans[0].hash, plans }),
+  );
+  console.log("Native browser plans", plans.length, plans[0].hash);
+  const args = providers.flatMap((
+    { plan, ordinal },
+  ) => [
+    plan.file,
+    String(rows[ordinal].fields.title),
+    String(settings.bootstrap.rows[ordinal].relation),
+    String(ordinal),
+  ]);
+  const result = await new Deno.Command(members, {
+    cwd: dir,
+    args,
+    stderr: "inherit",
+  }).output();
+  if (!result.success) throw new Error("Member installation failed.");
+
+  settings.listen = "127.0.0.1:0";
+  await Deno.writeTextFile(config, JSON.stringify(settings));
+  const ids: number[][] = JSON.parse(new TextDecoder().decode(result.stdout));
+  const pairs = providers.map(({ plan }, i) =>
+    Uint8Array.from(ids[i]).toHex() + plan.hash
+  ).sort();
+  return { config, pairs, providers };
+}
+
 async function run() {
   const dir = await Deno.makeTempDir({ dir: work });
   try {
-    const seed = dir + "/seed.json";
-    await Deno.writeTextFile(
-      seed,
-      JSON.stringify({
-        rows: rows.map((row) => ({ ...row, singleton: false })),
-      }),
-    );
-    const client = base + "/../../../../runtime/row-client";
-    const build = new Deno.Command(Deno.execPath(), {
-      args: [
-        "run",
-        "--frozen",
-        "-A",
-        client + "/scripts/build-browser.ts",
-        base + "/main.tsx",
-        dir,
-        "--compiler=rust",
-        "--bootstrap",
-        seed,
-      ],
-    });
-    if (!(await build.spawn().status).success) {
-      throw new Error("Native browser build failed.");
-    }
-    const config = dir + "/server.json";
-    const settings = JSON.parse(await Deno.readTextFile(config));
-    const lock = JSON.parse(await Deno.readTextFile(dir + "/instance.lock"));
-    // A Members input is supplied by a collection. Drop its placeholder
-    // singleton aliases before installing the public collection from members.rs.
-    const input = lock.exports.active["input:entry#FabriChat.attachments"];
-    expect(typeof input).toBe("number");
-    settings.bootstrap.members = {
-      [input]: { collection: Array(32).fill(8), order: 0 },
-    };
-    settings.bootstrap.inputs = settings.bootstrap.inputs.filter((
-      [id]: number[],
-    ) =>
-      id !== input &&
-      id !== lock.exports.active["state:entry#FabriChat.attachments"]
-    );
-    const { plans } = JSON.parse(
-      await Deno.readTextFile(dir + "/manifest.json"),
-    );
-    // An imported child shares the chat lineage and cannot own durable state.
-    // Replay the reserved IDs under one fresh lineage per installed provider.
-    // The compiler emits all exports, including the three independent leaves.
-    const providers: {
-      plan: { file: string; hash: string };
-      ordinal: number;
-      index: number;
-    }[] = [];
-    for (const [kind, name] of implementations) {
-      const root = "pieces.tsx#" + name;
-      const relation = lock.relations.active[root + "/PerSpace"];
-      const inputs = [];
-      for (const [field, id] of Object.entries(lock.fields[relation].active)) {
-        for (const prefix of ["input", "state"]) {
-          const key = prefix + ":" + root + "." + field;
-          inputs.push([lock.exports.active[key], relation, id]);
-        }
-      }
-      for (const input of inputs) settings.bootstrap.inputs.push(input);
-      const rootViewId = lock.views.active[root + ".[UI]"];
-      const ordinal = rows.findIndex((r) => r.id === kind);
-      const output = dir + "/" + name;
-      const reserved = output + ".lock";
-      await Deno.writeTextFile(
-        reserved,
-        JSON.stringify({
-          ...lock,
-          lineage: crypto.getRandomValues(new Uint8Array(32)).toHex(),
-        }),
-      );
-      const build = new Deno.Command(
-        work + "/target/debug/commonfabric-compiler",
-        {
-          stderr: "inherit",
-          args: [
-            "--compile",
-            base + "/main.tsx",
-            "--check-lock",
-            reserved,
-            "--out-dir",
-            output,
-          ],
-        },
-      );
-      if (!(await build.output()).success) {
-        throw new Error("Provider compilation failed");
-      }
-      const { links } = JSON.parse(
-        await Deno.readTextFile(output + "/manifest.json"),
-      );
-      const provider = links.find((p: { root: string }) => p.root === root);
-      if (!provider) throw new Error("Missing provider " + name);
-      const file = name + "/" + provider.plan;
-      settings.plans.push(dir + "/" + file);
-      const plan = {
-        name: root,
-        inputs,
-        rootViewId,
-        links: [],
-        hash: String(provider.planHash),
-        file,
-      };
-      const index = plans.length;
-      plans.push(plan);
-      providers.push({ plan, ordinal, index });
-    }
-    await Deno.writeTextFile(
-      dir + "/manifest.json",
-      JSON.stringify({ root: plans[0].hash, plans }),
-    );
-    console.log("Native browser plans", plans.length, plans[0].hash);
-    const args = providers.flatMap((
-      { plan, ordinal },
-    ) => [
-      plan.file,
-      String(rows[ordinal].fields.title),
-      String(settings.bootstrap.rows[ordinal].relation),
-      String(ordinal),
-    ]);
-    const result = await new Deno.Command(work + "/members", {
-      cwd: dir,
-      args,
-      stderr: "inherit",
-    }).output();
-    if (!result.success) throw new Error("Member installation failed.");
-
-    settings.listen = "127.0.0.1:0";
-    await Deno.writeTextFile(config, JSON.stringify(settings));
-    const ids: number[][] = JSON.parse(new TextDecoder().decode(result.stdout));
-    const pairs = providers.map(({ plan }, i) =>
-      Uint8Array.from(ids[i]).toHex() + plan.hash
-    ).sort();
+    const { config, pairs, providers } = await buildConversation(dir, true);
     const fixture = work + "/fixture";
     await withShell(
       ["runtime/row-client/demo/serve.ts", "--dev-principals", "2", config],
@@ -652,4 +676,4 @@ async function run() {
     await Deno.remove(dir, { recursive: true });
   }
 }
-await run();
+if (import.meta.main) await run();

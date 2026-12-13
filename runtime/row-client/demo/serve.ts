@@ -113,17 +113,22 @@ async function sharedBuild(routes: readonly { dir: string }[]) {
   return build;
 }
 
-/** Prepares a route from its own compiler manifest and private backend. */
-async function installation(dir: string, native: string) {
+/** Reads the root and its dependencies in compiler order. */
+async function manifest(dir: string) {
   const { root, plans } = JSON.parse(
     await Deno.readTextFile(join(dir, "manifest.json")),
   );
-  return { native, root, plans };
+  return { root, plans };
 }
 
 /** A development navigation selects a signer. Only its cookie can resume it. */
 async function handler(
-  routes: { path: string; name: string; dir: string; native: string }[],
+  routes: {
+    path: string;
+    name: string;
+    dir: string;
+    native: string | string[];
+  }[],
   build: Awaited<ReturnType<typeof browserBuild>>,
   origins: ReadonlyMap<string, string>,
   cacheAssets: boolean,
@@ -134,10 +139,14 @@ async function handler(
   const authorities = new Set(origins.values());
   const module = await WebAssembly.compile(build[0]);
   const shell = prepareShell(...build, cacheAssets);
-  const installed = new Map<string, Awaited<ReturnType<typeof installation>>>();
-  for (const route of routes) {
-    installed.set(route.path, await installation(route.dir, route.native));
-  }
+  const installed = new Map(
+    await Promise.all(routes.map(async (route) =>
+      [
+        route.path,
+        { ...await manifest(route.dir), native: route.native },
+      ] as const
+    )),
+  );
   const sessions = new Map<string, ReturnType<typeof relay>>();
   return async (input: IncomingMessage, browser?: Duplex) => {
     const request = shellRequest(input);
@@ -193,7 +202,7 @@ async function handler(
       ? plans[Number(url.searchParams.get("instance"))]?.hash
       : root;
     const { frame, sub, socket, viewers } = await openLocalSession(
-      native,
+      Array.isArray(native) ? native[viewer] : native,
       viewer,
       {
         hash,
@@ -343,6 +352,20 @@ export async function serve(signers?: SessionSigners, argv = Deno.args) {
   if (multi && (!Number.isInteger(count) || count < 1 || count > 64)) {
     throw new Error("Expected between 1 and 64 development viewers.");
   }
+  const home = config.home_root;
+  if (home !== undefined) {
+    if (!multi || signers || typeof home !== "string" || !home) {
+      throw new Error(
+        "Expected a home root directory for a development space.",
+      );
+    }
+    routes.push({
+      path: "/home",
+      name: "My home",
+      dir: resolve(dirname(path), home),
+      fixture: false,
+    });
+  }
   const build = await sharedBuild(routes);
   await using resources = new AsyncDisposableStack();
   const shutdown = Promise.withResolvers<void>();
@@ -352,7 +375,7 @@ export async function serve(signers?: SessionSigners, argv = Deno.args) {
     resources.defer(() => Deno.removeSignalListener(signal, stop));
   }
   let fixture: { dir: string; command: string } | undefined;
-  if (routes.some((route) => route.fixture)) {
+  if (home || routes.some((route) => route.fixture)) {
     if (count !== 2 || signers) {
       throw new Error("Fixtures require two development viewers.");
     }
@@ -365,14 +388,17 @@ export async function serve(signers?: SessionSigners, argv = Deno.args) {
     fixture = { dir, command: loader.fixture };
   }
   const running = [];
+  const installations = [];
   const databases = new Set<string>();
-  for (const route of routes) {
+  for (const [index, route] of routes.entries()) {
     const settings = multi
       ? JSON.parse(await Deno.readTextFile(join(route.dir, "server.json")))
       : config;
     if (route.fixture && fixture) {
       // Seeded rows refer to the ephemeral signers of this launch.
-      settings.database = join(fixture.dir, running.length + ".db");
+      const template = settings.fixture_template;
+      settings.database = join(fixture.dir, index + ".db");
+      if (template) await Deno.copyFile(template, settings.database);
     }
     if (multi) {
       const database = resolve(settings.database);
@@ -383,6 +409,22 @@ export async function serve(signers?: SessionSigners, argv = Deno.args) {
     }
     // Only the outer shell accepts proxy origins.
     delete settings.dev_origins;
+    if (home && fixture) {
+      const { root, plans } = await manifest(route.dir);
+      for (const { hash, file } of plans) {
+        if (!/^[0-9a-f]{64}$/.test(hash)) throw new Error("Invalid plan hash.");
+        await Deno.copyFile(
+          join(route.dir, file),
+          join(fixture.dir, hash + ".plan"),
+        );
+      }
+      installations.push({
+        settings,
+        root,
+        libraries: plans.slice(1).map(({ hash }: { hash: string }) => hash),
+      });
+      continue;
+    }
     const child = await startNative(
       resources,
       settings,
@@ -390,6 +432,31 @@ export async function serve(signers?: SessionSigners, argv = Deno.args) {
       route.fixture && fixture ? fixture.command : nativeServer(),
     );
     running.push({ ...route, ...child });
+  }
+  if (home && fixture) {
+    const root = installations.pop()!;
+    const child = await startNative(
+      resources,
+      {
+        plans_dir: fixture.dir,
+        home_plan_hash: root.root,
+        home_bootstrap: root.settings.bootstrap,
+        static_dir: root.settings.static_dir,
+        installations,
+      },
+      String(count),
+      fixture.command,
+    );
+    const scoped = (id: string) => child.native + "/spaces/" + id;
+    const addresses: number[][] = JSON.parse(
+      await Deno.readTextFile(join(fixture.dir, "addresses.json")),
+    );
+    for (const [i, route] of routes.entries()) {
+      const native = i === installations.length
+        ? addresses.map((bytes) => scoped(Uint8Array.from(bytes).toHex()))
+        : scoped(installations[i].settings.space);
+      running.push({ ...route, native, status: child.status });
+    }
   }
   const handle = await handler(
     running,

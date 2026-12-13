@@ -58,10 +58,11 @@ through 49,999 and all vote counts through 200.
   [browser geometry writer](../../../../runtime/row-client/src/render/svg.ts)
   rejects `role` and `style` on the SVG itself. The icon uses literal geometry
   and paint, with layout on its HTML wrapper.
-- **Identity and artwork depend on the host.** The demo attests one profile per
-  principal. It lacks production profile setup, navigation and avatar
-  resolution. Vote chips group initials by color. Initials use a DID suffix or
-  two string units. Restaurant art uses keyword emoji or an HTTP(S) thumbnail
+- **Identity and artwork depend on the host.** The
+  [linked home demo](../profile/README.md) lets each principal set a display
+  name. The standalone demo binds a profile per principal. Avatar resolution is
+  absent. Vote chips group initials by color. Initials use a DID suffix or two
+  string units. Restaurant art uses keyword emoji or an HTTP(S) thumbnail
   supplied through `saveImage`. Generation, private preview and durable Keep
   actions are absent.
 - **Dates and statistics have limits.** The ballot filters votes by UTC day on

@@ -66,7 +66,7 @@ independent provider roots.
 | Window and quotes    | `read` shows 30 of 31 roots, quotes the omitted first message, then expands one viewer to 31. `post` quotes the last root.                                                                     | Paging stops at 100. This measures the DOM window, not bounded server transfer.                                                                      |
 | Threads              | `read` opens the root, its Poll and reply, then closes the drawer independently. `thread` adds a reply and changes the peer count from one to two.                                             | The drawer has a separate editor and no row action bar.                                                                                              |
 | Reactions            | `react` toggles thumbs up across two signers sharing a display name, 0 → 1 → 2 → 1 → 0. The selected pill changes for its owner.                                                               | Two quick emoji choices.                                                                                                                             |
-| Attached post        | `post` sends a quoted Note, verifies its second provider mount and content at the peer, edits, deletes and checks the retained byline and removed preview.                                     | One existing room card per post. No upload. Draft clearing is explicit.                                                                              |
+| Attached post        | `post` sends a quoted Note, verifies its second provider mount and content at the peer, edits, deletes and checks the retained byline and removed preview.                                     | One existing room card per post. No upload. A committed send clears its draft. A refusal keeps it.                                                   |
 | Author and moderator | `lifecycle` posts, edits and ordinarily deletes as viewer two. Viewer one sees the author's name until owner removal. `obliterate` removes a live peer post directly.                          | Removal drops the body row and its visible attribution. A tombstone, time, thread links and moderator evidence remain. No claim of forensic erasure. |
 | Rooms and offers     | `read` switches to a direct room and back. `offers` joins by reacting, offers the shared room and accepts as the recipient.                                                                    | The development catalog is readable in one space. Offers express intent and do not grant space access.                                               |
 | Session separation   | `read` checks the unsent draft against the peer DOM, editor, initial frame and received frames.                                                                                                | A sample check for the generated string, not a general flow proof.                                                                                   |
@@ -113,6 +113,9 @@ shadow, transition, font family and theme variable. Chrome checks computed
 values after selection.
 
 ## Reproduction
+
+The [linked home demo](../profile/README.md) exercises two independent home
+profiles. The standalone checks bind the same display name for both principals.
 
 From this directory use the checkout's Deno and Rust toolchains, cached locked
 crates, the wasm32-unknown-unknown target and Chrome.

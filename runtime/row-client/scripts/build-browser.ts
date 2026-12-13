@@ -3,6 +3,8 @@
 import { parseArgs } from "@std/cli/parse-args";
 import { fromFileUrl, resolve } from "@std/path";
 
+import { sha256 } from "@commonfabric/content-hash";
+
 import { buildShell, scriptData } from "../src/boot/assets.ts";
 import type { BrowserArtifact, BrowserLock } from "./browser-artifact.ts";
 import { compileRust } from "./rust-compiler.ts";
@@ -131,6 +133,61 @@ function resolveRow(
   };
 }
 
+/** A bootstrap row can use either lock names or numeric identifiers. */
+interface Seed {
+  /** A singleton scope or collection path, or its resolved ID. */
+  relation: string | number;
+  /** Initial fields in that relation. */
+  fields: Record<string, unknown>;
+  /** Create one value for each development principal. */
+  each_principal?: boolean;
+}
+
+/** Inlines per-principal records when a wish has no local backing relation. */
+function resolveSeeds(
+  lock: BrowserLock,
+  root: string,
+  seeds: Seed[],
+  wishes: [number, number][],
+) {
+  const declaration = root.includes("#") ? root : "entry#" + root;
+  const inline = new Set<string>();
+  const expanded = seeds.map((row) => {
+    if (!wishes.length || typeof row.relation !== "string") return row;
+    const relation = lock.relations.active[declaration + row.relation];
+    const fields = { ...row.fields };
+    for (const [column, value] of Object.entries(fields)) {
+      if (!value || typeof value !== "object" || !("row" in value)) continue;
+      const path = value.row;
+      if (
+        typeof path !== "string" ||
+        lock.relations.active[declaration + "." + path] !== undefined ||
+        !wishes.some(([id, field]) =>
+          id === relation && lock.fields[id].active[column] === field
+        )
+      ) continue;
+      const source = seeds.find((seed) => seed.relation === path);
+      if (!source?.each_principal) {
+        throw new Error("Expected a per-principal record.");
+      }
+      inline.add(path);
+      // The native compiler numbers inline fields in lexicographic order.
+      fields[column] = Object.fromEntries(
+        Object.keys(source.fields).sort().map(
+          (key, i) => [i, source.fields[key]],
+        ),
+      );
+    }
+    return { ...row, fields };
+  });
+  return expanded.flatMap((row) => {
+    const { relation } = row;
+    if (typeof relation === "number") return [row];
+    if (inline.has(relation)) return [];
+    return [resolveRow(lock, root, { ...row, relation })];
+  });
+}
+
 /** Builds both shell modes and returns the command to serve the selected one. */
 export async function build(
   entry: string,
@@ -150,7 +207,7 @@ export async function build(
     compiler,
     pattern,
   );
-  const inputs = plans.flatMap((plan) => plan.inputs);
+  const wishes = plans.flatMap((plan) => "wishes" in plan ? plan.wishes : []);
   let descriptor: unknown;
   if (typeof bootstrapPath === "function") {
     if (!compiled) {
@@ -170,14 +227,23 @@ export async function build(
     throw new Error("Expected a bootstrap object");
   }
   let bootstrap = descriptor;
+  const bound = new Set<string>();
   if ("rows" in descriptor && Array.isArray(descriptor.rows)) {
-    const rows = descriptor.rows.map((row) =>
-      typeof row.relation === "string"
-        ? resolveRow(lock, plans[0].name, row)
-        : row
-    );
+    const rows = resolveSeeds(lock, plans[0].name, descriptor.rows, wishes);
+    for (const row of rows) {
+      for (const key of Object.keys(row.fields)) {
+        bound.add(row.relation + "/" + key);
+      }
+    }
     bootstrap = { ...descriptor, rows };
   }
+  // Binding either alias to an empty singleton would shadow the root.
+  const inputs = plans.flatMap((plan) => plan.inputs).filter((
+    [, relation, field],
+  ) =>
+    !wishes.some(([r, f]) => r === relation && f === field) ||
+    bound.has(relation + "/" + field)
+  );
   // The local copy analysis assumes the exact compiler bindings.
   if ("inputs" in descriptor && "localEditors" in plans[0]) {
     plans[0].localEditors = [];
@@ -219,6 +285,20 @@ export async function build(
       `<script id="editors" type="application/json">${editors}</script>` +
       '<script type=module src="/main.js"></script>',
   );
+  // A development build starts with empty member collections unless the
+  // installer supplies bindings. Keep their identities stable across builds.
+  if (
+    "collections" in rootPlan && rootPlan.collections.length &&
+    !("members" in bootstrap)
+  ) {
+    const members = Object.fromEntries(
+      rootPlan.collections.map(([id, order]) => {
+        const key = new TextEncoder().encode(lock.lineage + "/" + id);
+        return [id, { collection: Array.from(sha256(key)), order }];
+      }),
+    );
+    bootstrap = { ...bootstrap, members };
+  }
   const config = resolve(output, "server.json");
   await Deno.writeTextFile(
     config,

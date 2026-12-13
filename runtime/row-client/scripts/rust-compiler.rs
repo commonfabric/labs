@@ -47,6 +47,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         let mut inputs = vec![];
+        let mut wishes = vec![];
+        let mut collections = vec![];
         for (name, &id) in &lock.relations.active {
             let Some(relation) = plan.relations.get(&RelationId(id)) else {
                 continue;
@@ -58,6 +60,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if !relation.fields.contains_key(&FieldId(field)) {
                     continue;
                 }
+                // A member collection has no singleton or writable alias.
+                if let Some(&input) = lock.exports.active.get(&format!("input:{prefix}.{column}"))
+                    && let Some(def) = plan.inputs.get(&InputId(input))
+                    && let TypeDef::Reference {
+                        kind: RefKind::Members { interface },
+                    } = plan.types[def.ty.0 as usize]
+                {
+                    let contract = plan
+                        .interface
+                        .requires
+                        .get(&interface)
+                        .or_else(|| plan.interface.provides.get(&interface))
+                        .ok_or("Missing member interface")?;
+                    let order = contract
+                        .outputs
+                        .keys()
+                        .next()
+                        .ok_or("Missing collection order")?;
+                    collections.push((input, order.0));
+                    continue;
+                }
                 for kind in ["input", "state"] {
                     if let Some(&input) = lock
                         .exports
@@ -65,6 +88,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .get(&format!("{kind}:{prefix}.{column}"))
                         && plan.inputs.contains_key(&InputId(input))
                     {
+                        if plan.inputs[&InputId(input)].wish.is_some() {
+                            wishes.push((id, field));
+                        }
                         inputs.push((input, id, field));
                     }
                 }
@@ -74,6 +100,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "rootViewId": view,
             "links": links,
             "inputs": inputs,
+            "wishes": wishes,
+            "collections": collections,
             "localEditors": editors::local_editors(&verified, &lock)
         }));
         installed.push(executable);
