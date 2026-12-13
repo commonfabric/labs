@@ -241,9 +241,10 @@ same time.
 - **Files owned.** `base/identity/` for the TypeScript library,
   `runtime/core/identity/` for the Rust library,
   `runtime/core/server/src/session/chain.rs`.
-- **Rules.** Every rule of this module has a row with no ruling. Each
-  site carries its marker (rule 7 of [the plan](README.md)). IDENT-24 is
-  ruled by the owner and holds with no setting.
+- **Rules.** Every rule of this module apart from IDENT-24 has a row with
+  no ruling, and each of their sites carries its marker (rule 7 of
+  [the plan](README.md)). IDENT-24 is ruled by the owner: it holds with no
+  setting, and its sites carry no marker.
 - **Tests.** T-IDENT-2 to T-IDENT-8, T-IDENT-11, T-IDENT-12, T-IDENT-14.
   T-IDENT-1 with C.1, and T-IDENT-13 with C.0.
 

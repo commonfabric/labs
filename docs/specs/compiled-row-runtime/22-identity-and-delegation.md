@@ -441,12 +441,13 @@ The Contextual Flow Control specification requires one authenticated
 acting principal per operation and defines no delegation between
 principals. Each item is a row of
 [Rulings needed](08-labels-and-policy.md#rulings-needed), built as
-proposed behind a marker that names the requirement.
+proposed behind a marker that names the requirement. IDENT-24 is not among
+them: the owner has ruled on it (D37), and it is a row of
+[Ruled by the owner](08-labels-and-policy.md#ruled-by-the-owner).
 
 | Item | Proposed here | Alternatives |
 | --- | --- | --- |
 | The acting principal of a device's session | IDENT-9: the person | The device, linked to the person by a statement |
-| What a profile's session reads of its person's | IDENT-24: what the person may read, within a `reads-for` delegation from the person, with the person's label kept. The owner has ruled that it holds (D37) | Nothing of the person's. Everything, with no delegation |
 | The acting principal of an agent's session | IDENT-13: the issuer, with the agent in the event's record only | The agent. Both, with reads where both may read |
 | Whose integrity an agent's write carries | IDENT-13, IDENT-16: the issuer's, with a record of the delegate | The agent's, with a record of the issuer. The issuer's, bounded by the scope. Both |
 | The access of an agent's session | IDENT-14: the issuer's, narrowed | The agent's own entries only. A grant per job and no standing access |
