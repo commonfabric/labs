@@ -40,6 +40,12 @@ output type declares no keys can return arbitrary stored fields alongside
 A handler body finishes synchronously and returns `void` or `undefined`.
 `Verb<Event>` is callable only when the event type passes the stored data check.
 
+The plan requires `writer` by default. To declare that a verb also admits
+`sender`, use `handler<AdmitsSender<Event>, State>` and export the bound handler
+as `Verb<Event>`. The compiler recognizes aliases of `AdmitsSender` and requires
+it to be outermost on the handler's event type. The declaration leaves the event
+fields and their labels unchanged.
+
 TSX sources use `@jsxImportSource` and `@jsxImportSourceTypes` with the
 package's JSX declarations. Put an instance from `Members<Interface>` in JSX as
 `{member}`. Use a `PatternRef<Input, Output>` in a field or input to hold a

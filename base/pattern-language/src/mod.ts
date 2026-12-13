@@ -3,6 +3,13 @@
 export type * from "@commonfabric/api/cfc-authoring";
 export { cfcAtom } from "@commonfabric/api/cfc-authoring";
 
+/**
+ * Declares that a handler accepts events from principals with the `sender`
+ * role. Use only as the outermost event type in `handler<AdmitsSender<T>, S>`.
+ * The handler receives `T` with its fields and labels unchanged.
+ */
+export type AdmitsSender<T> = T;
+
 export * from "./authoring.ts";
 export type { JSX } from "./jsx-runtime.ts";
 export {

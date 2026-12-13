@@ -1487,6 +1487,28 @@ fn unwrap_present(v: Value) -> Value {
 }
 
 #[test]
+fn sender_event_fields_reach_the_handler_unchanged() {
+    let mut app = Survey::source(
+        r#"
+        import {handler, pattern, type AdmitsSender, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { flavor: Default<string, "">; note: Default<string, ""> };
+        const leaveNote = handler<AdmitsSender<{ flavor: string; note: string }>, State>(
+            ({ flavor, note }, s) => { s.flavor = flavor; s.note = note; }
+        );
+        export const Tasting = pattern((s: PatternState<State>) => ({
+            leaveNote: leaveNote(s), flavor: s.flavor, note: s.note
+        }));
+    "#,
+    );
+    let interface = &app.plan.interface;
+    let verb = interface.verbs.values().next().unwrap();
+    assert!(interface.sender_handlers.contains(&verb.handler));
+    app.send("leaveNote", vec![text("lemon"), text("tart")]);
+    assert_eq!(app.output("flavor"), text("lemon"));
+    assert_eq!(app.output("note"), text("tart"));
+}
+
+#[test]
 fn logical_operators_return_the_selected_operand_for_present_and_absent_values() {
     let mut app = Survey::source(
         r#"

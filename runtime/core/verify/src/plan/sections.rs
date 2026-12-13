@@ -73,6 +73,9 @@ impl Schema<'_> {
             )?;
             self.work(&export.work)?;
         }
+        for &handler in &interface.sender_handlers {
+            self.handler(handler)?;
+        }
         for (&id, verb) in &interface.verbs {
             let handler = self.handler(verb.handler)?;
             require(

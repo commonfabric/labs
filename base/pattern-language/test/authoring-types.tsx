@@ -1,6 +1,7 @@
 // Type-level checks for the authoring entry point.
 
 import {
+  type AdmitsSender,
   type AnyOf,
   type AuthoredByCurrentUser,
   type Available,
@@ -46,6 +47,21 @@ import {
 
 type Assert<Condition extends true> = Condition;
 type Assignable<From, To> = [From] extends [To] ? true : false;
+
+type Note = { flavor: string; note: string };
+
+/** Sender admission adds no fields to the event. */
+export type NoteKeys = Assert<Assignable<keyof AdmitsSender<Note>, keyof Note>>;
+
+/** The bound verb accepts the same event that the handler receives. */
+export const leaveNote: (state: Note) => Verb<Note> = handler<
+  AdmitsSender<Note>,
+  Note
+>(({ flavor, note }, state) => {
+  state.flavor = flavor;
+  state.note = note;
+});
+
 type Metadata<T extends { readonly __ct_cfc__?: CfcStamp<unknown, unknown> }> =
   NonNullable<NonNullable<T["__ct_cfc__"]>["meta"]>;
 

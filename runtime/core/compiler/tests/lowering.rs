@@ -77,6 +77,90 @@ fn refused(r: &CompileRequest, rule: &str) -> Diagnostic {
 }
 
 #[test]
+fn sender_admission_follows_the_declaration_and_changes_only_the_interface() {
+    let (writer, mut expected) = accepted(&request(COUNTER));
+    assert!(expected.interface.sender_handlers.is_empty());
+    let id = commonfabric_core_ir::plan::HandlerId(
+        writer.updated_lock.handlers.active["entry#increment"],
+    );
+    let verb = expected.handlers[&id].exported_verb.unwrap();
+    assert_eq!(expected.interface.verbs[&verb].handler, id);
+    expected.interface.sender_handlers.insert(id);
+    for (declaration, event) in [
+        (
+            "import type { AdmitsSender } from '@commonfabric/pattern-language';",
+            "AdmitsSender<void>",
+        ),
+        (
+            "import { AdmitsSender as Open } from '@commonfabric/pattern-language';",
+            "Open<void>",
+        ),
+        (
+            "import type { AdmitsSender } from '@commonfabric/pattern-language'; type PublicEvent = AdmitsSender<void>;",
+            "PublicEvent",
+        ),
+        (
+            "import type { AdmitsSender } from '@commonfabric/pattern-language'; type OpenEvent<T> = AdmitsSender<T>;",
+            "OpenEvent<void>",
+        ),
+    ] {
+        let source = COUNTER.replacen("handler<void", &format!("handler<{event}"), 1);
+        let mut req = request(&format!("{declaration}\n{source}"));
+        req.lock = Some(writer.updated_lock.clone());
+        req.lock_mode = LockMode::Check;
+        let (compiled, plan) = accepted(&req);
+        assert_eq!(plan, expected, "{event}");
+        assert_ne!(compiled.plan_hash, writer.plan_hash);
+    }
+}
+
+#[test]
+fn local_names_and_verb_roles_outputs_leave_writer_admission_unchanged() {
+    let local = COUNTER.replacen("handler<void", "handler<AdmitsSender<void>", 1);
+    let (_, plan) = accepted(&request(&format!("type AdmitsSender<T> = T;\n{local}")));
+    assert!(plan.interface.sender_handlers.is_empty());
+    let roles = COUNTER
+        .replace(
+            "doubled:number",
+            "doubled:number; verbRoles:{increment:string; reset:string}",
+        )
+        .replace(
+            "doubled,[UI]",
+            "doubled,verbRoles:{increment:'sender',reset:'sender'},[UI]",
+        );
+    let (_, plan) = accepted(&request(&roles));
+    assert!(plan.interface.sender_handlers.is_empty());
+}
+
+#[test]
+fn sender_admission_is_only_valid_on_the_outer_handler_event() {
+    for invalid in [
+        "interface Row { a: AdmitsSender<string> }",
+        "handler<void, AdmitsSender<State>>(() => {});",
+        "handler<void, { a: AdmitsSender<string> }>(() => {});",
+        "pattern<{ a: AdmitsSender<string> }, {}>(() => ({}));",
+        "pattern<{}, { a: AdmitsSender<string> }>(() => ({ a: 'x' }));",
+        "handler<{ a: AdmitsSender<string> }, State>(() => {});",
+        "handler<Confidential<AdmitsSender<State>, readonly []>, State>(() => {});",
+        "handler<AdmitsSender<AdmitsSender<State>>, State>(() => {});",
+        "handler<AdmitsSender<State>[], State>(() => {});",
+        "handler<AdmitsSender<State> | undefined, State>(() => {});",
+        "type Open = AdmitsSender<State>; handler<AdmitsSender<Open>, State>(() => {});",
+        "type Open<T> = AdmitsSender<T>; handler<void, Open<State>>(() => {});",
+        "type Event = AdmitsSender<State>; type Output = { send: Verb<Event> };",
+        "type Open = AdmitsSender<State>; interface Row extends Open {}",
+    ] {
+        let source = format!(
+            "import {{handler, pattern, type AdmitsSender, type Confidential, type Verb}} from '@commonfabric/pattern-language';
+             type State = {{ a: string }};
+             {invalid}"
+        );
+        let error = refused(&request(&source), "SHARE-22");
+        assert!(error.message.contains("outermost"), "{invalid}: {error:?}");
+    }
+}
+
+#[test]
 fn event_bindings_and_exports_are_independent() {
     let source = COUNTER
         .replace("increment:Verb<void>;", "")

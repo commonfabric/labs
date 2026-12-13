@@ -35,6 +35,26 @@ fn wrapper(name: &str) -> Option<Wrapper> {
 
 impl<'a> Checker<'a, '_> {
     pub(super) fn annotation(&mut self, t: &'a TSType<'a>) -> Result<Ty> {
+        let ty = self.outer_annotation(t)?;
+        self.data_type(ty, t.span())
+    }
+
+    fn data_type(&self, ty: Ty, span: Span) -> Result<Ty> {
+        if matches!(ty, T::AdmitsSender(_)) {
+            return Err(Diagnostic::at(
+                &self.file,
+                self.source().program.source_text,
+                span.start as usize,
+                "SHARE-22",
+                "Use `AdmitsSender<T>` only as the outermost event type of a handler",
+            ));
+        }
+        Ok(ty)
+    }
+
+    /// Preserves the event declaration through parentheses and type aliases.
+    /// Nested annotations must each be valid data types on their own.
+    pub(super) fn outer_annotation(&mut self, t: &'a TSType<'a>) -> Result<Ty> {
         use TSType::*;
         let s = t.span();
         self.step(|c| {
@@ -47,7 +67,7 @@ impl<'a> Checker<'a, '_> {
                 TSNullKeyword(_) => T::Null,
                 TSUndefinedKeyword(_) => T::Undefined,
                 TSVoidKeyword(_) => T::Void,
-                TSParenthesizedType(p) => c.annotation(&p.type_annotation)?,
+                TSParenthesizedType(p) => c.outer_annotation(&p.type_annotation)?,
                 TSArrayType(a) => c.annotation(&a.element_type)?.array(),
                 TSTypeOperatorType(op) if op.operator == TSTypeOperatorOperator::Readonly => {
                     match c.annotation(&op.type_annotation)? {
@@ -515,6 +535,7 @@ impl<'a> Checker<'a, '_> {
             Origin::Local(file, id) => self.at(&file, |c| c.expand(id, args, s)),
             Origin::Author(n) => Ok(match (n.as_str(), args) {
                 ("JSX.Element", []) => T::View,
+                ("AdmitsSender", [event]) => T::AdmitsSender(event.clone().into()),
                 ("CurrentPrincipal", []) => T::CurrentPrincipal,
 
                 ("Principal", []) => T::Principal,
@@ -832,7 +853,7 @@ impl<'a> Checker<'a, '_> {
         let t = match d {
             AstKind::TSTypeAliasDeclaration(a) => {
                 self.substitute(a.type_parameters.as_deref(), args, s)?;
-                self.annotation(&a.type_annotation)?
+                self.outer_annotation(&a.type_annotation)?
             }
             AstKind::TSInterfaceDeclaration(i) => {
                 self.substitute(i.type_parameters.as_deref(), args, s)?;
@@ -848,6 +869,7 @@ impl<'a> Checker<'a, '_> {
                         &args,
                         base.span,
                     )?;
+                    let parent = self.data_type(parent, base.span)?;
                     self.save(base.span, &parent)?;
                     for (name, field) in parent
                         .fields()

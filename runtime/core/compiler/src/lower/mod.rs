@@ -264,6 +264,9 @@ fn build(mut graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
             l.graph.budget.charge(&key.0, 128 * (1 + l.state.len()))?;
             let id = HandlerId(l.lock.handlers.active[&name]);
             l.handler(&key.0, id, callback, &ts)?;
+            if l.graph.facts.sender_handlers.contains(&key) {
+                l.plan.interface.sender_handlers.insert(id);
+            }
         }
         l.outputs(&body_file, body, &root, outputs, &output)?;
         for contract in implemented.remove(&root).unwrap_or_default() {

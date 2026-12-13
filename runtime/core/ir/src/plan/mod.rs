@@ -587,6 +587,8 @@ pub struct InterfaceDef {
     pub outputs: PlanTable<ViewId, ExportOutput>,
     pub queries: PlanMap<ExportQueryId, ExportQuery>,
     pub verbs: PlanTable<VerbId, ExportVerb>,
+    /// Handlers that admit the `sender` role. All others require `writer` (SHARE-14).
+    pub sender_handlers: PlanKeys<HandlerId>,
     pub provides: PlanTable<InterfaceId, MinimumInterface>,
     pub requires: PlanTable<InterfaceId, MinimumInterface>,
     pub relation_work: PlanMap<RelationId, WorkCounts>,
@@ -610,6 +612,10 @@ impl Wire for InterfaceDef {
             writer.tag(0xfe)?;
             self.collection_read_sites.write(writer)?;
             self.relation_work_sites.write(writer)?;
+        }
+        if !self.sender_handlers.is_empty() {
+            writer.tag(0xfd)?;
+            self.sender_handlers.write(writer)?;
         }
         Ok(())
     }
@@ -635,6 +641,13 @@ impl Wire for InterfaceDef {
             if interface.collection_read_sites.is_empty()
                 && interface.relation_work_sites.is_empty()
             {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xfd) {
+            reader.tag()?;
+            interface.sender_handlers = Wire::read(reader)?;
+            if interface.sender_handlers.is_empty() {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
         }
