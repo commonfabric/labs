@@ -11,8 +11,6 @@ pub struct Work<'a, R> {
     pub(super) limits: &'a Limits,
     pub(super) receipts: &'a mut Vec<Receipt>,
     pub(super) record: &'a mut Record,
-    pub(super) worlds: &'a mut crate::exec_core::Worlds,
-    pub(super) more: &'a mut bool,
 }
 
 pub trait Backend: Send + Sync + 'static {

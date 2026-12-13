@@ -40,7 +40,6 @@ type Read<R> = Box<dyn FnOnce(HostResult<&R>) -> Finish + Send>;
 
 enum ReadTask<R> {
     Pinned(SpaceId, Arc<R>, Read<R>),
-    Lookup(Finish),
 }
 
 enum Request {
@@ -223,8 +222,6 @@ impl<C: Backend> SpaceRuntime<C> {
                     limits: &limits,
                     receipts: &mut Vec::new(),
                     record: &mut record,
-                    worlds: &mut Default::default(),
-                    more: &mut false,
                 },
             )?;
             drop(root);
@@ -329,20 +326,6 @@ impl<C: Backend> SpaceRuntime<C> {
         Ok(())
     }
 
-    /// Coalesces session arrivals while a writer is running.
-    pub(crate) fn notify(&self, id: SpaceId) {
-        let mut state = self.shared.state.lock().unwrap();
-        if let Some(lane) = state.lanes.get_mut(&id)
-            && lane.root.is_some()
-        {
-            let enqueue = !lane.active && !lane.has_work();
-            lane.service = true;
-            if enqueue {
-                self.shared.enqueue(&mut state, id);
-            }
-        }
-    }
-
     /// Enqueues one bounded input. A full queue fails before admission.
     pub fn submit(&self, id: SpaceId, mut event: Event) -> HostResult<Reply<Receipt>>
     where
@@ -385,43 +368,6 @@ impl<C: Backend> SpaceRuntime<C> {
         });
         self.queue_read(id, read)?;
         Ok(reply)
-    }
-
-    /// Completes a pinned read without blocking an async network worker.
-    pub(crate) async fn access<T: Send + 'static>(
-        &self,
-        id: SpaceId,
-        query: impl FnOnce(&C::Root) -> T + Send + 'static,
-    ) -> HostResult<T> {
-        let (sender, reply) = tokio::sync::oneshot::channel();
-        self.queue_read(
-            id,
-            Box::new(move |root| {
-                let result = root.and_then(|r| {
-                    catch_unwind(AssertUnwindSafe(|| query(r))).map_err(|_| "Read fault".into())
-                });
-                Box::new(move || {
-                    let _ = sender.send(result);
-                })
-            }),
-        )?;
-        reply.await?
-    }
-
-    /// Runs a transport lookup that owns its read handle. The caller
-    /// bounds outstanding requests before dispatch.
-    pub(crate) async fn lookup<T: Send + 'static>(
-        &self,
-        run: impl FnOnce() -> T + Send + 'static,
-    ) -> HostResult<T> {
-        let (sender, reply) = tokio::sync::oneshot::channel();
-        let task = ReadTask::Lookup(Box::new(move || {
-            let result = catch_unwind(AssertUnwindSafe(run)).map_err(|_| "Lookup fault");
-            let _ = sender.send(result);
-        }));
-        self.shared.state.lock().unwrap().reads.push_back(task);
-        self.shared.read.notify_one();
-        Ok(reply.await??)
     }
 
     fn queue_read(&self, id: SpaceId, read: Read<C::Root>) -> HostResult<()> {
@@ -566,13 +512,7 @@ impl<C: Backend> Shared<C> {
             }
             let task = state.reads.pop_front().unwrap();
             drop(state);
-            let (id, root, read) = match task {
-                ReadTask::Pinned(id, root, read) => (id, root, read),
-                ReadTask::Lookup(run) => {
-                    run();
-                    continue;
-                }
-            };
+            let ReadTask::Pinned(id, root, read) = task;
             let finish = read(Ok(&root));
             drop(root);
             let mut state = self.state.lock().unwrap();
@@ -784,7 +724,7 @@ impl<C: Backend> Shared<C> {
         } = job;
         let id = record.space_id;
         let mut receipts = Vec::new();
-        let mut more = false;
+
         let result = catch_unwind(AssertUnwindSafe(|| -> HostResult<_> {
             if live.is_none() {
                 debug_assert!(record.open_mark);
@@ -798,8 +738,6 @@ impl<C: Backend> Shared<C> {
                 limits: &self.limits,
                 receipts: &mut receipts,
                 record: &mut record,
-                worlds,
-                more: &mut more,
             };
             let generation = work.record.generation;
             let root = self.core.process(live.as_mut().unwrap(), &mut work)?;
@@ -834,7 +772,7 @@ impl<C: Backend> Shared<C> {
         let old = lane.root.take();
         if let Some((live, root)) = published {
             lane.live = live;
-            lane.service |= more;
+
             lane.root = Some(root);
         }
         if matches!(turn, Turn::Due(_)) {

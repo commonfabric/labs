@@ -6,6 +6,9 @@
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
 #[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
+#[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
 
@@ -20,14 +23,12 @@ use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_server::{
     auth::{Auth, PROTOCOL, did},
-    exec_core::ExecSpaceCore,
-    http::{HttpConfig, PlanAssets, serve},
+    http::serve_directory,
     lifecycle::open_bytes,
     protocol::{
         ClientMessage, Positions, ReadOptions, ServerMessage, SubscribeMessage, UnsubscribeMessage,
         ViewWindow, WindowMessage,
     },
-    queue::{Space, SpaceConfig},
     resolve::{Resolver, SessionIds, space_instance},
 };
 use commonfabric_core_store::{
@@ -39,7 +40,7 @@ use commonfabric_core_store::{
 };
 use futures_util::{SinkExt, StreamExt};
 use socket::{LIMIT, Socket, key};
-use std::{net::SocketAddr, sync::Arc};
+use std::net::SocketAddr;
 use tokio::{net::TcpListener, sync::oneshot};
 use tokio_tungstenite::{
     connect_async,
@@ -114,7 +115,14 @@ fn install(store: &mut Store, p: &ExecutablePlan) -> Instance {
 fn seed(store: &mut Store, n: u32, private: Option<i64>) -> u32 {
     let mut labels = LabelStore::open(store).unwrap();
     let indexes = store.indexes(REL).unwrap();
-    let owner = *store.configured_instance(REL.lineage).unwrap().as_bytes();
+    let owner = *store
+        .reader()
+        .unwrap()
+        .read(|s| s.root_instance())
+        .unwrap()
+        .unwrap()
+        .id
+        .as_bytes();
     let end = n + u32::from(private.is_some());
     let mut class = 0;
     for start in (0..end).step_by(250) {
@@ -249,7 +257,11 @@ fn t_read_1_row_is_a_scoped_reference_and_unreadable_equals_absent() {
     let root = install(&mut store, &plan());
     seed(&mut store, 1, Some(99));
     let actor = PrincipalId([2; 32]);
-    let roles = SpaceRoles::provisioned([actor]);
+    use commonfabric_core_store::members::{Role, Subject};
+    store
+        .set_member(Subject::Principal(actor), Some(Role::Owner))
+        .unwrap();
+    let roles = SpaceRoles::new(store.members());
     let r = Resolver {
         authority: &Authority::new("host", None).unwrap(),
         space: SPACE,
@@ -328,48 +340,27 @@ impl Server {
     }
 
     async fn run(dir: tempfile::TempDir, p: ExecutablePlan, n: u32, private: Option<i64>) -> Self {
-        let database = dir.path().join("space");
-        let path = dir.path().join("root.plan");
-        std::fs::write(&path, encode_executable(&p).unwrap()).unwrap();
-        let plans = Arc::new(PlanAssets::load(&[path]).unwrap());
-        let static_dir = dir.path().join("public");
-        std::fs::create_dir_all(&static_dir).unwrap();
-        let auth = Auth::new(key(99).did().clone(), [key(1).did().clone()], 0, LIMIT, 8)
-            .unwrap()
-            .with_sessions(key(99), Default::default())
-            .unwrap();
-        let start = || {
-            Space::start(
-                SpaceConfig {
-                    id: SPACE.to_vec(),
-                    database: database.clone(),
-                    limits: Default::default(),
-                },
-                ExecSpaceCore::new(plans.clone(), auth.principals(), Default::default()),
-            )
-            .unwrap()
-        };
-        start().shutdown().await.unwrap();
-        let instance = {
-            let mut store = Store::open(&database).unwrap();
+        let public = dir.path().join("public");
+        std::fs::create_dir_all(&public).unwrap();
+        let auth = Auth::new(key(99), Default::default()).unwrap();
+        let instance = installed::root(dir.path(), 1, &key(1), &p);
+        {
+            let mut store = Store::open(installed::path(dir.path(), 1)).unwrap();
             seed(&mut store, n, private);
-            *store
-                .configured_instance(p.header.lineage)
-                .unwrap()
-                .as_bytes()
-        };
-        let space = start();
+        }
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, done) = oneshot::channel();
-        let task = tokio::spawn(serve(
+        let task = tokio::spawn(serve_directory(
             listener,
-            HttpConfig {
-                auth,
-                plans,
-                static_dir,
+            public,
+            auth,
+            dir.path().join("spaces"),
+            Default::default(),
+            commonfabric_core_server::compile::CompileConfig {
+                mode: commonfabric_core_server::compile::CompileMode::InProcess,
+                ..Default::default()
             },
-            space,
             async {
                 let _ = done.await;
             },
@@ -436,7 +427,7 @@ impl Server {
     }
     fn describe(&self) -> Vec<u8> {
         Describe {
-            space: SPACE,
+            space: installed::id(1),
             instance: self.instance,
             request_id: 11,
         }
@@ -447,7 +438,7 @@ impl Server {
         SubscribeMessage {
             sub_id,
             request_id: 7,
-            space: SPACE.to_vec(),
+            space: installed::id(1).to_vec(),
             instance: self.instance.to_vec(),
             view: 0,
             parameters: vec![],
@@ -517,17 +508,32 @@ async fn t_read_1_and_6_row_sessions_follow_the_interface_and_resume() {
     };
     assert_ne!(engine.dictionaries.plans, [0; 4]);
     assert_eq!(first.rows, engine.rows);
-    let event = Core::encode_event(&socket::browser_event(&s, 1, server.hash, &[42])).unwrap();
+    let event = Core::encode_event(&socket::browser_event(&s, 1, server.hash, &[42; 32])).unwrap();
     let packet = exchange(&mut s, event).await;
     let ServerMessage::Frame(frame) = ServerMessage::decode(&packet).unwrap() else {
         panic!()
     };
     assert_eq!(&frame.dictionaries.identifiers[36..68], &server.hash.0);
     assert_eq!(frame.dictionaries.plans, [0; 4]);
-    let ServerMessage::Frame(engine_frame) = socket::receive(&mut browser).await else {
+    // A write through another execution session invalidates the browser image.
+    assert!(matches!(
+        Control::decode(&browser.next().await.unwrap().unwrap().into_data()),
+        Some(Control::Closing { .. })
+    ));
+    let mut browser = server
+        .connect_kind(ClientKind::Engine(CoreSupport {
+            formats: vec![1],
+            profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
+        }))
+        .await;
+    let bytes = exchange(
+        &mut browser,
+        request.encode_read(&Default::default()).unwrap(),
+    )
+    .await;
+    let ServerMessage::First(refreshed) = ServerMessage::decode(&bytes).unwrap() else {
         panic!()
     };
-    assert_eq!(engine_frame.deltas[0].delta, frame.deltas[0].delta);
     drop(browser);
     drop(s);
     let mut peer = server.connect().await;
@@ -543,11 +549,11 @@ async fn t_read_1_and_6_row_sessions_follow_the_interface_and_resume() {
             .unwrap(),
     )
     .await;
-    let ServerMessage::Frame(caught) = ServerMessage::decode(&bytes).unwrap() else {
+    let ServerMessage::First(caught) = ServerMessage::decode(&bytes).unwrap() else {
         panic!()
     };
-    assert_eq!(caught.deltas[0].delta, frame.deltas[0].delta);
-    assert_eq!(caught.deltas[0].positions, frame.deltas[0].positions);
+    assert_eq!(caught.rows, refreshed.rows);
+    assert_eq!(caught.positions, frame.deltas[0].positions);
     server.stop().await;
 }
 
@@ -617,12 +623,12 @@ async fn t_read_3_one_thousand_ephemeral_reads_leave_no_subscription() {
         Ok(ServerMessage::Refusal(_))
     ));
     let dir = server.stop().await;
-    let store = Store::open(dir.path().join("space")).unwrap();
+    let store = Store::open(installed::path(dir.path(), 1)).unwrap();
     store
         .reader()
         .unwrap()
         .read(|snap| {
-            assert_eq!(snap.image_positions()?.batch, 0);
+            assert_eq!(snap.image_positions()?.batch, 1);
             assert_eq!(snap.scan_relation(REL)?.len(), 2);
             Ok(())
         })
@@ -709,7 +715,7 @@ async fn t_read_5_listings_are_indistinguishable_across_hidden_values() {
                     assert_eq!(read.positions, Positions::default());
                 }
                 ServerMessage::Refusal(_) if !skip => {}
-                result => panic!("Unexpected listing {result:?}"),
+                result => panic!("Unexpected listing {result:?} skip={skip} private={secret:?}"),
             }
             worlds.push(bytes);
             dir = server.stop().await;

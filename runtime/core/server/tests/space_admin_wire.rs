@@ -25,7 +25,7 @@ use commonfabric_core_server::{
     HostResult,
     auth::{Auth, PROTOCOL, did},
     directory::CreationPolicy,
-    http::{serve_directory, serve_multi},
+    http::serve_directory,
     lifecycle::{
         SessionConfig,
         chain::{Policy, Revocations},
@@ -1710,5 +1710,259 @@ fn assert_merge(value: &Value, reasons: &[Option<ReasonClass>]) {
             fields.get(&3).cloned(),
             reason.map(|r| Value::Enum(r as u32))
         );
+    }
+}
+
+/// T-CONN-13 exercises the shipping entry point and its actual configuration.
+#[tokio::test]
+async fn t_conn_13_one_form() {
+    use serde_json::json;
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Child, Command, Stdio},
+    };
+    struct Process(Child);
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let public = data.join("public");
+    fs::create_dir(&public).unwrap();
+    let file = data.join("server.json");
+    let seed = data.join("seed");
+    fs::write(&seed, [99; 32]).unwrap();
+    let config = json!({"listen":"127.0.0.1:0","static_dir":public,"data_dir":data});
+    fs::write(
+        data.join("creation.json"),
+        json!({"creators":{(did(&id(1))):3},"invitation_lifetime_ms":60000}).to_string(),
+    )
+    .unwrap();
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_commonfabric-row-server"));
+        cmd.arg("--compile-mode")
+            .arg("in-process")
+            .arg(&file)
+            .env_remove("CF_ROW_SIGNING_SEED_FILE");
+        cmd
+    };
+    for field in [
+        "principals",
+        "members",
+        "owners",
+        "pattern_owners",
+        "roles",
+        "spaces",
+        "space",
+        "plans",
+        "plans_dir",
+        "root",
+        "instances",
+        "root_instances",
+        "home_plan_hash",
+    ] {
+        let mut invalid = config.clone();
+        invalid[field] = json!([]);
+        fs::write(&file, invalid.to_string()).unwrap();
+        let out = command().output().unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("unknown field"),
+            "{field}"
+        );
+    }
+    fs::write(&file, config.to_string()).unwrap();
+    let out = command().output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("CF_ROW_SIGNING_SEED_FILE"));
+    let mut child = Process(
+        command()
+            .env("CF_ROW_SIGNING_SEED_FILE", seed)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut log = BufReader::new(child.0.stderr.take().unwrap());
+    let mut line = String::new();
+    log.read_line(&mut line).unwrap();
+    let addr: SocketAddr = line
+        .trim()
+        .strip_prefix("Compiled-row server listening on ")
+        .unwrap_or_else(|| panic!("{line}"))
+        .parse()
+        .unwrap();
+    let health = socket::get(addr, "/health").await;
+    assert_eq!(health, (200, br#"{"status":"ready"}"#.to_vec()));
+    assert_eq!(socket::get(addr, "/.well-known/cf-server").await.0, 200);
+    let (mut owner, Control::Welcome { .. }) = open_at(addr, 1, vec![], None).await else {
+        panic!()
+    };
+    let (mut guest, Control::Welcome { .. }) = open_at(addr, 3, vec![], None).await else {
+        panic!()
+    };
+    assert!(matches!(
+        Created::decode(&exchange(&mut guest, genesis(9, 3, 1).encode().unwrap()).await)
+            .unwrap()
+            .result,
+        CreateResult::Refused
+    ));
+    let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    let invitation = [7; 16];
+    let gift = SpaceVerb::Invite(core::Invite {
+        id: invitation,
+        role: Role::Reader,
+        addressee: Some(PrincipalId(id(3))),
+        max_uses: 1,
+        expires_at_ms: now() as i64 + 50000,
+        note: "Join",
+        secret: None,
+    });
+    let challenge = nonce(&mut owner, target.0, gift.id()).await;
+    let proof = evidence(1, target.0, gift.id(), &gift.arguments(), challenge);
+    let issue = event(
+        target,
+        2,
+        gift.id(),
+        invitation_arguments(gift).unwrap(),
+        Some(proof),
+    );
+    assert_eq!(result(&invoke(&mut owner, issue).await), &Value::Unit);
+    let redeem = event(target, 3, SpaceVerbId::Redeem, one(invitation), None);
+    assert!(matches!(
+        result(&invoke(&mut guest, redeem).await),
+        Value::Record(_)
+    ));
+    subscribe(&mut guest, target, 1).await;
+    let shared = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    commit(
+        &mut owner,
+        shared,
+        4,
+        SpaceVerb::Grant(Subject::Everyone, Role::Reader),
+    )
+    .await;
+    assert!(matches!(
+        read(&mut guest, shared, 2, vec![], None).await,
+        ServerMessage::First(_)
+    ));
+    let start = now();
+    let link = Delegation::issue(
+        &key(1),
+        key(2).did().clone(),
+        Kind::Represents,
+        Scope::ALL,
+        start,
+        Some(start + 55000),
+    )
+    .unwrap();
+    let scope = Scope {
+        role: Ceiling::Reader,
+        ..Scope::ALL
+    };
+    let (mut device, Control::Welcome { .. }) = open_at(
+        addr,
+        2,
+        vec![link.encode().unwrap()],
+        Some(scope.encode().unwrap()),
+    )
+    .await
+    else {
+        panic!()
+    };
+    subscribe(&mut device, target, 1).await;
+    let (lock, hash) = install(&mut owner, target).await;
+    // Reserve the lineage in a new genesis before that space has any plan.
+    let known: commonfabric_core_compiler::PlanLock = serde_json::from_slice(&lock).unwrap();
+    let lineage: [u8; 32] = hex::decode(known.lineage).unwrap().try_into().unwrap();
+    let mut new = genesis(12, 1, 9);
+    new.genesis.root = Some(commonfabric_core_ir::plan::LineageId(lineage));
+    new.genesis.signature = key(12)
+        .try_sign(&new.genesis.signing_bytes())
+        .unwrap()
+        .to_vec();
+    let app = (id(12), create(&mut owner, &new).await);
+    let (saved, _) = save(
+        &mut owner,
+        app,
+        SOURCE,
+        Some(lock),
+        options(1, Condition::First),
+    )
+    .await;
+    assert!(matches!(saved,SaveResult::Accepted{plan_hash,..} if plan_hash==hash));
+    let inputs = arguments(
+        &[
+            (1, Value::Bytes(lineage.to_vec())),
+            (2, Value::Record(Default::default())),
+            (3, Value::Bool(true)),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let instantiated = invoke(
+        &mut owner,
+        event(app, 2, SpaceVerbId::Instantiate, inputs, None),
+    )
+    .await;
+    assert!(matches!(result(&instantiated),Value::Bytes(instance) if instance.len()==32));
+    assert_eq!(socket::get(addr, "/health").await, health);
+    fs::write(
+        public.join(format!("{}.plan", socket::hex(&hash))),
+        b"private",
+    )
+    .unwrap();
+    for path in [
+        "/api/bootstrap",
+        "/api/members",
+        "/api/delegations",
+        "/api/revocations",
+        "/api/rows",
+        "/dev/sign",
+        &format!("/plans/{}.plan", socket::hex(&hash)),
+        &format!("/{}.plan", socket::hex(&hash)),
+        &format!("/spaces/{}/api/bootstrap", socket::hex(&target.0)),
+    ] {
+        assert_ne!(socket::get(addr, path).await.0, 200, "{path}");
+    }
+
+    let space = socket::hex(&target.0);
+    let member = socket::hex(&id(3));
+    for (method, path) in [
+        ("DELETE", format!("/exports/{space}/members/{member}")),
+        ("DELETE", format!("/exports/{space}/grants/{member}")),
+        ("POST", format!("/peers/{member}/revocations/1")),
+        ("POST", format!("/spaces/{space}/peers/{member}/stage")),
+    ] {
+        assert!(matches!(
+            socket::request(addr, method, &path, None).await.0,
+            404 | 405
+        ));
+    }
+    assert!(matches!(
+        read(&mut guest, target, 2, vec![], None).await,
+        ServerMessage::First(_)
+    ));
+    #[cfg(unix)]
+    {
+        let mut changed = config;
+        changed["features"] = json!({"offers":["base","next"],"requires":["base","next"]});
+        fs::write(&file, changed.to_string()).unwrap();
+        assert!(
+            Command::new("kill")
+                .args(["-HUP", &child.0.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(matches!(
+            Control::decode(&receive(&mut device).await),
+            Some(Control::Closing {
+                reason: commonfabric_core_abi::session::Closing::Features,
+                ..
+            })
+        ));
     }
 }

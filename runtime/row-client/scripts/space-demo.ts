@@ -45,9 +45,7 @@ try {
       instances,
     }),
   );
-  await serve(undefined, [
-    "--dev-principals",
-    "2",
+  await serve([
     ...(args["cache-assets"] ? ["--cache-assets"] : []),
     path,
   ]);

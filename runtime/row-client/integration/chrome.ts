@@ -7,6 +7,7 @@ import { build } from "../scripts/build-browser.ts";
 import { decodeClientMessage, decodeServerMessage } from "../src/mod.ts";
 import type { RowProbe } from "./page.ts";
 
+import { provision } from "../demo/serve.ts";
 declare global {
   interface Document {
     /** In-page controls for observing pending events across a paint. */
@@ -43,8 +44,12 @@ async function open(browser: Browser, origin: string, viewer: number) {
     });
     socket.on("socketerror", (error) => errors.push(String(error)));
   });
-  await page.goto(origin + "/?viewer=" + viewer);
+  await visit(page, origin, viewer);
   await page.locator("strong").waitFor();
+  expect(textFrames).toEqual([]);
+  expect(sent.shift()?.[5]).toBe(14);
+  expect(received.shift()?.[5]).toBe(13);
+  expect(received.shift()?.[5]).toBe(15);
   expect(sent.map((frame) => decodeClientMessage(frame).kind)).toEqual([
     "subscribe",
   ]);
@@ -55,8 +60,7 @@ async function open(browser: Browser, origin: string, viewer: number) {
     "/",
     "/main.js",
     "/commonfabric_core_wasm.wasm",
-    "/api/bootstrap",
-    "/auth/dev/" + viewer,
+    "/spaces/" + fixture.space + "/api/bootstrap",
   ].sort());
   expect(
     await page.evaluate(() =>
@@ -271,7 +275,7 @@ async function exercise(browser: Browser, origin: string) {
 async function lunchPoll(browser: Browser, origin: string) {
   const pages = await Promise.all([0, 1].map(async (viewer) => {
     const page = await browser.newPage();
-    await page.goto(origin + "/?viewer=" + viewer);
+    await visit(page, origin, viewer);
     await page.getByText("Join poll", { exact: true }).waitFor();
     return page;
   }));
@@ -294,20 +298,30 @@ async function lunchPoll(browser: Browser, origin: string) {
   console.log("Lunch Poll joined-state handoff passed");
 }
 
-/** Stops a server that may have already exited during startup. */
-function stop(server: Deno.ChildProcess) {
-  try {
-    server.kill("SIGTERM");
-  } catch (error) {
-    if (!(error instanceof Deno.errors.NotFound)) throw error;
-  }
+let fixture: { space: string; identity: string; dir: string };
+async function visit(page: Page, origin: string, viewer: number) {
+  const seed =
+    (await Deno.readFile(fixture.dir + "/viewer-" + viewer + ".seed")).toHex();
+  await page.addInitScript(({ origin, value }) => {
+    if (location.origin === origin) {
+      sessionStorage.setItem("row-fixture", value);
+    }
+  }, {
+    origin,
+    value: JSON.stringify({
+      seed,
+      identity: fixture.identity,
+      space: fixture.space,
+    }),
+  });
+  await page.goto(origin + "/?viewer=" + viewer);
 }
 
 /** Serves one compiled plan on an ephemeral loopback port. */
 async function run(entry: string, test: typeof exercise, bootstrap?: string) {
   const dir = await Deno.makeTempDir();
   try {
-    const [, ...args] = await build(
+    await build(
       entry,
       dir,
       "127.0.0.1:0",
@@ -329,39 +343,24 @@ async function run(entry: string, test: typeof exercise, bootstrap?: string) {
       "../../core/target/debug/commonfabric-row-server",
       import.meta.url,
     );
-    const server = new Deno.Command(cmd, { args, stderr: "piped" }).spawn();
-    const ready = Promise.withResolvers<string>();
-    let log = "";
-    const drain = server.stderr.pipeThrough(new TextDecoderStream()).pipeTo(
-      new WritableStream({
-        write(text) {
-          log += text;
-          const match = log.match(/listening on (127\.0\.0\.1:\d+)\n/);
-          if (match) ready.resolve("http://" + match[1]);
-        },
-        close() {
-          ready.reject(new Error(log));
-        },
-      }),
+    await using resources = new AsyncDisposableStack();
+    const { child, ids, signers } = await provision(
+      resources,
+      [{ dir }],
+      dir,
+      cmd,
     );
+    fixture = { space: ids[0], identity: signers.identity, dir };
+    const origin = child.native;
+    const browser = await chromium.launch({
+      channel: "chrome",
+      headless: true,
+      args: ["--use-mock-keychain", "--password-store=basic"],
+    });
     try {
-      const origin = await ready.promise;
-      const browser = await chromium.launch({
-        channel: "chrome",
-        headless: true,
-        args: ["--use-mock-keychain", "--password-store=basic"],
-      });
-      try {
-        await test(browser, origin);
-      } finally {
-        await browser.close();
-      }
-    } catch (error) {
-      console.error(log);
-      throw error;
+      await test(browser, origin);
     } finally {
-      stop(server);
-      await Promise.all([server.status, drain]);
+      await browser.close();
     }
   } finally {
     await Deno.remove(dir, { recursive: true });

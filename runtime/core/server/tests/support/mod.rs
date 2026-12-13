@@ -8,3 +8,6 @@ mod fixture;
 pub mod gesture;
 #[allow(dead_code)]
 mod socket;
+
+#[allow(dead_code)]
+mod installed;

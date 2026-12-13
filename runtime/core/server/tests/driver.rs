@@ -6,6 +6,10 @@
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
+#[allow(dead_code)]
+#[cfg(test)]
+#[path = "support/installed.rs"]
+mod installed;
 
 use commonfabric_core_ir::plan::{Exit, TypeDef, ValueId, VerbId, encode_executable};
 
@@ -27,7 +31,17 @@ fn root_plan() -> Vec<u8> {
 // The TypeScript test links this file as a fixture writer with buildFixture().
 #[cfg(not(test))]
 fn main() {
-    std::fs::write("root.plan", root_plan()).unwrap();
+    let bytes = root_plan();
+    std::fs::write("root.plan", &bytes).unwrap();
+    // This ABI vector has no source equivalent. Install only its verified
+    // executable in the stopped fixture. The owner instantiates it over CRAB.
+    if let Some(path) = std::env::args_os().nth(1) {
+        let mut store = commonfabric_core_store::binding::Store::open(path).unwrap();
+        commonfabric_core_server::http::PlanAssets::load(&["root.plan".into()])
+            .unwrap()
+            .install(&mut store)
+            .unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -40,7 +54,7 @@ mod socket;
 
 #[cfg(test)]
 mod live {
-    use std::{fs, sync::Arc, time::Duration};
+    use std::fs;
 
     use commonfabric_core_abi::source::{
         LockMode, SaveResult, SourceBundle, SourceMessage, SourceResult,
@@ -48,11 +62,8 @@ mod live {
     use commonfabric_core_identity::SigningKey;
     use commonfabric_core_server::{
         auth::Auth,
-        compile::{CompileConfig, CompileMode},
-        exec_core::ExecSpaceCore,
-        http::{HttpConfig, PlanAssets, serve_with_compiler},
+        http::serve_directory,
         protocol::{Disposition, Outcome, ReasonClass, ServerMessage, Shown, ViewWindow, call},
-        queue::{Space, SpaceConfig},
     };
     use tokio::{net::TcpListener, sync::oneshot};
 
@@ -62,56 +73,33 @@ mod live {
     async fn returns_minted_row_resumes_and_replays_receipt() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let path = root.join("root.plan");
-        fs::write(&path, root_plan()).unwrap();
-        let static_dir = root.join("public");
-        fs::create_dir(&static_dir).unwrap();
-        let plans = Arc::new(PlanAssets::load(&[path]).unwrap());
+        let public = root.join("public");
+        fs::create_dir_all(&public).unwrap();
         let signer = SigningKey::generate().unwrap();
         let deployment = SigningKey::generate().unwrap();
         let server = deployment.did().clone();
-        let auth = Auth::new(
-            server.clone(),
-            [signer.did().clone()],
-            0,
-            Duration::from_secs(30),
-            64,
-        )
-        .unwrap()
-        .with_sessions(deployment, Default::default())
-        .unwrap()
-        .with_pattern_owners([("01".repeat(32), signer.did().to_string())].into())
-        .unwrap();
-        let space = Space::start(
-            SpaceConfig {
-                id: vec![1; 32],
-                database: root.join("space.sqlite"),
-                limits: Default::default(),
-            },
-            ExecSpaceCore::new(plans.clone(), auth.principals(), Default::default()),
-        )
-        .unwrap();
+        let plan = commonfabric_core_ir::plan::decode_executable(&root_plan()).unwrap();
+        super::installed::root(root, 1, &signer, &plan);
+        let auth = Auth::new(deployment, Default::default()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, done) = oneshot::channel();
-        let task = tokio::spawn(serve_with_compiler(
+        let task = tokio::spawn(serve_directory(
             listener,
-            HttpConfig {
-                static_dir,
-                plans,
-                auth,
-            },
-            space,
-            CompileConfig {
-                mode: CompileMode::InProcess,
+            public,
+            auth,
+            root.join("spaces"),
+            Default::default(),
+            commonfabric_core_server::compile::CompileConfig {
+                mode: commonfabric_core_server::compile::CompileMode::InProcess,
                 ..Default::default()
             },
             async {
                 let _ = done.await;
             },
         ));
-
-        let connect = |hash| RowDriver::connect(addr, "", &signer, server.as_str(), hash);
+        let prefix = super::installed::prefix(1);
+        let connect = |hash| RowDriver::connect(addr, &prefix, &signer, server.as_str(), hash);
         let mut driver = connect(None).await;
         let hash = driver.root.plan_hash;
         assert_ne!(driver.root.instance_id, hash);
@@ -144,7 +132,7 @@ mod live {
 
         // One integer argument at field zero.
         let args = hex::decode("0100000000000000020700000000000000").unwrap();
-        let event = driver.event(HANDLER.0, args.clone(), Some(vec![0x42]));
+        let event = driver.event(HANDLER.0, args.clone(), Some(vec![0x42; 32]));
         let outcome = driver.invoke(&event).await;
         let Outcome::Receipt(receipt) = &outcome else {
             panic!("{outcome:?}")
@@ -175,15 +163,15 @@ mod live {
 
         let mut retry = connect(Some(hash)).await;
         assert_eq!(retry.root.instance_id.as_slice(), event.instance);
-        let ServerMessage::Frame(frame) = retry
+        let ServerMessage::First(replacement) = retry
             .subscribe(1, Some((generation, first.positions)))
             .await
         else {
-            panic!("Expected retained delta")
+            panic!("Expected replacement")
         };
-        assert_eq!(frame.seq, 1);
-        assert_eq!(frame.deltas[0].positions.space, positions.space);
-        assert!(!frame.deltas[0].delta.is_empty());
+        assert_eq!(replacement.seq, 1);
+        assert_eq!(replacement.positions.space, positions.space);
+        assert!(!replacement.rows.is_empty());
         assert_eq!(retry.invoke(&event).await, outcome);
 
         let text = r#"import {pattern, type PatternState, UI} from "@commonfabric/pattern-language";

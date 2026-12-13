@@ -281,23 +281,6 @@ impl Peer {
         self.decode_mirror(q, &data, now)
     }
 
-    pub(super) fn subscribe_all(
-        &self,
-        queries: &[Query],
-        now: fn() -> u64,
-    ) -> Outcome<Vec<Outcome<RemoteMirror>>> {
-        if queries.len() > 64 {
-            return Err(Refusal);
-        }
-        let bodies = queries.iter().map(Query::encode).collect::<Outcome<_>>()?;
-        let calls = self.send_all(Kind::Subscribe, bodies)?;
-        Ok(calls
-            .into_iter()
-            .zip(queries)
-            .map(|(p, q)| p.wait().and_then(|data| self.decode_mirror(q, &data, now)))
-            .collect())
-    }
-
     fn decode_mirror(
         &self,
         q: &Query,

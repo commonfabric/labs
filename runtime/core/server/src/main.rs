@@ -6,70 +6,43 @@
 fn main() {}
 
 #[cfg(not(target_arch = "wasm32"))]
-#[path = "queue/connectors.rs"]
-mod connectors;
-
-#[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use std::{env, fs, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
-
     use commonfabric_core_server::{
         HostResult,
-        auth::{Auth, hex, parse_did, random_key, space_digest},
+        auth::Auth,
         compile::{CompileConfig, CompileMode},
-        config::{MultiConfig, PeerConfig},
-        exec_core::{Bootstrap, ExecSpaceCore},
-        http::{HttpConfig, PlanAssets, serve_multi_with_compiler, serve_with_compiler},
-        peers::host::Node,
-        queue::{Limits, Space, SpaceConfig},
+        directory::{CreationPolicy, Directory},
+        http::serve,
+        lifecycle::{Features, SessionConfig, Sessions},
     };
     use serde::Deserialize;
+    use std::{env, fs, net::SocketAddr, path::PathBuf};
     use tokio::{net::TcpListener, signal};
 
-    const USAGE: &str = "Usage: commonfabric-row-server [--effects EFFECTS.json] [--compile-mode isolated|in-process] [--dev-principals COUNT] [--dev-origin ORIGIN]... [--peer-listen ADDR] [--peer DID=ADDR]... CONFIG.json";
+    const USAGE: &str = "Usage: commonfabric-row-server [--compile-mode isolated|in-process] [--dev-origin ORIGIN]... CONFIG.json";
 
     #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Config {
         #[serde(default = "local_address")]
         listen: SocketAddr,
         static_dir: PathBuf,
+        data_dir: PathBuf,
         server: Option<String>,
-        #[serde(default)]
-        principals: Vec<String>,
         #[serde(default)]
         dev_origins: Vec<String>,
         #[serde(default)]
         compile: CompileConfig,
         #[serde(default)]
-        effects: Vec<super::connectors::Sink>,
-        #[serde(default)]
-        pattern_owners: std::collections::BTreeMap<String, String>,
-        #[serde(flatten)]
-        peers: PeerConfig,
-        #[serde(flatten)]
-        mode: Mode,
+        features: Features,
     }
 
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Mode {
-        Single(Single),
-        Multi(MultiConfig),
-    }
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Single {
-        database: PathBuf,
-        space: String,
-        #[serde(default)]
-        plans: Vec<PathBuf>,
-        #[serde(default)]
-        libraries: Vec<PathBuf>,
-        #[serde(default)]
-        limits: Limits,
-        #[serde(default)]
-        bootstrap: Bootstrap,
+    impl Config {
+        fn read(path: &std::path::Path) -> HostResult<Self> {
+            let config: Self = serde_json::from_slice(&fs::read(path)?)?;
+            config.features.validate()?;
+            Ok(config)
+        }
     }
 
     fn local_address() -> SocketAddr {
@@ -79,20 +52,14 @@ mod native {
     pub async fn run() -> HostResult<()> {
         let mut args = env::args_os().skip(1);
         let mut config = None;
-        let mut dev = None;
         let mut compile_mode = None;
-        let mut effects = None;
+
         let mut dev_origins = Vec::new();
-        let mut peer_listen = None;
-        let mut peers = Vec::new();
         while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("--help" | "-h") => {
                     println!("{USAGE}");
                     return Ok(());
-                }
-                Some("--effects") if effects.is_none() => {
-                    effects = Some(PathBuf::from(args.next().ok_or(USAGE)?));
                 }
                 Some("--compile-mode") if compile_mode.is_none() => {
                     compile_mode = Some(match args.next().as_deref().and_then(|v| v.to_str()) {
@@ -100,30 +67,6 @@ mod native {
                         Some("in-process") => CompileMode::InProcess,
                         _ => return Err(USAGE.into()),
                     });
-                }
-                Some("--dev-principals") if dev.is_none() => {
-                    let count: usize = args
-                        .next()
-                        .and_then(|arg| arg.into_string().ok())
-                        .and_then(|count| count.parse().ok())
-                        .filter(|count| (1..=64).contains(count))
-                        .ok_or("--dev-principals requires a count from 1 to 64")?;
-                    dev = Some(count);
-                }
-                Some("--peer-listen") if peer_listen.is_none() => {
-                    let value = args
-                        .next()
-                        .and_then(|v| v.into_string().ok())
-                        .ok_or(USAGE)?;
-                    peer_listen = Some(value.parse()?);
-                }
-                Some("--peer") => {
-                    let value = args
-                        .next()
-                        .and_then(|v| v.into_string().ok())
-                        .ok_or(USAGE)?;
-                    let (did, addr) = value.split_once('=').ok_or(USAGE)?;
-                    peers.push((parse_did(did).ok_or("Invalid peer DID")?, addr.parse()?));
                 }
                 Some("--dev-origin") => {
                     let origin = args
@@ -139,140 +82,71 @@ mod native {
             }
         }
         let path = config.ok_or(USAGE)?;
-        let mut config: Config = serde_json::from_slice(&fs::read(&path)?)?;
+        let mut config = Config::read(&path)?;
+        let public = config.static_dir.canonicalize()?;
+        let auth = Auth::provision(
+            &public,
+            SessionConfig {
+                authority: env::var("CF_ROW_AUTHORITY").ok(),
+                features: config.features,
+                ..Default::default()
+            },
+        )?;
+        if config.server.is_some_and(|id| id != auth.identity()) {
+            return Err("Deployment signer does not match server DID".into());
+        }
+        config.dev_origins.extend(dev_origins);
+        if !config.dev_origins.is_empty() && !config.listen.ip().is_loopback() {
+            return Err("Development origins require a loopback listener".into());
+        }
+        let auth = auth.with_dev_origins(config.dev_origins)?;
         if let Some(mode) = compile_mode {
             config.compile.mode = mode;
         }
-        if let Some(path) = &effects {
-            if !config.effects.is_empty() {
-                return Err("Supply effects in either the configuration or `--effects`".into());
-            }
-            config.effects = serde_json::from_slice(&fs::read(path)?)?;
+        let data = config.data_dir.canonicalize()?;
+        let spaces = data.join("spaces");
+        if data.starts_with(&public) || spaces.is_symlink() || public.starts_with(&spaces) {
+            return Err("Space files must be private".into());
         }
-        let compile = config.compile;
-        config.dev_origins.extend(dev_origins);
-        let dev = dev.unwrap_or_default();
-        if dev > 0 && !config.listen.ip().is_loopback() {
-            return Err("Development principals require a loopback listener".into());
-        }
-        let server = match config.server {
-            Some(server) => parse_did(&server).ok_or("Invalid server ML-DSA-65 DID")?,
-            None if dev > 0 => random_key().map_err(std::io::Error::other)?.verifying_key(),
-            None => return Err("A server ML-DSA-65 DID is required".into()),
-        };
-        let principals = config
-            .principals
-            .iter()
-            .map(|value| parse_did(value).ok_or("Invalid principal ML-DSA-65 DID"))
-            .collect::<Result<Vec<_>, _>>()?;
-        if principals.is_empty() && dev == 0 {
-            return Err("Configure at least one authorized principal".into());
-        }
-        let auth = Auth::new(server, principals, dev, Duration::from_secs(30), 1_024)
-            .map_err(std::io::Error::other)?
-            .with_dev_origins(config.dev_origins)?
-            .with_pattern_owners(config.pattern_owners)?;
-        let static_dir = config.static_dir.canonicalize()?;
-        if config
-            .effects
-            .iter()
-            .any(super::connectors::Sink::has_headers)
-            && effects
-                .as_ref()
-                .unwrap_or(&path)
-                .canonicalize()?
-                .starts_with(&static_dir)
-        {
-            return Err("Keep connector headers outside the public asset directory".into());
-        }
-        let registry = super::connectors::registry(config.effects)?;
-        // A supervisor can signal us as soon as either listener is visible.
+        let policy: CreationPolicy =
+            serde_json::from_slice(&fs::read(data.join("creation.json"))?)?;
         let shutdown = shutdown_signal()?;
+        let reload = reload_features(path, auth.sessions())?;
+        let directory =
+            tokio::task::spawn_blocking(move || Directory::open(&spaces, policy)).await??;
         let listener = TcpListener::bind(config.listen).await?;
-        if let Some(address) = peer_listen {
-            config.peers.peer_listen = Some(address);
-        }
-        for (did, addr) in peers {
-            config.peers = config.peers.with_peer(did, addr)?;
-        }
-        let (node, auth) = if config.peers.enabled() {
-            let (node, auth) = Node::start(config.peers, &static_dir, auth).await?;
-            if let Some(address) = node.address {
-                eprintln!("Compiled-row peer listening on {address}");
-            }
-            (Some(node), auth)
-        } else {
-            (None, auth)
-        };
-        let result = async {
-            let config = match config.mode {
-                Mode::Multi(mut multi) => {
-                    if let Some(registry) = registry {
-                        multi.bind_effects(registry)?;
-                    }
-                    for entry in &mut multi.spaces {
-                        entry.space_id =
-                            hex(&space_digest(&entry.space_id).ok_or("Invalid space identifier")?);
-                    }
-                    eprintln!(
-                        "Compiled-row server listening on {}",
-                        listener.local_addr()?
-                    );
-                    if let Some(node) = &node {
-                        node.multi(&mut multi)?;
-                    }
-                    return serve_multi_with_compiler(
-                        listener, static_dir, auth, multi, compile, shutdown,
-                    )
-                    .await;
+        serve(
+            listener,
+            public,
+            auth,
+            directory,
+            config.compile,
+            async move {
+                tokio::select! { _=shutdown=>{}, _=reload=>{} }
+            },
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    fn reload_features(
+        path: PathBuf,
+        sessions: Sessions,
+    ) -> std::io::Result<impl Future<Output = ()>> {
+        use signal::unix::{SignalKind, signal};
+        let mut hup = signal(SignalKind::hangup())?;
+        Ok(async move {
+            while hup.recv().await.is_some() {
+                match Config::read(&path) {
+                    Ok(config) => sessions.set_features(config.features),
+                    Err(e) => eprintln!("Feature reload failed: {e}"),
                 }
-                Mode::Single(single) => single,
-            };
-            let space_id = space_digest(&config.space)
-                .ok_or("Expected a canonical space DID or a lowercase hex digest")?
-                .to_vec();
-            let plans = Arc::new(PlanAssets::with_libraries(
-                &config.plans,
-                &config.libraries,
-            )?);
-            let space = SpaceConfig {
-                id: space_id,
-                database: config.database,
-                limits: config.limits,
-            };
-            let core = ExecSpaceCore::new(plans.clone(), auth.principals(), config.bootstrap);
-            let space = match registry {
-                Some(registry) => core.start_effect_admission(space, registry).await?,
-                None => Space::start(space, core)?,
-            };
-            eprintln!(
-                "Compiled-row server listening on {}",
-                listener.local_addr()?
-            );
-            if let Some(node) = &node {
-                node.single(&auth, &space).await?;
             }
-            if dev > 0 {
-                eprintln!("Local development signing enabled for {dev} principals");
-            }
-            serve_with_compiler(
-                listener,
-                HttpConfig {
-                    static_dir,
-                    plans,
-                    auth,
-                },
-                space,
-                compile,
-                shutdown,
-            )
-            .await
-        }
-        .await;
-        if let Some(node) = node {
-            node.shutdown().await?;
-        }
-        result
+        })
+    }
+    #[cfg(not(unix))]
+    fn reload_features(_: PathBuf, _: Sessions) -> std::io::Result<impl Future<Output = ()>> {
+        Ok(std::future::pending())
     }
 
     /// Registers both signals immediately, before the server polls the future.
@@ -295,36 +169,6 @@ mod native {
         Ok(async {
             let _ = signal::ctrl_c().await;
         })
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::Mode;
-
-        #[test]
-        fn single_mode_decodes_numeric_bootstrap_member_and_field_keys() {
-            let config = serde_json::json!({
-                "database": "space.sqlite",
-                "space": "01".repeat(32),
-                "bootstrap": {
-                    "members": {"4294967295": {"collection": vec![7; 32], "order": 3}},
-                    "rows": [{"relation": 5, "fields": {"17": "title", "2147483648": 42}}]
-                }
-            });
-            let Mode::Single(single) = serde_json::from_str::<Mode>(&config.to_string()).unwrap()
-            else {
-                panic!("expected single-space configuration");
-            };
-            let bootstrap = single.bootstrap;
-            assert_eq!(
-                bootstrap.members.into_keys().collect::<Vec<_>>(),
-                [u32::MAX]
-            );
-            assert_eq!(
-                bootstrap.rows[0].fields.keys().copied().collect::<Vec<_>>(),
-                [17u32, 2_147_483_648]
-            );
-        }
     }
 }
 

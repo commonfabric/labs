@@ -5,6 +5,9 @@
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
+#[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
 
 use commonfabric_core_abi::resolve::{ExportKind, Kind, Resolved, ResolvedMessage};
 use commonfabric_core_address::{Address, Authority, Entity};
@@ -587,15 +590,13 @@ use commonfabric_core_abi::{
 };
 use commonfabric_core_server::{
     auth::{Auth, PROTOCOL},
-    exec_core::ExecSpaceCore,
-    http::{HttpConfig, PlanAssets, serve},
+    http::serve_directory,
     lifecycle::open_bytes,
     protocol::{ClientMessage, Outcome, ReasonClass, ServerMessage, SubscribeMessage, ViewWindow},
-    queue::{Space, SpaceConfig},
 };
 use futures_util::{SinkExt, StreamExt};
 use socket::{LIMIT, Socket, key};
-use std::{net::SocketAddr, sync::Arc};
+use std::net::SocketAddr;
 use tokio::{net::TcpListener, sync::oneshot};
 use tokio_tungstenite::{
     connect_async,
@@ -654,67 +655,39 @@ async fn open(addr: SocketAddr, n: u8, instance: [u8; 32]) -> Socket {
 #[tokio::test]
 async fn t_addr_10_and_7_only_a_found_reply_admits_the_same_event_on_the_same_socket() {
     let dir = tempfile::tempdir().unwrap();
-    let database = dir.path().join("space");
     let plan = fixture::fixture();
     let hash = executable_hash(&plan).unwrap();
-    let instance = {
-        let mut store = Store::open(&database).unwrap();
-        store
-            .set_member(
-                Subject::Principal(PrincipalId(key(1).did().digest())),
-                Some(Role::Owner),
-            )
-            .unwrap();
-        *store
-            .configured_instance(plan.header.lineage)
-            .unwrap()
-            .as_bytes()
-    };
-    let path = dir.path().join("root.plan");
-    std::fs::write(&path, encode_executable(&plan).unwrap()).unwrap();
-    let plans = Arc::new(PlanAssets::load(&[path]).unwrap());
-    let static_dir = dir.path().join("public");
-    std::fs::create_dir(&static_dir).unwrap();
-    let auth = Auth::new(
-        key(99).did().clone(),
-        [key(1).did().clone(), key(2).did().clone()],
-        0,
-        LIMIT,
-        8,
-    )
-    .unwrap()
-    .with_sessions(key(99), Default::default())
-    .unwrap();
-    let space = Space::start(
-        SpaceConfig {
-            id: SPACE.to_vec(),
-            database,
-            limits: Default::default(),
-        },
-        ExecSpaceCore::new(plans.clone(), auth.principals(), Default::default()),
-    )
-    .unwrap();
+    let instance = installed::root(dir.path(), 10, &key(1), &plan);
+    let public = dir.path().join("public");
+    std::fs::create_dir(&public).unwrap();
+    let auth = Auth::new(key(99), Default::default()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, done) = oneshot::channel();
-    let task = tokio::spawn(serve(
+    let task = tokio::spawn(serve_directory(
         listener,
-        HttpConfig {
-            auth,
-            plans,
-            static_dir,
+        public,
+        auth,
+        dir.path().join("spaces"),
+        Default::default(),
+        commonfabric_core_server::compile::CompileConfig {
+            mode: commonfabric_core_server::compile::CompileMode::InProcess,
+            ..Default::default()
         },
-        space,
-        async { done.await.unwrap() },
+        async {
+            let _ = done.await;
+        },
     ));
     let mut s = open(addr, 1, instance).await;
-    let event = Core::encode_event(&socket::browser_event(&s, SPACE[0], hash, &[5])).unwrap();
+    let mut e = socket::browser_event(&s, 10, hash, &[5; 32]);
+    e.space = installed::id(10).to_vec();
+    let event = Core::encode_event(&e).unwrap();
     let request = |id| {
         Resolve {
             request_id: 13,
             address: Address::new(
                 Authority::new("127.0.0.1", Some(addr.port())).unwrap(),
-                Some(did(&SPACE)),
+                Some(did(&installed::id(10))),
                 Some(Entity::Row(id)),
                 vec![],
             )
@@ -738,7 +711,14 @@ async fn t_addr_10_and_7_only_a_found_reply_admits_the_same_event_on_the_same_so
     refused(&exchange(&mut s, event.clone()).await);
     let hit = ResolvedMessage::decode(&exchange(&mut s, request(instance)).await).unwrap();
     assert_eq!((hit.seq, hit.request_id), (4, 13));
-    let (_, id, canonical) = found(hit.result);
+    let Resolved::Found {
+        entity: id,
+        canonical,
+        ..
+    } = hit.result
+    else {
+        panic!()
+    };
     assert_eq!(id, instance);
     let ServerMessage::Frame(frame) =
         ServerMessage::decode(&exchange(&mut s, event.clone()).await).unwrap()
@@ -767,7 +747,7 @@ async fn t_addr_10_and_7_only_a_found_reply_admits_the_same_event_on_the_same_so
     let sub = ClientMessage::Subscribe(SubscribeMessage {
         sub_id: 1,
         request_id: 1,
-        space: SPACE.to_vec(),
+        space: installed::id(10).to_vec(),
         instance: id.to_vec(),
         view: 0,
         parameters: vec![],

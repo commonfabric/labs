@@ -1109,7 +1109,7 @@ fn compile_load(input: &[u8], measure: impl FnOnce()) {
         queued_per_principal: 4,
         ..Default::default()
     };
-    let pool = CompilePool::new(config, [principal]).unwrap();
+    let pool = CompilePool::new(config).unwrap();
     let (ready, started) = mpsc::channel();
     let (running, stop) = mpsc::channel::<()>();
     thread::scope(|scope| {

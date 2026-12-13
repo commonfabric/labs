@@ -63,6 +63,7 @@ export async function compileRust(entry: string, output: string) {
     );
     const child = new Deno.Command(adapter, {
       cwd: dir,
+      args: [resolve(entry)],
       stdin: "piped",
       stdout: "piped",
       stderr: "inherit",
@@ -75,7 +76,10 @@ export async function compileRust(entry: string, output: string) {
     await writer.close();
     const analysis = await child.output();
     if (!analysis.success) throw new Error("Native plan verification failed");
-    const metadata: Analysis[] = JSON.parse(
+    const { metadata, source }: {
+      metadata: Analysis[];
+      source: { entry: string; modules: Record<string, string> };
+    } = JSON.parse(
       new TextDecoder().decode(analysis.stdout),
     );
     if (links.length) {
@@ -122,7 +126,7 @@ export async function compileRust(entry: string, output: string) {
       await Deno.readTextFile(join(dir, "root.lock")),
     );
     await Deno.copyFile(join(dir, "root.lock"), join(output, "instance.lock"));
-    return { lock, plans, compiled: undefined };
+    return { lock, plans, compiled: undefined, source };
   } finally {
     await Deno.remove(dir, { recursive: true });
   }

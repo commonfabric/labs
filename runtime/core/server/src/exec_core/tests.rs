@@ -67,6 +67,12 @@ fn opens_metadata_and_keeps_indexed_windows_out_of_the_relation_image() {
     let seed = serde_json::from_value(serde_json::json!({"rows":[{"relation":0,"fields":{"0":42}},{"relation":57,"fields":{"0":12}}]})).unwrap();
     let mut core = ExecSpaceCore::new(plans, vec![actor.principal], seed);
     let mut store = Store::open(dir.path().join("db")).unwrap();
+    store
+        .set_member(
+            commonfabric_core_store::members::Subject::Principal(actor.principal),
+            Some(Role::Owner),
+        )
+        .unwrap();
     core.open(&mut store).unwrap();
     let unloaded = |core: &ExecSpaceCore| {
         for r in [REL, unused] {
@@ -307,6 +313,12 @@ fn cold_scan_and_installed_image_deliver_the_same_rows() {
             .unwrap();
     let mut core = ExecSpaceCore::new(plans, vec![actor.principal], seed);
     let mut store = Store::open(dir.path().join("db")).unwrap();
+    store
+        .set_member(
+            commonfabric_core_store::members::Subject::Principal(actor.principal),
+            Some(Role::Owner),
+        )
+        .unwrap();
     core.open(&mut store).unwrap();
     let mut labels = LabelStore::open(&store).unwrap();
     let mut subscribe = |sub_id| {

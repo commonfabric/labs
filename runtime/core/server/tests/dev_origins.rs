@@ -4,14 +4,15 @@
 
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader},
     net::{SocketAddr, TcpStream},
     process::{Child, Command, Stdio},
 };
 
-use commonfabric_core_identity::verify_principal_signature;
-use commonfabric_core_server::auth::{Challenge, PROTOCOL};
-use serde_json::{Value, json};
+use commonfabric_core_abi::session::{ClientKind, Control, Open};
+use commonfabric_core_identity::SigningKey;
+use commonfabric_core_server::auth::PROTOCOL;
+use serde_json::json;
 use tokio_tungstenite::tungstenite::{
     Error, HandshakeError, WebSocket, client, client::IntoClientRequest,
 };
@@ -35,31 +36,22 @@ impl Drop for Server {
 }
 
 impl Server {
-    fn start(multi: bool) -> Self {
+    fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        fs::create_dir(dir.path().join("public")).unwrap();
-        let space = "01".repeat(32);
-        let mut config = if multi {
-            json!({
-                "plans_dir": ".",
-                "spaces": [{
-                    "space_id": space,
-                    "sqlite_path": "space.sqlite",
-                    "plan_hash": "02".repeat(32)
-                }]
-            })
-        } else {
-            json!({"space": space, "database": "space.sqlite"})
-        };
+        fs::write(dir.path().join("seed"), [99; 32]).unwrap();
+        fs::create_dir_all(dir.path().join("public")).unwrap();
+
+        fs::write(dir.path().join("seed"), [99; 32]).unwrap();
+        fs::write(dir.path().join("creation.json"), r#"{"creators":{}}"#).unwrap();
+        let mut config = json!({"data_dir":"."});
         config["listen"] = json!("127.0.0.1:0");
         config["static_dir"] = json!("public");
         config["dev_origins"] = json!([ORIGIN, "http://[::1]:9000"]);
         fs::write(dir.path().join("server.json"), config.to_string()).unwrap();
         let child = Command::new(SERVER)
             .current_dir(dir.path())
+            .env("CF_ROW_SIGNING_SEED_FILE", "seed")
             .args([
-                "--dev-principals",
-                "1",
                 "--dev-origin",
                 "https://other.example",
                 "--dev-origin",
@@ -73,11 +65,7 @@ impl Server {
             child,
             _dir: dir,
             address: ([127, 0, 0, 1], 0).into(),
-            ws: if multi {
-                format!("/spaces/{space}/ws")
-            } else {
-                "/ws".into()
-            },
+            ws: "/ws".into(),
         };
         let mut line = String::new();
         BufReader::new(server.child.stderr.as_mut().unwrap())
@@ -108,81 +96,59 @@ impl Server {
             Err(error) => panic!("WebSocket handshake failed: {error}"),
         }
     }
-
-    fn sign(
-        &self,
-        path: &str,
-        host: Option<&str>,
-        origin: Option<&str>,
-        challenge: &str,
-    ) -> (u16, String) {
-        let mut stream = TcpStream::connect(self.address).unwrap();
-        let host = host.map_or(String::new(), |h| format!("Host: {h}\r\n"));
-        let origin = origin.map_or(String::new(), |o| format!("Origin: {o}\r\n"));
-        write!(
-            stream,
-            "POST {path} HTTP/1.1\r\n{host}{origin}Connection: close\r\n\
-             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{challenge}",
-            challenge.len()
-        )
-        .unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
-        (
-            headers.split_whitespace().nth(1).unwrap().parse().unwrap(),
-            body.to_owned(),
-        )
-    }
 }
-
 #[test]
-fn both_modes_sign_websocket_challenges_with_preserved_and_rewritten_hosts() {
-    for multi in [false, true] {
-        let server = Server::start(multi);
-        let address = server.address.to_string();
-        let localhost = format!("localhost:{}", server.address.port());
-        for (host, origin) in [
-            (AUTHORITY, ORIGIN),
-            (&address, ORIGIN),
-            (&localhost, ORIGIN),
-            (&address, &format!("http://{address}")),
-            (&localhost, &format!("http://{localhost}")),
-            ("other.example", "https://other.example"),
-            ("localhost:3000", "http://localhost:3000"),
-            ("[::1]:9000", "http://[::1]:9000"),
-        ] {
-            let mut socket = server.upgrade(host, Some(origin)).unwrap();
-            let message = socket.read().unwrap();
-            let challenge = message.to_text().unwrap();
-            let issued: Challenge = serde_json::from_str(challenge).unwrap();
-            let bytes = issued.signing_bytes(&issued.server).unwrap();
-            let sign = |path| {
-                let (status, body) = server.sign(path, Some(host), Some(origin), challenge);
-                assert_eq!(status, 200, "{host} {origin}");
-                let response: Value = serde_json::from_str(&body).unwrap();
-                let proof = response["proof"].as_str().unwrap();
-                let (signer, signature) = proof
-                    .strip_prefix(&format!("cf-auth.{}.", issued.nonce))
-                    .unwrap()
-                    .split_once('.')
-                    .unwrap();
-                verify_principal_signature(signer, &bytes, &hex::decode(signature).unwrap())
-                    .unwrap();
-                signer.to_owned()
-            };
-            assert_eq!(sign("/dev/sign"), sign("/auth/dev/0"));
-        }
+fn opens_binary_sessions_with_preserved_and_rewritten_hosts() {
+    let server = Server::start();
+    let address = server.address.to_string();
+    let localhost = format!("localhost:{}", server.address.port());
+    for (host, origin) in [
+        (AUTHORITY, ORIGIN),
+        (&address, ORIGIN),
+        (&localhost, ORIGIN),
+        (&address, &format!("http://{address}")),
+        (&localhost, &format!("http://{localhost}")),
+        ("other.example", "https://other.example"),
+        ("localhost:3000", "http://localhost:3000"),
+        ("[::1]:9000", "http://[::1]:9000"),
+    ] {
+        let mut socket = server.upgrade(host, Some(origin)).unwrap();
+        let message = socket.read().unwrap();
+        let Control::Challenge {
+            nonce, identity, ..
+        } = Control::decode(&message.into_data()).unwrap()
+        else {
+            panic!()
+        };
+        let key = SigningKey::from_seed(&[1; 32]);
+        let authority = origin.split_once("://").unwrap().1;
+        let bytes = commonfabric_core_server::lifecycle::open_bytes(&nonce, &identity, authority);
+        let open = Control::Open(Open {
+            kind: ClientKind::Row,
+            signing_key: key.did().to_string(),
+            signature: key.try_sign(&bytes).unwrap().to_vec(),
+            understands: vec!["base".into()],
+            requires: vec![],
+            chain: vec![],
+            scope: None,
+            client: None,
+            client_nonce: [1; 16],
+        });
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                open.encode().unwrap().into(),
+            ))
+            .unwrap();
+        assert!(matches!(
+            Control::decode(&socket.read().unwrap().into_data()),
+            Some(Control::Welcome { .. })
+        ));
     }
 }
-
 #[test]
 fn rejects_unlisted_origins_and_hosts_unrelated_to_the_matching_origin() {
-    let server = Server::start(false);
+    let server = Server::start();
     let address = server.address.to_string();
-    let mut socket = server.upgrade(AUTHORITY, Some(ORIGIN)).unwrap();
-    let message = socket.read().unwrap();
-    let challenge = message.to_text().unwrap();
     for (host, origin) in [
         (address.as_str(), Some("https://evil.example")),
         (&address, Some("http://example.ts.net:8090")),
@@ -190,8 +156,6 @@ fn rejects_unlisted_origins_and_hosts_unrelated_to_the_matching_origin() {
         (&address, Some("https://example.ts.net:8091")),
         (&address, Some("https://EXAMPLE.ts.net:8090")),
         (&address, Some("https://example.ts.net:8090/")),
-        (&address, None),
-        (AUTHORITY, None),
         ("other.example", Some(ORIGIN)),
         ("example.ts.net", Some(ORIGIN)),
         ("evil.example", Some(ORIGIN)),
@@ -203,39 +167,14 @@ fn rejects_unlisted_origins_and_hosts_unrelated_to_the_matching_origin() {
             403,
             "{host} {origin:?}"
         );
-        for path in ["/dev/sign", "/auth/dev/0"] {
-            assert_eq!(
-                server.sign(path, Some(host), origin, challenge).0,
-                403,
-                "{host} {origin:?}"
-            );
-        }
-    }
-    assert_eq!(
-        server.sign("/dev/sign", None, Some(ORIGIN), challenge).0,
-        200
-    );
-    for (host, origin) in [
-        (None, format!("http://{address}")),
-        (
-            Some(AUTHORITY),
-            format!("{ORIGIN}\r\nOrigin: https://evil.example"),
-        ),
-        (
-            Some("example.ts.net:8090\r\nHost: other.example"),
-            ORIGIN.to_owned(),
-        ),
-    ] {
-        assert_eq!(
-            server.sign("/dev/sign", host, Some(&origin), challenge).0,
-            403
-        );
     }
 }
 
 #[test]
 fn rejects_invalid_cli_and_file_origins_before_opening_the_server() {
     let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("seed"), [99; 32]).unwrap();
+    fs::create_dir_all(dir.path().join("public")).unwrap();
     for (index, invalid) in [
         "*",
         "https://*.example",
@@ -266,13 +205,13 @@ fn rejects_invalid_cli_and_file_origins_before_opening_the_server() {
             (ORIGIN, *invalid)
         };
         let config = json!({
-            "listen": "127.0.0.1:0", "static_dir": "missing", "space": "01",
-            "database": "space.sqlite", "dev_origins": [ORIGIN, file],
+            "listen": "127.0.0.1:0", "static_dir": "public", "data_dir":".", "dev_origins": [ORIGIN, file],
         });
         fs::write(dir.path().join("server.json"), config.to_string()).unwrap();
         let output = Command::new(SERVER)
             .current_dir(dir.path())
-            .args(["--dev-principals", "1", "--dev-origin", cli, "server.json"])
+            .env("CF_ROW_SIGNING_SEED_FILE", "seed")
+            .args(["--dev-origin", cli, "server.json"])
             .output()
             .unwrap();
         assert!(!output.status.success());
@@ -288,14 +227,16 @@ fn rejects_invalid_cli_and_file_origins_before_opening_the_server() {
 #[test]
 fn configured_origins_still_require_a_loopback_listener_for_development() {
     let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("seed"), [99; 32]).unwrap();
+    fs::create_dir_all(dir.path().join("public")).unwrap();
     let config = json!({
-        "listen": "0.0.0.0:0", "static_dir": "missing", "space": "01",
-        "database": "space.sqlite", "dev_origins": [ORIGIN],
+        "listen": "0.0.0.0:0", "static_dir": "public", "data_dir":".", "dev_origins": [ORIGIN],
     });
     fs::write(dir.path().join("server.json"), config.to_string()).unwrap();
     let output = Command::new(SERVER)
         .current_dir(dir.path())
-        .args(["--dev-principals", "1", "server.json"])
+        .env("CF_ROW_SIGNING_SEED_FILE", "seed")
+        .arg("server.json")
         .output()
         .unwrap();
     assert!(!output.status.success());

@@ -178,14 +178,18 @@ impl Live {
             else {
                 return Ok(denied);
             };
-            let Ok((_, record)) = self.core.source(actor, v.lineage) else {
-                return Ok(denied);
+            let result = if !v.has_bundle {
+                wire::SourceResult::NoSource
+            } else {
+                let Ok((_, record)) = self.core.source(actor, v.lineage) else {
+                    return Ok(denied);
+                };
+                fetched(Fetched {
+                    record,
+                    history: vec![],
+                })
+                .map_err(|_| "Invalid source record")?
             };
-            let result = fetched(Fetched {
-                record,
-                history: vec![],
-            })
-            .map_err(|_| "Invalid source record")?;
             return Ok((
                 SourceMessage::SourceReply {
                     seq: 1,
@@ -363,6 +367,10 @@ impl Live {
                 crate::source::decode_bundle(&source)
                     .map_err(|_| "Invalid previous bundle")?
                     .lock
+            } else if v.as_ref().is_some_and(|v| v.plan_hash.0 == prepared.hash) {
+                // A source-free installation has no previous lock. Only the
+                // identical verified executable can establish its first lock.
+                Some(prepared.lock.clone())
             } else {
                 None
             };

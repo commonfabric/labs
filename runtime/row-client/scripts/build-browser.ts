@@ -202,12 +202,13 @@ export async function build(
   const output = resolve(directory);
   const assets = resolve(output, "public");
   await Deno.mkdir(assets, { recursive: true });
-  const { lock, plans, compiled } = await writePlans(
+  const artifacts = await writePlans(
     entry,
     output,
     compiler,
     pattern,
   );
+  const { lock, plans, compiled } = artifacts;
   const wishes = plans.flatMap((plan) => "wishes" in plan ? plan.wishes : []);
   let descriptor: unknown;
   if (typeof bootstrapPath === "function") {
@@ -344,9 +345,19 @@ export async function build(
   await Deno.writeTextFile(
     config,
     JSON.stringify(
+      { listen, static_dir: assets, data_dir: resolve(output) },
+      null,
+      2,
+    ),
+  );
+  await Deno.writeTextFile(
+    resolve(output, "demo.json"),
+    JSON.stringify(
       {
-        listen,
-        space: lock.lineage,
+        lineage: compiled?.plan.header.lineage.toHex() ?? lock.lineage,
+        source: "source" in artifacts && plans.length === 1
+          ? { ...artifacts.source, hash: plans[0].hash }
+          : undefined,
         // Native imports share the root lineage. Registering them as
         // separate durable library instances would claim it more than once.
         plans: (compiler === "rust" ? plans : [plans[0]]).map(({ file }) =>
@@ -355,8 +366,6 @@ export async function build(
         libraries: compiler === "rust"
           ? []
           : plans.slice(1).map(({ file }) => resolve(output, file)),
-        database: resolve(output, "space.db"),
-        static_dir: assets,
         bootstrap: { inputs, ...bootstrap },
       },
       null,
@@ -366,8 +375,6 @@ export async function build(
   return [
     resolve(root, "runtime/row-client/demo/serve.ts"),
     ...(cacheAssets ? ["--cache-assets"] : []),
-    "--dev-principals",
-    "2",
     config,
   ];
 }

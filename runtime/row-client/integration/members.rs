@@ -13,15 +13,33 @@ use std::{fs, path::PathBuf};
 fn main() {
     let dir = PathBuf::from(std::env::args_os().nth(1).unwrap());
     let plans = member::plans();
+    if let Some(db) = std::env::args_os().nth(2) {
+        member::install(
+            std::path::Path::new(&db),
+            executable_hash(&plans[1]).unwrap(),
+        );
+        return;
+    }
     let [parent, child] = plans.each_ref().map(|p| executable_hash(p).unwrap());
     let paths = plans.each_ref().map(|p| {
         let path = dir.join(format!("{}.plan", p.header.lineage.0[0]));
         fs::write(&path, encode_executable(p).unwrap()).unwrap();
         path
     });
-    let database = dir.join("space.db");
-    let bootstrap = member::install(&database, child);
-    let config = json!({"plans":paths,"space":"01".repeat(32),"database":database,"static_dir":dir.join("public"),"listen":"127.0.0.1:0","bootstrap":bootstrap});
+    let lineage = plans[0]
+        .header
+        .lineage
+        .0
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let bootstrap = json!({"inputs":[[7,1,0]],"members":{"9":{"collection":vec![8;32],"order":0}}});
+    fs::write(
+        dir.join("demo.json"),
+        json!({"plans":paths,"lineage":lineage,"bootstrap":bootstrap}).to_string(),
+    )
+    .unwrap();
+    let config = json!({"static_dir":dir.join("public"),"data_dir":dir,"listen":"127.0.0.1:0"});
     fs::write(dir.join("server.json"), config.to_string()).unwrap();
     println!("{}", json!([parent.0, child.0]));
 }

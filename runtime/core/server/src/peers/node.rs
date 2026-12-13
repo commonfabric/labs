@@ -41,7 +41,6 @@ use super::{
 #[derive(Clone)]
 pub struct Query {
     // Local delivery state never crosses the wire or participates in the proof.
-    pub(super) listener: Option<(Key, Arc<tokio::sync::Notify>)>,
     pub(super) attested: bool,
     pub(super) stage: RemoteStageRequest,
     pub(super) resource: Key,
@@ -62,7 +61,6 @@ impl Query {
         consumer: &MlDsa65Did,
     ) -> Outcome<Self> {
         let mut q = Self {
-            listener: None,
             attested: false,
             source: source.digest(),
             consumer: consumer.digest(),
@@ -75,33 +73,6 @@ impl Query {
         q.signature = viewer.try_sign(&q.statement()?).map_err(invalid)?.to_vec();
         Ok(q)
     }
-    /// Binds the authenticated viewer and both deployments to this exact stage.
-    pub(super) fn for_session(
-        stage: RemoteStageRequest,
-        resource: Key,
-        until_ms: u64,
-        viewer: MlDsa65Did,
-        source: &MlDsa65Did,
-        consumer: &SigningKey,
-    ) -> Outcome<Self> {
-        let mut q = Self {
-            listener: None,
-            attested: true,
-            source: source.digest(),
-            consumer: consumer.did().digest(),
-            stage,
-            resource,
-            until_ms,
-            viewer,
-            signature: vec![],
-        };
-        q.signature = consumer
-            .try_sign(&q.statement()?)
-            .map_err(invalid)?
-            .to_vec();
-        Ok(q)
-    }
-
     fn statement(&self) -> Outcome<Vec<u8>> {
         if self.attested {
             return pack(&[
@@ -148,7 +119,6 @@ impl Query {
             }
         };
         let q = Self {
-            listener: None,
             attested,
             source: peer.local().digest(),
             consumer: peer.remote().digest(),

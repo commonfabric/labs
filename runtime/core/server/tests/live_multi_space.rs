@@ -5,20 +5,19 @@
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
+#[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
 
 #[path = "support/socket.rs"]
 mod socket;
 
 use std::fs;
 
-use commonfabric_core_abi::Core;
-use commonfabric_core_ir::plan::{PlanHash, encode_executable, executable_hash};
-use commonfabric_core_server::{auth::Auth, http::serve_multi, protocol::*};
+use commonfabric_core_ir::plan::{PlanHash, executable_hash};
+use commonfabric_core_server::protocol::*;
 use commonfabric_core_store::binding::Store;
-use futures_util::SinkExt;
-use serde_json::json;
-use tokio::{net::TcpListener, sync::oneshot, time::timeout};
-use tokio_tungstenite::tungstenite::Message;
+use tokio::time::timeout;
 
 use socket::*;
 
@@ -44,61 +43,21 @@ async fn exercise() {
     fixture::scan_template(&mut plan, fixture::REL, fixture::ROW).prediction =
         commonfabric_core_ir::plan::Prediction::ConfirmedOnly;
     let hash = executable_hash(&plan).unwrap();
-    let bytes = encode_executable(&plan).unwrap();
-    let name = format!("{}.plan", hex(&hash.0));
-    let spaces = (1..=10)
-        .map(|n| {
-            json!({
-                "space_id":hex(&[n;32]),
-                "sqlite_path":root.join(format!("{n}.sqlite")),
-                "plan_hash":hex(&hash.0)
-            })
-        })
-        .collect::<Vec<_>>();
-    let config = serde_json::from_value(
-        json!({"spaces":spaces,"plans_dir":root,"workers":1,"readers":1,"idle_ms":0}),
-    )
-    .unwrap();
-    let auth = Auth::new(
-        key(99).did().clone(),
-        [key(1).did().clone(), key(2).did().clone()],
-        0,
-        LIMIT,
-        64,
-    )
-    .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stop, done) = oneshot::channel();
-    let task = tokio::spawn(serve_multi(listener, public, auth, config, async {
-        let _ = done.await;
-    }));
+    for n in 1..=10 {
+        installed::root(&root, n, &key(1), &plan);
+        installed::writer(&root, n, 2);
+    }
+    let (addr, stop, task) = installed::serve(&root).await;
     assert_eq!(
-        get(addr, &format!("/spaces/{}/health", hex(&[11; 32])))
+        get(addr, &format!("{}/health", installed::prefix(1)))
             .await
             .0,
         404
     );
     assert_eq!(
-        fs::read_dir(&root)
-            .unwrap()
-            .filter(|item| item
-                .as_ref()
-                .unwrap()
-                .path()
-                .extension()
-                .is_none_or(|ext| ext != "directory"))
-            .count(),
-        1
+        get(addr, &format!("/plans/{}.plan", hex(&hash.0))).await.0,
+        404
     );
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    assert!(open_files(&root).is_empty());
-    let health = format!("/spaces/{}/health", hex(&[1; 32]));
-    fs::write(root.join(&name), b"invalid plan").unwrap();
-    assert_eq!(get(addr, &health).await.0, 503);
-    assert!(!root.join("1.sqlite").exists());
-    fs::write(root.join(&name), &bytes).unwrap();
-    assert_eq!(get(addr, &format!("/plans/{name}")).await, (200, bytes));
     let ((mut a, first), (mut b, other)) = tokio::join!(
         connect(addr, 1, hash, 1, true),
         connect(addr, 2, hash, 2, true)
@@ -106,12 +65,12 @@ async fn exercise() {
     assert_eq!(first.positions.space, other.positions.space);
     assert_ne!(a.instance, b.instance);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    assert_eq!(open_files(&root), ["1.sqlite", "2.sqlite"]);
-    let (status, body) = get(addr, &format!("/spaces/{}/api/bootstrap", hex(&[1; 32]))).await;
-    assert_eq!(status, 200);
+    assert_eq!(open_files(&root).len(), 2);
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["instances"][0]["planHash"],
-        hex(&hash.0)
+        get(addr, &format!("{}/api/bootstrap", installed::prefix(1)))
+            .await
+            .0,
+        401
     );
     assert!(matches!(
         submit(&mut a, 2, hash).await,
@@ -119,13 +78,8 @@ async fn exercise() {
     ));
     let receipt = submit(&mut a, 1, hash).await;
     assert!(matches!(receipt, Outcome::Committed { .. }), "{receipt:?}");
-    fs::write(root.join("3.sqlite"), b"damaged").unwrap();
-    assert_eq!(
-        get(addr, &format!("/spaces/{}/health", hex(&[3; 32])))
-            .await
-            .0,
-        503
-    );
+    fs::write(installed::path(&root, 3), b"damaged").unwrap();
+    assert_eq!(get(addr, "/health").await.0, 200);
     assert!(matches!(
         submit(&mut b, 2, hash).await,
         Outcome::Committed { .. }
@@ -134,14 +88,14 @@ async fn exercise() {
     drop(b);
     // The store releases its writer lock after closing every SQLite connection.
     for n in [1, 2] {
-        let lock = fs::File::open(root.join(format!("{n}.sqlite-lock"))).unwrap();
+        let lock = fs::File::open(installed::path(&root, n).with_extension("sqlite-lock")).unwrap();
         tokio::task::spawn_blocking(move || lock.lock().unwrap())
             .await
             .unwrap();
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     assert!(open_files(&root).is_empty());
-    let (status, body) = get(addr, &health).await;
+    let (status, body) = get(addr, "/health").await;
     assert_eq!(status, 200);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&body).unwrap()["status"],
@@ -153,261 +107,19 @@ async fn exercise() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     for n in [1, 2] {
-        let store = Store::open(root.join(format!("{n}.sqlite"))).unwrap();
+        let store = Store::open(installed::path(&root, n)).unwrap();
         assert_eq!(
             store
                 .reader()
                 .unwrap()
                 .read(|s| Ok(s.image_positions()?.batch))
                 .unwrap(),
-            1
+            2
         );
         store.park().unwrap();
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checks_the_viewers_grant_and_runs_a_parked_deadline_once_across_restarts() {
-    timeout(LIMIT, exercise_bindings())
-        .await
-        .expect("Source read or deadline stalled");
-}
-
-async fn exercise_bindings() {
-    use commonfabric_core_ir::plan::*;
-    use commonfabric_core_kernel::{Atom, Label};
-    use commonfabric_core_store::{
-        binding::Row,
-        labels::{Grant, LabelStore},
-        schema::{Index, RelationKey, Value as Stored},
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let public = root.join("public");
-    fs::create_dir(&public).unwrap();
-    let mut plan = fixture::fixture();
-    fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
-    let name = |s: &str| ExportName {
-        current: s.into(),
-        former: Default::default(),
-    };
-    let relation = RelationKey {
-        lineage: plan.header.lineage,
-        relation: fixture::REL,
-    };
-    plan.relations
-        .get_mut(&fixture::REL)
-        .unwrap()
-        .indexes
-        .insert(
-            SearchIndexId(1),
-            IndexDef::Ordered {
-                keys: vec![
-                    OrderKey {
-                        column: OrderColumn::Field {
-                            field: fixture::KEY,
-                        },
-                        direction: Direction::Ascending,
-                    },
-                    OrderKey {
-                        column: OrderColumn::RowIdentity,
-                        direction: Direction::Ascending,
-                    },
-                ],
-            },
-        );
-    plan.interface.outputs.insert(
-        fixture::VIEW,
-        ExportOutput {
-            name: name("rows"),
-            row_type: fixture::ROW,
-            label: LabelExpr::Dynamic,
-            fields: [(
-                ExportFieldId(1),
-                ExportField {
-                    name: name("key"),
-                    field: fixture::KEY,
-                    ty: fixture::field(fixture::INT),
-                },
-            )]
-            .into(),
-        },
-    );
-    plan.rules.insert(
-        RuleId(4),
-        RuleDef {
-            query: QueryId(1),
-            handler: fixture::HANDLER,
-            trigger: RuleTrigger::Schedule {
-                schedule: "1".into(),
-            },
-            principal: RulePrincipal::InstalledBy,
-            mode: RuleMode::EveryOccurrence,
-            budget: RuleBudget {
-                fuel: 1_000_000,
-                effects: 0,
-                interval_seconds: 1,
-            },
-        },
-    );
-    let hash = executable_hash(&plan).unwrap();
-    fs::write(
-        root.join(format!("{}.plan", hex(&hash.0))),
-        encode_executable(&plan).unwrap(),
-    )
-    .unwrap();
-    let principal = key(1).did().to_string();
-    let mut source_id = None;
-    for n in [2, 3] {
-        let mut store = Store::open(root.join(format!("{n}.sqlite"))).unwrap();
-        store.install_plan(&plan).unwrap();
-        if n == 2 {
-            let id = store.configured_instance(plan.header.lineage).unwrap();
-            store.prepare_instances().unwrap();
-            store
-                .write(|w| {
-                    w.install_root_candidate(commonfabric_core_store::instances::Instance {
-                        id,
-                        plan: hash,
-                        lineage: plan.header.lineage,
-                        owner: None,
-                    })
-                })
-                .unwrap();
-            source_id = Some(id);
-        }
-        LabelStore::open(&store)
-            .unwrap()
-            .write(&mut store, |w| {
-                w.intern_class(Label::default())?;
-                w.record_grant(Grant {
-                    id: [6; 32],
-                    resource: [7; 32],
-                    kind: "read".into(),
-                    grantee: Atom::User(principal.clone()),
-                    deadline: None,
-                })?;
-                Ok(())
-            })
-            .unwrap();
-        let row = Row {
-            id: [19; 32],
-            partition: 0,
-            owner: [20; 32],
-            issuer: None,
-            labels: Default::default(),
-            expiry: None,
-            version: 0,
-            occurrence: None,
-            fields: [(fixture::KEY.0, Stored::Int(1789))].into(),
-            field_labels: Default::default(),
-            reference_labels: Default::default(),
-            visibility: [(Index::Owner, 0), (Index::Declared(1), 0)].into(),
-        };
-        store.write(|w| w.upsert(relation, &row)).unwrap();
-        store.park().unwrap();
-    }
-    for _ in 0..2 {
-        let mut spaces = (1..=3)
-            .map(|n| {
-                json!({
-                    "space_id": hex(&[n; 32]),
-                    "plan_hash": hex(&hash.0),
-                    "sqlite_path": root.join(format!("{n}.sqlite"))
-                })
-            })
-            .collect::<Vec<_>>();
-        spaces[1]["read_only_export"] = json!({
-            "consumer": hex(&[1; 32]),
-            "view": 0,
-            "index": 1,
-            "resource": hex(&[7; 32]),
-            "grant": hex(&[6; 32])
-        });
-        spaces[2]["deadline"] = json!({"rule_id":4,"installer":principal,"due_ms":1});
-        let config = serde_json::from_value(
-            json!({"spaces":spaces,"plans_dir":root,"workers":1,"idle_ms":0}),
-        )
-        .unwrap();
-        let auth = Auth::new(
-            key(99).did().clone(),
-            [key(1).did().clone(), key(2).did().clone()],
-            0,
-            LIMIT,
-            64,
-        )
-        .unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (stop, done) = oneshot::channel();
-        let task = tokio::spawn(serve_multi(listener, public.clone(), auth, config, async {
-            let _ = done.await;
-        }));
-        let source_health = format!("/spaces/{}/health", hex(&[2; 32]));
-        assert_eq!(get(addr, &source_health).await.0, 404);
-        for signer in [1, 2] {
-            let (mut socket, local) = connect(addr, 1, hash, signer, false).await;
-            let request = ClientMessage::Subscribe(SubscribeMessage {
-                space: vec![2; 32],
-                sub_id: 2,
-                request_id: 43,
-                instance: source_id.unwrap().as_bytes().to_vec(),
-                view: fixture::VIEW.0,
-                window: ViewWindow {
-                    count: 10,
-                    cursor: vec![],
-                },
-                parameters: vec![],
-                held_plan_hashes: vec![],
-                positions: None,
-                include_changes: false,
-            });
-            socket
-                .send(Message::Binary(request.encode().unwrap().into()))
-                .await
-                .unwrap();
-            let reply = receive(&mut socket).await;
-            match (signer, reply) {
-                (1, ServerMessage::First(first)) => {
-                    assert!(first.rows.windows(32).any(|s| s == [19; 32]));
-                    let mut client = Core::default();
-                    for frame in [local, first] {
-                        let bytes = ServerMessage::First(frame).encode().unwrap();
-                        let result = client.deliver(&bytes);
-                        assert!(result.starts_with(b"CRAB\x01\0"), "{result:?}");
-                    }
-                }
-                (2, ServerMessage::Refusal(msg)) => assert_eq!(msg.reason, Refusal::Refused),
-                (_, other) => panic!("Unexpected export result {other:?}"),
-            }
-        }
-        stop.send(()).unwrap();
-        task.await.unwrap().unwrap();
-        let store = Store::open(root.join("3.sqlite")).unwrap();
-        let scheduled = store.configured_instance(plan.header.lineage).unwrap();
-        let rows = store
-            .reader()
-            .unwrap()
-            .read(|s| {
-                let head = s.image_positions()?;
-                assert_eq!(head.batch, 1);
-                let batch =
-                    commonfabric_core_store::log::read_batch(s, head.generation, head.batch)?
-                        .unwrap();
-                let [event] = batch.events.as_slice() else {
-                    panic!("Expected one scheduled event")
-                };
-                assert_eq!(event.plan_hash, hash.0);
-                assert_eq!(&event.target[..32], scheduled.as_bytes());
-                s.scan_relation(relation)
-            })
-            .unwrap();
-        assert_eq!(rows.len(), 2);
-        store.park().unwrap();
-    }
-}
-
-/// Creates a private row from a library's own singleton input.
 fn private_library() -> commonfabric_core_ir::plan::ExecutablePlan {
     use commonfabric_core_ir::plan::*;
     use fixture::*;
@@ -585,7 +297,23 @@ async fn exercise_library(child: commonfabric_core_ir::plan::ExecutablePlan, com
         )
         .unwrap();
     }
-    let db = root.join("data.sqlite");
+    let db = installed::path(&root, 1);
+    let assets = commonfabric_core_server::http::PlanAssets::with_libraries(
+        &[root.join(format!("{}.plan", hex(&parent_hash.0)))],
+        &[root.join(format!("{}.plan", hex(&child_hash.0)))],
+    )
+    .unwrap();
+    installed::seed(
+        &root,
+        1,
+        &parent,
+        assets,
+        &[1, 2],
+        commonfabric_core_server::exec_core::Bootstrap {
+            inputs: vec![[7, 1, 0]],
+            ..Default::default()
+        },
+    );
     let child_id = {
         let store = Store::open(&db).unwrap();
         let id = store.configured_instance(child.header.lineage).unwrap();
@@ -594,27 +322,7 @@ async fn exercise_library(child: commonfabric_core_ir::plan::ExecutablePlan, com
     };
     let mut receipt = None;
     for _ in 0..2 {
-        let config = serde_json::from_value(json!({
-            "spaces":[{"space_id":hex(&[1;32]),"sqlite_path":db,"plan_hash":hex(&parent_hash.0),
-                "libraries":[hex(&child_hash.0)]}],
-            "plans_dir":root, "workers":1,"readers":1,
-            "bootstrap":{"inputs":[[7,1,0]]},
-        }))
-        .unwrap();
-        let auth = Auth::new(
-            key(99).did().clone(),
-            [key(1).did().clone(), key(2).did().clone()],
-            0,
-            LIMIT,
-            64,
-        )
-        .unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (stop, done) = oneshot::channel();
-        let task = tokio::spawn(serve_multi(listener, public.clone(), auth, config, async {
-            let _ = done.await;
-        }));
+        let (addr, stop, task) = installed::serve(&root).await;
         let (mut owner, _) = connect(addr, 1, parent_hash, 1, false).await;
         let (mut other, _) = connect(addr, 1, parent_hash, 2, false).await;
         owner.instance = child_id;
@@ -682,6 +390,9 @@ fn t_data_24_only_the_owner_can_change_the_durable_root() {
     store.prepare_instances().unwrap();
     let owner = PrincipalId([1; 32]);
     let other = PrincipalId([2; 32]);
+    store
+        .set_member(Subject::Principal(owner), Some(Role::Owner))
+        .unwrap();
     let instance = Instance {
         id: Id::from_bytes([9; 32]),
         plan: PlanHash([7; 32]),

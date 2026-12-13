@@ -4,20 +4,14 @@ import { fromFileUrl, join } from "@std/path";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { browserCoreCodec } from "../../core/abi/browser-codec.ts";
+import { provision } from "../demo/serve.ts";
 import { openLocalSession } from "../demo/session.ts";
 import { buildFixture } from "../scripts/native-fixture.ts";
 import { buildShell, resolveFirst } from "../src/boot/assets.ts";
 import { readCoreReply } from "../src/protocol/binary.ts";
 import { decodeServerMessage, encodeMessage } from "../src/protocol/mod.ts";
 import { bindWasmCore } from "../src/worker/mod.ts";
-import {
-  chrome,
-  root,
-  run,
-  unitOnly,
-  withServer,
-  withShell,
-} from "./browser.ts";
+import { chrome, root, run, unitOnly, withShell } from "./browser.ts";
 
 describe("installed members", { ignore: unitOnly }, () => {
   it("mounts an open member and keeps its provider on a window refresh", async () => {
@@ -39,15 +33,21 @@ describe("installed members", { ignore: unitOnly }, () => {
         new URL("runtime/core/", root),
       );
       const wasm = await WebAssembly.compile(await Deno.readFile(wasmPath));
-      await withServer(server, [
-        "--dev-principals",
-        "2",
-        join(dir, "server.json"),
-      ], async (address) => {
-        const origin = "http://" + address;
+      {
+        await using resources = new AsyncDisposableStack();
+        const { child, ids, signers } = await provision(
+          resources,
+          [{ dir }],
+          dir,
+          server,
+          async (db) => {
+            await run(fixture, [dir, db]);
+          },
+        );
+        const origin = child.native + "/spaces/" + ids[0];
         const { frame, socket, sub } = await openLocalSession(origin, 0, {
           hash,
-        });
+        }, signers);
         try {
           const filled = await resolveFirst(frame, wasm);
           const first = decodeServerMessage(filled);
@@ -98,7 +98,7 @@ describe("installed members", { ignore: unitOnly }, () => {
         } finally {
           socket.close();
         }
-      });
+      }
       const { js, worker } = await buildShell();
       await Deno.writeFile(join(dir, "public", "main.js"), js);
       await Deno.writeFile(join(dir, "public", "worker.js"), worker);
@@ -108,8 +108,6 @@ describe("installed members", { ignore: unitOnly }, () => {
       );
       await withShell([
         "runtime/row-client/demo/serve.ts",
-        "--dev-principals",
-        "2",
         join(dir, "server.json"),
       ], async (address) => {
         await chrome(async (page) => {

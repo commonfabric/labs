@@ -2,7 +2,7 @@
 
 import { sha256 } from "@commonfabric/content-hash";
 
-import { parseDid, type SigningKey } from "../src/identity/mod.ts";
+import { parseDid, SigningKey } from "../src/identity/mod.ts";
 import {
   decodeServerMessage,
   encodeMessage,
@@ -10,44 +10,58 @@ import {
   type SubscribeMessage,
 } from "../src/protocol/mod.ts";
 
-// Deno supplies origin headers through its extended socket constructor.
-const LocalSocket = WebSocket as typeof WebSocket & {
-  new (
-    url: URL,
-    options: { headers: HeadersInit; protocols: string[] },
-  ): WebSocket;
-};
+import { authenticateSocket, sessionSocket } from "../src/host/transport.ts";
+import { browserSupport } from "../src/boot/manifest.ts";
 
-/** Provisioned viewers whose identities are known before server startup. */
+/** Private development credentials live in the shell process. */
 export interface SessionSigners {
-  /** Signer DIDs in viewer order. */
-  viewers: string[];
-
-  /** Signs the native server's challenge for the selected viewer. */
-  proof(viewer: number, challenge: string): string;
+  identity: string;
+  keys: SigningKey[];
 }
 
-/** Binds the first WebSocket text frame to the pinned server and nonce. */
-export function challengeProof(
-  key: SigningKey,
-  server: string,
-  challenge: string,
+/** Direct browser fixtures receive one private key from the test harness. */
+export function browserFixture(viewer: number) {
+  const raw = sessionStorage.getItem("row-fixture");
+  if (!raw) throw new Error("Missing private row fixture");
+  const { space, identity, seed } = JSON.parse(raw);
+  const keys: SigningKey[] = [];
+  keys[viewer] = new SigningKey(Uint8Array.fromHex(seed));
+  return {
+    origin: location.origin + "/spaces/" + space,
+    signers: { identity, keys },
+  };
+}
+
+/** Opens the scoped root lookup only after the server verifies the socket. */
+export async function connectDirectory(
+  origin: string,
+  viewer: number,
+  signers: SessionSigners,
 ) {
-  const message = JSON.parse(challenge);
-  const digest = parseDid(server);
-  if (
-    !digest || message.server !== server || typeof message.nonce !== "string" ||
-    !/^[0-9a-f]{64}$/.test(message.nonce)
-  ) {
-    throw new Error("Unexpected server challenge");
+  const { identity, keys } = signers;
+  if (!keys[viewer]) throw new Error("Unknown viewer");
+  const socket = await sessionSocket(origin, identity);
+  try {
+    const welcome = await authenticateSocket(socket, {
+      identity,
+      key: keys[viewer],
+      core: browserSupport,
+    });
+    const response = await fetch(origin + "/api/bootstrap", {
+      headers: { authorization: "Bearer " + welcome.token.toHex() },
+      cache: "no-store",
+      redirect: "error",
+    });
+    if (!response.ok) throw new Error("Root lookup failed " + response.status);
+    const metadata = await response.json();
+    return {
+      socket,
+      metadata: { ...metadata, viewers: keys.map((key) => key.did) },
+    };
+  } catch (error) {
+    socket.close();
+    throw error;
   }
-  const payload = new Uint8Array([
-    ...new TextEncoder().encode("commonfabric-row-session/v1\0"),
-    ...digest,
-    ...Uint8Array.fromHex(message.nonce),
-  ]);
-  return "cf-auth." + message.nonce + "." + key.did + "." +
-    key.sign(payload).toHex();
 }
 
 /** Opens a challenge-bound session and verifies the principal and executable. */
@@ -58,60 +72,40 @@ export async function openSession(
     index: number;
     root?: { hash: string; rootViewId?: number };
   },
-  connect: (url: URL) => WebSocket,
-  headers: Record<string, string> = {},
-  signers?: SessionSigners,
+  signers: SessionSigners,
 ) {
-  const authority = new URL(origin).origin;
-  const metadata = await (await fetch(origin + "/api/bootstrap")).json();
-  const viewers = signers?.viewers ?? metadata.viewers;
-  const instance = "hash" in target
-    ? metadata.instances.find((item: { planHash: string }) =>
-      item.planHash === target.hash
-    )
-    : metadata.instances[target.index];
-  if (!instance || !Number.isInteger(viewer) || !parseDid(viewers[viewer])) {
-    throw new Error("Unknown instance or development signer");
-  }
-  const root = "hash" in target ? target : target.root;
-  const sub: SubscribeMessage = {
-    kind: "subscribe",
-    requestId: 1,
-    subId: 1,
-    space: metadata.spaceId,
-    instance: instance.instanceId,
-    view: root?.hash === instance.planHash
-      ? root?.rootViewId ?? instance.rootViewId
-      : instance.rootViewId,
-    parameters: new Uint8Array(),
-    window: { cursor: new Uint8Array(), count: 65536 },
-    heldPlanHashes: [],
-    includeChanges: false,
-  };
-  const socket = connect(new URL(origin.replace(/^http/, "ws") + "/ws"));
-  socket.binaryType = "arraybuffer";
-  const next = () =>
-    new Promise<MessageEvent>((resolve, reject) => {
-      socket.onmessage = resolve;
-      socket.onerror = reject;
-      socket.onclose = () => reject(new Error("Subscription closed"));
-    });
+  const { socket, metadata } = await connectDirectory(origin, viewer, signers);
+  const viewers = metadata.viewers;
   try {
-    const challenge = await next();
-    if (!parseDid(JSON.parse(challenge.data).server)) {
-      throw new Error("Invalid server DID");
+    const instance = "hash" in target
+      ? metadata.instances.find((item: { planHash: string }) =>
+        item.planHash === target.hash
+      )
+      : metadata.instances[target.index];
+    if (!instance || !Number.isInteger(viewer) || !parseDid(viewers[viewer])) {
+      throw new Error("Unknown instance or development signer");
     }
-    if (signers) {
-      socket.send(signers.proof(viewer, challenge.data));
-    } else {
-      const auth = await fetch(authority + "/auth/dev/" + viewer, {
-        method: "POST",
-        headers: { ...headers, "content-type": "application/json" },
-        body: challenge.data,
+    const root = "hash" in target ? target : target.root;
+    const sub: SubscribeMessage = {
+      kind: "subscribe",
+      requestId: 1,
+      subId: 1,
+      space: metadata.spaceId,
+      instance: instance.instanceId,
+      view: root?.hash === instance.planHash
+        ? root?.rootViewId ?? instance.rootViewId
+        : instance.rootViewId,
+      parameters: new Uint8Array(),
+      window: { cursor: new Uint8Array(), count: 65536 },
+      heldPlanHashes: [],
+      includeChanges: false,
+    };
+    const next = () =>
+      new Promise<MessageEvent>((resolve, reject) => {
+        socket.onmessage = resolve;
+        socket.onerror = reject;
+        socket.onclose = () => reject(new Error("Subscription closed"));
       });
-      if (!auth.ok) throw new Error("Development authentication failed");
-      socket.send((await auth.json()).proof);
-    }
     const request = encodeMessage(sub);
     socket.send(request);
     const frame = new Uint8Array((await next()).data);
@@ -149,20 +143,19 @@ export async function openSession(
   }
 }
 
-/** Opens a loopback session with the origin required by development signers. */
+/** A native test may own the keys for the duration of its callback. */
+export const localSessions = new Map<
+  string,
+  { origin: string; signers: SessionSigners }
+>();
+
 export function openLocalSession(
   origin: string,
   viewer: number,
   target: Parameters<typeof openSession>[2],
   signers?: SessionSigners,
 ) {
-  const headers = { Origin: new URL(origin).origin };
-  return openSession(
-    origin,
-    viewer,
-    target,
-    (url) => new LocalSocket(url, { headers, protocols: ["cf-row-v1"] }),
-    headers,
-    signers,
-  );
+  const session = signers ? { origin, signers } : localSessions.get(origin);
+  if (!session) throw new Error("No active signed development session");
+  return openSession(session.origin, viewer, target, session.signers);
 }

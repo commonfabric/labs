@@ -206,8 +206,6 @@ async function exercise(
     const args = [
       fromFileUrl(new URL("runtime/row-client/demo/serve.ts", root)),
       "--cache-assets",
-      "--dev-principals",
-      "2",
       config,
     ];
     expect(command.trimEnd().split("\n").at(-1)).toBe(args.join(" "));
@@ -319,7 +317,8 @@ describe("Rust-compiled browser plans", { ignore: unitOnly }, () => {
       );
       const config = join(dir, "server.json");
       const server = JSON.parse(await Deno.readTextFile(config));
-      expect(server.plans).toHaveLength(5);
+      const demo = JSON.parse(await Deno.readTextFile(join(dir, "demo.json")));
+      expect(demo.plans).toHaveLength(5);
       for (const plan of plans) {
         expect(sha256(await Deno.readFile(join(dir, plan.file))).toHex()).toBe(
           plan.hash,
@@ -332,7 +331,7 @@ describe("Rust-compiled browser plans", { ignore: unitOnly }, () => {
       }
       for (const plan of plans.slice(1)) {
         expect(plan.file).toBe("plans/" + plan.hash + ".plan");
-        expect(server.plans).toContain(join(dir, plan.file));
+        expect(demo.plans).toContain(join(dir, plan.file));
         expect((await Deno.stat(join(dir, "plans", plan.hash + ".debug"))).size)
           .toBeGreaterThan(0);
       }
@@ -340,8 +339,6 @@ describe("Rust-compiled browser plans", { ignore: unitOnly }, () => {
       await Deno.writeTextFile(config, JSON.stringify(server));
       await withShell([
         "runtime/row-client/demo/serve.ts",
-        "--dev-principals",
-        "2",
         config,
       ], (local) =>
         chrome(async (page) => {

@@ -93,7 +93,13 @@ impl Read {
             mut labels,
             mut positions,
             ..
-        } = live.projection(peer, self.instance, &installed)?;
+        } = live.projection(
+            peer,
+            self.instance,
+            &installed,
+            installed.plan.queries[&installed.plan.views[&self.slot].query].row_set_mode
+                == commonfabric_core_ir::plan::RowSetMode::Skip,
+        )?;
         let (caller, display) = policy.session(&session, 0, &labels).ok()?;
         let query_bindings = BTreeMap::new();
         let authority = BTreeMap::new();

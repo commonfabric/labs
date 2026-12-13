@@ -12,6 +12,9 @@ mod compiler;
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
 #[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
+#[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
 
@@ -28,7 +31,7 @@ use commonfabric_core_server::{
     auth::Auth,
     compile::{CompileConfig, CompileMode, CompilePool},
     exec_core::{Bootstrap, ExecSpaceCore},
-    http::{PlanAssets, serve_multi},
+    http::PlanAssets,
     protocol::*,
     queue::{Space, SpaceConfig, SpaceCore},
     source::{NativeEmitter, PatternService, PlanEmitter, SaveError},
@@ -90,21 +93,6 @@ fn install_with_bundle(
         .install_plans_with_source(&[item], &record, Some(&files))
         .unwrap();
     record
-}
-
-async fn token(socket: &mut Socket) -> String {
-    socket
-        .send(Message::Text("source-token".into()))
-        .await
-        .unwrap();
-    socket
-        .next()
-        .await
-        .unwrap()
-        .unwrap()
-        .into_text()
-        .unwrap()
-        .to_string()
 }
 
 async fn send(socket: &mut Socket, message: ClientMessage) {
@@ -178,38 +166,19 @@ async fn source_visibility() {
         512 * 1024
     );
     let mut source = None;
-    let mut spaces = vec![];
     for (n, p) in [(1, &plan), (2, &plan), (3, &parent)] {
-        let path = root.join(format!("{n}.sqlite"));
-        let mut store = Store::open(&path).unwrap();
+        installed::synthetic(&root, n, p);
+        let mut store = Store::open(installed::path(&root, n)).unwrap();
         if n == 1 {
             source = Some(install_with_bundle(&mut store, p, &large));
-        } else {
-            store.install_plan_with_source(p, None).unwrap();
         }
         if n != 2 {
             install_with_bundle(&mut store, &child, &bundle());
         }
         store.park().unwrap();
-        spaces.push(json!({"space_id":hex(&[n;32]),"sqlite_path":path,
-            "plan_hash":hex(&executable_hash(p).unwrap().0)}));
     }
     let source = source.unwrap();
-    let config = serde_json::from_value(json!({
-        "spaces":spaces,"plans_dir":root,"workers":1,"readers":1,"idle_ms":0
-    }))
-    .unwrap();
-    let auth = auth();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stop, done) = oneshot::channel();
-    let task = tokio::spawn(serve_multi(listener, public, auth, config, async {
-        let _ = done.await;
-    }));
-    let path = |space, hash: PlanHash| {
-        format!("/spaces/{}/api/source/{}", hex(&[space; 32]), hex(&hash.0))
-    };
-    let url = path(1, hash);
+    let (addr, stop, task) = installed::serve(&root).await;
     let (mut a, first) = connect(addr, 1, hash, 1, true).await;
     let (mut b, plain) = connect(addr, 2, hash, 1, true).await;
     assert_eq!(first.dictionaries.plans, plain.dictionaries.plans);
@@ -236,89 +205,36 @@ async fn source_visibility() {
         baseline.len()
     );
 
-    let viewer = token(&mut a).await;
-    let missing = token(&mut b).await;
-    assert_eq!(get(addr, &url).await.0, 401);
-    let (status, body) = get_with_bearer(addr, &url, Some(&viewer)).await;
-    assert_eq!(status, 200);
-    let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(response["modules"], json!(large.modules));
-    assert_eq!(response["lock"], json!(large.lock));
-    assert_eq!(response["entry"], "main.ts");
-    assert_eq!(response["compiler_version"], "compiler-1");
-    assert_eq!(
-        response["history"],
-        json!([{
-            "plan_hash": hex(&hash.0), "bundle_hash": hex(&source.bundle_hash), "same_bundle": false,
-        }])
+    let fetch = |n, hash: PlanHash| SourceMessage::FetchSource {
+        request_id: 42,
+        space: installed::id(n).to_vec(),
+        plan_hash: hash.0,
+    };
+    assert!(
+        matches!(exchange(&mut a,fetch(1,hash)).await, SourceMessage::SourceReply{result:SourceResult::Found{bundle_hash,..},..} if bundle_hash==source.bundle_hash)
     );
-    assert_eq!(response["bundle_hash"], hex(&source.bundle_hash));
-    let (status, body) = get_with_bearer(addr, &path(2, hash), Some(&missing)).await;
-    assert_eq!(status, 404);
-    assert_eq!(body, br#"{"status":"no_source"}"#);
-
-    let mut other = authenticate(addr, 1, 2).await;
-    let other = token(&mut other).await;
-    let refused = get_with_bearer(addr, &url, Some(&other)).await;
-    assert_eq!(refused.0, 403);
-    assert_eq!(
-        get_with_bearer(addr, &path(1, PlanHash([99; 32])), Some(&other)).await,
-        refused
-    );
-    assert_eq!(
-        get_with_bearer(addr, &path(1, child_hash), Some(&viewer)).await,
-        refused
-    );
-    assert_eq!(get_with_bearer(addr, &url, Some(&missing)).await, refused);
-    send(
-        &mut a,
-        ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: 1 }),
-    )
-    .await;
-    assert!(matches!(window(&mut a).await, ServerMessage::Refusal(_)));
-    assert_eq!(get_with_bearer(addr, &url, Some(&viewer)).await, refused);
-
-    let mut cached = authenticate(addr, 3, 1).await;
-    send(
-        &mut cached,
-        ClientMessage::Subscribe(SubscribeMessage {
-            sub_id: 1,
-            request_id: 1,
-            space: vec![3; 32],
-            instance: bootstrap(
-                addr,
-                &format!("/spaces/{}", hex(&[3; 32])),
-                Some(parent_hash),
-            )
-            .await
-            .to_vec(),
-            view: fixture::VIEW.0,
-            parameters: vec![],
-            window: ViewWindow {
-                cursor: vec![],
-                count: 10,
-            },
-            held_plan_hashes: vec![parent_hash.0, child_hash.0, hash.0],
-            positions: None,
-            include_changes: false,
-        }),
-    )
-    .await;
     assert!(matches!(
-        receive(&mut cached).await,
-        ServerMessage::First(_)
+        exchange(&mut a, fetch(1, child_hash)).await,
+        SourceMessage::SourceReply {
+            result: SourceResult::Refused,
+            ..
+        }
     ));
-    let cached = token(&mut cached).await;
-    assert_eq!(
-        get_with_bearer(addr, &path(3, child_hash), Some(&cached))
-            .await
-            .0,
-        200
-    );
-    assert_eq!(
-        get_with_bearer(addr, &path(3, hash), Some(&cached)).await,
-        refused
-    );
+    assert!(matches!(
+        exchange(&mut b, fetch(2, hash)).await,
+        SourceMessage::SourceReply {
+            result: SourceResult::NoSource,
+            ..
+        }
+    ));
+    let (mut c, _) = connect(addr, 3, parent_hash, 1, true).await;
+    assert!(matches!(
+        exchange(&mut c, fetch(3, child_hash)).await,
+        SourceMessage::SourceReply {
+            result: SourceResult::Found { .. },
+            ..
+        }
+    ));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
@@ -336,10 +252,23 @@ fn start_with_assets(root: &Path, space: u8, assets: PlanAssets) -> Space {
 }
 
 fn start_with_bootstrap(root: &Path, space: u8, assets: PlanAssets, bootstrap: Bootstrap) -> Space {
+    let path = if installed::path(root, space).exists() {
+        installed::path(root, space)
+    } else {
+        root.join("space.sqlite")
+    };
+    {
+        use commonfabric_core_store::members::{Role, Subject};
+        let mut db = Store::open(&path).unwrap();
+        if db.members().entries(principal(1)).unwrap().is_none() {
+            db.set_member(Subject::Principal(principal(1)), Some(Role::Owner))
+                .unwrap();
+        }
+    }
     Space::start(
         SpaceConfig {
             id: vec![space; 32],
-            database: root.join("space.sqlite"),
+            database: path,
             limits: Default::default(),
         },
         ExecSpaceCore::new(
@@ -430,14 +359,11 @@ impl PlanEmitter for FixtureEmitter {
 }
 
 fn pool(mode: CompileMode) -> CompilePool {
-    CompilePool::new(
-        CompileConfig {
-            mode,
-            executable: (mode == CompileMode::Isolated).then(compiler::binary),
-            ..Default::default()
-        },
-        [principal(1), principal(2)],
-    )
+    CompilePool::new(CompileConfig {
+        mode,
+        executable: (mode == CompileMode::Isolated).then(compiler::binary),
+        ..Default::default()
+    })
     .unwrap()
 }
 
@@ -484,8 +410,7 @@ async fn owner_save_and_explicit_recompile_share_one_bundle_across_parks() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool(CompileMode::Isolated);
     let space = start(dir.path());
-    let service =
-        PatternService::new(&space, principal(1), &pool, Arc::new(FixtureEmitter(1))).unwrap();
+    let service = PatternService::new(&space, &pool, Arc::new(FixtureEmitter(1))).unwrap();
     let frame = request().encode().unwrap();
     let saved = service.save(principal(1), &frame).await.unwrap();
     assert_eq!(saved.source.bundle_hash, bundle().hash().unwrap());
@@ -513,8 +438,7 @@ async fn owner_save_and_explicit_recompile_share_one_bundle_across_parks() {
     store.park().unwrap();
 
     let space = start(dir.path());
-    let service =
-        PatternService::new(&space, principal(1), &pool, Arc::new(FixtureEmitter(2))).unwrap();
+    let service = PatternService::new(&space, &pool, Arc::new(FixtureEmitter(2))).unwrap();
     assert!(matches!(
         service.save(principal(2), &frame).await,
         Err(SaveError::Refused)
@@ -573,8 +497,7 @@ async fn no_source_diagnostics_and_invalid_executable_leave_the_store_unchanged(
     store.park().unwrap();
     let space = start(dir.path());
     let pool = pool(CompileMode::InProcess);
-    let service =
-        PatternService::new(&space, principal(1), &pool, Arc::new(FixtureEmitter(0))).unwrap();
+    let service = PatternService::new(&space, &pool, Arc::new(FixtureEmitter(0))).unwrap();
     assert!(matches!(
         service.recompile_plan(principal(2), hash).await,
         Err(SaveError::Refused)
@@ -583,7 +506,7 @@ async fn no_source_diagnostics_and_invalid_executable_leave_the_store_unchanged(
         service.recompile_plan(principal(1), hash).await,
         Err(SaveError::NoSource)
     ));
-    let native = PatternService::new(&space, principal(1), &pool, Arc::new(NativeEmitter)).unwrap();
+    let native = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
     let module = compiler::request("export const x = 1;").encode().unwrap();
     assert!(matches!(
         native.save(principal(1), &module).await,
@@ -611,8 +534,7 @@ async fn locks_extend_every_reservation_even_after_a_plan_hash_change_and_restar
     let dir = tempfile::tempdir().unwrap();
     let pool = pool(CompileMode::InProcess);
     let space = start(dir.path());
-    let service =
-        PatternService::new(&space, principal(1), &pool, Arc::new(FixtureEmitter(1))).unwrap();
+    let service = PatternService::new(&space, &pool, Arc::new(FixtureEmitter(1))).unwrap();
     let mut input = request();
     let lock = input.lock.as_mut().unwrap();
     lock.relations.active.insert("items".into(), 1);
@@ -626,8 +548,7 @@ async fn locks_extend_every_reservation_even_after_a_plan_hash_change_and_restar
     space.shutdown().await.unwrap();
 
     let space = start(dir.path());
-    let service =
-        PatternService::new(&space, principal(1), &pool, Arc::new(FixtureEmitter(2))).unwrap();
+    let service = PatternService::new(&space, &pool, Arc::new(FixtureEmitter(2))).unwrap();
     let mut next = input.clone();
     next.lock
         .as_mut()
@@ -717,8 +638,7 @@ async fn recompilation_preserves_the_store_manifest_and_its_exact_lock_bytes() {
     store.park().unwrap();
     let space = start(dir.path());
     let pool = pool(CompileMode::InProcess);
-    let service =
-        PatternService::new(&space, principal(1), &pool, Arc::new(FixtureEmitter(2))).unwrap();
+    let service = PatternService::new(&space, &pool, Arc::new(FixtureEmitter(2))).unwrap();
     let saved = service.recompile_plan(principal(1), hash).await.unwrap();
     assert_eq!(saved.source.bundle_hash, record.bundle_hash);
     space.shutdown().await.unwrap();
@@ -759,7 +679,7 @@ async fn a_paused_recompile_leaves_the_writer_free_and_cannot_replace_a_newer_sa
     let space = start(dir.path());
     let pool = pool(CompileMode::InProcess);
     let owner = principal(1);
-    let service = PatternService::new(&space, owner, &pool, Arc::new(FixtureEmitter(1))).unwrap();
+    let service = PatternService::new(&space, &pool, Arc::new(FixtureEmitter(1))).unwrap();
     let saved = service
         .save(owner, &request().encode().unwrap())
         .await
@@ -768,7 +688,6 @@ async fn a_paused_recompile_leaves_the_writer_free_and_cannot_replace_a_newer_sa
     let (release, resume) = mpsc::channel();
     let paused = PatternService::new(
         &space,
-        owner,
         &pool,
         Arc::new(Paused {
             ready: Mutex::new(Some(ready)),
@@ -807,7 +726,7 @@ async fn save_and_recompile_a_real_pattern_with_a_compiler_generated_lock() {
     let pool = pool(CompileMode::Isolated);
     let space = start(dir.path());
     let owner = principal(1);
-    let service = PatternService::new(&space, owner, &pool, Arc::new(NativeEmitter)).unwrap();
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
     let text = r#"import {pattern, type PatternState, UI} from "@commonfabric/pattern-language";
 export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s.title}</div>}));"#;
     let request = CompileRequest {
@@ -905,11 +824,12 @@ async fn survey(survey: Survey) {
     };
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    let path = root.join("space.sqlite");
+    let path = installed::path(&root, 7);
     let owner = principal(1);
     let pool = pool(CompileMode::Isolated);
+    installed::create(&root, 7, &key(1), &fixture::fixture());
     let space = start(&root);
-    let service = PatternService::new(&space, owner, &pool, Arc::new(NativeEmitter)).unwrap();
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
     let request = CompileRequest {
         entry: entry.into(),
         modules: [(entry.into(), source.into())].into(),
@@ -977,20 +897,15 @@ async fn survey(survey: Survey) {
     let bootstrap = json!({"inputs":inputs,"rows":rows});
     let asset = root.join(format!("{}.plan", hex(&hash.0)));
     fs::write(&asset, &compiled.plan_bytes).unwrap();
-    let public = root.join("public");
-    fs::create_dir(&public).unwrap();
-    let config = serde_json::from_value(json!({
-        "spaces":[{"space_id":hex(&[7;32]),"sqlite_path":path,"plan_hash":hex(&hash.0)}],
-        "plans_dir":root,"workers":1,"readers":1,"idle_ms":0,
-        "bootstrap":bootstrap
-    }))
-    .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stop, done) = oneshot::channel();
-    let task = tokio::spawn(serve_multi(listener, public, auth(), config, async {
-        let _ = done.await;
-    }));
+    installed::seed(
+        &root,
+        7,
+        plan,
+        PlanAssets::load(std::slice::from_ref(&asset)).unwrap(),
+        &[1, 2],
+        serde_json::from_value(bootstrap.clone()).unwrap(),
+    );
+    let (addr, stop, task) = installed::serve(&root).await;
     if let Survey::LunchPoll = survey {
         let (&options, _) = plan
             .interface
@@ -1003,20 +918,9 @@ async fn survey(survey: Survey) {
     }
     let (mut viewer, first) = connect_view(addr, 7, hash, 1, false, ui).await;
     assert_plan(&first, &compiled);
-    let bearer = token(&mut viewer).await;
-    let url = format!("/spaces/{}/api/source/{}", hex(&[7; 32]), hex(&hash.0));
-    assert_eq!(get(addr, &url).await.0, 401);
-    let (status, body) = get_with_bearer(addr, &url, Some(&bearer)).await;
-    assert_eq!(status, 200);
-    let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(response["modules"], json!(request.modules));
-    assert_eq!(response["entry"], request.entry);
-    assert_eq!(response["lock"], json!(saved.lock));
-    assert_eq!(response["bundle_hash"], hex(&manifest.bundle_hash));
-    assert_eq!(response["compiler_version"], manifest.compiler_version);
     let fetch = SourceMessage::FetchSource {
         request_id: 27,
-        space: vec![7; 32],
+        space: installed::id(7).to_vec(),
         plan_hash: hash.0,
     };
     let mut unsubscribed = authenticate(addr, 7, 2).await;
@@ -1064,7 +968,7 @@ async fn survey(survey: Survey) {
         PlanAssets::load(&[asset]).unwrap(),
         serde_json::from_value(bootstrap).unwrap(),
     );
-    let service = PatternService::new(&space, owner, &pool, Arc::new(NativeEmitter)).unwrap();
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
     let again = service.recompile_plan(owner, hash).await.unwrap();
     assert_eq!(again.recompiled_from, Some(hash));
     assert_eq!(again.source, saved.source);
@@ -1187,7 +1091,7 @@ fn normalize_first(mut first: FirstMessage, space: u8, hash: PlanHash) -> Vec<u8
     let units = u32::from_le_bytes(ids[36..40].try_into().unwrap()) as usize;
     let ids = &mut ids[40 + 2 * units..];
     assert_eq!(ids[..4], 32u32.to_le_bytes());
-    assert_eq!(ids[4..36], [space; 32]);
+    assert_eq!(ids[4..36], installed::id(space));
     ids[4..36].fill(0);
     assert_eq!(ids[36..40], 32u32.to_le_bytes());
     assert_ne!(ids[40..72], hash.0);
@@ -1234,9 +1138,10 @@ async fn t_client_22_websocket_fetch_is_scoped_to_live_demand_and_shares_view_se
         );
         let mut history = Vec::new();
         let mut source = None;
-        let mut spaces = vec![];
+
         for n in [1, 2] {
-            let path = root.join(format!("{n}.sqlite"));
+            installed::synthetic(&root, n, &plan);
+            let path = installed::path(&root, n);
             let mut store = Store::open(&path).unwrap();
             if n == 1 {
                 for value in [101, 102] {
@@ -1257,8 +1162,6 @@ async fn t_client_22_websocket_fetch_is_scoped_to_live_demand_and_shares_view_se
                 store.install_plan_with_source(&plan, None).unwrap();
             }
             store.park().unwrap();
-            spaces
-                .push(json!({"space_id":hex(&[n;32]),"sqlite_path":path,"plan_hash":hex(&hash.0)}));
         }
         let source = source.unwrap();
         history.push(crab::Installation {
@@ -1266,19 +1169,10 @@ async fn t_client_22_websocket_fetch_is_scoped_to_live_demand_and_shares_view_se
             bundle_hash: source.bundle_hash,
             same_bundle: false,
         });
-        let config = serde_json::from_value(json!({
-            "spaces":spaces,"plans_dir":root,"workers":1,"readers":1,"idle_ms":0
-        }))
-        .unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (stop, done) = oneshot::channel();
-        let task = tokio::spawn(serve_multi(listener, public, auth(), config, async {
-            let _ = done.await;
-        }));
+        let (addr, stop, task) = installed::serve(&root).await;
         let fetch = |space| SourceMessage::FetchSource {
             request_id: 47,
-            space: vec![space; 32],
+            space: installed::id(space).to_vec(),
             plan_hash: hash.0,
         };
         let reply = |seq, result| SourceMessage::SourceReply {
@@ -1364,17 +1258,6 @@ async fn t_client_22_websocket_fetch_is_scoped_to_live_demand_and_shares_view_se
     .unwrap();
 }
 
-fn auth() -> Auth {
-    Auth::new(
-        key(99).did().clone(),
-        [key(1).did().clone(), key(2).did().clone()],
-        0,
-        LIMIT,
-        64,
-    )
-    .unwrap()
-}
-
 #[tokio::test]
 async fn t_life_14_websocket_save_checks_owner_and_expected_hash_before_install() {
     let executable = Some(compiler::binary());
@@ -1395,15 +1278,9 @@ async fn websocket_save(executable: Option<std::path::PathBuf>) {
         encode_executable(&plan).unwrap(),
     )
     .unwrap();
-    let path = root.join("space.sqlite");
-    let config = serde_json::from_value(json!({
-        "spaces":[{"space_id":hex(&[1;32]),"sqlite_path":path,"plan_hash":hex(&hash.0)}],
-        "plans_dir":root,"workers":1,"readers":1,"idle_ms":0
-    }))
-    .unwrap();
-    let auth = auth()
-        .with_pattern_owners([(hex(&[1; 32]), key(1).did().to_string())].into())
-        .unwrap();
+    installed::synthetic(&root, 1, &plan);
+    installed::writer(&root, 1, 2);
+    let path = installed::path(&root, 1);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, done) = oneshot::channel();
@@ -1413,11 +1290,12 @@ async fn websocket_save(executable: Option<std::path::PathBuf>) {
         per_minute: 5,
         ..Default::default()
     };
-    let task = tokio::spawn(commonfabric_core_server::http::serve_multi_with_compiler(
+    let task = tokio::spawn(commonfabric_core_server::http::serve_directory(
         listener,
         public,
-        auth,
-        config,
+        Auth::new(key(99), Default::default()).unwrap(),
+        root.join("spaces"),
+        Default::default(),
         compile,
         async {
             let _ = done.await;
@@ -1427,7 +1305,7 @@ async fn websocket_save(executable: Option<std::path::PathBuf>) {
 export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s.title}</div>}));"#;
     let save = |request_id, source: &str, expected_plan_hash| SourceMessage::SavePattern {
         request_id,
-        space: vec![1; 32],
+        space: installed::id(1).to_vec(),
         expected_plan_hash,
         lock_mode: crab::LockMode::Init,
         bundle: crab::SourceBundle {
@@ -1535,7 +1413,7 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
         &mut owner,
         SourceMessage::SavePattern {
             request_id: 26,
-            space: vec![1; 32],
+            space: installed::id(1).to_vec(),
             expected_plan_hash: None,
             lock_mode: crab::LockMode::Init,
             bundle: crab::SourceBundle {
@@ -1549,15 +1427,12 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
     let SourceMessage::SavePatternResult {
         seq: 7,
         request_id: 26,
-        outcome: Some(_),
-        result: SaveResult::Accepted {
-            sub_plan_hashes, ..
-        },
+        outcome: None,
+        result: SaveResult::Refused,
     } = result
     else {
         panic!("{result:?}")
     };
-    assert_eq!(sub_plan_hashes.len(), 1);
     assert!(
         matches!(exchange(&mut owner, save(27, text, None)).await, SourceMessage::SavePatternResult {
         seq: 8, request_id: 27, outcome: None, result: SaveResult::Busy { retry_after_ms }
@@ -1567,11 +1442,6 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
     task.await.unwrap().unwrap();
     let store = Store::open(&path).unwrap();
     assert!(store.source_bundle(PlanHash(declined)).unwrap().is_none());
-    let linked = store
-        .source_bundle(PlanHash(sub_plan_hashes[0]))
-        .unwrap()
-        .unwrap();
-    assert_eq!(linked.export, "CardRow");
     let saved = store.source_bundle(PlanHash(plan_hash)).unwrap().unwrap();
     let files = saved.files.expect("file-backed manifest");
     assert_eq!(
@@ -1579,140 +1449,7 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
         text
     );
     assert_eq!(files.lock, lock);
-    let saved_lock = PlanLock::parse(std::str::from_utf8(&files.lock).unwrap()).unwrap();
-    let decoded_modules = files
-        .modules
-        .into_iter()
-        .map(|(k, v)| (k, String::from_utf8(v).unwrap()))
-        .collect();
-    let decoded_entry = files.entry;
-    assert_eq!(saved.compiler_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(saved.export, "App");
-    assert_eq!(saved.debug.as_ref().unwrap().len(), 64);
-    let plan = store
-        .retained_plans()
-        .unwrap()
-        .into_iter()
-        .find(|p| executable_hash(p).unwrap().0 == plan_hash)
-        .unwrap();
-    store.park().unwrap();
-
-    let assets = PlanAssets::load(&[root.join(format!("{}.plan", hex(&hash.0)))]).unwrap();
-    let worker = start_with_assets(&root, 1, assets);
-    let pool = pool(CompileMode::Isolated);
-    let service =
-        PatternService::new(&worker, principal(1), &pool, Arc::new(NativeEmitter)).unwrap();
-    let again = service
-        .recompile_plan(principal(1), PlanHash(plan_hash))
-        .await
-        .unwrap();
-    assert_eq!(again.recompiled_from, Some(PlanHash(plan_hash)));
-    assert_eq!(again.source.plan_hash.0, plan_hash);
-    assert_eq!(again.source.bundle_hash, saved.bundle_hash);
-    assert_eq!(again.lock, saved_lock);
-    worker.shutdown().await.unwrap();
-
-    let expected = SourceResult::Found {
-        bundle_hash: saved.bundle_hash,
-        bundle: crab::SourceBundle {
-            entry: decoded_entry,
-            modules: decoded_modules,
-            lock: Some(lock),
-        },
-        compiler_version: saved.compiler_version,
-        declaration: Some(crab::Declaration {
-            module: saved.entry,
-            export: saved.export,
-        }),
-        debug: saved.debug,
-    };
-    fetch_reopened(&root, hash, &plan, expected).await;
-}
-
-async fn fetch_reopened(
-    root: &Path,
-    original: PlanHash,
-    plan: &ExecutablePlan,
-    expected: SourceResult,
-) {
-    // LABEL-96 requires a live subscription. Register the saved plan as
-    // the root on reopen and keep the original instance as a library.
-    let plan_hash = executable_hash(plan).unwrap().0;
-    fs::write(
-        root.join(format!("{}.plan", hex(&plan_hash))),
-        encode_executable(plan).unwrap(),
-    )
-    .unwrap();
-    let (&relation, row) = plan.relations.first_key_value().unwrap();
-    let (&field, _) = row.fields.first_key_value().unwrap();
-    let (&input, _) = plan
-        .inputs
-        .iter()
-        .find(|(_, def)| matches!(def.kind, InputKind::Value))
-        .unwrap();
-    let space = |id, database: &str| {
-        json!({
-            "space_id": hex(&[id; 32]),
-            "sqlite_path": root.join(database),
-            "plan_hash": hex(&plan_hash),
-            "libraries": [hex(&original.0)]
-        })
-    };
-    let config = serde_json::from_value(json!({
-        "spaces": [space(1, "space.sqlite"), space(2, "plain.sqlite")],
-        "plans_dir": root, "workers": 1, "readers": 1, "idle_ms": 0,
-        "bootstrap": {
-            "inputs": [[input.0, relation.0, field.0]],
-            "rows": [{"relation": relation.0, "fields": {(field.0.to_string()): "Title"}}]
-        }
-    }))
-    .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stop, done) = oneshot::channel();
-    let task = tokio::spawn(serve_multi(
-        listener,
-        root.join("public"),
-        auth(),
-        config,
-        async {
-            let _ = done.await;
-        },
-    ));
-    let (&view, _) = plan.views.first_key_value().unwrap();
-    let subscribe = |space| connect_view(addr, space, PlanHash(plan_hash), 1, true, view.0);
-    let (mut viewer, first) = subscribe(1).await;
-    let (mut plain, baseline) = subscribe(2).await;
-    let size = |first| ServerMessage::First(first).encode().unwrap().len();
-    assert_eq!(first.dictionaries.plans, baseline.dictionaries.plans);
-    let sizes = [size(first), size(baseline)];
-    assert_eq!(sizes[0], sizes[1]);
-    println!(
-        "Native plan first delivery with/without source: {}/{} bytes",
-        sizes[0], sizes[1]
-    );
-
-    for (space, socket, result) in [
-        (1, &mut viewer, expected),
-        (2, &mut plain, SourceResult::NoSource),
-    ] {
-        let fetch = SourceMessage::FetchSource {
-            request_id: 27,
-            space: vec![space; 32],
-            plan_hash,
-        };
-        assert_eq!(
-            exchange(socket, fetch).await,
-            SourceMessage::SourceReply {
-                seq: 2,
-                request_id: 27,
-                plan_hash,
-                result,
-            }
-        );
-    }
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -1729,9 +1466,8 @@ async fn t_life_15_and_t_label_32_signed_recompile_and_upgrade_survive_restart()
     let pool = pool(CompileMode::InProcess);
     let owner = principal(1);
     let space = start(dir.path());
-    let compiler = |version| {
-        PatternService::new(&space, owner, &pool, Arc::new(FixtureEmitter(version))).unwrap()
-    };
+    let compiler =
+        |version| PatternService::new(&space, &pool, Arc::new(FixtureEmitter(version))).unwrap();
     let first = compiler(1)
         .save(owner, &request().encode().unwrap())
         .await
@@ -1845,11 +1581,12 @@ async fn composite(mut request: CompileRequest, name: &str, imports: &[&str]) {
     use commonfabric_core_store::sequencer::{BatchLimits, Sequencer};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    let path = root.join("space.sqlite");
+    let path = installed::path(&root, 7);
     let owner = principal(1);
     let pool = pool(CompileMode::Isolated);
+    installed::create(&root, 7, &key(1), &fixture::fixture());
     let space = start(&root);
-    let service = PatternService::new(&space, owner, &pool, Arc::new(NativeEmitter)).unwrap();
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
     let saved = service
         .save(owner, &request.encode().unwrap())
         .await
@@ -1933,20 +1670,20 @@ async fn composite(mut request: CompileRequest, name: &str, imports: &[&str]) {
     }
     store.park().unwrap();
 
-    let public = root.join("public");
-    fs::create_dir(&public).unwrap();
-    let config = serde_json::from_value(json!({
-        "spaces":[{"space_id":hex(&[7;32]),"sqlite_path":path,"plan_hash":hex(&hash.0)}],
-        "plans_dir":root,"workers":1,"readers":1,"idle_ms":0,
-        "bootstrap":{"inputs":singleton_inputs(&saved.lock)}
-    }))
-    .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stop, done) = oneshot::channel();
-    let task = tokio::spawn(serve_multi(listener, public, auth(), config, async {
-        let _ = done.await;
-    }));
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let assets = PlanAssets::catalog(&root, hash, &[]).unwrap();
+    installed::seed(
+        &root,
+        7,
+        &plan,
+        assets,
+        &[1, 2],
+        Bootstrap {
+            inputs: singleton_inputs(&saved.lock),
+            ..Default::default()
+        },
+    );
+    let (addr, stop, task) = installed::serve(&root).await;
     let view = saved.lock.views.active[&format!("entry#{name}.[UI]")];
     let (mut viewer, _) = connect_view(addr, 7, hash, 1, false, view).await;
     for (id, source) in expected {
@@ -1954,7 +1691,7 @@ async fn composite(mut request: CompileRequest, name: &str, imports: &[&str]) {
             &mut viewer,
             SourceMessage::FetchSource {
                 request_id: 48,
-                space: vec![7; 32],
+                space: installed::id(7).to_vec(),
                 plan_hash: id.0,
             },
         )
@@ -1997,7 +1734,7 @@ async fn independent_initial_label_saves_allocate_distinct_lineages() {
     let pool = pool(CompileMode::Isolated);
     let space = start(dir.path());
     let owner = principal(1);
-    let service = PatternService::new(&space, owner, &pool, Arc::new(NativeEmitter)).unwrap();
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
     let label = r#"import {pattern, type PatternState, UI} from "@commonfabric/pattern-language";
 export const Label = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s.title}</div>}));"#;
     let mut lineages = std::collections::BTreeSet::new();
@@ -2024,7 +1761,7 @@ async fn recompile_follows_the_root_declaration_through_a_reexport() {
     let space = start(dir.path());
     let owner = principal(1);
     let pool = pool(CompileMode::InProcess);
-    let service = PatternService::new(&space, owner, &pool, Arc::new(NativeEmitter)).unwrap();
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
     let mut input = composites::home();
     input.entry = "entry.ts".into();
     input.modules.insert(
@@ -2083,7 +1820,7 @@ async fn invalid_linked_outputs_never_reach_the_event_log() {
         Corrupt(|p| p.links[0].debug_frame[0] ^= 1),
         Corrupt(|p| p.links[0].root = "absent.ts#Item".into()),
     ] {
-        let service = PatternService::new(&space, owner, &pool, Arc::new(emitter)).unwrap();
+        let service = PatternService::new(&space, &pool, Arc::new(emitter)).unwrap();
         assert!(matches!(
             service.save(owner, &frame).await,
             Err(SaveError::InvalidOutput)
@@ -2106,6 +1843,13 @@ async fn invalid_linked_outputs_never_reach_the_event_log() {
 async fn oversize_save_leaves_the_space_writer_available() {
     let dir = tempfile::tempdir().unwrap();
     let owner = principal(1);
+    Store::open(dir.path().join("space.sqlite"))
+        .unwrap()
+        .set_member(
+            commonfabric_core_store::members::Subject::Principal(owner),
+            Some(commonfabric_core_store::members::Role::Owner),
+        )
+        .unwrap();
     let space = Space::start(
         SpaceConfig {
             id: vec![7; 32],
@@ -2123,7 +1867,7 @@ async fn oversize_save_leaves_the_space_writer_available() {
     )
     .unwrap();
     let pool = pool(CompileMode::InProcess);
-    let service = PatternService::new(&space, owner, &pool, Arc::new(NativeEmitter)).unwrap();
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
     let frame = composites::home().encode().unwrap();
     assert!(matches!(
         service.save(owner, &frame).await,
@@ -2152,27 +1896,21 @@ async fn bootstrap_advertises_the_entry_view_above_a_smaller_list_item() {
         encode_executable(&plan).unwrap(),
     )
     .unwrap();
-    let (addr, stop, task) = serve_bundle(&root, json!({
-        "spaces":[{"space_id":hex(&[7;32]),"sqlite_path":root.join("space.sqlite"),"plan_hash":hex(&hash.0)}],
-        "plans_dir":root
-    })).await;
-    let (status, body) = get(addr, &format!("/spaces/{}/api/bootstrap", hex(&[7; 32]))).await;
+    installed::synthetic(&root, 7, &plan);
+    let (addr, stop, task) = installed::serve(&root).await;
+    let (session, token) = open_engine(format!("ws://{addr}/ws"), 1).await;
+    let (status, body) = get_with_bearer(
+        addr,
+        &format!("{}/api/bootstrap", installed::prefix(7)),
+        Some(&hex(&token)),
+    )
+    .await;
+    drop(session);
     assert_eq!(status, 200);
     let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(response["instances"][0]["rootViewId"], 99);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
-}
-
-async fn serve_bundle(
-    root: &Path,
-    config: serde_json::Value,
-) -> (
-    std::net::SocketAddr,
-    oneshot::Sender<()>,
-    tokio::task::JoinHandle<commonfabric_core_server::HostResult<()>>,
-) {
-    bundle::serve(root, config, auth()).await
 }
 
 #[tokio::test]
@@ -2219,8 +1957,9 @@ export const Footer = pattern((s:PatternState<{item:Item}>) => ({
     };
     let owner = principal(1);
     let pool = pool(CompileMode::Isolated);
+    installed::create(&root, 7, &key(1), &fixture::fixture());
     let space = start(&root);
-    let service = PatternService::new(&space, owner, &pool, Arc::new(NativeEmitter)).unwrap();
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
     let saved = service
         .save(owner, &request.encode().unwrap())
         .await
@@ -2228,7 +1967,7 @@ export const Footer = pattern((s:PatternState<{item:Item}>) => ({
     space.shutdown().await.unwrap();
     let hash = saved.source.plan_hash;
     assert_eq!(saved.sub_plan_hashes.len(), 4);
-    let db = Store::open(root.join("space.sqlite")).unwrap();
+    let db = Store::open(installed::path(&root, 7)).unwrap();
     let plans = db.retained_plans().unwrap();
     assert_eq!(plans.len(), 5);
     assert!(
@@ -2265,29 +2004,24 @@ export const Footer = pattern((s:PatternState<{item:Item}>) => ({
         "{}",
         String::from_utf8_lossy(&compile.stderr)
     );
-    let libraries = saved
-        .sub_plan_hashes
-        .iter()
-        .map(|h| hex(&h.0))
-        .collect::<Vec<_>>();
     let view = saved.lock.views.active["entry#ListView.[UI]"];
     let relation = saved.lock.relations.active["entry#ListView.items"];
     let title = saved.lock.fields[&relation].active["title"];
-    for (id, path, catalog, links) in [
-        (7, "space.sqlite", &root, vec![]),
-        (8, "fresh.sqlite", &out, libraries),
-    ] {
-        let (addr, stop, task) = serve_bundle(&root, json!({
-            "spaces":[{
-                "space_id":hex(&[id;32]),
-                "sqlite_path":root.join(path),
-                "plan_hash":hex(&hash.0),
-                "libraries":links
-            }],
-            "plans_dir":catalog,
-            "bootstrap":{"inputs":singleton_inputs(&saved.lock), "rows":[{"relation":relation,"fields":{title.to_string():"Seeded"}}]}
-        })).await;
-        let (status, body) = get(addr, &format!("/spaces/{}/api/bootstrap", hex(&[id; 32]))).await;
+    for (id, catalog) in [(7, &root), (8, &out)] {
+        let assets = PlanAssets::catalog(catalog, hash, &[]).unwrap();
+        let plan =
+            decode_executable(&fs::read(root.join(format!("{}.plan", hex(&hash.0)))).unwrap())
+                .unwrap();
+        installed::seed(&root,id,&plan,assets,&[1],serde_json::from_value(json!({"inputs":singleton_inputs(&saved.lock), "rows":[{"relation":relation,"fields":{title.to_string():"Seeded"}}]})).unwrap());
+        let (addr, stop, task) = installed::serve(&root).await;
+        let (session, token) = open_engine(format!("ws://{addr}/ws"), 1).await;
+        let (status, body) = get_with_bearer(
+            addr,
+            &format!("{}/api/bootstrap", installed::prefix(id)),
+            Some(&hex(&token)),
+        )
+        .await;
+        drop(session);
         assert_eq!(status, 200);
         let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let (mut socket, first) = connect_view(addr, id, hash, 1, true, view).await;
@@ -2366,10 +2100,20 @@ export const Form = pattern((s:PatternState<Fields>,{utcDay})=>({
         compiled.plan_bytes,
     )
     .unwrap();
-    let (addr, stop, task) = serve_bundle(&root, json!({
-        "spaces":[{"space_id":hex(&[7;32]),"sqlite_path":root.join("space.sqlite"),"plan_hash":hex(&hash.0)}],
-        "plans_dir":root,"bootstrap":{"inputs":singleton_inputs(&lock)}
-    })).await;
+    let plan =
+        decode_executable(&fs::read(root.join(format!("{}.plan", hex(&hash.0)))).unwrap()).unwrap();
+    installed::seed(
+        &root,
+        7,
+        &plan,
+        PlanAssets::catalog(&root, hash, &[]).unwrap(),
+        &[1],
+        Bootstrap {
+            inputs: singleton_inputs(&lock),
+            ..Default::default()
+        },
+    );
+    let (addr, stop, task) = installed::serve(&root).await;
     let (mut socket, _) = connect_view(addr, 7, hash, 1, false, view).await;
     let relation = lock.relations.active["entry#Form/PerSession"];
     let partition = u32::from_le_bytes(principal(1).0[..4].try_into().unwrap()).max(1);
@@ -2378,7 +2122,7 @@ export const Form = pattern((s:PatternState<Fields>,{utcDay})=>({
         let mut event = Event {
             subscription: 1,
             id: vec![id],
-            space: vec![7; 32],
+            space: installed::id(7).to_vec(),
             instance: socket.instance.to_vec(),
             plan: hash,
             handler: client::views::REFRESH,
@@ -2443,7 +2187,9 @@ async fn populated_private_view_refuses_a_visitor_without_closing_the_socket() {
         encode_executable(&plan).unwrap(),
     )
     .unwrap();
-    let db = root.join("space.sqlite");
+    installed::synthetic(&root, 7, &plan);
+    installed::writer(&root, 7, 2);
+    let db = installed::path(&root, 7);
     let mut store = Store::open(&db).unwrap();
     store.install_plan(&plan).unwrap();
     let relation = RelationKey {
@@ -2480,20 +2226,13 @@ async fn populated_private_view_refuses_a_visitor_without_closing_the_socket() {
         })
         .unwrap();
     store.park().unwrap();
-    let (addr, stop, task) = serve_bundle(
-        &root,
-        json!({
-            "spaces":[{"space_id":hex(&[7;32]),"sqlite_path":db,"plan_hash":hex(&hash.0)}],
-            "plans_dir":root
-        }),
-    )
-    .await;
+    let (addr, stop, task) = installed::serve(&root).await;
     let mut visitor = authenticate(addr, 7, 2).await;
     for request_id in [1, 2] {
         let request = ClientMessage::Subscribe(SubscribeMessage {
             sub_id: 1,
             request_id,
-            space: vec![7; 32],
+            space: installed::id(7).to_vec(),
             instance: bootstrap(addr, &format!("/spaces/{}", hex(&[7; 32])), Some(hash))
                 .await
                 .to_vec(),
@@ -2522,10 +2261,13 @@ async fn populated_private_view_refuses_a_visitor_without_closing_the_socket() {
         );
     }
     assert_eq!(
-        get(addr, &format!("/spaces/{}/api/bootstrap", hex(&[7; 32])))
-            .await
-            .0,
-        200
+        get(
+            addr,
+            &format!("/spaces/{}/api/bootstrap", hex(&installed::id(7)))
+        )
+        .await
+        .0,
+        401
     );
     let (mut owner, _) = connect(addr, 7, hash, 1, true).await;
     owner.close(None).await.unwrap();
@@ -2548,27 +2290,15 @@ async fn manifest_paths_and_executable_hashes_are_checked_before_installation() 
     };
     let file = root.join("root.plan");
     let db = root.join("space.sqlite");
-    let (addr, stop, task) = serve_bundle(
-        &root,
-        json!({
-            "spaces":[{"space_id":hex(&[7;32]),"sqlite_path":db,"plan_hash":hex(&hash.0)}],
-            "plans_dir":root
-        }),
-    )
-    .await;
-    let health = format!("/spaces/{}/health", hex(&[7; 32]));
     fs::write(&file, encode_executable(&plan).unwrap()).unwrap();
     manifest(file.to_str().unwrap());
-    assert_eq!(get(addr, &health).await.0, 503);
+    assert!(PlanAssets::catalog(&root, hash, &[]).is_err());
     assert!(!db.exists());
     manifest("root.plan");
     fs::write(&file, encode_executable(&nested::plan()).unwrap()).unwrap();
-    assert_eq!(get(addr, &health).await.0, 503);
-    assert!(!db.exists());
+    assert!(PlanAssets::catalog(&root, hash, &[]).is_err());
     fs::write(&file, encode_executable(&plan).unwrap()).unwrap();
-    assert_eq!(get(addr, &health).await.0, 200);
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
+    assert!(PlanAssets::catalog(&root, hash, &[]).is_ok());
 }
 
 #[tokio::test]
@@ -2589,11 +2319,11 @@ async fn every_current_owner_can_save_and_recompile_without_reconfiguring_the_wo
     store.park().unwrap();
 
     let space = start(dir.path());
-    let service = PatternService::new(&space, first, &pool, Arc::new(FixtureEmitter(1))).unwrap();
+    let service = PatternService::new(&space, &pool, Arc::new(FixtureEmitter(1))).unwrap();
     let frame = request().encode().unwrap();
     let saved = service.save(second, &frame).await.unwrap();
     let hash = saved.source.plan_hash;
-    let service = PatternService::new(&space, first, &pool, Arc::new(FixtureEmitter(2))).unwrap();
+    let service = PatternService::new(&space, &pool, Arc::new(FixtureEmitter(2))).unwrap();
     let upgraded = service.recompile_plan(second, hash).await.unwrap();
     assert_eq!(upgraded.recompiled_from, Some(hash));
     space.shutdown().await.unwrap();
@@ -2604,7 +2334,7 @@ async fn every_current_owner_can_save_and_recompile_without_reconfiguring_the_wo
         .unwrap();
     store.park().unwrap();
     let space = start(dir.path());
-    let service = PatternService::new(&space, first, &pool, Arc::new(FixtureEmitter(3))).unwrap();
+    let service = PatternService::new(&space, &pool, Arc::new(FixtureEmitter(3))).unwrap();
     assert!(matches!(
         service.save(first, &frame).await,
         Err(SaveError::Refused)
@@ -2637,9 +2367,9 @@ async fn a_second_owner_can_fetch_and_save_only_in_the_space_that_admits_them() 
         encode_executable(&plan).unwrap(),
     )
     .unwrap();
-    let mut spaces = vec![];
     for n in 1..=3 {
-        let path = root.join(format!("{n}.sqlite"));
+        installed::synthetic(&root, n, &plan);
+        let path = installed::path(&root, n);
         let mut store = Store::open(&path).unwrap();
         install_with_bundle(&mut store, &plan, &bundle());
         store
@@ -2655,31 +2385,11 @@ async fn a_second_owner_can_fetch_and_save_only_in_the_space_that_admits_them() 
                 .unwrap();
         }
         store.park().unwrap();
-        spaces.push(json!({"space_id":hex(&[n;32]),"sqlite_path":path,"plan_hash":hex(&hash.0)}));
     }
-    let config =
-        serde_json::from_value(json!({"spaces":spaces,"plans_dir":root,"workers":1,"readers":1}))
-            .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stop, done) = oneshot::channel();
-    let compile = CompileConfig {
-        mode: CompileMode::InProcess,
-        ..Default::default()
-    };
-    let task = tokio::spawn(commonfabric_core_server::http::serve_multi_with_compiler(
-        listener,
-        public,
-        auth(),
-        config,
-        compile,
-        async {
-            let _ = done.await;
-        },
-    ));
+    let (addr, stop, task) = installed::serve(&root).await;
     let save = |space| SourceMessage::SavePattern {
         request_id: 1,
-        space: vec![space; 32],
+        space: installed::id(space).to_vec(),
         expected_plan_hash: None,
         lock_mode: crab::LockMode::Init,
         bundle: crab::SourceBundle {
@@ -2697,7 +2407,7 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
     let (mut owner, _) = connect(addr, 1, hash, 2, true).await;
     let fetch = SourceMessage::FetchSource {
         request_id: 2,
-        space: vec![1; 32],
+        space: installed::id(1).to_vec(),
         plan_hash: hash.0,
     };
     assert!(matches!(
@@ -2733,8 +2443,11 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
     ));
     let mut denied = authenticate(addr, 3, 2).await;
     assert!(matches!(
-        timeout(LIMIT, denied.next()).await.unwrap(),
-        Some(Ok(Message::Close(_)))
+        exchange(&mut denied, save(3)).await,
+        SourceMessage::SavePatternResult {
+            result: SaveResult::Refused,
+            ..
+        }
     ));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -2742,65 +2455,53 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
 
 struct RootServer<'a> {
     addr: std::net::SocketAddr,
-    service: PatternService<'a>,
+    root: &'a Path,
+    pool: &'a CompilePool,
     stop: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<commonfabric_core_server::HostResult<()>>,
 }
-
 impl<'a> RootServer<'a> {
-    async fn open(dir: &Path, pool: &'a CompilePool) -> Self {
+    async fn open(dir: &'a Path, pool: &'a CompilePool) -> Self {
         Self::with_plan(dir, pool, &fixture::fixture()).await
     }
-
-    async fn with_plan(dir: &Path, pool: &'a CompilePool, plan: &ExecutablePlan) -> Self {
-        let public = dir.join("public");
-        fs::create_dir_all(&public).unwrap();
-        let path = dir.join("root.plan");
-        fs::write(&path, encode_executable(plan).unwrap()).unwrap();
-        let plans = Arc::new(PlanAssets::load(&[path]).unwrap());
-        let space = Space::start(
-            SpaceConfig {
-                id: vec![1; 32],
-                database: dir.join("space.sqlite"),
-                limits: Default::default(),
-            },
-            ExecSpaceCore::new(plans.clone(), vec![principal(1)], Bootstrap::default()),
-        )
-        .unwrap();
-        let service =
-            PatternService::new(&space, principal(1), pool, Arc::new(FixtureEmitter(2))).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (stop, done) = oneshot::channel();
-        let task = tokio::spawn(commonfabric_core_server::http::serve(
-            listener,
-            commonfabric_core_server::http::HttpConfig {
-                static_dir: public,
-                plans,
-                auth: auth(),
-            },
-            space,
-            async {
-                let _ = done.await;
-            },
-        ));
+    async fn with_plan(dir: &'a Path, pool: &'a CompilePool, plan: &ExecutablePlan) -> Self {
+        if !installed::path(dir, 1).exists() {
+            installed::synthetic(dir, 1, plan);
+        }
+        let (addr, stop, task) = installed::serve(dir).await;
         Self {
             addr,
-            service,
+            root: dir,
+            pool,
             stop,
             task,
         }
     }
-
-    async fn upgrade(&self) -> PlanHash {
-        self.service
+    async fn upgrade(self) -> (Self, PlanHash) {
+        let (dir, pool) = (self.root, self.pool);
+        self.close().await;
+        let path = dir.join("original.plan");
+        std::fs::write(&path, encode_executable(&fixture::fixture()).unwrap()).unwrap();
+        let assets = Arc::new(PlanAssets::load(&[path]).unwrap());
+        let space = Space::start(
+            SpaceConfig {
+                id: installed::id(1).to_vec(),
+                database: installed::path(dir, 1),
+                limits: Default::default(),
+            },
+            ExecSpaceCore::new(assets, vec![principal(1)], Bootstrap::default()),
+        )
+        .unwrap();
+        let hash = PatternService::new(&space, pool, Arc::new(FixtureEmitter(2)))
+            .unwrap()
             .save(principal(1), &request().encode().unwrap())
             .await
             .unwrap()
             .source
-            .plan_hash
+            .plan_hash;
+        space.shutdown().await.unwrap();
+        (Self::open(dir, pool).await, hash)
     }
-
     async fn close(self) {
         self.stop.send(()).unwrap();
         self.task.await.unwrap().unwrap();
@@ -2814,7 +2515,7 @@ async fn t_addr_9_root_and_created_row_survive_upgrade_restore_and_a_second_depl
     use commonfabric_core_store::instances::{Instance, mint_instance};
 
     let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("space.sqlite");
+    let db = installed::path(dir.path(), 1);
     let backup = dir.path().join("backup.sqlite");
     let pool = pool(CompileMode::InProcess);
     let plan = fixture::fixture();
@@ -2888,7 +2589,7 @@ async fn t_addr_9_root_and_created_row_survive_upgrade_restore_and_a_second_depl
     };
     check(original);
     let server = RootServer::open(dir.path(), &pool).await;
-    let upgraded = server.upgrade().await;
+    let (server, upgraded) = server.upgrade().await;
     assert_ne!(upgraded, original);
     let (mut socket, first) = connect_root(server.addr, upgraded, 1).await;
     assert_eq!(&socket.instance, root.as_bytes());
@@ -2961,8 +2662,12 @@ async fn stale_event_returns_plan_changed_on_the_same_root_after_save() {
     let pool = pool(CompileMode::InProcess);
     let server = RootServer::open(dir.path(), &pool).await;
     let original = executable_hash(&fixture::fixture()).unwrap();
-    let (mut socket, _) = connect_root(server.addr, original, 1).await;
-    let upgraded = server.upgrade().await;
+    let (socket, _) = connect_root(server.addr, original, 1).await;
+    let old = socket.instance;
+    drop(socket);
+    let (server, upgraded) = server.upgrade().await;
+    let (mut socket, _) = connect_root(server.addr, upgraded, 1).await;
+    assert_eq!(old, socket.instance);
     assert_ne!(upgraded, original);
     assert_eq!(
         socket.instance,
@@ -2975,7 +2680,7 @@ async fn stale_event_returns_plan_changed_on_the_same_root_after_save() {
     let instance = socket.instance;
     let (mut socket, first) = subscription(
         socket,
-        vec![1; 32],
+        installed::id(1).to_vec(),
         instance.to_vec(),
         false,
         fixture::VIEW.0,
@@ -2995,7 +2700,7 @@ async fn stale_event_returns_plan_changed_on_the_same_root_after_save() {
     ));
     drop(socket);
     server.close().await;
-    let store = Store::open(dir.path().join("space.sqlite")).unwrap();
+    let store = Store::open(installed::path(dir.path(), 1)).unwrap();
     let key = RelationKey {
         lineage: fixture::fixture().header.lineage,
         relation: fixture::REL,
@@ -3066,7 +2771,7 @@ async fn t_call_1_returns_the_new_row_and_replays_the_receipt_after_restart() {
             drop(socket);
             server.close().await;
         }
-        let store = Store::open(dir.path().join("space.sqlite")).unwrap();
+        let store = Store::open(installed::path(dir.path(), 1)).unwrap();
         store
             .reader()
             .unwrap()

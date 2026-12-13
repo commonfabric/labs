@@ -3,6 +3,7 @@
 import { assert, assertEquals } from "@std/assert";
 
 import { formatAddress, parseAddressLenient } from "../src/address/mod.ts";
+import { instantiate, receive } from "../integration/directory.ts";
 import { RowDriver } from "../src/driver/mod.ts";
 import {
   authenticateSocket,
@@ -170,21 +171,7 @@ export function target(origin: string, space: string, instance: string) {
   });
 }
 
-/** Waits for one binary response or an explicit disconnect. */
-export function receive(socket: WebSocket) {
-  const next = Promise.withResolvers<Bytes>();
-  const stop = new AbortController();
-  socket.addEventListener("message", ({ data }) => {
-    if (data instanceof ArrayBuffer) next.resolve(new Uint8Array(data));
-    else next.reject(new Error("Expected binary row message"));
-  }, { signal: stop.signal });
-  socket.addEventListener(
-    "close",
-    () => next.reject(new Error("Closed before response")),
-    { signal: stop.signal },
-  );
-  return next.promise.finally(() => stop.abort());
-}
+export { receive };
 
 /** Pins discovery and owns the socket through the final close notification. */
 async function wire<T>(
@@ -616,12 +603,54 @@ export async function withCreatedSpace(
     generation: bigint,
   ) => Promise<void>,
 ) {
+  // Compile once to obtain the lineage for the signed genesis. The new
+  // space checks the same lock before the owner designates its first root.
+  const entry = "main.tsx";
+  const modules = new Map([[
+    entry,
+    new TextEncoder().encode(
+      `import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={items:Default<{title:string}[],[]>};
+const append=handler<{title:string},State>(({title},s)=>{s.items.push({title});});
+export const List=pattern((s:PatternState<State>)=>({add:append(s),items:s.items.map(i=>i.title)}));`,
+    ),
+  ]]);
+  const save = async (driver: RowDriver, lock?: Bytes) => {
+    const { result } = await driver.save(
+      { entry, modules, lock },
+      lock ? "check" : "init",
+      undefined,
+      {
+        condition: { kind: "first" },
+        clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+      },
+    );
+    assert(
+      result.kind === "accepted" && result.outcome.kind === "committed",
+      result.kind,
+    );
+    return result.lock;
+  };
+  let lock: Bytes | undefined;
+  if (rooted) {
+    const driver = await RowDriver.connectDirectory(
+      d.origin,
+      d.key,
+      d.identity,
+      d.space,
+    );
+    try {
+      lock = await save(driver);
+    } finally {
+      await driver.close();
+    }
+  }
   const signer = new SigningKey();
   const space = parseDid(signer.did)!.toHex();
   const genesis = {
     space,
     firstOwner: parseDid(d.key.did)!.toHex(),
-    root: rooted ? "01".repeat(32) : undefined,
+    root: lock ? JSON.parse(new TextDecoder().decode(lock)).lineage : undefined,
     createdAtMs: BigInt(Date.now()),
   };
   await wire(
@@ -639,6 +668,20 @@ export async function withCreatedSpace(
       assert(reply.kind === "created" && reply.result.kind === "created");
       assertEquals(reply.result.space, space);
       const instance = reply.result.spaceInstance;
+      if (lock) {
+        const driver = await RowDriver.connectDirectory(
+          origin,
+          d.key,
+          d.identity,
+          space,
+        );
+        try {
+          await save(driver, lock);
+          await instantiate(driver, genesis.root);
+        } finally {
+          await driver.close();
+        }
+      }
       await run(owner, space, instance, signer.did, reply.result.generation);
     },
     true,
@@ -713,7 +756,7 @@ async function createSpace(d: Deployment, origin: string, rooted: boolean) {
         );
         const { entity, target } = resolved.result;
         assert(entity !== instance && target.kind === "instance");
-        assertEquals(target.lineage, "01".repeat(32));
+        assertEquals(target.lineage.length, 64);
         owner.send(
           encodeDescription({
             kind: "describe",

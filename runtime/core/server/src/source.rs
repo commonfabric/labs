@@ -31,7 +31,6 @@ use crate::{
     compile::{CompileError, CompilePool},
     exec_core::PatternSpace,
     queue::{Queue, Space, SpaceCore},
-    session::Session,
 };
 
 /// Supplies the complete compilation for independent graph verification.
@@ -97,7 +96,6 @@ impl<'a> PatternService<'a> {
     /// Uses the worker's own space ID for the LIFE-59 decision.
     pub fn new(
         worker: &Space,
-        owner: PrincipalId,
         pool: &'a CompilePool,
         emitter: Arc<dyn PlanEmitter>,
     ) -> crate::HostResult<Self> {
@@ -106,7 +104,7 @@ impl<'a> PatternService<'a> {
             worker.queue.clone(),
             PatternSpace {
                 id,
-                roles: SpaceRoles::default().with_owner(owner),
+                roles: SpaceRoles::default(),
             },
             pool,
             emitter,
@@ -238,17 +236,7 @@ pub(crate) async fn membership(
 }
 
 pub(crate) enum PatternCommand {
-    Instances {
-        assets: Arc<crate::http::PlanAssets>,
-        reply: oneshot::Sender<crate::HostResult<Vec<serde_json::Value>>>,
-    },
     Membership(oneshot::Sender<Members>),
-    Receipts(oneshot::Sender<crate::HostResult<(u64, crate::exec_core::ReceiptHandle)>>),
-    Fetch {
-        session: Arc<Session>,
-        hash: PlanHash,
-        reply: Reply<wire::Fetched>,
-    },
     Recompile {
         actor: PrincipalId,
         space: PatternSpace,
@@ -274,29 +262,8 @@ impl PatternCommand {
     ) -> crate::HostResult<()> {
         let store = sequencer.store();
         match self {
-            Self::Instances { assets, reply } => {
-                let _ = reply.send(assets.bootstrap(store));
-            }
-            Self::Receipts(reply) => {
-                let _ = reply.send(crate::exec_core::Receipts::attach(store, core));
-            }
             Self::Membership(reply) => {
                 let _ = reply.send(store.members().clone());
-            }
-            Self::Fetch {
-                session,
-                hash,
-                reply,
-            } => {
-                let result = if !session.closed.is_cancelled()
-                    && !session.finished.is_cancelled()
-                    && core.may_receive_plan(session.acting, hash)
-                {
-                    wire::Fetched::read(store, hash)
-                } else {
-                    Err(SaveError::Refused)
-                };
-                let _ = reply.send(result);
             }
             Self::Recompile {
                 hash,

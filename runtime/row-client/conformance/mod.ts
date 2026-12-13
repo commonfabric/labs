@@ -2,7 +2,7 @@
 
 import { fromFileUrl, join } from "@std/path";
 
-import { sha256 } from "@commonfabric/content-hash";
+import { createSpace, instantiate } from "../integration/directory.ts";
 
 import { buildFixture } from "../scripts/native-fixture.ts";
 import { RowDriver } from "../src/driver/mod.ts";
@@ -67,39 +67,64 @@ export async function withDeployment<T>(
         new URL("../../core/server/tests/driver.rs", import.meta.url),
       ),
     );
-    const installed = await new Deno.Command(fixture, { cwd: dir }).output();
-    if (!installed.success) {
-      throw new Error(new TextDecoder().decode(installed.stderr));
-    }
     const key = new SigningKey(), other = new SigningKey();
     const seed = crypto.getRandomValues(new Uint8Array(32));
     const identity = new SigningKey(seed).did;
     const file = join(dir, "deployment.seed");
     await Deno.writeFile(file, seed, { mode: 0o600 });
-    const space = "01".repeat(32);
-    const database = join(dir, "space.sqlite");
-    const plan = join(dir, "root.plan");
     const config = join(dir, "server.json");
-    const options = {
-      listen: "127.0.0.1:0",
-      server: identity,
-      principals: [key.did, other.did],
-      static_dir: join(dir, "public"),
-    };
-    await Deno.mkdir(options.static_dir);
+    const assets = join(dir, "public");
+    await Deno.mkdir(assets);
     await Deno.writeTextFile(
       config,
       JSON.stringify({
-        ...options,
-        space,
-        database,
-        plans: [plan],
-        pattern_owners: { [space]: key.did },
+        listen: "127.0.0.1:0",
+        server: identity,
+        static_dir: assets,
+        data_dir: dir,
+      }),
+    );
+    await Deno.writeTextFile(
+      join(dir, "creation.json"),
+      JSON.stringify({
+        creators: { [key.did]: 8 },
+        invitation_lifetime_ms: 120000,
       }),
     );
     let process: Awaited<ReturnType<typeof start>> | undefined;
     try {
       process = await start(server, file, config);
+      const lineage = "01".repeat(32);
+      const { space } = await createSpace(
+        process.origin,
+        identity,
+        key,
+        lineage,
+        other.did,
+      );
+      const privateSpace = await createSpace(process.origin, identity, key);
+      const database = join(dir, "spaces", "data", space, "space.sqlite");
+      await process.stop();
+      process = undefined;
+      const installed = await new Deno.Command(fixture, {
+        cwd: dir,
+        args: [database],
+      }).output();
+      if (!installed.success) {
+        throw new Error(new TextDecoder().decode(installed.stderr));
+      }
+      process = await start(server, file, config);
+      const driver = await RowDriver.connectDirectory(
+        process.origin,
+        key,
+        identity,
+        space,
+      );
+      try {
+        await instantiate(driver, lineage);
+      } finally {
+        await driver.close();
+      }
       return await run({
         key,
         other,
@@ -107,7 +132,7 @@ export async function withDeployment<T>(
         space,
         get origin() {
           if (!process) throw new Error("Deployment stopped");
-          return process.origin;
+          return process.origin + "/spaces/" + space;
         },
         async restart(raiseGeneration) {
           if (!process) throw new Error("Deployment stopped");
@@ -115,6 +140,10 @@ export async function withDeployment<T>(
           process = undefined;
           await current.stop();
           if (raiseGeneration) {
+            const path = join(dir, "spaces", "records", space);
+            const record = JSON.parse(await Deno.readTextFile(path));
+            record.Active.generation = 1;
+            await Deno.writeTextFile(path, JSON.stringify(record));
             // Simulate the restore boundary only in this stopped, disposable store.
             const raised = await new Deno.Command("sqlite3", {
               args: [
@@ -132,29 +161,8 @@ export async function withDeployment<T>(
           process = await start(server, file, config);
         },
         async withDirectory(check) {
-          const path = join(dir, "directory.json");
-          await Deno.writeTextFile(
-            path,
-            JSON.stringify({
-              ...options,
-              spaces: [],
-              plans_dir: dir,
-            }),
-          );
-          await Deno.writeTextFile(
-            join(dir, "creation.json"),
-            JSON.stringify({
-              creators: { [key.did]: 2 },
-              plans: ["root.plan"],
-              invitation_lifetime_ms: 120_000,
-            }),
-          );
-          const directory = await start(server, file, path);
-          try {
-            await check(directory.origin);
-          } finally {
-            await directory.stop();
-          }
+          if (!process) throw new Error("Deployment stopped");
+          await check(process.origin);
         },
         async delegation() {
           // The native adapter supplies the operator's revocation provider.
@@ -181,38 +189,12 @@ export async function withDeployment<T>(
           }
         },
         async withPrivateTarget(check) {
-          // Both signers are writers in the shared fixture. A personal space
-          // gives the same two authenticated sessions different access.
-          const hash = sha256(await Deno.readFile(plan)).toHex();
-          await Deno.copyFile(plan, join(dir, hash + ".plan"));
-          const homes = join(dir, "homes.json");
-          await Deno.writeTextFile(
-            homes,
-            JSON.stringify({
-              ...options,
-              spaces: [],
-              home_plan_hash: hash,
-              plans_dir: dir,
-            }),
+          if (!process) throw new Error("Deployment stopped");
+          await check(
+            process.origin,
+            privateSpace.space,
+            privateSpace.instance,
           );
-          const home = await start(server, file, homes);
-          try {
-            const id = sha256(
-              new TextEncoder().encode("cf-row-home/v1\0" + key.did),
-            ).toHex();
-            const driver = await RowDriver.connect(
-              home.origin + "/spaces/" + id,
-              key,
-              identity,
-            );
-            try {
-              await check(home.origin, id, driver.root.instanceId);
-            } finally {
-              await driver.close();
-            }
-          } finally {
-            await home.stop();
-          }
         },
       });
     } finally {

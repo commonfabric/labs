@@ -31,7 +31,46 @@ pub struct Policy {
     pub revocations: Arc<dyn Revocations>,
 }
 
+/// Local issuers need no peer registration. Keep each issuer's records
+/// separate, including when two issuers use the same delegation ID.
+#[derive(Default)]
+struct Local(
+    std::sync::Mutex<std::collections::BTreeMap<MlDsa65Did, std::collections::BTreeSet<Target>>>,
+);
+
+impl Revocations for Local {
+    fn revoked(
+        &self,
+        issuer: &MlDsa65Did,
+        id: DelegationId,
+        delegate: &MlDsa65Did,
+    ) -> Option<bool> {
+        let records = self.0.lock().ok()?;
+        Some(records.get(issuer).is_some_and(|targets| {
+            targets.contains(&Target::Id(id))
+                || targets.contains(&Target::Delegate(delegate.clone()))
+        }))
+    }
+    fn record(&self, issuer: &MlDsa65Did, target: &Target) -> HostResult<()> {
+        self.0
+            .lock()
+            .map_err(|_| "Revocation records unavailable")?
+            .entry(issuer.clone())
+            .or_default()
+            .insert(target.clone());
+        Ok(())
+    }
+}
+
 impl Policy {
+    pub(super) fn local() -> Self {
+        Self {
+            represents_ms: 86_400_000,
+            acts_for_ms: 3_600_000,
+            revocations: Arc::new(Local::default()),
+        }
+    }
+
     fn revoked(&self, link: &Delegation) -> bool {
         self.revocations
             .revoked(&link.issuer, link.id, &link.delegate)
@@ -135,12 +174,6 @@ impl Verified {
 
     pub fn expires(&self) -> Option<u64> {
         self.authority.expires
-    }
-
-    /// The initial signer lookup can admit only principals with at least
-    /// read access. The socket checks transport capabilities before welcome.
-    pub(super) fn supports_principal_only(&self) -> bool {
-        self.authority.scope.role >= Ceiling::Reader
     }
 
     pub(crate) fn unrestricted(&self) -> bool {
@@ -312,17 +345,5 @@ impl super::Lease {
         let session = registry.sessions.get(&self.token)?;
         session.live(super::now()).ok()?;
         Some(session.verified.clone())
-    }
-}
-
-impl super::Sessions {
-    pub(crate) fn unrestricted_principal(&self, token: &[u8; 32]) -> Option<PrincipalId> {
-        let registry = self.0.lock().ok()?;
-        let session = registry.sessions.get(token)?;
-        session.live(super::now()).ok()?;
-        session
-            .verified
-            .unrestricted()
-            .then(|| session.verified.access_principal())
     }
 }

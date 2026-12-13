@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 pub(crate) struct Delivery {
     pub hash: PlanHash,
     pub instance: [u8; 32],
-    pub once: bool,
+
     pub count: u32,
     export: u32,
     pub slot: u32,
@@ -85,7 +85,7 @@ impl Delivery {
         Some(Self {
             hash,
             instance: request.instance.as_slice().try_into().ok()?,
-            once: options.once,
+
             count,
             export,
             slot: slot.0,

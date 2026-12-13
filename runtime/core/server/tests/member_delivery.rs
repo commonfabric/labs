@@ -5,6 +5,9 @@
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
+#[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
 #[path = "support/member.rs"]
 mod member;
 #[allow(dead_code)]
@@ -15,13 +18,7 @@ use commonfabric_core_abi::Core;
 use commonfabric_core_exec::{Datum, Reference, Value, client::Event};
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::LabelDictionary;
-use commonfabric_core_server::{
-    auth::Auth,
-    exec_core::ExecSpaceCore,
-    http::{HttpConfig, PlanAssets, serve},
-    protocol::*,
-    queue::{Space, SpaceConfig},
-};
+use commonfabric_core_server::{http::PlanAssets, protocol::*};
 use commonfabric_core_store::{
     binding::Store,
     schema::{RelationKey, Value as Stored},
@@ -31,10 +28,9 @@ use futures_util::SinkExt;
 use socket::*;
 use std::{
     fs,
-    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::{net::TcpListener, sync::oneshot, time::timeout};
+use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 
 async fn call(socket: &mut Socket, hash: PlanHash, id: u8) -> Outcome {
@@ -42,7 +38,7 @@ async fn call(socket: &mut Socket, hash: PlanHash, id: u8) -> Outcome {
     let event = Event {
         subscription: 1,
         id: vec![id],
-        space: vec![1; 32],
+        space: installed::id(1).to_vec(),
         instance: socket.instance.to_vec(),
         plan: hash,
         handler: HandlerId(0),
@@ -88,7 +84,7 @@ async fn exercise(requires_integrity: bool) {
     let dir = tempfile::tempdir().unwrap();
     let public = dir.path().join("public");
     fs::create_dir(&public).unwrap();
-    let db = dir.path().join("space.sqlite");
+    let db = installed::path(dir.path(), 1);
     let mut plans = member::plans();
     // The parent and both sends allocate at the same site in one ingress.
     let body = &mut plans[0].functions[1].body;
@@ -133,40 +129,21 @@ async fn exercise(requires_integrity: bool) {
         fs::write(&path, encode_executable(p).unwrap()).unwrap();
         path
     });
-    let assets = Arc::new(PlanAssets::load(&paths).unwrap());
-    let auth = Auth::new(
-        key(99).did().clone(),
-        [key(1).did().clone(), key(2).did().clone()],
-        0,
-        LIMIT,
-        64,
-    )
-    .unwrap();
+    installed::create(dir.path(), 1, &key(1), &plans[0]);
     let seed = serde_json::from_value(member::install(&db, child)).unwrap();
-    let space = Space::start(
-        SpaceConfig {
-            id: vec![1; 32],
-            database: db.clone(),
-            limits: Default::default(),
-        },
-        ExecSpaceCore::new(assets.clone(), auth.principals(), seed),
-    )
-    .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stop, done) = oneshot::channel();
-    let task = tokio::spawn(serve(
-        listener,
-        HttpConfig {
-            static_dir: public,
-            plans: assets,
-            auth,
-        },
-        space,
-        async {
-            let _ = done.await;
-        },
-    ));
+    installed::seed(
+        dir.path(),
+        1,
+        &plans[0],
+        PlanAssets::load(&paths).unwrap(),
+        &[1, 2],
+        seed,
+    );
+    let child_id = Store::open(&db)
+        .unwrap()
+        .configured_instance(plans[1].header.lineage)
+        .unwrap();
+    let (addr, stop, task) = installed::serve(dir.path()).await;
     let (mut sender, first) = connect_root(addr, parent, 1).await;
     let mut expected = 1u32.to_le_bytes().to_vec();
     expected.extend(child.0);
@@ -195,7 +172,14 @@ async fn exercise(requires_integrity: bool) {
         panic!("Expected window refresh")
     };
     assert!(refresh.dictionaries.identifiers.ends_with(&expected));
-    let (mut peer, initial) = connect_root(addr, child, 2).await;
+    let (mut peer, initial) = socket::subscription(
+        socket::authenticate(addr, 1, 2).await,
+        installed::id(1).to_vec(),
+        child_id.as_bytes().to_vec(),
+        false,
+        fixture::VIEW.0,
+    )
+    .await;
     assert!(matches!(
         call(&mut sender, parent, 10).await,
         Outcome::Refused { .. }
@@ -210,7 +194,14 @@ async fn exercise(requires_integrity: bool) {
         };
         assert_eq!(update.deltas.len(), 1);
         assert!(!update.deltas[0].delta.is_empty());
-        let (again, after) = connect_root(addr, child, 2).await;
+        let (again, after) = socket::subscription(
+            socket::authenticate(addr, 1, 2).await,
+            installed::id(1).to_vec(),
+            child_id.as_bytes().to_vec(),
+            false,
+            fixture::VIEW.0,
+        )
+        .await;
         assert_ne!(initial.rows, after.rows);
         drop(again);
     }

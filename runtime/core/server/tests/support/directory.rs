@@ -32,7 +32,6 @@ fn policy() -> CreationPolicy {
     CreationPolicy {
         creators: [(did(&id(1)), 2)].into(),
         sender_role: true,
-        plans: vec![],
         invitation_lifetime_ms: 60_000,
         invitation_by_secret: true,
     }
@@ -50,14 +49,6 @@ impl Server {
         let public = dir.join("public");
         fs::create_dir_all(&public).unwrap();
         let auth = Auth::new(
-            key(server).did().clone(),
-            (1..=5).map(|n| key(n).did().clone()),
-            0,
-            LIMIT,
-            32,
-        )
-        .unwrap()
-        .with_sessions(
             key(server),
             SessionConfig {
                 delegations: Some(Policy {
@@ -69,33 +60,25 @@ impl Server {
             },
         )
         .unwrap();
-        let sessions = auth.sessions().unwrap();
+        let sessions = auth.sessions();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, done) = oneshot::channel();
         let shutdown = async {
             let _ = done.await;
         };
-        let task = if dir.join("creation.json").is_file() {
-            let config = serde_json::from_value(serde_json::json!({
-                "spaces": [], "plans_dir": dir
-            }))
-            .unwrap();
-            tokio::spawn(serve_multi(listener, public, auth, config, shutdown))
+        let (path, policy) = if dir.join("creation.json").is_file() {
+            (dir.join("spaces"), serde_json::from_slice(&fs::read(dir.join("creation.json")).unwrap()).unwrap())
         } else {
-            tokio::spawn(serve_directory(
-                listener,
-                public,
-                auth,
-                dir.join("directory"),
-                policy(),
+            (dir.join("directory"), policy())
+        };
+        let task = tokio::spawn(serve_directory(listener, public, auth, path, policy,
                 commonfabric_core_server::compile::CompileConfig {
                     mode: commonfabric_core_server::compile::CompileMode::InProcess,
                     ..Default::default()
                 },
                 shutdown,
-            ))
-        };
+            ));
         Self {
             addr,
             stop,
@@ -117,7 +100,16 @@ impl Server {
         chain: Vec<Vec<u8>>,
         scope: Option<Vec<u8>>,
     ) -> (Socket, Control) {
-        let mut request = format!("ws://{}/ws", self.addr)
+        open_at(self.addr,n,chain,scope).await
+    }
+    async fn connect(&self,n:u8)->Socket {
+        let (socket,control)=self.open(n,vec![]).await;
+        assert!(matches!(control,Control::Welcome{..}));
+        socket
+    }
+}
+async fn open_at(addr:SocketAddr,n:u8,chain:Vec<Vec<u8>>,scope:Option<Vec<u8>>)->(Socket,Control) {
+        let mut request = format!("ws://{addr}/ws")
             .into_client_request()
             .unwrap();
         request
@@ -141,7 +133,7 @@ impl Server {
             client_nonce: [8; 16],
             signing_key: did(&id(n)),
             signature: key(n)
-                .try_sign(&open_bytes(&nonce, &identity, &self.addr.to_string()))
+                .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
                 .unwrap()
                 .to_vec(),
             chain,
@@ -150,12 +142,6 @@ impl Server {
         });
         let reply = exchange(&mut socket, open.encode().unwrap()).await;
         (socket, Control::decode(&reply).unwrap())
-    }
-    async fn connect(&self, n: u8) -> Socket {
-        let (socket, control) = self.open(n, vec![]).await;
-        assert!(matches!(control, Control::Welcome { .. }));
-        socket
-    }
 }
 
 async fn receive(s: &mut Socket) -> Vec<u8> {

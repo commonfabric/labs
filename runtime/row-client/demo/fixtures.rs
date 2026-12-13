@@ -1,4 +1,13 @@
-//! Runs the loopback server with bootstrap subjects bound to its actual signers.
+//! Imports test vectors and their initial rows into a stopped demo directory.
+
+use commonfabric_core_server::{
+    auth::parse_did,
+    exec_core::{Bootstrap, ExecSpaceCore},
+    http::PlanAssets,
+    queue::SpaceCore,
+};
+use commonfabric_core_store::{binding::Store, events::PrincipalId};
+use std::{io, path::PathBuf, sync::Arc};
 
 use commonfabric_core_exec::client::{self, ConfirmedRow};
 use commonfabric_core_ir::{
@@ -7,24 +16,14 @@ use commonfabric_core_ir::{
 };
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_kernel::{Atom, Label};
-use commonfabric_core_server::auth::{random_key, space_digest};
-use commonfabric_core_server::{
-    HostResult,
-    auth::Auth,
-    config::{MultiConfig, Registration},
-    exec_core::{Bootstrap, ExecSpaceCore},
-    http::{HttpConfig, PlanAssets, serve, serve_multi},
-    queue::{Space, SpaceConfig},
-};
+use commonfabric_core_server::HostResult;
 use commonfabric_core_store::{
-    binding::{Row, Store},
+    binding::Row,
     labels::LabelStore,
     schema::{RelationKey, Value},
 };
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
-use std::{path::PathBuf, sync::Arc, time::Duration};
-
 fn fields(data: &Json, ids: &BTreeMap<String, [u8; 32]>, subject: &str) -> BTreeMap<u32, Value> {
     data.as_object()
         .unwrap()
@@ -60,10 +59,14 @@ fn install(
 ) -> HostResult<()> {
     let plan = decode_executable(&std::fs::read(source)?)?;
     let mut db = Store::open(path)?;
-    db.install_plan(&plan)?;
+
     let identity = db.space_identity()?;
     let lineage = plan.header.lineage;
-    let owner = db.configured_instance(lineage)?;
+    let owner = db
+        .reader()?
+        .read(|s| s.root_instance())?
+        .ok_or("Missing fixture root")?
+        .id;
 
     let mut labels = LabelStore::open(&db)?;
     let private = labels.write(&mut db, |tx| {
@@ -157,143 +160,86 @@ fn install(
     Ok(())
 }
 
-/// Resolves the configured subjects against this launch's signers.
-fn bootstrap(
-    config: &mut Json,
-    auth: &Auth,
-    database: &std::path::Path,
-    source: &std::path::Path,
-) -> HostResult<Bootstrap> {
-    let mut rows = Vec::new();
-    let mut extended = Vec::new();
-    let entries = config["bootstrap"].get_mut("rows").map(Json::take);
-    let entries: Vec<Json> = entries
-        .map(serde_json::from_value)
-        .transpose()?
-        .unwrap_or_default();
-    for mut row in entries {
-        if let Some(i) = row["subject"].as_u64() {
-            row["subject"] = Json::String(
-                auth.viewers()
-                    .get(i as usize)
-                    .ok_or("Unknown viewer")?
-                    .clone(),
-            );
+fn main() {
+    let (path, plans, libraries, viewers, seed, has_source): (
+        PathBuf,
+        Vec<PathBuf>,
+        Vec<PathBuf>,
+        Vec<String>,
+        Option<Json>,
+        bool,
+    ) = serde_json::from_reader(io::stdin()).unwrap();
+    let seed = seed.map(|mut value| {
+        if let Some(rows) = value.get_mut("rows").and_then(Json::as_array_mut) {
+            let (extended, ordinary): (Vec<Json>, Vec<Json>) = std::mem::take(rows)
+                .into_iter()
+                .partition(|r| r.get("singleton").is_some());
+            if !extended.is_empty() {
+                install(&path, &plans[0], &extended, &viewers[0]).unwrap();
+            }
+            *rows = ordinary;
         }
-        if row.get("singleton").is_some() {
-            extended.push(row);
+        serde_json::from_value::<Bootstrap>(value).unwrap()
+    });
+    let mut store = Store::open(path).unwrap();
+    let assets = Arc::new(PlanAssets::with_libraries(&plans, &libraries).unwrap());
+    if let Some(seed) = seed {
+        let members = viewers
+            .iter()
+            .map(|v| PrincipalId(parse_did(v).unwrap().digest()))
+            .collect();
+        let mut core = ExecSpaceCore::new(assets, members, seed);
+        core.open(&mut store).unwrap();
+    } else {
+        use commonfabric_core_ir::plan::{InputKind, TypeDef};
+        let mut inputs = Vec::new();
+        let plan = decode_executable(&std::fs::read(&plans[0]).unwrap()).unwrap();
+        let mut imported = !plan.interface.requires.is_empty();
+        for (id, def) in &plan.inputs {
+            if def.wish.is_some() || def.default.is_some() || !matches!(def.kind, InputKind::Value)
+            {
+                continue;
+            }
+            let ty = match plan.types[def.ty.0 as usize] {
+                TypeDef::Optional { value } => value,
+                _ => def.ty,
+            };
+            let kind = match &plan.types[ty.0 as usize] {
+                TypeDef::String | TypeDef::Principal => "text",
+                TypeDef::Bool => "bool",
+                TypeDef::Number => "number",
+                TypeDef::Int | TypeDef::Time | TypeDef::Date => "int",
+                // The reserved input codec cannot express an absent
+                // optional reference. Import this vector while stopped.
+                _ => {
+                    imported = true;
+                    continue;
+                }
+            };
+            inputs.push((id.0, kind));
+        }
+        if imported || !has_source {
+            assets.install(&mut store).unwrap();
+        }
+        if imported {
+            let lineage = plan.header.lineage;
+            let root = commonfabric_core_store::instances::Instance {
+                id: store.configured_instance(lineage).unwrap(),
+                lineage,
+                plan: executable_hash(&plan).unwrap(),
+                owner: None,
+            };
+            store
+                .write(|w| {
+                    w.initialize_root(Some(PrincipalId(parse_did(&viewers[0]).unwrap().digest())))?;
+                    w.install_root_candidate(root)?;
+                    w.set_root(Some(root.id))
+                })
+                .unwrap();
+            println!("null");
         } else {
-            rows.push(row);
+            println!("{}", serde_json::to_string(&inputs).unwrap());
         }
     }
-    config["bootstrap"]["rows"] = Json::Array(rows);
-    let seed: Bootstrap = serde_json::from_value(config["bootstrap"].take())?;
-    if !extended.is_empty() {
-        install(database, source, &extended, &auth.viewers()[0])?;
-    }
-    Ok(seed)
-}
-
-async fn shutdown() {
-    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .unwrap()
-        .recv()
-        .await;
-}
-
-/// All routes use one signer set and one live root directory.
-async fn linked(mut config: Json, auth: Auth) -> HostResult<()> {
-    let public = serde_json::from_value(config["static_dir"].take())?;
-    let installations = config["installations"].take();
-    let mut multi: MultiConfig = serde_json::from_value(serde_json::json!({
-        "spaces": [],
-        "plans_dir": config["plans_dir"],
-        "home_plan_hash": config["home_plan_hash"],
-        "home_bootstrap": config["home_bootstrap"],
-    }))?;
-    for mut entry in installations
-        .as_array()
-        .ok_or("Missing installations")?
-        .iter()
-        .cloned()
-    {
-        let settings = &mut entry["settings"];
-        let sqlite_path: PathBuf = serde_json::from_value(settings["database"].take())?;
-        let source: PathBuf = serde_json::from_value(settings["plans"][0].take())?;
-        let seed = bootstrap(settings, &auth, &sqlite_path, &source)?;
-        multi.spaces.push(Registration {
-            space_id: serde_json::from_value(settings["space"].take())?,
-            plan_hash: serde_json::from_value(entry["root"].take())?,
-            libraries: serde_json::from_value(entry["libraries"].take())?,
-            sqlite_path,
-            deadline: None,
-            read_only_export: None,
-            bootstrap: Some(seed),
-        });
-    }
-    let addresses: Vec<_> = auth
-        .viewers()
-        .into_iter()
-        .map(commonfabric_core_ir::identity::home_space)
-        .collect();
-    std::fs::write(
-        multi.plans_dir.join("addresses.json"),
-        serde_json::to_vec(&addresses)?,
-    )?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    eprintln!(
-        "Compiled-row server listening on {}",
-        listener.local_addr()?
-    );
-    serve_multi(listener, public, auth, multi, shutdown()).await
-}
-
-#[tokio::main]
-async fn main() -> HostResult<()> {
-    let mut config: Json = serde_json::from_slice(&std::fs::read(
-        std::env::args().next_back().ok_or("Missing config")?,
-    )?)?;
-    let auth = Auth::new(
-        random_key().map_err(std::io::Error::other)?.verifying_key(),
-        [],
-        2,
-        Duration::from_secs(30),
-        1024,
-    )
-    .map_err(std::io::Error::other)?;
-    if config.get("installations").is_some() {
-        return linked(config, auth).await;
-    }
-    let paths: Vec<PathBuf> = serde_json::from_value(config["plans"].take())?;
-    let libraries: Vec<PathBuf> = serde_json::from_value(config["libraries"].take())?;
-    let plans = Arc::new(PlanAssets::with_libraries(&paths, &libraries)?);
-    let database = PathBuf::from(config["database"].as_str().ok_or("Missing database")?);
-    let seed = bootstrap(&mut config, &auth, &database, &paths[0])?;
-    let id = space_digest(config["space"].as_str().ok_or("Missing space")?)
-        .ok_or("Invalid space identifier")?
-        .to_vec();
-    let space = Space::start(
-        SpaceConfig {
-            id,
-            database,
-            limits: Default::default(),
-        },
-        ExecSpaceCore::new(plans.clone(), auth.principals(), seed),
-    )?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    eprintln!(
-        "Compiled-row server listening on {}",
-        listener.local_addr()?
-    );
-    serve(
-        listener,
-        HttpConfig {
-            plans,
-            auth,
-            static_dir: serde_json::from_value(config["static_dir"].take())?,
-        },
-        space,
-        shutdown(),
-    )
-    .await
+    store.park().unwrap();
 }

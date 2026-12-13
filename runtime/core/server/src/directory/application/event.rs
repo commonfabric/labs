@@ -289,7 +289,7 @@ impl Execution<'_> {
             positions,
             mut classes,
         } = self
-            .project_for(actor, peer, instance, installed)
+            .project_for(actor, peer, instance, installed, false)
             .ok_or(ReasonClass::NotFound)?;
         for (&id, effect) in &plan.effects {
             if let Some((sink, _)) = registry.binding(installed.hash, id, &effect.sink)

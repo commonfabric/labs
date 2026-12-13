@@ -37,19 +37,26 @@ pub(crate) type DeliveryQueue = mpsc::Receiver<(Vec<u8>, OwnedSemaphorePermit)>;
 
 pub(crate) struct Peer {
     pub(super) id: SpaceId,
+    pub engine: bool,
+    pub limits: Limits,
     pub session: Session,
+    resolved: Mutex<crate::resolve::SessionIds>,
+    retries: Mutex<std::collections::BTreeSet<Retry>>,
+    pub(super) ids: Mutex<crate::resolve::SessionIds>,
     pub verified: Verified,
     registry: crate::lifecycle::Sessions,
     token: [u8; 32],
     pub closed: CancellationToken,
     output: mpsc::Sender<(Vec<u8>, OwnedSemaphorePermit)>,
     capacity: Arc<Semaphore>,
-    subs: Mutex<BTreeMap<u32, Vec<u8>>>,
+    pub(super) subs: Mutex<BTreeMap<u32, Vec<u8>>>,
 }
 
 impl Peer {
     pub fn channel(
         id: SpaceId,
+        engine: bool,
+        limits: Limits,
         session: Session,
         verified: Verified,
         registry: crate::lifecycle::Sessions,
@@ -59,6 +66,11 @@ impl Peer {
         (
             Arc::new(Self {
                 id,
+                engine,
+                limits,
+                resolved: Mutex::default(),
+                retries: Mutex::default(),
+                ids: Mutex::default(),
                 session,
                 verified,
                 registry,
@@ -108,7 +120,7 @@ impl Peer {
                 ))
     }
 
-    fn send(&self, bytes: Vec<u8>) {
+    pub(super) fn send(&self, bytes: Vec<u8>) {
         let Ok(permit) = self
             .capacity
             .clone()
@@ -122,7 +134,7 @@ impl Peer {
         }
     }
 
-    fn refuse(&self, request: &Request) {
+    pub(super) fn refuse(&self, request: &Request) {
         let denial = match request {
             Request::View(ClientMessage::Subscribe(m), _) => Some((m.sub_id, m.request_id)),
             Request::View(ClientMessage::Window(m), _) => Some((m.sub_id, m.request_id)),
@@ -291,12 +303,95 @@ impl Shared {
             return Ok(());
         }
         let access = membership.unwrap_or(Role::Sender);
+        if peer.engine
+            && branch.is_none()
+            && let Request::View(message, options) = &request
+            && super::engine::handles(live, peer, message)
+        {
+            if !access.can_read()
+                || !peer.verified.unrestricted()
+                || peer.session.acts_for
+                || matches!(message, ClientMessage::DesignateRoot { .. })
+            {
+                peer.refuse(&request);
+                return Ok(());
+            }
+            let mut message = message.clone();
+            if let ClientMessage::Subscribe(m) = &mut message
+                && (options.generation.is_some_and(|g| g != live.generation)
+                    || m.positions.is_some_and(|p| {
+                        p.space
+                            > live
+                                .reader
+                                .borrow_mut()
+                                .read(|s| Ok(s.image_positions()?.space_position))
+                                .unwrap_or_default()
+                    }))
+            {
+                m.positions = None;
+            }
+            return slot.update(|live| live.engine_turn(peer, message, &self.policy));
+        }
         let response = match &request {
             Request::Review(m)
                 if access.is_owner()
                     && reviewed_verb(m.verb_id).is_some_and(|v| peer.permits(v)) =>
             {
                 super::review::issue(&mut live.core, peer.session, m)?
+            }
+            Request::Source(commonfabric_core_abi::source::SourceMessage::FetchSource {
+                request_id,
+                plan_hash,
+                ..
+            }) if peer.engine
+                && access.can_read()
+                && peer.verified.unrestricted()
+                && !peer.session.acts_for =>
+            {
+                if !live
+                    .engine
+                    .as_ref()
+                    .is_some_and(|engine| engine.delivered(peer, *plan_hash))
+                {
+                    peer.refuse(&request);
+                    return Ok(());
+                }
+                return slot.update(|mut live| {
+                    use crate::source::{
+                        SaveError,
+                        wire::{Fetched, fetched},
+                    };
+                    use commonfabric_core_abi::source::{SourceMessage, SourceResult};
+                    let store = live.core.into_store()?;
+                    let result = match Fetched::read(
+                        &store,
+                        commonfabric_core_ir::plan::PlanHash(*plan_hash),
+                    )
+                    .and_then(fetched)
+                    {
+                        Ok(found) => found,
+                        Err(SaveError::NoSource) => SourceResult::NoSource,
+                        Err(_) => SourceResult::Refused,
+                    };
+                    live.core = commonfabric_core_exec::space_instance::SpaceInstance::open(
+                        store,
+                        self.policy.sender_role,
+                    )?;
+                    self.policy.configure(&mut live.core);
+                    if let Some(bytes) = (SourceMessage::SourceReply {
+                        seq: 1,
+                        request_id: *request_id,
+                        plan_hash: *plan_hash,
+                        result,
+                    })
+                    .encode()
+                    {
+                        peer.send(bytes);
+                    } else {
+                        peer.refuse(&request);
+                    }
+                    Ok(live)
+                });
             }
             Request::Source(m) if access.is_owner() => {
                 let (reply, changed) =
@@ -314,6 +409,8 @@ impl Shared {
             Request::Resolve(m, Some(address)) => live
                 .resolve(access, address, peer, branch)
                 .and_then(|result| {
+                    peer.resolved.lock().unwrap().resolved(&result);
+                    peer.ids.lock().unwrap().resolved(&result);
                     ResolvedMessage {
                         seq: 1,
                         request_id: m.request_id,
@@ -328,10 +425,30 @@ impl Shared {
                 }
                 description.encode()
             }
+            Request::Describe(m)
+                if live
+                    .reader
+                    .borrow_mut()
+                    .read(|s| s.root_instance())
+                    .ok()
+                    .flatten()
+                    .is_some_and(|row| row.id.as_bytes() == &m.instance)
+                    && !peer.resolved.lock().unwrap().contains(id, m.instance)
+                    && !live.subscribers.get(&peer.id).is_some_and(|sub| {
+                        sub.demands.values().any(|d| {
+                            d.application
+                                .as_ref()
+                                .is_some_and(|app| app.instance() == m.instance)
+                        })
+                    }) =>
+            {
+                None
+            }
             Request::Describe(m) => live
                 .instance_plan(peer, m.instance, branch)
                 .and_then(|p| p.describe(m, access, peer))
-                .and_then(|d| d.encode()),
+                .and_then(|d| d.encode())
+                .inspect(|_| peer.ids.lock().unwrap().sent(id, m.instance)),
             Request::View(ClientMessage::Subscribe(m), options)
                 if access.can_read() || options.once =>
             {
@@ -339,8 +456,20 @@ impl Shared {
                 // only remove subscriptions while this projection runs.
                 let available = {
                     let subs = peer.subs.lock().expect("session subscriptions");
-                    !subs.contains_key(&m.sub_id)
-                        && subs.len() < Limits::default().max_subscriptions_per_session
+                    match subs.get(&m.sub_id) {
+                        None => subs.len() < Limits::default().max_subscriptions_per_session,
+                        // A discontinuity prompts one replacement baseline on the same ID.
+                        Some(space) => {
+                            space == &id
+                                && !options.once
+                                && m.positions.is_none()
+                                && live
+                                    .subscribers
+                                    .get(&peer.id)
+                                    .and_then(|s| s.demands.get(&m.sub_id))
+                                    .is_some_and(|d| d.resumed)
+                        }
+                    }
                 };
                 if !available {
                     None
@@ -351,6 +480,9 @@ impl Shared {
                         peer.refuse(&request);
                         return Ok(());
                     };
+                    if let Some(app) = &demand.application {
+                        peer.ids.lock().unwrap().sent(id, app.instance());
+                    }
                     let first = ServerMessage::First(FirstMessage {
                         seq: 1,
                         sub_id: m.sub_id,
@@ -361,6 +493,7 @@ impl Shared {
                         support_rows: vec![],
                         changes: None,
                     });
+                    peer.ids.lock().unwrap().delivery(id, &first);
                     let bytes = with_generation(first.encode()?, live.generation)?;
                     if !options.once {
                         let activation = demand
@@ -487,6 +620,22 @@ impl Shared {
                 }
                 let changed = live.position > previous
                     || committed && (branch.is_some() || m.handler >= 9 || m.handler == 6);
+                if m.handler == SpaceVerbId::Instantiate as u32
+                    && let crate::protocol::Outcome::Receipt(r) = &result
+                    && let crate::protocol::Disposition::Committed {
+                        result: crate::protocol::Shown::Value(call::Value::Bytes(instance)),
+                        ..
+                    } = &r.disposition
+                    && let Ok(instance) = instance.as_slice().try_into()
+                {
+                    peer.ids.lock().unwrap().sent(id, instance);
+                }
+                if changed
+                    && branch.is_none()
+                    && let Some(engine) = live.engine.take()
+                {
+                    engine.retire();
+                }
                 let event = EventOutcome {
                     client_event_id: m.client_event_id.clone(),
                     kind: result,
@@ -518,6 +667,44 @@ impl Shared {
                 return Ok(());
             }
             Request::View(ClientMessage::Event(m), _) => {
+                if branch.is_none()
+                    && let Some(target) = m.outcome_target()
+                    && let Ok(event) = m.client_event_id.as_slice().try_into()
+                {
+                    let key = Retry {
+                        principal: actor.0,
+                        target,
+                        event,
+                    };
+                    if peer.retries.lock().unwrap().contains(&key)
+                        && let crate::protocol::SettledState::Found(receipt) =
+                            live.application.receipts.query(key)?
+                    {
+                        let outcome = EventOutcome {
+                            client_event_id: m.client_event_id.clone(),
+                            kind: crate::protocol::Outcome::Receipt(Box::new(receipt)),
+                        };
+                        live.publish(peer, Some(outcome), false, None, Publication::Private)?;
+                        return Ok(());
+                    }
+                }
+                if branch.is_none()
+                    && m.plan.is_some()
+                    && !peer.ids.lock().unwrap().permits(m)
+                    && (live
+                        .reader
+                        .borrow_mut()
+                        .read(|s| s.root_instance())?
+                        .is_some_and(|r| r.id.as_bytes() == m.instance.as_slice())
+                        || m.instance
+                            .as_slice()
+                            .try_into()
+                            .ok()
+                            .is_none_or(|id| live.instance_plan(peer, id, None).is_none()))
+                {
+                    peer.refuse(&request);
+                    return Ok(());
+                }
                 let Ok(instance) = m.instance.as_slice().try_into() else {
                     peer.refuse(&request);
                     return Ok(());
@@ -545,6 +732,12 @@ impl Shared {
                         client_event_id: m.client_event_id.clone(),
                         kind,
                     };
+                    if changed
+                        && branch.is_none()
+                        && let Some(engine) = live.engine.take()
+                    {
+                        engine.retire();
+                    }
                     live.publish(
                         peer,
                         Some(event),
@@ -562,11 +755,11 @@ impl Shared {
                     event: m.client_event_id,
                 };
                 let mut state = live.lookup(&path, key)?;
-                if matches!(state, crate::protocol::SettledState::NotRecorded { .. })
-                    && let found @ crate::protocol::SettledState::Found(_) =
-                        live.application.receipts.query(key)?
-                {
-                    state = found;
+                if matches!(state, crate::protocol::SettledState::NotRecorded { .. }) {
+                    state = live.application.receipts.query(key)?;
+                    if matches!(state, crate::protocol::SettledState::Found(_)) {
+                        peer.retries.lock().unwrap().insert(key);
+                    }
                 }
                 Settled {
                     seq: 1,
@@ -597,7 +790,14 @@ enum Publication {
 impl Live {
     pub(super) fn active_subscriptions(&mut self) -> usize {
         self.subscribers.retain(|_, s| s.peer.strong_count() != 0);
-        self.subscribers.values().map(|s| s.demands.len()).sum()
+        self.subscribers
+            .values()
+            .map(|s| s.demands.len())
+            .sum::<usize>()
+            + self
+                .engine
+                .as_ref()
+                .map_or(0, super::engine::Engine::active)
     }
 
     pub(super) fn branch(&self, peer: &Peer, id: u64) -> Option<BranchView> {

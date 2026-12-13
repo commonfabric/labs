@@ -10,7 +10,6 @@ use tokio::sync::watch;
 pub(crate) type Homes = Arc<BTreeMap<[u8; 32], Home>>;
 
 pub(crate) struct Home {
-    pub owner: PrincipalId,
     pub updates: watch::Sender<Option<Arc<Snapshot>>>,
 }
 
@@ -95,19 +94,7 @@ impl BrowserBindings {
             });
         }
         self.roots.roles = self.roots.roles.clone().with_members(store.members());
-        let owner = if let Some(founder) = self.roots.roles.founder() {
-            Some(founder)
-        } else if let Some(did) = &self.seed.root_owner {
-            Some(PrincipalId(
-                crate::auth::parse_did(did)
-                    .ok_or("Invalid root owner")?
-                    .to_bytes(),
-            ))
-        } else if let [only] = self.principals.as_slice() {
-            Some(*only)
-        } else {
-            None
-        };
+        let owner = store.root_founder()?;
         let roots = instances
             .iter()
             .filter(|row| self.assets.root(row.plan).is_some())

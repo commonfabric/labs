@@ -12,6 +12,7 @@ import {
 
 import { commitGesture } from "../scripts/browser-transfers.ts";
 import type { Sessions } from "../scripts/fabrichat-browser.ts";
+import { provision } from "../demo/serve.ts";
 import { linkTool } from "../scripts/native-fixture.ts";
 import { decodeServerMessage } from "../src/protocol/mod.ts";
 import { chrome, withShell } from "./browser.ts";
@@ -292,7 +293,8 @@ export async function buildConversation(dir: string, bind = false) {
     throw new Error("Native browser build failed.");
   }
   const config = dir + "/server.json";
-  const settings = JSON.parse(await Deno.readTextFile(config));
+  const metadata = dir + "/demo.json";
+  const settings = JSON.parse(await Deno.readTextFile(metadata));
   const lock = JSON.parse(await Deno.readTextFile(dir + "/instance.lock"));
   // Use the collection populated by the provider installer.
   const input = lock.exports.active["input:entry#FabriChat.attachments"];
@@ -300,7 +302,7 @@ export async function buildConversation(dir: string, bind = false) {
   settings.bootstrap.members = {
     [input]: { collection: Array(32).fill(8), order: 0 },
   };
-  if (!bind) settings.fixture_template = settings.database;
+
   const { plans } = JSON.parse(
     await Deno.readTextFile(dir + "/manifest.json"),
   );
@@ -381,16 +383,24 @@ export async function buildConversation(dir: string, bind = false) {
     String(settings.bootstrap.rows[ordinal].relation),
     String(ordinal),
   ]);
-  const result = await new Deno.Command(members, {
-    cwd: dir,
-    args,
-    stderr: "inherit",
-  }).output();
-  if (!result.success) throw new Error("Member installation failed.");
-
-  settings.listen = "127.0.0.1:0";
-  await Deno.writeTextFile(config, JSON.stringify(settings));
-  const ids: number[][] = JSON.parse(new TextDecoder().decode(result.stdout));
+  await Deno.writeTextFile(metadata, JSON.stringify(settings));
+  let ids: number[][] = [];
+  await using resources = new AsyncDisposableStack();
+  await provision(resources, [{ dir }], dir, undefined, async (db) => {
+    const link = dir + "/space.db";
+    await Deno.symlink(db, link);
+    try {
+      const result = await new Deno.Command(members, {
+        cwd: dir,
+        args,
+        stderr: "inherit",
+      }).output();
+      if (!result.success) throw new Error("Member installation failed.");
+      ids = JSON.parse(new TextDecoder().decode(result.stdout));
+    } finally {
+      await Deno.remove(link);
+    }
+  });
   const pairs = providers.map(({ plan }, i) =>
     Uint8Array.from(ids[i]).toHex() + plan.hash
   ).sort();
@@ -407,9 +417,9 @@ async function run() {
     // The native bootstrap enumerates installed roots in plan hash order.
     // Imported children share the chat lineage and have no instance index.
     const roots = [rootHash, ...providers.map(({ plan }) => plan.hash)].sort();
-    const fixture = work + "/fixture";
+
     await withShell(
-      ["runtime/row-client/demo/serve.ts", "--dev-principals", "2", config],
+      ["runtime/row-client/demo/serve.ts", config],
       (address) =>
         chrome(async (alice) => {
           const browser = alice.context().browser()!;
@@ -590,7 +600,6 @@ async function run() {
             refreshes,
           );
         }),
-      { ROW_FIXTURE_SERVER: fixture },
     );
   } finally {
     await Deno.remove(dir, { recursive: true });

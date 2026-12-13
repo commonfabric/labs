@@ -106,6 +106,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }));
         installed.push(executable);
     }
-    println!("{}", json!(metadata));
+    let path = std::path::PathBuf::from(std::env::args_os().nth(1).ok_or("Missing entry")?);
+    let root = path.parent().ok_or("Missing parent")?.canonicalize()?;
+    let entry = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("Invalid entry")?;
+    let modules = commonfabric_core_compiler::collect_modules(entry, |name| {
+        let file = root.join(name);
+        if !file.is_file() {
+            return Ok(None);
+        }
+        let file = file.canonicalize()?;
+        if !file.starts_with(&root) {
+            return Err(io::Error::other("Outside source directory"));
+        }
+        fs::read_to_string(file).map(Some)
+    })
+    .map_err(|d| format!("{d:?}"))?;
+    println!(
+        "{}",
+        json!({"metadata":metadata,"source":{"entry":entry,"modules":modules}})
+    );
     Ok(())
 }
