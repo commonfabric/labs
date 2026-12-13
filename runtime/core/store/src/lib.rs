@@ -13,6 +13,8 @@ pub mod image;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod instances;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub mod invitations;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod kept;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod labels;

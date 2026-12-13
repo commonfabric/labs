@@ -11,6 +11,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use crate::{
     binding::{Database, Error, Result, Store},
     events::PrincipalId,
+    invitations::journal::{self, Mutation},
     park::lock::sidecar,
 };
 
@@ -52,7 +53,7 @@ pub enum Role {
 }
 
 impl Role {
-    fn decode(value: u8) -> Result<Self> {
+    pub(crate) fn decode(value: u8) -> Result<Self> {
         match value {
             0 => Ok(Self::Sender),
             1 => Ok(Self::Reader),
@@ -129,14 +130,14 @@ impl Members {
 }
 
 #[derive(Debug, PartialEq)]
-struct Change {
-    position: u64,
-    subject: Subject,
-    role: Option<Role>,
+pub(crate) struct Change {
+    pub(crate) position: u64,
+    pub(crate) subject: Subject,
+    pub(crate) role: Option<Role>,
 }
 
 impl Change {
-    fn read(row: &rusqlite::Row<'_>) -> Result<Self> {
+    pub(crate) fn read(row: &rusqlite::Row<'_>) -> Result<Self> {
         Ok(Self {
             position: row.get(0)?,
             subject: Subject::decode(&row.get::<_, Vec<u8>>(1)?)?,
@@ -144,7 +145,7 @@ impl Change {
         })
     }
 
-    fn apply(&self, db: &Database) -> Result<()> {
+    pub(crate) fn apply(&self, db: &Database) -> Result<()> {
         let key = self.subject.key();
         db.execute(
             "INSERT INTO member_changes VALUES (?,?,?)",
@@ -162,7 +163,7 @@ impl Change {
         Ok(())
     }
 
-    fn append(&self, journal: &Connection) -> Result<()> {
+    pub(crate) fn append(&self, journal: &Connection) -> Result<()> {
         journal.execute(
             "INSERT INTO changes VALUES (?,?,?)",
             params![
@@ -187,7 +188,7 @@ impl Store {
             return Err(Error::Format("Everyone cannot own a space"));
         }
         let members = self.members.clone();
-        let mut state = members.0.write().expect("member relation");
+        let state = members.0.read().expect("member relation");
         if state.fenced {
             return Err(Error::CommitOutcomeIndeterminate);
         }
@@ -202,20 +203,30 @@ impl Store {
         {
             return Err(Error::Format("A space must retain an owner"));
         }
-        let head = self.member_head()?;
-        let journal = self.member_journal(head == 0)?;
-        let position = head + 1;
-        let change = Change {
+        let loss = entries.get(&subject).is_some_and(|m| m.role.is_owner());
+        drop(state);
+        self.commit_membership(|db| Ok(((), Some(Mutation::membership(db, subject, role, loss)?))))
+    }
+
+    /// Holds live readers until the space and all affected journals sync.
+    pub(crate) fn commit_membership<T>(
+        &mut self,
+        decide: impl FnOnce(&Database) -> Result<(T, Option<Mutation>)>,
+    ) -> Result<T> {
+        let members = self.members.clone();
+        let mut state = members.0.write().expect("member relation");
+        if state.fenced {
+            return Err(Error::CommitOutcomeIndeterminate);
+        }
+        let (value, change) = journal::commit(self, &mut state.fenced, decide)?;
+        let Some(Change {
             position,
             subject,
             role,
+        }) = change
+        else {
+            return Ok(value);
         };
-        // Until both syncs complete, an indeterminate commit or a journal
-        // failure forces a reopen before any further read or write (SERVER-48).
-        state.fenced = true;
-        self.write(|w| w.write_op(|db| change.apply(db)))?;
-        change.append(&journal)?;
-        state.fenced = false;
         let entries = &mut state.entries;
         match role {
             Some(role) => {
@@ -232,10 +243,10 @@ impl Store {
                 entries.remove(&subject);
             }
         }
-        Ok(())
+        Ok(value)
     }
 
-    fn member_head(&self) -> Result<u64> {
+    pub(crate) fn member_head(&self) -> Result<u64> {
         Ok(self.db().query(
             "SELECT coalesce(max(position),0) FROM member_changes",
             [],
@@ -243,7 +254,7 @@ impl Store {
         )?[0])
     }
 
-    fn member_journal(&self, create: bool) -> Result<Connection> {
+    pub(crate) fn member_journal(&self, create: bool) -> Result<Connection> {
         let path = sidecar(self.path(), ".members");
         let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         if create {
@@ -275,44 +286,13 @@ impl Store {
     pub(crate) fn open_members(&mut self) -> Result<()> {
         let head = self.member_head()?;
         if head == 0 && !sidecar(self.path(), ".members").try_exists()? {
+            if sidecar(self.path(), ".invitations").try_exists()? {
+                return Err(Error::Format("Missing member journal"));
+            }
             return Ok(());
         }
         let journal = self.member_journal(head == 0)?;
-        let mut statement =
-            journal.prepare("SELECT position,subject,role FROM changes ORDER BY position")?;
-        let mut rows = statement.query([])?;
-        let mut next = 1;
-        let mut pending = None;
-        self.db().scan(
-            "SELECT position,subject,role FROM member_changes ORDER BY position",
-            [],
-            |row| {
-                let change = Change::read(row)?;
-                if change.position != next {
-                    return Err(Error::Format("Missing member change"));
-                }
-                match rows.next()? {
-                    Some(prior) if Change::read(prior)? == change => {}
-                    None if next == head => pending = Some(change),
-                    _ => return Err(Error::Format("Inconsistent member journal")),
-                }
-                next += 1;
-                Ok(true)
-            },
-        )?;
-        if let Some(change) = pending {
-            change.append(&journal)?;
-        } else {
-            // A restored file can lack an arbitrary suffix of the journal.
-            while let Some(row) = rows.next()? {
-                let change = Change::read(row)?;
-                if change.position != next {
-                    return Err(Error::Format("Missing member change"));
-                }
-                self.write(|w| w.write_op(|db| change.apply(db)))?;
-                next += 1;
-            }
-        }
+        let next = journal::recover(self, &journal, head)?;
         let mut state = self.members.0.write().expect("member relation");
         for (key, code, changed_at) in
             self.db()
