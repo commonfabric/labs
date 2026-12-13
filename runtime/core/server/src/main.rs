@@ -149,20 +149,6 @@ mod native {
             }
             config.effects = serde_json::from_slice(&fs::read(path)?)?;
         }
-        let static_dir = config.static_dir.canonicalize()?;
-        if config
-            .effects
-            .iter()
-            .any(super::connectors::Sink::has_headers)
-            && effects
-                .as_ref()
-                .unwrap_or(&path)
-                .canonicalize()?
-                .starts_with(&static_dir)
-        {
-            return Err("Keep connector headers outside the public asset directory".into());
-        }
-        let registry = super::connectors::registry(config.effects)?;
         let compile = config.compile;
         config.dev_origins.extend(dev_origins);
         let dev = dev.unwrap_or_default();
@@ -186,6 +172,20 @@ mod native {
             .map_err(std::io::Error::other)?
             .with_dev_origins(config.dev_origins)?
             .with_pattern_owners(config.pattern_owners)?;
+        let static_dir = config.static_dir.canonicalize()?;
+        if config
+            .effects
+            .iter()
+            .any(super::connectors::Sink::has_headers)
+            && effects
+                .as_ref()
+                .unwrap_or(&path)
+                .canonicalize()?
+                .starts_with(&static_dir)
+        {
+            return Err("Keep connector headers outside the public asset directory".into());
+        }
+        let registry = super::connectors::registry(config.effects)?;
         let listener = TcpListener::bind(config.listen).await?;
         if let Some(address) = peer_listen {
             config.peers.peer_listen = Some(address);
