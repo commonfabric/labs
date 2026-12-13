@@ -93,7 +93,10 @@ export async function build(dir: string) {
     /from "(\.\.\/[^"]+)"/g,
     (_, path: string) => {
       const url = path.endsWith("/test/dom.ts")
-        ? new URL("dom.ts", import.meta.url)
+        ? new URL(
+          "../../../../runtime/row-client/integration/parity-dom.ts",
+          import.meta.url,
+        )
         : new URL(path, renderer);
       return 'from "' + url.href + '"';
     },

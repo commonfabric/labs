@@ -4,7 +4,6 @@ export type * from "@commonfabric/api/cfc-authoring";
 export { cfcAtom } from "@commonfabric/api/cfc-authoring";
 
 export * from "./authoring.ts";
-export * from "./dialog/mod.ts";
 export type { JSX } from "./jsx-runtime.ts";
 export {
   embed,

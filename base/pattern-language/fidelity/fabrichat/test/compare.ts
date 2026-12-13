@@ -2,13 +2,14 @@
 
 import { expect } from "@std/expect";
 import { basename, dirname, join } from "@std/path";
+
 import {
   compilePatternSource,
   decodeExecutablePlan,
   loadFlowDecider,
 } from "@commonfabric/pattern-compiler";
 
-const here = import.meta.dirname!;
+const here = dirname(import.meta.dirname!);
 const work = join(here, ".work");
 const decoder = new TextDecoder();
 const kernel = join(

@@ -8,6 +8,10 @@ restrictions on stored values, symbol resolution, and reference provenance.
 Those rules disallow `any` and reserve `unknown` for opaque values. The package
 uses the policy definitions in `@commonfabric/api/cfc-authoring`.
 
+For plain evaluation, import the dialog handlers, tool schemas and transcript
+types from `@commonfabric/pattern-language/dialog`. These helpers run in the
+host and are outside the compiler's authoring language.
+
 The authoring declarations use `undefined` as the empty stored value. They
 reject nullable data types where TypeScript can see them, including in rows,
 inputs, outputs, event payloads, and query parameters. `null` remains a distinct

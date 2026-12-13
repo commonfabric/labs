@@ -1,6 +1,6 @@
 /** Reflects inline declarations in the row client's headless DOM, including template clones. */
 
-import { testDom as createDom } from "../../../../runtime/row-client/test/dom.ts";
+import { testDom as createDom } from "../test/dom.ts";
 
 /** Supplies the renderer with the browser's inline style lookup on each test element. */
 export function testDom() {

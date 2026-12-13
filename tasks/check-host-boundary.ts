@@ -21,10 +21,11 @@ const crates = [
   "wasm",
   "server",
 ];
-const roots = [
+const packageRoots = [
   ...crates.map((crate) => `runtime/core/${crate}/src`),
   "runtime/row-client/src",
 ];
+const shellRoots = ["runtime/lib-shell/src/row", "runtime/shell/src/row"];
 
 // A pattern reference's home and a renderer's list are generic concepts.
 // Match the distinctive names and literal application keys.
@@ -46,7 +47,7 @@ const commonRules = [
 // The verifier, evaluator and scalar ABI projection work with instructions
 // directly. Hosts receive handles and must leave function bodies to the core.
 const host =
-  /^runtime\/(?:row-client|core\/(?:server|wasm|abi\/src\/browser))\//;
+  /^runtime\/(?:row-client|(?:lib-)?shell\/src\/row|core\/(?:server|wasm|abi\/src\/browser))\//;
 const hostRules = [
   ...commonRules,
   /(?:interpret|evaluate|execute)_?plan\b|\bssa\b/i,
@@ -56,8 +57,10 @@ const hostRules = [
   /\b(?:match|switch)\s*\(?\s*(?:slot|instruction|opcode|op)\b/,
 ];
 
-/** Reads every source tree, failing if any is missing or empty. */
-export function* hostSources(): Generator<[string, string]> {
+/** Reads the selected host trees, failing if any is missing or empty. */
+export function* hostSources(
+  roots: readonly string[] = packageRoots,
+): Generator<[string, string]> {
   for (const directory of roots) {
     let found = false;
     for (
@@ -101,7 +104,8 @@ export function checkHostBoundary(sources: Iterable<[string, string]>): number {
 }
 
 if (import.meta.main) {
-  const count = checkHostBoundary(hostSources());
+  const roots = [...packageRoots, ...shellRoots];
+  const count = checkHostBoundary(hostSources(roots));
   console.log(
     `Checked ${count} files in ${roots.length} source trees for SERVER-6.`,
   );

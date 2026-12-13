@@ -8,7 +8,7 @@ import {
   llmDialog,
   toolSchemas,
   toolsFromExports,
-} from "../mod.ts";
+} from "@commonfabric/pattern-language/dialog";
 
 const first = "01".repeat(32);
 const second = "02".repeat(32);
