@@ -285,16 +285,19 @@ fn only_the_current_space_owner_can_save_or_upgrade_a_verified_lineage() {
         };
         let mut space = PatternSpace {
             id: [7; 32],
-            owner: A,
+            roles: commonfabric_core_exec::roles::SpaceRoles::default().with_owner(A),
         };
         let mut staged = Vec::new();
         let mut handler = |event: &QueuedEvent, _: &mut OverlayView<'_>| {
-            space.stage_upgrade(event, &installed, |authority, offer| {
-                staged.push((event.principal, authority, offer.verified().hash()));
-                // The next event sees the changed ownership in the accepted prefix.
-                space.owner = B;
-                Ok(EventOverlay::new(EventOutcome::Accepted(vec![])))
-            })
+            space
+                .clone()
+                .stage_upgrade(event, &installed, |authority, offer| {
+                    staged.push((event.principal, authority, offer.verified().hash()));
+                    // The next event sees the changed ownership in the accepted prefix.
+                    space.roles =
+                        commonfabric_core_exec::roles::SpaceRoles::default().with_owner(B);
+                    Ok(EventOverlay::new(EventOutcome::Accepted(vec![])))
+                })
         };
         let report = sequencer
             .submit(

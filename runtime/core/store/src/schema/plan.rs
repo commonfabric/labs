@@ -51,6 +51,12 @@ CREATE TABLE IF NOT EXISTS label_dict (id INTEGER PRIMARY KEY, class BLOB NOT NU
 CREATE TABLE IF NOT EXISTS label_atoms (id INTEGER PRIMARY KEY, atom BLOB NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS policies (id INTEGER PRIMARY KEY, policy BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS grants (id INTEGER PRIMARY KEY, record BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS members (
+    subject BLOB PRIMARY KEY CHECK(length(subject) IN (0,32)),
+    role INTEGER NOT NULL CHECK(role BETWEEN 0 AND 3 AND (length(subject)=32 OR role<3)),
+    changed_at INTEGER NOT NULL CHECK(changed_at>0)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS member_changes (
+    position INTEGER PRIMARY KEY, subject BLOB NOT NULL, role INTEGER);
 CREATE TABLE IF NOT EXISTS plans (hash BLOB PRIMARY KEY, executable BLOB NOT NULL,
     bundle_hash BLOB, entry_path TEXT, compiler_version TEXT, export_name TEXT,
     debug_hash BLOB, has_files INTEGER) WITHOUT ROWID;

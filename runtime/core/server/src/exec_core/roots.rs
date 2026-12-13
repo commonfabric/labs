@@ -21,9 +21,9 @@ pub(crate) fn address(p: PrincipalId) -> [u8; 32] {
 #[derive(Default)]
 pub(super) struct Roots {
     pub space: [u8; 32],
-    pub owner: Option<PrincipalId>,
+    pub roles: SpaceRoles,
     pub homes: Homes,
-    local: BTreeMap<[u8; 32], Arc<Snapshot>>,
+    pub(super) local: BTreeMap<[u8; 32], Arc<Snapshot>>,
 }
 
 pub(crate) struct Snapshot {
@@ -82,7 +82,7 @@ impl Roots {
 }
 
 impl BrowserBindings {
-    pub(super) fn install_roots(&self, store: &mut Store) -> HostResult<()> {
+    pub(super) fn install_roots(&mut self, store: &mut Store) -> HostResult<()> {
         store.prepare_instances()?;
         let mut instances = Vec::new();
         for (&hash, asset) in self.assets.roots() {
@@ -94,29 +94,30 @@ impl BrowserBindings {
                 owner: None,
             });
         }
-        let owner = if let Some(home) = self.roots.homes.get(&self.roots.space) {
-            home.owner
-        } else if let Some(owner) = self.roots.owner {
-            owner
+        self.roots.roles = self.roots.roles.clone().with_members(store.members());
+        let owner = if let Some(founder) = self.roots.roles.founder() {
+            Some(founder)
         } else if let Some(did) = &self.seed.root_owner {
-            PrincipalId(
+            Some(PrincipalId(
                 crate::auth::parse_did(did)
                     .ok_or("Invalid root owner")?
                     .to_bytes(),
-            )
+            ))
         } else if let [only] = self.principals.as_slice() {
-            *only
+            Some(*only)
         } else {
-            // A shared space without an owner has no initial designation.
-            return Ok(());
+            None
         };
         store.write(|w| {
             let new = w.initialize_root(owner)?;
             for instance in &instances {
                 w.install_root_candidate(*instance)?;
             }
-            if new && let [root] = instances.as_slice() {
-                w.designate_root(owner, Some(root.id))?
+            if new
+                && owner.is_some()
+                && let [root] = instances.as_slice()
+            {
+                w.set_root(Some(root.id))?
             }
             Ok(())
         })?;
@@ -175,7 +176,11 @@ impl BrowserBindings {
             .installed
             .verified();
         let plan = verified.executable();
+        let mut published = None;
         for &principal in &self.principals {
+            if !role(principal, &self.roots.roles).is_some_and(Role::can_read) {
+                continue;
+            }
             let policy = self.policy(
                 plan,
                 labels,
@@ -195,11 +200,12 @@ impl BrowserBindings {
                 rows,
             });
             self.roots.local.insert(principal.0, snapshot.clone());
-            if let Some(home) = home
-                && home.owner == principal
-            {
-                home.updates.send_replace(Some(snapshot));
+            if home.is_some() && role(principal, &self.roots.roles) == Some(Role::Owner) {
+                published = Some(snapshot);
             }
+        }
+        if let Some(home) = home {
+            home.updates.send_replace(published);
         }
         Ok(())
     }

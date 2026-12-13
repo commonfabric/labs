@@ -353,7 +353,8 @@ const claim = handler<void, State>((_, s, { issuer }) => {
 const edit = handler<{ detail: { value: string } }, Pick<State, "draft">>(
   ({ detail }, s) => { s.draft = detail.value; }
 );
-const add: (s: State) => Verb<{ detail: { value: string } }> = handler<{ detail: { value: string } }, State>(({ detail }, s, { issuer }) => {
+type Submission = { detail: { value: string } };
+const add: (state: State) => Verb<Submission> = handler<Submission, State>(({ detail }, s, { issuer }) => {
   if (s.host !== issuer) throw new Error("Only the host can add an option");
   const title = detail.value.trim();
   if (title === "") return;

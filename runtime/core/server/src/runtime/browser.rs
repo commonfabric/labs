@@ -9,6 +9,7 @@ use std::{
 
 use commonfabric_core_exec::{
     client::BrowserSession,
+    roles::{Role, SpaceRoles, role},
     rules::{Rule, Trigger},
 };
 use commonfabric_core_ir::plan::{PlanHash, RuleId, RulePrincipal, RuleTrigger};
@@ -126,7 +127,7 @@ impl Deadline {
 }
 
 pub(crate) struct Browser {
-    pub owners: BTreeMap<SpaceId, PrincipalId>,
+    pub roles: BTreeMap<SpaceId, SpaceRoles>,
     pub remote: Option<std::sync::Weak<super::SpaceRuntime<Browser>>>,
     pub homes: crate::exec_core::roots::Homes,
     pub home_bootstrap: Bootstrap,
@@ -142,6 +143,7 @@ pub(crate) struct Browser {
 
 #[derive(Clone)]
 pub(crate) struct Endpoint {
+    pub roles: SpaceRoles,
     pub queue: Arc<Queue>,
     pub plans: Arc<PlanAssets>,
 }
@@ -249,11 +251,20 @@ impl Backend for Browser {
                     .unwrap_or_else(|| self.bootstrap.clone())
             },
         );
-        core.route_roots(id, self.owners.get(&id).copied(), self.homes.clone());
+        let roles = self
+            .homes
+            .get(&id)
+            .map_or_else(|| self.roles[&id].clone(), |h| SpaceRoles::home(h.owner));
+        core.route_roots(id, roles.clone(), self.homes.clone());
         let running = Running::open(&config, &mut core, &queue, record.generation)?;
+        let roles = roles.with_members(running.store().members());
         core.cache_members(running.store())?;
         Ok(Live::Sessions(Box::new(Writer {
-            endpoint: Endpoint { queue, plans },
+            endpoint: Endpoint {
+                queue,
+                plans,
+                roles,
+            },
             core,
             running: Some(running),
             step: None,
@@ -294,7 +305,10 @@ impl Backend for Browser {
                     .get(&work.id)
                     .ok_or("Missing scheduled rule")?
                     .resolve(work.id, &live.endpoint.plans)?;
-                if !live.endpoint.queue.schedule(&rule)? {
+                if role(PrincipalId(rule.installer), &live.endpoint.roles)
+                    .is_some_and(Role::can_write)
+                    && !live.endpoint.queue.schedule(&rule)?
+                {
                     work.record.next_due = Some(
                         std::time::SystemTime::now()
                             + Duration::from_millis(work.limits.retry_after_ms.into()),
@@ -359,7 +373,9 @@ impl super::SpaceRuntime<Browser> {
 
     pub(crate) async fn ensure_home(&self, id: SpaceId, actor: PrincipalId) -> HostResult<()> {
         let homes = &self.shared.core.homes;
-        if homes.get(&id).is_some_and(|h| h.owner != actor) {
+        if let Some(home) = homes.get(&id)
+            && role(actor, &SpaceRoles::home(home.owner)) != Some(Role::Owner)
+        {
             return Err("Private space".into());
         }
         let home = crate::exec_core::roots::address(actor);
@@ -416,19 +432,23 @@ impl super::SpaceRuntime<Browser> {
         else {
             return refusal(Refusal::Refused);
         };
+        let roles = self.shared.core.roles[&id].clone();
         let result = self
             .access(id, move |root| {
                 let Root::Source(source) = root else {
                     return Err("Expected source".into());
                 };
                 let guard = source.space.lock().map_err(|_| "Source fault")?;
-                binding.first(
-                    guard.as_ref().ok_or("Source closed")?,
-                    &source.plans,
-                    actor,
-                    session,
-                    request,
+                let space = guard.as_ref().ok_or("Source closed")?;
+                if !role(
+                    actor.principal,
+                    &roles.with_members(space.store().members()),
                 )
+                .is_some_and(Role::can_read)
+                {
+                    return Err("Space read refused".into());
+                }
+                binding.first(space, &source.plans, actor, session, request)
             })
             .await;
         match result {

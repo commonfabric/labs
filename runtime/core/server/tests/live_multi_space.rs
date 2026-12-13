@@ -640,6 +640,7 @@ async fn exercise_library(child: commonfabric_core_ir::plan::ExecutablePlan, com
 
 #[test]
 fn t_data_24_only_the_owner_can_change_the_durable_root() {
+    use commonfabric_core_exec::roles::{Role, Subject, designate_root};
     use commonfabric_core_ir::identity::Id;
     use commonfabric_core_store::{events::PrincipalId, instances::Instance};
     let dir = tempfile::tempdir().unwrap();
@@ -656,30 +657,35 @@ fn t_data_24_only_the_owner_can_change_the_durable_root() {
     };
     store
         .write(|w| {
-            w.initialize_root(owner)?;
+            w.initialize_root(Some(owner))?;
             w.create_instance(instance, &Default::default())
         })
         .unwrap();
-    assert!(
-        store
-            .write(|w| w.designate_root(other, Some(instance.id)))
-            .is_err()
-    );
-    assert!(
-        store
-            .write(|w| w.designate_root(owner, Some(Id::from_bytes([5; 32]))))
-            .is_err()
-    );
-    store
-        .write(|w| w.designate_root(owner, Some(instance.id)))
-        .unwrap();
+    assert!(!designate_root(&mut store, other, b"other", Some(instance.id)).unwrap());
+    assert!(designate_root(&mut store, owner, b"missing", Some(Id::from_bytes([5; 32]))).is_err());
+    assert!(designate_root(&mut store, owner, b"first", Some(instance.id)).unwrap());
     drop(store);
     let mut store = Store::open(&path).unwrap();
     assert_eq!(
         store.reader().unwrap().read(|s| s.root_instance()).unwrap(),
         Some(instance)
     );
-    store.write(|w| w.designate_root(owner, None)).unwrap();
+    assert!(designate_root(&mut store, owner, b"clear", None).unwrap());
+    store
+        .set_member(Subject::Principal(owner), Some(Role::Owner))
+        .unwrap();
+    store
+        .set_member(Subject::Principal(other), Some(Role::Owner))
+        .unwrap();
+    assert!(designate_root(&mut store, other, b"clear", Some(instance.id)).unwrap());
+    assert_eq!(
+        store.reader().unwrap().read(|s| s.root_instance()).unwrap(),
+        Some(instance)
+    );
+    store.set_member(Subject::Principal(owner), None).unwrap();
+    assert!(!designate_root(&mut store, owner, b"first", Some(instance.id)).unwrap());
+    assert!(!designate_root(&mut store, owner, b"removed", None).unwrap());
+    assert!(designate_root(&mut store, other, b"final", None).unwrap());
     assert!(
         store
             .reader()

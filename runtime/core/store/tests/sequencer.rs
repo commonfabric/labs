@@ -2033,3 +2033,63 @@ fn source_events_replay_the_original_files_and_roll_back_with_the_log() {
     assert_eq!(report.durable.batch, 3);
     assert!(report.outcomes[0].0 > second_ingress);
 }
+
+#[test]
+fn membership_survives_rewind_restore_and_plan_upgrade() {
+    use commonfabric_core_store::{
+        events::PrincipalId,
+        members::{Role, Subject},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    let backup = dir.path().join("backup");
+    let founder = Subject::Principal(PrincipalId([0; 32]));
+    let second = Subject::Principal(PrincipalId([1; 32]));
+    let mut store = installed(&path);
+    store.set_member(founder, Some(Role::Owner)).unwrap();
+    store
+        .set_member(Subject::Everyone, Some(Role::Reader))
+        .unwrap();
+    store.park().unwrap();
+    std::fs::copy(&path, &backup).unwrap();
+
+    let mut store = Store::open(&path).unwrap();
+    let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+    seq.submit(
+        vec![event(1)],
+        &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(row(1, 0, 1))),
+        BatchOptions::default(),
+    )
+    .unwrap();
+    store.set_member(second, Some(Role::Owner)).unwrap();
+    store.set_member(founder, None).unwrap();
+    store
+        .set_member(Subject::Everyone, Some(Role::Writer))
+        .unwrap();
+    let check = |store: &Store| {
+        assert_eq!(store.members().get(founder), None);
+        assert_eq!(store.members().get(second).unwrap().role, Role::Owner);
+        let everyone = store.members().get(Subject::Everyone).unwrap();
+        assert_eq!((everyone.role, everyone.changed_at), (Role::Writer, 5));
+    };
+    assert_eq!(rows(&store)[&RELATION].len(), 1);
+    let old = store
+        .reader()
+        .unwrap()
+        .read(|s| rebuild_at_batch(s, 0, 0, &[RELATION]))
+        .unwrap();
+    assert!(old[&RELATION].is_empty());
+    check(&store);
+    store.park().unwrap();
+
+    std::fs::copy(backup, &path).unwrap();
+    let mut store = Store::open(&path).unwrap();
+    assert!(rows(&store)[&RELATION].is_empty());
+    check(&store);
+    let mut upgrade = plan();
+    upgrade.types.push(TypeDef::Unit);
+    store.install_plan(&upgrade).unwrap();
+    store.park().unwrap();
+    check(&Store::open(&path).unwrap());
+}

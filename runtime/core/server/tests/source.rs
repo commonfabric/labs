@@ -2530,3 +2530,172 @@ async fn manifest_paths_and_executable_hashes_are_checked_before_installation() 
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn every_current_owner_can_save_and_recompile_without_reconfiguring_the_worker() {
+    use commonfabric_core_exec::roles::{Role, Subject};
+
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(CompileMode::InProcess);
+    let path = dir.path().join("space.sqlite");
+    let first = principal(1);
+    let second = principal(2);
+    let mut store = Store::open(&path).unwrap();
+    for actor in [first, second] {
+        store
+            .set_member(Subject::Principal(actor), Some(Role::Owner))
+            .unwrap();
+    }
+    store.park().unwrap();
+
+    let space = start(dir.path());
+    let service = PatternService::new(&space, first, &pool, Arc::new(FixtureEmitter(1))).unwrap();
+    let frame = request().encode().unwrap();
+    let saved = service.save(second, &frame).await.unwrap();
+    let hash = saved.source.plan_hash;
+    let service = PatternService::new(&space, first, &pool, Arc::new(FixtureEmitter(2))).unwrap();
+    let upgraded = service.recompile_plan(second, hash).await.unwrap();
+    assert_eq!(upgraded.recompiled_from, Some(hash));
+    space.shutdown().await.unwrap();
+
+    let mut store = Store::open(&path).unwrap();
+    store
+        .set_member(Subject::Principal(first), Some(Role::Writer))
+        .unwrap();
+    store.park().unwrap();
+    let space = start(dir.path());
+    let service = PatternService::new(&space, first, &pool, Arc::new(FixtureEmitter(3))).unwrap();
+    assert!(matches!(
+        service.save(first, &frame).await,
+        Err(SaveError::Refused)
+    ));
+    assert!(matches!(
+        service.recompile_plan(first, hash).await,
+        Err(SaveError::Refused)
+    ));
+    service
+        .recompile_plan(second, upgraded.source.plan_hash)
+        .await
+        .unwrap();
+    space.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_second_owner_can_fetch_and_save_only_in_the_space_that_admits_them() {
+    use commonfabric_core_exec::roles::{Role, Subject};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let public = root.join("public");
+    fs::create_dir(&public).unwrap();
+    let mut plan = fixture::fixture();
+    fixture::scan_template(&mut plan, fixture::REL, fixture::ROW).prediction =
+        Prediction::ConfirmedOnly;
+    let hash = executable_hash(&plan).unwrap();
+    fs::write(
+        root.join(format!("{}.plan", hex(&hash.0))),
+        encode_executable(&plan).unwrap(),
+    )
+    .unwrap();
+    let mut spaces = vec![];
+    for n in 1..=3 {
+        let path = root.join(format!("{n}.sqlite"));
+        let mut store = Store::open(&path).unwrap();
+        install_with_bundle(&mut store, &plan, &bundle());
+        store
+            .set_member(Subject::Principal(principal(1)), Some(Role::Owner))
+            .unwrap();
+        if n == 1 {
+            store
+                .set_member(Subject::Principal(principal(2)), Some(Role::Owner))
+                .unwrap();
+        } else if n == 2 {
+            store
+                .set_member(Subject::Everyone, Some(Role::Reader))
+                .unwrap();
+        }
+        store.park().unwrap();
+        spaces.push(json!({"space_id":hex(&[n;32]),"sqlite_path":path,"plan_hash":hex(&hash.0)}));
+    }
+    let config =
+        serde_json::from_value(json!({"spaces":spaces,"plans_dir":root,"workers":1,"readers":1}))
+            .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, done) = oneshot::channel();
+    let compile = CompileConfig {
+        mode: CompileMode::InProcess,
+        ..Default::default()
+    };
+    let task = tokio::spawn(commonfabric_core_server::http::serve_multi_with_compiler(
+        listener,
+        public,
+        auth(),
+        config,
+        compile,
+        async {
+            let _ = done.await;
+        },
+    ));
+    let save = |space| SourceMessage::SavePattern {
+        request_id: 1,
+        space: vec![space; 32],
+        expected_plan_hash: None,
+        lock_mode: crab::LockMode::Init,
+        bundle: crab::SourceBundle {
+            entry: "main.tsx".into(),
+            lock: None,
+            modules: [(
+                "main.tsx".into(),
+                r#"import {pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s.title}</div>}));"#
+                    .into(),
+            )]
+            .into(),
+        },
+    };
+    let (mut owner, _) = connect(addr, 1, hash, 2, true).await;
+    let fetch = SourceMessage::FetchSource {
+        request_id: 2,
+        space: vec![1; 32],
+        plan_hash: hash.0,
+    };
+    assert!(matches!(
+        exchange(&mut owner, fetch).await,
+        SourceMessage::SourceReply {
+            result: SourceResult::Found { .. },
+            ..
+        }
+    ));
+    let result = exchange(&mut owner, save(1)).await;
+    assert!(
+        matches!(
+            result,
+            SourceMessage::SavePatternResult {
+                result: SaveResult::Accepted { .. },
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+    let (mut reader, _) = connect(addr, 2, hash, 2, true).await;
+    assert!(matches!(
+        exchange(&mut reader, save(2)).await,
+        SourceMessage::SavePatternResult {
+            result: SaveResult::Refused,
+            ..
+        }
+    ));
+    send_event(&mut reader, 2, hash, b"reader").await;
+    assert!(matches!(
+        outcome(&mut reader, b"reader").await,
+        Outcome::Refused { .. }
+    ));
+    let mut denied = authenticate(addr, 3, 2).await;
+    assert!(matches!(
+        timeout(LIMIT, denied.next()).await.unwrap(),
+        Some(Ok(Message::Close(_)))
+    ));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
