@@ -256,6 +256,11 @@ impl Live {
                         resolved.bindings.insert(input, binding);
                     }
                 }
+                if !*root {
+                    resolved
+                        .derived
+                        .extend(resolved.empty_members.iter().copied());
+                }
                 let bindings = &resolved.bindings;
                 let initial = if args.len() == 4 {
                     if !*root

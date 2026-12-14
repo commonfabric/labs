@@ -12,6 +12,7 @@ mod member;
 pub(super) use member::Members;
 mod read;
 mod ui;
+mod windows;
 
 pub(super) use ui::Ui;
 
@@ -43,6 +44,12 @@ use commonfabric_core_store::{
 };
 pub(super) use read::Read;
 use std::collections::BTreeMap;
+
+/// Occurrence flags are scoped to a single authenticated connection.
+pub(super) type SessionColumns = BTreeMap<
+    ([u8; 32], [u8; 32], PlanHash, [u8; 32], FieldUse),
+    commonfabric_core_store::instances::Labeled,
+>;
 
 pub(super) struct Worker {
     mounts: std::cell::RefCell<ui::Mounts>,
@@ -93,6 +100,7 @@ impl Worker {
 }
 
 struct Projection {
+    origins: BTreeMap<SubPlanUseId, pattern::Origin>,
     borrowed: std::collections::BTreeSet<RelationId>,
     external_fields: std::collections::BTreeSet<FieldUse>,
     contextual: context::Rows,
@@ -414,6 +422,26 @@ impl Execution<'_> {
             reader
                 .read(|s| compose::flags(s, plan, &principal, &mut rows))
                 .ok()?;
+            if let Some(peer) = peer {
+                let flags = peer.columns.lock().ok()?;
+                for row in &mut rows {
+                    for (field, scope) in &plan.interface.field_scopes {
+                        if *scope == Scope::PerSession
+                            && row.relation == field.relation
+                            && let Some(value) = flags.get(&(
+                                self.core?.space_id(),
+                                instance,
+                                installed.hash,
+                                row.row.id,
+                                field.clone(),
+                            ))
+                        {
+                            row.row.fields.insert(field.field.0, value.value.clone());
+                            row.row.field_labels.insert(field.field.0, value.label);
+                        }
+                    }
+                }
+            }
         }
         let mut policy = BrowserPolicy {
             instance,
@@ -600,8 +628,9 @@ impl Execution<'_> {
             vec![]
         };
         let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
+        let mut origins = BTreeMap::new();
         for item in patterns {
-            item.restore(self.live?, &mut world, &store, &mut labels)?;
+            item.restore(self.live?, &mut world, &mut origins, &store, &mut labels)?;
         }
         inputs::attach(plan, &policy, &mut world)?;
         if installed.branch.is_none() {
@@ -654,6 +683,62 @@ impl Execution<'_> {
         } else {
             BTreeMap::new()
         };
+        // Only the authenticated root declaration can establish that an
+        // optional local wish has no export. A denied read stays unavailable.
+        if !configured
+            && installed.branch.is_none()
+            && let (Some(live), Some(peer)) = (self.live, peer)
+            && peer.verified.unrestricted()
+            && !peer.session.acts_for
+        {
+            for (&input, slot) in &plan.inputs {
+                let Some(wish) = &slot.wish else { continue };
+                if wish.source != WishSource::Space
+                    || !matches!(plan.types[slot.ty.0 as usize], TypeDef::Optional { .. })
+                    || world.inputs.contains_key(&input)
+                {
+                    continue;
+                }
+                let Some(root) = reader.read(|s| s.root_instance()).ok()? else {
+                    continue;
+                };
+                let Some(bytes) = reader.read(|s| s.plan_bytes(root.plan)).ok()? else {
+                    continue;
+                };
+                let root_plan = decode_executable(&bytes).ok()?;
+                if executable_hash(&root_plan).ok()? != root.plan
+                    || !live.core.live_instance(root.id)
+                    || reader
+                        .read(|s| s.instance_label(root.id))
+                        .ok()?
+                        .unwrap_or(0)
+                        != 0
+                    || root_plan
+                        .interface
+                        .outputs
+                        .values()
+                        .any(|o| o.name.current == wish.name)
+                {
+                    continue;
+                }
+                for (&q, query) in &plan.queries {
+                    for param in &query.parameters {
+                        if matches!(param.source,ParameterSource::Input{input:i} if i==input) {
+                            world
+                                .query_parameters
+                                .entry((q, param.id))
+                                .or_insert_with(|| {
+                                    commonfabric_core_exec::Datum::new(
+                                        commonfabric_core_exec::Value::Undefined,
+                                        labels.public(),
+                                    )
+                                });
+                        }
+                    }
+                }
+                dependencies.insert(*root.id.as_bytes());
+            }
+        }
         if let Some(person) = delegated.or(fallback.person) {
             let permitted = crate::describe::clearance(person, &store);
             for value in classes.values() {
@@ -676,6 +761,7 @@ impl Execution<'_> {
             policy.access.display.push(fact);
         }
         Some(Projection {
+            origins,
             borrowed,
             external_fields,
             contextual,

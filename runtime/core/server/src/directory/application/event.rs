@@ -126,7 +126,7 @@ impl Live {
         }
         // Intern the plan's public certification shapes. The executor alone
         // attaches witnesses after checking the actual writer and review.
-        let certificates = installed
+        let mut certificates = installed
             .plan
             .policies
             .values()
@@ -155,6 +155,13 @@ impl Live {
                 })
             })
             .collect::<Vec<_>>();
+        // A fresh directory instance has no configured bootstrap catalog.
+        // Register the class used to log this authenticated session's inputs.
+        if let Some(ui) = ui
+            && ui.supplied(self.core.store(), actor).is_none()
+        {
+            certificates.push(authored(actor));
+        }
         let home = installed.plan.inputs.values().any(|i| {
             i.wish
                 .as_ref()
@@ -276,7 +283,7 @@ impl Live {
                         registry,
                     )
                 };
-                let prepared = match prepared {
+                let mut prepared = match prepared {
                     Err(class @ (ReasonClass::Invalid | ReasonClass::NotFound)) => Err(class),
                     Err(class) => Ok((
                         EventOverlay::new(invocation(
@@ -294,6 +301,10 @@ impl Live {
                 };
                 // Each admission consumes one ingress. Both writers replenish
                 // the same reservation only after the durable decision.
+                let session_columns = prepared
+                    .as_mut()
+                    .ok()
+                    .map(|(_, _, effects)| std::mem::take(&mut effects.session_columns));
                 let destination = prepared
                     .as_ref()
                     .ok()
@@ -369,6 +380,14 @@ impl Live {
                     let edits = ui.edits.take();
                     changed |= !edits.is_empty();
                     controls.lock().expect("live controls").extend(edits);
+                }
+                if branch.is_none()
+                    && matches!(&outcome,Outcome::Receipt(r) if matches!(r.disposition,Disposition::Committed{..}))
+                    && let Some(flags) = session_columns
+                    && !flags.is_empty()
+                {
+                    peer.columns.lock().expect("session flags").extend(flags);
+                    changed = true;
                 }
                 if changed && let Some(target) = destination {
                     self.publish_response(target)?;
@@ -602,6 +621,7 @@ impl Execution<'_> {
             ),
         };
         let Projection {
+            origins,
             policy,
             session,
             mut world,
@@ -971,12 +991,33 @@ impl Execution<'_> {
                     if effects.child.is_some() || !matches!(input, Input::Verb(..)) {
                         return Err(ReasonClass::Policy);
                     }
-                    effects.child = Some(
+                    let child = if entry.bound_verbs.is_empty() {
                         super::compose::child(
                             live, installed, instance, entry, &world, &labels, &classes,
                         )
-                        .map_err(|_| ReasonClass::Policy)?,
-                    );
+                    } else {
+                        let mut staged = world.clone();
+                        apply_rows(&mut staged, &run.changes, &policy.partition.to_le_bytes());
+                        let frame = crate::exec_core::composition::Frame::directory(
+                            installed.hash,
+                            super::Id::from_bytes(instance),
+                            session.clone(),
+                            caller.clone(),
+                            staged,
+                            positions.space,
+                        );
+                        super::compose::capture(
+                            live,
+                            peer.ok_or(ReasonClass::Policy)?,
+                            installed,
+                            entry,
+                            &frame,
+                            &origins,
+                            &labels,
+                            &classes,
+                        )
+                    };
+                    effects.child = Some(child.map_err(|_| ReasonClass::Policy)?);
                 }
                 Change::Enqueue(id, payload) => {
                     let effect = &plan.effects[id];
@@ -1195,19 +1236,36 @@ impl Execution<'_> {
                         .changes
                         .iter()
                         .any(|s| matches!(&s.change,Change::Set(row,f,_) if *row==k && *f==field));
-                    if written {
-                        if *scope != Scope::PerUser || installed.branch.is_some() {
+                    let created = run
+                        .changes
+                        .iter()
+                        .any(|s| matches!(&s.change,Change::Create(row,_) if *row==k));
+                    if written || created && *scope == Scope::PerSession {
+                        if installed.branch.is_some() {
                             return Err(ReasonClass::Policy);
                         }
-                        effects.flag(
-                            plan,
-                            &k,
-                            &column,
-                            commonfabric_core_store::instances::Labeled {
-                                value: client::encode_field(plan, def.fields[&field].ty.ty, v)?,
-                                label: class(&v.label)?,
-                            },
-                        );
+                        let value = commonfabric_core_store::instances::Labeled {
+                            value: client::encode_field(plan, def.fields[&field].ty.ty, v)?,
+                            label: class(&v.label)?,
+                        };
+                        match scope {
+                            Scope::PerUser => effects.flag(plan, &k, &column, value),
+                            Scope::PerSession
+                                if matches!(input, Input::Verb(..)) && peer.is_some() =>
+                            {
+                                effects.session_columns.insert(
+                                    (
+                                        self.core.ok_or(ReasonClass::Policy)?.space_id(),
+                                        instance,
+                                        installed.hash,
+                                        id,
+                                        column.clone(),
+                                    ),
+                                    value,
+                                );
+                            }
+                            _ => return Err(ReasonClass::Policy),
+                        }
                     }
                     let constant = def.fields[&field].default.ok_or(ReasonClass::Policy)?;
                     let Constant::Value { value, .. } = &plan.constants[constant.0 as usize] else {
@@ -1215,9 +1273,6 @@ impl Execution<'_> {
                     };
                     let initial =
                         commonfabric_core_exec::eval::constant_datum(value, &labels.public());
-                    if !written && v.value != initial.value && *scope == Scope::PerSession {
-                        return Err(ReasonClass::Policy);
-                    }
                     stored.fields.insert(
                         field.0,
                         client::encode_field(plan, def.fields[&field].ty.ty, &initial)?,
@@ -1235,7 +1290,22 @@ impl Execution<'_> {
                     Value::Reference(commonfabric_core_exec::Reference::Pattern { .. })
                 ) {
                     if origin.0 == instance {
-                        return Err(ReasonClass::Policy);
+                        let Value::Reference(commonfabric_core_exec::Reference::Pattern {
+                            use_id,
+                            ..
+                        }) = &*v.value
+                        else {
+                            return Err(ReasonClass::Invalid);
+                        };
+                        let source = origins.get(use_id).ok_or(ReasonClass::Policy)?;
+                        if !world.configured.values().any(|item| item.value == v.value) {
+                            return Err(ReasonClass::Policy);
+                        }
+                        stored.fields.insert(
+                            field.0,
+                            commonfabric_core_store::schema::Value::Ref(source.digest),
+                        );
+                        continue;
                     }
                     let config = super::pattern::Configuration::new(
                         self.live.ok_or(ReasonClass::Policy)?,

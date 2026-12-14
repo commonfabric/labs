@@ -8,6 +8,7 @@ import {
   spaceArguments,
 } from "../../src/protocol/mod.ts";
 import { readValue } from "../../src/protocol/outcome.ts";
+import type { RenderEvent } from "../../src/render/mod.ts";
 import type { RowDriver } from "../../src/driver/mod.ts";
 
 import { readCoreReply } from "../../src/protocol/binary.ts";
@@ -30,7 +31,28 @@ export async function coldPaint(first: FirstMessage, wasm: WebAssembly.Module) {
     const bytes = readCoreReply(await core.tick(Date.now()));
     stage = "decode";
     const batch = browserCoreCodec.decodeChanges(bytes);
-    return { bytes, edits: batch.changes.length };
+    return {
+      bytes,
+      edits: batch.changes.length,
+      async submit(event: RenderEvent) {
+        const reply = browserCoreCodec.decodeSubmit(
+          readCoreReply(
+            await core.submit(
+              browserCoreCodec.encodeGesture(event),
+              Date.now(),
+            ),
+          ),
+        );
+        if (!reply.event) {
+          throw new Error("Gesture produced no directory event");
+        }
+        // Each cold core starts with the same event ordinal on this session.
+        return {
+          ...reply.event,
+          clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+        };
+      },
+    };
   } catch (error) {
     return { failure: stage + " " + String(error) };
   }

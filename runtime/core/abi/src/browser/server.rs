@@ -82,6 +82,22 @@ fn policy(write: &mut Writer, p: &BrowserPolicy) -> Result<()> {
         write.u32(id.0)?;
         binary(write, floor)?;
     }
+    // The reserved count cannot be a valid input table length. Keeping
+    // this extension inside its policy lets frames concatenate subscriptions.
+    if let Some(mounts) = &p.mounts {
+        write.u32(u32::MAX)?;
+        count(write, mounts.len())?;
+        for m in mounts {
+            write.u32(m.parent)?;
+            write.u32(m.template.0)?;
+            write.bytes(m.row.as_bytes())?;
+            write.u32(m.slot)?;
+            write.bytes(m.instance.as_bytes())?;
+            write.bytes(&m.plan.0)?;
+            write.u32(m.view.0)?;
+            super::views::write(write, &m.changes)?;
+        }
+    }
     count(write, p.inputs.len())?;
     for (id, field) in &p.inputs {
         write.u32(id.0)?;

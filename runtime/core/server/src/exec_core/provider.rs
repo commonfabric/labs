@@ -13,7 +13,7 @@ use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::instances::InterfaceCell;
 use std::rc::Rc;
 
-pub(super) struct Provider<'a> {
+pub(crate) struct Provider<'a> {
     plan: &'a ExecutablePlan,
     assets: &'a PlanAssets,
     identity: &'a SpaceIdentity,
@@ -79,7 +79,87 @@ impl projection::Read<'_> {
 }
 
 impl<'a> Provider<'a> {
-    pub fn load(
+    /// Builds array inputs from the member's own authenticated singleton.
+    /// Empty arrays carry the same membership label as populated ones.
+    pub(crate) fn arrays(
+        evaluator: &Evaluator<'a>,
+        assets: &'a PlanAssets,
+        collection: Id,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<Self> {
+        let plan = evaluator.plan();
+        let mut provider = Self {
+            plan,
+            assets,
+            identity: evaluator.identity,
+            public: labels.public(),
+            inputs: BTreeMap::new(),
+            members: BTreeMap::new(),
+            handles: BTreeSet::new(),
+            mounted: Default::default(),
+        };
+        for view in plan.views.values() {
+            for binding in &view.inputs {
+                if let ViewInput::Binding { input } = binding
+                    && matches!(
+                        plan.types[plan.inputs[input].ty.0 as usize],
+                        TypeDef::Array { .. }
+                    )
+                    && !provider.inputs.contains_key(input)
+                    && plan.inputs[input].wish.is_none()
+                    && (evaluator.world.inputs.contains_key(input)
+                        || plan.inputs[input].default.is_some())
+                {
+                    provider.array(evaluator, labels, *input, collection)?;
+                }
+            }
+        }
+        Ok(provider)
+    }
+
+    fn array(
+        &mut self,
+        evaluator: &Evaluator,
+        labels: &mut LabelDictionary,
+        input: InputId,
+        collection: Id,
+    ) -> HostResult<()> {
+        let array = checked(evaluator.input(input, labels))?;
+        let Value::Array(items) = &*array.value else {
+            return Err("Expected collection input".into());
+        };
+        let rows = items
+            .iter()
+            .enumerate()
+            .map(|(index, record)| {
+                let ordinal = index as u64;
+                let id = mint(
+                    self.identity,
+                    &Cause::Occurrence {
+                        collection,
+                        ingress: u64::from(input.0),
+                        ordinal,
+                    },
+                );
+                OutputRow {
+                    id,
+                    record: record.clone(),
+                    order: Rc::new(QueryOrder::Ordinal(ordinal)),
+                }
+            })
+            .collect();
+        self.inputs.insert(
+            input,
+            QueryOutput {
+                rows,
+                existence: array.label,
+                cursors: Default::default(),
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn load(
         read: &'a projection::Read,
         evaluator: &Evaluator<'a>,
         demand: &Demand,
@@ -238,40 +318,9 @@ impl<'a> Provider<'a> {
                 plan.types[plan.inputs[&input].ty.0 as usize],
                 TypeDef::Array { .. }
             ) {
-                let array = checked(evaluator.input(input, labels))?;
-                let Value::Array(items) = &*array.value else {
-                    return Err("Expected collection input".into());
-                };
                 let collection =
                     Id::from_bytes(demand.subscription.instance.as_slice().try_into()?);
-                let rows = items
-                    .iter()
-                    .enumerate()
-                    .map(|(index, record)| {
-                        let ordinal = index as u64;
-                        let id = mint(
-                            read.identity,
-                            &Cause::Occurrence {
-                                collection,
-                                ingress: u64::from(input.0),
-                                ordinal,
-                            },
-                        );
-                        OutputRow {
-                            id,
-                            record: record.clone(),
-                            order: Rc::new(QueryOrder::Ordinal(ordinal)),
-                        }
-                    })
-                    .collect();
-                provider.inputs.insert(
-                    input,
-                    QueryOutput {
-                        rows,
-                        existence: array.label,
-                        cursors: Default::default(),
-                    },
-                );
+                provider.array(evaluator, labels, input, collection)?;
             }
         }
         Ok(provider)

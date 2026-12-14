@@ -151,8 +151,70 @@ impl Live {
                         }
                     })
                 });
+                let occurrence = &host.world.rows[&row];
+                let mark = current
+                    .labels
+                    .join_ids(&occurrence.existence, &occurrence.fields[&field].label)
+                    .ok()?;
+                let has_view = crate::http::root_view(&target.plan).is_some();
+                let flag = |b| commonfabric_core_exec::Datum::new(Value::Bool(b), mark.clone());
+                host.world
+                    .member_unavailable
+                    .insert((id, interface, None), flag(false));
+                host.world.member_values.insert(
+                    (id, interface, None),
+                    commonfabric_core_exec::Datum::new(
+                        if has_view {
+                            Value::Some(flag(true))
+                        } else {
+                            Value::Undefined
+                        },
+                        mark.clone(),
+                    ),
+                );
                 for (&export, required) in &contract.outputs {
+                    let missing = !pd
+                        .plan
+                        .interface
+                        .outputs
+                        .values()
+                        .any(|o| o.name.accepts(&required.name));
+                    let absent = |ty: TypeId| matches!(d.plan.types[ty.0 as usize],TypeDef::Optional{value} if missing || matches!(d.plan.types[value.0 as usize],TypeDef::Reference{kind:RefKind::Writable{..}}));
+                    if absent(required.ty.ty) {
+                        host.world.member_values.insert(
+                            (id, interface, Some(export)),
+                            commonfabric_core_exec::Datum::new(Value::Undefined, mark.clone()),
+                        );
+                    }
                     let name = String::from_utf16(&required.name.current.to_utf16()).ok()?;
+                    // A read does not grant a writable endpoint. An optional
+                    // setter stays absent until the host supplies a grant.
+                    // A declared value that fails its read remains unavailable.
+                    if let Some(slot) = input
+                        && let Some(&number) = d
+                            .lock
+                            .exports
+                            .active
+                            .get(&format!("member:{}.{}.{}", d.name, slot, name))
+                        && let Some(def) = d.plan.inputs.get(&InputId(number))
+                        && absent(def.ty)
+                    {
+                        let argument = InputId(number);
+                        let absent =
+                            commonfabric_core_exec::Datum::new(Value::Undefined, mark.clone());
+                        current.home_inputs.insert(argument, absent.clone());
+                        for (&q, query) in &d.plan.queries {
+                            for param in &query.parameters {
+                                if matches!(param.source,ParameterSource::Input{input} if input==argument)
+                                {
+                                    host.world
+                                        .query_parameters
+                                        .insert((q, param.id), absent.clone());
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let Ok(value) = frame.export(
                         &pd,
                         &self.application.identity,
@@ -235,6 +297,7 @@ use commonfabric_core_store::{
 
 #[derive(Default)]
 pub(super) struct Effects {
+    pub session_columns: SessionColumns,
     pub child: Option<Child>,
     pub edits: Vec<(commonfabric_core_store::sequencer::text::Field, Staged, u32)>,
     pub patterns: Vec<(LineageId, pattern::Configuration)>,
@@ -243,6 +306,7 @@ pub(super) struct Effects {
 }
 
 pub(super) struct Child {
+    label: u32,
     plan: ExecutablePlan,
     instance: Instance,
     bindings: BTreeMap<InputId, Binding>,
@@ -275,6 +339,9 @@ impl Effects {
         if let Some(child) = &self.child {
             writer.install_child(&child.plan)?;
             writer.create_linked(child.instance, &child.bindings)?;
+            if child.label != 0 {
+                writer.label_instance(child.instance.id, child.label)?;
+            }
             writer.record_admin(
                 batch,
                 actor,
@@ -394,6 +461,7 @@ pub(super) fn child(
         );
     }
     Ok(Child {
+        label: 0,
         instance: Instance {
             id: *id,
             owner: None,
@@ -474,4 +542,87 @@ impl Effects {
         self.flags
             .push((plan.header.lineage, flag_key(plan, column), key.id, value))
     }
+}
+
+/// Resolve the configured declaration at the same snapshot that selected the
+/// picker entry. The new statement must already exist in the staged world.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn capture(
+    live: &Live,
+    peer: &Peer,
+    installed: &InstancePlan,
+    entry: &Staged,
+    frame: &Frame,
+    origins: &BTreeMap<SubPlanUseId, pattern::Origin>,
+    labels: &LabelDictionary,
+    classes: &LabelStore,
+) -> HostResult<Child> {
+    let Change::CreateInstance { target, instance } = &entry.change else {
+        return Err("Missing application".into());
+    };
+    let Value::Reference(Reference::Pattern { use_id, bindings }) = &*target.value else {
+        return Err("Missing configuration".into());
+    };
+    let origin = origins.get(use_id).ok_or("Unknown configuration")?;
+    let source = live
+        .instance_plan(peer, *origin.id.as_bytes(), None)
+        .ok_or("Missing configurator")?;
+    let host = Program::load(live.core.store(), installed).ok_or("Missing host")?;
+    let source = Program::load(live.core.store(), &source).ok_or("Missing origin")?;
+    let d = source.declaration();
+    let SubPlanTarget::Plan { hash } = d.plan.sub_plans[use_id].target else {
+        return Err("Invalid configuration".into());
+    };
+    let plan = source
+        .assets
+        .entries
+        .get(&hash)
+        .ok_or("Missing child")?
+        .installed
+        .verified();
+    let name = source
+        .lock
+        .relations
+        .active
+        .iter()
+        .find_map(|(path, n)| {
+            plan.relations
+                .contains_key(&RelationId(*n))
+                .then(|| path.rsplit_once('/').map(|(root, _)| root))?
+        })
+        .ok_or("Missing declaration")?;
+    let child = Declaration {
+        plan,
+        lock: &source.lock,
+        name,
+    };
+    let mut endpoints = BTreeMap::new();
+    for v in bindings.values() {
+        let Value::Reference(Reference::Handle(id)) = *v.value else {
+            return Err("Missing handle".into());
+        };
+        if !entry.bound_verbs.contains_key(&id) {
+            endpoints.insert(
+                id,
+                live.instance_plan(peer, *id.as_bytes(), None)
+                    .ok_or("Missing provider")?
+                    .hash,
+            );
+        }
+    }
+    let class = |l: &commonfabric_core_kernel::TimedLabel| -> HostResult<u32> {
+        classes
+            .find_class(labels.resolve(l)?)
+            .ok_or_else(|| "Missing capture label".into())
+    };
+    if target.label != entry.label || instance.label != entry.label {
+        return Err("Inconsistent instance label".into());
+    }
+    let captured = frame.capture(&host.declaration(), &d, &child, entry, &endpoints, class)?;
+    Ok(Child {
+        label: class(&entry.label)?,
+        plan: child.plan.executable().clone(),
+        instance: captured.instance,
+        bindings: captured.inputs,
+    })
 }

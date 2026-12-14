@@ -428,6 +428,8 @@ impl Identifiers {
     }
 }
 
+pub use crate::browser::released_mounts;
+
 #[cfg(test)]
 mod tests {
     use super::*;

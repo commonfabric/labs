@@ -105,7 +105,17 @@ pub(super) fn handles(live: &Live, peer: &Peer, message: &ClientMessage) -> bool
             .reader
             .borrow_mut()
             .read(|s| s.bindings(commonfabric_core_ir::identity::Id::from_bytes(instance)))
-            .is_ok_and(|b| !b.is_empty())
+            .is_ok_and(|b| {
+                !b.is_empty()
+                    || plan.plan.inputs.values().any(|i| {
+                        matches!(
+                            plan.plan.types[i.ty.0 as usize],
+                            commonfabric_core_ir::plan::TypeDef::Reference {
+                                kind: commonfabric_core_ir::plan::RefKind::Members { .. }
+                            }
+                        )
+                    })
+            })
     {
         return false;
     }

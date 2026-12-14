@@ -101,7 +101,6 @@ impl<'a> Reader<'a> {
         Ok(bytes)
     }
 
-    #[cfg(feature = "tooling")]
     pub fn remaining(&self) -> &'a [u8] {
         self.0
     }

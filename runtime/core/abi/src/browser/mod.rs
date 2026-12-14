@@ -637,8 +637,26 @@ fn read_policy(read: &mut Reader) -> Result<BrowserPolicy> {
     let access = decode_binary(read)?;
     let bindings = table(read, 8, |r| Ok((PolicyId(r.u32()?), r.u32()?)))?;
     let floors = table(read, 8, |r| Ok((PolicyId(r.u32()?), decode_binary(r)?)))?;
+    let mounts = if read.remaining().starts_with(&u32::MAX.to_le_bytes()) {
+        read.u32()?;
+        Some(list(read, |r| {
+            Ok(commonfabric_core_exec::client::views::Mount {
+                parent: r.u32()?,
+                template: TemplateId(r.u32()?),
+                row: id_from_bytes(&r.fixed()?),
+                slot: r.u32()?,
+                instance: id_from_bytes(&r.fixed()?),
+                plan: PlanHash(r.fixed()?),
+                view: ViewId(r.u32()?),
+                changes: views::read(r)?,
+            })
+        })?)
+    } else {
+        None
+    };
     let inputs = policy_inputs(read)?;
     Ok(BrowserPolicy {
+        mounts,
         inputs,
         position,
         time,
@@ -1273,6 +1291,48 @@ pub fn decode_projection(
     let changes = views::read(&mut input).ok()?;
     input.finish().ok()?;
     Some(changes)
+}
+
+/// Extracts typed identifiers from the child windows on the socket's
+/// selected delivery, after backpressure and subscription cancellation.
+#[cfg(feature = "tooling")]
+pub fn released_mounts(bytes: &[u8], delta: bool) -> Option<Vec<[u8; 32]>> {
+    use commonfabric_core_exec::client::views::Edit;
+    let mut input = Reader::payload(bytes);
+    let count = if delta {
+        input.count(MAX_ITEMS, 4).ok()?
+    } else {
+        identifier(&mut input).ok()?;
+        input.text_bytes().ok()?;
+        identifier(&mut input).ok()?;
+        identifier(&mut input).ok()?;
+        input.take(36).ok()?;
+        list(&mut input, |r| literal(r, 0)).ok()?;
+        optional(&mut input, |r| r.fixed::<32>()).ok()?;
+        optional(&mut input, |r| r.u32()).ok()?;
+        1
+    };
+    let mut ids = vec![];
+    for _ in 0..count {
+        if delta {
+            input.u32().ok()?;
+        }
+        for m in read_policy(&mut input).ok()?.mounts.unwrap_or_default() {
+            ids.push(*m.instance.as_bytes());
+            for edit in m.changes.values().flatten() {
+                if let Edit::Update { id, fields, .. } = edit {
+                    ids.push(*id.as_bytes());
+                    for field in fields.values().flatten() {
+                        ids.extend(field.references.keys().copied());
+                        if let Some(schema::Value::Ref(target)) = field.value {
+                            ids.push(target);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(ids)
 }
 
 #[cfg(test)]

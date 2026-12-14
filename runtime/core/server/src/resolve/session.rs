@@ -240,8 +240,16 @@ impl SessionIds {
     /// backpressure has discarded superseded frames.
     pub(crate) fn delivery(&mut self, space: Identifier, message: &crate::protocol::ServerMessage) {
         use crate::protocol::{Disposition, Outcome, ServerMessage, Shown, call};
+        let mut mounted = |table: &[u8], delta| {
+            if let Some(ids) = commonfabric_core_abi::resolve::released_mounts(table, delta) {
+                for id in ids {
+                    self.sent(space, id);
+                }
+            }
+        };
         match message {
             ServerMessage::First(m) => {
+                mounted(&m.dictionaries.identifiers, false);
                 for rows in [&m.rows, &m.support_rows] {
                     self.rows(space, rows, false);
                 }
@@ -253,6 +261,7 @@ impl SessionIds {
                 }
             }
             ServerMessage::Frame(m) => {
+                mounted(&m.dictionaries.identifiers, true);
                 for delta in &m.deltas {
                     self.rows(space, &delta.delta, true);
                 }

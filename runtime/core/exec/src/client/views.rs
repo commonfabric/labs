@@ -67,6 +67,20 @@ pub struct Field {
     pub references: PlanTable<[u8; 32], RelationId>,
 }
 
+/// One checked child window. Parent zero denotes the subscription, and
+/// positive ordinals refer to earlier entries in the same delivery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mount {
+    pub parent: u32,
+    pub template: TemplateId,
+    pub row: Id,
+    pub slot: u32,
+    pub instance: Id,
+    pub plan: PlanHash,
+    pub view: ViewId,
+    pub changes: Changes,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Edit {
     Existence(Label),
@@ -209,6 +223,31 @@ pub fn pack(
     output: &QueryOutput,
     labels: &mut LabelDictionary,
 ) -> Result<Output, Refusal> {
+    let mut packed = pack_output(evaluator, display, id, output, labels, false)?;
+    packed.support = application_support(evaluator, display, id, &packed.rows, labels)?;
+    Ok(packed)
+}
+
+/// Packages the checked view alone when a directory writer resolves all
+/// captures. Unselected fields of the referenced rows stay on the server.
+pub fn pack_window(
+    evaluator: &Evaluator,
+    display: &Clearance,
+    id: ViewId,
+    output: &QueryOutput,
+    labels: &mut LabelDictionary,
+) -> Result<Output, Refusal> {
+    pack_output(evaluator, display, id, output, labels, true)
+}
+
+fn pack_output(
+    evaluator: &Evaluator,
+    display: &Clearance,
+    id: ViewId,
+    output: &QueryOutput,
+    labels: &mut LabelDictionary,
+    directory: bool,
+) -> Result<Output, Refusal> {
     let plan = evaluator.plan();
     let types = columns(plan, id)?;
     for clearance in [evaluator.session.clearance(), display] {
@@ -225,6 +264,14 @@ pub fn pack(
     for (&template_id, template) in plan.templates.iter().filter(|(_, t)| t.view == id) {
         let mut targets = None;
         for (key, hole) in &template.holes {
+            // An untrusted component cannot receive protected annotation
+            // ranges. Use an empty decoration list as the component default.
+            if directory
+                && matches!(&hole.sink,SinkClass::ComponentProperty{property} if property.index_key()==b"highlights")
+                && matches!(plan.types[hole.ty.0 as usize], TypeDef::Array { .. })
+            {
+                restricted.insert(hole.field, (template_id, *key));
+            }
             if matches!(&hole.sink, SinkClass::ComponentProperty { property } if property.index_key() == b"value")
                 && plan.text_editor(hole).is_none()
                 && !targets
@@ -266,6 +313,8 @@ pub fn pack(
                         || matches!(plan.types[ty.ty.0 as usize], TypeDef::Optional { .. })
                     {
                         Value::Undefined
+                    } else if matches!(plan.types[ty.ty.0 as usize], TypeDef::Array { .. }) {
+                        Value::Array(vec![])
                     } else {
                         Value::Text("".into())
                     };
@@ -284,9 +333,8 @@ pub fn pack(
             })
         })
         .collect::<Result<_, Refusal>>()?;
-    let support = application_support(evaluator, display, id, &rows, labels)?;
     let packed = Output {
-        support,
+        support: Default::default(),
         existence: portable(labels, &output.existence)?,
         rows,
         members: Default::default(),
@@ -589,7 +637,66 @@ pub fn check(
     image: &Image,
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
-    let delivered = restore(evaluator.plan(), image, labels)?;
+    check_output(evaluator, request, display, image, labels, false)
+}
+
+/// Checks a directory window whose member handles are consumed by the
+/// composition resolver, independently of the rendered child sinks.
+pub fn check_window(
+    evaluator: Evaluator,
+    request: &BrowserSubscription,
+    display: Clearance,
+    image: &Image,
+    labels: &mut LabelDictionary,
+) -> Result<(), Refusal> {
+    check_output(evaluator, request, display, image, labels, true)
+}
+
+fn check_output(
+    evaluator: Evaluator,
+    request: &BrowserSubscription,
+    display: Clearance,
+    image: &Image,
+    labels: &mut LabelDictionary,
+    directory: bool,
+) -> Result<(), Refusal> {
+    let plan = evaluator.plan();
+    let mut delivered = restore(plan, image, labels)?;
+    // A member reference selects an installed provider. It has already
+    // passed both read checks in pack. Exclude it from the display projection
+    // only when no template can also write the column to a DOM destination.
+    if directory {
+        for template in plan.templates.values() {
+            for site in projected::sites(&template.root) {
+                let TemplateNode::MemberView { member, .. } = site else {
+                    continue;
+                };
+                let field = template.holes[member].field;
+                let query = plan.views[&template.view].query;
+                if render::hole_targets(&template.root).contains_key(member)
+                    || plan
+                        .templates
+                        .values()
+                        .filter(|t| plan.views[&t.view].query == query)
+                        .flat_map(|t| t.holes.values())
+                        .filter(|h| h.field == field)
+                        .count()
+                        != 1
+                {
+                    continue;
+                }
+                for ((q, _), output) in delivered.iter_mut() {
+                    if *q == query {
+                        for row in &mut output.rows {
+                            if let Value::Record(fields) = Rc::make_mut(&mut row.record.value) {
+                                fields.remove(&field.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let sub = Subscription {
         space: request.space.clone(),
         instance: request.instance.clone(),
@@ -629,7 +736,18 @@ pub fn walk(
         request.view,
         &root,
         &mut read,
-        &mut |_, _, _, v| Ok(Some(v.clone())),
+        &mut |template, hole, _, v| {
+            // Walking selects regions and lists only. A wrapped member is
+            // resolved separately against its provider, never as a selector.
+            if matches!(*v.value, Value::Some(_))
+                && projected::sites(&plan.templates[&template].root)
+                    .iter()
+                    .any(|n| matches!(n,TemplateNode::MemberView{member,..} if *member==hole))
+            {
+                return Ok(None);
+            }
+            Ok(Some(v.clone()))
+        },
     )?;
     Ok(())
 }
