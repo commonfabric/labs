@@ -183,12 +183,14 @@ router's own change, and do not have to land before step 2 of the rollout.
   limits grow or the key reaches the verifier another way. The receipt names the
   statement's principal without signing as it, so the comparison between the two
   is of identifiers.
-- **How a routed statement travels.** `connection.auth` carries the record as
+- **How a routed `connection.auth` travels.** It carries the `mra1` record as
   base64url in a JSON frame, which would put the key's base58btc text under a
   second encoding, base64url over base58btc. No standard fixes how the record
   travels, and the key travels under one encoding, so either the record travels
   as a binary frame, or the frame carries the principal as a string of its own
-  beside the rest of the record.
+  beside the rest of the record. This is the one message it concerns: a
+  `session.open` and a direct `connection.auth` send their signer as a string
+  and their signature as bytes, and change in no other way than the rule gives.
 - **A request's two copies of its DID.** Whether a request sends two copies of
   the `did:key`, or one header carries the identifier. With two, a request's
   headers grow by about 2,600 characters, which matters to a server that limits
