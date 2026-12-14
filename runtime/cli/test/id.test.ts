@@ -169,8 +169,11 @@ describe("cli id", () => {
         received: unknown[],
       ) => Promise<void>,
     ): Promise<void> {
-      const pkcs8 = await Identity.generateKeyFile();
-      const did = (await Identity.fromKeyFile(pkcs8)).did();
+      const identity = await Identity.fromRaw(
+        crypto.getRandomValues(new Uint8Array(32)),
+      );
+      const pkcs8 = identity.toKeyFile();
+      const did = identity.did();
       const received: unknown[] = [];
       const server = Deno.serve(
         { hostname: "127.0.0.1", port: 0, onListen: () => {} },
