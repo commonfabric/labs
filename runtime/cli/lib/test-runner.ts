@@ -339,6 +339,13 @@ export interface NavigationEvent {
 export interface TestRunResult {
   path: string;
   results: TestResult[];
+
+  /**
+   * How many steps ran and how many `skip` left out, over every participant
+   * of a multi-user test. The `label` and `await` markers count as neither.
+   * Absent where the run did not get through its steps.
+   */
+  steps?: { ran: number; skipped: number };
   totalDurationMs: number;
   error?: string;
 
@@ -2072,6 +2079,7 @@ export async function runTestPattern(
         });
       }
     }
+    const steps = { ran: 0, skipped: 0 };
     let lastActionIndex: number | null = null;
     let assertionCount = 0;
     let actionCount = 0;
@@ -2111,6 +2119,8 @@ export async function runTestPattern(
       // A multi-user marker in a single-user run: inert, and transparent to
       // the reported results.
       if (isMarker) continue;
+      if (stepValue.skip) steps.skipped++;
+      else steps.ran++;
       const stepBudget = readBudgetForStep(
         readBudgets,
         stepValue.readBudget,
@@ -2495,6 +2505,7 @@ export async function runTestPattern(
     return {
       path: testPath,
       results,
+      steps,
       totalDurationMs: performance.now() - startTime,
       navigations,
       runtimeErrors: errorMessages,
@@ -2779,6 +2790,22 @@ export async function runTests(
         console.log(`  ${status} ${test.name}${suffix}${skipLabel}`);
         if (!test.passed && !test.skipped && test.error) {
           console.log(indentLines(test.error, "    "));
+        }
+      }
+
+      // A file whose every step is marked `skip` was left out on purpose. One
+      // with no step at all would pass whatever its pattern did. The list also
+      // reads as empty where the setup that builds it failed, and the errors
+      // printed below say why.
+      if (result.steps?.ran === 0) {
+        if (result.steps.skipped > 0) {
+          console.log("  ⊘ ran no steps: every one is marked `skip`");
+        } else {
+          totalFailed++;
+          console.log(
+            "  ✗ ran no steps: either `[TESTS]` holds none to run, or the " +
+              "setup that builds it failed",
+          );
         }
       }
 
