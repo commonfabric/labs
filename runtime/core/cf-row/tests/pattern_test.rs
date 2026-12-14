@@ -550,3 +550,114 @@ export const setup = test("items", (t) => {
         "seed 0\nPASS items\n"
     );
 }
+
+const COMPOSER: &str = r#"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type State = { entries: Default<{ title: string }[], []> };
+const append = handler<{message:string}, State>(({message},s) => {
+  s.entries.push({title:message.trim()});
+});
+export default pattern((s:PatternState<State>)=>({
+  titles:s.entries.map(x=>x.title),
+  [UI]:<section>
+    <cf-message-input aria-label="New item" oncf-send={append(s)} />
+    <cf-message-input aria-label="Another" oncf-send={append(s)} />
+    {s.entries.length === 0 && <cf-empty-state message="Nothing here" />}
+    <button className={s.entries.length === 0 ? "empty" : "full"}
+      style={{backgroundColor:s.entries.length === 0 ? "gray" : "blue", opacity:0.5}}>Status</button>
+    {s.entries.map(x=><cf-link-preview url={`https://example.org/${x.title}`} />)}
+  </section>
+}));"#;
+
+const OBSERVE: &str = r#"import {test,field,control,button} from "@commonfabric/pattern-language/test";
+import Board from "./main.tsx";
+export const checks=test("rendered controls", t=>{
+  const ada=t.owner("Ada");
+  const other=ada.session("other");
+  const board=Board({});
+  return [
+    ada.sees(control("cf-empty-state","").message,"Nothing here"),
+    ada.sees(control("cf-link-preview","").count,0),
+    ada.sees(field("New item")["aria-label"],"New item"),
+    ada.sees(button("Status").className,"empty"),
+    ada.sees(button("Status").style.backgroundColor,"gray"),
+    ada.fills(field("New item")," Tea "),
+    other.fills(field("New item"),"Milk"),
+    ada.fills(field("Another"),"Jam"),
+    ada.sees(board.titles,[]),
+    ada.presses(field("New item")),
+    ada.sees(board.titles,["Tea"]),
+    ada.sees(control("cf-empty-state","").count,0),
+    ada.lacks(control("cf-empty-state","")),
+    ada.sees(button("Status").className,"full"),
+    ada.sees(button("Status").style,"background-color:blue;opacity:0.5;"),
+    ada.sees(button("Status").style.backgroundColor,"blue"),
+    ada.sees(control("cf-link-preview","").url,"https://example.org/Tea"),
+    other.presses(field("New item")),
+    ada.presses(field("Another")),
+    ada.sees(control("cf-link-preview","").count,3),
+    ada.sees(control("cf-link-preview","").all.url,[
+      "https://example.org/Tea","https://example.org/Milk","https://example.org/Jam"
+    ]),
+  ];
+});"#;
+
+#[test]
+fn sends_the_selected_sessions_draft_and_reads_current_projected_rows() {
+    let dir = scenario(COMPOSER, OBSERVE);
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS rendered controls\n"
+    );
+}
+
+#[test]
+fn rejects_inaccessible_ambiguous_or_missing_properties_and_consumed_drafts() {
+    for (step, detail) in [
+        (
+            r#"ada.sees(control("cf-link-preview","").url,"x")"#,
+            "ambiguous control",
+        ),
+        (
+            r#"ada.sees(control("cf-empty-state","").message,"x")"#,
+            "control not found",
+        ),
+        (
+            r#"ada.sees(button("Status").title,"x")"#,
+            "missing rendered property",
+        ),
+        (
+            r#"ada.sees(button("Status").className,"empty")"#,
+            "received \"full\"",
+        ),
+        (
+            r#"ada.lacks(control("cf-link-preview",""))"#,
+            "unexpected or ambiguous control",
+        ),
+        (r#"ada.presses(field("New item"))"#, "missing field message"),
+        (
+            r#"t.stranger("Eve").sees(button("Status").className,"full")"#,
+            "read refused",
+        ),
+    ] {
+        let test = OBSERVE.replace("  ];", &format!("  {step},\n  ];"));
+        let dir = scenario(COMPOSER, &test);
+        let failure = run(dir.path(), &["main.test.ts"], 1);
+        assert!(failure.contains(detail), "{failure}");
+    }
+}
+
+#[test]
+fn a_message_cannot_supply_a_sibling_fields_payload() {
+    let pattern = COMPOSER
+        .replace("message:string", "title:string")
+        .replace("{message}", "{title}")
+        .replace("message.trim()", "title.trim()")
+        .replace("<section>", r#"<section><input aria-label="title" />"#);
+    let test = OBSERVE.replace(
+        r#"ada.fills(field("New item")," Tea "),"#,
+        r#"ada.fills(field("title"),"Coffee"), ada.fills(field("New item")," Tea "),"#,
+    );
+    let dir = scenario(&pattern, &test);
+    let failure = run(dir.path(), &["main.test.ts"], 1);
+    assert!(failure.contains("missing field title"), "{failure}");
+}

@@ -50,6 +50,12 @@ stream. The evaluator receives those two inputs independently of the host's
 recorded `random_seed` field. Views cannot draw. Use `Number.isFinite(n)` to
 check a numeric result, including one computed in a view.
 
+Use `n.toFixed(digits)` to format a number as decimal text. Omitted or undefined
+precision selects zero. The library truncates numeric precision toward zero and
+raises a range fault outside 0 through 100. It rounds the binary64 value,
+choosing the larger magnitude at a tie. At magnitude `1e21` and above it uses
+the ordinary number string.
+
 The `data-ui-action` attribute takes a nonempty quoted string on `button`,
 `cf-button`, `cf-submit-input` and `cf-pattern-install`. It identifies the
 control in the DOM. A name by itself supplies no gesture evidence.
@@ -59,6 +65,28 @@ The component table accepts `cf-empty-state`, `cf-link-preview`,
 values. A preview URL must also pass the HTTP or HTTPS destination check.
 Component registration does not add a browser control implementation or extend
 the event payload types the verifier accepts.
+
+## Testing rendered controls
+
+In a native pattern test, reference `rendered-controls.d.ts` with a relative
+TypeScript triple-slash path directive. Import `control`, `field` and `button`
+from `@commonfabric/pattern-language/test`. A named control selects an
+accessible role and name. An empty name also matches a tag, including
+components.
+
+- `ada.sees(control("cf-link-preview", "").count, 2)` counts matching nodes.
+- `ada.sees(control("cf-link-preview", "").all.url, urls)` checks the entire
+  sequence in the delivered view's order.
+- `ada.sees(button("Done").style.backgroundColor, "blue")` reads the inline
+  declaration. A single read requires exactly one visible match. Use
+  `.className` for the class attribute and `.textContent` for child text.
+
+Tests read the actor's delivered projection, including active branches and list
+windows. They cannot observe styles from a stylesheet or browser layout. For
+`cf-message-input`, fill the field and then press it. The compiled `cf-send`
+binding receives that session's draft as `message`. A successful send consumes
+the draft. The binding can forward the event with
+`oncf-send={(event) => submit(event.detail)}`.
 
 ## Linked patterns
 

@@ -3,11 +3,39 @@
 use super::*;
 use commonfabric_core_exec::eval::{OutputRow, constant_datum};
 
+/// Submit fields are addressed by name. A message belongs to one mounted input.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Draft {
+    Field(String),
+    Message(TemplateId, commonfabric_core_ir::identity::Id, String),
+}
+
+#[derive(serde::Deserialize)]
+struct Observation {
+    role: String,
+    name: String,
+    all: bool,
+    property: String,
+    style: Option<String>,
+}
+
 struct RenderedControl<'a> {
+    tag: String,
+    template: TemplateId,
+    attributes: &'a PlanTable<Text, Attribute>,
+    content: String,
     role: String,
     name: String,
     events: &'a PlanTable<Text, EventBinding>,
     row: &'a OutputRow,
+}
+
+impl RenderedControl<'_> {
+    fn matches(&self, role: &str, name: &str) -> bool {
+        // A named role such as "option" must not select unrelated DOM tags.
+        (!role.is_empty() && self.role == role && self.name == name)
+            || (name.is_empty() && self.tag == role)
+    }
 }
 
 struct Tree<'a> {
@@ -28,6 +56,57 @@ impl<'a> Tree<'a> {
         row.field(self.plan.templates[&t].holes[&h].field)
             .map_err(debug)
     }
+    fn property(&self, node: &RenderedControl, query: &Observation) -> Result<Json> {
+        let name = match query.property.as_str() {
+            "className" => "class",
+            "textContent" => return Ok(json!(node.content)),
+            name => name,
+        };
+        let attr = node
+            .attributes
+            .get(&Text::from(name))
+            .ok_or_else(|| format!("missing rendered property `{name}`"))?;
+        let (ty, datum) = match attr {
+            Attribute::Constant { value } => {
+                let Constant::Value { ty, .. } = self.plan.constants[value.0 as usize] else {
+                    return Err("expected a value".into());
+                };
+                (ty, self.constant(*value)?)
+            }
+            Attribute::Hole { hole } => {
+                let slot = &self.plan.templates[&node.template].holes[hole];
+                (slot.ty, node.row.field(slot.field).map_err(debug)?.clone())
+            }
+        };
+        let rendered = value::project(self.plan, ty, &datum, &Shape::Opaque)?;
+        if let Some(key) = &query.style {
+            let css = rendered.as_str().ok_or("expected inline style text")?;
+            return inline_style(css, key).map(Json::String);
+        }
+        Ok(rendered)
+    }
+
+    fn render(
+        plan: &'a ExecutablePlan,
+        projection: &'a client::views::Delivered,
+        view: ViewId,
+        public: TimedLabel,
+    ) -> Result<Self> {
+        let t = plan.views[&view].template.ok_or("missing template")?;
+        let row = projection[&(plan.views[&view].query, 0)]
+            .rows
+            .first()
+            .ok_or("empty view")?;
+        let mut tree = Self {
+            plan,
+            projection,
+            public,
+            controls: vec![],
+        };
+        tree.visit(row, t, &plan.templates[&t].root)?;
+        Ok(tree)
+    }
+
     fn visit(
         &mut self,
         row: &'a OutputRow,
@@ -106,8 +185,8 @@ impl<'a> Tree<'a> {
         }
         let role = attr("role")?.unwrap_or_else(|| {
             match text(tag).as_str() {
-                "input" | "textarea" => "textbox",
-                "button" => "button",
+                "input" | "textarea" | "cf-message-input" | "cf-input" | "cf-textarea" => "textbox",
+                "button" | "cf-button" => "button",
                 "a" => "link",
                 "select" => "combobox",
                 _ => "",
@@ -115,20 +194,26 @@ impl<'a> Tree<'a> {
             .into()
         });
         let label = attr("aria-label")?;
+        let index = self.controls.len();
+        self.controls.push(RenderedControl {
+            tag: text(tag),
+            template: t,
+            attributes,
+            role,
+            events,
+            row,
+            name: String::new(),
+            content: String::new(),
+        });
         let content = self.children(row, t, children)?;
-        if !role.is_empty() {
-            let name = label
-                .unwrap_or_else(|| content.clone())
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            self.controls.push(RenderedControl {
-                role,
-                name,
-                events,
-                row,
-            });
-        }
+        let node = &mut self.controls[index];
+        node.name = label
+            .as_deref()
+            .unwrap_or(&content)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        node.content.clone_from(&content);
         Ok(content)
     }
     fn children(
@@ -155,7 +240,67 @@ fn display(value: &Datum) -> String {
     }
 }
 
+/// Reads author-supplied declarations. No stylesheet or layout participates.
+fn inline_style(css: &str, key: &str) -> Result<String> {
+    let mut name = String::new();
+    for ch in key.chars() {
+        if ch.is_ascii_uppercase() && !key.starts_with("--") {
+            name.push('-');
+            name.push(ch.to_ascii_lowercase());
+        } else {
+            name.push(ch);
+        }
+    }
+    css.split(';')
+        .rev()
+        .filter_map(|part| part.split_once(':'))
+        .find(|(property, _)| property.trim() == name)
+        .map(|(_, value)| value.trim().to_owned())
+        .ok_or_else(|| format!("missing inline style `{key}`"))
+}
+
 impl Runner<'_> {
+    fn control_projection(
+        &mut self,
+        actor: usize,
+        index: usize,
+    ) -> Result<(ViewId, client::views::Delivered)> {
+        let source = self.instances[index].source;
+        let root = &source.plans.last().unwrap().root;
+        let view = ViewId(
+            *source.names[&ScopeName::View]
+                .get(&format!("{root}.[UI]"))
+                .ok_or("pattern has no view")?,
+        );
+        let projection = self.projection(actor, index, view, None)?;
+        Ok((view, projection))
+    }
+
+    pub(super) fn observe(&mut self, actor: usize, index: usize, params: Json) -> Result<Json> {
+        let query: Observation = serde_json::from_value(params).map_err(debug)?;
+        let (view, projection) = self.control_projection(actor, index)?;
+        let plan = self.instances[index].plan.verified();
+        let tree = Tree::render(&plan, &projection, view, self.labels.public())?;
+        let mut found = tree
+            .controls
+            .iter()
+            .filter(|c| c.matches(&query.role, &query.name));
+        if query.property == "count" {
+            return Ok(json!(found.count() as f64));
+        }
+        if query.all {
+            return found
+                .map(|c| tree.property(c, &query))
+                .collect::<Result<Vec<_>>>()
+                .map(Json::Array);
+        }
+        let hit = found.next().ok_or("control not found")?;
+        if found.next().is_some() {
+            return Err("ambiguous control".into());
+        }
+        tree.property(hit, &query)
+    }
+
     pub(super) fn activate(
         &mut self,
         actor: usize,
@@ -168,31 +313,13 @@ impl Runner<'_> {
         } else {
             None
         };
-        let source = self.instances[index].source;
-        let root = &source.plans.last().unwrap().root;
-        let view = ViewId(
-            *source.names[&ScopeName::View]
-                .get(&format!("{root}.[UI]"))
-                .ok_or("pattern has no view")?,
-        );
-        let projection = self.projection(actor, index, view, None)?;
+        let (view, projection) = self.control_projection(actor, index)?;
         let plan = self.instances[index].plan.verified();
-        let t = plan.views[&view].template.ok_or("missing template")?;
-        let row = projection[&(plan.views[&view].query, 0)]
-            .rows
-            .first()
-            .ok_or("empty view")?;
-        let mut tree = Tree {
-            plan: &plan,
-            projection: &projection,
-            public: self.labels.public(),
-            controls: vec![],
-        };
-        tree.visit(row, t, &plan.templates[&t].root)?;
+        let tree = Tree::render(&plan, &projection, view, self.labels.public())?;
         let mut found = tree
             .controls
             .iter()
-            .filter(|c| c.role == target.role && c.name == target.name);
+            .filter(|c| c.matches(&target.role, &target.name));
         let hit = found.next();
         if hit.is_none() && matches!(action, Activation::Lacks) {
             return Ok(());
@@ -200,33 +327,57 @@ impl Runner<'_> {
         let visible = || {
             tree.controls
                 .iter()
+                .filter(|c| !c.role.is_empty())
                 .map(|c| format!("{} {:?}", c.role, c.name))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let RenderedControl { events, row, .. } =
-            hit.ok_or_else(|| format!("control not found; received [{}]", visible()))?;
+        let RenderedControl {
+            tag,
+            template,
+            events,
+            row,
+            name,
+            ..
+        } = hit.ok_or_else(|| format!("control not found; received [{}]", visible()))?;
         if matches!(action, Activation::Lacks) || found.next().is_some() {
             return Err(format!(
                 "unexpected or ambiguous control; received [{}]",
                 visible()
             ));
         }
-        let binding = if let Some(v) = &value {
-            self.staged
-                .insert((actor, index, target.name.clone()), v.clone());
+        let send = tag == "cf-message-input" && events.contains_key(&Text::from("cf-send"));
+        let draft = if send {
+            Draft::Message(*template, row.id, name.clone())
+        } else {
+            Draft::Field(name.clone())
+        };
+        let key = (actor, index, draft);
+        let (binding, payload) = if let Some(v) = &value {
+            self.staged.insert(key.clone(), v.clone());
             let Some(binding) = events
                 .get(&Text::from("input"))
+                .or_else(|| events.get(&Text::from("cf-input")))
                 .or_else(|| events.get(&Text::from("change")))
+                .or_else(|| events.get(&Text::from("cf-change")))
             else {
                 return Ok(());
             };
-            binding
+            (binding, None)
+        } else if send {
+            (&events[&Text::from("cf-send")], Some("message"))
+        } else if let Some(binding) = events
+            .get(&Text::from("click"))
+            .or_else(|| events.get(&Text::from("submit")))
+        {
+            (binding, None)
         } else {
-            events
-                .get(&Text::from("click"))
-                .or_else(|| events.get(&Text::from("submit")))
-                .ok_or("no activation binding")?
+            (
+                events
+                    .get(&Text::from("cf-submit"))
+                    .ok_or("no activation binding")?,
+                Some("value"),
+            )
         };
         let EventBindingTarget::Handler { handler } = binding.target else {
             return Err("unresolved control binding".into());
@@ -240,10 +391,15 @@ impl Runner<'_> {
                 EventArgument::Column { field } => row.field(*field).map_err(debug)?.clone(),
                 EventArgument::Constant { value } => tree.constant(*value)?,
                 EventArgument::Payload { name } => {
-                    let v = value
-                        .as_ref()
-                        .or_else(|| self.staged.get(&(actor, index, text(name))))
-                        .ok_or_else(|| format!("missing field {}", text(name)))?;
+                    let v = match (&value, payload) {
+                        (Some(v), _) => Some(v),
+                        (_, Some(field)) if name.index_key() == field.as_bytes() => {
+                            self.staged.get(&key)
+                        }
+                        (_, Some(_)) => None,
+                        _ => self.staged.get(&(actor, index, Draft::Field(text(name)))),
+                    }
+                    .ok_or_else(|| format!("missing field {}", text(name)))?;
                     value::datum(&plan, fields[&id].ty, v, &tree.public)?
                 }
                 _ => return Err("unresolved event argument".into()),
@@ -258,6 +414,9 @@ impl Runner<'_> {
             None,
         )?;
         if matches!(disposition, Disposition::Committed { .. }) {
+            if send && value.is_none() {
+                self.staged.remove(&key);
+            }
             Ok(())
         } else {
             Err(describe(&disposition))

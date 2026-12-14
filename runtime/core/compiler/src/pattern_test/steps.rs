@@ -328,6 +328,11 @@ impl Context<'_> {
             }
             "sees" => {
                 let args = m.args(c, 2)?;
+                if chain.is_none()
+                    && let Some(step) = self.observation(actor, args[0], args[1])?
+                {
+                    return Ok(step);
+                }
                 let (target, ty) = self.export(args[0])?;
                 let (ty, params) = match (ty, chain) {
                     (Shape::Query(p, r), Some(("given", x))) => {
@@ -366,6 +371,78 @@ impl Context<'_> {
             _ => Err(bad()),
         }
     }
+
+    /// Compiles a selection as parameters on the reserved `[UI]` view.
+    /// Ordinary instance exports keep their declared shapes and query checks.
+    fn observation(
+        &self,
+        actor: usize,
+        e: &Expression,
+        expected: &Expression,
+    ) -> Result<Option<Action>> {
+        let mut base = e.get_inner_expression();
+        let mut path = vec![];
+        loop {
+            match base {
+                Expression::StaticMemberExpression(m) => {
+                    path.push(m.property.name.to_string());
+                    base = m.object.get_inner_expression();
+                }
+                Expression::ComputedMemberExpression(m) => {
+                    path.push(self.module.string(&m.expression)?);
+                    base = m.object.get_inner_expression();
+                }
+                _ => break,
+            }
+        }
+        if !matches!(base, Expression::CallExpression(_)) {
+            return Ok(None);
+        }
+        let control = self.control(base)?;
+        let all = path.last().is_some_and(|name| name == "all");
+        if all {
+            path.pop();
+        }
+        let (property, style) = match path.as_slice() {
+            [key] => (key, None),
+            [key, style] if style == "style" => (style, Some(key)),
+            _ => {
+                return Err(self
+                    .module
+                    .error(e.span(), "expected a rendered property or count"));
+            }
+        };
+        let shape = match property.as_str() {
+            "count" if !all => Shape::Number,
+            "count" => return Err(self.module.error(e.span(), "use .count on the selector")),
+            "textContent" | "style" | "message" | "url" | "className" => Shape::String,
+            _ => Shape::Union(vec![Shape::String, Shape::Bool, Shape::Number]),
+        };
+        let shape = if all {
+            Shape::Array(Box::new(shape))
+        } else {
+            shape
+        };
+        let mut fields = Map::from([
+            ("role".into(), Expr::String(control.role)),
+            ("name".into(), Expr::String(control.name)),
+            ("property".into(), Expr::String(property.clone())),
+            ("all".into(), Expr::Bool(all)),
+        ]);
+        if let Some(key) = style {
+            fields.insert("style".into(), Expr::String(key.clone()));
+        }
+        Ok(Some(Action::See(
+            actor,
+            Export {
+                instance: control.instance,
+                name: "[UI]".into(),
+            },
+            Some(Expr::Record(fields)),
+            self.expected(expected, &shape)?,
+        )))
+    }
+
     fn control(&self, e: &Expression) -> Result<Control> {
         let m = self.module;
         let c = m.call(e)?;

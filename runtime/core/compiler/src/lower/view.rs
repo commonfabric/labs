@@ -218,31 +218,84 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
+    /// Recognizes `event => send(event.detail)` on a message input. Only the
+    /// bound parameter may supply the payload, with the component's exact shape.
+    fn forwards_message(
+        &self,
+        f: &Frame,
+        arrow: &ArrowFunctionExpression,
+        call: &CallExpression,
+    ) -> Result<bool> {
+        let [param] = arrow.params.items.as_slice() else {
+            return Ok(false);
+        };
+        let [Argument::StaticMemberExpression(member)] = call.arguments.as_slice() else {
+            return Ok(false);
+        };
+        let Expression::Identifier(id) = &member.object else {
+            return Ok(false);
+        };
+        let Some(symbol) = param
+            .pattern
+            .get_binding_identifier()
+            .and_then(|i| i.symbol_id.get())
+        else {
+            return Ok(false);
+        };
+        if arrow.r#async
+            || arrow.params.rest.is_some()
+            || param.initializer.is_some()
+            || member.property.name != "detail"
+            || member.optional
+            || self
+                .graph
+                .symbol(&f.file, id)
+                .is_none_or(|key| key.1 != symbol)
+        {
+            return Ok(false);
+        }
+        let Ty::Verb(event) = self.graph.operation(&f.file, call)? else {
+            return Ok(false);
+        };
+        Ok(event.fields().is_some_and(|fields| {
+            fields.len() == 1
+                && fields
+                    .get("message")
+                    .is_some_and(|field| field.ty == Ty::String)
+        }))
+    }
+
     fn event(
         &mut self,
         f: &mut Frame,
         p: &mut Projection,
         e: &'a Expression<'a>,
+        event: &Text,
     ) -> Result<EventBinding> {
-        let (handler, invocation) =
-            if let Expression::ArrowFunctionExpression(a) = e.get_inner_expression() {
-                let Some(Expression::CallExpression(c)) = Body::arrow(a)
-                    .returned()
-                    .map(Expression::get_inner_expression)
-                else {
-                    return Err(f.fail("call a bound handler in the event"));
-                };
+        let (handler, invocation) = if let Expression::ArrowFunctionExpression(a) =
+            e.get_inner_expression()
+        {
+            let Some(Expression::CallExpression(c)) = Body::arrow(a)
+                .returned()
+                .map(Expression::get_inner_expression)
+            else {
+                return Err(f.fail("call a bound handler in the event"));
+            };
+            if a.expression && event.index_key() == b"cf-send" && self.forwards_message(f, a, c)? {
+                (self.verb(f, &c.callee)?, None)
+            } else {
                 if !a.expression || !a.params.items.is_empty() {
                     return Err(f.fail("use a parameterless event arrow"));
                 }
                 (self.verb(f, &c.callee)?, Some(c))
-            } else if let Expression::CallExpression(c) = e.get_inner_expression()
-                && matches!(self.graph.operation(&f.file, c)?, Ty::Verb(_))
-            {
-                (self.verb(f, &c.callee)?, Some(c))
-            } else {
-                (self.verb(f, e)?, None)
-            };
+            }
+        } else if let Expression::CallExpression(c) = e.get_inner_expression()
+            && matches!(self.graph.operation(&f.file, c)?, Ty::Verb(_))
+        {
+            (self.verb(f, &c.callee)?, Some(c))
+        } else {
+            (self.verb(f, e)?, None)
+        };
         if handler.is_none() {
             let callee = invocation.map_or(e, |c| &c.callee);
             if let Some(Binding::Field(name)) = self.binding(f, callee)
@@ -898,7 +951,8 @@ impl<'a> Lower<'a, '_> {
         };
         for (key, e) in pending {
             if !self.undefined(f, e) {
-                events.insert(key, self.event(f, p, e)?);
+                let binding = self.event(f, p, e, &key)?;
+                events.insert(key, binding);
             }
         }
         Ok(node)
@@ -951,7 +1005,7 @@ impl<'a> Lower<'a, '_> {
                         if self.undefined(f, e) {
                             continue;
                         }
-                        let binding = self.event(f, p, e)?;
+                        let binding = self.event(f, p, e, &event)?;
                         if events.insert(event, binding).is_some() {
                             return Err(f.fail("duplicate event"));
                         }

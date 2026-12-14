@@ -3547,3 +3547,49 @@ fn handler_draws_advance_within_an_event_and_replay_on_retry() {
         assert_eq!(app.output("finite"), Value::Bool(false));
     }
 }
+
+#[test]
+fn fixed_precision_uses_binary64_values_and_checks_the_truncated_precision() {
+    let mut app = Survey::source(
+        r#"import {handler,pattern,type PatternState} from '@commonfabric/pattern-language';
+        type S={n:number; digits:number; opt?:number; result:string};
+        const format=handler<void,S>((_,s)=>{s.result=s.n.toFixed(s.digits);});
+        export const App=pattern((s:PatternState<S>)=>({
+          format:format(s),whole:s.n.toFixed(),optional:s.n.toFixed(s.opt),result:s.result
+        }));"#,
+    );
+    app.set_input("n", number(-2.5));
+    assert_eq!(app.output("whole"), Value::Text("-3".into()));
+    app.set_input("opt", Value::Undefined);
+    assert_eq!(app.output("optional"), Value::Text("-3".into()));
+    app.set_input("opt", number(2.));
+    assert_eq!(app.output("optional"), Value::Text("-2.50".into()));
+    for (value, digits, expected) in [
+        (0.125, 2.9, "0.13"),
+        (1.005, 2., "1.00"),
+        (2.5, f64::NAN, "3"),
+        (-0.0, 2., "0.00"),
+        (-0.001, 2., "-0.00"),
+        (f64::NAN, 2., "NaN"),
+        (f64::INFINITY, 1., "Infinity"),
+        (f64::NEG_INFINITY, 1., "-Infinity"),
+        (1e21, 2., "1e+21"),
+        (
+            0.1,
+            100.,
+            "0.1000000000000000055511151231257827021181583404541015625000000000000000000000000000000000000000000000",
+        ),
+    ] {
+        app.set_input("n", number(value));
+        app.set_input("digits", number(digits));
+        app.send("format", vec![]);
+        assert_eq!(app.output("result"), Value::Text(expected.into()));
+    }
+    for digits in [-1., 101., f64::INFINITY, f64::NEG_INFINITY] {
+        app.set_input("digits", number(digits));
+        assert_eq!(
+            app.invoke("format", app.record(vec![]), app.labels.public()),
+            Err(RunFault::Range)
+        );
+    }
+}
