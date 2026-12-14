@@ -3,19 +3,33 @@
  * commits only from a `ChatStart` on `ChatStartSurface`, since the room's
  * `about` record names that action as its writer's. A start sent without it,
  * or from another surface, creates no room, and its run commits nothing, so no
- * outcome is recorded either. A refused run logs its refusal, which is why
- * console warnings are allowed.
+ * outcome is recorded either. Alice starts the chats, and the direct ones name
+ * Bob by the profile he writes here, whose label names him, as a Fabric
+ * profile's does. A refused run logs its refusal, which is why console warnings
+ * are allowed.
  */
 import {
+  action,
   type AddIntegrity,
   assert,
   type Cell,
+  equals,
+  multiUserTest,
   pattern,
   TESTS,
   Writable,
 } from "commonfabric";
 import type { SharedSpaceCatalogStorage } from "../shared-space/shared-space-catalog.ts";
 import { FabriChatManagerCore } from "./manager.tsx";
+import {
+  introduce,
+  type MaybeDID,
+  namesProfile,
+  profileGesture,
+  type ProfileHolder,
+  profileOf,
+  testRoomProfile,
+} from "./room-test-fixture.ts";
 import {
   CHAT_SEND_ACTION,
   CHAT_SEND_SURFACE,
@@ -25,6 +39,8 @@ import {
   type ChatManagerNotice,
   type ChatProfile,
   type ChatRequestOutcome,
+  type ChatRoomLink,
+  type ProfileCell,
 } from "./schemas.tsx";
 
 type ManagerArg = Parameters<typeof FabriChatManagerCore>[0];
@@ -40,8 +56,19 @@ type TestProfile = AddIntegrity<
   readonly ["fabrichat-test-profile"]
 >;
 
-// A stand-in for a principal, a base58btc key as a principal's is.
-const BOB = "did:key:z6MkBob";
+/** What every session receives from the setup. */
+interface Setup {
+  /** Bob's principal, as his own run of a handler finds it. */
+  bobDid: Writable<MaybeDID>;
+
+  /** Bob's own profile, once he has written it. */
+  bobProfile: Writable<ProfileHolder>;
+}
+
+export const setup = pattern(() => ({
+  bobDid: Writable.of<MaybeDID>(""),
+  bobProfile: Writable.of<ProfileHolder>({}),
+}));
 
 const startGesture = { surface: CHAT_START_SURFACE, action: CHAT_START_ACTION };
 const sendGesture = { surface: CHAT_SEND_SURFACE, action: CHAT_SEND_ACTION };
@@ -51,24 +78,42 @@ const statusOf = (
   id: string,
 ): string => requests.get()?.[id]?.status ?? "none";
 
-export default pattern(() => {
+/** A room, as the test reads it: a link, and its participants. */
+type HeldRoom = ChatRoomLink & { participants?: ProfileCell[] };
+
+// Starts chats with and without the gesture that admits one.
+export const alice = pattern<{ setup: Setup }>(({ setup }) => {
   const requests = Writable.of<Record<string, ChatRequestOutcome>>({});
   const notices = Writable.of<ChatManagerNotice[]>([]);
   const profile = Writable.of<TestProfile>({ name: "Tester" });
+  const catalog = emptyCatalog();
+  const direct = Writable.of<Record<string, ChatIndexEntry>>({});
   const manager = FabriChatManagerCore({
     sessionProfile: profile,
-    sharedSpaceCatalog: emptyCatalog(),
-    direct: Writable.of<Record<string, ChatIndexEntry>>({}),
+    sharedSpaceCatalog: catalog,
+    direct,
     requests,
     outgoingNotices: notices,
   } as ManagerArg);
+  const bobProfile = profileOf(setup.bobProfile.key("profile"));
+  const held = Writable.of<{ room?: Cell<HeldRoom> }>({});
+  const action_hold = action(() =>
+    held.key("room").set(
+      requests.key("d-2").key("entry").key("room").resolveAsCell(),
+    )
+  );
 
   return {
     [TESTS]: [
+      { await: "bob-ready" },
       // Without a gesture.
       {
         action: manager.openDirect,
-        event: { requestId: "d-1", counterpart: BOB },
+        event: {
+          requestId: "d-1",
+          counterpart: setup.bobDid,
+          profile: bobProfile,
+        },
       },
       {
         action: manager.createGroup,
@@ -83,6 +128,8 @@ export default pattern(() => {
       {
         assertion: assert(() =>
           manager.rooms.length === 0 && notices.get().length === 0 &&
+          Object.keys(direct.get()).length === 0 &&
+          Object.keys(catalog.get().entries).length === 0 &&
           statusOf(requests, "d-1") === "none" &&
           statusOf(requests, "g-1") === "none" &&
           statusOf(requests, "g-2") === "none"
@@ -91,7 +138,11 @@ export default pattern(() => {
       // From its own.
       {
         action: manager.openDirect,
-        event: { requestId: "d-2", counterpart: BOB },
+        event: {
+          requestId: "d-2",
+          counterpart: setup.bobDid,
+          profile: bobProfile,
+        },
         trustedUi: startGesture,
       },
       {
@@ -101,10 +152,28 @@ export default pattern(() => {
       },
       {
         assertion: assert(() =>
-          manager.rooms.length === 2 && notices.get().length === 1 &&
+          manager.rooms.length === 2 &&
           statusOf(requests, "d-2") === "done" &&
           statusOf(requests, "g-3") === "done"
         ),
+      },
+      // The direct room names Bob by his profile, and telling him of it, which
+      // follows its creation, lists him among its participants beside Alice,
+      // and queues no notice.
+      { action: action_hold },
+      {
+        assertion: assert(() => {
+          const participants = held.key("room").get()?.get()?.participants ??
+            [];
+          return namesProfile(
+            direct.get()[setup.bobDid.get()],
+            setup.bobProfile,
+          ) &&
+            participants.length === 2 &&
+            participants.some((known) => equals(known, bobProfile)) &&
+            participants.some((known) => equals(known, profile)) &&
+            notices.get().length === 0;
+        }),
       },
     ],
     allowConsoleWarnings: true,
@@ -116,3 +185,22 @@ export default pattern(() => {
     allowRuntimeErrors: true,
   };
 });
+
+// Writes his profile, and hands it over with his principal.
+export const bob = pattern<{ setup: Setup }>(({ setup }) => {
+  const own = testRoomProfile({});
+  const action_hand_profile = action(() =>
+    setup.bobProfile.key("profile").set(profileOf(own.profile))
+  );
+
+  return {
+    [TESTS]: [
+      { action: own.initialize, event: {}, trustedUi: profileGesture },
+      { action: introduce({ me: setup.bobDid }), event: {} },
+      { action: action_hand_profile },
+      { label: "bob-ready" },
+    ],
+  };
+});
+
+export default multiUserTest({ setup, participants: { alice, bob } });

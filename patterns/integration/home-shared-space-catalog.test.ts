@@ -2,7 +2,7 @@ import { expect } from "@std/expect";
 import { fromFileUrl } from "@std/path";
 import { stub } from "@std/testing/mock";
 
-import { createSession, Identity } from "@commonfabric/identity";
+import { createSession, type DID, Identity } from "@commonfabric/identity";
 import { waitForCellValue } from "@commonfabric/integration/wait-for-cell-value";
 import {
   patternCoverageCollector,
@@ -32,6 +32,7 @@ import {
   getDerivedInternalCellLink,
   getPatternIdentityRef,
   type IExtendedStorageTransaction,
+  isCell,
   isLink,
   type MemorySpace,
   parseLink,
@@ -77,10 +78,14 @@ import type {
   SharedSpaceCollectionView,
   SharedSpaceInterface,
 } from "../system/shared-space/shared-space-interface.ts";
+import { writeCounterpartProfile } from "./counterpart-fixture.ts";
 import { moduleByteCache } from "./pieces-controller.ts";
 
 const owner = await Identity.fromPassphrase("Home catalog owner");
 const service = await Identity.fromPassphrase("Home catalog service");
+
+/** Someone with a profile of their own, whom the owner chats with. */
+const bob = await Identity.fromPassphrase("Home catalog counterpart");
 const registration: SharedSpaceRegistration = {
   space: "did:key:catalog-room",
   host: "https://room.example",
@@ -655,8 +660,16 @@ interface ChatManagerCase {
   manager: Cell<HomeSurface["chatManager"]>;
 
   /**
+   * Has Bob write a profile of his own, and returns what an `openDirect`
+   * names him by: his principal, and that profile.
+   */
+  nameBob(): Promise<{ counterpart: DID; profile: Cell<unknown> }>;
+
+  /**
    * Starts a chat through the manager's `stream` as the user's reviewed
-   * gesture, expects the request `done`, and returns the room it names.
+   * gesture, expects the request `done`, and returns the room it names, once
+   * the room lists the `profile` the event names, if any, among its
+   * participants.
    */
   start(
     stream: "openDirect" | "createGroup",
@@ -675,6 +688,36 @@ interface ChatManagerCase {
 
   /** Has the memory server refuse each of `spaces`, which go on existing. */
   refuseSpaces(spaces: string[]): void;
+}
+
+/**
+ * Has Bob write a profile of his own on `server`, and returns what an
+ * `openDirect` sent on `runtime` names him by.
+ */
+async function nameBobOn(server: Server, runtime: Runtime) {
+  return {
+    counterpart: bob.did(),
+    profile: runtime.getCellFromLink(
+      await writeCounterpartProfile(server, bob, "Bob"),
+    ),
+  };
+}
+
+/** Waits until `room` lists `profile` among its participants. */
+async function waitUntilListed(
+  runtime: Runtime,
+  room: Cell<unknown>,
+  profile: Cell<unknown>,
+) {
+  await waitForCellValue<Cell<unknown>[]>(
+    runtime,
+    room.key("participants" as never).asSchema({
+      type: "array",
+      items: { type: "unknown", asCell: ["cell"] },
+    }) as unknown as Cell<Cell<unknown>[]>,
+    (listed) => (listed ?? []).some((known) => known.equalLinks(profile)),
+    { stuckLabel: "the counterpart among the room's participants" },
+  );
 }
 
 /**
@@ -711,6 +754,7 @@ async function withChatManager(
         runtime,
         home,
         manager,
+        nameBob: () => nameBobOn(server, runtime),
         async start(stream, requestId, event) {
           await sendReviewed(
             runtime,
@@ -726,8 +770,11 @@ async function withChatManager(
             { stuckLabel: `the ${requestId} request` },
           );
           expect(outcome.status).toBe("done");
-          return manager.key("requests").key(requestId).key("entry")
+          const room = manager.key("requests").key(requestId).key("entry")
             .key("room").resolveAsCell();
+          const { profile } = event;
+          if (isCell(profile)) await waitUntilListed(runtime, room, profile);
+          return room;
         },
         async forget(requestId, room) {
           const { entries } = await home.key("sharedSpaceCatalog").pull();
@@ -2310,7 +2357,7 @@ describe("Home shared-space catalog", () => {
         // creates one, and asks the memory server alone: a catalog read there
         // would bring the stamp into the transaction that creates the room.
 
-        await withHome(serving, async (runtime, home) => {
+        await withHome(serving, async (runtime, home, _peer, server) => {
           await sendReviewed(
             runtime,
             home.key("createProfile"),
@@ -2328,10 +2375,11 @@ describe("Home shared-space catalog", () => {
           await stampCatalogTitle(runtime, catalog, registration.space);
 
           const manager = home.key("chatManager");
+          const named = await nameBobOn(server, runtime);
           await sendReviewed(
             runtime,
             manager.key("openDirect"),
-            { requestId: "direct", counterpart: "did:key:z6MkBob" },
+            { requestId: "direct", ...named },
             "ChatStartSurface",
             "ChatStart",
           );
@@ -2342,6 +2390,12 @@ describe("Home shared-space catalog", () => {
             { stuckLabel: "the direct request" },
           );
           expect(outcome.status).toBe("done");
+          await waitUntilListed(
+            runtime,
+            manager.key("requests").key("direct").key("entry").key("room")
+              .resolveAsCell(),
+            named.profile,
+          );
         });
       });
     }
@@ -2520,7 +2574,7 @@ describe("Home profile retirement on deletion", () => {
 });
 
 describe("Home chat manager and a deleted room", () => {
-  const BOB = "did:key:z6MkBob";
+  const BOB = bob.did();
 
   // Each case compiles Home, and only the first compile in a process is slow.
   beforeAll(compileHomeOnce);
@@ -2529,8 +2583,9 @@ describe("Home chat manager and a deleted room", () => {
     it(`leaves a deleted room out of \`rooms\` and lists it under \`deletedRooms\` with serving ${serving}`, async () => {
       await withChatManager(serving, async (chats) => {
         const { runtime, manager } = chats;
+        const named = await chats.nameBob();
         const direct = (await chats.start("openDirect", "d-1", {
-          counterpart: BOB,
+          ...named,
         })).space;
         const group = (await chats.start("createGroup", "g-1", {
           title: "Team",
@@ -2574,8 +2629,9 @@ describe("Home chat manager and a deleted room", () => {
 
       await withChatManager(serving, async (chats) => {
         const { runtime, manager } = chats;
+        const named = await chats.nameBob();
         const room = await chats.start("openDirect", "d-1", {
-          counterpart: BOB,
+          ...named,
         });
         const first = room.space;
         await waitForCellValue<unknown[]>(
@@ -2597,7 +2653,7 @@ describe("Home chat manager and a deleted room", () => {
         // replaces the direct entry; the deleted room stays listed as
         // deleted, held by its membership.
         const second = (await chats.start("openDirect", "d-2", {
-          counterpart: BOB,
+          ...named,
         })).space;
         expect(second).not.toBe(first);
         expect(
@@ -2731,8 +2787,9 @@ describe("Home chat manager and a deleted room", () => {
 
     await withChatManager(false, async (chats) => {
       const { runtime, manager } = chats;
+      const named = await chats.nameBob();
       const room = await chats.start("openDirect", "d-1", {
-        counterpart: BOB,
+        ...named,
       });
       const first = room.space;
       const { error } = await runtime.editWithRetry((tx) => {
@@ -2743,7 +2800,7 @@ describe("Home chat manager and a deleted room", () => {
       await chats.deleteSpaces([first]);
       await chats.markDeleted([first]);
       const second = await chats.start("openDirect", "d-2", {
-        counterpart: BOB,
+        ...named,
       });
       expect(second.space).not.toBe(first);
       const deleted = await waitForCellValue<
