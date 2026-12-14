@@ -90,7 +90,7 @@ knowledge a review needs.
 | [25 Releases and following](25-releases-and-following.md) | Publishing a version of a pattern, a space that follows a publisher's releases, which principal an upgrade under a follow acts as, what a release may add without an owner, and what carries to a successor | Pattern updates, capability delegation, and CFC's rules on the acting principal and on trust in code |
 | [26 The agent harness](26-agent-harness.md) | The agent harness as a program in Rust: its layers, the loop that runs a model and its tools, access to models, the ceiling and the conversation's label, handles, child runs, and durability | The agent harness and CFC |
 | [27 Tool providers](27-tool-providers.md) | The interface every tool is behind, who vouches for a result's label, the providers built into the harness, and the protocol by which a program outside the harness supplies tools | The harness's tools, the sandbox, and the products that add tools |
-| [28 Harness runs and records](28-harness-runs-and-records.md) | The harness's commands, sessions, the one protocol another program drives it by, profiles, the worker that serves requests from patterns, and the records a run leaves | CFS, the Weavers, the console, and operations |
+| [28 Harness runs and records](28-harness-runs-and-records.md) | The harness's commands, sessions, the one protocol a caller drives it by, profiles, the worker that serves requests from patterns, and the records a run leaves | CFS, the Weavers, the console, and operations |
 | [29 Harness targets and conformance](29-harness-targets-and-conformance.md) | The time and memory the harness itself may take, how a figure is taken, and the kit of tests that decides whether a harness conforms | Performance work and testing |
 
 Dependencies run in one direction. 02 and 03 depend on 05. 04 depends on 03.
@@ -106,7 +106,7 @@ depends on 21 and 22. 13 depends on these as well. 25 depends on 08, 12,
 onto 09 to 23 and 25.
 
 26 to 29 specify the agent harness as a program. 26 depends on 08, 10, 19,
-20, and 22. 27 depends on 26, and on 19, 20, and 22 for the provider that
+20, and 22, and lists what it needs from them that they do not yet state. 27 depends on 26, and on 19, 20, and 22 for the provider that
 reaches the engine. 28 depends on 26 and 27, and on 10 for requests from
 patterns. 29 states what 26 to 28 are held to and depends on 01 and 14.
 

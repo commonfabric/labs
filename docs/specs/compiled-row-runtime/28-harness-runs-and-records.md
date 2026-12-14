@@ -2,21 +2,27 @@
 
 Module 28 of [the compiled row runtime](README.md). It specifies what
 surrounds [the agent harness](26-agent-harness.md)'s loop: the commands of
-its binary, sessions, the one protocol by which another program starts and
-follows work, profiles, the worker that serves requests from patterns, and
-the records a run leaves. Review it with knowledge of the programs that
-drive the harness: CFS, the Weavers, the console, and operations.
+its binary, sessions, the one protocol by which another program opens a
+session and follows its work, profiles, the worker that serves requests
+from patterns, and the records a run leaves. Review it with knowledge of
+the programs that drive the harness: CFS, the Weavers, the console, and
+operations.
+
+A _caller_ is a program that drives the harness, as the agent harness
+specifications use the word. Session, turn, run, and step have the senses
+[module 26](26-agent-harness.md#sessions-turns-and-runs) gives them.
 
 ## Scope
 
-In scope: the binary's commands, the session, the host protocol and its
+In scope: the binary's commands, the session, the control protocol and its
 events, who may connect, profiles, the caller's record, the worker, the
 store, the schemas of records, the export, the audit, the console, and
 diagnostics.
 
 Out of scope: the loop ([26](26-agent-harness.md)), tools and the protocol
-by which a host supplies them ([27](27-tool-providers.md#host-tools)), and
-how a pattern asks for an agent's work
+by which a program supplies them
+([27](27-tool-providers.md#external-tools)), and how a pattern asks for an
+agent's work
 ([Effects and agents](10-effects-and-agents.md#the-agent-harness)).
 
 ## Design
@@ -27,39 +33,49 @@ how a pattern asks for an agent's work
 
   | Command | What it does |
   | --- | --- |
-  | `cf-harness describe` | Prints the capability description (RUN-2) and starts nothing |
-  | `cf-harness run` | Opens a session, runs one turn from its arguments, prints the result, and closes the session |
-  | `cf-harness serve` | Serves the host protocol on a Unix socket or on standard input and output, and optionally the worker (RUN-12) and the console (RUN-20) |
-  | `cf-harness export` | Writes a session's records as files (RUN-16) |
-  | `cf-harness audit` | Checks an export against the audit's clauses (RUN-17) |
-  | `cf-harness auth`, `config`, `models`, `whoami` | Read and change the harness's home (RUN-19) |
+  | `cf-harness describe` | Prints the capability description (RUN-2) and sends no model request |
+  | `cf-harness run` | Opens a session, runs one turn from its arguments, prints the result, and closes the session. With a session's identifier, it resumes that session's run or starts its next turn (RUN-25) |
+  | `cf-harness serve` | Serves the control protocol on a Unix socket or on standard input and output, and optionally the worker (RUN-15) and the console (RUN-22) |
+  | `cf-harness export` | Writes a session's records as files (RUN-18) |
+  | `cf-harness audit` | Checks an export against the audit's clauses (RUN-19) |
+  | `cf-harness auth`, `config`, `models`, `whoami` | Read and change the harness's home (RUN-21) |
 
   `run` is a client of the same code `serve` runs. No command starts a
   session by another path.
 - **RUN-2.** The capability description lists, by name, the features of the
-  host protocol, the loop's tools, the built-in providers, the gateway
-  adapters, the enforcement modes, and the schemas of records with their
-  revisions (AH-CAP-1, AH-CAP-2). A client decides what it may use from
-  those names. No version number is compared
+  control protocol, the loop's tools, the built-in providers, the gateway
+  adapters, the enforcement modes, the fields of a profile that may
+  repeat, and the schemas of records with their revisions (AH-CAP-1).
+  Given a profile, `describe` also opens the profile's providers, and
+  lists apart from each other the tools a session of that profile would be
+  offered, the tools that do not run in the sandbox, the child profiles
+  with what AH-DEL-2 names for each, and the model's native tools
+  (AH-CAP-2). A caller decides what it may use from those names, and a
+  method or a field the harness does not list is refused when used
+  (AH-CAP-3). No version number is compared
   ([D22](README.md#decisions)).
 
 ### Sessions
 
-- **RUN-3.** Every unit of work is a _session_: a profile, a snapshot, a
-  handle table, and turns. Its turns are serial, and a turn started while
-  another runs is refused (AH-INT-2). One turn is one run
-  (AGENT-7). A batch run is a session of one turn. A job is a session
-  that goes on after the connection that opened it has closed.
-- **RUN-4.** Sessions, turns, requests, and events have identifiers that do
-  not change (AH-INT-1). Opening a session may carry an idempotency key,
-  and a second opening with the same key returns the first session and
-  starts nothing.
+- **RUN-3.** Every unit of work is a session, and a caller starts a turn in
+  it. Its turns are serial, and a turn started while a run is in flight is
+  refused (AH-INT-2). A batch run is a session of one turn. A job is a
+  session that goes on after the connection that opened it has closed.
+- **RUN-4.** Sessions, turns, runs, requests, and events have identifiers
+  that do not change (AH-INT-1). Opening a session may carry an
+  idempotency key, and a second opening with the same key returns the
+  first session and starts nothing. Starting a turn may carry one too.
 - **RUN-5.** A session is restored only under the authority it was opened
   with. The workspace, the mounts, the policy, the model, the credential's
   owner, and each provider's entry are checked against the snapshot, and a
   difference refuses the restore (AH-INT-4, AH-ART-4).
+- **RUN-25.** When the harness starts, each stored session with a run in
+  flight is restored, and its run is resumed as AGENT-47 says or, where
+  the configuration says a run is not to be resumed, fails with the class
+  `interrupted`. A session whose log cannot be read is marked failed and
+  is not resumed (AH-ART-5).
 
-### The host protocol
+### The control protocol
 
 - **RUN-6.** A message is one JSON object: a request with an identifier, a
   method, and parameters; a response with the request's identifier and a
@@ -74,97 +90,144 @@ how a pattern asks for an agent's work
   | --- | --- |
   | `describe` | Returns the capability description |
   | `session.open` | Opens a session from a profile's name or a profile, an optional idempotency key, and the caller's record |
-  | `session.get`, `session.list` | Return a session's state, or the sessions the connection may see |
-  | `session.close` | Ends a session. Its records stay |
-  | `turn.start` | Starts a turn from prompt parts with their roles and evidence |
-  | `turn.message` | Adds a message to a running turn, which the model receives with its next request |
-  | `turn.cancel` | Cancels a turn (AGENT-18) |
+  | `session.get`, `session.list` | Return a session's state with its calls in flight, or the sessions the connection may see |
+  | `session.close` | Ends a session. A run in flight is cancelled first, as `turn.cancel` does, and the session closes after its terminal state is durable (AH-INT-5). Its records stay |
+  | `turn.start` | Starts a turn from prompt parts |
+  | `turn.message` | Adds prompt parts to a run in flight, which the model receives with its next request |
+  | `turn.cancel` | Cancels the run in flight (AGENT-18) |
   | `events.read` | Returns a session's events from a position |
   | `events.follow` | Sends a session's events from a position as they are recorded, until stopped |
   | `export` | Writes a session's records to a directory the connection may write |
 
-- **RUN-8.** Every event of a session has a position, and positions rise by
-  one. An event is durable before it is sent. A client that reconnects
-  follows from the position after the last it holds and misses nothing
-  (AH-INT-3). The parts of a model's response in progress are the one
-  exception: they are sent to the clients that follow at that moment, are
-  not stored, and are replaced by the event that holds the whole message
-  (AGENT-25).
-- **RUN-9.** The kinds of event are: a session opened and closed; a turn
-  started, completed, failed, and canceled; a change of status, including
-  `awaiting` with what is awaited; a model request started, a part of a
-  response, and a complete message; a tool call started, its progress, and
-  its outcome; a child started and completed; a decision of the gate or of
-  the check of a label; and usage. One set serves `run`, a job, and a
+  A prompt part of `turn.start` and of `turn.message` is the part of
+  AGENT-50: a role, bytes, a label, and evidence.
+- **RUN-8.** Every stored event of a session has a position, and positions
+  rise by one. A stored event is durable before it is sent, so no caller
+  holds a position the store does not. A caller that reconnects follows
+  from the position after the last it holds and misses nothing
+  (AH-INT-3). A _notice_ is sent to the callers that follow at that moment
+  and is not stored and has no position: a part of a model's response in
+  progress (AGENT-25), that a tool call started, and a tool's progress.
+  Everything a notice said is in a stored event that follows it or in
+  `session.get`.
+- **RUN-9.** The kinds of stored event are: a session opened and closed; a
+  turn started, with its prompt parts; a run completed, failed, and
+  cancelled; a change of status, including `awaiting` with what is
+  awaited; a model request's attempt; a complete message of a model; a
+  tool call's outcome, with the record of AGENT-51; a child started and
+  completed; a decision of the gate or of the check of a label; a
+  replacement of context; and usage. One set serves `run`, a job, and a
   page.
-- **RUN-10.** An event shows a host what the model was shown, and never the
-  raw record of a tool's output. A client that follows may state a ceiling
-  of its own, and an event whose label is above it is sent with its content
-  withheld. Raw records are reached by `export` alone.
+- **RUN-10.** An event shows a caller what the model was shown, and never
+  the raw record of a tool's output, an address, or the handle table
+  (AH-CFC-19). An event's _label_ is the label of the prompt part or of
+  the model view it holds, and an event that holds neither has none. A
+  caller that follows may state a ceiling of its own, and an event whose
+  label is above it is sent with its content withheld. An event of a
+  decision says what was decided and not what it was decided on
+  (AGENT-34). Raw records are reached by `export` alone.
 - **RUN-11.** Opening a session may carry a _caller's record_: one JSON
   object of at most 16 KiB that the harness stores with the snapshot and
   never reads. A caller puts its own identifiers there. The snapshot's
   fields that the harness does read, among them the credential's owner and
-  the prompt parts' roles and evidence, are fields of the protocol and not
-  of the caller's record.
+  the prompt parts, are fields of the protocol and not of the caller's
+  record.
 
 ### Who may connect
 
 - **RUN-12.** `serve` on a Unix socket creates the socket readable and
   writable by its owner alone, and requires on every connection a secret it
   wrote to a file beside the socket with the same mode. On standard input
-  and output the client is the process that started the harness. The
+  and output the caller is the process that started the harness. The
   console's WebSocket is served on a loopback address and requires the
   same secret. A connection sees the sessions it opened and those opened
   with a key it presents.
+- **RUN-26.** Holding the secret lets a caller open sessions. It does not
+  let a caller give a command authority. Evidence of a direct command is
+  accepted from a surface the configuration names, by the key the
+  configuration gives for it (AGENT-50). `cf-harness run` is such a
+  surface only where the configuration names it, and it then binds the
+  prompt it was given on its command line to the person whose key the
+  configuration names for it.
 
 ### Profiles
 
 - **RUN-13.** A _profile_ is data: the model and gateway entry; the limits;
   the ceiling and the enforcement mode; the providers, each with its entry,
-  its trust kind, and the tools allowed; the loop tools offered; the child
-  profiles a run may start; the mounts and the network posture; and what a
-  run owes. `serve` reads named profiles from a file, and a connection that
-  the configuration allows may send a profile with `session.open`.
+  its trust kind, whether the session requires it, and the tools allowed;
+  the loop tools offered; the child profiles a run may start; the mounts,
+  the working directory, and the network posture; the skills; and what a
+  run owes. `serve` reads named profiles from a file, and a connection
+  that the configuration allows may send a profile with `session.open`.
 - **RUN-14.** A profile is checked against its schema, every provider it
-  requires is opened and asked for its health, and every tool it allows is
+  names is opened and asked for its health, and every tool it allows is
   matched to a descriptor, before the session is accepted (AH-INV-4,
-  TOOL-10). A profile that fails is refused with a class and the field at
-  fault.
+  TOOL-10). A profile that fails its schema, a required provider that does
+  not open or is not healthy, and an allowed tool no provider describes
+  each refuse the session with a class and the field at fault. A provider
+  the session does not require and that does not open is left out, with
+  its tools, and the snapshot says so. A provider that fails after the
+  session is accepted fails the run in flight (AGENT-14), and the next
+  turn opens it again.
 
 ### The worker
 
 A pattern asks for an agent's work by a request to the harness's sink
 ([EFFECT-48](10-effects-and-agents.md#the-agent-harness)).
+[Surfaces](24-surfaces.md#the-agent-harness) has a worker follow a view
+that lists requests and claim one by a verb. What connects the sink to
+that view is a row of
+[What this asks of the engine](26-agent-harness.md#what-this-asks-of-the-engine),
+and this section is built on its proposal.
 
-- **RUN-15.** With `serve --requests ADDRESS`, the harness follows the view
-  that lists requests
-  ([READ-14](19-interface-and-reads.md)). For each request it may take, it
-  claims the request by a verb, opens a session whose idempotency key is
-  the request's key, renews the claim while the session runs, and writes
-  the result by a verb (TOOL-14). A request delivered twice opens one
-  session. The claim, the lease, and the result are rows of a pattern, and
-  the harness holds no queue of its own.
+- **RUN-15.** With `serve --requests ADDRESS`, the harness holds a chain of
+  delegations for each person it serves, opens an engine session for each,
+  and follows the view that lists that person's requests
+  ([READ-14](19-interface-and-reads.md)). It takes no request of a person
+  it holds no chain for. For each request it takes:
+
+  1. It claims the request by a verb whose guard on the row's version
+     admits one claimant ([STORE-22](06-store-and-commit.md)). The claim
+     names the harness's own key, and the claim's event identifier is
+     derived from the request's key and the harness's key, so two
+     harnesses that act for one person send two events and one of them
+     commits.
+  2. It opens a session whose idempotency key is the request's key, and
+     starts the turn the request holds. A request delivered twice opens
+     one session.
+  3. It renews the claim's lease while the run is in flight.
+  4. It writes the result by a verb (TOOL-14), whose event identifier is
+     derived from the request's key, so a result is written once.
+
+  The claim, the lease, and the result are rows of a pattern, and the
+  harness holds no queue of its own.
+- **RUN-27.** A harness that restarts resumes the run of a request it had
+  claimed (RUN-25). A second harness that takes a request whose lease has
+  ended starts a new run from the request's prompt: it does not hold the
+  first one's log. The effects of the interrupted run stand, the request's
+  row records each claimant, and the new run's first prompt says, as
+  context, that an earlier run may have acted.
 
 ### Records
 
-- **RUN-16.** The store is one SQLite file under the work root, written by
-  one process, which holds a lock on it. It holds sessions, turns, the
-  event log (AGENT-45), and handle tables. Large outputs and attachments
-  are files beside it (AGENT-48).
-- **RUN-17.** Every record and every message of the host protocol and of
-  the host tools protocol is a type of the records crate. A JSON Schema is
-  generated from each type and committed, and a test fails when a
-  generated schema differs from the committed one. A program in another
+- **RUN-16.** The store is one SQLite file under the work root
+  (AGENT-52), written by one process, which holds a lock on it. It holds
+  sessions, turns, the event log (AGENT-45), and handle tables. Large
+  outputs and attachments are files beside it (AGENT-48).
+- **RUN-17.** Every record and every message of the control protocol and of
+  the external tools protocol is a type of the records crate. A JSON
+  Schema is generated from each type and committed, and a test fails when
+  a generated schema differs from the committed one. A program in another
   language generates its readers and writers from the committed schemas.
   Each record names its schema and the schema's revision.
 - **RUN-18.** `export` writes one directory for a session, and a
   subdirectory for each child: the snapshot, the events in order, the
-  transcript read from them, the decisions of the gate, the handle table,
-  the usage, the terminal report, and the files of outputs. A file appears
-  under its final name only when it is complete (AH-ART-2), and nothing is
-  written outside the directory (AH-ART-3). The export holds everything
-  AH-ART-1 and AH-CFC-16 list.
+  transcript read from them, the decisions of the gate with the labels
+  and evidence they were made on, the handle table, the usage, the
+  terminal report, and the files of outputs. A file appears under its
+  final name only when it is complete (AH-ART-2), and nothing is written
+  outside the directory (AH-ART-3). The export holds everything AH-ART-1
+  and AH-CFC-16 list.
 - **RUN-19.** The audit reads an export and nothing else. It checks the
   clauses the audit of today's harness checks, AUD-1 to AUD-25, and a
   clause for each requirement of module 26 that an export can show. It
@@ -186,17 +249,17 @@ A pattern asks for an agent's work by a request to the harness's sink
 ### The console
 
 - **RUN-22.** The console is a set of static files the binary serves with
-  `serve --console`. Its pages are a client of the host protocol and reach
-  nothing of the harness by another path: no file of the store, no record
-  on disk, no module of the harness.
+  `serve --console`. Its pages are a caller of the control protocol and
+  reach nothing of the harness by another path: no file of the store, no
+  record on disk, no module of the harness.
 
 ### Diagnostics
 
 - **RUN-23.** A failure names the boundary that failed: the gateway, the
   configuration, the sandbox, a mediator, a tool, a child, the store, or
-  the host (AH-DIAG-1). `run` exits with 0 for completed, 1 for failed, 2
-  for arguments it could not use, and 3 for canceled, and prints a failure
-  as one JSON object on standard error.
+  the caller (AH-DIAG-1). `run` exits with 0 for `completed`, 1 for
+  `failed`, 2 for arguments it could not use, and 3 for `cancelled`, and
+  prints a failure as one JSON object on standard error.
 - **RUN-24.** A session that runs with reduced assurance says so in its
   snapshot and in its terminal report: a mode weaker than enforcing, a
   provider that is unvouched, a sandbox with general network access
@@ -210,14 +273,14 @@ A pattern asks for an agent's work by a request to the harness's sink
 | A batch run, a chat session, and a job each have their own states, stores, and events | RUN-3, RUN-9, RUN-16 | T-RUN-1, T-RUN-2 | G-063, G-067 |
 | Another repository keeps hand copies of the protocol's constants and of the records' fields, and they drift | RUN-17 | T-RUN-8 | G-064 |
 | A product's manifest is the only manifest type | RUN-11 | T-RUN-7 | G-007 |
-| A client that reconnects has lost the events sent while it was away | RUN-8 | T-RUN-3 | G-064 |
-| A job submitted twice runs twice | RUN-4, RUN-15 | T-RUN-4 | G-063 |
+| A caller that reconnects has lost the events sent while it was away | RUN-8 | T-RUN-3 | G-063 |
+| A job has its own idempotency rule, and a chat session has none | RUN-4 | T-RUN-4 | G-063 |
 | A stored session is attached to another workspace or another credential by editing its metadata | RUN-5 | T-RUN-5 | G-064 |
 | The console reads the harness's files and imports its modules, so neither can change without the other | RUN-22, RUN-10 | T-RUN-10 | G-062 |
-| An operator's page shows content above what its viewer may see | RUN-10 | T-RUN-6 | G-093 |
+| A page for operators receives raw records because it shares the harness's process | RUN-10 | T-RUN-6 | G-062 |
 | The audit can check only the implementation it shares source with | RUN-19 | T-RUN-9 | G-092 |
-| Any local process can drive the harness | RUN-12 | T-RUN-11 | G-022 |
-| A request from a pattern is run by a second queue the engine does not hold | RUN-15 | T-RUN-12 | G-044 |
+| A caller that can reach the harness can give its own text a command's authority | RUN-12, RUN-26 | T-RUN-11, T-AGENT-19 | G-051 |
+| A request from a pattern is run by a program that embeds a second runtime to write the result | RUN-15 | T-RUN-12 | G-044 |
 
 ## Tests
 
@@ -228,23 +291,30 @@ Each test runs through
   by `session.open` and `turn.start` on a socket, and by a request from a
   pattern, produce event logs that are equal apart from identifiers and
   times, and exports that are equal apart from the same.
-- **T-RUN-2. Serial turns.** A second `turn.start` while a turn runs is
-  refused with a class. A `turn.message` during a turn reaches the model
-  with its next request and is an event.
-- **T-RUN-3. Following.** A client follows a session, disconnects after an
+- **T-RUN-2. Serial turns.** A second `turn.start` while a run is in flight
+  is refused with a class. A `turn.message` during a run reaches the model
+  with its next request, as context where it carries no evidence, and is
+  an event. A `session.close` during a run cancels the run, leaves no
+  process, and the last event is the session's closing.
+- **T-RUN-3. Following.** A caller follows a session, disconnects after an
   event at a position it records, and reconnects after 500 more events. It
   receives each of the 500 once, in order. The same holds after the harness
-  restarts.
+  restarts, and no position the caller held before the restart names
+  another event after it.
 - **T-RUN-4. Idempotency.** Two `session.open` requests with one key
   return one session, and the scripted gateway receives the requests of one
   turn. The same holds when the second arrives after a restart.
 - **T-RUN-5. Restore.** A stored session whose snapshot is edited to name
   another workspace, another credential's owner, or a wider mount is
-  refused on restore, and no model request is sent.
-- **T-RUN-6. A follower's ceiling.** A client that follows with a ceiling
+  refused on restore, and no model request is sent. A store with one event
+  removed from the middle of a log marks that session failed and resumes
+  nothing.
+- **T-RUN-6. What a caller is sent.** A caller that follows with a ceiling
   receives, for an event above it, the event's kind and position and
   nothing of its content, and the bytes it receives are the same in two
-  worlds that differ only in that content.
+  worlds that differ only in that content. No message of the control
+  protocol other than the response to `export` holds an address, a label
+  a decision compared, or an entry of the handle table.
 - **T-RUN-7. The caller's record.** An object of the caller's is in the
   snapshot and the export, byte for byte. One over 16 KiB refuses the
   session. A field of it that has the name of a protocol field has no
@@ -254,7 +324,10 @@ Each test runs through
   schemas. The generated schemas equal the committed ones.
 - **T-RUN-9. The audit.** The audit passes on the export of each scenario
   of the kit, and reports the expected clause for each of a set of exports
-  with one defect introduced.
+  with one defect introduced. An export holds everything AH-ART-1 and
+  AH-CFC-16 list, and writing one creates no file outside its directory.
+  A closed session older than the configured age is removed with its
+  files, after an export where the configuration asks for one (RUN-20).
 - **T-RUN-10. The console.** The console's pages, loaded from the binary,
   show a session's events over the WebSocket. A search of the pages'
   source finds no import outside the pages' own directory and the generated
@@ -262,36 +335,50 @@ Each test runs through
 - **T-RUN-11. The socket.** A connection without the secret is refused. The
   socket and the secret's file are readable by their owner alone.
 - **T-RUN-12. The worker.** A handler of a fixture pattern asks for a run.
-  One harness claims it, a second harness started beside it does not, and
-  the result is a row the pattern reads. With the first harness killed
-  while it runs, the second takes the request after the lease ends, and the
-  pattern holds one result.
+  Two harnesses that hold the same person's chain both try to claim it,
+  one claim commits, and the result is one row the pattern reads. A
+  request of a person neither harness holds a chain for is not claimed.
+  With the claiming harness killed during its run and restarted, the run
+  resumes and one result is written. With it killed and not restarted, the
+  second harness takes the request after the lease ends, its first prompt
+  says an earlier run may have acted, and the pattern holds one result and
+  both claimants.
 - **T-RUN-13. Exit and failure.** `run` exits with the status of RUN-23 for
   each terminal state, and a failure at each boundary names that boundary
   and shows the model nothing of the operator's detail. A session in
   `observe`, one with an unvouched provider, and one with general network
-  access each say so in the snapshot and in the terminal report.
+  access each say so in the snapshot and in the terminal report, and the
+  mode is in both.
 - **T-RUN-14. A profile refused.** A profile with a field outside its
   schema, one that requires a provider that reports itself unreachable, and
   one that allows a tool no provider describes are each refused before the
   session exists, with a class and the field at fault, and no model request
-  is sent.
+  is sent. A profile whose provider is not required and does not open
+  gives a session without that provider's tools, and the snapshot says so.
+- **T-RUN-15. Capabilities.** `describe` returns the lists of RUN-2 and the
+  scripted gateway receives nothing. With a profile, it lists the
+  session's tools, the tools that do not run in the sandbox, the child
+  profiles with their tools and limits, and the model's native tools, each
+  apart from the others. A method the description does not list is
+  refused with the class `unsupported`.
 
 ## Interfaces to other modules
 
 - **To [The agent harness](26-agent-harness.md).** The store and the
-  session are what the loop runs in. One turn is one run.
+  session are what the loop runs in.
 - **To [Tool providers](27-tool-providers.md).** A profile's entry for a
-  provider, and the types of the host tools protocol.
+  provider, and the types of the external tools protocol.
 - **From [Effects and agents](10-effects-and-agents.md).** EFFECT-48 for a
   request from a pattern, and EFFECT-10 for the key a request delivered
   again reproduces.
-- **From [Interface and reads](19-interface-and-reads.md) and
-  [Store and commit](06-store-and-commit.md).** READ-14 for following the
-  view of requests, and STORE-22 for a claim that one claimant wins.
+- **From [Interface and reads](19-interface-and-reads.md),
+  [Store and commit](06-store-and-commit.md), and
+  [Invocation and outcomes](20-invocation-and-outcomes.md).** READ-14 for
+  following the view of requests, STORE-22 for a claim that one claimant
+  wins, and CALL-20 for why a claim's identifier names the claimant.
 - **To [Surfaces](24-surfaces.md).** CFS and the Weavers reach the harness
-  through the host protocol and the committed schemas, and through nothing
-  else.
+  through the control protocol and the committed schemas, and through
+  nothing else.
 
 ## Open questions
 
@@ -302,9 +389,12 @@ Each test runs through
   of requests, a verb that claims, and a verb that records a result. Which
   pattern that is, and whether it ships with the engine, is for M9 to
   state.
+- **Where a worker's chains come from.** RUN-15 has a harness hold a chain
+  for each person it serves. How a person gives a worker one, and how a
+  worker learns of a new person, is not specified.
 - **One store for several harness processes.** RUN-16 gives one process
   the store. Two harnesses on one machine use two work roots. Whether they
-  should share one is open.
+  should share one is open, and RUN-27 would change with it.
 - **Requests across spaces.** A person's requests in several spaces are
   listed through their home space
   ([XSPACE-9](12-across-spaces-and-servers.md)). Whether a worker follows

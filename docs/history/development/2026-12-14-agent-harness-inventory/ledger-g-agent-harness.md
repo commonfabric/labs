@@ -20,7 +20,7 @@ This ledger continues the numbering scheme of
 and ledgers A to F. Entry numbers are grouped by area, and the numbers
 between groups are not used: G-001 to G-009 structure, G-021 to G-027 tools
 and what they reach, G-041 to G-047 the binding to a space, G-051 to G-059
-labels, G-061 to G-067 hosts and the seam to CFS, G-081 to G-084
+labels, G-061 to G-067 hosts and what CFS depends on, G-081 to G-084
 performance, G-091 to G-094 tests, gates, and rulings.
 
 ## Sources
@@ -64,8 +64,9 @@ from the two commands of G-081.
 
 ### G-001 Size
 
-- Found: `src/` holds 95,504 lines in 220 files. `test/` and `audit/test/`
-  hold 209,183 lines in 316 files, of which 296 are test files. `console/`
+- Found: `src/` holds 95,504 lines in 220 files. `test/` holds 209,183
+  lines of TypeScript in 316 files and `audit/test/` 6,235 in 12, and 296
+  of those files are test files. `console/`
   holds 16,392 lines, `audit/` 12,483, and `scripts/` 5,863. By area of
   `src/`: `tools/` 22,720, `contracts/` 10,903, `sandbox/` 5,195,
   `browsing/` 4,430, `model/` 3,491, `research/` 2,559, `auth/` 1,931,
@@ -78,7 +79,7 @@ from the two commands of G-081.
 
 ### G-002 The loop knows each tool by name
 
-- Found: `src/prompt-loop.ts` imports about 25 modules of `src/tools/` and
+- Found: `src/prompt-loop.ts` imports 17 modules of `src/tools/` and
   compares a tool's name with a literal 58 times, for 24 tools. The
   comparisons decide how an output becomes what a model sees
   (`prompt-loop.ts:5997-6484`), which label a result adds to the
@@ -235,8 +236,9 @@ from the two commands of G-081.
 
 ### G-041 The harness embeds a runtime
 
-- Found: `src/fabric-session.ts:153` calls `PiecesController.initialize`,
-  which opens storage against the deployment's memory host and constructs a
+- Found: `src/fabric-session.ts:153` calls a function it was given, which
+  is `PiecesController.initialize` unless a test replaces it. That opens
+  storage against the deployment's memory host and constructs a
   `Runtime` (`runtime/piece/src/ops/pieces-controller.ts:268-410`). A run's
   children share it (`src/prompt-loop.ts:6792-6794`).
 - Answered by: AGENT-4, TOOL-13.
@@ -360,7 +362,8 @@ from the two commands of G-081.
 
 - Found: text that has the form of an address is found in a tool result on
   its way to a model and replaced with a token
-  (`src/prompt-loop.ts:5104-5113`). On the way in, nine tools are exempt
+  (`src/prompt-loop.ts:5104-5113`). The same step also mints a token for
+  a structured link object in a result. On the way in, nine tools are exempt
   from resolving tokens (`:4872-4888`).
 - Answered by: AGENT-35, TOOL-7.
 
@@ -371,14 +374,14 @@ from the two commands of G-081.
   path releases more to a model.
 - Answered by: AGENT-26, AGENT-27.
 
-## Hosts and the seam to CFS
+## Hosts and what CFS depends on
 
 ### G-061 Six programs start a run
 
 - Found: the batch command (`src/main.ts`). The chat service on standard
   input and output (`src/interactive-chat-stdio.ts:921`). The Loom host
   (`src/loom-local-host-main.ts`), which wraps both. The console, which
-  holds a chat service in its own process (`console/server.ts:175`). The
+  holds a chat service in its own process (`console/server.ts:3199`). The
   agent runner, which calls `runCfHarnessCli(argv, deps)` in its own process
   (`runtime/agent-runner/src/harness-job.ts:808`), so the argument grammar
   and `RunCfHarnessCliDependencies` (`src/cli.ts:463`) are an embedding
@@ -431,7 +434,7 @@ from the two commands of G-081.
   its own workspace (cfs `vendor/config/vendors.json`, `deno.json`).
 - Answered by: AGENT-5, RUN-1.
 
-### G-066 Packages reach the harness for small things
+### G-066 Three packages import small things from the harness
 
 - Found: `runtime/toolshed/lib/gateway-provenance.ts:1-22` imports
   `cf-harness/provenance` for the names of request headers.
