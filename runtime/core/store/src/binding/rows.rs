@@ -4,7 +4,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::Arc,
 };
 
@@ -122,42 +122,89 @@ impl Snapshot<'_> {
 
     /// Loads every row in an installed relation inside the snapshot.
     pub fn scan_relation(&self, relation: RelationKey) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        self.scan_batches(relation, |batch| {
+            rows.extend(batch);
+            Ok(())
+        })?;
+        Ok(rows)
+    }
+
+    /// Delivers decoded ranges in identifier order while keeping all blob
+    /// lookups on the snapshot's connection. A failed scan invalidates all
+    /// provisional ranges, including those already observed by the caller.
+    pub(crate) fn scan_batches(
+        &self,
+        relation: RelationKey,
+        mut consume: impl FnMut(Vec<Row>) -> Result<()>,
+    ) -> Result<()> {
         let schema = self.catalog.schema(relation)?;
         let table = schema.table(relation);
         let select = format!(
             "SELECT {} FROM {table} ORDER BY id",
             schema.value_columns().join(", ")
         );
-        let raw = select_rows(self.db, &select, [], schema)?;
+        const RANGE: usize = 512;
+        let mut ranges = Vec::<Vec<RawRow>>::new();
+        self.db.scan(&select, [], |raw| {
+            if ranges.last().is_none_or(|rows| rows.len() == RANGE) {
+                ranges.push(Vec::new());
+            }
+            ranges.last_mut().unwrap().push(read_row(raw, schema)?);
+            Ok(true)
+        })?;
         if let Some(observe) = self.observe {
             observe(ScanBatch::Headers(
-                &mut raw.iter().map(|r| (r.row.id, r.row.partition, r.row.owner)),
+                &mut ranges
+                    .iter()
+                    .flatten()
+                    .map(|r| (r.row.id, r.row.partition, r.row.owner)),
             ));
         }
-        // Keep all SQL on this snapshot. While the reader fetches the next
-        // set of blobs, workers verify and decode the previous ranges.
-        let width = std::thread::available_parallelism().map_or(1, |n| n.get().min(16));
-        let size = raw.len().div_ceil(width).max(512);
-        let count = raw.len();
         let catalog = self.catalog;
         let table = table.as_str();
         let observe = self.observe;
-        let mut input = raw.into_iter();
+        // Only blobs needed again must survive a range. Keep a single
+        // seek per distinct hash without pinning all payloads until EOF.
+        let mut last = HashMap::new();
+        let mut addresses = Vec::with_capacity(ranges.len());
+        for (i, part) in ranges.iter().enumerate() {
+            let mut keys = Vec::new();
+            for row in part {
+                row.visit_blobs(catalog, table, schema, |hash| keys.push(hash))?;
+            }
+            keys.sort_unstable();
+            keys.dedup();
+            last.extend(keys.iter().map(|&hash| (hash, i)));
+            addresses.push(keys);
+        }
         let mut fetched = HashMap::new();
-        let mut rows = Vec::with_capacity(count);
-        let mut attempts = vec![0; count.div_ceil(size)];
+        let count = ranges.len();
+        let mut attempts = vec![0; count];
+        let width = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
         let result = std::thread::scope(|scope| -> Result<()> {
-            let mut tasks: Vec<std::thread::ScopedJoinHandle<'_, Result<Vec<Row>>>> = Vec::new();
-            for attempted in &mut attempts {
-                let part = input.by_ref().take(size).collect::<Vec<_>>();
-                let mut keys = Vec::new();
-                for row in &part {
-                    row.visit_blobs(catalog, table, schema, |hash| keys.push(hash))?;
+            let mut tasks = VecDeque::<std::thread::ScopedJoinHandle<'_, Result<Vec<Row>>>>::new();
+            for (i, ((part, keys), attempted)) in ranges
+                .into_iter()
+                .zip(addresses)
+                .zip(&mut attempts)
+                .enumerate()
+            {
+                if tasks.len() == width {
+                    consume(
+                        tasks
+                            .pop_front()
+                            .unwrap()
+                            .join()
+                            .map_err(|_| Error::Format("Row decoder failed"))??,
+                    )?;
                 }
-                // Only row references may select a blob. The table also holds source.
-                keys.sort_unstable();
-                keys.dedup();
                 let values = BlobCache::fetch(self.db, keys, &mut fetched)?;
+                for (hash, _) in &values {
+                    if last[hash] == i {
+                        fetched.remove(hash);
+                    }
+                }
                 let decode = move || -> Result<Vec<Row>> {
                     let mut blobs = BlobCache::verify(values);
                     let decoded = part
@@ -172,18 +219,18 @@ impl Snapshot<'_> {
                     }
                     Ok(decoded)
                 };
-                if input.len() == 0 {
+                if i + 1 == count {
                     let last = decode();
                     for task in tasks {
-                        rows.extend(
+                        consume(
                             task.join()
                                 .map_err(|_| Error::Format("Row decoder failed"))??,
-                        );
+                        )?;
                     }
-                    rows.extend(last?);
+                    consume(last?)?;
                     break;
                 }
-                tasks.push(std::thread::Builder::new().spawn_scoped(scope, decode)?);
+                tasks.push_back(std::thread::Builder::new().spawn_scoped(scope, decode)?);
             }
             Ok(())
         });
@@ -191,8 +238,7 @@ impl Snapshot<'_> {
             rows_decoded: attempts.into_iter().sum(),
             ..Default::default()
         });
-        result?;
-        Ok(rows)
+        result
     }
 
     /// Returns up to the requested number of rows in one class and key range.

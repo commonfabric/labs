@@ -400,10 +400,26 @@ fn sorted_load_preserves_sparse_columns_and_slot_identity_across_edits() {
         }
     };
     let rows: Vec<_> = (0..513).map(row).collect();
-    let mut image = RelationImage::from_sorted_rows(&arena, RELATION, &spec, rows.clone()).unwrap();
+    let build = |rows: &[Row]| -> Result<RelationImage> {
+        let mut image = RelationImage::new::<true>(&arena, RELATION, &spec)?;
+        let mut ids = vec![];
+        for chunk in rows.chunks(127) {
+            image.append_sorted(&mut ids, chunk)?;
+        }
+        image.finish_sorted(&ids);
+        Ok(image)
+    };
+    let mut image = build(&rows).unwrap();
     let expected = arena.build_relation(RELATION, &spec, rows).unwrap();
     for slot in expected.slots() {
         assert_eq!(image.row(slot), expected.row(slot));
+        let mut portable = expected.row(slot).unwrap();
+        portable.visibility.clear();
+        assert_eq!(image.unindexed_row(slot), Some(portable.clone()));
+        portable.fields.clear();
+        portable.field_labels.clear();
+        portable.reference_labels.clear();
+        assert_eq!(image.row_header(slot), Some(portable));
     }
     let window = || Window {
         index: Index::Declared(1),
@@ -424,8 +440,10 @@ fn sorted_load_preserves_sparse_columns_and_slot_identity_across_edits() {
     assert_eq!(previous.row(Slot(512)), Some(row(512)));
     drop((image, previous));
     assert_eq!(arena.total_bytes(), 0);
-    for invalid in [vec![row(2), row(1)], vec![row(3), row(3)]] {
-        assert!(RelationImage::from_sorted_rows(&arena, RELATION, &spec, invalid).is_err());
+    for out_of_order in [125, 126] {
+        let mut invalid = (0..127).map(row).collect::<Vec<_>>();
+        invalid.push(row(out_of_order));
+        assert!(build(&invalid).is_err());
         assert_eq!(arena.total_bytes(), 0);
     }
 }
