@@ -629,12 +629,14 @@ impl<'a> Lower<'a, '_> {
                     .collect::<Result<_>>()?;
                 return Ok(self.library(f, op, TypeDef::Number, values));
             }
-            (Ty::Builtin(_), "isSafeInteger") => {
-                let values = args
-                    .iter()
-                    .map(|e| self.expr(f, e))
-                    .collect::<Result<_>>()?;
-                return Ok(self.library(f, Op::NumberIsSafeInteger, TypeDef::Bool, values));
+            (Ty::Builtin(owner), "isFinite" | "isSafeInteger") if owner == "Number" => {
+                let op = if name == "isFinite" {
+                    Op::NumberIsFinite
+                } else {
+                    Op::NumberIsSafeInteger
+                };
+                let value = self.expr(f, args[0])?;
+                return Ok(self.library(f, op, TypeDef::Bool, vec![value]));
             }
             (Ty::Regex, "test") => {
                 let id = self.regex(f, m.object())?;

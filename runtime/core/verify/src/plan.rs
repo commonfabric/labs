@@ -45,7 +45,7 @@ mod query;
 pub use query::numeric_window_sort;
 mod schema;
 mod sections;
-pub use sections::safe_property;
+pub use sections::{safe_preview_url, safe_property, safe_url};
 
 use derivations::VerifiedLabels;
 pub use profile::{BOOTSTRAP_EXECUTION_PROFILE, BootstrapLibraryOp};

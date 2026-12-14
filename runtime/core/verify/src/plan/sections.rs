@@ -633,13 +633,31 @@ impl Schema<'_> {
                 }
                 let editor = self.editor(node);
                 let native = node.uses_native_properties();
+                let public_properties = [
+                    b"cf-empty-state".as_slice(),
+                    b"cf-link-preview",
+                    b"cf-message-input",
+                    b"cf-image-input",
+                ]
+                .iter()
+                .any(|component| tag.index_key().eq_ignore_ascii_case(component));
                 for (name, attribute) in attributes {
-                    if name.index_key().starts_with(b"data-ui-") {
+                    if name
+                        .index_key()
+                        .get(..b"data-ui-".len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data-ui-"))
+                    {
                         require(
                             matches!(
                                 (tag.index_key(), name.index_key()),
                                 (b"div", b"data-ui-pattern" | b"data-ui-event-integrity")
-                                    | (b"cf-pattern-install", b"data-ui-action")
+                                    | (
+                                        b"cf-pattern-install"
+                                            | b"button"
+                                            | b"cf-button"
+                                            | b"cf-submit-input",
+                                        b"data-ui-action"
+                                    )
                             ),
                             InvalidTemplate,
                         )?;
@@ -654,10 +672,32 @@ impl Schema<'_> {
                     match attribute {
                         Attribute::Constant { value } => {
                             self.value_constant(*value)?;
+                            if tag.index_key().eq_ignore_ascii_case(b"cf-link-preview")
+                                && name.index_key().eq_ignore_ascii_case(b"url")
+                            {
+                                require(
+                                    matches!(
+                                        self.plan.constants.get(value.0 as usize),
+                                        Some(Constant::Value { value: Literal::String { value }, .. })
+                                            if String::from_utf16(&value.to_utf16()).is_ok_and(|s| safe_preview_url(&s))
+                                    ),
+                                    InvalidTemplate,
+                                )?;
+                            }
                         }
                         Attribute::Hole { hole } => {
                             let id = *hole;
                             let hole = template.holes.get(&id).ok_or(UnknownHole(id))?;
+                            // These components receive public properties. An attribute
+                            // hole would check only the viewer's display clearance.
+                            if public_properties && !name.index_key().eq_ignore_ascii_case(b"style")
+                            {
+                                require(
+                                    !native
+                                        && matches!(&hole.sink, SinkClass::ComponentProperty { property } if property == name),
+                                    InvalidTemplate,
+                                )?;
+                            }
                             // A generic attribute may encode a style declaration.
                             // Its registration must have one unambiguous writer.
                             if hole.sink == SinkClass::Attribute {
@@ -1475,4 +1515,50 @@ fn destination(name: &Text) -> Option<SinkClass> {
     } else {
         Some(SinkClass::Attribute)
     }
+}
+
+/// Checks the URL grammar shared by static templates and display holes.
+pub fn safe_url(text: &str) -> bool {
+    checked_url(text, false)
+}
+
+/// A preview can fetch its destination without a gesture.
+pub fn safe_preview_url(text: &str) -> bool {
+    checked_url(text, true)
+}
+
+fn checked_url(text: &str, preview: bool) -> bool {
+    if text
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return false;
+    }
+    let text = text.to_ascii_lowercase();
+    if text.starts_with('/') && !text.starts_with("//")
+        || ["./", "../", "#", "mailto:"]
+            .iter()
+            .any(|prefix| text.starts_with(prefix))
+    {
+        return !preview;
+    }
+    let Some(rest) = text
+        .strip_prefix("https://")
+        .or_else(|| text.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = if let Some((host, port)) = authority.split_once(':') {
+        if port.parse::<u16>().is_err() {
+            return false;
+        }
+        host
+    } else {
+        authority
+    };
+    host.split('.').all(|part| {
+        !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) && (host.parse::<std::net::Ipv4Addr>().is_ok()
+        || host.ends_with(|c: char| c.is_ascii_alphabetic()))
 }

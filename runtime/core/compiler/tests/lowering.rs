@@ -3332,3 +3332,100 @@ fn connector_replies_reject_references_and_null() {
         }
     }
 }
+
+#[test]
+fn action_names_are_static_nonempty_template_metadata() {
+    use commonfabric_core_ir::plan::{Attribute, TemplateNode};
+    let src = r#"import {pattern,UI,type PatternState} from '@commonfabric/pattern-language';
+        export const App=pattern((s:PatternState<{action:string}>)=>({
+            [UI]:<button data-ui-action="CreateProfile" title={s.action}/>
+        }));"#;
+    for tag in ["button", "cf-button", "cf-submit-input"] {
+        let source = src.replace("button", tag);
+        let (_, mut plan) = accepted(&request(&source));
+        for bad in [r#""""#, "{s.action}", "{42}"] {
+            refused(
+                &request(&source.replace(r#""CreateProfile""#, bad)),
+                "Type error",
+            );
+        }
+        let root = &mut plan.templates.values_mut().next().unwrap().root;
+        let (TemplateNode::Element { attributes, .. }
+        | TemplateNode::Component {
+            properties: attributes,
+            ..
+        }) = root
+        else {
+            panic!()
+        };
+        let action = "data-ui-action".into();
+        assert!(matches!(attributes[&action], Attribute::Constant { .. }));
+        let dynamic = attributes.remove(&"title".into()).unwrap();
+        attributes.insert(action, dynamic);
+        assert!(verify_plan(&plan).is_err());
+    }
+    refused(&request(&src.replace("button", "span")), "Type error");
+}
+
+#[test]
+fn component_properties_and_events_have_registered_types() {
+    use commonfabric_core_ir::plan::SinkClass;
+    let src = r#"import {handler,pattern,UI,type PatternState} from '@commonfabric/pattern-language';
+        type S={text:string};
+        const send=handler<{message:string},S>((e,s)=>{s.text=e.message;});
+        const upload=handler<{value:string},S>((e,s)=>{s.text=e.value;});
+        export const App=pattern((s:PatternState<S>)=>({[UI]:<div>
+            <cf-empty-state message={s.text}/>
+            <cf-link-preview url={s.text}/>
+            <cf-message-input placeholder={s.text} appearance="rounded" oncf-send={send(s)}/>
+            <cf-image-input buttonText={s.text} multiple maxSizeBytes={4000000} includeData showPreview={false} variant="secondary" oncf-change={upload(s)}/>
+        </div>}));"#;
+    let (_, plan) = accepted(&request(src));
+    for name in ["message", "url", "placeholder", "buttonText"] {
+        let mut altered = plan.clone();
+        let hole = altered.templates.values_mut().flat_map(|t| t.holes.values_mut())
+            .find(|h| matches!(&h.sink, SinkClass::ComponentProperty {property} if property.index_key() == name.as_bytes()))
+            .unwrap();
+        hole.sink = SinkClass::Attribute;
+        assert!(verify_plan(&altered).is_err(), "{name}");
+    }
+    accepted(&request(
+        &src.replace("url={s.text}", r#"url="https://example.org/""#),
+    ));
+    let unsafe_url = src.replace("url={s.text}", r#"url="javascript:alert(1)""#);
+    assert!(matches!(
+        parity(&request(&unsafe_url)),
+        CompileResponse::Rejected(_)
+    ));
+    for (old, bad) in [
+        ("message={s.text}", "message={42}"),
+        ("url={s.text}", "url={false}"),
+        ("rounded", "square"),
+        ("showPreview={false}", "showPreview={42}"),
+    ] {
+        refused(&request(&src.replace(old, bad)), "Type error");
+    }
+}
+
+#[test]
+fn handler_randomness_and_numeric_validation_use_plan_operations() {
+    use commonfabric_core_ir::plan::ContextValue;
+    let src = r#"import {handler,pattern,type PatternState} from '@commonfabric/pattern-language';
+        type S={n:number};
+        const draw=handler<void,S>((_,s,ctx)=>{s.n=ctx.random();});
+        export const App=pattern((s:PatternState<S>)=>({draw:draw(s),finite:Number.isFinite(s.n)}));"#;
+    let (_, plan) = accepted(&request(src));
+    assert!(
+        plan.handlers
+            .values()
+            .any(|h| h.effects.context.contains(&ContextValue::Random))
+    );
+    use commonfabric_core_oplib::profile::BootstrapLibraryOp;
+    assert!(plan.functions.iter().flat_map(|f| &f.body.instructions).any(|i|
+        matches!(i.operation, Operation::Library { op, .. } if op.0 == BootstrapLibraryOp::NumberIsFinite as u32)
+    ));
+    refused(
+        &request(&src.replace("ctx.random()", "ctx.random(1)")),
+        "Type error",
+    );
+}

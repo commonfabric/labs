@@ -1948,10 +1948,10 @@ fn open_member_sends_reveal_the_note_text_and_poll_votes() {
         })
         .collect::<Vec<_>>();
     assert_eq!(members.len(), 3);
-    for (name, expected) in [
-        ("Note", text("North entrance")),
-        ("Poll", number(4.)),
-        ("LinkCard", text("https://example.org/")),
+    for (name, title, expected) in [
+        ("Note", "Heading", text("North entrance")),
+        ("Poll", "Which entrance?", number(4.)),
+        ("LinkCard", "Map", text("https://example.org/")),
     ] {
         assert!(!before.iter().any(|c| matches!(c,
             render::Command::Render(render::Change::SetHole{value,..}) if *value.value==expected
@@ -1984,7 +1984,11 @@ fn open_member_sends_reveal_the_note_text_and_poll_votes() {
             },
         );
         let sender = HandlerId(app.lock.handlers.active["entry#reveal"]);
-        let args = vec![app.value(app.record(vec![])), handle];
+        let args = vec![
+            app.value(app.record(vec![])),
+            handle,
+            rendered(&before, text(title)).clone(),
+        ];
         let staged = Evaluator::new(
             &reader,
             &app.world,
@@ -3514,4 +3518,32 @@ fn structured_claims_bind_the_issuer_and_reject_an_unlisted_writer() {
         app.invoke("other", app.record(vec![]), app.labels.public())
             .is_err()
     );
+}
+
+#[test]
+fn handler_draws_advance_within_an_event_and_replay_on_retry() {
+    let mut app = Survey::source(
+        r#"import {handler,pattern,type PatternState} from '@commonfabric/pattern-language';
+        type S={a:number;b:number};
+        const draw=handler<void,S>((_,s,ctx)=>{s.a=ctx.random();s.b=ctx.random();});
+        export const App=pattern((s:PatternState<S>)=>({draw:draw(s),a:s.a,b:s.b,finite:Number.isFinite(s.a)}));"#,
+    );
+    let draw = |app: &mut Survey| {
+        app.send("draw", vec![]);
+        [app.output("a"), app.output("b")]
+    };
+    let first = draw(&mut app);
+    assert_ne!(first[0], first[1]);
+    for value in &first {
+        let Value::Number(n) = value else { panic!() };
+        assert!((0.0..1.0).contains(&f64::from_bits(n.bits())));
+    }
+    assert_eq!(app.output("finite"), Value::Bool(true));
+    app.ingress -= 1;
+    assert_eq!(draw(&mut app), first);
+    assert_ne!(draw(&mut app), first);
+    for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        app.set_input("a", number(n));
+        assert_eq!(app.output("finite"), Value::Bool(false));
+    }
 }

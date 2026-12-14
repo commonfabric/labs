@@ -37,6 +37,13 @@ pub(crate) fn sink_at(
         _ => None,
     };
     let ceiling = match sink {
+        // Action names belong to the static template. Even a cleared viewer
+        // cannot supply one through a property hole.
+        SinkClass::ComponentProperty { property }
+            if property.index_key().eq_ignore_ascii_case(b"data-ui-action") =>
+        {
+            return Ok(false);
+        }
         SinkClass::Text | SinkClass::Attribute => return Ok(true),
         SinkClass::Trusted { policy } => {
             let Some(ceiling) = world.policies.get(policy) else {
@@ -59,7 +66,10 @@ pub(crate) fn sink_at(
             ceiling.clone()
         }
         SinkClass::Url
-            if *datum.value == Value::Undefined || string.as_deref().is_some_and(safe_url) =>
+            if *datum.value == Value::Undefined
+                || string
+                    .as_deref()
+                    .is_some_and(commonfabric_core_verify::safe_url) =>
         {
             if local {
                 return Ok(true);
@@ -71,6 +81,18 @@ pub(crate) fn sink_at(
                 || string.as_deref().is_some_and(super::css::safe_style) =>
         {
             return Ok(true);
+        }
+        SinkClass::ComponentProperty { property }
+            if !native && property.index_key().eq_ignore_ascii_case(b"url") =>
+        {
+            if *datum.value != Value::Undefined
+                && !string
+                    .as_deref()
+                    .is_some_and(commonfabric_core_verify::safe_preview_url)
+            {
+                return Ok(false);
+            }
+            labels.public()
         }
         SinkClass::ComponentProperty { property }
             if !native && property.index_key() == b"profile" =>
@@ -135,38 +157,52 @@ fn native_property_value(mut value: &Value) -> bool {
     )
 }
 
-fn safe_url(text: &str) -> bool {
-    if text
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
-    {
-        return false;
-    }
-    let text = text.to_ascii_lowercase();
-    if text.starts_with('/') && !text.starts_with("//")
-        || ["./", "../", "#", "mailto:"]
-            .iter()
-            .any(|prefix| text.starts_with(prefix))
-    {
-        return true;
-    }
-    let Some(rest) = text
-        .strip_prefix("https://")
-        .or_else(|| text.strip_prefix("http://"))
-    else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = if let Some((host, port)) = authority.split_once(':') {
-        if port.parse::<u16>().is_err() {
-            return false;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_kernel::{Atom, Label, MemoPosition, make_principal};
+
+    #[test]
+    fn component_holes_cannot_supply_action_names_or_disclose_private_properties() {
+        let mut labels = LabelDictionary::new();
+        let reader = Atom::User("reader".into());
+        let display = Clearance::new(
+            &make_principal(0, std::slice::from_ref(&reader)),
+            &[],
+            MemoPosition::default(),
+        );
+        let secret = labels
+            .intern(Label {
+                confidentiality: vec![vec![reader]],
+                ..Default::default()
+            })
+            .unwrap();
+        let world = World::default();
+        for (property, text, public) in [
+            ("data-ui-action", "CreateProfile", false),
+            ("DATA-UI-ACTION", "CreateProfile", false),
+            ("url", "https://example.org/", true),
+            ("url", "javascript:alert(1)", false),
+            ("url", "//example.org", false),
+            ("message", "Empty", true),
+            ("placeholder", "Add", true),
+            ("buttonText", "Upload", true),
+        ] {
+            let sink = SinkClass::ComponentProperty {
+                property: property.into(),
+            };
+            let datum = Datum::new(Value::Text(text.into()), secret.clone());
+            assert!(crate::cfc::readable(&datum, &display, &mut labels).unwrap());
+            assert!(
+                !sink_allowed(&sink, false, &datum, &world, &display, &mut labels).unwrap(),
+                "{property}"
+            );
+            let datum = Datum::new(Value::Text(text.into()), labels.public());
+            assert_eq!(
+                sink_allowed(&sink, false, &datum, &world, &display, &mut labels).unwrap(),
+                public,
+                "{property}"
+            );
         }
-        host
-    } else {
-        authority
-    };
-    host.split('.').all(|part| {
-        !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    }) && (host.parse::<std::net::Ipv4Addr>().is_ok()
-        || host.ends_with(|c: char| c.is_ascii_alphabetic()))
+    }
 }

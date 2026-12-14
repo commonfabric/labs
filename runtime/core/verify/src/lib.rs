@@ -16,7 +16,8 @@ pub use plan::with_plan_imports;
 
 pub use plan::{
     BOOTSTRAP_EXECUTION_PROFILE, BootstrapLibraryOp, InstalledPlan, PlanRejection, TextEditor,
-    VerifiedPlan, numeric_window_sort, safe_property, verify_plan, verify_plan_with_imports,
+    VerifiedPlan, numeric_window_sort, safe_preview_url, safe_property, safe_url, verify_plan,
+    verify_plan_with_imports,
 };
 
 use commonfabric_core_ir::function::{

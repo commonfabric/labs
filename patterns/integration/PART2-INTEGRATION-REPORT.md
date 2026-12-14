@@ -597,3 +597,88 @@ equivalent behavior.
 | [topics-navigation-helpers.test.ts](./topics-navigation-helpers.test.ts)                                           | Topics navigation                   | Browser | `not-run`                        | Synthetic links and cf-navigate events.                                                               |
 | [topics-navigation.test.ts](./topics-navigation.test.ts)                                                           | Topics board                        | Shell   | `fails`                          | Filing both navigation titles returns not-found before cold navigation.                               |
 | [waitForBoardCards.test.ts](./waitForBoardCards.test.ts)                                                           | Topics paging helper                | Browser | `not-run`                        | Synthetic card pages and view settlement.                                                             |
+
+## Wave 84b
+
+Chrome passed **11 of 14 steps** across five unchanged files. All nine Home
+cases that click `CreateProfile` reached the result of the click. The four Home
+files passed 7 of 10 steps. Checkbox passed all four.
+
+| Suite                                                         | Port | Passed | Failed | Steps in source order                                                                                                                                        |
+| ------------------------------------------------------------- | ---: | -----: | -----: | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [Profile](./home-profile.test.ts#L250)                        | 8395 |      4 |      1 | Click create passed. Append passed. Edit non-default failed after setting Ada as default. Moving the default from Katherine to Dorothy passed. Enter passed. |
+| [Reload durability](./home-profile-reload-durability.test.ts) | 8396 |      2 |      0 | A single create survived reload. The latest of several rapid creates survived reload.                                                                        |
+| [Rehydration churn](./home-rehydration-churn.test.ts#L154)    | 8397 |      1 |      1 | Recommit measurement failed its pre-reload activity check. Creating after reload and reading the result after another reload passed.                         |
+| [Private inbox](./home-private-inbox.test.ts#L69)             | 8398 |      0 |      1 | Ada appeared in Home. Opening the independent controller failed before either inbox pointer was read.                                                        |
+| [Checkbox](./cf-checkbox.test.ts)                             | 8399 |      4 |      0 | Load, initial disabled content, toggle on and off, and the host enabled → disabled → enabled sequence all passed.                                            |
+
+[Row Home](../../patterns-row/system/home/main.tsx) marks its create button with
+`data-ui-action="CreateProfile"`. The first run passed three Profile steps. Both
+default-related steps reached a missing `SetDefaultProfile`. The picker now
+lists profiles in creation order and sets the default only on explicit
+selection. The action name identifies a control. It grants no authority to
+write. The owner check remains in the
+[handlers](../../patterns-row/system/home/model.ts).
+
+Three failures remain.
+
+- [Edit non-default](./home-profile.test.ts#L348) reported
+  `No profile link for "Alan Turing" found`. Home displays local names. The test
+  looks for a `cf-cell-link` with a nested `cf-chip` and then opens the profile
+  piece to edit it. It never reached that page.
+- [Churn](./home-rehydration-churn.test.ts#L154) reported unavailable worker
+  scheduler, runner and storage metrics and `actionRuns=0` after Ada appeared.
+  The test requires a positive count before measuring reload. This run gives no
+  evidence about the number of recommits.
+- [Private inbox](./home-private-inbox.test.ts#L69) failed in
+  `PiecesController.initialize()` with
+  `Could not connect to "http://127.0.0.1:8398/"`. The shell had already mounted
+  and created the profile on that server. Inbox creation and profile linkage
+  remain unverified.
+
+### Reproduction
+
+From this worktree at base `f1dd100729`, Deno 2.9.8 launched Google Chrome
+through an `ASTRAL_BIN_PATH` wrapper that passed `--use-mock-keychain` and
+`--password-store=basic`. The debug binary SHA-256 was
+`0c022b32c70c25e54d21c445f63e2110bd7b323715f34590e31a80f83811927d`. The local
+asset manifest was
+`a32fdc61ee97d0a436434ee0ff59048c229c606de9e4118cad1e229a386d772e`.
+
+```sh
+(cd runtime/core && cargo build -p commonfabric-core-cf-row)
+deno task row-assets
+export CF_ROW_TARGET="$PWD/runtime/core/target"
+export CF_ROW_BIN="$CF_ROW_TARGET/debug/cf-row" ROW_ASSETS="$CF_ROW_TARGET/row-assets"
+export CF_INTEGRATION_ENGINE=row CF_WAIT_FOR_CONDITION_TIMEOUT_MS=15000
+unset CF_ROW_SERVER
+CF_ROW_TEST_PORT=8395 deno test -A --frozen --no-check --shuffle=83 patterns/integration/home-profile.test.ts
+CF_ROW_TEST_PORT=8396 deno test -A --frozen --no-check --shuffle=83 patterns/integration/home-profile-reload-durability.test.ts
+CF_ROW_TEST_PORT=8397 deno test -A --frozen --no-check --shuffle=83 patterns/integration/home-rehydration-churn.test.ts
+CF_ROW_TEST_PORT=8398 deno test -A --frozen --no-check --shuffle=83 patterns/integration/home-private-inbox.test.ts
+CF_ROW_TEST_PORT=8399 deno test -A --frozen --no-check --shuffle=83 patterns/integration/cf-checkbox.test.ts
+```
+
+After teardown, `lsof -nP -iTCP:8395-8399` returned no entries. The test server
+and Chrome process IDs had exited.
+
+### Native patterns
+
+At seed 0, `cf-row test` passed **224 of 224 cases**. The 76 `.test.tsx` files
+passed 196 and the four `.test.ts` files passed 28. These totals include all
+nine Home cases and both
+[Dice Roller cases](../../patterns-row/product/primitives/dice-roller/main.test.tsx).
+The die uses `Number.isFinite` and event draws. Tests cover the original ten
+checks, including the rendered caption via the roll button's accessible name,
+plus fallback and fractional sizes.
+
+The four new components compile with typed properties. Reduced probes found
+further requirements outside that registration. No probe counts as a port.
+
+| Pattern          | Remaining requirement                                                                                                                                                                                                     |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Bills This Month | The empty-state assertion reads the rendered `.message`. The native test compiler expects an instance export. Formatting an amount also reports `unsupported method toFixed on Number`.                                   |
+| Bookmarks        | The test counts rendered preview cards and checks their `.url` properties. A control property is not an instance export.                                                                                                  |
+| Shopping List    | Filling the message input and pressing it reported `no activation binding`. The [native controls](../../runtime/core/workloads/src/pattern_test/controls.rs) activate click or submit. Tea must arrive through `cf-send`. |
+| Reward Spinner   | The test reads alternating rendered payout classes. Reading `.className` on a control reports `expected an instance export`.                                                                                              |
+| Codenames Helper | Binding an image change with nested image records in the event detail reports `InvalidEventBinding`. A scalar change event does not exercise photo uploads.                                                               |
