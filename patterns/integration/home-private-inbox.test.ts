@@ -9,7 +9,7 @@
 
 import type { JSONSchema } from "@commonfabric/api";
 import { Identity } from "@commonfabric/identity";
-import { env } from "@commonfabric/integration";
+import { env, waitForRuntimeIdle } from "@commonfabric/integration";
 import { ShellIntegration } from "@commonfabric/integration/shell-utils";
 import { waitForCellValue } from "@commonfabric/integration/wait-for-cell-value";
 import { inboxPieceLinkSchema } from "@commonfabric/piece/ops";
@@ -20,7 +20,6 @@ import {
   clickCfButton,
   clickTrustedAction,
   fillCfInput,
-  waitForRuntimeIdle,
   waitForText,
 } from "./cfc-browser-helpers.ts";
 import { initializePiecesController } from "./pieces-controller.ts";

@@ -1,5 +1,60 @@
 # Part 2 integration tracker
 
+## Wave 83c
+
+**Chrome passed 5 of 14 steps across five files.** Both checkbox suites passed.
+Home accepted Enter and showed Grace Hopper. All nine click cases filled the
+name, then failed at the first `CreateProfile` click. No test step or assertion
+changed.
+
+| File and first blocked line                            | Port | Passed | Failed | Steps in source order                                                                          |
+| ------------------------------------------------------ | ---: | -----: | -----: | ---------------------------------------------------------------------------------------------- |
+| [Checkbox](./cf-checkbox.test.ts)                      | 8390 |      4 |      0 | Load, initial status, toggle on and off, host enabled → disabled → enabled all passed.         |
+| [Profile](./home-profile.test.ts#L151)                 | 8391 |      1 |      4 | Create by click, append, edit non-default and move default failed. Keyboard submission passed. |
+| [Reload](./home-profile-reload-durability.test.ts#L76) | 8392 |      0 |      2 | Single and rapid creates both failed before reload.                                            |
+| [Rehydration](./home-rehydration-churn.test.ts#L98)    | 8393 |      0 |      2 | Recommit measurement and post-reload creation both failed during initial creation.             |
+| [Private inbox](./home-private-inbox.test.ts#L65)      | 8394 |      0 |      1 | Failed before the independent inbox and profile pointer reads.                                 |
+
+The [shared waits](../../runtime/integration/utils.ts) use `viewSettled()` on
+row and retain separate `rt.idle()` and `rt.allSynced()` calls on legacy. Every
+failed probe saw “Create profile” but found no
+`[data-ui-action="CreateProfile"]` during the 15 s wait.
+[Home](../system/home/home.tsx#L588) uses
+[ProfilePicker](../system/profile-picker/profile-picker.tsx#L211), whose
+[creation field](../system/profile-create/profile-create.tsx#L860) carries the
+action on `cf-submit-input`.
+[Row Home](../../patterns-row/system/home/main.tsx#L503) creates local profiles
+through a separate input and button. The prebuilt compiler reported
+`invalid attribute data-ui-action` on `button`, `cf-button` and
+`cf-submit-input`. The
+[compiler](../../runtime/core/compiler/src/types/jsx.rs#L205) and
+[verifier](../../runtime/core/verify/src/plan/sections.rs#L637) admit that
+attribute only on `cf-pattern-install`. A trusted profile submit control needs
+runtime support. Home is unchanged.
+
+From the repository root, Deno 2.9.8 used Google Chrome with
+`--use-mock-keychain --password-store=basic`. The harness reads the debug binary
+and assets from the same target. All ten native tests passed.
+
+```sh
+export CF_ROW_TARGET=/Users/berni/labs-worktrees/compiled-row-v2/runtime/core/target
+export CF_ROW_BIN="$CF_ROW_TARGET/debug/cf-row" ROW_ASSETS="$CF_ROW_TARGET/row-assets"
+export CF_INTEGRATION_ENGINE=row CF_WAIT_FOR_CONDITION_TIMEOUT_MS=15000
+unset CF_ROW_SERVER
+"$CF_ROW_BIN" test patterns-row/examples/cf-checkbox-disabled/main.test.tsx patterns-row/system/home/*.test.tsx
+CF_ROW_TEST_PORT=8390 deno test -A --frozen --no-check --shuffle=83 patterns/integration/cf-checkbox.test.ts
+CF_ROW_TEST_PORT=8391 deno test -A --frozen --no-check --shuffle=83 patterns/integration/home-profile.test.ts
+CF_ROW_TEST_PORT=8392 deno test -A --frozen --no-check --shuffle=83 patterns/integration/home-profile-reload-durability.test.ts
+CF_ROW_TEST_PORT=8393 deno test -A --frozen --no-check --shuffle=83 patterns/integration/home-rehydration-churn.test.ts
+CF_ROW_TEST_PORT=8394 deno test -A --frozen --no-check --shuffle=83 patterns/integration/home-private-inbox.test.ts
+CF_ROW_TEST_PORT=8395 deno test -A --frozen --shuffle=83 runtime/integration/test/row-harness.test.ts
+```
+
+The separate row harness passed both steps. `deno fmt --check`, `deno lint`,
+`deno task check`, `deno task check-no-waitfor`, `deno task check-host-boundary`
+and `git diff --check` passed. After teardown, `lsof -nP -iTCP:8390-8396` found
+no connections or listeners. No server PID or test Chrome process remained.
+
 ## Wave 78b · Row view settlement
 
 **The checkbox now toggles in both directions. All ten Home cases pass the

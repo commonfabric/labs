@@ -207,13 +207,16 @@ export async function createRowSpace(
   return space;
 }
 
-/** Installs a rebuilt entry and returns the instance ID for a piece view. */
+/** Installs a rebuilt entry or integration fixture for a piece view. */
 export async function installRowPattern(
   identity: Identity,
   space: DID,
   entry: string,
 ): Promise<string> {
-  return (await installRoot(identity, space, entry)).id;
+  const path = entry === "integration/fixtures/cf-checkbox-disabled.tsx"
+    ? "examples/cf-checkbox-disabled/main.tsx"
+    : entry;
+  return (await installRoot(identity, space, path)).id;
 }
 
 /** Installs a root with an optional initial binding for direct writes. */

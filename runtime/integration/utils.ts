@@ -1,5 +1,6 @@
 import { sleep } from "@commonfabric/async/sleep";
 import { describeThrown } from "./describe-thrown.ts";
+import { ROW_ENGINE } from "./env.ts";
 import type { Page } from "./page.ts";
 import {
   type ConditionElement,
@@ -167,6 +168,16 @@ export const waitFor = async (
   );
 };
 
+/** Runs in the page and reports whether the shell supplied a view barrier. */
+async function settleViewIfReady(): Promise<boolean> {
+  const page: typeof globalThis & {
+    commonfabric?: { viewSettled?: () => Promise<void> };
+  } = globalThis;
+  if (!page.commonfabric?.viewSettled) return false;
+  await page.commonfabric.viewSettled();
+  return true;
+}
+
 /**
  * Wait until the shell's rendered UI has caught up to runtime state and is
  * interactive. The reactive scheduler runs in a worker while the DOM lives on
@@ -178,22 +189,47 @@ export const waitFor = async (
  *
  * Returns true once settled, or false when the shell has not yet exposed
  * `commonfabric.viewSettled` (for example the runtime is still starting), so a
- * caller can keep polling with `waitFor`.
+ * caller can wait for a startup notification.
  *
  * Call this before issuing a click or keystroke after navigation or any state
  * change, so the stimulus lands on a bound handler instead of a freshly
  * rendered element whose handler is not wired up yet.
  */
 export const awaitViewSettled = async (page: Page): Promise<boolean> => {
-  return await page.evaluate(async () => {
-    const settled = (globalThis as {
-      commonfabric?: { viewSettled?: () => Promise<void> };
-    }).commonfabric?.viewSettled;
-    if (!settled) return false;
-    await settled();
-    return true;
-  });
+  return await page.evaluate(settleViewIfReady);
 };
+
+/** Waits for the selected engine's barrier, including shell startup. */
+async function waitForEngineSettlement(
+  page: Page,
+  method: "idle" | "allSynced",
+) {
+  if (ROW_ENGINE) {
+    await waitForCondition(page, settleViewIfReady);
+    return;
+  }
+  await waitForCondition(page, async (_probe, method) => {
+    const shell: typeof globalThis & {
+      commonfabric?: {
+        rt?: Partial<Record<typeof method, () => Promise<void>>>;
+      };
+    } = globalThis;
+    const rt = shell.commonfabric?.rt;
+    if (!rt?.[method]) return false;
+    await rt[method]();
+    return true;
+  }, { args: [method] as const });
+}
+
+/** Waits for scheduler idle and pending commits or the row view's settlement. */
+export function waitForRuntimeIdle(page: Page): Promise<void> {
+  return waitForEngineSettlement(page, "idle");
+}
+
+/** Waits for all legacy spaces to sync or the current row view to settle. */
+export function waitForRuntimeSynced(page: Page): Promise<void> {
+  return waitForEngineSettlement(page, "allSynced");
+}
 
 /**
  * Shadow-piercing DOM helpers handed to a {@link waitForCondition} predicate.

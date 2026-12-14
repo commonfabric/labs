@@ -154,24 +154,20 @@ describe("cf-checkbox waitForDisabled fallback integration test", () => {
   let cc: PiecesController;
 
   beforeAll(async () => {
-    if (env.ROW_ENGINE) {
-      throw new Error("Row fixture missing for `cf-checkbox-disabled.tsx`");
-    }
     identity = await Identity.generate({ implementation: "noble" });
     spaceDid = await createTestSpace(identity);
+    const file = "integration/fixtures/cf-checkbox-disabled.tsx";
+    if (env.ROW_ENGINE) {
+      pieceId = await installRowPattern(identity, spaceDid, file);
+      return;
+    }
     cc = await initializePiecesController({
       space: spaceDid,
       apiUrl: new URL(API_URL),
       identity,
     });
     const piece = await cc.create(
-      await Deno.readTextFile(
-        join(
-          import.meta.dirname!,
-          "fixtures",
-          "cf-checkbox-disabled.tsx",
-        ),
-      ),
+      await Deno.readTextFile(join(import.meta.dirname!, "..", file)),
       { start: false },
     );
     pieceId = piece.id;

@@ -1,4 +1,8 @@
-import { env } from "@commonfabric/integration";
+import {
+  env,
+  waitForRuntimeIdle,
+  waitForRuntimeSynced,
+} from "@commonfabric/integration";
 import { Identity } from "@commonfabric/identity";
 import { ShellIntegration } from "@commonfabric/integration/shell-utils";
 import { beforeAll, describe, it } from "@commonfabric/test-support/test";
@@ -10,8 +14,6 @@ import {
   collectBrowserLoadSummary,
   fillCfInput,
   logBrowserLoadSummary,
-  waitForRuntimeIdle,
-  waitForRuntimeSynced,
   waitForText,
 } from "./cfc-browser-helpers.ts";
 

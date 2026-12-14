@@ -1,4 +1,9 @@
-import { env, Page } from "@commonfabric/integration";
+import {
+  env,
+  type Page,
+  waitForRuntimeIdle,
+  waitForRuntimeSynced,
+} from "@commonfabric/integration";
 import { Identity } from "@commonfabric/identity";
 import { ShellIntegration } from "@commonfabric/integration/shell-utils";
 import { beforeAll, describe, it } from "@commonfabric/test-support/test";
@@ -6,8 +11,6 @@ import {
   clickCfButton,
   clickTrustedAction,
   fillCfInput,
-  waitForRuntimeIdle,
-  waitForRuntimeSynced,
   waitForText,
 } from "./cfc-browser-helpers.ts";
 
