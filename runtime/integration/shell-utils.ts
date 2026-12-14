@@ -27,6 +27,7 @@ import {
 } from "./pattern-coverage.ts";
 import type { PresentationParticipant } from "./presentation/config.ts";
 import { getPresentationSession } from "./presentation/session.ts";
+import { acquireRowServer, gotoRow } from "./row-harness.ts";
 import {
   assertShellDocument,
   isShellDocument,
@@ -323,6 +324,7 @@ export interface ShellIntegrationConfig {
 }
 
 export class ShellIntegration {
+  #releaseRowServer?: () => Promise<void>;
   #browser?: Browser;
   #page?: Page;
   #exceptions: Array<string> = [];
@@ -485,6 +487,16 @@ export class ShellIntegration {
   ): Promise<void> {
     this.#checkIsOk();
 
+    if (env.ROW_ENGINE) {
+      if (
+        urlPath || renderCeiling !== undefined ||
+        frontendUrl !== env.FRONTEND_URL
+      ) {
+        throw new Error("Unsupported row shell navigation options");
+      }
+      return await gotoRow(this.page(), view, identity);
+    }
+
     // Strip the proceeding "/" in the url path
     const path = (urlPath ?? appViewToUrlPath(view)).substring(1);
 
@@ -520,6 +532,7 @@ export class ShellIntegration {
   }
 
   #beforeAll = async () => {
+    if (env.ROW_ENGINE) this.#releaseRowServer = await acquireRowServer();
     this.#browser = await Browser.launch({ headless: env.HEADLESS });
     this.#page = await this.#browser.newPage();
     await this.#page.setViewportSize(SHELL_VIEWPORT);
@@ -572,6 +585,14 @@ export class ShellIntegration {
   };
 
   #afterAll = async () => {
+    try {
+      await this.#closeBrowser();
+    } finally {
+      await this.#releaseRowServer?.();
+    }
+  };
+
+  #closeBrowser = async () => {
     try {
       if (this.#page) {
         await getPresentationSession()?.close(this.#page);
