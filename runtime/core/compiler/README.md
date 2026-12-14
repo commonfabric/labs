@@ -41,6 +41,25 @@ same names would share that lineage.
 With no arguments the binary runs one isolated request using framed standard
 input and output. The filesystem mode calls `compile_in_process` directly.
 
+## Module exchange declarations
+
+`check_types` returns subject-independent templates in each defining module's
+`exchange.policies` map. Each `exchange.references` entry links a `PolicyOf`
+source offset to the defining module, export and policy digest. Export each
+`exchangeRule` as a constant and include it once in one exported `exchangeRules`
+array in the same module. A reference uses `PolicyOf<typeof rules>`. Imports and
+re-exports retain the defining symbol. The module identity uses the PLAN-92
+manifest of that module and its transitive source imports, without a lock. The
+policy digest holds the 32 bytes of the fid1 hash over the domain and manifest
+in CFC §4.3.6.
+
+The supported declaration forms are a space reader granted the matching user
+alternative, and a verified local export with optional nested `inputWitness`
+requirements, including the custody seal. The latter rule can drop its clause or
+add the seal as a reader. Unsupported forms give a compile error. An executable
+with a module policy fails PLAN-50 because the kernel cannot install the
+manifest or evaluate the required evidence. Source analysis grants no access.
+
 ## Handler draws and display properties
 
 A handler can call `ctx.random()` for the next number in `[0, 1)`. Each draw

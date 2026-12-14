@@ -1333,6 +1333,7 @@ impl Schema<'_> {
     fn confidentiality(&self, value: &Confidentiality) -> Check {
         for clause in &value.clauses {
             for atom in &clause.alternatives {
+                require(crate::reader_parameters(atom), InvalidPolicy)?;
                 self.atom(atom)?;
             }
         }
@@ -1355,9 +1356,17 @@ impl Schema<'_> {
 
     fn atom(&self, atom: &PolicyAtom) -> Check {
         require(
-            !matches!(
+            matches!(
                 atom.kind,
-                atom_kind::OWNER_PRINCIPAL | atom_kind::UI_ACTION | atom_kind::ADD_INTEGRITY
+                atom_kind::USER
+                    | atom_kind::SERVICE
+                    | atom_kind::DISPLAYABLE_TO_USER
+                    | atom_kind::EXPIRES
+                    | atom_kind::TTL
+                    | atom_kind::HANDLER
+                    | atom_kind::AUTHORED_BY
+                    | atom_kind::REPRESENTS_PRINCIPAL
+                    | atom_kind::POLICY_CERTIFIED
             ),
             InvalidPolicy,
         )?;

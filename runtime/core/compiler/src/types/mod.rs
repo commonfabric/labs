@@ -21,6 +21,7 @@ use {
 mod annotations;
 mod bodies;
 mod calls;
+mod exchange;
 mod expressions;
 mod jsx;
 type Result<T> = std::result::Result<T, Diagnostic>;
@@ -90,6 +91,7 @@ pub(crate) enum Ty {
     AdmitsSender(Rc<Ty>),
     Handler(Rc<Ty>, Rc<Ty>),
     Writer(Key),
+    Policy(Key),
     Pattern(Rc<Ty>, Rc<Ty>),
     Instance(Rc<Ty>),
     Author(String),
@@ -290,6 +292,7 @@ impl Ty {
             Self::Undefined | Self::Void => "Unit",
             Self::Writable(_) => "FieldRef",
             Self::AnyOf(_) => "AnyOf",
+            Self::Policy(_) => "PolicyOf",
             Self::CurrentPrincipal => "CurrentPrincipal",
             Self::Principal => "Principal",
             Self::Bytes => "Bytes",
@@ -316,6 +319,7 @@ pub(crate) struct Source<'a> {
     pub decls: Map<SymbolId, AstKind<'a>>,
     pub origins: Map<SymbolId, Origin>,
     pub type_only: Set<SymbolId>,
+    pub value_exports: Map<SymbolId, Vec<String>>,
     pub constant: Set<SymbolId>,
     stable: Set<SymbolId>,
     forbidden: Vec<(Span, &'static str)>,
@@ -330,6 +334,7 @@ impl<'a> Source<'a> {
             decls: Map::new(),
             origins: Map::new(),
             type_only: Set::new(),
+            value_exports: Map::new(),
             constant: Set::new(),
             stable: Set::new(),
             forbidden: vec![],
@@ -435,6 +440,7 @@ struct Checker<'a, 'b> {
     budget: &'b mut Budget,
     table: table::Table,
     values: Map<Key, Ty>,
+    exchange: Map<Key, exchange::DeclarationKind>,
     aliases: Map<Key, Ty>,
     active: Set<Key>,
     params: Map<Key, Ty>,
@@ -462,6 +468,7 @@ pub(crate) fn check<'a>(
         budget,
         table: table::language(),
         values: Map::new(),
+        exchange: Map::new(),
         aliases: Map::new(),
         active: Set::new(),
         params: Map::new(),
@@ -504,6 +511,10 @@ pub(crate) fn check<'a>(
     if !errors.is_empty() {
         errors.sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
         return Err(errors);
+    }
+    for &file in sources.keys() {
+        c.file = file.into();
+        c.exchange_declarations()?;
     }
     for (&file, s) in sources {
         c.file = file.into();

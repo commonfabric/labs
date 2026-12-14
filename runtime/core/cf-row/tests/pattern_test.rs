@@ -831,3 +831,59 @@ fn an_authorship_requirement_refuses_an_unsigned_write_and_rolls_back_the_batch(
     let dir = scenario(app, test);
     run(dir.path(), &["main.test.ts"], 0);
 }
+
+#[test]
+fn exchange_requires_the_imported_manifest_before_running_a_pattern() {
+    let dir = scenario(
+        r#"
+        import {pattern, type PatternState, type PolicyOf, type Confidential, type Default} from "@commonfabric/pattern-language";
+        import {rules as imported} from "./policy.ts";
+        type State = { message: Confidential<Default<string,"private">, readonly [PolicyOf<typeof imported>]> };
+        export default pattern((s: PatternState<State>) => ({message: s.message}));
+    "#,
+        r#"
+        import { test } from "@commonfabric/pattern-language/test";
+        import Message from "./main.tsx";
+        export const read = test("protected message", (t) => {
+            const ada = t.owner("Ada");
+            const page = Message({});
+            return [ada.sees(page.message, "private")];
+        });
+    "#,
+    );
+    let policy = r#"
+        import { cfcPattern, exchangeRule, exchangeRules, THIS_POLICY, v } from "@commonfabric/pattern-language";
+        export const release = exchangeRule({
+            appliesTo: THIS_POLICY,
+            pre: {integrity: [cfcPattern.hasRole(v("who"), THIS_POLICY.subject, "reader")]},
+            post: {addAlternatives: [cfcPattern.user(v("who"))]}
+        });
+        export const rules = exchangeRules([release]);
+    "#;
+    for (source, rule, detail) in [
+        (policy.to_owned(), "PLAN-50", "policy.ts#rules"),
+        (
+            policy.replace("[release]", "[release,release]"),
+            "LANG-27",
+            "local owner",
+        ),
+    ] {
+        fs::write(dir.path().join("policy.ts"), source).unwrap();
+        let report: Value = serde_json::from_str(&run(
+            dir.path(),
+            &["--json", "--store-dir", "kept", "main.test.ts"],
+            2,
+        ))
+        .unwrap();
+        assert_eq!(report["kind"], "CompileFailed");
+        assert_eq!(report["diagnostics"][0]["rule"], rule, "{report}");
+        assert!(
+            report["diagnostics"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains(detail)
+        );
+        assert!(report["tests"].as_array().unwrap().is_empty());
+        assert!(!dir.path().join("kept").exists());
+    }
+}

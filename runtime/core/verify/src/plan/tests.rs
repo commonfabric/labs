@@ -4860,3 +4860,67 @@ fn reviewed_write_conditions_require_complete_mandatory_bindings() {
             .floor = Some(POLICY);
     });
 }
+
+#[test]
+fn only_registered_reader_parameters_can_select_a_policy() {
+    let reader = PolicyAtom {
+        kind: atom_kind::USER,
+        parameters: vec![AtomParameter::Principal {
+            value: "reader".into(),
+        }],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let set = |p: &mut ExecutablePlan, atom| {
+        p.policies.get_mut(&POLICY).unwrap().confidentiality.clauses = [PolicyClause {
+            alternatives: [atom].into(),
+        }]
+        .into();
+    };
+    let mut plan = fixture();
+    for kind in [
+        atom_kind::USER,
+        atom_kind::SERVICE,
+        atom_kind::DISPLAYABLE_TO_USER,
+    ] {
+        set(
+            &mut plan,
+            PolicyAtom {
+                kind,
+                parameters: vec![AtomParameter::Context {
+                    value: ContextValue::Principal,
+                }],
+                ..reader.clone()
+            },
+        );
+        verify_plan(&plan).unwrap();
+    }
+    set(&mut plan, reader.clone());
+    for atom in [
+        PolicyAtom {
+            kind: u32::MAX,
+            ..reader.clone()
+        },
+        PolicyAtom {
+            parameters: vec![AtomParameter::Digest { bytes: [9; 32] }],
+            ..reader.clone()
+        },
+        PolicyAtom {
+            kind: atom_kind::POLICY_CERTIFIED,
+            parameters: vec![AtomParameter::Text {
+                value: "TransformedBy".into(),
+            }],
+            ..reader.clone()
+        },
+    ] {
+        mutation(&plan, InvalidPolicy, |p| set(p, atom));
+    }
+    mutation(&plan, InvalidPolicy, |p| {
+        p.policies.get_mut(&POLICY).unwrap().integrity = IntegrityExpr::Atom {
+            atom: PolicyAtom {
+                kind: u32::MAX,
+                ..reader
+            },
+        };
+    });
+}

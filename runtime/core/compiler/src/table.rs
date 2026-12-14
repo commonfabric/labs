@@ -226,11 +226,6 @@ pub fn language() -> Table {
                             | "CFC_CONCEPT_KIND"
                             | "CFC_FUSE_ATOM_CLASS"
                             | "CFC_RUNTIME_SUBJECT"
-                            | "THIS_POLICY"
-                            | "cfcPattern"
-                            | "exchangeRule"
-                            | "exchangeRules"
-                            | "v"
                     ),
             },
         );
