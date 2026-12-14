@@ -2750,7 +2750,7 @@ export default pattern((s:PatternState<Input>)=>({set:set(s),picture:s.picture})
 }
 
 #[test]
-fn system_picture_length_requires_executor_support() {
+fn system_picture_length_verifies_for_bytes_and_uint8array() {
     let req = request(
         r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
 export default pattern((s:PatternState<{picture:Uint8Array}>)=>({size:s.picture.length}));"#,
@@ -2759,7 +2759,10 @@ export default pattern((s:PatternState<{picture:Uint8Array}>)=>({size:s.picture.
         check_types(&req),
         CompileResponse::Analyzed { .. }
     ));
-    assert!(refused(&req, "PLAN-61").message.contains("byte length"));
+    accepted(&req);
+    accepted(&request(
+        &req.modules["main.tsx"].replace("Uint8Array", "Bytes"),
+    ));
 }
 
 #[test]
@@ -2872,4 +2875,245 @@ export default pattern((s:PatternState<State>)=>({[UI]:<div>
 {isReady(s.pieces) && s.pieces.map(p=><cf-cell-link label={p.name} $cell={p}/>)}
 </div>}));"#,
     ));
+}
+
+#[test]
+fn structured_integrity_aliases_preserve_both_claims_and_the_writer() {
+    let src = r#"
+    import {handler,pattern,type PatternState,type WriteAuthorizedBy,type AddIntegrity,type Cfc,type CurrentPrincipal,type Principal} from '@commonfabric/pattern-language';
+    type Claims=readonly [{kind:"authored-by";subject:CurrentPrincipal},{kind:"represents-principal";subject:CurrentPrincipal}];
+    const set=handler<void,{who:Principal}>((_,s,ctx)=>{s.who=ctx.issuer});
+    type State={who:WriteAuthorizedBy<AddIntegrity<Principal,Claims>,typeof set>};
+    export const App=pattern((s:PatternState<State>)=>({set:set(s)}));"#;
+    let (_, plan) = accepted(&request(src));
+    let field = plan
+        .relations
+        .values()
+        .flat_map(|r| r.fields.values())
+        .next()
+        .unwrap();
+    let claims = &plan.policies[&field.floor.unwrap()];
+    assert!(claims.authorship.is_some());
+    assert!(claims.represented_principal.is_some());
+    assert!(
+        plan.policies[&field.write_ceiling.unwrap()]
+            .authorized_writers
+            .is_some()
+    );
+    let expanded = src.replace(
+        "AddIntegrity<Principal,Claims>",
+        "Cfc<Principal,{addIntegrity:Claims}>",
+    );
+    assert_eq!(plan.policies, accepted(&request(&expanded)).1.policies);
+    for bad in [
+        "string",
+        "readonly []",
+        r#"readonly ["Admin"]"#,
+        r#"readonly [{kind:"authored-by";subject:CurrentPrincipal;extra:true}]"#,
+    ] {
+        refused(
+            &request(&src.replace("Principal,Claims", &format!("Principal,{bad}"))),
+            "PLAN-50",
+        );
+    }
+}
+
+#[test]
+fn trusted_contracts_resolve_and_require_enforceable_gesture_evidence() {
+    let src = r#"
+    import {handler,pattern,type PatternState,type TrustedActionWrite as Save,type TrustedActionUiContract,type TrustedActionWriteWithIntegrity,type Cfc,type WriteAuthorizedBy,type AuthoredByCurrentUser} from '@commonfabric/pattern-language';
+    const save=handler<void,{title:string}>((_,s)=>{s.title="ok"});
+    type State={title:POLICY};
+    export const App=pattern((s:PatternState<State>)=>({save:save(s)}));"#;
+    for policy in [
+        r#"AuthoredByCurrentUser<Save<string,typeof save,"Save","Surface">>"#,
+        r#"TrustedActionUiContract<string,"Save","Surface",["Surface"]>"#,
+        r#"TrustedActionWriteWithIntegrity<string,typeof save,"Save","Surface",["Visible","Reviewed"]>"#,
+        r#"Cfc<WriteAuthorizedBy<string,typeof save>,{uiContract:{helper:"UiAction";action:"Save";trustedPattern:"Surface";requiredEventIntegrity:["Visible","Reviewed"]}}>"#,
+    ] {
+        let r = request(&src.replace("POLICY", policy));
+        let response = check_types(&r);
+        assert!(
+            matches!(response, CompileResponse::Analyzed { .. }),
+            "{response:?}"
+        );
+        assert!(refused(&r, "PLAN-50").message.contains("gesture evidence"));
+    }
+}
+
+#[test]
+fn owner_requires_an_independent_owner_binding() {
+    let src = r#"
+    import {handler,pattern,type PatternState,type CurrentPrincipal,type WriteAuthorizedBy,type Cfc,type RepresentsCurrentUser,type Principal} from '@commonfabric/pattern-language';
+    const set=handler<void,{who:Principal}>((_,s,ctx)=>{s.who=ctx.issuer});
+    type State={who:RepresentsCurrentUser<Cfc<WriteAuthorizedBy<Principal,typeof set>,{ownerPrincipal:CurrentPrincipal}>>};
+    export const App=pattern((s:PatternState<State>)=>({set:set(s)}));"#;
+    assert!(
+        refused(&request(src), "PLAN-50")
+            .message
+            .contains("ownerPrincipal")
+    );
+}
+
+#[test]
+fn literal_string_split_verifies() {
+    accepted(&request(
+        r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export default pattern((s:PatternState<{body:string;sep:string}>)=>({lines:s.body.split("\n"),parts:s.body.split(s.sep,2)}));"#,
+    ));
+}
+
+#[test]
+fn unicode_normalization_verifies() {
+    accepted(&request(
+        r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export default pattern((s:PatternState<{name:string}>)=>({normal:s.name.normalize("NFC"),defaultForm:s.name.normalize()}));"#,
+    ));
+}
+
+#[test]
+fn optional_code_point_verifies() {
+    accepted(&request(
+        r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export default pattern((s:PatternState<{name:string}>)=>({first:s.name.codePointAt(0)}));"#,
+    ));
+}
+
+#[test]
+fn malformed_evidence_and_unknown_metadata_are_rejected() {
+    let src = r#"import {pattern,type PatternState,type Cfc,type TrustedActionUiContract} from "@commonfabric/pattern-language";
+type State = {title:POLICY};
+export default pattern((s:PatternState<State>)=>({title:s.title}));"#;
+    for policy in [
+        r#"TrustedActionUiContract<string,string,"Surface",["Rendered"]>"#,
+        r#"TrustedActionUiContract<string,"Save","Surface",[]>"#,
+        r#"TrustedActionUiContract<string,"Save","Surface",["Rendered",string]>"#,
+        r#"Cfc<string,{confidentiality:[];unknown:true}>"#,
+        r#"Cfc<string,{uiContract:{helper:"UiAction";action:"Save";trustedPattern:"Surface"}}>"#,
+    ] {
+        refused(&request(&src.replace("POLICY", policy)), "PLAN-50");
+    }
+}
+
+#[test]
+fn trusted_aliases_preserve_action_surface_writer_and_every_required_claim() {
+    let src = r#"
+    import {handler,pattern,type PatternState,type Cfc,type WriteAuthorizedBy,
+        type TrustedActionWrite,type TrustedActionWriteWithIntegrity} from "@commonfabric/pattern-language";
+    const save=handler<void,{title:string}>((_,s)=>{s.title="ok"});
+    const other=handler<void,{title:string}>((_,s)=>{s.title="other"});
+    interface Base {title:Cfc<WriteAuthorizedBy<string,typeof save>,{uiContract:{
+        helper:"UiAction";action:"Save";trustedPattern:"Surface";requiredEventIntegrity:["Surface"]
+    }}>}
+    interface Input extends Base {title:TrustedActionWrite<string,typeof save,"Save","Surface">}
+    export const App=pattern((s:PatternState<Input>)=>({save:save(s)}));"#;
+    let explicit = src.replace(
+        r#"TrustedActionWrite<string,typeof save,"Save","Surface">"#,
+        r#"TrustedActionWriteWithIntegrity<string,typeof save,"Save","Surface",["Visible","Reviewed"]>"#)
+        .replace(
+            r#"requiredEventIntegrity:["Surface"]"#,
+            r#"requiredEventIntegrity:["Visible","Reviewed"]"#,
+        );
+    for valid in [src, &explicit] {
+        let response = check_types(&request(valid));
+        assert!(
+            matches!(response, CompileResponse::Analyzed { .. }),
+            "{response:?}"
+        );
+    }
+    for (from, to) in [
+        ("typeof save", "typeof other"),
+        (r#"action:"Save""#, r#"action:"Publish""#),
+        (r#"trustedPattern:"Surface""#, r#"trustedPattern:"Other""#),
+        (r#"["Visible","Reviewed"]"#, r#"["Visible"]"#),
+    ] {
+        let changed = explicit.replacen(from, to, 1);
+        assert!(matches!(
+            check_types(&request(&changed)),
+            CompileResponse::Rejected(_)
+        ));
+    }
+}
+
+#[test]
+fn writable_contracts_require_the_same_gesture_as_declared_outputs() {
+    let src = r#"import {pattern,type PatternState,type Writable,type TrustedActionUiContract} from "@commonfabric/pattern-language";
+type Title=TrustedActionUiContract<string,"Save","Surface",["Surface"]>;
+type State={title:Writable<Title>};
+export default pattern((s:PatternState<State>)=>({title:s.title.get()}));"#;
+    for source in [
+        src.to_owned(),
+        src.replace(
+            "pattern((s:PatternState<State>)",
+            "pattern<State,{title:Title}>((s)",
+        )
+        .replace("Writable<Title>", "Writable<string>"),
+    ] {
+        assert!(
+            refused(&request(&source), "PLAN-50")
+                .message
+                .contains("gesture evidence")
+        );
+    }
+}
+
+#[test]
+fn cfc_metadata_binds_confidentiality_and_required_integrity_separately() {
+    let src = r#"import {pattern,type PatternState,type Cfc,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type User = {type:"https://commonfabric.org/cfc/atom/User";subject:"alice"};
+type State={title:Cfc<string,{confidentiality:[User];maxConfidentiality:[];requiredIntegrity:[{kind:"authored-by";subject:CurrentPrincipal}]}>};
+export default pattern((s:PatternState<State>)=>({title:s.title}));"#;
+    let (_, plan) = accepted(&request(src));
+    let field = plan
+        .relations
+        .values()
+        .flat_map(|r| r.fields.values())
+        .next()
+        .unwrap();
+    let read = &plan.policies[&field.floor.unwrap()];
+    let write = &plan.policies[&field.write_ceiling.unwrap()];
+    assert_eq!(read.confidentiality.clauses.len(), 1);
+    assert_eq!(read.confidentiality, write.confidentiality);
+    assert!(field.ty.requires_integrity.is_some());
+}
+
+#[test]
+fn open_interfaces_refuse_write_claims_and_event_evidence_they_cannot_enforce() {
+    let src = r#"import {pattern,UI,type AddIntegrity,type CurrentPrincipal,type InstanceRef,
+        type PatternState,type Verb,type TrustedActionUiContract} from '@commonfabric/pattern-language';
+    interface Service {FIELD}
+    export const App=pattern((s:PatternState<{a:InstanceRef<Service>}>)=>({[UI]:<div/>}));"#;
+    for field in [
+        r#"title:AddIntegrity<string,[{kind:"authored-by";subject:CurrentPrincipal}]>"#,
+        r#"write:Verb<{title:TrustedActionUiContract<string,"Save","Surface",["Surface"]>}>"#,
+    ] {
+        refused(&request(&src.replace("FIELD", field)), "PLAN-50");
+    }
+}
+
+#[test]
+fn cfc_writer_metadata_preserves_the_lexical_handler_binding() {
+    let src = r#"
+    import {pattern,handler,type Cfc,type PatternState,type WriteAuthorizedBy} from '@commonfabric/pattern-language';
+    const save=handler<void,{title:string}>((_,s)=>{s.title="ok"});
+    type State={title:Cfc<string,{writeAuthorizedBy:typeof save}>};
+    export const App=pattern((s:PatternState<State>)=>({save:save(s)}));"#;
+    let direct = src.replace(
+        "Cfc<string,{writeAuthorizedBy:typeof save}>",
+        "WriteAuthorizedBy<string,typeof save>",
+    );
+    let (_, plan) = accepted(&request(src));
+    assert_eq!(plan.policies, accepted(&request(&direct)).1.policies);
+    refused(&request(&src.replace("typeof save", "string")), "PLAN-50");
+}
+
+#[test]
+fn computed_output_cannot_discard_a_cfc_writer() {
+    let src = r#"
+    import {pattern,handler,type Cfc,type Verb} from '@commonfabric/pattern-language';
+    type Input={title:string};
+    const save=handler<void,Input>((_,s)=>{s.title="ok"});
+    type Output={title:Cfc<string,{writeAuthorizedBy:typeof save}>;save:Verb<void>};
+    export const App=pattern<Input,Output>(s=>({title:s.title+"!",save:save(s)}));"#;
+    refused(&request(src), "PLAN-50");
 }

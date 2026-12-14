@@ -24,6 +24,11 @@ fn wrapper(name: &str) -> Option<Wrapper> {
         | "MaxConfidentiality"
         | "WriteAuthorizedBy"
         | "Cfc"
+        | "uiContract"
+        | "ownerPrincipal"
+        | "TrustedActionWrite"
+        | "TrustedActionWriteWithIntegrity"
+        | "TrustedActionUiContract"
         | "Reclassified"
         | "ExactCopy"
         | "AuthoredByCurrentUser"
@@ -31,6 +36,45 @@ fn wrapper(name: &str) -> Option<Wrapper> {
         "Default" => Wrapper::Default,
         _ => return None,
     })
+}
+
+impl Ty {
+    pub(crate) fn policy_fields(&self) -> Option<&Fields> {
+        let (T::Record(fields) | T::Row(_, fields)) = self else {
+            return None;
+        };
+        fields
+            .values()
+            .all(|f| f.attributes.is_empty())
+            .then_some(fields)
+    }
+
+    pub(crate) fn principal_claim(&self) -> Option<&str> {
+        let fields = self.policy_fields()?;
+        if fields.len() != 2 || fields.get("subject")?.ty != T::CurrentPrincipal {
+            return None;
+        }
+        let T::Literal(kind) = &fields.get("kind")?.ty else {
+            return None;
+        };
+        std::str::from_utf8(kind.index_key()).ok()
+    }
+
+    fn ui_contract(&self) -> bool {
+        let Some(fields) = self.policy_fields() else {
+            return false;
+        };
+        let get = |name: &str| fields.get(name).map(|f| &f.ty);
+        let literal = |t: &Ty| matches!(t, T::Literal(name) if !name.index_key().is_empty());
+        fields.len() == 4
+            && matches!(get("helper"), Some(T::Literal(helper)) if helper.index_key() == b"UiAction")
+            && get("action").is_some_and(literal)
+            && get("trustedPattern").is_some_and(literal)
+            && matches!(
+                get("requiredEventIntegrity"),
+                Some(T::Tuple(items)) if !items.is_empty() && items.iter().all(literal)
+            )
+    }
 }
 
 impl<'a> Checker<'a, '_> {
@@ -135,7 +179,9 @@ impl<'a> Checker<'a, '_> {
                         .collect::<Result<_>>()?;
                     c.union(ts, s)?
                 }
-                TSTypeLiteral(t) => T::Record(c.properties(&t.members, Fields::new())?.into()),
+                TSTypeLiteral(t) => {
+                    T::Record(c.properties(&t.members, Fields::new(), false)?.into())
+                }
                 TSIndexedAccessType(i) => {
                     let obj = c.annotation(&i.object_type)?;
                     let T::Literal(n) = c.annotation(&i.index_type)? else {
@@ -169,7 +215,14 @@ impl<'a> Checker<'a, '_> {
                         // A declaration describes the wrapper. Its own
                         // attributes never decorate the field's value.
                         let start = c.attributes.len();
-                        let value = c.type_argument(arg)?;
+                        let value = if args.len() == 1
+                            && matches!(&origin, Some(Origin::Author(n)) if n == "Cfc")
+                            && let TSTypeLiteral(meta) = arg
+                        {
+                            T::Record(c.properties(&meta.members, Fields::new(), true)?.into())
+                        } else {
+                            c.type_argument(arg)?
+                        };
                         if wrapped && !args.is_empty() && c.attributes.len() != start {
                             return Err(c.error(
                                 arg.span(),
@@ -364,7 +417,12 @@ impl<'a> Checker<'a, '_> {
         Err(self.error(written.span(), &format!("{order}. Write `{fix}`")))
     }
 
-    fn properties(&mut self, props: &'a [TSSignature<'a>], mut fields: Fields) -> Result<Fields> {
+    fn properties(
+        &mut self,
+        props: &'a [TSSignature<'a>],
+        mut fields: Fields,
+        policy_metadata: bool,
+    ) -> Result<Fields> {
         for prop in props {
             let TSSignature::TSPropertySignature(p) = prop else {
                 return Err(self.bad(prop.span(), "write a named field"));
@@ -376,7 +434,11 @@ impl<'a> Checker<'a, '_> {
                 .ok_or_else(|| self.bad(p.span, "write the field type"))?;
             let written = &a.type_annotation;
             let outer = std::mem::take(&mut self.attributes);
-            let mut ty = self.annotation(written)?;
+            let mut ty = if policy_metadata && name == "writeAuthorizedBy" {
+                self.type_argument(written)?
+            } else {
+                self.annotation(written)?
+            };
             let mut attributes = std::mem::replace(&mut self.attributes, outer);
             self.check_wrapper_order(written, &attributes)?;
             attributes.retain(|(n, _)| n != "Writable");
@@ -530,6 +592,81 @@ impl<'a> Checker<'a, '_> {
             _ => return Err(self.bad(s, &format!("unsupported type {n}; write a concrete type"))),
         })
     }
+    fn trusted_contract(
+        &mut self,
+        action: &Ty,
+        surface: &Ty,
+        evidence: Ty,
+        span: Span,
+    ) -> Result<()> {
+        let contract = T::record([
+            ("helper", T::Literal("UiAction".into())),
+            ("action", action.clone()),
+            ("trustedPattern", surface.clone()),
+            ("requiredEventIntegrity", evidence),
+        ]);
+        self.policy_metadata(&T::record([("uiContract", contract)]), span)
+    }
+
+    /// Resolves policy aliases before handler and state declarations are compared.
+    fn policy_metadata(&mut self, meta: &Ty, span: Span) -> Result<()> {
+        let fail = |message: &str| {
+            Diagnostic::at(
+                &self.file,
+                self.source().program.source_text,
+                span.start as usize,
+                "PLAN-50",
+                message,
+            )
+        };
+        let Some(fields) = meta.policy_fields().filter(|fields| !fields.is_empty()) else {
+            return Err(fail(
+                "Cfc requires a nonempty record of policy declarations",
+            ));
+        };
+        let mut attributes = Vec::new();
+        for (key, field) in fields {
+            let role = match key.as_str() {
+                "confidentiality" => "Confidential",
+                "maxConfidentiality" => "MaxConfidentiality",
+                "requiredIntegrity" => "RequiresIntegrity",
+                "writeAuthorizedBy" => "WriteAuthorizedBy",
+                "ownerPrincipal" if field.ty == T::CurrentPrincipal => "ownerPrincipal",
+                "uiContract" if field.ty.ui_contract() => "uiContract",
+                "addIntegrity" => {
+                    let T::Tuple(items) = &field.ty else {
+                        return Err(fail("AddIntegrity requires a tuple of structured claims"));
+                    };
+                    if items.is_empty() {
+                        return Err(fail("AddIntegrity requires at least one claim"));
+                    }
+                    for item in items.iter() {
+                        let wrapper = match item.principal_claim() {
+                            Some("authored-by") => "AuthoredByCurrentUser",
+                            Some("represents-principal") => "RepresentsCurrentUser",
+                            _ => {
+                                return Err(fail(
+                                    "AddIntegrity requires a structured current-principal claim",
+                                ));
+                            }
+                        };
+                        attributes.push((wrapper.into(), None));
+                    }
+                    continue;
+                }
+                _ => {
+                    return Err(fail(&format!(
+                        "invalid or unsupported Cfc declaration `{key}`"
+                    )));
+                }
+            };
+            attributes.push((role.into(), Some(field.ty.clone())));
+        }
+        self.budget.charge(&self.file, attributes.len())?;
+        self.attributes.extend(attributes);
+        Ok(())
+    }
+
     pub(super) fn named(&mut self, o: Origin, args: &[Ty], s: Span) -> Result<Ty> {
         match o {
             Origin::Local(file, id) => self.at(&file, |c| c.expand(id, args, s)),
@@ -567,12 +704,34 @@ impl<'a> Checker<'a, '_> {
                     [t],
                 )
                 | (
-                    "Confidential" | "Integrity" | "AddIntegrity" | "RequiresIntegrity"
-                    | "MaxConfidentiality" | "WriteAuthorizedBy" | "Cfc" | "Reclassified"
-                    | "ExactCopy",
+                    "Confidential" | "Integrity" | "RequiresIntegrity" | "MaxConfidentiality"
+                    | "WriteAuthorizedBy" | "Reclassified" | "ExactCopy",
                     [t, _],
                 ) => {
                     self.attributes.push((n.clone(), args.get(1).cloned()));
+                    t.clone()
+                }
+                ("Cfc", [t, meta]) => {
+                    self.policy_metadata(meta, s)?;
+                    t.clone()
+                }
+                ("AddIntegrity", [t, claims]) => {
+                    self.policy_metadata(&T::record([("addIntegrity", claims.clone())]), s)?;
+                    t.clone()
+                }
+                ("TrustedActionWrite", [t, writer, action, surface])
+                | ("TrustedActionWriteWithIntegrity", [t, writer, action, surface, _]) => {
+                    self.attributes
+                        .push(("WriteAuthorizedBy".into(), Some(writer.clone())));
+                    let evidence = args
+                        .get(4)
+                        .cloned()
+                        .unwrap_or_else(|| T::Tuple(Rc::new(vec![surface.clone()])));
+                    self.trusted_contract(action, surface, evidence, s)?;
+                    t.clone()
+                }
+                ("TrustedActionUiContract", [t, action, surface, evidence]) => {
+                    self.trusted_contract(action, surface, evidence.clone(), s)?;
                     t.clone()
                 }
                 ("Wish", [t, T::Literal(from), T::Literal(name)])
@@ -888,7 +1047,7 @@ impl<'a> Checker<'a, '_> {
                         }
                     }
                 }
-                let fs = self.properties(&i.body.body, fs)?;
+                let fs = self.properties(&i.body.body, fs, false)?;
                 for (name, f) in &fs {
                     self.stored(&f.ty, i.span, name)?
                 }

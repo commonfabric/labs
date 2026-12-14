@@ -860,14 +860,6 @@ impl<'a> Lower<'a, '_> {
             Expression::StaticMemberExpression(m) if m.property.name == "length" => {
                 let v = self.expr(f, &m.object)?;
                 let v = self.present(f, v)?;
-                if self.plan.types[v.ty.0 as usize] == TypeDef::Bytes {
-                    return Err(self.graph.error(
-                        &f.file,
-                        s,
-                        "PLAN-61",
-                        "the execution profile has no byte length operation",
-                    ));
-                }
                 if matches!(self.plan.types[v.ty.0 as usize], TypeDef::Record { .. })
                     && let Ty::Tuple(items) = self
                         .graph
@@ -930,6 +922,19 @@ impl<'a> Lower<'a, '_> {
                     && let Some(m) = c.callee.as_member_expression()
                 {
                     let (op, ty) = match method.as_str() {
+                        "split" => (
+                            Op::StringSplit,
+                            TypeDef::Array {
+                                element: self.ty(TypeDef::String),
+                            },
+                        ),
+                        "normalize" => (Op::StringNormalize, TypeDef::String),
+                        "codePointAt" => (
+                            Op::StringCodePointAt,
+                            TypeDef::Optional {
+                                value: self.ty(TypeDef::Number),
+                            },
+                        ),
                         "repeat" => (Op::StringRepeat, TypeDef::String),
                         "padStart" => (Op::StringPadStart, TypeDef::String),
                         "padEnd" => (Op::StringPadEnd, TypeDef::String),
@@ -954,10 +959,33 @@ impl<'a> Lower<'a, '_> {
                             ));
                         }
                     };
-                    let replace = method == "replace";
                     let receiver = self.expr(f, m.object())?;
                     let mut args = vec![self.present(f, receiver)?];
-                    if replace
+                    if op == Op::StringNormalize && c.arguments.is_empty() {
+                        args.push(self.literal(
+                            f,
+                            TypeDef::String,
+                            Literal::String {
+                                value: "NFC".into(),
+                            },
+                        ));
+                    }
+                    if op == Op::StringSplit
+                        && let Some(arg) = c.arguments.first().and_then(Argument::as_expression)
+                        && matches!(
+                            self.graph
+                                .checked(&f.file, arg.get_inner_expression().span())?,
+                            Ty::Regex
+                        )
+                    {
+                        return Err(self.graph.error(
+                            &f.file,
+                            s,
+                            "PLAN-61",
+                            "use a string separator for split",
+                        ));
+                    }
+                    if op == Op::StringReplace
                         && let [search, repl] = c.arguments.as_slice()
                         && let Some(search) = search.as_expression()
                         && matches!(search.get_inner_expression(), Expression::RegExpLiteral(_))

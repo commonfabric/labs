@@ -4758,3 +4758,36 @@ fn plan_99_no_unguarded_wished_rows() {
         })
     });
 }
+
+#[test]
+fn byte_length_has_an_integer_result_and_does_not_make_bytes_mutable() {
+    let mut plan = fixture();
+    let bytes = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Bytes);
+    let constant = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: bytes,
+        value: Literal::Bytes {
+            value: Bytes(vec![0, 255]),
+        },
+    });
+    plan.functions[2].body.instructions = vec![
+        instruction(Some(bytes), Operation::Constant { constant }),
+        instruction(Some(INT), Operation::ArrayLen { array: ValueId(0) }),
+    ];
+    mutation(&plan, ResultType, |p| {
+        p.functions[2].body.instructions[1].result = Some(NUMBER)
+    });
+    mutation(&plan, OperandType, |p| {
+        p.functions[2].body.instructions[1].operation = Operation::ArrayPush {
+            array: ValueId(0),
+            value: ValueId(0),
+        };
+    });
+    mutation(&plan, OperandType, |p| {
+        p.functions[2].body.instructions.push(instruction(
+            Some(INT),
+            Operation::ArrayLen { array: ValueId(1) },
+        ));
+    });
+}

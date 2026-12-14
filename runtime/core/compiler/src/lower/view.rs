@@ -1383,12 +1383,7 @@ impl<'a> Lower<'a, '_> {
                 if field.attributes.iter().any(|(role, _)| {
                     !matches!(
                         role.as_str(),
-                        "Confidential"
-                            | "Default"
-                            | "PerSpace"
-                            | "PerUser"
-                            | "PerSession"
-                            | "WriteAuthorizedBy"
+                        "Confidential" | "Default" | "PerSpace" | "PerUser" | "PerSession"
                     )
                 }) {
                     return Err(self.graph.error(

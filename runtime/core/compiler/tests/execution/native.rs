@@ -3423,3 +3423,95 @@ fn system_byte_events_round_trip_without_text_conversion() {
         assert_eq!(unwrap_present(app.output("picture")), value);
     }
 }
+
+#[test]
+fn byte_length_counts_event_and_stored_bytes() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,handler,type PatternState} from "@commonfabric/pattern-language";
+        interface Input { picture:Bytes; size:number }
+        const set=handler<{detail:{bytes:Bytes}},Input>((event,s)=>{
+            s.picture=event.detail.bytes;
+            s.size=event.detail.bytes.length;
+        });
+        export const Pictures=pattern((s:PatternState<Input>)=>({set:set(s),size:s.size,stored:s.picture.length}));
+    "#,
+    );
+    for bytes in [vec![0, 255, 128], vec![], vec![42; 8192]] {
+        let expected = number(bytes.len() as f64);
+        app.send("set", vec![app.record(vec![Value::Bytes(Bytes(bytes))])]);
+        assert_eq!(app.output("size"), expected);
+        assert_eq!(app.output("stored"), expected);
+    }
+}
+
+#[test]
+fn split_normalization_and_code_points_keep_javascript_string_semantics() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,type PatternState} from "@commonfabric/pattern-language";
+        export const Strings=pattern((s:PatternState<{body:string; sep:string; index:number}>)=>({
+            lines:s.body.split("\n").join("|"), parts:s.body.split(s.sep).join("|"),
+            count:s.body.split(s.sep,2).length, normal:s.body.normalize("NFC"),
+            defaultForm:s.body.normalize(), point:s.body.codePointAt(s.index)
+        }));
+    "#,
+    );
+    app.set_input("body", text("a\n\nb\n"));
+    app.set_input("sep", text("\n\n"));
+    app.set_input("index", number(0.));
+    assert_eq!(app.output("lines"), text("a||b|"));
+    assert_eq!(app.output("parts"), text("a|b\n"));
+    app.set_input("body", text("😀e\u{301}"));
+    app.set_input("sep", text(""));
+    assert_eq!(app.output("count"), number(2.));
+    for key in ["normal", "defaultForm"] {
+        assert_eq!(app.output(key), text("😀é"));
+    }
+    for (index, expected) in [
+        (0., number(128512.)),
+        (1., number(56832.)),
+        (2., number(101.)),
+        (4., Value::Undefined),
+        (-1., Value::Undefined),
+    ] {
+        app.set_input("index", number(index));
+        assert_eq!(unwrap_present(app.output("point")), expected);
+    }
+}
+
+#[test]
+fn structured_claims_bind_the_issuer_and_reject_an_unlisted_writer() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,handler,type PatternState,type Principal,type CurrentPrincipal,
+            type AddIntegrity,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+        type Claims = readonly [{kind:"authored-by";subject:CurrentPrincipal},
+            {kind:"represents-principal";subject:CurrentPrincipal}];
+        type Input = {who:WriteAuthorizedBy<AddIntegrity<Principal,Claims>,typeof set>};
+        const set=handler<void,Input>((_,s,ctx)=>{s.who=ctx.issuer});
+        const other=handler<void,Input>((_,s,ctx)=>{s.who=ctx.issuer});
+        export const ClaimsApp=pattern((s:PatternState<Input>)=>({set:set(s),other:other(s)}));
+    "#,
+    );
+    app.send("set", vec![]);
+    let (row, field) = app.input("who");
+    let who = &app.world.rows[&row].fields[&field];
+    assert_eq!(*who.value, Value::Principal("alice".into()));
+    let label = app.labels.resolve(&who.label).unwrap();
+    assert!(label.integrity().contains(&IntegrityAtom::AuthoredBy {
+        sender: "alice".into(),
+        message_id: None
+    }));
+    assert!(
+        label
+            .integrity()
+            .contains(&IntegrityAtom::RepresentsPrincipal {
+                subject: "alice".into()
+            })
+    );
+    assert!(
+        app.invoke("other", app.record(vec![]), app.labels.public())
+            .is_err()
+    );
+}

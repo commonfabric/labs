@@ -41,6 +41,17 @@ pub(super) fn declare_policies(path: &str, f: &Field, d: &mut Declarations) -> R
             "AuthoredByCurrentUser" => d.policies.push(format!("{path}:authorship")),
             "RepresentsCurrentUser" => d.policies.push(format!("{path}:representedPrincipal")),
             "RequiresIntegrity" => d.policies.push(format!("{path}:requirement")),
+            // LABEL-13 requires an enforceable binding for every declaration.
+            "uiContract" => {
+                return Err(policy_error(&format!(
+                    "uiContract on {path} requires verified gesture evidence bound to the action, surface and disclosure"
+                )));
+            }
+            "ownerPrincipal" => {
+                return Err(policy_error(&format!(
+                    "ownerPrincipal on {path} requires an authenticated owner binding independent of the acting principal"
+                )));
+            }
             "Wish" | "Default" | "PerSpace" | "PerUser" | "PerSession" => {}
             _ => {
                 return Err(policy_error(&format!(
@@ -382,7 +393,7 @@ pub(super) fn inventory(
 }
 
 fn atom(t: &Ty) -> Option<PolicyAtom> {
-    let fields = t.fields()?;
+    let fields = t.policy_fields()?;
     if fields.len() != 2 {
         return None;
     }
@@ -605,7 +616,7 @@ impl Lower<'_, '_> {
         };
         let mut terms = vec![];
         for item in items.iter() {
-            let fs = item.fields().ok_or_else(fail)?;
+            let fs = item.policy_fields().ok_or_else(fail)?;
             if fs.len() == 2
                 && let Some(Ty::Literal(uri)) = fs.get("type").map(|f| &f.ty)
                 && uri.index_key() == b"https://commonfabric.org/cfc/atom/PolicyCertified"
@@ -624,15 +635,7 @@ impl Lower<'_, '_> {
                 });
                 continue;
             }
-            if fs.len() != 2
-                || !matches!(fs.get("subject").map(|f| &f.ty), Some(Ty::CurrentPrincipal))
-            {
-                return Err(fail());
-            }
-            let Some(Ty::Literal(kind)) = fs.get("kind").map(|f| &f.ty) else {
-                return Err(fail());
-            };
-            let kind = match std::str::from_utf8(kind.index_key()).map_err(|_| fail())? {
+            let kind = match item.principal_claim().ok_or_else(fail)? {
                 "represents-principal" => atom_kind::REPRESENTS_PRINCIPAL,
                 "authored-by" => atom_kind::AUTHORED_BY,
                 _ => return Err(fail()),
