@@ -242,8 +242,25 @@ impl Context<'_> {
                 .ok_or_else(bad)?
         };
         match method.property.name.as_str() {
-            "sends" => {
-                let args = m.args(c, 2)?;
+            "sends" | "reviews" => {
+                let reviewed = method.property.name == "reviews";
+                let args = m.args(c, if reviewed { 5 } else { 2 })?;
+                let review = if reviewed {
+                    let Expression::ArrayExpression(tags) = args[4].get_inner_expression() else {
+                        return Err(bad());
+                    };
+                    Some(commonfabric_core_ir::plan::UiContract {
+                        action: m.string(args[2])?,
+                        trusted_pattern: m.string(args[3])?,
+                        required_event_integrity: tags
+                            .elements
+                            .iter()
+                            .map(|item| m.string(item.as_expression().ok_or_else(bad)?))
+                            .collect::<Result<_>>()?,
+                    })
+                } else {
+                    None
+                };
                 let (target, ty) = self.export(args[0])?;
                 let Shape::Verb(event) = ty else {
                     return Err(m.error(args[0].span(), "expected a verb"));
@@ -291,7 +308,7 @@ impl Context<'_> {
                     Some(("returns", x)) => Outcome::Returns(self.expected(x, &Shape::Undefined)?),
                     _ => return Err(bad()),
                 };
-                Ok(Action::Send(actor, target, event, outcome))
+                Ok(Action::Send(actor, target, event, outcome, review))
             }
             "sees" => {
                 let args = m.args(c, 2)?;

@@ -629,28 +629,37 @@ impl<'a> Checker<'a, '_> {
             let role = match key.as_str() {
                 "confidentiality" => "Confidential",
                 "maxConfidentiality" => "MaxConfidentiality",
-                "requiredIntegrity" => "RequiresIntegrity",
+                "requiredIntegrity" | "integrity" => "RequiresIntegrity",
                 "writeAuthorizedBy" => "WriteAuthorizedBy",
-                "ownerPrincipal" if field.ty == T::CurrentPrincipal => "ownerPrincipal",
+                "ownerPrincipal"
+                    if field.ty == T::CurrentPrincipal
+                        || matches!(&field.ty,T::Literal(s) if !s.index_key().is_empty()) =>
+                {
+                    "ownerPrincipal"
+                }
                 "uiContract" if field.ty.ui_contract() => "uiContract",
                 "addIntegrity" => {
-                    let T::Tuple(items) = &field.ty else {
-                        return Err(fail("AddIntegrity requires a tuple of structured claims"));
+                    let items = match &field.ty {
+                        T::Tuple(items) => items.as_slice(),
+                        value => std::slice::from_ref(value),
                     };
                     if items.is_empty() {
                         return Err(fail("AddIntegrity requires at least one claim"));
                     }
-                    for item in items.iter() {
+                    let mut tags = Vec::new();
+                    for item in items {
                         let wrapper = match item.principal_claim() {
                             Some("authored-by") => "AuthoredByCurrentUser",
                             Some("represents-principal") => "RepresentsCurrentUser",
                             _ => {
-                                return Err(fail(
-                                    "AddIntegrity requires a structured current-principal claim",
-                                ));
+                                tags.push(item.clone());
+                                continue;
                             }
                         };
                         attributes.push((wrapper.into(), None));
+                    }
+                    if !tags.is_empty() {
+                        attributes.push(("AddIntegrity".into(), Some(T::Tuple(Rc::new(tags)))));
                     }
                     continue;
                 }
@@ -704,7 +713,7 @@ impl<'a> Checker<'a, '_> {
                     [t],
                 )
                 | (
-                    "Confidential" | "Integrity" | "RequiresIntegrity" | "MaxConfidentiality"
+                    "Confidential" | "RequiresIntegrity" | "MaxConfidentiality"
                     | "WriteAuthorizedBy" | "Reclassified" | "ExactCopy",
                     [t, _],
                 ) => {
@@ -713,6 +722,11 @@ impl<'a> Checker<'a, '_> {
                 }
                 ("Cfc", [t, meta]) => {
                     self.policy_metadata(meta, s)?;
+                    t.clone()
+                }
+                ("Integrity", [t, claims]) => {
+                    self.attributes
+                        .push(("RequiresIntegrity".into(), Some(claims.clone())));
                     t.clone()
                 }
                 ("AddIntegrity", [t, claims]) => {
@@ -728,6 +742,15 @@ impl<'a> Checker<'a, '_> {
                         .cloned()
                         .unwrap_or_else(|| T::Tuple(Rc::new(vec![surface.clone()])));
                     self.trusted_contract(action, surface, evidence, s)?;
+                    t.clone()
+                }
+                ("TrustedActionUiContract", [t, action, surface]) => {
+                    self.trusted_contract(
+                        action,
+                        surface,
+                        T::Tuple(Rc::new(vec![surface.clone()])),
+                        s,
+                    )?;
                     t.clone()
                 }
                 ("TrustedActionUiContract", [t, action, surface, evidence]) => {

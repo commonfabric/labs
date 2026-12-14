@@ -139,7 +139,12 @@ impl Interface {
         self.inputs = state
             .iter()
             .map(|(name, f)| {
-                let ty = shape(&f.ty);
+                // A test supplies the initial value. The host constructs
+                // the writable reference to its stored column.
+                let ty = match &f.ty {
+                    Ty::Writable(value) => shape(value),
+                    other => shape(other),
+                };
                 let optional = f.default
                     || f.attributes
                         .iter()

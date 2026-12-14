@@ -533,6 +533,54 @@ pub fn language() -> Table {
             ]),
         },
     );
+    const ORIENTATION: &str =
+        "?| \"horizontal\" | \"vertical\" | CellLike<\"horizontal\" | \"vertical\">";
+    components.insert(
+        "cf-tabs",
+        Component {
+            element: "CFTabs",
+            attributes: Names::from([
+                ("$value", "?CellLike<string>"),
+                ("value", "?string"),
+                ("orientation", ORIENTATION),
+                (
+                    "oncf-change",
+                    "?EventHandler<{ value: string; oldValue: string }>",
+                ),
+            ]),
+        },
+    );
+    components.insert(
+        "cf-tab-list",
+        Component {
+            element: "CFTabList",
+            attributes: Names::from([
+                ("orientation", ORIENTATION),
+                (
+                    "variant",
+                    "?| \"underline\" | \"chip\" | CellLike<\"underline\" | \"chip\">",
+                ),
+            ]),
+        },
+    );
+    components.insert(
+        "cf-tab",
+        Component {
+            element: "CFTab",
+            attributes: Names::from([
+                ("value", "?string"),
+                ("disabled", "?boolean | CellLike<boolean>"),
+                ("selected", "?boolean | CellLike<boolean>"),
+            ]),
+        },
+    );
+    components.insert(
+        "cf-tab-panel",
+        Component {
+            element: "CFTabPanel",
+            attributes: Names::from([("value", "?string")]),
+        },
+    );
     components.insert(
         "cf-textarea",
         Component {

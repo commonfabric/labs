@@ -85,19 +85,29 @@ pub fn verify_ref_writes(
 
 /// Resolves a verified plan's local handler IDs in its own artifact.
 fn declares_writer(writers: &Confidentiality, writer: Writer) -> bool {
-    !writers.clauses.is_empty()
-        && writers.clauses.iter().all(|clause| {
-            clause.alternatives.iter().any(|atom| {
-                let [AtomParameter::Int { value }] = atom.parameters.as_slice() else {
-                    return false;
-                };
-                let Ok(symbol) = u32::try_from(*value) else {
-                    return false;
-                };
-                atom.kind == atom_kind::HANDLER
-                    && authorize_write(&writer, &[Writer { symbol, ..writer }])
-            })
+    writers.clauses.iter().any(|clause| {
+        clause
+            .alternatives
+            .iter()
+            .any(|a| a.kind == atom_kind::HANDLER)
+    }) && writers.clauses.iter().all(|clause| {
+        clause.alternatives.iter().any(|atom| {
+            if matches!(
+                atom.kind,
+                atom_kind::OWNER_PRINCIPAL | atom_kind::UI_ACTION | atom_kind::ADD_INTEGRITY
+            ) {
+                return true;
+            }
+            let [AtomParameter::Int { value }] = atom.parameters.as_slice() else {
+                return false;
+            };
+            let Ok(symbol) = u32::try_from(*value) else {
+                return false;
+            };
+            atom.kind == atom_kind::HANDLER
+                && authorize_write(&writer, &[Writer { symbol, ..writer }])
         })
+    })
 }
 
 #[cfg(test)]

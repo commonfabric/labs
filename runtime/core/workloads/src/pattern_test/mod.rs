@@ -24,6 +24,7 @@ use std::{
 
 mod controls;
 mod execution;
+mod gesture;
 mod setup;
 mod value;
 
@@ -227,6 +228,7 @@ struct Instance<'a> {
     source: &'a Pattern,
     plan: InstalledPlan,
     id: [u8; 32],
+    creator: Text,
 
     sessions: Map<usize, Map<RowKey, SessionRow>>,
 }
@@ -297,7 +299,7 @@ impl Runner<'_> {
                 let actual = self.read(*actor, target, params)?;
                 self.expect(*actor, actual, expected)
             }
-            Action::Send(actor, target, event, outcome) => {
+            Action::Send(actor, target, event, outcome, review) => {
                 let instance = &self.instances[target.instance];
                 let verified = instance.plan.verified();
                 let verb = verified
@@ -308,7 +310,7 @@ impl Runner<'_> {
                     .ok_or("missing verb")?;
                 let (handler, ty) = (verb.handler, verb.argument_row_type);
                 let arg = self.event(*actor, target, ty, event)?;
-                let result = self.send(*actor, target.instance, handler, arg)?;
+                let result = self.send(*actor, target.instance, handler, arg, review.as_ref())?;
                 match (outcome, &result) {
                     (Outcome::Refused(want), Disposition::Refused { reason })
                         if reason.class().name() == want =>

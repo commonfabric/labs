@@ -88,7 +88,7 @@ pub struct Step {
 #[derive(Debug)]
 pub enum Action {
     Wait(i64),
-    Send(usize, Export, Expr, Outcome),
+    Send(usize, Export, Expr, Outcome, Option<UiContract>),
     See(usize, Export, Option<Expr>, Expect),
     Activate(usize, Control, Activation),
 }

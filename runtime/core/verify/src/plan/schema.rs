@@ -398,7 +398,14 @@ impl<'a> Schema<'a> {
     }
 
     pub fn optional_policy(&self, id: Option<PolicyId>) -> Check {
-        id.map_or(Ok(()), |id| self.policy(id))
+        if let Some(id) = id {
+            self.policy(id)?;
+            require(
+                !self.plan.policies[&id].has_write_conditions(),
+                InvalidPolicy,
+            )?;
+        }
+        Ok(())
     }
 
     pub fn constant(&self, id: ConstantId) -> Check<&'a Constant> {
@@ -705,7 +712,9 @@ impl<'a> Schema<'a> {
             self.storable(slot.ty.ty)?;
             self.field_type(&slot.ty)?;
             self.optional_policy(slot.floor)?;
-            self.optional_policy(slot.write_ceiling)?;
+            if let Some(id) = slot.write_ceiling {
+                self.policy(id)?;
+            }
             if let Some(default) = slot.default {
                 require(self.value_constant(default)? == slot.ty.ty, InvalidConstant)?;
             }
@@ -775,9 +784,17 @@ impl<'a> Schema<'a> {
             p.write_ceiling,
             p.authorship,
             p.represented_principal,
-            p.authorized_writers,
         ] {
             self.optional_policy(policy)?;
+        }
+        if let Some(id) = p.authorized_writers {
+            self.policy(id)?;
+            require(
+                self.plan.policies[&id]
+                    .condition(atom_kind::ADD_INTEGRITY)
+                    .is_none(),
+                InvalidPolicy,
+            )?;
         }
         match &relation.source {
             RelationSource::Stored => {}

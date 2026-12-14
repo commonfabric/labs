@@ -73,6 +73,15 @@ interface Actor extends Principal {
     event: AtStep<NoInfer<Parameters<V>[0]>>,
   ): Send<ReturnType<V>>;
 
+  /** Signs a review with this test principal's key in the isolated test space. */
+  reviews<V extends (event: never) => void>(
+    verb: V & Verb<Parameters<V>[0]>,
+    event: AtStep<NoInfer<Parameters<V>[0]>>,
+    action: string,
+    trustedPattern: string,
+    requiredEventIntegrity: readonly [string, ...string[]],
+  ): Send<ReturnType<V>>;
+
   /** Compares a query result after binding its parameters. */
   sees<P, R>(
     query: ((parameters: P) => R) & (R extends void ? never : unknown),

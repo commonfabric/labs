@@ -1207,6 +1207,35 @@ impl<'a> Lower<'a, '_> {
         let mut first = true;
         for (name, e) in outputs {
             let path = format!("{root}.{name}");
+            if declared.get(&name).is_some_and(|field| {
+                field
+                    .attributes
+                    .iter()
+                    .any(|(role, _)| schema::write_attribute(role))
+            }) {
+                let source = if let Expression::CallExpression(call) = e.get_inner_expression()
+                    && call.arguments.is_empty()
+                    && let Expression::StaticMemberExpression(m) = &call.callee
+                    && m.property.name == "get"
+                {
+                    &m.object
+                } else {
+                    e
+                };
+                if !matches!(self.binding(&base, source), Some(Binding::Field(ref key)) if key == &name)
+                    || self
+                        .state
+                        .get(&name)
+                        .is_none_or(|slot| slot.field.is_none())
+                {
+                    return Err(self.graph.error(
+                        file,
+                        e.span(),
+                        "PLAN-50",
+                        "write policy requires a direct export of the stored field",
+                    ));
+                }
+            }
             let verb = self.verb(&base, e)?;
             let key = export_path(Some(&self.lock), &path, verb.is_some());
             let id = *self.lock.exports.active.get(&key).ok_or_else(|| {
@@ -1381,10 +1410,11 @@ impl<'a> Lower<'a, '_> {
                     ceiling.extend(self.policy(&path, field, role)?)
                 }
                 if field.attributes.iter().any(|(role, _)| {
-                    !matches!(
-                        role.as_str(),
-                        "Confidential" | "Default" | "PerSpace" | "PerUser" | "PerSession"
-                    )
+                    !schema::write_attribute(role)
+                        && !matches!(
+                            role.as_str(),
+                            "Confidential" | "Default" | "PerSpace" | "PerUser" | "PerSession"
+                        )
                 }) {
                     return Err(self.graph.error(
                         file,

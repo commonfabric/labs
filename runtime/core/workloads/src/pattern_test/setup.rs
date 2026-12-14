@@ -30,7 +30,7 @@ pub(super) struct Actor {
 }
 
 impl Actor {
-    fn new(seed: &[u8; 32], name: &str, role: Role) -> Self {
+    pub(super) fn new(seed: &[u8; 32], name: &str, role: Role) -> Self {
         let key = SigningKey::from_seed(&derive_child_seed(seed, name));
         let digest = key.did().digest();
         Self {
@@ -103,11 +103,13 @@ impl SessionCrypto for Actor {
         *key == self.key.did().digest()
             && verify_principal_signature(self.key.did().as_str(), bytes, signature).is_ok()
     }
-    fn decode(&self, _: &str) -> Option<Evidence> {
-        None
+    fn decode(&self, payload: &str) -> Option<Evidence> {
+        serde_json::from_str(payload).ok()
     }
-    fn disclosure_digest(&self, _: &Values) -> String {
-        String::new()
+    fn disclosure_digest(&self, values: &Values) -> String {
+        let pairs = values.iter().collect::<Vec<_>>();
+        let bytes = serde_json::to_vec(&pairs).expect("string pairs serialize");
+        commonfabric_core_exec::cfc::review_hex(&content_hash(&bytes))
     }
 }
 
@@ -304,6 +306,7 @@ pub(super) fn open<'a>(
             source,
             plan: installed.pop().unwrap(),
             id: *instance_id.as_bytes(),
+            creator: founder.key.did().as_str().into(),
             sessions: Map::new(),
         });
     }

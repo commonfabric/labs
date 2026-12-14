@@ -2908,7 +2908,7 @@ fn structured_integrity_aliases_preserve_both_claims_and_the_writer() {
     for bad in [
         "string",
         "readonly []",
-        r#"readonly ["Admin"]"#,
+        r#"readonly [""]"#,
         r#"readonly [{kind:"authored-by";subject:CurrentPrincipal;extra:true}]"#,
     ] {
         refused(
@@ -2937,7 +2937,28 @@ fn trusted_contracts_resolve_and_require_enforceable_gesture_evidence() {
             matches!(response, CompileResponse::Analyzed { .. }),
             "{response:?}"
         );
-        assert!(refused(&r, "PLAN-50").message.contains("gesture evidence"));
+        let (_, plan) = accepted(&r);
+        let id = plan
+            .relations
+            .values()
+            .flat_map(|r| r.fields.values())
+            .find_map(|f| f.write_ceiling)
+            .unwrap();
+        let contract = plan.policies[&id]
+            .condition(commonfabric_core_ir::plan::atom_kind::UI_ACTION)
+            .unwrap()
+            .ui_contract()
+            .unwrap();
+        assert_eq!(contract.action, "Save");
+        assert_eq!(contract.trusted_pattern, "Surface");
+        assert_eq!(
+            contract.required_event_integrity,
+            if policy.contains("Reviewed") {
+                vec!["Visible", "Reviewed"]
+            } else {
+                vec!["Surface"]
+            }
+        );
     }
 }
 
@@ -2948,11 +2969,20 @@ fn owner_requires_an_independent_owner_binding() {
     const set=handler<void,{who:Principal}>((_,s,ctx)=>{s.who=ctx.issuer});
     type State={who:RepresentsCurrentUser<Cfc<WriteAuthorizedBy<Principal,typeof set>,{ownerPrincipal:CurrentPrincipal}>>};
     export const App=pattern((s:PatternState<State>)=>({set:set(s)}));"#;
-    assert!(
-        refused(&request(src), "PLAN-50")
-            .message
-            .contains("ownerPrincipal")
-    );
+    use commonfabric_core_ir::plan::atom_kind;
+    let (_, plan) = accepted(&request(src));
+    let field = plan
+        .relations
+        .values()
+        .flat_map(|r| r.fields.values())
+        .next()
+        .unwrap();
+    let write = &plan.policies[&field.write_ceiling.unwrap()];
+    assert!(write.condition(atom_kind::OWNER_PRINCIPAL).is_some());
+    assert!(write.condition(atom_kind::HANDLER).is_some());
+    let read = &plan.policies[&field.floor.unwrap()];
+    assert!(read.represented_principal.is_some());
+    assert!(read.authorship.is_none());
 }
 
 #[test]
@@ -3041,20 +3071,24 @@ fn writable_contracts_require_the_same_gesture_as_declared_outputs() {
 type Title=TrustedActionUiContract<string,"Save","Surface",["Surface"]>;
 type State={title:Writable<Title>};
 export default pattern((s:PatternState<State>)=>({title:s.title.get()}));"#;
-    for source in [
-        src.to_owned(),
-        src.replace(
+    accepted(&request(src));
+    let output_only = src
+        .replace(
             "pattern((s:PatternState<State>)",
             "pattern<State,{title:Title}>((s)",
         )
-        .replace("Writable<Title>", "Writable<string>"),
-    ] {
-        assert!(
-            refused(&request(&source), "PLAN-50")
-                .message
-                .contains("gesture evidence")
-        );
-    }
+        .replace("Writable<Title>", "Writable<string>");
+    let (_, plan) = accepted(&request(&output_only));
+    assert!(
+        plan.relations
+            .values()
+            .flat_map(|r| r.fields.values())
+            .any(|f| f.write_ceiling.is_some())
+    );
+    refused(
+        &request(&output_only.replace("s.title.get()", "s.title.get() + '!'")),
+        "PLAN-50",
+    );
 }
 
 #[test]
@@ -3116,4 +3150,61 @@ fn computed_output_cannot_discard_a_cfc_writer() {
     type Output={title:Cfc<string,{writeAuthorizedBy:typeof save}>;save:Verb<void>};
     export const App=pattern<Input,Output>(s=>({title:s.title+"!",save:save(s)}));"#;
     refused(&request(src), "PLAN-50");
+}
+
+#[test]
+fn profile_tabs_compile() {
+    accepted(&request(
+        r#"import { pattern, UI, type PatternState } from "@commonfabric/pattern-language";
+    export default pattern((s:PatternState<{name:string}>)=>({[UI]:<cf-tabs><cf-tab-list><cf-tab value="profile">Profile</cf-tab></cf-tab-list><cf-tab-panel value="profile">{s.name}</cf-tab-panel></cf-tabs>}));"#,
+    ));
+}
+
+#[test]
+fn admin_role_alias_carries_its_exact_certification() {
+    use commonfabric_core_ir::plan::atom_kind;
+    let admin = include_str!("../../../../patterns/system/cfc/admin/mod.ts");
+    let begin = admin.find("export interface AdminRoleAssignment").unwrap();
+    let end = admin
+        .find("export interface AdminRegistryStoredValue")
+        .unwrap();
+    let src = [
+        r#"import {pattern,type PatternState,type AddIntegrity} from "@commonfabric/pattern-language";
+           type Profile={name:string};
+           type AdminSubject=Profile;"#,
+        &admin[begin..end],
+        r#"type State = {role:ActiveAdminRole<Profile,"project-admin">};
+           export default pattern((s:PatternState<State>)=>({name:s.role.displayName}));"#,
+    ].concat();
+    let (_, plan) = accepted(&request(&src));
+    let claim = plan
+        .policies
+        .values()
+        .find_map(|p| p.condition(atom_kind::ADD_INTEGRITY))
+        .unwrap();
+    assert_eq!(
+        claim.parameters[0].certifications().unwrap(),
+        ["project-admin"]
+    );
+}
+
+#[test]
+fn structured_certificates_and_integrity_floors_keep_the_policy_id() {
+    let src = r#"import {pattern, type PatternState, type AddIntegrity, type Integrity} from "@commonfabric/pattern-language";
+        type Stamp = {type:"https://commonfabric.org/cfc/atom/PolicyCertified";policy:"project-admin"};
+        type State = {role:AddIntegrity<string,[Stamp]>;checked:Integrity<string,"project-admin">};
+        export default pattern((s:PatternState<State>)=>({role:s.role}));"#;
+    let (_, plan) = accepted(&request(src));
+    let (_, equivalent) = accepted(&request(&src.replace("[Stamp]", r#"["project-admin"]"#)));
+    assert_eq!(plan.policies, equivalent.policies);
+    assert!(
+        plan.relations
+            .values()
+            .flat_map(|r| r.fields.values())
+            .any(|f| f.ty.requires_integrity.is_some() && f.write_ceiling.is_none())
+    );
+    refused(
+        &request(&src.replace("policy:", "extra:true;policy:")),
+        "PLAN-50",
+    );
 }

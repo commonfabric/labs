@@ -4791,3 +4791,72 @@ fn byte_length_has_an_integer_result_and_does_not_make_bytes_mutable() {
         ));
     });
 }
+
+#[test]
+fn reviewed_write_conditions_require_complete_mandatory_bindings() {
+    let text = |s: &str| AtomParameter::Text { value: s.into() };
+    let tag = AtomParameter::certified(text("Rendered"));
+    let tuple = AtomParameter::Tuple {
+        values: vec![tag.clone()],
+    };
+    let set = |p: &mut ExecutablePlan, args: Vec<AtomParameter>| {
+        let action = PolicyAtom {
+            kind: atom_kind::UI_ACTION,
+            parameters: args,
+            guards: Default::default(),
+            evidence: Default::default(),
+        };
+        p.policies.get_mut(&POLICY).unwrap().authorized_writers = Some(Confidentiality {
+            clauses: [PolicyClause {
+                alternatives: [action].into(),
+            }]
+            .into(),
+        });
+    };
+    let mut plan = fixture();
+    set(
+        &mut plan,
+        vec![text("Save"), text("Surface"), tuple.clone()],
+    );
+    plan.relations
+        .get_mut(&RELATION)
+        .unwrap()
+        .fields
+        .get_mut(&FIELD)
+        .unwrap()
+        .write_ceiling = Some(POLICY);
+    for parameters in [
+        vec![text(""), text("Surface"), tuple.clone()],
+        vec![text("Save"), text(""), tuple],
+        vec![
+            text("Save"),
+            text("Surface"),
+            AtomParameter::Tuple { values: vec![] },
+        ],
+        vec![
+            text("Save"),
+            text("Surface"),
+            AtomParameter::Tuple {
+                values: vec![text("Rendered")],
+            },
+        ],
+        vec![
+            text("Save"),
+            text("Surface"),
+            AtomParameter::Tuple {
+                values: vec![tag, AtomParameter::certified(text(""))],
+            },
+        ],
+    ] {
+        mutation(&plan, InvalidPolicy, |p| set(p, parameters));
+    }
+    mutation(&plan, InvalidPolicy, |p| {
+        p.relations
+            .get_mut(&RELATION)
+            .unwrap()
+            .fields
+            .get_mut(&FIELD)
+            .unwrap()
+            .floor = Some(POLICY);
+    });
+}

@@ -29,6 +29,13 @@ pub(super) fn policy_path(lock: Option<&PlanLock>, path: &str, role: &str) -> St
     }
 }
 
+pub(super) fn write_attribute(role: &str) -> bool {
+    matches!(
+        role,
+        "WriteAuthorizedBy" | "uiContract" | "ownerPrincipal" | "AddIntegrity"
+    )
+}
+
 pub(super) fn declare_policies(path: &str, f: &Field, d: &mut Declarations) -> Result<()> {
     let mut seen = Set::new();
     for (n, _) in &f.attributes {
@@ -41,16 +48,8 @@ pub(super) fn declare_policies(path: &str, f: &Field, d: &mut Declarations) -> R
             "AuthoredByCurrentUser" => d.policies.push(format!("{path}:authorship")),
             "RepresentsCurrentUser" => d.policies.push(format!("{path}:representedPrincipal")),
             "RequiresIntegrity" => d.policies.push(format!("{path}:requirement")),
-            // LABEL-13 requires an enforceable binding for every declaration.
-            "uiContract" => {
-                return Err(policy_error(&format!(
-                    "uiContract on {path} requires verified gesture evidence bound to the action, surface and disclosure"
-                )));
-            }
-            "ownerPrincipal" => {
-                return Err(policy_error(&format!(
-                    "ownerPrincipal on {path} requires an authenticated owner binding independent of the acting principal"
-                )));
+            "uiContract" | "ownerPrincipal" | "AddIntegrity" => {
+                d.policies.push(format!("{path}:{n}"))
             }
             "Wish" | "Default" | "PerSpace" | "PerUser" | "PerSession" => {}
             _ => {
@@ -235,7 +234,10 @@ pub(super) fn inventory(
             if f.attributes.iter().any(|(name, _)| {
                 matches!(
                     name.as_str(),
-                    "AuthoredByCurrentUser" | "RepresentsCurrentUser" | "RequiresIntegrity"
+                    "AuthoredByCurrentUser"
+                        | "RepresentsCurrentUser"
+                        | "RequiresIntegrity"
+                        | "AddIntegrity"
                 )
             }) {
                 return Err(format!("apply integrity to the fields of {path}"));
@@ -426,6 +428,75 @@ fn atom(t: &Ty) -> Option<PolicyAtom> {
     })
 }
 
+/// String IDs and the structured PolicyCertified form denote the same witness.
+fn certification(item: &Ty) -> Option<AtomParameter> {
+    let policy = match item {
+        Ty::Literal(value) => value,
+        _ => {
+            let fields = item.policy_fields()?;
+            if fields.len() != 2
+                || !matches!(&fields.get("type")?.ty, Ty::Literal(t) if t.index_key() == b"https://commonfabric.org/cfc/atom/PolicyCertified")
+            {
+                return None;
+            }
+            let Ty::Literal(value) = &fields.get("policy")?.ty else {
+                return None;
+            };
+            value
+        }
+    };
+    let parameter = AtomParameter::Text {
+        value: policy.clone(),
+    };
+    parameter.nonempty_text()?;
+    Some(parameter)
+}
+
+fn write_condition(role: &str, value: &Ty) -> Option<PolicyAtom> {
+    let tuple = |value: &Ty| {
+        let Ty::Tuple(items) = value else { return None };
+        Some(AtomParameter::Tuple {
+            values: items
+                .iter()
+                .map(|item| certification(item).map(AtomParameter::certified))
+                .collect::<Option<_>>()?,
+        })
+    };
+    let (kind, parameters) = match role {
+        "ownerPrincipal" => (
+            atom_kind::OWNER_PRINCIPAL,
+            vec![match value {
+                Ty::CurrentPrincipal => AtomParameter::Context {
+                    value: ContextValue::Principal,
+                },
+                Ty::Literal(value) => AtomParameter::Principal {
+                    value: value.clone(),
+                },
+                _ => return None,
+            }],
+        ),
+        "uiContract" => {
+            let fields = value.policy_fields()?;
+            (
+                atom_kind::UI_ACTION,
+                vec![
+                    certification(&fields.get("action")?.ty)?,
+                    certification(&fields.get("trustedPattern")?.ty)?,
+                    tuple(&fields.get("requiredEventIntegrity")?.ty)?,
+                ],
+            )
+        }
+        "AddIntegrity" => (atom_kind::ADD_INTEGRITY, vec![tuple(value)?]),
+        _ => return None,
+    };
+    Some(PolicyAtom {
+        kind,
+        parameters,
+        guards: Default::default(),
+        evidence: Default::default(),
+    })
+}
+
 fn empty_policy() -> PolicyDef {
     PolicyDef {
         confidentiality: Confidentiality {
@@ -512,6 +583,38 @@ impl Lower<'_, '_> {
 
         self.plan.policies.insert(id, policy);
         Ok(Some(id))
+    }
+
+    /// Keeps each write condition independently addressable in the lock.
+    /// The final ceiling conjoins them with the handler alternatives.
+    fn write_conditions(
+        &mut self,
+        path: &str,
+        f: &Field,
+        base: Option<PolicyId>,
+    ) -> Result<Option<PolicyId>> {
+        let mut id = self.writer(path, f, base)?;
+        for role in ["ownerPrincipal", "uiContract", "AddIntegrity"] {
+            let Some(value) = attribute(f, role) else {
+                continue;
+            };
+            let condition = write_condition(role, value)
+                .ok_or_else(|| policy_error(&format!("invalid {role} declaration on {path}")))?;
+            let mut policy = id
+                .or(base)
+                .map_or_else(empty_policy, |id| self.plan.policies[&id].clone());
+            policy
+                .authorized_writers
+                .get_or_insert_with(|| Confidentiality {
+                    clauses: Default::default(),
+                })
+                .clauses
+                .insert(PolicyClause {
+                    alternatives: [condition].into(),
+                });
+            id = Some(self.install_policy(path, role, policy));
+        }
+        Ok(id)
     }
 
     /// Resolves each writer by lexical binding into one clause of alternatives.
@@ -611,24 +714,17 @@ impl Lower<'_, '_> {
             return Ok(None);
         };
         let fail = || policy_error(&format!("unresolved integrity requirement on {path}"));
-        let Ty::Tuple(items) = t else {
-            return Err(fail());
+        let items = match t {
+            Ty::Tuple(items) => items.as_slice(),
+            value => std::slice::from_ref(value),
         };
         let mut terms = vec![];
-        for item in items.iter() {
-            let fs = item.policy_fields().ok_or_else(fail)?;
-            if fs.len() == 2
-                && let Some(Ty::Literal(uri)) = fs.get("type").map(|f| &f.ty)
-                && uri.index_key() == b"https://commonfabric.org/cfc/atom/PolicyCertified"
-                && let Some(Ty::Literal(policy)) = fs.get("policy").map(|f| &f.ty)
-                && !policy.index_key().is_empty()
-            {
+        for item in items {
+            if let Some(parameter) = certification(item) {
                 terms.push(IntegrityExpr::Atom {
                     atom: PolicyAtom {
                         kind: crate::POLICY_CERTIFIED,
-                        parameters: vec![AtomParameter::Text {
-                            value: policy.clone(),
-                        }],
+                        parameters: vec![parameter],
                         guards: Map::new(),
                         evidence: Map::new(),
                     },
@@ -940,7 +1036,7 @@ impl Lower<'_, '_> {
                 let floor = self.policy(&path, f, "Confidential")?;
                 let write_ceiling = self.policy(&path, f, "MaxConfidentiality")?;
                 let write_ceiling = self
-                    .writer(&path, f, write_ceiling.or(floor))?
+                    .write_conditions(&path, f, write_ceiling.or(floor))?
                     .or(write_ceiling);
                 let floor = self.claims(&path, f, floor);
                 let requirement = self.requirement(&path, f)?;
@@ -973,7 +1069,7 @@ impl Lower<'_, '_> {
             if let Some(f) = row.collection {
                 policies.declared_floor = self.policy(&row.path, &f, "Confidential")?;
                 policies.existence = policies.declared_floor;
-                policies.authorized_writers = self.writer(&row.path, &f, None)?;
+                policies.authorized_writers = self.write_conditions(&row.path, &f, None)?;
                 policies.write_ceiling = self
                     .policy(&row.path, &f, "MaxConfidentiality")?
                     .or(policies.declared_floor);
