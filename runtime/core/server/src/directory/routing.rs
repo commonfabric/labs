@@ -374,7 +374,7 @@ impl Shared {
         };
         for id in targets {
             let directory = self.clone();
-            tokio::spawn(async move {
+            self.tasks.spawn(async move {
                 let mut turn = directory.turn(id).await;
                 let permit = tokio::select! {
                     _ = directory.stop.cancelled() => return,
@@ -400,20 +400,21 @@ impl Shared {
     // attempts settle. Sweeps skip this slot while the turn is held.
     pub(super) fn deliver(self: &Arc<Self>, turn: Turn) {
         let shared = self.clone();
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             let permit = tokio::select! {
                 biased;
                 _ = shared.stop.cancelled() => return,
                 permit = shared.deliveries.clone().acquire_owned() => permit.expect("delivery pool"),
             };
-            tokio::task::spawn_blocking(move || {
+            let _ = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 if let Err(error) = shared.drain(turn)
                     && !shared.stop.is_cancelled()
                 {
                     eprintln!("Directory effect delivery failed: {error}");
                 }
-            });
+            })
+            .await;
         });
     }
 

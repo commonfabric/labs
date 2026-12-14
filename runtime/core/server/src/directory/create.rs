@@ -351,6 +351,14 @@ pub struct Directory {
     sweeper: Sweeper,
 }
 
+impl Directory {
+    pub(crate) async fn shutdown(&self) {
+        self.shared.stop.cancel();
+        self.shared.tasks.close();
+        self.shared.tasks.wait().await;
+    }
+}
+
 impl Drop for Directory {
     fn drop(&mut self) {
         self.shared.stop.cancel();
@@ -363,6 +371,7 @@ pub(crate) struct Shared {
     pub(super) authority: std::sync::RwLock<()>,
     pub(super) effects: Arc<Effects>,
     pub(super) stop: tokio_util::sync::CancellationToken,
+    pub(super) tasks: tokio_util::task::TaskTracker,
     pub(super) deliveries: Arc<tokio::sync::Semaphore>,
     pub(super) root: PathBuf,
     pub(super) policy: CreationPolicy,
@@ -468,6 +477,7 @@ impl Directory {
             authority: Default::default(),
             effects,
             stop: Default::default(),
+            tasks: tokio_util::task::TaskTracker::new(),
             deliveries: Arc::new(tokio::sync::Semaphore::new(8)),
             previews: Mutex::new(super::routing::preview_quota(&policy)),
             root,

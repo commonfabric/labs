@@ -808,6 +808,7 @@ pub async fn serve(
     drain_http.await;
     connections.close();
     connections.wait().await;
+    state.directory.shutdown().await;
     tokio::task::spawn_blocking(move || drop(state)).await?;
     Ok(())
 }
