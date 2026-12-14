@@ -272,7 +272,7 @@ export default pattern((s: PatternState<State>) => ({
 import Spaces from "./main.tsx";
 export const tabs = test("two tabs and a writer", (t) => {
   const owner = t.owner("Ada");
-  const second = t.owner("second");
+  const second = owner.session("second");
   const writer = t.writer("Ben");
   const spaces = Spaces({});
   return [
@@ -292,12 +292,12 @@ export const tabs = test("two tabs and a writer", (t) => {
   ];
 });"#,
     );
-    // In the native plan each action indexes a session. Give the second
-    // session the founder's principal and keep the writer independent.
-    let mut plan =
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS two tabs and a writer\n"
+    );
+    let plan =
         commonfabric_core_compiler::compile_test_file(dir.path().join("main.test.ts")).unwrap();
-    let principals = &mut plan.tests[0].principals;
-    principals[1] = principals[0].clone();
     let run = |path| {
         let report = commonfabric_core_workloads::pattern_test::run_test_plan(&plan, 0, path);
         assert!(report.tests[0].passed, "{report}");
@@ -329,5 +329,224 @@ export const access = test("private record", (t) => {
     assert_eq!(
         run(dir.path(), &["main.test.ts"], 0),
         "seed 0\nPASS private record\n"
+    );
+}
+
+#[test]
+fn binds_actors_to_principal_inputs() {
+    let dir = scenario(
+        r#"import { pattern, type PatternState, type Principal } from "@commonfabric/pattern-language";
+type State = { owner: Principal; access: { editor: Principal } };
+export default pattern((s: PatternState<State>, { viewer }) => ({
+  owns: viewer === s.owner, edits: viewer === s.access.editor,
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Home from "./main.tsx";
+export const roles = test("principal inputs", (t) => {
+  const owner = t.owner("Ada");
+  const editor = t.writer("Ben");
+  const home = Home({ owner, access: { editor } });
+  return [
+    owner.sees(home.owns, true),
+    owner.sees(home.edits, false),
+    editor.sees(home.owns, false),
+    editor.sees(home.edits, true),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS principal inputs\n"
+    );
+    let path = dir.path().join("main.test.ts");
+    let source = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        source.replace("Home({ owner,", r#"Home({ owner: "Ada","#),
+    )
+    .unwrap();
+    assert!(run(dir.path(), &["main.test.ts"], 2).contains("expected Principal"));
+}
+
+#[test]
+fn decodes_records_and_lists_with_missing_fields() {
+    let dir = scenario(
+        r#"import { handler, pattern, type PatternState } from "@commonfabric/pattern-language";
+type Entry = { amount: number; currency?: string; label: string };
+type Column = { label: string; numeric: boolean };
+type State = { entry: Entry; columns: Column[] };
+const double = handler<Entry, State>((item, s) => {
+  s.entry = { amount: item.amount * 2, label: item.label };
+});
+export default pattern((s: PatternState<State>) => ({
+  double: double(s), entry: s.entry, columns: s.columns.map((c) => ({ label: c.label, numeric: c.numeric })),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Ledger from "./main.tsx";
+export const setup = test("ledger", (t) => {
+  const ada = t.owner("Ada");
+  const ledger = Ledger({
+    entry: { label: "Bread", amount: 4 },
+    columns: [{ label: "Category", numeric: false }, { label: "Cost", numeric: true }],
+  });
+  return [
+    ada.sees(ledger.entry, { amount: 4, currency: undefined, label: "Bread" }),
+    ada.sends(ledger.double, ({ read }) => read(ledger.entry)),
+    ada.sees(ledger.entry, { amount: 8, label: "Bread" }),
+    ada.sees(ledger.columns, [{ label: "Category", numeric: false }, { label: "Cost", numeric: true }]),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS ledger\n"
+    );
+}
+
+#[test]
+fn decodes_enum_cases_in_inputs_and_events() {
+    let dir = scenario(
+        r#"import { handler, pattern, type PatternState } from "@commonfabric/pattern-language";
+type Mode = "native" | "light" | "dark";
+type Style = { id?: string; mode: Mode };
+type State = { style?: Style };
+const set = handler<{ style: Style }, State>(({ style }, s) => { s.style = style; });
+export default pattern((s: PatternState<State>) => ({
+  style: s.style, set: set(s),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Loom from "./main.tsx";
+export const unset = test("unset", (t) => {
+  const ada = t.owner("Ada");
+  const loom = Loom({});
+  return [
+    ada.sees(loom.style, undefined),
+    ada.sends(loom.set, { style: { mode: "dark" } }),
+    ada.sees(loom.style, { mode: "dark" }),
+  ];
+});
+export const theme = test("theme", (t) => {
+  const ada = t.owner("Ada");
+  const loom = Loom({ style: { mode: "dark" } });
+  return [
+    ada.sees(loom.style, { id: undefined, mode: "dark" }),
+    ada.sends(loom.set, { style: { mode: "native", id: "quiet" } }),
+    ada.sees(loom.style, { mode: "native", id: "quiet" }),
+    ada.sees(loom.style, (style) => style !== undefined && style.id === "quiet"),
+    ada.sends(loom.set, { style: { mode: "light" } }),
+    ada.sees(loom.style, { id: undefined, mode: "light" }),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS unset\nPASS theme\n"
+    );
+    let path = dir.path().join("main.test.ts");
+    let source = fs::read_to_string(&path).unwrap();
+    fs::write(&path, source.replace(r#""dark""#, r#""sepia""#)).unwrap();
+    assert!(run(dir.path(), &["main.test.ts"], 2).contains("sepia"));
+}
+
+#[test]
+fn advances_the_shared_note_version() {
+    let dir = scenario(
+        include_str!("../../../../patterns-row/apps/shared-note/main.tsx"),
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import SharedNote from "./main.tsx";
+export const version = test("shared version", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const note = SharedNote({});
+  return [
+    ada.sees(note.version, 0),
+    ada.sends(note.setContent, { content: "Tea and cake" }),
+    ben.sees(note.content, "Tea and cake"),
+    ben.sees(note.version, 1),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS shared version\n"
+    );
+}
+
+#[test]
+fn moves_comment_ranges_across_shared_text_edits() {
+    let dir = scenario(
+        r#"import {
+  type Default, handler, pattern, type PatternState, type Text, type TextRange,
+} from "@commonfabric/pattern-language";
+interface Comment { range?: TextRange }
+type Note = { content: Default<Text, "">; comments: Default<Comment[], []> };
+const setContent = handler<{ content: string }, Note>(({ content }, s) => {
+  s.content.applyChanges([{ from: 0, to: s.content.length, insert: content }]);
+});
+const prepend = handler<{ text: string }, Note>(({ text }, s) => {
+  s.content.applyChanges([{ from: 0, to: 0, insert: text }]);
+});
+const post = handler<{ from: number; to: number; version: number }, Note>((e, s) => {
+  s.comments.push({ range: s.content.range(e.from, e.to, e.version) });
+});
+export default pattern((s: PatternState<Note>) => ({
+  content: s.content.slice(0), version: s.content.version,
+  ranges: s.comments.map((row) => ({ from: row.range?.from, to: row.range?.to })),
+  setContent: setContent(s), prepend: prepend(s), post: post(s),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import SharedNote from "./main.tsx";
+export const anchors = test("comment range", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const note = SharedNote({});
+  return [
+    ada.sends(note.setContent, { content: "Tea and cake" }),
+    ada.sends(note.post, ({ read }) => ({ from: 8, to: 12, version: read(note.version) })),
+    ben.sees(note.ranges, [{ from: 8, to: 12 }]),
+    ben.sends(note.prepend, { text: "Menu\n" }),
+    ada.sees(note.version, 2),
+    ada.sees(note.ranges, [{ from: 13, to: 17 }]),
+    // An insertion at the start of the old selection belongs inside it.
+    ada.sends(note.post, { from: 0, to: 3, version: 1 }),
+    ben.sees(note.ranges, [{ from: 13, to: 17 }, { from: 0, to: 8 }]),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS comment range\n"
+    );
+}
+
+#[test]
+fn seeds_default_collections_and_sends_record_arrays() {
+    let dir = scenario(
+        r#"import { type Default, handler, pattern, type PatternState } from "@commonfabric/pattern-language";
+type Entry = { amount: number; currency?: string; label: string };
+type State = { entries: Default<Entry[], []> };
+const add = handler<{ batch: { amount: number; label: string }[] }, State>((event, s) => {
+  for (const item of event.batch) s.entries.push({ amount: item.amount, label: item.label });
+});
+export default pattern((s: PatternState<State>) => ({
+  add: add(s), labels: s.entries.map((item) => item.label),
+  amounts: s.entries.map((item) => item.amount),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Ledger from "./main.tsx";
+export const setup = test("items", (t) => {
+  const ada = t.owner("Ada");
+  const ledger = Ledger({ entries: [{ label: "Bread", amount: 4 }] });
+  return [
+    ada.sees(ledger.labels, ["Bread"]),
+    ada.sends(ledger.add, { batch: [{ label: "Tea", amount: 3 }] }),
+    ada.sees(ledger.labels, ["Bread", "Tea"]),
+    ada.sees(ledger.amounts, [4, 3]),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS items\n"
     );
 }

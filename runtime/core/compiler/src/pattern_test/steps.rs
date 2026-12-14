@@ -73,22 +73,38 @@ impl Module<'_> {
                 if self.imports.contains_key(&name)
                     || self.functions.contains_key(&name)
                     || name == t
+                    || ctx.actors.contains_key(&name)
+                    || ctx.instances.contains_key(&name)
                 {
                     return Err(bad());
                 }
                 let c = self.call(d.init.as_ref().ok_or_else(bad)?)?;
                 let arg = self.args(c, 1)?[0];
-                if let Expression::StaticMemberExpression(m) = &c.callee
-                    && id(&m.object) == Some(t)
-                {
-                    let actor = ctx.principal(m, arg)?;
+                if let Expression::StaticMemberExpression(m) = &c.callee {
+                    let actor = if id(&m.object) == Some(t) {
+                        ctx.principal(m, arg)?
+                    } else if m.property.name == "session" {
+                        let parent = ctx
+                            .actors
+                            .get(id(&m.object).ok_or_else(bad)?)
+                            .ok_or_else(|| self.error(m.span, "expected a test actor"))?;
+                        // The name describes the session in source. Its lexical
+                        // index separates drafts while the principal keeps its grant.
+                        self.string(arg)?;
+                        ctx.test
+                            .principals
+                            .push(ctx.test.principals[*parent].clone());
+                        ctx.test.principals.len() - 1
+                    } else {
+                        return Err(bad());
+                    };
                     ctx.actors.insert(name, actor);
                 } else {
                     let path = self
                         .imports
                         .get(id(&c.callee).ok_or_else(bad)?)
                         .ok_or_else(bad)?;
-                    let value = ctx.checked(arg, &self.patterns[path].inputs, false, false)?;
+                    let value = ctx.creation(arg, &self.patterns[path].inputs)?;
                     ctx.instances.insert(name, ctx.test.instances.len());
                     ctx.test.instances.push((path.clone(), value));
                 }

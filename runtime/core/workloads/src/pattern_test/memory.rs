@@ -1,17 +1,17 @@
-//! Installs linked test bundles through the store. The batch evidence follows
+//! Installs test bundles and their initial state through the store. The batch evidence follows
 //! the create and bind records of the reserved space instance.
 
 use super::*;
-use commonfabric_core_ir::identity::Id;
+use commonfabric_core_ir::identity::{Cause, Id, mint};
 use commonfabric_core_store::{
     binding::{self, SourceInstall},
     events::{
         Admission, AdmissionConfig, AdmittedEvent, EventTarget, IngressReservations, PrincipalId,
         ReadAdmission,
     },
-    instances::{Instance, mint_instance},
+    instances::{Instance, Link, mint_instance},
     log::{EventOutcome, LoggedArgument},
-    schema::{Value, key::Kind, packed::Layout},
+    schema::{RelationKey, Value, key::Kind, packed::Layout},
     sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer},
 };
 
@@ -86,11 +86,116 @@ fn commit(
     Ok(())
 }
 
+type Seeds = Vec<(RelationKey, binding::Row)>;
+
+impl Initial {
+    // Mint each occurrence once, with the instance's creation ingress. A
+    // required collection binds a handle, a defaulted list binds row references.
+    fn bind(
+        self,
+        store: &Store,
+        plan: &ExecutablePlan,
+        instance: Id,
+        ingress: u64,
+    ) -> binding::Result<(Map<InputId, Binding>, Seeds)> {
+        let Self {
+            mut bindings,
+            collections,
+            public,
+        } = self;
+        let identity = store.space_identity()?;
+        let mut seeds = Vec::new();
+        for (input, Collection { relation, rows }) in collections {
+            let key = RelationKey {
+                lineage: plan.header.lineage,
+                relation,
+            };
+            let owner = *instance.as_bytes();
+            let collection = client::session_key(owner, relation, 0).id;
+            let indexes = store.indexes(key)?;
+            let mut references = Vec::new();
+            for (ordinal, fields) in rows.into_iter().enumerate() {
+                let ordinal = ordinal as u64;
+                let id = mint(
+                    &identity,
+                    &Cause::Occurrence {
+                        collection,
+                        ingress,
+                        ordinal,
+                    },
+                );
+                references.push(Some(Value::Ref(*id.as_bytes())));
+                seeds.push((
+                    key,
+                    binding::Row {
+                        id: *id.as_bytes(),
+                        owner,
+                        partition: 0,
+                        issuer: None,
+                        expiry: None,
+                        version: ingress as i64,
+                        occurrence: Some(ordinal.to_be_bytes().to_vec()),
+                        labels: binding::RowLabels {
+                            declared: public,
+                            derived: public,
+                            existence: public,
+                            link: public,
+                            integrity: public,
+                        },
+                        field_labels: fields.keys().map(|&id| (id, public)).collect(),
+                        fields,
+                        reference_labels: Map::new(),
+                        visibility: indexes
+                            .iter()
+                            .cloned()
+                            .map(|index| (index, public))
+                            .collect(),
+                    },
+                ));
+            }
+            let ty = plan.inputs[&input].ty;
+            let row = plan.relations[&relation].row_type;
+            let source = match plan.types[ty.0 as usize] {
+                TypeDef::Reference {
+                    kind: RefKind::Collection { row_type },
+                } if row_type == row => Source::Reference(Link {
+                    instance: owner,
+                    relation: relation.0,
+                    row: *collection.as_bytes(),
+                    field: 0,
+                    label: public,
+                    supplier: public,
+                    writable: false,
+                }),
+                TypeDef::Array { element }
+                    if matches!(plan.types[element.0 as usize],
+                    TypeDef::Reference { kind: RefKind::RowRef { row_type } } if row_type == row) =>
+                {
+                    Source::Value(Labeled {
+                        value: Value::Array(references),
+                        label: public,
+                    })
+                }
+                _ => return Err(binding::Error::Format("Incompatible collection input")),
+            };
+            bindings.insert(
+                input,
+                Binding {
+                    source,
+                    fields: Map::new(),
+                    allow_skip: false,
+                },
+            );
+        }
+        Ok((bindings, seeds))
+    }
+}
+
 pub(super) fn instantiate(
     store: &mut Store,
     actor: PrincipalId,
     plan: &ExecutablePlan,
-    bindings: &Map<InputId, Binding>,
+    initial: Initial,
     event: &[u8],
     position: u64,
 ) -> binding::Result<Id> {
@@ -101,6 +206,7 @@ pub(super) fn instantiate(
         SiteId(content_hash(b"CF/admin/instance")),
         0,
     );
+    let (bindings, rows) = initial.bind(store, plan, id, entry.ingress())?;
     let row = Instance {
         id,
         lineage: plan.header.lineage,
@@ -119,9 +225,18 @@ pub(super) fn instantiate(
         change,
         vec![],
         id.as_bytes().to_vec(),
-        |writer| writer.create_instance(row, bindings),
+        |writer| {
+            writer.create_instance(row, &bindings)?;
+            for (relation, seed) in rows {
+                writer.upsert(relation, &seed)?;
+            }
+            Ok(())
+        },
     )?;
-    for (&input, binding) in bindings {
+    for (&input, binding) in &bindings {
+        if matches!(binding.source, Source::Reference(_)) {
+            continue;
+        }
         let Source::Value(prior) = &binding.source else {
             return Err(binding::Error::Format("Expected constant test input"));
         };

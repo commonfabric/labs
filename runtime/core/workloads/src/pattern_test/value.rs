@@ -133,12 +133,6 @@ pub(super) fn input_datum(
     while let Some(Shape::Optional(inner)) = shape {
         shape = Some(inner);
     }
-    let child = |ty, v| datum(plan, ty, v, label);
-    let values = || {
-        v.as_object()
-            .map(|o| o.values().collect::<Vec<_>>())
-            .unwrap_or_else(|| if v.is_null() { vec![] } else { vec![v] })
-    };
     let fail = || format!("invalid value {v} for {ty:?}");
     let value = match &plan.types[ty.0 as usize] {
         TypeDef::Unit => Value::Undefined,
@@ -147,6 +141,14 @@ pub(super) fn input_datum(
         TypeDef::Bool => Value::Bool(v.as_bool().ok_or_else(fail)?),
         TypeDef::String => Value::Text(v.as_str().ok_or_else(fail)?.into()),
         TypeDef::Principal => Value::Principal(v.as_str().ok_or_else(fail)?.into()),
+        TypeDef::Enum { cases } => {
+            let name = Text::from(v.as_str().ok_or_else(fail)?);
+            let (&tag, _) = cases
+                .iter()
+                .find(|(_, case)| **case == name)
+                .ok_or_else(fail)?;
+            Value::Enum(tag)
+        }
         TypeDef::Number => Value::Number(Number::new(v.as_f64().ok_or_else(fail)?)),
         TypeDef::Array { element } => Value::Array(
             v.as_array()
@@ -161,66 +163,101 @@ pub(super) fn input_datum(
                 })
                 .collect::<Result<_>>()?,
         ),
-        TypeDef::Row { fields } => Value::Record(
-            fields
-                .iter()
-                .zip(values())
-                .map(|((&id, f), v)| Ok((id.0, child(f.ty, v)?)))
-                .collect::<Result<_>>()?,
-        ),
+        TypeDef::Row { fields } => record(
+            plan,
+            fields.iter().map(|(id, f)| (id.0, f)),
+            v,
+            label,
+            shape,
+        )?,
         TypeDef::Record { fields } => {
-            // Slot numbers follow the complete schema, even when a preceding
-            // optional field is absent from the supplied record.
-            if let Some(Shape::Record(names)) = shape {
-                let mut record = PlanTable::new();
-                for ((name, shape), (&id, f)) in names.iter().zip(fields) {
-                    if let Some(value) = v.get(name).filter(|v| !f.optional || !v.is_null()) {
-                        record.insert(id, input_datum(plan, f.ty, value, label, Some(shape))?);
-                    }
-                }
-                Value::Record(record)
-            } else {
-                Value::Record(
-                    fields
-                        .iter()
-                        .zip(values())
-                        .map(|((&id, f), v)| Ok((id, child(f.ty, v)?)))
-                        .collect::<Result<_>>()?,
-                )
-            }
+            record(plan, fields.iter().map(|(&id, f)| (id, f)), v, label, shape)?
         }
         _ => return Err(fail()),
     };
     Ok(Datum::new(value, label.clone()))
 }
 
-pub(super) fn project(v: &Datum, shape: &Shape) -> Result<Json> {
-    if let Shape::Optional(t) = shape {
-        return project(v, t);
+// Pair names with the complete schema before looking up supplied values.
+// A missing optional member must leave every later slot in place.
+fn record<'a>(
+    plan: &ExecutablePlan,
+    fields: impl ExactSizeIterator<Item = (u32, &'a FieldType)>,
+    v: &Json,
+    label: &TimedLabel,
+    shape: Option<&Shape>,
+) -> Result<Value> {
+    if let Some(Shape::Record(names)) = shape {
+        if !v.is_object() || names.len() != fields.len() {
+            return Err(format!("invalid record {v}"));
+        }
+        let mut record = PlanTable::new();
+        for ((name, shape), (id, f)) in names.iter().zip(fields) {
+            if let Some(value) = v.get(name).filter(|v| !f.optional || !v.is_null()) {
+                record.insert(id, input_datum(plan, f.ty, value, label, Some(shape))?);
+            } else if !f.optional {
+                return Err(format!("missing field `{name}`"));
+            }
+        }
+        return Ok(Value::Record(record));
     }
+    let values = v
+        .as_object()
+        .map(|o| o.values().collect::<Vec<_>>())
+        .unwrap_or_else(|| if v.is_null() { vec![] } else { vec![v] });
+    Ok(Value::Record(
+        fields
+            .zip(values)
+            .map(|((id, f), v)| Ok((id, datum(plan, f.ty, v, label)?)))
+            .collect::<Result<_>>()?,
+    ))
+}
+
+pub(super) fn project(plan: &ExecutablePlan, ty: TypeId, v: &Datum, shape: &Shape) -> Result<Json> {
+    if let Shape::Optional(t) = shape {
+        return project(plan, ty, v, t);
+    }
+    let def = &plan.types[ty.0 as usize];
     Ok(match &*v.value {
         Value::Undefined => Json::Null,
-        Value::Some(v) => project(v, shape)?,
+        Value::Some(v) => {
+            let inner = match def {
+                TypeDef::Optional { value } => *value,
+                _ => ty,
+            };
+            project(plan, inner, v, shape)?
+        }
         Value::Text(t) | Value::Principal(t) => json!(text(t)),
+        Value::Enum(tag) => {
+            let TypeDef::Enum { cases } = def else {
+                return Err("expected an enum export".into());
+            };
+            json!(text(cases.get(tag).ok_or("unknown enum case")?))
+        }
         Value::Bool(b) => json!(b),
         Value::Number(n) => json!(f64::from_bits(n.bits())),
         Value::Int(n) => json!(n),
         Value::Array(xs) => {
-            let Shape::Array(t) = shape else {
+            let (Shape::Array(t), TypeDef::Array { element }) = (shape, def) else {
                 return Err("expected an array export".into());
             };
-            Json::Array(xs.iter().map(|v| project(v, t)).collect::<Result<_>>()?)
-        }
-        Value::Record(vs) => {
-            let Shape::Record(fs) = shape else {
-                return Err("expected a record export".into());
-            };
-            Json::Object(
-                fs.iter()
-                    .zip(vs.values())
-                    .map(|((k, t), v)| Ok((k.clone(), project(v, t)?)))
+            Json::Array(
+                xs.iter()
+                    .map(|v| project(plan, *element, v, t))
                     .collect::<Result<_>>()?,
             )
+        }
+        Value::Record(vs) => {
+            let (Shape::Record(fs), TypeDef::Record { fields }) = (shape, def) else {
+                return Err("expected a record export".into());
+            };
+            let mut record = serde_json::Map::new();
+            for ((name, shape), (id, field)) in fs.iter().zip(fields) {
+                if let Some(v) = vs.get(id) {
+                    record.insert(name.clone(), project(plan, field.ty, v, shape)?);
+                }
+            }
+            Json::Object(record)
         }
         _ => return Err(format!("unsupported export {shape:?}")),
     })
@@ -281,4 +318,62 @@ pub(super) fn compare(want: &Json, got: &Json, subset: bool, path: &str, diff: &
         )),
         _ => {}
     }
+}
+
+// An optional record member is sparse on the wire. Expressions such as
+// `range?.from` produce an option instead. Preserve the label of its presence
+// even when the payload is absent.
+pub(super) fn normalize_fields(
+    plan: &ExecutablePlan,
+    ty: TypeId,
+    datum: &mut Datum,
+    labels: &mut LabelDictionary,
+) -> std::result::Result<(), commonfabric_core_exec::Refusal> {
+    use commonfabric_core_exec::Refusal;
+    use std::rc::Rc;
+    match (&plan.types[ty.0 as usize], Rc::make_mut(&mut datum.value)) {
+        (TypeDef::Row { fields }, Value::Record(values)) => {
+            for (&id, v) in values {
+                let field = fields.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?;
+                normalize_fields(plan, field.ty, v, labels)?;
+            }
+        }
+        (TypeDef::Record { fields }, Value::Record(values)) => {
+            for (&id, field) in fields {
+                let Some(v) = values.get_mut(&id) else {
+                    continue;
+                };
+                if field.optional {
+                    match &*v.value {
+                        Value::Some(inner) => {
+                            let label = labels
+                                .join_ids(&v.label, &inner.label)
+                                .map_err(|_| Refusal::Refused)?;
+                            *v = inner.clone();
+                            v.label = label;
+                        }
+                        Value::Undefined => {
+                            datum.label = labels
+                                .join_ids(&datum.label, &v.label)
+                                .map_err(|_| Refusal::Refused)?;
+                            values.remove(&id);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                normalize_fields(plan, field.ty, v, labels)?;
+            }
+        }
+        (TypeDef::Optional { value }, Value::Some(inner)) => {
+            normalize_fields(plan, *value, inner, labels)?
+        }
+        (TypeDef::Array { element }, Value::Array(items)) => {
+            for item in items {
+                normalize_fields(plan, *element, item, labels)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }

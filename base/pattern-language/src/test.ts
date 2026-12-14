@@ -1,6 +1,6 @@
 /** Authoring declarations for native compiled-row pattern tests (LIFE-83). */
 
-import type { InstanceRef, Verb } from "./authoring.ts";
+import type { InstanceRef, Principal, Verb } from "./authoring.ts";
 
 declare const step: unique symbol;
 declare const selector: unique symbol;
@@ -63,7 +63,10 @@ interface Send<R> extends Step {
 }
 
 /** One principal acting in the test's isolated space. */
-interface Actor {
+interface Actor extends Principal {
+  /** Opens another session with the same identity and independent drafts. */
+  session(name: string): Actor;
+
   /** Sends a typed event to a bound verb. */
   sends<V extends (event: never) => void>(
     verb: V & Verb<Parameters<V>[0]>,
@@ -73,7 +76,7 @@ interface Actor {
   /** Compares a query result after binding its parameters. */
   sees<P, R>(
     query: ((parameters: P) => R) & (R extends void ? never : unknown),
-    expected: Expected<NoInfer<R>>,
+    expected: NoInfer<Expected<R>>,
   ): {
     /** Supplies the caller's query parameters. */
     given(parameters: NoInfer<P>): Step;
@@ -82,7 +85,7 @@ interface Actor {
   /** Compares a view's current value. */
   sees<T>(
     output: T extends (...args: never[]) => unknown ? never : T,
-    expected: Expected<NoInfer<T>>,
+    expected: NoInfer<Expected<T>>,
   ): Step;
 
   /** Sets a visible field's value. */
