@@ -9,6 +9,7 @@ import {
 
 import type { ComponentBindingRegistry, DomElement } from "../render/mod.ts";
 import { editorProperty } from "./collaborative.ts";
+import { registerTabs } from "./tabs.ts";
 
 export type {
   ComponentHostServices,
@@ -209,13 +210,18 @@ export function bindCheckbox(
   );
 }
 
-/** Binds a single string selection on a `cf-select`. */
+/** Binds a single string selection on a `cf-select` or `cf-tabs`. */
 export function bindSelect(element: DomElement, change?: EventHandle<string>) {
   return control(
     element,
     "value",
     "",
     change && ((event) => {
+      if (
+        element.localName === "cf-tabs" && !Object.is(event.target, element)
+      ) {
+        return;
+      }
       const value = detail(event, "value");
       if (typeof value === "string") change.send(value);
     }),
@@ -227,6 +233,7 @@ export function bindSelect(element: DomElement, change?: EventHandle<string>) {
  * template's event listeners and disposes each returned value handle.
  */
 export const componentBindings: ComponentBindingRegistry = {
+  register: registerTabs,
   bindProperty(element, property) {
     switch (element.localName) {
       case "cf-code-editor":
@@ -235,6 +242,7 @@ export const componentBindings: ComponentBindingRegistry = {
       case "cf-textarea":
         if (property === "value") return bindTextField(element);
         break;
+      case "cf-tabs":
       case "cf-select":
         if (property === "value") return bindSelect(element);
         break;
@@ -270,7 +278,8 @@ export const componentBindings: ComponentBindingRegistry = {
     if (
       (name === "checked" && tag === "cf-checkbox" &&
         typeof value === "boolean") ||
-      (name === "value" && tag === "cf-select" && typeof value === "string")
+      (name === "value" && (tag === "cf-select" || tag === "cf-tabs") &&
+        typeof value === "string")
     ) {
       return { handled: true, value };
     }

@@ -69,6 +69,54 @@ function textField(tag: string, edit?: "cf-input" | "cf-change") {
 }
 
 describe("events", () => {
+  describe("cf-tabs", () => {
+    for (const property of ["value", "$value"]) {
+      it(`applies ${property} silently and sends one selection per change`, () => {
+        const events: RenderEvent[] = [];
+        const { root, renderer } = fixture({
+          components: componentBindings,
+          onEvent: (event) => events.push(event),
+        });
+        renderer.registerTemplate(
+          key(1),
+          template({
+            kind: "Component",
+            component: "cf-tabs",
+            properties: new Map([[property, { kind: "Hole", hole: 0 }]]),
+            children: [],
+            events: new Map([["cf-change", binding("value")]]),
+          }, [{ kind: "ComponentProperty", property }]),
+        );
+        expect(renderer.apply([mount(1, 1), setHole(1, 0, "one")])).toEqual([]);
+        const [tabs] = root.elements("cf-tabs");
+        expect(tabs.value).toBe("one");
+        const child = tabs.dom.createElement("cf-select");
+        tabs.insertBefore(child, null);
+        child.dispatch(
+          new CustomEvent("cf-change", {
+            bubbles: true,
+            detail: { value: "nested" },
+          }),
+        );
+        expect(events).toEqual([]);
+        const change = () =>
+          tabs.dispatch(
+            new CustomEvent("cf-change", {
+              detail: { oldValue: "one", value: "two" },
+            }),
+          );
+        change();
+        expect(renderer.apply([setHole(1, 0, "two")])).toEqual([]);
+        expect(tabs.value).toBe("two");
+        renderer.dispose();
+        change();
+        expect(events.map((event) => event.handles)).toEqual([{
+          value: "two",
+        }]);
+      });
+    }
+  });
+
   for (const tag of ["cf-input", "cf-textarea"]) {
     describe(tag, () => {
       it("submits each live value once, including a cleared editor", () => {

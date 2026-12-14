@@ -1,6 +1,6 @@
 /** Checks Home controls with a refusal supplied by the inbox adapter. */
 
-import { button, test } from "@commonfabric/pattern-language/test";
+import { button, control, test } from "@commonfabric/pattern-language/test";
 
 import { Home } from "./main.tsx";
 
@@ -20,13 +20,13 @@ export const privateHome =
       }],
     });
     return [
-      owner.presses(button("Profile", home)),
-      visitor.lacks(button("Profile", home)),
-      reader.lacks(button("Profile", home)),
+      owner.presses(control("tab", "Profile", home)),
+      visitor.lacks(control("tab", "Profile", home)),
+      reader.lacks(control("tab", "Profile", home)),
       visitor.lacks(button("Create profile", home)),
       reader.lacks(button("Create profile", home)),
-      owner.presses(button("Spaces", home)),
-      visitor.lacks(button("Spaces", home)),
-      reader.lacks(button("Spaces", home)),
+      owner.presses(control("tab", "Spaces", home)),
+      visitor.lacks(control("tab", "Spaces", home)),
+      reader.lacks(control("tab", "Spaces", home)),
     ];
   });

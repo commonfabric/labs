@@ -1,6 +1,6 @@
 /** Checks Home's owner-only directory and membership views. */
 
-import { button, test } from "@commonfabric/pattern-language/test";
+import { button, control, test } from "@commonfabric/pattern-language/test";
 
 import { Home } from "./main.tsx";
 
@@ -126,14 +126,14 @@ export const favorites =
       owner.presses(button("Complete", home)),
       owner.presses(button("Favorite", home)),
       owner.presses(button("Favorite", home)),
-      owner.presses(button("Favorites", home)),
+      owner.presses(control("tab", "Favorites", home)),
       visitor.lacks(button("Remove", home)),
       owner.presses(button("Remove", home)),
       owner.lacks(button("Remove", home)),
-      owner.presses(button("Spaces", home)),
+      owner.presses(control("tab", "Spaces", home)),
       owner.presses(button("Reopen", home)),
       owner.presses(button("Favorite", home)),
-      owner.presses(button("Favorites", home)),
+      owner.presses(control("tab", "Favorites", home)),
       owner.presses(button("Remove", home)),
       owner.lacks(button("Remove", home)),
     ];
@@ -178,13 +178,14 @@ export const profile =
       profiles: [{ name: "Ada", lastUsed: 0, retired: false }],
     });
     return [
-      owner.presses(button("Agent runs", home)),
-      owner.presses(button("Chats", home)),
-      owner.presses(button("Profile", home)),
+      owner.presses(control("tab", "Agent runs", home)),
+      owner.presses(control("tab", "Chats", home)),
+      owner.lacks(button("Retire", home)),
+      owner.presses(control("tab", "Profile", home)),
       visitor.lacks(button("Retire", home)),
       owner.presses(button("Retire", home)),
       second.lacks(button("Restore", home)),
-      second.presses(button("Profile", home)),
+      second.presses(control("tab", "Profile", home)),
       second.presses(button("Restore", home)),
       owner.presses(button("Set default", home)),
       second.lacks(button("Retire", home)),

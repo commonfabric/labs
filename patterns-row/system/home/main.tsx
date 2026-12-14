@@ -69,15 +69,6 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
   const record = addJournalEntry(state);
   const drop = removeSpace(state);
   const updateUrl = setUrl(state);
-  const tabs = [
-    { id: "spaces", label: "Spaces" },
-    { id: "favorites", label: "Favorites" },
-    { id: "profile", label: "Profile" },
-    { id: "self", label: "Self" },
-    { id: "agent-runs", label: "Agent runs" },
-    { id: "chats", label: "Chats" },
-    { id: "social-spaces", label: "Social spaces" },
-  ];
   const kinds = [
     { id: "", label: "All types" },
     { id: "loom", label: "Looms" },
@@ -89,11 +80,6 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     { id: "deleted", label: "Deleted" },
     { id: "other", label: "Other states" },
   ];
-  const active: string =
-    "display:block;padding:8px 12px;border-radius:8px;background-color:var(--home-accent);color:white;font-weight:600;cursor:pointer;border:1px solid var(--home-accent);box-shadow:0 2px 5px #173f3b33;transition:box-shadow 120ms;font-family:system-ui";
-  const inactive: string =
-    "display:block;padding:8px 12px;border-radius:8px;background-color:white;color:#475963;font-weight:500;cursor:pointer;border:1px solid transparent;transition:box-shadow 120ms;font-family:system-ui";
-
   const activeOffers = state.offers.filter((row) =>
     viewer === state.owner && !state.choices.some((c) => c.delivery === row)
   );
@@ -163,464 +149,536 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                   {home.label}
                 </cf-badge>
               </header>
-              <nav
-                aria-label="Home"
-                style="display:flex;gap:4px;flex-wrap:wrap;padding:0 18px 14px;border-bottom:1px solid #dae6e4"
-              >
-                {tabs.map((tab) => (
-                  <button
-                    type="button"
-                    style="cursor:pointer;font-family:inherit;font-size:14px;background-color:white;border:0;padding:0"
-                    aria-pressed={state.tab === tab.id}
-                    onClick={() => choose({ tab: tab.id })}
-                  >
-                    <span style={state.tab === tab.id ? active : inactive}>
-                      {tab.label}
-                    </span>
-                  </button>
-                ))}
-              </nav>
               {state.refusals.map((entry) => <InboxNotice entry={entry} />)}
-              {state.tab === "spaces" && (
-                <section style="display:flex;flex-direction:column;gap:14px;padding:20px 24px">
-                  <h2 style="margin:0;font-size:19px">My Spaces</h2>
-                  {activeOffers.map((item) => (
-                    <p>
-                      Invitation · {item.note} · {item.did}
-                    </p>
-                  ))}
-                  {state.spaces.length === 0 && (
-                    <p style="color:#536969;font-style:italic;text-align:center">
-                      No spaces yet. Create one below.
-                    </p>
-                  )}
-                  {state.spaces.map((space) => (
-                    <div style="display:flex;align-items:center;gap:10px;padding:8px 12px;border:1px solid #dae6e4;border-radius:12px">
-                      <svg
-                        width="22"
-                        height="22"
-                        viewBox="0 0 24 24"
-                      >
-                        <path
-                          d="M2 5 H10 L12 7 H22 V20 H2 Z"
-                          fill="#abe2cb"
-                          stroke="#236156"
-                        />
-                      </svg>
-                      {space.did === ""
-                        ? (
-                          <span style="flex-grow:1">
-                            {space.name} · Local label
-                          </span>
-                        )
-                        : (
-                          <button
-                            type="button"
-                            style="cursor:pointer;font-family:inherit;font-weight:600;background-color:white;border:0;color:#17574f;flex-grow:1;text-align:left;font-size:14px;padding:6px 0"
-                            onClick={() => open({ did: space.did })}
+              <cf-tabs value="spaces" style="display:block">
+                <cf-tab-list
+                  aria-label="Home"
+                  style="display:flex;gap:4px;flex-wrap:wrap;padding:0 18px 14px;border-bottom:1px solid #dae6e4"
+                >
+                  <cf-tab
+                    role="tab"
+                    value="spaces"
+                    onClick={() => choose({ tab: "spaces" })}
+                  >
+                    Spaces
+                  </cf-tab>
+                  <cf-tab
+                    role="tab"
+                    value="favorites"
+                    onClick={() => choose({ tab: "favorites" })}
+                  >
+                    Favorites
+                  </cf-tab>
+                  <cf-tab
+                    role="tab"
+                    value="profile"
+                    onClick={() => choose({ tab: "profile" })}
+                  >
+                    Profile
+                  </cf-tab>
+                  <cf-tab
+                    role="tab"
+                    value="self"
+                    onClick={() => choose({ tab: "self" })}
+                  >
+                    Self
+                  </cf-tab>
+                  <cf-tab
+                    role="tab"
+                    value="agent-runs"
+                    onClick={() => choose({ tab: "agent-runs" })}
+                  >
+                    Agent runs
+                  </cf-tab>
+                  <cf-tab
+                    role="tab"
+                    value="chats"
+                    onClick={() => choose({ tab: "chats" })}
+                  >
+                    Chats
+                  </cf-tab>
+                  <cf-tab
+                    role="tab"
+                    value="social-spaces"
+                    onClick={() => choose({ tab: "social-spaces" })}
+                  >
+                    Social spaces
+                  </cf-tab>
+                </cf-tab-list>
+                <cf-tab-panel value="spaces">
+                  {state.tab === "spaces" && (
+                    <section style="display:flex;flex-direction:column;gap:14px;padding:20px 24px">
+                      <h2 style="margin:0;font-size:19px">My Spaces</h2>
+                      {activeOffers.map((item) => (
+                        <p>
+                          Invitation · {item.note} · {item.did}
+                        </p>
+                      ))}
+                      {state.spaces.length === 0 && (
+                        <p style="color:#536969;font-style:italic;text-align:center">
+                          No spaces yet. Create one below.
+                        </p>
+                      )}
+                      {state.spaces.map((space) => (
+                        <div style="display:flex;align-items:center;gap:10px;padding:8px 12px;border:1px solid #dae6e4;border-radius:12px">
+                          <svg
+                            width="22"
+                            height="22"
+                            viewBox="0 0 24 24"
                           >
-                            {space.name === "" ? space.did : space.name}
-                          </button>
-                        )}
-                      {space.membershipId !== ""
-                        ? <span>{space.role}</span>
-                        : (
-                          <button
-                            type="button"
-                            style="cursor:pointer;font-family:inherit;background-color:white;border:0;color:#606068;padding:6px 10px"
-                            aria-label="Remove space"
-                            onClick={() => drop({ space })}
-                          >
-                            ✕
-                          </button>
-                        )}
-                    </div>
-                  ))}
-                  {state.selected !== "" && state.spaces.some((row) =>
-                    row.did === state.selected
-                  ) && (
-                    <div style="background-color:#f2f7f6;padding:16px;border-radius:14px">
-                      <h3 style="margin:0 0 8px">Pieces</h3>
-                      {!state.pieces.some((row) =>
-                        row.did === state.selected
-                      ) && <p>No pieces yet.</p>}
-                      {state.pieces.filter((row) => row.did === state.selected)
-                        .map(
-                          (piece) => (
-                            <cf-card style="background-color:white;margin-bottom:10px;border:1px solid #deebe7;box-shadow:0 2px 5px #173f3b08">
-                              {piece.task
-                                ? <TaskCard piece={piece} />
-                                : <NoteCard piece={piece} />}
-                              {piece.task && (
-                                <button
-                                  type="button"
-                                  style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
-                                  onClick={() => toggle({ piece })}
-                                >
-                                  {piece.done ? "Reopen" : "Complete"}
-                                </button>
-                              )}
+                            <path
+                              d="M2 5 H10 L12 7 H22 V20 H2 Z"
+                              fill="#abe2cb"
+                              stroke="#236156"
+                            />
+                          </svg>
+                          {space.did === ""
+                            ? (
+                              <span style="flex-grow:1">
+                                {space.name} · Local label
+                              </span>
+                            )
+                            : (
                               <button
                                 type="button"
-                                style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
-                                onClick={() =>
-                                  save({ piece })}
+                                style="cursor:pointer;font-family:inherit;font-weight:600;background-color:white;border:0;color:#17574f;flex-grow:1;text-align:left;font-size:14px;padding:6px 0"
+                                onClick={() => open({ did: space.did })}
                               >
-                                <svg
-                                  width="14"
-                                  height="14"
-                                  viewBox="0 0 24 24"
-                                >
-                                  <path
-                                    d="M12 2 L15 9 L22 9 L17 14 L19 22 L12 18 L5 22 L7 14 L2 9 L9 9 Z"
-                                    fill="#fff"
-                                    stroke="#17574f"
-                                  />
-                                </svg>{" "}
-                                Favorite
-                              </button>
-                            </cf-card>
-                          ),
-                        )}
-                      <cf-input
-                        aria-label="Piece title"
-                        value={state.title}
-                        placeholder="Piece title"
-                        oncf-input={editTitle(state)}
-                      />
-                      <button
-                        type="button"
-                        style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
-                        onClick={() =>
-                          create({
-                            did: state.selected,
-                            title: state.title,
-                            task: false,
-                          })}
-                      >
-                        New note
-                      </button>
-                      <button
-                        type="button"
-                        style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
-                        onClick={() =>
-                          create({
-                            did: state.selected,
-                            title: state.title,
-                            task: true,
-                          })}
-                      >
-                        New task
-                      </button>
-                      <button
-                        type="button"
-                        style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
-                        onClick={() => open({ did: "" })}
-                      >
-                        Close
-                      </button>
-                    </div>
-                  )}
-                  <div style="display:flex;flex-direction:column;gap:6px;border-top:1px solid #dae6e4;padding-top:16px">
-                    <h3 style="margin:0;font-size:14px">Create Space</h3>
-                    <cf-input
-                      aria-label="Space label"
-                      placeholder="Space label..."
-                      value={state.spaceLabel}
-                      oncf-input={editSpaceLabel(state)}
-                      oncf-submit={() =>
-                        add({ did: "", name: state.spaceLabel })}
-                    />
-                    <p style="font-size:12px;color:#54686a;margin:0">
-                      Press Enter to add a local label. Creating a space
-                      requires the host.
-                    </p>
-                  </div>
-                  <div style="display:flex;flex-direction:column;gap:6px;border-top:1px solid #dae6e4;padding-top:16px">
-                    <h3 style="margin:0;font-size:14px">Settings</h3>
-                    <label style="font-size:13px;color:#666">
-                      Default App Pattern URL
-                    </label>
-                    <cf-input
-                      aria-label="Default App Pattern URL"
-                      value={state.defaultAppUrl}
-                      placeholder="/api/patterns/system/default-app/default-app.tsx"
-                      oncf-input={updateUrl}
-                    />
-                    <span style="font-size:12px;color:#54686a;margin:0">
-                      Pattern URL for new spaces. Leave empty for system
-                      default.
-                    </span>
-                  </div>
-                </section>
-              )}
-              {state.tab === "favorites" && (
-                <section style="padding:20px 24px">
-                  <h2 style="font-size:19px;margin:0 0 12px">Favorites</h2>
-                  {state.favorites.length === 0 && <p>No favorites yet.</p>}
-                  <cf-input
-                    aria-label="Tag"
-                    placeholder="Tag"
-                    value={state.tag}
-                    oncf-input={editTagDraft(state)}
-                  />
-                  {state.favorites.toSorted((a, b) => a.order - b.order).map(
-                    (favorite) => (
-                      <article style="padding:12px;border:1px solid #dae6e4;border-radius:10px;margin-top:8px">
-                        <strong>{favorite.piece.title}</strong>{" "}
-                        <span style="color:#666">{favorite.tag}</span>
-                        <p style="margin:6px 0">{favorite.piece.summary}</p>
-                        <button
-                          type="button"
-                          style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
-                          onClick={() => tag({ favorite, tag: state.tag })}
-                        >
-                          Set tag
-                        </button>
-                        <button
-                          type="button"
-                          style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
-                          onClick={() => promote({ favorite })}
-                        >
-                          Pin to top
-                        </button>
-                        <button
-                          type="button"
-                          style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
-                          onClick={() => unfavorite({ favorite })}
-                        >
-                          Remove
-                        </button>
-                      </article>
-                    ),
-                  )}
-                </section>
-              )}
-              {state.tab === "profile" && (
-                <section style="padding:20px 24px">
-                  <h2 style="font-size:19px;margin:0 0 16px">Profile</h2>
-                  <div id="home-profile-summary">
-                    {state.profiles.length === 0 && <p>No profiles yet.</p>}
-                    {state.profiles.toSorted((a, b) => b.lastUsed - a.lastUsed)
-                      .map(
-                        (profile) => (
-                          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:12px">
-                            <cf-avatar style="background-color:#dff4ea;color:#1b6051;font-weight:700">
-                              {profile.name.slice(0, 1)}
-                            </cf-avatar>
-                            <strong style="flex-grow:1">{profile.name}</strong>
-                            {!profile.retired &&
-                              state.profileName.trim() !== "" && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  rename({ profile, name: state.profileName })}
-                              >
-                                Rename {profile.name}
+                                {space.name === "" ? space.did : space.name}
                               </button>
                             )}
-                            {profile.retired
-                              ? (
-                                <button
-                                  type="button"
-                                  style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
-                                  onClick={() =>
-                                    retire({ profile, retired: false })}
-                                >
-                                  Restore
-                                </button>
-                              )
-                              : profile.name === state.defaultProfile
-                              ? (
-                                <span style="font-size:12px;background-color:#e3f5ed;padding:4px 8px;border-radius:8px">
-                                  Default
-                                </span>
-                              )
-                              : (
-                                <div>
+                          {space.membershipId !== ""
+                            ? <span>{space.role}</span>
+                            : (
+                              <button
+                                type="button"
+                                style="cursor:pointer;font-family:inherit;background-color:white;border:0;color:#606068;padding:6px 10px"
+                                aria-label="Remove space"
+                                onClick={() => drop({ space })}
+                              >
+                                ✕
+                              </button>
+                            )}
+                        </div>
+                      ))}
+                      {state.selected !== "" && state.spaces.some((row) =>
+                        row.did === state.selected
+                      ) && (
+                        <div style="background-color:#f2f7f6;padding:16px;border-radius:14px">
+                          <h3 style="margin:0 0 8px">Pieces</h3>
+                          {!state.pieces.some((row) =>
+                            row.did === state.selected
+                          ) && <p>No pieces yet.</p>}
+                          {state.pieces.filter((row) =>
+                            row.did === state.selected
+                          )
+                            .map(
+                              (piece) => (
+                                <cf-card style="background-color:white;margin-bottom:10px;border:1px solid #deebe7;box-shadow:0 2px 5px #173f3b08">
+                                  {piece.task
+                                    ? <TaskCard piece={piece} />
+                                    : <NoteCard piece={piece} />}
+                                  {piece.task && (
+                                    <button
+                                      type="button"
+                                      style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
+                                      onClick={() => toggle({ piece })}
+                                    >
+                                      {piece.done ? "Reopen" : "Complete"}
+                                    </button>
+                                  )}
                                   <button
                                     type="button"
                                     style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
-                                    onClick={() => selectProfile({ profile })}
+                                    onClick={() => save({ piece })}
                                   >
-                                    Set default
+                                    <svg
+                                      width="14"
+                                      height="14"
+                                      viewBox="0 0 24 24"
+                                    >
+                                      <path
+                                        d="M12 2 L15 9 L22 9 L17 14 L19 22 L12 18 L5 22 L7 14 L2 9 L9 9 Z"
+                                        fill="#fff"
+                                        stroke="#17574f"
+                                      />
+                                    </svg>{" "}
+                                    Favorite
                                   </button>
-                                  <button
-                                    type="button"
-                                    style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
-                                    onClick={() =>
-                                      retire({ profile, retired: true })}
-                                  >
-                                    Retire
-                                  </button>
-                                </div>
-                              )}
-                          </div>
-                        ),
-                      )}
-                    <cf-input
-                      aria-label="Profile name"
-                      placeholder="Display name"
-                      value={state.profileName}
-                      oncf-input={editProfileName(state)}
-                      oncf-submit={() =>
-                        newProfile({ name: state.profileName })}
-                    />
-                    <button
-                      type="button"
-                      style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
-                      onClick={() => newProfile({ name: state.profileName })}
-                    >
-                      Create profile
-                    </button>
-                    <p style="font-size:12px;color:#666">
-                      Local profiles only. These names do not establish
-                      identity.
-                    </p>
-                  </div>
-                </section>
-              )}
-              {state.tab === "self" && (
-                <section style="padding:20px 24px">
-                  <h2 style="font-size:19px;margin:0 0 16px">Self</h2>
-                  <h3 style="font-size:14px">Journal</h3>
-                  <cf-input
-                    aria-label="Journal entry"
-                    placeholder="What are you attending to?"
-                    value={state.thought}
-                    oncf-input={editThought(state)}
-                  />
-                  <button
-                    type="button"
-                    style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
-                    onClick={() => record({ narrative: state.thought })}
-                  >
-                    Add entry
-                  </button>
-                  {state.journal.toSorted((a, b) => b.timestamp - a.timestamp)
-                    .map((
-                      entry,
-                    ) => <p>{entry.narrative}</p>)}
-                </section>
-              )}
-              {state.tab === "agent-runs" && (
-                <section id="home-agent-runs" style="padding:20px 24px">
-                  <h2 style="font-size:19px;margin:0 0 16px">Agent runs</h2>
-                  {state.runs.length === 0 && <p>No agent runs yet.</p>}
-                  {state.runs.map((run) => (
-                    <p>
-                      {run.title}{" "}
-                      <cf-badge style="background-color:#dff4ea">
-                        {run.status}
-                      </cf-badge>
-                    </p>
-                  ))}
-                </section>
-              )}
-              {state.tab === "chats" && (
-                <section id="home-chats" style="padding:20px 24px">
-                  <h2 style="font-size:19px;margin:0 0 16px">Chats</h2>
-                  {!state.shared.some((row) =>
-                    row.kind === "chat" && row.membership === "saved"
-                  ) && <p>No chats yet.</p>}
-                  {state.shared.filter((row) =>
-                    row.kind === "chat" && row.membership === "saved"
-                  ).map((room) => (
-                    <article style="padding:12px;background-color:#f7f7f9;border-radius:10px;margin-bottom:8px">
-                      <strong>{room.title}</strong>
-                      <p style="font-size:12px;color:#666">{room.host}</p>
-                      <code>{room.did}</code>
-                    </article>
-                  ))}
-                </section>
-              )}
-              {state.tab === "social-spaces" && (
-                <section id="home-social-spaces" style="padding:20px 24px">
-                  <h2 style="font-size:19px;margin:0 0 12px">Social spaces</h2>
-                  <p style="color:#666;font-size:13px">
-                    Spaces you have saved, including looms and chats. Archiving
-                    puts a space away. Your access and everyone else's access
-                    stay the same.
-                  </p>
-                  <cf-input
-                    aria-label="Find a social space"
-                    placeholder="Find a social space…"
-                    value={state.query}
-                    oncf-input={editQuery(state)}
-                  />
-                  <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px;margin:12px 0">
-                    <div>
-                      {kinds.map((option) => (
-                        <button
-                          type="button"
-                          style="cursor:pointer;font-family:inherit;font-size:13px;background-color:white;border:1px solid #cbdad8;border-radius:24px;color:#21463f;padding:6px 12px;margin:3px"
-                          aria-pressed={state.kind === option.id}
-                          onClick={() => kind({ kind: option.id })}
-                        >
-                          {option.label}
-                          {state.kind === option.id ? " ✓" : ""}
-                        </button>
-                      ))}
-                    </div>
-                    <div>
-                      {memberships.map((option) => (
-                        <button
-                          type="button"
-                          style="cursor:pointer;font-family:inherit;font-size:13px;background-color:white;border:1px solid #cbdad8;border-radius:24px;color:#21463f;padding:6px 12px;margin:3px"
-                          aria-pressed={state.membership === option.id}
-                          onClick={() => status({ membership: option.id })}
-                        >
-                          {option.label}
-                          {state.membership === option.id ? " ✓" : ""}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  <div id="home-social-space-list">
-                    {!state.shared.some((row) =>
-                      matches(
-                        row.membership,
-                        row.title,
-                        row.did,
-                        row.host,
-                        row.kind,
-                        state.membership,
-                        state.kind,
-                        state.query,
-                      )
-                    ) && <p>No social spaces match this view.</p>}
-                    {state.shared.filter((row) =>
-                      matches(
-                        row.membership,
-                        row.title,
-                        row.did,
-                        row.host,
-                        row.kind,
-                        state.membership,
-                        state.kind,
-                        state.query,
-                      )
-                    ).map((space) => (
-                      <article style="padding:12px;border:1px solid #dae6e4;border-radius:10px;display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px">
-                        <SpaceDetails space={space} />
-                        {(space.membership === "saved" ||
-                          space.membership === "archived") && (
+                                </cf-card>
+                              ),
+                            )}
+                          <cf-input
+                            aria-label="Piece title"
+                            value={state.title}
+                            placeholder="Piece title"
+                            oncf-input={editTitle(state)}
+                          />
                           <button
                             type="button"
                             style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
                             onClick={() =>
-                              archive({ space, revision: space.revision })}
+                              create({
+                                did: state.selected,
+                                title: state.title,
+                                task: false,
+                              })}
                           >
-                            {space.membership === "saved"
-                              ? "Archive"
-                              : "Restore"}
+                            New note
                           </button>
+                          <button
+                            type="button"
+                            style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
+                            onClick={() =>
+                              create({
+                                did: state.selected,
+                                title: state.title,
+                                task: true,
+                              })}
+                          >
+                            New task
+                          </button>
+                          <button
+                            type="button"
+                            style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
+                            onClick={() => open({ did: "" })}
+                          >
+                            Close
+                          </button>
+                        </div>
+                      )}
+                      <div style="display:flex;flex-direction:column;gap:6px;border-top:1px solid #dae6e4;padding-top:16px">
+                        <h3 style="margin:0;font-size:14px">Create Space</h3>
+                        <cf-input
+                          aria-label="Space label"
+                          placeholder="Space label..."
+                          value={state.spaceLabel}
+                          oncf-input={editSpaceLabel(state)}
+                          oncf-submit={() =>
+                            add({ did: "", name: state.spaceLabel })}
+                        />
+                        <p style="font-size:12px;color:#54686a;margin:0">
+                          Press Enter to add a local label. Creating a space
+                          requires the host.
+                        </p>
+                      </div>
+                      <div style="display:flex;flex-direction:column;gap:6px;border-top:1px solid #dae6e4;padding-top:16px">
+                        <h3 style="margin:0;font-size:14px">Settings</h3>
+                        <label style="font-size:13px;color:#666">
+                          Default App Pattern URL
+                        </label>
+                        <cf-input
+                          aria-label="Default App Pattern URL"
+                          value={state.defaultAppUrl}
+                          placeholder="/api/patterns/system/default-app/default-app.tsx"
+                          oncf-input={updateUrl}
+                        />
+                        <span style="font-size:12px;color:#54686a;margin:0">
+                          Pattern URL for new spaces. Leave empty for system
+                          default.
+                        </span>
+                      </div>
+                    </section>
+                  )}
+                </cf-tab-panel>
+                <cf-tab-panel value="favorites">
+                  {state.tab === "favorites" && (
+                    <section style="padding:20px 24px">
+                      <h2 style="font-size:19px;margin:0 0 12px">Favorites</h2>
+                      {state.favorites.length === 0 && <p>No favorites yet.</p>}
+                      <cf-input
+                        aria-label="Tag"
+                        placeholder="Tag"
+                        value={state.tag}
+                        oncf-input={editTagDraft(state)}
+                      />
+                      {state.favorites.toSorted((a, b) => a.order - b.order)
+                        .map(
+                          (favorite) => (
+                            <article style="padding:12px;border:1px solid #dae6e4;border-radius:10px;margin-top:8px">
+                              <strong>{favorite.piece.title}</strong>{" "}
+                              <span style="color:#666">{favorite.tag}</span>
+                              <p style="margin:6px 0">
+                                {favorite.piece.summary}
+                              </p>
+                              <button
+                                type="button"
+                                style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
+                                onClick={() =>
+                                  tag({ favorite, tag: state.tag })}
+                              >
+                                Set tag
+                              </button>
+                              <button
+                                type="button"
+                                style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
+                                onClick={() => promote({ favorite })}
+                              >
+                                Pin to top
+                              </button>
+                              <button
+                                type="button"
+                                style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
+                                onClick={() => unfavorite({ favorite })}
+                              >
+                                Remove
+                              </button>
+                            </article>
+                          ),
                         )}
-                      </article>
-                    ))}
-                  </div>
-                </section>
-              )}
+                    </section>
+                  )}
+                </cf-tab-panel>
+                <cf-tab-panel value="profile">
+                  {state.tab === "profile" && (
+                    <section style="padding:20px 24px">
+                      <h2 style="font-size:19px;margin:0 0 16px">Profile</h2>
+                      <div id="home-profile-summary">
+                        {state.profiles.length === 0 && <p>No profiles yet.</p>}
+                        {state.profiles.toSorted((a, b) =>
+                          b.lastUsed - a.lastUsed
+                        )
+                          .map(
+                            (profile) => (
+                              <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:12px">
+                                <cf-avatar style="background-color:#dff4ea;color:#1b6051;font-weight:700">
+                                  {profile.name.slice(0, 1)}
+                                </cf-avatar>
+                                <strong style="flex-grow:1">
+                                  {profile.name}
+                                </strong>
+                                {!profile.retired &&
+                                  state.profileName.trim() !== "" && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      rename({
+                                        profile,
+                                        name: state.profileName,
+                                      })}
+                                  >
+                                    Rename {profile.name}
+                                  </button>
+                                )}
+                                {profile.retired
+                                  ? (
+                                    <button
+                                      type="button"
+                                      style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
+                                      onClick={() =>
+                                        retire({ profile, retired: false })}
+                                    >
+                                      Restore
+                                    </button>
+                                  )
+                                  : profile.name === state.defaultProfile
+                                  ? (
+                                    <span style="font-size:12px;background-color:#e3f5ed;padding:4px 8px;border-radius:8px">
+                                      Default
+                                    </span>
+                                  )
+                                  : (
+                                    <div>
+                                      <button
+                                        type="button"
+                                        style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
+                                        onClick={() =>
+                                          selectProfile({ profile })}
+                                      >
+                                        Set default
+                                      </button>
+                                      <button
+                                        type="button"
+                                        style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
+                                        onClick={() =>
+                                          retire({ profile, retired: true })}
+                                      >
+                                        Retire
+                                      </button>
+                                    </div>
+                                  )}
+                              </div>
+                            ),
+                          )}
+                        <cf-input
+                          id="wish-profile-picker-name-input"
+                          aria-label="Profile name"
+                          placeholder="Your name..."
+                          value={state.profileName}
+                          oncf-input={editProfileName(state)}
+                          oncf-submit={() =>
+                            newProfile({ name: state.profileName })}
+                        />
+                        <button
+                          type="button"
+                          style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
+                          onClick={() =>
+                            newProfile({ name: state.profileName })}
+                        >
+                          Create profile
+                        </button>
+                        <p style="font-size:12px;color:#666">
+                          Local profiles only. These names do not establish
+                          identity.
+                        </p>
+                      </div>
+                    </section>
+                  )}
+                </cf-tab-panel>
+                <cf-tab-panel value="self">
+                  {state.tab === "self" && (
+                    <section style="padding:20px 24px">
+                      <h2 style="font-size:19px;margin:0 0 16px">Self</h2>
+                      <h3 style="font-size:14px">Journal</h3>
+                      <cf-input
+                        aria-label="Journal entry"
+                        placeholder="What are you attending to?"
+                        value={state.thought}
+                        oncf-input={editThought(state)}
+                      />
+                      <button
+                        type="button"
+                        style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
+                        onClick={() => record({ narrative: state.thought })}
+                      >
+                        Add entry
+                      </button>
+                      {state.journal.toSorted((a, b) =>
+                        b.timestamp - a.timestamp
+                      )
+                        .map((
+                          entry,
+                        ) => <p>{entry.narrative}</p>)}
+                    </section>
+                  )}
+                </cf-tab-panel>
+                <cf-tab-panel value="agent-runs" id="home-agent-runs">
+                  {state.tab === "agent-runs" && (
+                    <section style="padding:20px 24px">
+                      <h2 style="font-size:19px;margin:0 0 16px">Agent runs</h2>
+                      {state.runs.length === 0 && <p>No agent runs yet.</p>}
+                      {state.runs.map((run) => (
+                        <p>
+                          {run.title}{" "}
+                          <cf-badge style="background-color:#dff4ea">
+                            {run.status}
+                          </cf-badge>
+                        </p>
+                      ))}
+                    </section>
+                  )}
+                </cf-tab-panel>
+                <cf-tab-panel value="chats" id="home-chats">
+                  {state.tab === "chats" && (
+                    <section style="padding:20px 24px">
+                      <h2 style="font-size:19px;margin:0 0 16px">Chats</h2>
+                      {!state.shared.some((row) =>
+                        row.kind === "chat" && row.membership === "saved"
+                      ) && <p>No chats yet.</p>}
+                      {state.shared.filter((row) =>
+                        row.kind === "chat" && row.membership === "saved"
+                      ).map((room) => (
+                        <article style="padding:12px;background-color:#f7f7f9;border-radius:10px;margin-bottom:8px">
+                          <strong>{room.title}</strong>
+                          <p style="font-size:12px;color:#666">{room.host}</p>
+                          <code>{room.did}</code>
+                        </article>
+                      ))}
+                    </section>
+                  )}
+                </cf-tab-panel>
+                <cf-tab-panel value="social-spaces" id="home-social-spaces">
+                  {state.tab === "social-spaces" && (
+                    <section style="padding:20px 24px">
+                      <h2 style="font-size:19px;margin:0 0 12px">
+                        Social spaces
+                      </h2>
+                      <p style="color:#666;font-size:13px">
+                        Spaces you have saved, including looms and chats.
+                        Archiving puts a space away. Your access and everyone
+                        else's access stay the same.
+                      </p>
+                      <cf-input
+                        aria-label="Find a social space"
+                        placeholder="Find a social space…"
+                        value={state.query}
+                        oncf-input={editQuery(state)}
+                      />
+                      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px;margin:12px 0">
+                        <div>
+                          {kinds.map((option) => (
+                            <button
+                              type="button"
+                              style="cursor:pointer;font-family:inherit;font-size:13px;background-color:white;border:1px solid #cbdad8;border-radius:24px;color:#21463f;padding:6px 12px;margin:3px"
+                              aria-pressed={state.kind === option.id}
+                              onClick={() => kind({ kind: option.id })}
+                            >
+                              {option.label}
+                              {state.kind === option.id ? " ✓" : ""}
+                            </button>
+                          ))}
+                        </div>
+                        <div>
+                          {memberships.map((option) => (
+                            <button
+                              type="button"
+                              style="cursor:pointer;font-family:inherit;font-size:13px;background-color:white;border:1px solid #cbdad8;border-radius:24px;color:#21463f;padding:6px 12px;margin:3px"
+                              aria-pressed={state.membership === option.id}
+                              onClick={() => status({ membership: option.id })}
+                            >
+                              {option.label}
+                              {state.membership === option.id ? " ✓" : ""}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div id="home-social-space-list">
+                        {!state.shared.some((row) =>
+                          matches(
+                            row.membership,
+                            row.title,
+                            row.did,
+                            row.host,
+                            row.kind,
+                            state.membership,
+                            state.kind,
+                            state.query,
+                          )
+                        ) && <p>No social spaces match this view.</p>}
+                        {state.shared.filter((row) =>
+                          matches(
+                            row.membership,
+                            row.title,
+                            row.did,
+                            row.host,
+                            row.kind,
+                            state.membership,
+                            state.kind,
+                            state.query,
+                          )
+                        ).map((space) => (
+                          <article style="padding:12px;border:1px solid #dae6e4;border-radius:10px;display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px">
+                            <SpaceDetails space={space} />
+                            {(space.membership === "saved" ||
+                              space.membership === "archived") && (
+                              <button
+                                type="button"
+                                style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
+                                onClick={() =>
+                                  archive({ space, revision: space.revision })}
+                              >
+                                {space.membership === "saved"
+                                  ? "Archive"
+                                  : "Restore"}
+                              </button>
+                            )}
+                          </article>
+                        ))}
+                      </div>
+                    </section>
+                  )}
+                </cf-tab-panel>
+              </cf-tabs>
             </section>
           ))}
         </div>

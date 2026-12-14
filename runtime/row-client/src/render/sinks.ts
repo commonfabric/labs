@@ -31,6 +31,9 @@ export class TrustedValue {
 
 /** Host hooks for properties and event arguments on registered components. */
 export interface ComponentBindingRegistry {
+  /** Registers browser controls before the renderer clones its first template. */
+  register?(): void;
+
   /** Creates an instance-local binding for a declared property. */
   bindProperty?(
     element: DomElement,
@@ -278,6 +281,9 @@ function propertyWriter(
   registry: ComponentBindingRegistry | undefined,
   component: boolean,
 ): Writer {
+  if (component && element.localName === "cf-tabs" && property === "$value") {
+    property = "value";
+  }
   const lower = property.toLowerCase();
   if (
     component && (lower === "style" || lower === "class" || lower === "slot" ||
