@@ -9,6 +9,7 @@ import {
   type RecordStatement,
   type RowSession,
   spaceDigest,
+  type VerifiedBuild,
   verifiedBuild,
 } from "@commonfabric/lib-shell/row";
 import {
@@ -24,6 +25,7 @@ import { readLocation, rowLocation } from "./location.ts";
 import { committed, previewInvitation } from "./members.ts";
 import { membershipTarget } from "./membership.ts";
 import { directoryFor, displayPanels, localSpace } from "./panels.ts";
+import { mountPattern, type PatternAssets } from "./pattern.ts";
 import {
   bootRowShell,
   type Runtime,
@@ -79,13 +81,35 @@ async function deployment(): Promise<Deployment> {
   return { base, identity };
 }
 
+/** Keeps the worker and core together when the entry uses a signed listing. */
+function resources({ manifest }: VerifiedBuild): PatternAssets {
+  const path = (name: string) =>
+    manifest.files.find((f) => f.name === name)!.path;
+  return {
+    worker: path("worker.js"),
+    wasm: path("commonfabric_core_wasm.wasm"),
+  };
+}
+
 /** Handles terminal messages from every socket through the tab's one journal. */
 async function browserRuntime(
   server: Deployment,
-  current?: ReturnType<typeof readLocation>,
+  route?: ReturnType<typeof readLocation> | "personal",
+  assets?: PatternAssets,
 ) {
   let session: RowSession;
   let primary: DeviceConnection;
+  let pattern: Awaited<ReturnType<typeof mountPattern>>;
+  let unmount: (() => Promise<void>) | undefined;
+  function release() {
+    // An untouched preview needs its discard sent before the socket closes.
+    const panel = unmount;
+    unmount = undefined;
+    panel?.().catch(report);
+    const active = pattern;
+    pattern = undefined;
+    active?.close().catch(report);
+  }
   let stopped = false;
   let ending = false;
   const connections = new Map<string, Promise<DeviceConnection>>();
@@ -94,22 +118,35 @@ async function browserRuntime(
     localStorage.setItem(statementKey, bytes.toBase64());
     return Promise.resolve();
   };
-  // The deployment caps both kinds of delegation at its ten-second lease.
-  // Start that clock after the user has selected the file.
+  // Start the delegation lifetime after the user has selected the file.
   async function link() {
     const root = await promptRoot();
     return DeviceIdentity.link(
       localStorage,
       () => Promise.resolve(root),
-      BigInt(Date.now() + 10000),
+      BigInt(Date.now() + 3_600_000),
       remember,
     );
   }
   const device = DeviceIdentity.restore(localStorage) ?? await link();
   const principal = device.principal;
+  if (route === "personal") {
+    history.replaceState(
+      history.state,
+      "",
+      rowLocation(new URL(location.href), {
+        address: `cf://${location.host}/${principal}/~root`,
+        embed: false,
+      }),
+    );
+  }
+  const current = route === "personal"
+    ? readLocation(new URL(location.href))
+    : route;
   async function end(message: EndSession) {
     if (ending || stopped) return;
     ending = true;
+    release();
     try {
       if (!await session.end(message)) {
         document.body.replaceChildren(
@@ -192,6 +229,7 @@ async function browserRuntime(
       session = active;
       return () => {
         stopped = true;
+        release();
         for (const connection of connections.values()) {
           connection.then((c) => c.socket.close(), () => {});
         }
@@ -207,6 +245,7 @@ async function browserRuntime(
         });
         primary.socket.addEventListener("close", () => {
           if (!ending && !stopped && current) {
+            release();
             document.body.replaceChildren(
               element("p", "Connection interrupted. Reconnecting…"),
             );
@@ -216,28 +255,64 @@ async function browserRuntime(
       },
       async subscribeFresh() {
         if (!current) return;
-        await displayPanels(current, device, session, connect);
+        release();
+        // A directory write can retire an open engine. Record the new
+        // device before subscribing to the root on its own socket.
+        let pending = false;
         const statement = localStorage.getItem(statementKey);
         if (statement) {
           try {
             await record("record-delegation", Uint8Array.fromBase64(statement));
             localStorage.removeItem(statementKey);
           } catch {
-            document.body.append(
-              element(
-                "p",
-                "Device linked. Recording the delegation is pending.",
-              ),
-            );
+            pending = true;
           }
+        }
+        unmount = await displayPanels(
+          current,
+          device,
+          session,
+          connect,
+          async (root, sub) => {
+            const active = await mountPattern(
+              root,
+              sub,
+              assets ?? resources(await verifiedBuild(server)),
+              server,
+              device,
+              session,
+              end,
+              report,
+            );
+            if (stopped || ending || !root.isConnected) {
+              await active?.close();
+              return;
+            }
+            pattern = active;
+            active?.socket.addEventListener("close", () => {
+              if (pattern === active && !stopped && !ending) {
+                primary.socket.close();
+              }
+            }, { once: true });
+          },
+        );
+        if (pending) {
+          document.body.append(
+            element(
+              "p",
+              "Device linked. Recording the delegation is pending.",
+            ),
+          );
         }
       },
       send(bytes) {
+        if (pattern) return pattern.send(bytes);
         if (primary.socket.readyState !== WebSocket.OPEN) return false;
         primary.socket.send(bytes);
         return true;
       },
       discard() {
+        release();
         document.body.replaceChildren();
       },
       replace(build) {
@@ -274,7 +349,10 @@ function report(error: unknown) {
 }
 
 /** Opens invitations lazily so the fragment is gone before any network request. */
-export async function startRowShell(initialUrl = location.href) {
+export async function startRowShell(
+  initialUrl = location.href,
+  assets?: PatternAssets,
+) {
   let joining: ReturnType<typeof browserRuntime> | undefined;
   async function invitation(address: string, route?: string) {
     const did = localSpace(address);
@@ -302,7 +380,7 @@ export async function startRowShell(initialUrl = location.href) {
       try {
         const module = await import(url);
         if (typeof module.startRowShell === "function") {
-          await module.startRowShell(initialUrl);
+          await module.startRowShell(initialUrl, resources(build));
         }
       } finally {
         URL.revokeObjectURL(url);
@@ -338,10 +416,13 @@ export async function startRowShell(initialUrl = location.href) {
         }));
       },
     }, async () => {
-      const state = readLocation(new URL(location.href));
       const server = await deployment();
+      if (["/", "/index.html", "/row", "/row/"].includes(location.pathname)) {
+        return (await browserRuntime(server, "personal", assets)).runtime;
+      }
+      const state = readLocation(new URL(location.href));
       if (state.embed) await embeddingBuild(server);
-      return (await browserRuntime(server, state)).runtime;
+      return (await browserRuntime(server, state, assets)).runtime;
     }, initialUrl);
   } catch (error) {
     report(error);

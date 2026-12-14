@@ -19,6 +19,7 @@ pub const PROTOCOL: &str = "cf-row-v1";
 pub struct Auth {
     pub(crate) dev_origins: BTreeMap<String, Authority>,
     pub(crate) deployment: Deployment,
+    pub(crate) dev_reload: bool,
     pending: Semaphore,
     lifetime: Duration,
 }
@@ -28,6 +29,7 @@ impl Auth {
         Ok(Self {
             dev_origins: BTreeMap::new(),
             deployment: Deployment::new(key, config)?,
+            dev_reload: false,
             pending: Semaphore::new(1024),
             lifetime: Duration::from_secs(30),
         })
@@ -61,7 +63,13 @@ impl Auth {
         let seed: [u8; 32] = std::fs::read(path)?
             .try_into()
             .map_err(|_| "Expected a 32-byte deployment seed")?;
-        Self::new(SigningKey::from_seed(&seed), config)
+        let mut auth = Self::new(SigningKey::from_seed(&seed), config)?;
+        auth.dev_reload = match std::env::var("CF_ROW_DEV_RELOAD").as_deref() {
+            Ok("1" | "true") => true,
+            Ok("0" | "false") | Err(std::env::VarError::NotPresent) => false,
+            _ => return Err("Expected a boolean for CF_ROW_DEV_RELOAD".into()),
+        };
+        Ok(auth)
     }
 
     /// Adds exact browser origins for loopback-proxied development sessions.

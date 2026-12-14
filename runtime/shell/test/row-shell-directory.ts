@@ -79,6 +79,7 @@ export async function withDirectory(
     dir: string,
     identity: string,
   ) => Promise<ReturnType<typeof buildManifest>> = publish,
+  devReload = false,
 ) {
   const dir = await Deno.makeTempDir();
   try {
@@ -108,7 +109,10 @@ export async function withDirectory(
     };
     const path = dir + "/server.json";
     const args = ["--compile-mode", "in-process", path];
-    const env = { CF_ROW_SIGNING_SEED_FILE: dir + "/seed" };
+    const env = {
+      CF_ROW_SIGNING_SEED_FILE: dir + "/seed",
+      CF_ROW_DEV_RELOAD: String(devReload),
+    };
     const start = async (
       visit: (url: string) => Promise<void>,
       listen = "127.0.0.1:0",

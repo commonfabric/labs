@@ -1,7 +1,9 @@
 /** Exercises the owner toolbar in Chrome against a signed native directory. */
 
 import { expect } from "@std/expect";
+import { dirname, join } from "@std/path";
 
+import { didFromDigest } from "@commonfabric/lib-shell/row";
 import { parseAddressStrict } from "@commonfabric/row-client/address";
 import {
   decodeRows,
@@ -13,8 +15,8 @@ import {
 } from "@commonfabric/row-client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { chrome } from "../../row-client/integration/browser.ts";
-import { withHistoryDemo } from "../../row-client/scripts/history-demo.ts";
+import { chrome, run } from "../../row-client/integration/browser.ts";
+import { instantiate } from "../../row-client/integration/directory.ts";
 import {
   type MergeOutcome,
   RowDriver,
@@ -22,8 +24,94 @@ import {
   type SpaceBranch,
 } from "../../row-client/src/driver/mod.ts";
 import { parseDid, SigningKey } from "../../row-client/src/identity/mod.ts";
+import { rowLocation } from "../src/row/location.ts";
 import { HistoryScrubberController, type HistoryView } from "../src/row/mod.ts";
 import { invite, withDirectory } from "./row-shell-directory.ts";
+
+/** Builds a history on a second instance and opens it through the product shell. */
+async function withHistoryShell(
+  visit: (fixture: {
+    url: URL;
+    key: string;
+    reader: RowDriver;
+    instance: string;
+    view: number;
+  }) => Promise<void>,
+) {
+  const seed = crypto.getRandomValues(new Uint8Array(32));
+  const owner = new SigningKey(seed);
+  await withDirectory(owner, owner.did, async (server, _, dir) => {
+    const key = join(dirname(dir), "owner.key");
+    await Deno.writeFile(key, seed, { mode: 0o600 });
+    const { space, identity } = server;
+    const reader = await RowDriver.connectDirectory(
+      server.url,
+      owner,
+      identity,
+      space,
+    );
+    try {
+      const entry = "main.tsx";
+      const source = `
+import { pattern, handler, type Default, type PatternState } from "@commonfabric/pattern-language";
+
+type Poll = { ballots: Default<{ choice: string }[], []> };
+const tacos = handler<{}, Poll>((_, s) => { s.ballots.push({ choice: "Tacos" }); });
+const ramen = handler<{}, Poll>((_, s) => { s.ballots.push({ choice: "Ramen" }); });
+const pizza = handler<{}, Poll>((_, s) => { s.ballots.push({ choice: "Pizza" }); });
+
+export const PollHistory = pattern((s: PatternState<Poll>) => ({
+  votes: s.ballots.map((b) => b.choice),
+  Tacos: tacos(s), Ramen: ramen(s), Pizza: pizza(s),
+}));
+`;
+      const { result } = await reader.save(
+        {
+          entry,
+          modules: new Map([[entry, new TextEncoder().encode(source)]]),
+        },
+        "init",
+        undefined,
+        {
+          condition: { kind: "first" },
+          clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+        },
+      );
+      if (result.kind !== "accepted" || result.outcome.kind !== "committed") {
+        throw new Error("Could not install history fixture");
+      }
+      const { lineage } = JSON.parse(new TextDecoder().decode(result.lock));
+      const instance = await instantiate(reader, lineage, false);
+      const api = await reader.describe(instance);
+      for (const name of ["Tacos", "Pizza", "Tacos", "Ramen"]) {
+        const verb = api.exports.find((e) =>
+          e.kind === "verb" && e.name === name
+        )!;
+        const outcome = await reader.call(verb.id, spaceArguments(new Map()), {
+          instance,
+          planHash: api.planHash,
+        });
+        expect(outcome.kind).toBe("committed");
+      }
+      const view = api.exports.find((e) => e.name === "votes")!.id;
+      const base = new URL(server.url);
+      const did = didFromDigest(Uint8Array.fromHex(space));
+      const url = rowLocation(base, {
+        address: `cf://${base.host}/${did}/cfrow1:${instance}/votes`,
+        panel: "history",
+        embed: false,
+      });
+      await visit({ url, key, reader, instance, view });
+    } finally {
+      await reader.close();
+    }
+  }, async (dir) => {
+    await run(Deno.execPath(), ["task", "row-assets", "--out", dir]);
+    return JSON.parse(
+      await Deno.readTextFile(join(dir, "build-manifest.json")),
+    );
+  });
+}
 
 /** Captures the binding handed to the app at each subscription change. */
 function fixture() {
@@ -249,7 +337,7 @@ describe("HistoryScrubberController", () => {
   });
 
   it("rewinds, replays, discards and reviews recovery in real headless Chrome", async () => {
-    await withHistoryDemo(async ({ url, reader, instance, view }) => {
+    await withHistoryShell(async ({ url, key, reader, instance, view }) => {
       const ticks = await reader.history();
       expect(ticks.length).toBeGreaterThanOrEqual(6);
       const description = await reader.describe(instance);
@@ -267,6 +355,7 @@ describe("HistoryScrubberController", () => {
         });
         page.setDefaultTimeout(10000);
         await page.goto(url.href);
+        await page.getByLabel("Identity key file").setInputFiles(key);
         const panel = page.locator('fieldset[aria-busy="false"]');
         const liveHead = panel.getByText("Live (head)", { exact: true });
         const slider = panel.getByRole("slider");

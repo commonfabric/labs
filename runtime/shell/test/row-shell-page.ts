@@ -147,21 +147,26 @@ const boot = bootRowShell({
     throw new Error("Unexpected preview");
   },
   async join(request) {
-    const device = await DeviceIdentity.link(
-      localStorage,
-      async () =>
-        new SigningKey(Uint8Array.fromHex(await globalThis.promptRoot())),
-      BigInt(Date.now() + 10000),
-      (verb, bytes) => globalThis.recordLink(verb, bytes.toBase64()),
-    );
-    await using connection = await authenticate(device);
-    const target = await redeem(
-      connection.socket,
-      spaceOf(request.address),
-      request,
-    );
-    // Exercise the new member's access while the directory still owns the space.
-    await resolveRoot(connection.socket, target);
+    try {
+      const device = await DeviceIdentity.link(
+        localStorage,
+        async () =>
+          new SigningKey(Uint8Array.fromHex(await globalThis.promptRoot())),
+        BigInt(Date.now() + 120000),
+        (verb, bytes) => globalThis.recordLink(verb, bytes.toBase64()),
+      );
+      await using connection = await authenticate(device);
+      const target = await redeem(
+        connection.socket,
+        spaceOf(request.address),
+        request,
+      );
+      // Exercise the new member's access while the directory still owns the space.
+      await resolveRoot(connection.socket, target);
+    } catch (error) {
+      console.error(error);
+      throw error;
+    }
   },
 }, runtime);
 // Sample before yielding to even the first microtask of boot.
