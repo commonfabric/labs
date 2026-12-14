@@ -54,3 +54,17 @@ refer to temporary probe files removed after testing.
   requires replayable draws. The same isolated call fails for Dice Roller.
   [VIEW-33](../../docs/specs/compiled-row-runtime/07-queries-views-and-rules.md)
   requires explicit locale and time zone parameters for viewer-local dates.
+
+## Wave 84c
+
+Two of the five apps revisited pass all 45 original assertion steps. The three
+remaining apps stop at the following requirements on reduced compiler probes.
+The probes are excluded from the native test count.
+
+| App            | Original steps | Native result                                                                                                                                                                                                            |
+| -------------- | -------------: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Bookmarks      |              9 | `bookmarks/main.test.tsx` passes. It sends URLs through the message input, checks preview counts and ordered URLs, and removes cards with and without a filter.                                                          |
+| Habit Tracker  |             36 | `habit-tracker/main.test.tsx` and `holder.test.tsx` pass. They check daily toggles, retained log identity and removal, streaks, inline day colors and the add form. An extra case crosses UTC midnight.                  |
+| Shopping List  |             38 | The message input can send Tea. Per-item `generateObject` in the aisle map fails with `use a derived request in the pattern body`. Opening Store Mapper also requires `navigateTo` (`no authoring export navigateTo`).   |
+| Reward Spinner |             18 | Empty and populated history require `[FS].content` (`no authoring export FS`). Reading a viewer-local year with `new Date(ms).getFullYear()` fails with `unsupported constructor Date`.                                  |
+| Cozy Poll      |             51 | The join card embeds the profile creation and selection UI. The compiler reports `no authoring export wish`. Reading `profile[UI]` from a guarded profile `Wish` input fails with `Binding is not assignable to Number`. |

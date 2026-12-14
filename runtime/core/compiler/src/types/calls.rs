@@ -890,6 +890,7 @@ impl<'a> Checker<'a, '_> {
                         let ty = match token {
                             't' => element()?,
                             'k' => key.clone(),
+                            'n' if n == "toFixed" => T::Number.optional(),
                             'n' => T::Number,
                             'i' => T::Int,
                             's' => T::String,

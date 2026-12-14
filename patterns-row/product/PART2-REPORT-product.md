@@ -390,3 +390,11 @@ A handler with just `s.value = ctx.random()` fails at
 `draw.tsx:4:13 [PLAN-4] call a resolved helper`. The same diagnostic occurs at
 `draw.tsx:4:24` for `Math.floor(ctx.random() * 6) + 1`. The authoring
 declaration alone does not establish that this binary lowers the call.
+
+## Wave 84c
+
+**Bills This Month passes.** The native case in
+`primitives/bills-this-month/main.test.tsx` covers all 26 original assertions.
+It checks one-to-one matches, shared merchant words, tokenless names and
+unmatched payments. It also reads the projected headings, the empty state's
+`message` and the ordered amounts rendered with `toFixed(2)`.

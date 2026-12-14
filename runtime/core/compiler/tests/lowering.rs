@@ -3429,3 +3429,50 @@ fn handler_randomness_and_numeric_validation_use_plan_operations() {
         "Type error",
     );
 }
+
+#[test]
+fn fixed_precision_is_a_binary_library_call_even_when_omitted() {
+    use commonfabric_core_oplib::profile::BootstrapLibraryOp;
+    let src = r#"import {pattern,type PatternState} from '@commonfabric/pattern-language';
+      type S={n:number; digits:number; opt?:number};
+      export const App=pattern((s:PatternState<S>)=>({
+        missing:s.n.toFixed(undefined), optional:s.n.toFixed(s.opt), whole:s.n.toFixed(), cents:s.n.toFixed(2), varying:(2.5).toFixed(s.digits)
+      }));"#;
+    let (_, plan) = accepted(&request(src));
+    let calls = plan
+        .functions
+        .iter()
+        .flat_map(|f| &f.body.instructions)
+        .filter(|i| {
+            matches!(&i.operation, Operation::Library { op, arguments, .. }
+            if op.0 == BootstrapLibraryOp::NumberToFixed as u32 && arguments.len() == 2)
+        });
+    assert_eq!(calls.count(), 5);
+    accepted(&request(&src.replace(
+        "s.n.toFixed(2)",
+        "s.opt !== undefined ? s.opt.toFixed(2) : ''",
+    )));
+    for invalid in ["'2'", "true", "1, 2"] {
+        refused(
+            &request(&src.replace("toFixed(2)", &format!("toFixed({invalid})"))),
+            "Type error",
+        );
+    }
+}
+
+#[test]
+fn message_forwarding_requires_the_bound_event_detail() {
+    let src = r#"import {handler,pattern,UI,type PatternState} from '@commonfabric/pattern-language';
+        type S={text:string};
+        const append=handler<{message:string},S>((e,s)=>{s.text=e.message;});
+        export const App=pattern((s:PatternState<S>)=>{
+          const send=append(s);
+          const other={detail:{message:s.text}};
+          return {[UI]:<cf-message-input oncf-send={(event:{detail:{message:string}})=>send(event.detail)}/>};
+        });"#;
+    accepted(&request(src));
+    refused(
+        &request(&src.replace("send(event.detail)", "send(other.detail)")),
+        "PLAN-61",
+    );
+}

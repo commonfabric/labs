@@ -535,6 +535,53 @@ impl<'a> Lower<'a, '_> {
         Ok(id)
     }
 
+    /// Omitted and undefined precisions both select zero, including a
+    /// projected optional field. The library checks the resulting number.
+    fn fixed_digits(
+        &mut self,
+        f: &mut Frame,
+        argument: Option<&'a Expression<'a>>,
+    ) -> Result<Value> {
+        let zero = |this: &mut Self, frame: &mut Frame| {
+            this.literal(
+                frame,
+                TypeDef::Number,
+                Literal::Number {
+                    value: Number::new(0.),
+                },
+            )
+        };
+        let Some(arg) = argument.filter(|arg| !self.undefined(f, arg)) else {
+            return Ok(zero(self, f));
+        };
+        let digits = self.expr(f, arg)?;
+        let TypeDef::Optional { value } = self.plan.types[digits.ty.0 as usize] else {
+            return Ok(digits);
+        };
+        let some = f.push(
+            self.ty(TypeDef::Bool),
+            Operation::OptionalIsSome { value: digits.id },
+            digits.trace.clone(),
+        );
+        let mut yes = self.branch_frame(f, 0)?;
+        let mut no = self.branch_frame(f, 1)?;
+        let got = yes.push(
+            value,
+            Operation::OptionalGet { value: digits.id },
+            digits.trace.clone(),
+        );
+        let default = zero(self, &mut no);
+        Ok(f.push(
+            value,
+            Operation::If {
+                condition: some.id,
+                yes: Box::new(yes.arm(value, Some(got.id))),
+                no: Box::new(no.arm(value, Some(default.id))),
+            },
+            digits.trace,
+        ))
+    }
+
     pub(super) fn intrinsic(&mut self, f: &mut Frame, c: &'a CallExpression<'a>) -> Result<Value> {
         let args = c
             .arguments
@@ -608,6 +655,17 @@ impl<'a> Lower<'a, '_> {
         let bool_ty = self.ty(TypeDef::Bool);
         let int = self.ty(TypeDef::Int);
         match (receiver.as_ref(), name.as_str()) {
+            (Ty::Number | Ty::Numeric(_), "toFixed") => {
+                let value = self.expr(f, m.object())?;
+                let value = self.present(f, value)?;
+                let digits = self.fixed_digits(f, args.first().copied())?;
+                return Ok(self.library(
+                    f,
+                    Op::NumberToFixed,
+                    TypeDef::String,
+                    vec![value, digits],
+                ));
+            }
             (Ty::Number | Ty::Numeric(_), "toString") if args.is_empty() => {
                 let value = self.expr(f, m.object())?;
                 return self.stringify(f, value);

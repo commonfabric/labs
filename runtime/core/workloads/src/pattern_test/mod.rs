@@ -244,7 +244,7 @@ struct Runner<'a> {
     public: u32,
     seed: [u8; 32],
     time: i64,
-    staged: Map<(usize, usize, String), Json>,
+    staged: Map<(usize, usize, controls::Draft), Json>,
 }
 
 impl Runner<'_> {
@@ -302,7 +302,15 @@ impl Runner<'_> {
                     .as_ref()
                     .map(|p| self.eval(*actor, p, &mut vec![]))
                     .transpose()?;
-                let actual = self.read(*actor, target, params)?;
+                let actual = if target.name == "[UI]" {
+                    self.observe(
+                        *actor,
+                        target.instance,
+                        params.ok_or("missing control selector")?,
+                    )?
+                } else {
+                    self.read(*actor, target, params)?
+                };
                 self.expect(*actor, actual, expected)
             }
             Action::Send(actor, target, event, outcome, review) => {
