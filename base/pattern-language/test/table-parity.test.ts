@@ -113,6 +113,25 @@ function declarations(ts: typeof TS) {
     ts.forEachChild(node, register);
   }
   register(registry);
+  // Read the four additional controls from their own registrations.
+  for (const tag of ["cf-render", "cf-tags", "cf-fab", "cf-pattern-install"]) {
+    const entry = parse(`runtime/ui/src/v2/components/${tag}/index.ts`);
+    const definition = (node: TS.Node) => {
+      if (
+        ts.isCallExpression(node) &&
+        node.expression.getText() === "customElements.define" &&
+        ts.isStringLiteral(node.arguments[0]) &&
+        node.arguments[0].text === tag
+      ) {
+        const element = node.arguments[1].getText();
+        if (tags.has(tag)) expect(tags.get(tag)).toEqual(element);
+        tags.set(tag, element);
+      }
+      ts.forEachChild(node, definition);
+    };
+    definition(entry);
+    if (!tags.has(tag)) throw new Error(tag);
+  }
   const jsx = parse("runtime/html/src/jsx.d.ts");
   const attrs = new Map<string, Record<string, string>>();
   const names = new Map<string, string>();
@@ -198,14 +217,6 @@ describe("T-LANG-20", () => {
         "element": "CFCard",
         "attributes": { "clickable": "?boolean" },
       },
-      "cf-cell-link": {
-        "element": "CFCellLink",
-        "attributes": {
-          "cell": "?CellLike<any>",
-          "label": "?string",
-          "link": "?string",
-        },
-      },
       "cf-code-editor": {
         "element": "CFCodeEditor",
         "attributes": {
@@ -259,7 +270,6 @@ describe("T-LANG-20", () => {
       "cf-avatar": "CFAvatar",
       "cf-badge": "CFBadge",
       "cf-card": "CFCard",
-      "cf-cell-link": "CFCellLink",
       "cf-code-editor": "CFCodeEditor",
       "cf-profile-badge": "CFProfileBadge",
       "cf-screen": "CFScreen",

@@ -408,6 +408,7 @@ pub(crate) struct Facts<'a> {
     pub expressions: Map<(String, u32, u32), Ty>,
     pub bindings: Map<Key, Ty>,
     pub calls: Map<(String, u32, u32), CheckedCall<'a>>,
+    pub utc: Map<(String, u32, u32), &'a Expression<'a>>,
     pub regions: Map<(String, u32), usize>,
     pub applications: Map<(String, u32), Key>,
     pub instance_args: Map<(String, u32), Ty>,

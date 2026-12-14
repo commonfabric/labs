@@ -45,6 +45,7 @@ pub(super) struct Frame {
     pub returns: Option<TypeId>,
     pub inline_callback: bool,
     pub assigned: Set<LocalId>,
+    pub ready: Set<InputId>,
 }
 
 impl Frame {
@@ -62,6 +63,7 @@ impl Frame {
             pure,
             returns: None,
             inline_callback: false,
+            ready: Set::new(),
             assigned: Set::new(),
             env: Map::new(),
             slots: Map::new(),
@@ -416,6 +418,9 @@ impl<'a> Lower<'a, '_> {
             .ok_or_else(|| f.fail("unknown state field"))?;
         let rel = &self.plan.relations[&slot.relation];
         let Some(field) = slot.field else {
+            if self.plan.inputs[&slot.input].wish.is_some() && !f.ready.contains(&slot.input) {
+                return Err(f.fail("handle refusal before reading a wished collection"));
+            }
             let trace: Trace = [self.influence(
                 f,
                 name,
@@ -787,8 +792,9 @@ impl<'a> Lower<'a, '_> {
             Expression::UnaryExpression(u) => {
                 let v = self.expr(f, &u.argument)?;
                 let operation = match u.operator.as_str() {
-                    "!" if self.plan.types[v.ty.0 as usize] == TypeDef::Bool => {
-                        Operation::Not { value: v.id }
+                    "!" => {
+                        let test = self.truthy(f, v)?;
+                        return Ok(f.push(test.ty, Operation::Not { value: test.id }, test.trace));
                     }
                     "-" if self.plan.types[v.ty.0 as usize] == TypeDef::Number => {
                         Operation::NumberNegate { value: v.id }
@@ -853,6 +859,15 @@ impl<'a> Lower<'a, '_> {
             }
             Expression::StaticMemberExpression(m) if m.property.name == "length" => {
                 let v = self.expr(f, &m.object)?;
+                let v = self.present(f, v)?;
+                if self.plan.types[v.ty.0 as usize] == TypeDef::Bytes {
+                    return Err(self.graph.error(
+                        &f.file,
+                        s,
+                        "PLAN-61",
+                        "the execution profile has no byte length operation",
+                    ));
+                }
                 if matches!(self.plan.types[v.ty.0 as usize], TypeDef::Record { .. })
                     && let Ty::Tuple(items) = self
                         .graph
@@ -918,6 +933,7 @@ impl<'a> Lower<'a, '_> {
                         "repeat" => (Op::StringRepeat, TypeDef::String),
                         "padStart" => (Op::StringPadStart, TypeDef::String),
                         "padEnd" => (Op::StringPadEnd, TypeDef::String),
+                        "indexOf" => (Op::StringIndexOf, TypeDef::Number),
                         "lastIndexOf" => (Op::StringLastIndexOf, TypeDef::Number),
                         "replace" => (Op::StringReplace, TypeDef::String),
                         "trim" => (Op::StringTrim, TypeDef::String),
@@ -939,7 +955,8 @@ impl<'a> Lower<'a, '_> {
                         }
                     };
                     let replace = method == "replace";
-                    let mut args = vec![self.expr(f, m.object())?];
+                    let receiver = self.expr(f, m.object())?;
+                    let mut args = vec![self.present(f, receiver)?];
                     if replace
                         && let [search, repl] = c.arguments.as_slice()
                         && let Some(search) = search.as_expression()
@@ -993,7 +1010,7 @@ impl<'a> Lower<'a, '_> {
             }
             Expression::ConditionalExpression(c) => {
                 let condition = self.expr(f, &c.test)?;
-                self.choose(f, condition, [&c.consequent, &c.alternate], s)
+                self.choose(f, &c.test, condition, [&c.consequent, &c.alternate], s)
             }
             Expression::LogicalExpression(l) => {
                 if l.operator.as_str() == "&&" && self.undefined(f, &l.left) {
@@ -1007,7 +1024,7 @@ impl<'a> Lower<'a, '_> {
                     return self.expr(f, &l.right);
                 }
                 let left = self.expr(f, &l.left)?;
-                self.logical(f, left, l.operator.as_str(), &l.right, s)
+                self.logical(f, left, l)
             }
             Expression::StaticMemberExpression(m) => {
                 let v = self.expr(f, &m.object)?;
@@ -1049,6 +1066,7 @@ impl<'a> Lower<'a, '_> {
             pure: f.pure,
             returns: f.returns,
             inline_callback: f.inline_callback,
+            ready: f.ready.clone(),
             assigned: Set::new(),
         };
         inner
@@ -1076,6 +1094,7 @@ impl<'a> Lower<'a, '_> {
     fn choose(
         &mut self,
         f: &mut Frame,
+        test: &'a Expression<'a>,
         condition: Value,
         branches: [&'a Expression<'a>; 2],
         span: Span,
@@ -1085,6 +1104,7 @@ impl<'a> Lower<'a, '_> {
         let mut branch_value = |index, branch: &'a Expression<'a>| -> Result<_> {
             let mut inner = self.branch_frame(f, index)?;
             inner.branch.extend(condition.trace.iter().cloned());
+            self.narrow_wish(&mut inner, test, index == 0)?;
             let value = if self.undefined(f, branch) {
                 let ty = self.scalar(&self.graph.checked(&f.file, span)?.clone())?;
                 inner.push(ty, Operation::OptionalNone, Trace::new())
@@ -1536,7 +1556,7 @@ impl<'a> Lower<'a, '_> {
             return Err(f.fail("helper argument count"));
         }
         for (p, b) in body.params.items.iter().zip(values) {
-            if p.initializer.is_some() || p.optional {
+            if p.initializer.is_some() {
                 return Err(f.fail("use fixed helper parameters"));
             }
             let b = if let Binding::Local(v) = b {
@@ -1731,6 +1751,7 @@ impl<'a> Lower<'a, '_> {
             }
             Statement::IfStatement(i) => {
                 let cond = self.expr(f, &i.test)?;
+                let cond = self.truthy(f, cond)?;
                 f.branch.extend(cond.trace);
                 let mut arms = vec![];
                 let mut after = f.branch.clone();
@@ -1739,6 +1760,7 @@ impl<'a> Lower<'a, '_> {
                     .enumerate()
                 {
                     let mut inner = self.branch_frame(f, index as u32)?;
+                    self.narrow_wish(&mut inner, &i.test, index == 0)?;
                     if let Some(st) = st {
                         self.statement(&mut inner, st)?
                     }

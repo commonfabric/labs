@@ -3332,3 +3332,94 @@ export const Note=pattern((s:PatternState<State>)=>({[UI]:<cf-code-editor $value
     assert!(app.invoke("stamp", app.record(vec![]), public).is_err());
     assert_eq!(app.world.text[&body].version(), 2);
 }
+
+#[test]
+fn system_utc_iso_and_string_helpers_execute_in_the_bootstrap_profile() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,type PatternState} from "@commonfabric/pattern-language";
+        function short(did:string|undefined):string {
+            if (!did) return "";
+            return did.replace("did:", "");
+        }
+        export const Dates=pattern((s:PatternState<{ms:number; iso:string; did?:string}>)=>({
+            formatted:new Date(s.ms).toISOString(),parsed:Date.parse(s.iso),
+            label:short(s.did),colon:s.iso.indexOf(":", 2)
+        }));
+    "#,
+    );
+    for (ms, iso) in [
+        (0., "1970-01-01T00:00:00.000Z"),
+        (-1., "1969-12-31T23:59:59.999Z"),
+        (951782400123., "2000-02-29T00:00:00.123Z"),
+        (-62167219200000., "0000-01-01T00:00:00.000Z"),
+        (-8640000000000000., "-271821-04-20T00:00:00.000Z"),
+        (8640000000000000., "+275760-09-13T00:00:00.000Z"),
+    ] {
+        app.set_input("ms", number(ms));
+        app.set_input("iso", text(iso));
+        assert_eq!(app.output("formatted"), text(iso));
+        assert_eq!(app.output("parsed"), number(ms));
+    }
+    app.set_input("iso", text("1970-01-01T01:00:00+01:00"));
+    assert_eq!(app.output("parsed"), number(0.));
+    for invalid in ["1900-02-29T00:00:00Z", "1970-01-01T00:00:00", "not a date"] {
+        app.set_input("iso", text(invalid));
+        assert_eq!(app.output("parsed"), number(f64::NAN));
+    }
+    app.set_input("iso", text("😀:end"));
+    assert_eq!(app.output("colon"), number(2.));
+    assert_eq!(app.output("label"), text(""));
+    app.set_input("did", text("did:abc"));
+    assert_eq!(app.output("label"), text("abc"));
+}
+
+#[test]
+fn system_wish_distinguishes_refusal_from_other_unavailable_states() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,isReady,isRefused,isUnavailable,type PatternState,type Wish} from "@commonfabric/pattern-language";
+        type State = {offer:Wish<string,"space","label">};
+        export const Offers=pattern((s:PatternState<State>)=>({
+            ready:isReady(s.offer),refused:isRefused(s.offer),missing:isUnavailable(s.offer)
+        }));
+    "#,
+    );
+    app.set_input("offer", text(""));
+    assert_eq!(app.output("ready"), Value::Bool(true));
+    assert_eq!(app.output("missing"), Value::Bool(false));
+    for reason in [
+        UnavailableReason::Refused,
+        UnavailableReason::Pending,
+        UnavailableReason::Syncing,
+        UnavailableReason::Obsolete,
+        UnavailableReason::Error,
+    ] {
+        app.world
+            .reasons
+            .insert(ParameterId(0), app.value(Value::Reason(reason)));
+        assert_eq!(app.output("ready"), Value::Bool(false));
+        assert_eq!(app.output("missing"), Value::Bool(true));
+        assert_eq!(
+            app.output("refused"),
+            Value::Bool(reason == UnavailableReason::Refused)
+        );
+    }
+}
+
+#[test]
+fn system_byte_events_round_trip_without_text_conversion() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,handler,type PatternState} from "@commonfabric/pattern-language";
+        interface Input { picture?:Uint8Array }
+        const set=handler<{detail:{bytes:Uint8Array}},Input>((event,s)=>{s.picture=event.detail.bytes});
+        export const Pictures=pattern((s:PatternState<Input>)=>({set:set(s),picture:s.picture}));
+    "#,
+    );
+    for bytes in [vec![0, 255, 128], vec![]] {
+        let value = Value::Bytes(Bytes(bytes));
+        app.send("set", vec![app.record(vec![value.clone()])]);
+        assert_eq!(unwrap_present(app.output("picture")), value);
+    }
+}

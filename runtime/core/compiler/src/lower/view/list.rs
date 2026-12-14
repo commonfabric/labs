@@ -9,6 +9,9 @@ struct Pipeline {
     parameters: Vec<Parameter>,
     scans: Map<(RelationId, TypeId), QueryEdge>,
     trace: Trace,
+    ready: Set<InputId>,
+    wish: Option<String>,
+    guards: Vec<GuardedInput>,
 }
 
 pub(super) struct VectorOutput {
@@ -479,6 +482,7 @@ impl<'a> Lower<'a, '_> {
         file: &str,
         input: InputId,
         interface: InterfaceId,
+        project: bool,
     ) -> Result<QueryEdge> {
         let instance = self.ty(TypeDef::Reference {
             kind: RefKind::Instance { interface },
@@ -492,7 +496,7 @@ impl<'a> Lower<'a, '_> {
             },
         );
         let outputs = self.plan.interface.requires[&interface].outputs.clone();
-        if outputs.is_empty() {
+        if !project || outputs.is_empty() {
             return Ok(from);
         }
         pipe.inputs.insert(ViewInput::Members {
@@ -582,6 +586,96 @@ impl<'a> Lower<'a, '_> {
         ))
     }
 
+    /// Evaluates a member snapshot inside the branch that consumes it. Its
+    /// rows carry the original handle alongside the projected output fields.
+    pub(in crate::lower) fn member_query(
+        &mut self,
+        file: &str,
+        query: QueryId,
+        input: InputId,
+        interface: InterfaceId,
+        project: bool,
+    ) -> Result<TypeId> {
+        if let Some(def) = self.plan.queries.get(&query) {
+            return Ok(def.output.row_type);
+        }
+        let mut pipe = Pipeline::default();
+        let mut output = self.members(&mut pipe, file, input, interface, project)?;
+        let element = output.row_type;
+        let def = &self.plan.inputs[&input];
+        if def.wish.is_some() {
+            let ty = def.ty;
+            let id = ParameterId(0);
+            pipe.parameters.push(Parameter {
+                id,
+                source: ParameterSource::Input { input },
+                ty,
+            });
+            let mut f = self.frame(file, true);
+            let wrapper = f.param(self.ty(TypeDef::Available { value: ty }));
+            let row = f.param(element);
+            self.require_ready(&mut f, wrapper.id)?;
+            f.block.exit = Exit::Return {
+                value: Some(row.id),
+            };
+            let function = self.finish(f, element, false)?;
+            pipe.guards.push(GuardedInput {
+                parameter: id,
+                path: vec![],
+                consumer: function,
+            });
+            output = pipe.add(
+                element,
+                Operator::Project {
+                    from: output,
+                    sources: vec![],
+                    arguments: vec![QueryArgument::GuardedParameter {
+                        id,
+                        path: vec![],
+                        available: true,
+                    }],
+                    function,
+                    filter: false,
+                    first: false,
+                },
+            );
+        }
+        self.pipeline_labels(query, &mut pipe);
+        self.plan.queries.insert(
+            query,
+            QueryDef {
+                parameters: pipe.parameters,
+                nodes: pipe.nodes,
+                output,
+                viewer_dependent: false,
+                inputs: pipe.inputs,
+                identity: if project {
+                    ElementIdentity::Untraced
+                } else {
+                    ElementIdentity::Input { from: NodeId(0) }
+                },
+                row_set_mode: RowSetMode::Strict,
+                evaluation: Evaluation::Recompute,
+                guards: pipe.guards,
+            },
+        );
+        Ok(element)
+    }
+
+    /// Propagates a changed binding instead of returning a stale list row.
+    fn require_ready(&mut self, f: &mut Frame, wrapper: ValueId) -> Result<()> {
+        let missing = self.wish_guard(f, wrapper, "isUnavailable")?;
+        let mut unavailable = self.branch_frame(f, 0)?;
+        unavailable.block.exit = Exit::InvalidValue;
+        let available = self.branch_frame(f, 1)?;
+        f.effect(Operation::If {
+            condition: missing.id,
+            yes: Box::new(unavailable.into_arm()),
+            no: Box::new(available.into_arm()),
+        });
+        Ok(())
+    }
+
     fn list_source(
         &mut self,
         pipe: &mut Pipeline,
@@ -599,7 +693,10 @@ impl<'a> Lower<'a, '_> {
         if let Some(Binding::Field(name)) = self.binding(base, e) {
             let slot = &self.state[&name];
             if self.plan.inputs[&slot.input].wish.is_some() {
-                return Err(base.fail("Handle refusal before reading a wished collection"));
+                if !pipe.ready.contains(&slot.input) {
+                    return Err(base.fail("handle refusal before reading a wished collection"));
+                }
+                pipe.wish = Some(name.clone());
             }
             if let TypeDef::Reference {
                 kind: RefKind::Members { interface },
@@ -608,7 +705,7 @@ impl<'a> Lower<'a, '_> {
                 let def = &self.plan.relations[&slot.relation].fields[&slot.field.unwrap()];
                 pipe.trace
                     .insert(self.influence(base, &name, e.span(), def.floor, true));
-                return self.members(pipe, &file, slot.input, interface);
+                return self.members(pipe, &file, slot.input, interface, true);
             }
             let TypeDef::Array { element } = self.plan.types[base.slots[&name].ty.0 as usize]
             else {
@@ -622,6 +719,17 @@ impl<'a> Lower<'a, '_> {
                 rel.policies.existence,
                 rel.policies.write_ceiling != rel.policies.declared_floor,
             ));
+            if pipe.wish.is_some() {
+                let input = slot.input;
+                pipe.inputs.insert(ViewInput::Binding { input });
+                return Ok(pipe.add(
+                    element,
+                    Operator::Input {
+                        input,
+                        arguments: Map::new(),
+                    },
+                ));
+            }
             return Ok(pipe.scan(slot.relation, element));
         }
         if let Expression::Identifier(id) = e.get_inner_expression()
@@ -770,6 +878,17 @@ impl<'a> Lower<'a, '_> {
                 "a keyed JSX list has no index. Use a row field for display order or compute positions outside JSX",
             ));
         }
+        // The list is an independent query. Recheck the parent's guard before
+        // projecting a row in case the binding has become unavailable.
+        let guard = if item.is_some()
+            && let Some(name) = &pipe.wish
+        {
+            let wrapper = f.slots[&format!("?{name}")].id;
+            self.require_ready(&mut f, wrapper)?;
+            Some(wrapper)
+        } else {
+            None
+        };
         let value = if let Some((view, template)) = item {
             let body = self.graph.callback(&f.file, c)?;
             let [param] = body.params.items.as_slice() else {
@@ -809,6 +928,20 @@ impl<'a> Lower<'a, '_> {
         let mut arguments = vec![];
         for param in &params {
             if !live.contains_key(&ValueId(param.id.0)) {
+                continue;
+            }
+            if guard == Some(ValueId(param.id.0)) {
+                pipe.parameter(param);
+                pipe.guards.push(GuardedInput {
+                    parameter: param.id,
+                    path: vec![],
+                    consumer: f.id,
+                });
+                arguments.push(QueryArgument::GuardedParameter {
+                    id: param.id,
+                    path: vec![],
+                    available: true,
+                });
                 continue;
             }
             match param.source {
@@ -933,7 +1066,10 @@ impl<'a> Lower<'a, '_> {
             }
             return Ok(TemplateNode::Fragment { children });
         }
-        let mut pipe = Pipeline::default();
+        let mut pipe = Pipeline {
+            ready: f.ready.clone(),
+            ..Default::default()
+        };
         let from = self.list_source(&mut pipe, source, 0)?;
         let output = self.project(&mut pipe, from, c, Some((view, template)))?;
         let query = QueryId(view.0);
@@ -975,7 +1111,7 @@ impl<'a> Lower<'a, '_> {
                 identity: key.clone(),
                 row_set_mode: RowSetMode::Strict,
                 evaluation: Evaluation::Recompute,
-                guards: vec![],
+                guards: pipe.guards,
             },
         );
         Ok(TemplateNode::List {

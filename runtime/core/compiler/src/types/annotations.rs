@@ -485,7 +485,7 @@ impl<'a> Checker<'a, '_> {
     }
     fn intrinsic(&mut self, n: &str, args: &[Ty], s: Span) -> Result<Ty> {
         Ok(match (n, args) {
-            ("Uint8Array", []) => T::Bytes,
+            ("Uint8Array" | "Bytes", []) => T::Bytes,
             ("Array", [t]) => t.clone().array(),
             ("Map", [k, v]) => T::Map(k.clone().into(), v.clone().into()),
             ("Set", [t]) => T::Set(t.clone().into()),

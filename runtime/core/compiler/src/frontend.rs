@@ -726,6 +726,9 @@ pub(crate) fn analyze(
     analyze_with(request, budget, stage, None)
 }
 
+// A colon excludes this compiler module from all source bundle paths.
+pub(crate) const UTC: &str = "compiler:utc.ts";
+
 pub(crate) fn analyze_with(
     request: &CompileRequest,
     budget: &mut Budget,
@@ -803,8 +806,35 @@ pub(crate) fn analyze_with(
     }
     let mut executable = None;
     if stage != crate::Stage::Bind {
-        let facts = crate::types::check(&sources, &linked, &mut analysis, budget)?;
+        let mut facts = crate::types::check(&sources, &linked, &mut analysis, budget)?;
         if stage == crate::Stage::Emit {
+            // Link the pure helpers after bundle resolution so they cannot
+            // change source identity or participate in authored imports.
+            if !facts.utc.is_empty() {
+                let text = include_str!("utc.ts");
+                let (module, mut source) = parse(UTC, text, budget, &arena)?;
+                let mut linker = Linker {
+                    file: UTC,
+                    text,
+                    paths: BTreeMap::new(),
+                    linked: &linked,
+                    locals: BTreeMap::new(),
+                };
+                let (exports, info) = linker.link(module, budget)?;
+                source.origins = linker.locals;
+                linked.insert(UTC.into(), exports);
+                let helpers = BTreeMap::from([(UTC, source)]);
+                let checked = crate::types::check(
+                    &helpers,
+                    &linked,
+                    &mut BTreeMap::from([(UTC.into(), info)]),
+                    budget,
+                )?;
+                facts.calls.extend(checked.calls);
+                facts.expressions.extend(checked.expressions);
+                facts.bindings.extend(checked.bindings);
+                sources.extend(helpers);
+            }
             let graph = crate::resolve::Graph {
                 request,
                 sources: &sources,

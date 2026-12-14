@@ -166,6 +166,30 @@ pub(super) fn inventory(
         let scope = scope(f).map_err(|e| format!("{e} on {name}"))?;
         declare_policies(&path, f, d).map_err(|e| e.message)?;
         d.exports.push(format!("input:{path}"));
+        // A wished record with verbs describes the provider's interface.
+        // Store its handle and keep the verbs in the contract.
+        let mut contract;
+        let payload = match &f.ty {
+            Ty::Optional(t) => t.as_ref(),
+            t => t,
+        };
+        let f = if wish(f).is_some()
+            && matches!(payload, Ty::Row(..) | Ty::Record(_))
+            && payload
+                .fields()
+                .is_some_and(|fields| fields.values().any(|field| matches!(field.ty, Ty::Verb(_))))
+        {
+            contract = f.clone();
+            let instance = Ty::Instance(payload.clone().into());
+            contract.ty = if matches!(f.ty, Ty::Optional(_)) {
+                Ty::Optional(instance.into())
+            } else {
+                instance
+            };
+            &contract
+        } else {
+            f
+        };
         interface::declare(&f.ty, d).map_err(|e| e.message)?;
         if let Ty::Instance(t) = &f.ty {
             for (field, def) in t.fields().into_iter().flatten() {
@@ -803,6 +827,7 @@ impl Lower<'_, '_> {
             Ty::Number | Ty::Numeric(_) => TypeDef::Number,
             Ty::Bool | Ty::Boolean(_) => TypeDef::Bool,
             Ty::Text | Ty::String | Ty::Literal(_) => TypeDef::String,
+            Ty::Bytes => TypeDef::Bytes,
             Ty::Int => TypeDef::Int,
             Ty::Principal => TypeDef::Principal,
             _ => {
