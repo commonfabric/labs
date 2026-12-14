@@ -26,9 +26,9 @@ only what its projector computes over the sealed box, one of the listed answers,
 and only to the seal, when everything confidential the projector read was
 written by the seal (`TransformedBy{builtin cfc-custody-seal}` as the rule's
 input witness). It shows the pattern side of the
-[custody seal](../../../docs/specs/cfc-custody-seal.md): seats named by attested
-cells, the policy read from a declaring cell's label, the box link the seal
-writes into the room, and the answer the seal publishes once per instance
+[custody seal](../../../docs/history/specs/cfc-custody-seal.md): seats named by
+attested cells, the policy read from a declaring cell's label, the box link the
+seal writes into the room, and the answer the seal publishes once per instance
 through `cf-custody-answer`, which the room renders instead of its reactive
 projection. The seal publishes only once every seat has sealed, when every rule
 of the room's policy requires the seal's witness and releases only to the seal,
@@ -60,8 +60,8 @@ stamp as the object does. `submit` is attributed only when its transaction reads
 something labeled: storing a pushed brief reads the document holding the list,
 which here holds the committed input's default. Without that default its first
 write carries no stamp, and the second level releases nothing.
-`docs/specs/cfc-transformed-by-input-witnesses.md` says what the witness covers
-and what it does not.
+`docs/history/specs/cfc-transformed-by-input-witnesses.md` says what the witness
+covers and what it does not.
 
 The compiler binds `PolicyOf` to the defining module export and a canonical
 manifest digest. At label creation the runtime binds the concrete owning space

@@ -121,7 +121,7 @@ every written path of every written document. A link names another document
 without carrying it, so a value that _references_ content of a different label
 keeps the reference's label on the pointer and the content's label on the
 target. Finer attribution inside one document is the unscheduled
-[value-level provenance](../../specs/cfc-value-level-provenance.md); attribution
+[value-level provenance](../specs/cfc-value-level-provenance.md); attribution
 by decomposing into documents is available today.
 
 **`PerUser<>` keys instances, never authority.** A user-scoped cell is one node
@@ -130,13 +130,13 @@ with one value instance per principal
 demanding identity, never the service identity; a run with no acting user that
 touches user-scoped data is a runtime error, not a fallback. There is no "list
 all users" primitive
-([`shared-profile-rosters.md`](../../specs/shared-profile-rosters.md)); a group
+([`shared-profile-rosters.md`](../specs/shared-profile-rosters.md)); a group
 is expressed as a confidentiality clause `{anyOf:[User(A),User(B),User(C)]}`,
 and a ceiling clause of that form admits only data every listed reader may see
 (`atomsOutsideCeiling`, the quantifier note).
 
 **Two designs already carry the queue's state machine and outcome shape.**
-[Hosted pattern authoring](../../specs/hosted-pattern-authoring.md) defines a
+[Hosted pattern authoring](../specs/hosted-pattern-authoring.md) defines a
 principal-scoped session with
 `queued → working → verifying → publishing →
 succeeded | failed | cancelled`, an
@@ -221,7 +221,7 @@ cost reads it like any other cell.
 
 Registration follows `generateObject`: a `raw()` module with no effect bit,
 scheduled as a computation, effectful through the outbox. It takes a row in
-[`builtins.md`](../../specs/server-side-execution/builtins.md) §2 — server-only,
+[`builtins.md`](../specs/server-side-execution/v2/builtins.md) §2 — server-only,
 never speculated, memo key from the resolved request — and a row in the
 replayability table beside its siblings.
 
@@ -436,7 +436,7 @@ consequence rather than a rule.
 Set aside for a shared runner later: a service identity with a delegated read
 binding naming the requester as acting principal, the way the serving runtime's
 loopback sessions carry `actingAs: "space-owner"`
-([`protocol.md`](../../specs/server-side-execution/protocol.md) §7). It is the
+([`protocol.md`](../specs/server-side-execution/v2/protocol.md) §7). It is the
 shape the server-execution spec prefers and it needs the per-document grant
 story that `protocol.md` lists as owed (OW13). Ruled out outright: the service
 identity alone, which resolves `user:<serviceDID>` and reads empty instances.
@@ -724,7 +724,7 @@ effect that runs twice finds the first run's record and makes no second one.
 terminal fields are written by the runner in the same session that wrote the
 result, and carry that write's label. Counts and durations are low-risk on their
 own, but a record says which run touched what, and
-[label-metadata confidentiality](../../specs/cfc-label-metadata-confidentiality.md)
+[label-metadata confidentiality](../specs/cfc-label-metadata-confidentiality.md)
 is the review that would say whether they may be labeled lower than the result.
 Until it does, they fail closed to the result's label.
 
@@ -989,7 +989,7 @@ visible. Sub-user (per-session) queues.
 
 ## Documents this changes when it lands
 
-- [`../specs/server-side-execution/builtins.md`](../../specs/server-side-execution/builtins.md)
+- [`../specs/server-side-execution/builtins.md`](../specs/server-side-execution/v2/builtins.md)
   §2 — the `agent` row.
 - `packages/runner/src/cfc/sink-inventory.ts` and `runtime-presets.ts` — the
   sink, its class, and its governance row; the CFC audit goldens that list
@@ -1005,7 +1005,7 @@ visible. Sub-user (per-session) queues.
   — if the builtin or the runner ships behind a flag.
 - [`../common/README.md`](../../common/README.md) — a pattern-author page for
   `agent(...)` once phase 3 lands.
-- [`../specs/hosted-pattern-authoring.md`](../../specs/hosted-pattern-authoring.md)
+- [`../specs/hosted-pattern-authoring.md`](../specs/hosted-pattern-authoring.md)
   and [`hosted-pattern-authoring.md`](../../plans/hosted-pattern-authoring.md) —
   archived or rewritten as an agent-request profile when D13 is ruled.
 - This document is archived to `docs/history/plans/` when phase 6 lands; phase 7

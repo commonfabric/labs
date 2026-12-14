@@ -2,7 +2,7 @@
 
 Practical gotchas encountered when building patterns with the scoped cell
 instances feature (`PerSpace`, `PerUser`, `PerSession`, `PerAny`). See
-`docs/specs/scoped-cell-instances.md` for the underlying model.
+`docs/history/specs/scoped-cell-instances.md` for the underlying model.
 
 ## 1. `.length` on a top-level scoped array doesn't lift reactively
 
@@ -157,7 +157,7 @@ user's profile (or similar per-user record) should appear, while the owning
 user sees their own data fine.
 
 A user/session-scoped cell instance is isolated **by reader**
-(`docs/specs/scoped-cell-instances.md`): the same link resolves to each
+(`docs/history/specs/scoped-cell-instances.md`): the same link resolves to each
 reader's own instance. So registering a `Writable.perUser.of(...)` cell in a
 shared (`PerSpace`) list hands every other participant a link to *their own*
 empty instance — the data can never propagate.
@@ -267,7 +267,7 @@ handle. `runtime/runner/test/pattern-scope.test.ts` pins these behaviors.
 
 ## See Also
 
-- `docs/specs/scoped-cell-instances.md` — the underlying scope model
+- `docs/history/specs/scoped-cell-instances.md` — the underlying scope model
 - `patterns/examples/scoped-group-chat/` — canonical scope-aware pattern
 - `patterns/showcase/scrabble/main.tsx` — name-as-identity idiom
 - `patterns/apps/cozy-poll/` — applies all of the above

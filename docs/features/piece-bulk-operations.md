@@ -256,9 +256,8 @@ origin is recorded on the piece, and explicit history actions act on it, one
 clearing it and another repointing the piece to what the recorded origin now
 ships. Following an origin as one mechanism, triggered by a user opening the
 piece, is specified and not built.
-[`piece-source-lifecycle.md`](../specs/piece-source-lifecycle.md) is where
-that status is recorded — its logical-state table gives a repository status
-per state — so a reader checks it there rather than inferring it here. A
+The [archived lifecycle design](../history/specs/piece-source-lifecycle.md)
+records the logical states behind these operations. A
 retarget detaches the recorded origin whichever lane would have moved the
 piece next, which is why every row records it.
 
@@ -583,7 +582,7 @@ Under [`runtime/cli/`](../../runtime/cli/):
 - [`docs/plans/piece-bulk-operations.md`](../plans/piece-bulk-operations.md) —
   the design and build sequence, including the stage that is still gated on
   measurement
-- [`docs/specs/piece-source-lifecycle.md`](../specs/piece-source-lifecycle.md)
+- [`docs/history/specs/piece-source-lifecycle.md`](../history/specs/piece-source-lifecycle.md)
   — the append-only revision log a piece keeps, the restore built on it, and
   the origin-following lane it specifies: one piece moving at its user's next
   open, on an origin a retarget detaches. That lane is specified there and

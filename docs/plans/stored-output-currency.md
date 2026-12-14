@@ -882,9 +882,9 @@ home space is one, beside the paths beneath `value`. A deep read of the
 root covers the whole document, and its row holds no paths.
 
 The match of a shallow read sees a root field added only where the write
-says it adds one (`docs/specs/memory-v2/08-conflict-granularity.md` §2). A
+says it adds one (`docs/history/specs/memory-v2/08-conflict-granularity.md` §2). A
 writer whose base still holds a field since removed writes it back as a
-replacement (INV-2 in `docs/specs/memory-v2/09-invariants.md`, Topic 544),
+replacement (INV-2 in `docs/history/specs/memory-v2/09-invariants.md`, Topic 544),
 and an addition beneath a field the document does not hold creates the
 field on its way; neither says so. So a revision that wrote beneath a root
 field the instance did not hold before the revisions is ahead of a shallow
@@ -929,7 +929,7 @@ advances, and stores nothing new for it:
 - a `patch` revision touched the paths its operations name, as
   `touchedPointerPaths()` reads them, with the parent of a path whose key
   the operation adds or removes for a shallow read
-  (`docs/specs/memory-v2/08-conflict-granularity.md`);
+  (`docs/history/specs/memory-v2/08-conflict-granularity.md`);
 - a `set` and a `delete` touched every path;
 - the first revision of an instance touched every path, so a row that read
   an instance the store did not hold is behind whatever creates it;
@@ -996,7 +996,7 @@ A revision above a row's sequence number is ahead of the row where it
 touched every path, where the row holds no paths, or where a path it
 touched matches a path of the row. The match is the one that decides
 whether a commit's read conflicts with a stored patch
-(`docs/specs/memory-v2/08-conflict-granularity.md`), from the same code:
+(`docs/history/specs/memory-v2/08-conflict-granularity.md`), from the same code:
 
 - a deep path matches a touched path that is the same path, a path above
   it, or a path beneath it, and no sibling;
@@ -1361,7 +1361,7 @@ each row.
   paths read and written beside ids and sequence numbers, which are
   addresses and no payload, and its account of the reader is the rule
   under "When a revision is ahead of a row"; §7 holds the counters.
-  `docs/specs/memory-v2/08-conflict-granularity.md` names the index as a
+  `docs/history/specs/memory-v2/08-conflict-granularity.md` names the index as a
   further user of its match, and 9c adds the guard for arrays there.
   `piece-source-lifecycle.md` says of the reconciliation record that a
   write to it marks no stored output. `runtime/runner/src/cfc/` does not

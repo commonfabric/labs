@@ -6,8 +6,8 @@ The code is implemented in this repository. What remains is the deployment
 sequence under "What remains" and two changes in other repositories. When those
 are done, this plan is archived.
 
-The [random space identities specification](../specs/random-space-identities.md)
-is the normative target. The [Common Fabric URL](../specs/fabric-urls.md) and
+The [random space identities specification](../history/specs/random-space-identities.md)
+records the design at cutover. See [Spaces and membership](../specs/compiled-row-runtime/21-spaces-and-membership.md) for the runtime contract. The [Common Fabric URL](../history/specs/fabric-urls.md) and
 [space name registry](space-name-registry.md) designs are separate concepts for
 which no deployment is planned. This plan contains no partial implementation of
 either.
@@ -122,7 +122,7 @@ describes.
 
 ### Deleting a space
 
-[Deleting a space](../specs/random-space-identities.md#deleting-a-space) lands
+[Deleting a space](../history/specs/random-space-identities.md#deleting-a-space) lands
 in this order, each step a change of its own:
 
 1. **Every client fails safely on a deletion before any server sends it.** The
@@ -147,7 +147,7 @@ in this order, each step a change of its own:
 4. **The spaces to be deleted are checked.** Before the server work starts,
    read-only, against copies: the access lists of the spaces meant to be
    deleted first, the old chat rooms among them, with `cf inspect`, so the
-   [recipe for a space not yet down to one member](../specs/random-space-identities.md#deleting-a-space)
+   [recipe for a space not yet down to one member](../history/specs/random-space-identities.md#deleting-a-space)
    covers each list as it stands, including a store with no access-control
    document.
 5. **The server refuses a deleted space.** Every Home space has an

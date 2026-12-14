@@ -267,7 +267,7 @@ read — so two reads of one document can disagree. The invalidation key would
 have to be the (document, read shape) pair, which the transaction does not
 compute at journal time. That is a CFC design decision rather than a
 performance edit, and it wants the owner of
-`docs/specs/cfc-commit-preparation.md` rather than a measurement.
+`docs/history/specs/cfc-commit-preparation.md` rather than a measurement.
 
 ## Stage 4 — Two write refusals that stop a host driving the pattern
 

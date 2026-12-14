@@ -212,7 +212,7 @@ derives its labels from row data is the case to check before relying on one: it
 is admitted where the contributing rows have a reader in common, and refused
 where they do not, because no principal is then guaranteed to read everything
 the aggregate summed. The rule is in
-[06](../../specs/sqlite-builtin/06-cfc.md#read--re-derive-per-row-attach-ceiling-dbquery).
+[06](../../history/specs/sqlite-builtin/06-cfc.md#read--re-derive-per-row-attach-ceiling-dbquery).
 
 ```tsx
 // Shown at module scope.
@@ -431,12 +431,12 @@ another, built this way.
 
 ## The rest of the API
 
-[`docs/specs/sqlite-builtin/`](../../specs/sqlite-builtin/README.md) is the full
-specification: the handle type and the method surface in
-[01](../../specs/sqlite-builtin/01-api.md), links in columns in
-[02](../../specs/sqlite-builtin/02-cf-link-encoding.md), where a database comes
-from in [03](../../specs/sqlite-builtin/03-database-sources.md), the statement
+The [archived SQLite design](../../history/specs/sqlite-builtin/README.md)
+covers the handle type and the method surface in
+[01](../../history/specs/sqlite-builtin/01-api.md), links in columns in
+[02](../../history/specs/sqlite-builtin/02-cf-link-encoding.md), where a database comes
+from in [03](../../history/specs/sqlite-builtin/03-database-sources.md), the statement
 guard and transactions in
-[04](../../specs/sqlite-builtin/04-server-execution-and-transactions.md),
-reactivity in [05](../../specs/sqlite-builtin/05-reactivity.md), and the label
-rules in [06](../../specs/sqlite-builtin/06-cfc.md).
+[04](../../history/specs/sqlite-builtin/04-server-execution-and-transactions.md),
+reactivity in [05](../../history/specs/sqlite-builtin/05-reactivity.md), and the label
+rules in [06](../../history/specs/sqlite-builtin/06-cfc.md).

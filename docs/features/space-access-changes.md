@@ -103,7 +103,7 @@ modified client can change the list only as its user could through any other
 tool. A serving runtime's wave commits reach the store without that check, so
 the serving loop refuses any run that writes an access list directly, in every
 mode
-([`serving-loop.md` §3d](../specs/server-side-execution/serving-loop.md#3d-transactions-the-action-tx-seals-into-the-wave)).
+([`serving-loop.md` §3d](../history/specs/server-side-execution/v2/serving-loop.md#3d-transactions-the-action-tx-seals-into-the-wave)).
 A served handler's call reaches the list only through the memory server, which
 admits the change by the same check with the event's actor as the principal;
 [Serving runtimes](#serving-runtimes) below has the path.
@@ -117,7 +117,7 @@ entry, and the change would remove or lower the only concrete `OWNER`.
 
 The memory server admits a change to an access list only as a commit's single
 operation, a whole-document `set` of the list (INV-12 in
-`docs/specs/memory-v2/09-invariants.md`). A handler also writes its own data,
+`docs/history/specs/memory-v2/09-invariants.md`). A handler also writes its own data,
 so the change cannot share its commit. On a client it goes in two, in order:
 
 1. The call checks what it can and stages the change on the handler's frame.
@@ -186,7 +186,7 @@ change goes through the memory server instead:
    loop's session as its envelope (`commitServedAclChange()`), and checked again
    there: on the host's own memory server, or, where the host has a route to
    each space's owner and the space is not the home, on that owner
-   ([owner routing](../specs/server-side-execution/serving-loop.md#2-the-lease-single-deriver-operationally)).
+   ([owner routing](../history/specs/server-side-execution/v2/serving-loop.md#2-the-lease-single-deriver-operationally)).
 
 So a member a served handler adds is in the list before anything the handler
 sent on reaches its target, which is what a target checking the sender's access
@@ -199,7 +199,7 @@ failure to reach the owner at all, until the owner answers. The one refusal that
 requeues nothing is of a change to the serving space's own list because that
 space is deleted: the wave aborts, and the tenure ends for good, as it does when
 the home commit is refused for the deletion
-([a deleted space](../specs/server-side-execution/serving-loop.md#a-deleted-space)).
+([a deleted space](../history/specs/server-side-execution/v2/serving-loop.md#a-deleted-space)).
 A change that landed stands whatever the wave does after it, as on a client: a
 replay of the event finds nothing left to change and sends nothing, which is
 also what a replay finds when the owner applied the change and its answer was

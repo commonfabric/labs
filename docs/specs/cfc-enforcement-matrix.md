@@ -346,14 +346,14 @@ The strict-only delta is:
   same rule over a document rather than over a path. A computed cell is the
   derived internal cell the runtime materializes to hold a derivation's
   result, under its own URI scheme (`computed:fid1:<hash>`; see
-  [`computed-cell-identity.md`](./computed-cell-identity.md)). A stream's
+  [`computed-cell-identity.md`](../history/specs/computed-cell-identity.md)). A stream's
   entries document holds that stream's durable event entries and the marks
   recording which of them have been handled, at an id derived from the
   stream's link so that the firing client, the serving space's drain and
   another space's outbox delivery all address the same document with no
   coordination (`STREAM_ENTRIES_DOC_PREFIX` and `streamEntriesDocId` in
   [`runtime/memory/v2.ts`](../../runtime/memory/v2.ts); the code and
-  [`events.md`](./server-side-execution/events.md) also call it the stream's
+  [`events.md`](../history/specs/server-side-execution/v2/events.md) also call it the stream's
   sidecar, which in this section is otherwise a background piece). A pattern
   names the data it declares policy on, and it names neither of these, so
   their ceiling is the empty one. Measuring a computed cell refuses every
@@ -386,7 +386,7 @@ The strict-only delta is:
   skips the ceiling, and the memory server owns the shape — an authored write
   reaches a document under that prefix only as a declared tail append, and
   only under `EXPERIMENTAL_SERVER_EXECUTION`
-  ([`events.md`](./server-side-execution/events.md) §1, §4). The admission
+  ([`events.md`](../history/specs/server-side-execution/v2/events.md) §1, §4). The admission
   path that processed a commit settles its class and a `ClientCommit` cannot
   express one, so pattern-authored traffic arrives `authored` whatever id it
   names.
@@ -399,7 +399,7 @@ The strict-only delta is:
   public infrastructure. A compilation-cache record holds one module for the
   compiler — the `cid:` document its bytes live in, the identities of its
   imports, and the predecessor identities its writer authority descends from
-  ([`module-loading.md`](./module-loading.md), and the write side in
+  ([`module-loading.md`](../history/specs/module-loading.md), and the write side in
   [`cell-cache.ts`](../../runtime/runner/src/compilation-cache/cell-cache.ts)).
   The cache addresses it by the cause `pattern:<identity>`, or
   `compileCache:<runtimeVersion>/<identity>` for the compiled set, whose
@@ -604,7 +604,7 @@ The strict-only delta is:
   leave the per-transaction join wherever the flow dial derives one, which is
   what lets a document whose fields carry different confidentiality be
   rewritten whole.
-  [`cfc-write-destination-reads.md`](./cfc-write-destination-reads.md)
+  [`cfc-write-destination-reads.md`](../history/specs/cfc-write-destination-reads.md)
   carries that class, the §8.11.3 objection to it, and the channel it leaves
   open.
 

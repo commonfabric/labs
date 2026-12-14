@@ -33,7 +33,7 @@ of two kinds of reason:
 
 The server marks the recoverable subset with `retriable: true` on the
 `AuthorizationError` response (see
-[`../specs/memory-v2/04-protocol.md`](../specs/memory-v2/04-protocol.md)); every
+[`../history/specs/memory-v2/04-protocol.md`](../history/specs/memory-v2/04-protocol.md)); every
 other authorization failure is permanent. The marker rides the wire so the
 client classifies without parsing error messages. A server that sends no marker
 is read as permanent — the safe default for an authorization decision.
@@ -244,7 +244,7 @@ Two properties follow from terminating rather than looping:
   such event itself, on a connection where both peers advertise
   `admissionNotice`. When an access-list change gives `READ` to a principal it
   refused a space on such a connection, it sends that connection
-  `session/admissible` ([`04-protocol.md`](../specs/memory-v2/04-protocol.md)
+  `session/admissible` ([`04-protocol.md`](../history/specs/memory-v2/04-protocol.md)
   §4.2.2), and the storage manager answers a notice naming its own principal
   with that retry, which the server may still refuse. The notice reaches a
   connection that is still open: a shared connection, or the connection of a

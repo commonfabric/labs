@@ -174,7 +174,7 @@ flags it adopts from the deployment it runs against.
   [`runtime/runner/src/schema-doc-config.ts`](../../runtime/runner/src/schema-doc-config.ts).
 - **Added by.** Robin McCollum (PR #5833).
 - **Purpose.** Phases 1 and 2 of
-  [content-addressed schemas](../specs/content-addressed-schemas.md), which
+  [content-addressed schemas](../history/specs/content-addressed-schemas.md), which
   deploy together: link writers replace inline schemas with
   `{ "$ref": "cid:<hash>" }` references to content-addressed schema
   documents, whose closure is installed into the destination space in the
@@ -267,7 +267,7 @@ flags it adopts from the deployment it runs against.
 - **Path to removal.** Let the default-on behavior soak; then delete the flag
   and make the projection unconditional in `handleJavaScriptHandlerResult`'s
   receipt-only branch, remove the env mapping and the explicit-off tests, and
-  update the receipt content note in `docs/specs/scheduler-v2/README.md` §7.6.
+  document the receipt contents in the runner package.
 
 ### `commitPreconditions`
 
@@ -286,7 +286,7 @@ flags it adopts from the deployment it runs against.
   it was speculated from; create-only preconditions to durable event result
   receipts so competing runners cannot overwrite an existing terminal receipt;
   and, since #4649, create-only consumption receipts for **single-use CFC
-  grants** (`docs/specs/cfc-persisted-declassification.md` §2.2).
+  grants** (`docs/history/specs/cfc-persisted-declassification.md` §2.2).
 - **Current default and planned end state.** On by default as part of
   scheduler-v2 speculation lineage and receipt enforcement. An explicit
   programmatic `false` remains a rollback override; under that override,
@@ -313,7 +313,7 @@ flags it adopts from the deployment it runs against.
 - **Toggle via.** `EXPERIMENTAL_COMPUTED_CELL_IDS` environment variable (through
   the canonical env registry) or `RuntimeOptions.experimental.computedCellIds`.
 - **Added by.** Robin McCollum, in #4659 (spec:
-  [`docs/specs/computed-cell-identity.md`](../specs/computed-cell-identity.md)).
+  [`docs/history/specs/computed-cell-identity.md`](../history/specs/computed-cell-identity.md)).
 - **Purpose.** Mints kind-schemed entity ids (`computed:fid1:<hash>`, the
   `computed:` URI scheme replacing `of:`) for derived internal cells. The
   builder classifies written internals as computed by default, then applies
@@ -368,7 +368,7 @@ flags it adopts from the deployment it runs against.
   (#5339;
   [`docs/plans/server-execution-v2.md`](../plans/server-execution-v2.md);
   spec:
-  [`docs/specs/server-side-execution/`](../specs/server-side-execution/README.md)).
+  [`docs/history/specs/server-side-execution/v2/`](../history/specs/server-side-execution/v2/README.md)).
 - **Purpose.** The single flag of server-execution v2 — servers do all the
   compute that is stored; clients commit nothing but intent. Exactly two
   states, no shippable intermediates (spec README §3.4); deliberately named
@@ -406,7 +406,7 @@ flags it adopts from the deployment it runs against.
     declared in its signed `session.open` descriptor (a flag-ON client
     runtime hands its `cfcReadMaxConfidentiality` to its sessions, and
     the serving loop stamps it onto every run served as one of them —
-    `docs/specs/sqlite-builtin/06-cfc.md`, "Runtime read ceiling"),
+    `docs/history/specs/sqlite-builtin/06-cfc.md`, "Runtime read ceiling"),
     and exposes the §7 `servingLoop` counters on `/api/health/stats`.
     Narrowing writes chain the eager via-user hop (scopes.md §2's MUST).
     Since Phase 2 (speculation.md), a flag-ON CLIENT no longer commits
@@ -543,7 +543,7 @@ flags it adopts from the deployment it runs against.
   the ON soak is paused. OW28's served `compileAndRun` outbox/completion and
   scoped child selection have direct lifecycle coverage. The Phase-7 gate
   dispositions govern a renewed ON rollout. The
-  [coverage register](../specs/server-side-execution/verification-coverage.md#current-status)
+  [coverage register](../history/specs/server-side-execution/v2/verification-coverage.md#current-status)
   carries the current scope and the audit's evidence boundaries.
 - **Status on 2026-09-03 (the ROLLBACK).** The rollback PR (#6840)
   returned the constant to `false` — the first data-only flip: this value
@@ -674,7 +674,7 @@ flags it adopts from the deployment it runs against.
   and producer bases. A client that runs nothing of a piece itself shows an
   event's consequence a wave before the derivations that read it whenever a
   flush deadline comes between them, the trade
-  [the events specification](../specs/server-side-execution/events.md) states
+  [the events specification](../history/specs/server-side-execution/v2/events.md) states
   in §2
   ([read-through record](../history/development/performance/2026-10-22-served-chat-burst-event-view-under-read-through.md),
   [chat record](../history/development/performance/2026-10-22-served-chat-burst-and-the-deferred-settle.md),
@@ -812,9 +812,9 @@ holds the measurements and the conditions for revisiting.
   the reader's narrower view. `default` is the exception that crosses the
   precedence line: a value's default is inherited from the last crossed
   schema that declares one. Spec:
-  [`docs/specs/link-schema-precedence.md`](../specs/link-schema-precedence.md)
+  [`docs/history/specs/link-schema-precedence.md`](../history/specs/link-schema-precedence.md)
   (consolidated), with
-  [`docs/specs/memory-v2/05-queries.md`](../specs/memory-v2/05-queries.md)
+  [`docs/history/specs/memory-v2/05-queries.md`](../history/specs/memory-v2/05-queries.md)
   §5.3.4 for the query-pipeline context.
 - **Current default and planned end state.** On by default; an explicit
   `false` restores the strict pseudo-intersection (`combineSchema`) at link
@@ -945,7 +945,7 @@ holds the measurements and the conditions for revisiting.
   deployment either way, as an explicit `EXPERIMENTAL_*` does for `cf`; a
   release build leaves it unset.
 - **Added by.** Bernhard Seefeld, 2026-09-29
-  ([`docs/specs/memory-v2/connection-multiplexing.md`](../specs/memory-v2/connection-multiplexing.md)).
+  ([`docs/history/specs/memory-v2/connection-multiplexing.md`](../history/specs/memory-v2/connection-multiplexing.md)).
 - **Purpose.** With the flag on, the runner's storage manager opens one
   memory connection per host, dialed without a space in its address, and
   mounts the session of every space on that host on it. Each key
@@ -1016,7 +1016,7 @@ holds the measurements and the conditions for revisiting.
   there is no ambient control point.
 - **Added by.** Robin McCollum, 2026-10-14.
 - **Purpose.** Gates the _local fold_ of
-  [`docs/specs/memory-v2/03-commit-model.md`](../specs/memory-v2/03-commit-model.md)
+  [`docs/history/specs/memory-v2/03-commit-model.md`](../history/specs/memory-v2/03-commit-model.md)
   §3.8.3. A principal may read a space it cannot write, and a reactive
   computation it runs there still writes its outputs. With the flag off, a
   write of that kind that the space refuses for lack of a grant is reverted
@@ -1271,7 +1271,7 @@ holds the measurements and the conditions for revisiting.
   where it would store version 2. The label map of a version-3 envelope is a
   tree that holds each label once, under a name its content gives it, and
   each entry as a row in nested records that follow the entries' paths
-  ([`docs/specs/cfc-stored-envelope.md`](../specs/cfc-stored-envelope.md),
+  ([`docs/history/specs/cfc-stored-envelope.md`](../history/specs/cfc-stored-envelope.md),
   "The tree form"). A version-3 envelope resolves to the entries its
   version-2 spelling holds, in the same order, so no label, no read and no
   CFC decision differs; what differs is the bytes a document's envelope takes
@@ -1340,7 +1340,7 @@ holds the measurements and the conditions for revisiting.
   compiled bytes. There is no ambient control point.
 - **Added by.** Dan Bornstein, 2026-10-23.
 - **Purpose.** Gates naming a sub-pattern instance bound to a `const`
-  ([`docs/specs/computed-cell-identity.md`](../specs/computed-cell-identity.md),
+  ([`docs/history/specs/computed-cell-identity.md`](../history/specs/computed-cell-identity.md),
   "Sub-pattern instance identity"). With the flag on, the reactive-variable
   transformer stage wraps `const child = Child(...)` in
   `nameInstance(..., "child")`, and the builder takes that name as the
@@ -1375,7 +1375,7 @@ holds the measurements and the conditions for revisiting.
   space, recorded at the first commit from a naming runtime and only where the
   deployment's posture names instances, after which the memory server admits
   no runtime with naming off to the space (INV-16 in
-  [`../specs/memory-v2/09-invariants.md`](../specs/memory-v2/09-invariants.md#inv-16--instance-naming-admission)).
+  [`../history/specs/memory-v2/09-invariants.md`](../history/specs/memory-v2/09-invariants.md#inv-16--instance-naming-admission)).
   It is built. The memory server records the mark, enforces INV-16,
   advertises `instanceNameMark`, and takes its posture from this flag's
   deployment value, which toolshed gives it from `experimentalPosture()`. A
@@ -1677,7 +1677,7 @@ the per-epic implementation notes).
   closure at write time. Delivery to remote readers rides the
   result-assembly guarantee: a delivered schema document's own refs join
   the delivered set and watch set
-  (`docs/specs/content-addressed-schemas.md`), so the traversal's cfc
+  (`docs/history/specs/content-addressed-schemas.md`), so the traversal's cfc
   seam only ever needs the root.
 - **Current default and planned end state.** `false` by default. The
   target is `true`; inline envelopes remain readable indefinitely.
@@ -1704,7 +1704,7 @@ the per-epic implementation notes).
   content-addressed label document whenever the label's canonical JSON
   exceeds the inline limit, so every envelope carrying the same label
   shares one document per space
-  (`docs/specs/content-addressed-cfc-labels.md`). Off stores version 1,
+  (`docs/history/specs/content-addressed-cfc-labels.md`). Off stores version 1,
   every label inline. Reading resolves a stored envelope of version 1, 2
   or 3 to the same metadata, space-first with content verification and the
   realm's label registry supplying what the space does not hold, and fails
@@ -1714,7 +1714,7 @@ the per-epic implementation notes).
   rewritten in version 2 on its next persist even when its labels are
   unchanged, which is how a store migrates without a data migration; with
   it off, a stored version 2 is left as it is. A stored version-3 envelope
-  (`docs/specs/cfc-stored-envelope.md`, "The tree form") is left as it is
+  (`docs/history/specs/cfc-stored-envelope.md`, "The tree form") is left as it is
   under either setting. A stored envelope is left as it is only by a write
   that derives the same schema and labels and does not add
   `stampPlacement: "committed"` to it: a write that changes either, or adds
@@ -1779,7 +1779,7 @@ the per-epic implementation notes).
 - **Current default and planned end state.** `observe` by default. The target
   is `enforce` after soak — the route 2b rewrite event must not ship before
   this gate is enforced
-  (`docs/specs/cfc-persisted-declassification.md` §4–§5).
+  (`docs/history/specs/cfc-persisted-declassification.md` §4–§5).
 - **Status on 2026-09-17.** Implemented, observing.
 - **Path to removal.** Not planned for removal: monotonicity is a permanent
   store invariant. Once `enforce` has soaked, the dial could settle there and
@@ -1802,7 +1802,7 @@ the per-epic implementation notes).
   bound-source classifications, and S7-exemption fires. Enforcement decisions
   are byte-identical whether it is on or off. It exists to gather the "measure
   before building" data described in
-  [`docs/specs/cfc-value-level-provenance.md`](../specs/cfc-value-level-provenance.md)
+  [`docs/history/specs/cfc-value-level-provenance.md`](../history/specs/cfc-value-level-provenance.md)
   §6, which the project needs before deciding whether to build the larger
   value-level provenance narrowing (its "T1").
 - **Current default and planned end state.** `false` by default; off skips all
@@ -1838,7 +1838,7 @@ the per-epic implementation notes).
   persist verbatim.
 - **Current default and planned end state.** `enforce` by default, which is
   where the dial rests
-  (`docs/specs/cfc-label-metadata-confidentiality.md` §5, SC-25).
+  (`docs/history/specs/cfc-label-metadata-confidentiality.md` §5, SC-25).
 - **Status on 2026-09-17.** Implemented and rolled out.
 - **Path to removal.** Not planned for removal: the representation rule is a
   permanent inv-12 obligation; once `enforce` soaks the dial settles there with
@@ -1882,7 +1882,7 @@ the per-epic implementation notes).
 - **Gates:** `connection.auth`, `connection.challenge`, `connection.release`,
   and a `session.open` that names an authenticated principal in place of
   carrying a signature
-  ([`04-protocol.md`](../specs/memory-v2/04-protocol.md), section 4.5.1).
+  ([`04-protocol.md`](../history/specs/memory-v2/04-protocol.md), section 4.5.1).
 - **End state and removal:** retain the negotiation while deployments may
   contain clients that sign each `session.open`. Remove the capability as
   part of a protocol version that requires connection authentication.
@@ -1902,11 +1902,11 @@ the per-epic implementation notes).
   unsupported, and such a server refuses every chain.
 - **Gates:** a `session.open` presenting a UCAN proof chain in
   `authorization.proofs`, named by `invocation.prf` on a signed open
-  ([`04-protocol.md`](../specs/memory-v2/04-protocol.md), section 4.5.1,
+  ([`04-protocol.md`](../history/specs/memory-v2/04-protocol.md), section 4.5.1,
   "Proof chains"). The server verifies the chain and resolves the session's
   capability from the access list's grant to the chain's root issuer, while
   the session's principal stays the key that opened it. The design is
-  [`profile-delegation.md`](../specs/profile-delegation.md).
+  [`profile-delegation.md`](../history/specs/profile-delegation.md).
 - **End state and removal:** retain the negotiation while deployments may
   contain servers that admit no chain. Remove the capability as part of a
   protocol version that requires it.
@@ -1938,7 +1938,7 @@ the per-epic implementation notes).
   the rest. It was removed CT-1925 (PR #5110 review): `hold` let an earlier
   read-bearing commit sit at the admission gate while a later, independent blind
   commit proceeded straight to `session.transact`, violating the
-  increasing-`localSeq` send order `docs/specs/memory-v2/04-protocol.md` §3.9
+  increasing-`localSeq` send order `docs/history/specs/memory-v2/04-protocol.md` §3.9
   requires per session (reproduced same-session admission order `[1, 3, 2]`
   against the real engine). It was also the reachability story for a real
   soundness hole in CT-1910's own-session exclusion before that landed as
@@ -1981,7 +1981,7 @@ the per-epic implementation notes).
   head is elided as well where the server can show the session holds the
   revision its patches were applied over, since the session's replay of the
   patches it sent then yields the head; section 4.11.2 of
-  [the memory protocol](../specs/memory-v2/04-protocol.md) states the
+  [the memory protocol](../history/specs/memory-v2/04-protocol.md) states the
   conditions. Off restores full echo suppression — the pre-CT-1965 behavior,
   where promotion extrapolates every own write from the client's own ops.
 - **Current default and planned end state.** On by default. The switch exists as
@@ -2053,7 +2053,7 @@ the per-epic implementation notes).
   host: any space's on a direct connection, the same space's on a routed one. A
   schema that names a principal is always fetched from the space that named it
   ("Delivery by reference" in
-  [`content-addressed-schemas.md`](../specs/content-addressed-schemas.md)).
+  [`content-addressed-schemas.md`](../history/specs/content-addressed-schemas.md)).
   Measured on a FabriChat fixture, a narrow read of 5 rooms' roots received
   52% fewer bytes, and at 20 rooms the reader's heap grew a third less per room.
 - **The trade it measures.** A frame naming a body its client lacks waits one
@@ -2274,7 +2274,7 @@ the per-epic implementation notes).
 > - **`instanceNameMark`** is a build-inherent capability, hardwired to
 >   `true`. It advertises that the server records a space's instance-naming
 >   mark and admits sessions and commits by it (INV-16 in
->   [`../specs/memory-v2/09-invariants.md`](../specs/memory-v2/09-invariants.md#inv-16--instance-naming-admission)),
+>   [`../history/specs/memory-v2/09-invariants.md`](../history/specs/memory-v2/09-invariants.md#inv-16--instance-naming-admission)),
 >   with the server's posture taken from the
 >   [`instanceNames`](#instancenames) flag. Only the server's advertisement
 >   is read. Older servers omit it, which parses as `false`; such a server
@@ -2456,7 +2456,7 @@ the per-epic implementation notes).
   the session. The serving loop's settle is then local: the feed's drain is
   the barrier that applied the home space's input, so a settle waits on
   neither the memory server's `idle()` nor a home-space frame before it
-  declares a wave quiescent. [`serving-loop.md`](../specs/server-side-execution/serving-loop.md)
+  declares a wave quiescent. [`serving-loop.md`](../history/specs/server-side-execution/v2/serving-loop.md)
   §1 plane (a) states the posture and what it does not do, and its §3
   prefix-coverage paragraph the barrier each posture gives the settle.
 - **Current default and planned end state.** On by default in the toolshed,
@@ -2630,7 +2630,7 @@ the per-epic implementation notes).
   owner admits it as its own host's call. The owner admits a sender whose
   identity is its own, and, behind the memory router, where each toolshed has
   an identity of its own, a sender the deployment's directory lists as a
-  toolshed (`docs/specs/memory-v2/routed-mode-a.md`, "Toolshed deployment
+  toolshed (`docs/history/specs/memory-v2/routed-mode-a.md`, "Toolshed deployment
   inputs"). The outbox's event appends, the
   pattern-lifecycle handler's registration delivery, and the wave's foreign
   batches and access-list changes go that way. The genesis of a space the
@@ -2762,7 +2762,7 @@ the per-epic implementation notes).
   piece, what its computations write, and per slice of it (the runs every
   viewer shares, and each demanding user's and session's own) what those
   runs read and which stored document instances they vouch for
-  ([serving-loop.md](../specs/server-side-execution/serving-loop.md) §3b).
+  ([serving-loop.md](../history/specs/server-side-execution/v2/serving-loop.md) §3b).
   A commit above one of a slice's rows marks that slice where it wrote a
   root field of the document the row names, or touched every one: a `set`,
   a `delete`, the first revision of an instance, a write to the document's
@@ -2809,7 +2809,7 @@ the per-epic implementation notes).
   because it read the interval clock of a wish, which the loop sets a timer
   for (`currency.expiryWakes`), or a session's demand reaches an instance
   the piece does not vouch for
-  ([serving-loop.md](../specs/server-side-execution/serving-loop.md) §1).
+  ([serving-loop.md](../history/specs/server-side-execution/v2/serving-loop.md) §1).
   A space-scoped root that is no `computed:` document and whose stored
   document is absent or carries no `result` field and no pattern pointer,
   which a load starts no piece from, is parked as that load would park it,
@@ -2892,7 +2892,7 @@ the per-epic implementation notes).
   grow after a cut settle.
 - **Purpose.** The flush deadline bounds how long a consequence waits to
   become visible, and a wave it cuts commits what is sealed so far
-  ([`serving-loop.md`](../specs/server-side-execution/serving-loop.md) §3).
+  ([`serving-loop.md`](../history/specs/server-side-execution/v2/serving-loop.md) §3).
   Under a burst that bound cuts every settle: a vote's cascade in the lunch
   poll runs about 180 ms of scheduler work against a 100 ms deadline, so the
   loop takes one event per wave and finishes each cascade over two more, and
@@ -3007,7 +3007,7 @@ the per-epic implementation notes).
   its space's
   publication lock throughout, so a session's transaction on that space lands
   after it, and what else differs from a walk in one piece is in
-  [the memory protocol chapter](../specs/memory-v2/04-protocol.md), section
+  [the memory protocol chapter](../history/specs/memory-v2/04-protocol.md), section
   4.11.2. The traversal takes a path of its own for this
   (`SchemaObjectTraverser.traverseInSlices()`), which hands every position
   to a runner that can stop between two of them; `traverse()` and what it
@@ -3473,7 +3473,7 @@ the env mapping shows up as a diff in that one file.
 Both tests pass as of 2026-07-08. They exercise the flag plumbing and the
 per-preset posture, not the full behavior of every feature under every flag
 combination; the per-feature test matrices live with each feature's specs (for
-example under [`docs/specs/scheduler-v2/`](../specs/scheduler-v2/) and the CFC
+example under [`docs/history/specs/scheduler-v2/`](../history/specs/scheduler-v2/) and the CFC
 design docs).
 
 ## Implementation details
@@ -3596,7 +3596,7 @@ server-execution v2 Phase 1 stage C (2026-08-04): the flag, its ambient
 control point, the hello negotiation, the `scheduler.snapshot.list` RPC, the
 commit-carried observation payload, and the seven observation tables all
 left the tree, and the persisted form was REPLACED by the `scheduler_basis`
-index ([`serving-loop.md`](../specs/server-side-execution/serving-loop.md)
+index ([`serving-loop.md`](../history/specs/server-side-execution/v2/serving-loop.md)
 §3b) — ids + seqs only, written by the serving loop when it lands. A store
 that had opted in lost warm start once at the migration, by design; old
 clients take the hello-degrade path (a server advertising nothing to
@@ -3629,7 +3629,7 @@ document nor any other.
 The gate on rolling a same-toolshed system-source pattern forward in place.
 Following a piece's source origin is no longer a deployment posture: it is what
 opening a piece does, for every piece, described by
-[`docs/specs/piece-source-lifecycle.md`](../specs/piece-source-lifecycle.md).
+[`docs/history/specs/piece-source-lifecycle.md`](../history/specs/piece-source-lifecycle.md).
 Nothing reconciles a piece nobody opened, so there is no fleet-wide behavior
 left for a flag to select. `EXPERIMENTAL_SYSTEM_PATTERN_AUTOUPDATE` is ignored
 wherever it is still set.
@@ -3704,7 +3704,7 @@ goes again unchanged after a reconnect, whatever the new connection
 advertises, so that the store can answer it as the commit it took. Such a
 resend reaches a server that predates the mark only after a rollback past it,
 which under server execution a deployment must not make
-([08-conflict-granularity.md](../specs/memory-v2/08-conflict-granularity.md)).
+([08-conflict-granularity.md](../history/specs/memory-v2/08-conflict-granularity.md)).
 
 ## Appendix B: Related toggles that are not experimental flags
 

@@ -191,7 +191,7 @@ assertion is the record `assert()` produces — see
 [Write assertions with `assert()`](#write-assertions-with-assert) below. A
 `{ press, control, within?, modifiers? }` step clicks a control the view renders, as
 [Firing a handler the pattern does not export](#firing-a-handler-the-pattern-does-not-export)
-describes, and `docs/specs/PATTERN_TESTING_SPEC.md` lists every kind of step.
+describes, and `docs/history/specs/PATTERN_TESTING_SPEC.md` lists every kind of step.
 
 ## Walking the Rendered Tree
 
@@ -900,7 +900,7 @@ const assert_total_correct = assert(() => {
 ## See Also
 
 - [Testing Handlers via CLI](./handlers-cli-testing.md) - Manual CLI testing workflow
-- [Pattern Testing Spec](../../specs/PATTERN_TESTING_SPEC.md) - Technical specification
+- [Pattern Testing Spec](../../history/specs/PATTERN_TESTING_SPEC.md) - Technical specification
 - [Coverage in CI](../../development/COVERAGE.md) - How the pattern unit tests
   run here feed the repository-wide coverage figure
 - [Patterns package test lanes](../../../patterns/deno.jsonc) - Where each kind of test (plain Deno unit test, pattern test, integration test) lives in the patterns package and how each is discovered and run

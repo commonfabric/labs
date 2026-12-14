@@ -110,16 +110,6 @@ export interface Exemption {
  */
 export const EXEMPTIONS: readonly Exemption[] = [
   {
-    file: "docs/specs/cell-reference-grammar.md",
-    example: "cf://<host>/<space>/<ref>",
-    reason: "the grammar quotes the host-qualified pattern import syntax",
-  },
-  {
-    file: "docs/specs/pattern-imports/README.md",
-    example: "cf://host/space/ref",
-    reason: "a pattern import with a toolshed host and a named space",
-  },
-  {
     file: "docs/specs/compiled-row-runtime/18-addresses.md",
     example: "cf://bakery.example/did:peer:3zQmBakerySpace",
     reason:
@@ -144,68 +134,10 @@ export const EXEMPTIONS: readonly Exemption[] = [
       "shortened illustrative ML-DSA-65 space identifier noted as abbreviated for the page",
   },
   {
-    file: "docs/specs/pattern-imports/implementation-plan.md",
-    example: "cf://<host>/<space>/<ref>",
-    reason: "the host-qualified pattern import grammar",
-  },
-  {
-    file: "docs/specs/pattern-imports/implementation-plan.md",
-    example: "cf://host.example/kitchen/todo-list",
-    reason: "a pattern import in the host routing table",
-  },
-  {
-    file: "docs/specs/pattern-imports/implementation-plan.md",
-    example: "cf://host.example:8000/kitchen/todo-list",
-    reason: "a pattern import with an explicit toolshed port",
-  },
-  {
-    file: "docs/specs/pattern-imports/implementation-plan.md",
-    example: "cf://host.example/todo-list",
-    reason: "the example of a refused pattern import missing its space",
-  },
-  {
-    file: "docs/specs/pattern-imports/pattern-updates.md",
-    example: "cf://toolshed/space/",
-    reason: "a pattern import using the default reference for a space",
-  },
-  {
-    file: "docs/specs/piece-source-lifecycle.md",
-    example: "cf://<authority>/<space-did>/<ref>",
-    reason: "the grammar of a host-qualified piece origin",
-  },
-  {
-    file: "docs/specs/piece-source-lifecycle.md",
-    example: "cf://toolshed.example/<space-did>/of:fid1:<piece-id>",
-    reason: "a piece source URL with a piece identifier",
-  },
-  {
-    file: "docs/specs/piece-source-lifecycle.md",
-    example: "cf://toolshed.example/<space-did>/pattern:<identity>",
-    reason: "a piece source URL with a pattern identity",
-  },
-  {
     file: "docs/common/verbs/over-the-cli.md",
     example: "//space/piece@scope",
     reason: "a grammar line, whose three parts are holes rather than " +
       "one address",
-  },
-  {
-    file: "docs/specs/cell-reference-grammar.md",
-    example: "/@session/<handle>@user",
-    reason: "the collision the requirement it sits under answers, quoted " +
-      "as what the grammar refuses",
-  },
-  {
-    file: "docs/specs/cell-reference-grammar.md",
-    example: "/@bakery/glaze-tracker",
-    reason: "the table of refused forms is written out of what the parser " +
-      "refuses",
-  },
-  {
-    file: "docs/specs/collection-naming.md",
-    example: "/@<space>/top/42",
-    reason: "a page URL the shell reads, written with the mark the cell " +
-      "reference grammar retired",
   },
   {
     file: "runtime/cli/lib/callable.ts",
@@ -590,10 +522,9 @@ function reportFindings(findings: readonly Finding[]): void {
       "in EXEMPTIONS in tasks/check-address-examples.ts, which takes the file,",
       "the string, and why that file writes it:",
       "",
-      '  { file: "docs/specs/cell-reference-grammar.md",',
-      '    example: "/@bakery/glaze-tracker",',
-      '    reason: "the table of refused forms is written out of what the',
-      '      parser refuses" },',
+      '  { file: "skills/cf/SKILL.md",',
+      '    example: "/@my-space/tracker/items",',
+      '    reason: "the bullet quotes it as the spelling the CLI refuses" },',
       "",
       "So a deliberate example is two edits: the document, and that list. The",
       "list is in the task rather than in the document because an exemption a",

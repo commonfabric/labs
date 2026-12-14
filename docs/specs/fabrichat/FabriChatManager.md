@@ -35,7 +35,7 @@ manager's `[UI]` is where a runtime serving the home space does load a room:
 each row of the Chats list binds a link to its room, the memory server's
 traversal of the rendered rows follows that link into the room's space and
 reports it, and a serving runtime loads what is reported
-([session sync payload](../memory-v2/04-protocol.md#423-session-sync-payload)).
+([session sync payload](../../history/specs/memory-v2/04-protocol.md#423-session-sync-payload)).
 So the home space's serving runtime holds each listed room's root document,
 with the schema documents that arrive with it, and, until a derivation reads
 the room, none of the room's other documents. A runtime that isn't serving

@@ -17,7 +17,7 @@ the transport and storage write path. A normal-sized fact settles instantly; a
 against it (this compounds the rule in
 [`scoped-cell-pitfalls.md`](./scoped-cell-pitfalls.md) that a scoped `.get()`
 returns `undefined` until its first sync settles). The data-model spec also
-[recommends size limits for inlined binary data](../../../specs/data-model/sigil.md).
+[recommends size limits for inlined binary data](../../../history/specs/data-model/sigil.md).
 
 ```typescript
 // Shown inside a pattern body.

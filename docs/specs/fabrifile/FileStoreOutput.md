@@ -86,7 +86,7 @@ needs the store's view (see [`clients.md`](clients.md)).
 ## Scopes
 
 `entries` and `requests` are `PerSpace` in the store's space (see
-[scopes](../scoped-cell-instances.md#summary)), shared by everyone the space
+[scopes](../scoped-cell-instances.md)), shared by everyone the space
 admits. `byName` is derived from `entries`, and reads nothing that differs
 between readers, so it is the same for every reader too. `entryRights` is about
 its reader, so it is `PerSession`, each session's own, as a room's answers about
@@ -118,7 +118,7 @@ session's profile can resolve later than another session's of the same person.
   (`profileOwnerOf()`), since a stream's actor is known only to the handler that
   runs it. A store's viewer's profile is the session's own `#profile` wish,
   which resolves only to a profile of the user the session acts for (see
-  [`shared-profile-space.md`](../shared-profile-space.md)), so the reader is the
+  [`shared-profile-space.md`](../../history/specs/shared-profile-space.md)), so the reader is the
   principal the store's handlers check, and `entryRights` says what the store
   would admit from them. An implementation that takes its viewer's profile as an
   input, as `FileStoreCore` does, answers for that profile's owner. A FabriChat

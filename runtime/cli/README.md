@@ -341,9 +341,9 @@ export too, the piece's source was compiled from that origin's file (its
 retained entry is the origin's route), the piece knows when that source was
 released, and the deployment states a later release beside the candidate's
 identity. Such a step is taken as an automatic update from the origin takes it,
-without comparing schemas (`docs/specs/piece-source-lifecycle.md`), and the
-revision records the new release time. The stored argument, retained links, and
-stored CFC envelopes are checked either way. After reviewing the reported
+without comparing schemas (`docs/history/specs/piece-source-lifecycle.md`), and
+the revision records the new release time. The stored argument, retained links,
+and stored CFC envelopes are checked either way. After reviewing the reported
 changes, pass `--dangerously-allow-incompatible-schema` to perform a fresh
 review and accept the candidate reviewed in that invocation. If the origin
 released between runs, this candidate and its incompatibilities can differ from
@@ -1322,7 +1322,7 @@ differently from the rest of `cf`, which takes those two as ordinary slugs;
 by refusing them as slug values.
 
 A relative operand is the cell reference grammar's
-([`docs/specs/cell-reference-grammar.md`](../../docs/specs/cell-reference-grammar.md)),
+([`docs/history/specs/cell-reference-grammar.md`](../../docs/history/specs/cell-reference-grammar.md)),
 read by that grammar's own reader: a head — `.` for where you stand, or a run of
 `..` — and then a path in which every segment is a key. `a/../b` is three keys,
 `~1` escapes a `/` inside one, and a trailing `/` inside a piece names the empty
@@ -1776,6 +1776,16 @@ behavior. Successful linking does not establish compatibility with a future
 producer schema; producer enforcement still applies when values are accessed or
 written.
 
+## Pinning fabric imports
+
+`cf deps` manages fabric imports in a local program. Run `cf deps update <file>`
+with the program's entry file to resolve mutable imports against the selected
+space. The command reports each new pin and rewrites the affected files,
+including local modules the entry imports.
+
+Use `--import <specifier>` to select a single import. With `--check`, the
+command leaves all files untouched and exits nonzero if a pin would change.
+
 ## Updating piece source
 
 Run `cf piece setsrc --check` before every source update to a piece whose state
@@ -1987,7 +1997,7 @@ part of the plan. `--json` emits the same report as JSON.
 ## Reaping a deleted space's store
 
 `cf space reap <store.sqlite> [--out <path>]` reclaims a deleted space's storage
-([reaping a deleted space](../../docs/specs/random-space-identities.md#reaping-a-deleted-space)).
+([reaping a deleted space](../../docs/history/specs/random-space-identities.md#reaping-a-deleted-space)).
 It takes only a store whose access-control document holds a deletion tombstone,
 and refuses any other, a store with a commit after the deletion, a store with a
 log beside it that is not empty, a store another connection holds, one the
@@ -2049,7 +2059,7 @@ walks through it.
 
 `cf space delete --space <space> --confirm <space-DID>` deletes a space as its
 sole member, for everyone and for good
-([deleting a space](../../docs/specs/random-space-identities.md#deleting-a-space)).
+([deleting a space](../../docs/history/specs/random-space-identities.md#deleting-a-space)).
 It refuses while the access list names any principal besides the identity the
 command connects as, `"*"` included, and names those principals, so that each
 one's removal is a `cf acl remove` of its own. It runs only when `--confirm` is
@@ -2064,7 +2074,7 @@ list that changed since, and revokes every session on the space.
 
 `cf id retire --confirm <identity-DID>` deletes, for good, the identity's data
 on the server that nobody else can read, then its Home space
-([retiring an identity](../../docs/specs/random-space-identities.md#retiring-an-identity)).
+([retiring an identity](../../docs/history/specs/random-space-identities.md#retiring-an-identity)).
 A space is deleted only when its access list names nobody but its owner: the
 identity, or, for a space that owns itself, the space, reached through a
 delegation its key issued to the identity. A space anyone else can read, whether
@@ -4652,9 +4662,9 @@ proof, deployment, and storage rules.
 
 A space is opened by the key its access list grants, or by a key holding a chain
 of delegations from one it grants, which is how a profile space that owns itself
-is opened at all (`docs/specs/profile-delegation.md`). `cf delegation` issues
-such a chain to another key, an agent's or a daemon's, and holds one when the
-CLI connects.
+is opened at all (`docs/history/specs/profile-delegation.md`). `cf delegation`
+issues such a chain to another key, an agent's or a daemon's, and holds one when
+the CLI connects.
 
 - `cf delegation issue --to <did> --out <file>` issues a delegation over the
   space from your identity to the key `--to` names, and writes the chain that

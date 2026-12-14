@@ -97,7 +97,7 @@ DID.
 
 The `.spaces.json` index below lists what a mount knows about; it is not
 consulted to resolve a name, because the derivation answers without it. Under
-the dormant [Common Fabric URL](../fabric-urls.md) concept, a discovered mapping
+the dormant [Common Fabric URL](../../history/specs/fabric-urls.md) concept, a discovered mapping
 could be added to that index without changing the space DID. No such resolver is
 planned for deployment. FUSE lookup does not perform an implicit network
 registration or claim.
@@ -281,7 +281,7 @@ provenance. For local deployments, `--root` defines the path namespace, while
 `--repository` records which repository that path belongs to without inspecting
 Git configuration. Pattern references update in place when the piece rolls
 forward; they do not participate in directory-name selection. See
-`docs/specs/pattern-imports/README.md` for the canonical field semantics.
+`docs/history/specs/pattern-imports/README.md` for the field definitions at cutover.
 
 ## Entity Directory
 

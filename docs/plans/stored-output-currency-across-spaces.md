@@ -687,7 +687,7 @@ with nothing moving in it.
 The scheduler keeps two kinds of computation live whether or not anything
 reads what they write: a materializer, which declares an envelope it may
 write anywhere within, and an effect
-(`docs/specs/scheduler-v2/README.md` §4.3). A materializer runs whenever an
+(`docs/history/specs/scheduler-v2/README.md` §4.3). A materializer runs whenever an
 input of it changes because the scheduler cannot list who reads inside its
 envelope. That holds while its piece is started. A piece that is not
 started runs none of its computations, so a change to a materializer's
@@ -820,7 +820,7 @@ What to weigh, once there are numbers:
   marks the reader's slice.
 - `builtins.md` §5: what identity a wish's own computations carry, and the
   expiry of a slice that read the interval clock.
-- `docs/specs/scheduler-v2/README.md` §4.3: a materializer's standing
+- `docs/history/specs/scheduler-v2/README.md` §4.3: a materializer's standing
   demand holds within a started piece, and outside one is carried by the
   index as above.
 - `runtime/runner/src/cfc/` is not expected to change. A producer's
@@ -1123,7 +1123,7 @@ created":
 - [`stored-output-currency.md`](stored-output-currency.md): the index this
   extends. Its stage 5 starts a stale producer within one space, and its
   stage 6 advances a space no loop serves.
-- `docs/specs/server-side-execution/verification-coverage.md`, OW35: the
+- `docs/history/specs/server-side-execution/v2/verification-coverage.md`, OW35: the
   two gaps of a read across spaces under a carried actor.
-- `docs/specs/server-side-execution/builtins.md` §5: a wish resolved for
+- `docs/history/specs/server-side-execution/v2/builtins.md` §5: a wish resolved for
   each demanding identity.

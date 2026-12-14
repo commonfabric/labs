@@ -124,7 +124,7 @@ second piece for the same goal cannot double count. A self-owned random space
 per goal (`inSpace(name, { selfOwned: true })`) would give a random DID instead.
 That buys nothing yet, because commits and labels still name the core identity
 (cut 2), but it is the hook the deferred intermediate key would hang on
-(`docs/specs/profile-delegation.md`, "Attribution and unlinkability").
+(`docs/history/specs/profile-delegation.md`, "Attribution and unlinkability").
 
 ## CFC debt
 
@@ -143,7 +143,7 @@ document of its own), with the seal inside them, are
 `TransformedBy{THIS_POLICY.moduleIdentity, "releaseConsensus"}` with the input
 witness `TransformedBy{THIS_POLICY.moduleIdentity, "submitContribution"}`: every
 confidential input the release read must have been written by the pool's own
-submit handler (`docs/specs/cfc-transformed-by-input-witnesses.md`, as
+submit handler (`docs/history/specs/cfc-transformed-by-input-witnesses.md`, as
 `examples/cfc-exchange-rules/witnessed-chain.tsx` uses it). Without the witness,
 any code could run `releaseConsensus` over contributions of its own making, such
 as the pool's doubled under made-up pseudonyms, and the rule would bless the
@@ -202,11 +202,11 @@ counts distinct principals; the release refuses seals that disagree or break the
 floor. An entry `submitContribution` did not write into that very list does not
 count: a link to the real pool's entry, or to an old entry a contributor
 replaced or withdrew, is a slot other code wrote, which the spec gives no
-witness (`docs/specs/cfc-transformed-by-input-witnesses.md`, the slot-stamp
-rules), so the release over a list holding one is not released. What the
-attacker controls is who submits into their binding: their own accounts, each
-with a rule value they hold, and anyone whose inductor sends to it, such as a
-fake pool built on it. So the floor is five distinct principals, and a rule's
+witness (`docs/history/specs/cfc-transformed-by-input-witnesses.md`, the
+slot-stamp rules), so the release over a list holding one is not released. What
+the attacker controls is who submits into their binding: their own accounts,
+each with a rule value they hold, and anyone whose inductor sends to it, such as
+a fake pool built on it. So the floor is five distinct principals, and a rule's
 real holder who sent to the fake is one of them: four accounts beside the holder
 release the holder's rule. Nothing on this path lowers a threshold or counts one
 principal twice. (All of this is the design; today even the honest release is

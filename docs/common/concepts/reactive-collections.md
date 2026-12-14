@@ -30,7 +30,7 @@ an array method on a value obtained with `.get()` inside a computation does not
 make every inner loop a separate reactive builtin. Use the patterns below rather
 than inferring incrementality from the method name. The precise compiler rules
 are in the
-[array-method lowering contract](../../specs/ts-transformer/ts_transformers_current_behavior_spec.md#94-array-method-strategy).
+[array-method lowering contract](../../history/specs/ts-transformer/ts_transformers_current_behavior_spec.md#94-array-method-strategy).
 
 ## Derive a view, then give each row its own computation
 

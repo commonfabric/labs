@@ -393,7 +393,7 @@ that would otherwise have no mechanism:
   second retarget.** Every source update appends a revision to the piece that
   retains the exact source closure it ran, and the runtime can restore a piece
   to one of those revisions without being handed the source again
-  ([piece source lifecycle](../specs/piece-source-lifecycle.md)). That is what
+  ([piece source lifecycle](../history/specs/piece-source-lifecycle.md)). That is what
   `restore` names. A piece with no revision log yet gets one from the retarget
   itself: the transition first appends a baseline revision retaining the
   source the piece was on, provided that source is still retained in the
@@ -872,5 +872,5 @@ than being settled here.
   rollback record.
 - [CLI surface shape](../history/plans/cli-surface-shape.md), an executed plan now archived,
   set the command vocabulary that decision 1 above would change.
-- [Piece source lifecycle](../specs/piece-source-lifecycle.md) specifies the
+- [Piece source lifecycle](../history/specs/piece-source-lifecycle.md) specifies the
   revision log a piece keeps and the restore operation rollback is built on.

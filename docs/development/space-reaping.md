@@ -6,7 +6,7 @@ row, the invocation and authorization rows it references, the deletion
 tombstone's revision and head rows, and the default branch's row. The space
 goes on refusing every principal as deleted, under the same `aclRevision`, and
 its DID never again has no history.
-[Reaping a deleted space](../specs/random-space-identities.md#reaping-a-deleted-space)
+[Reaping a deleted space](../history/specs/random-space-identities.md#reaping-a-deleted-space)
 is the specification, and the tool is `cf space reap`, described in
 [the CLI README](../../runtime/cli/README.md#reaping-a-deleted-spaces-store).
 

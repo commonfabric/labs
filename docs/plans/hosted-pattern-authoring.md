@@ -1,7 +1,6 @@
 # Hosted pattern authoring implementation plan
 
-Implement the product contract in
-[`../specs/hosted-pattern-authoring.md`](../specs/hosted-pattern-authoring.md).
+For background, see the [archived authoring design](../history/specs/hosted-pattern-authoring.md).
 The smallest useful system has one hosted agent session, two authoring
 operations, and three thin entry points. It does not require a multi-phase
 authoring pipeline or server-primary pattern execution.
@@ -295,9 +294,7 @@ It does not block this plan.
 
 ## Required documentation updates while implementing
 
-- Update
-  [`../specs/piece-source-lifecycle.md`](../specs/piece-source-lifecycle.md)
-  when the LLM-backed create and edit status changes.
+- Update this plan when the LLM-backed create and edit status changes.
 - Update the `cf-harness` implementation profile when the hosted adapter changes
   its claimed execution or CFC behavior.
 - Add operator documentation for provider configuration, session retention,

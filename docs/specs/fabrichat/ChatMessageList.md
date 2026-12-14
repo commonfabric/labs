@@ -73,7 +73,7 @@ interface ChatMessageList {
 ## Scope
 
 Every field but the windows is `PerSpace`
-([scopes](../scoped-cell-instances.md#summary)): the same for everyone the
+([scopes](../scoped-cell-instances.md)): the same for everyone the
 room's space admits, derived from the room's messages when it's read, and
 stored nowhere, so reading it needs no instance of anything, and no write. That
 is what lets every member read the room's newest messages, including a READ

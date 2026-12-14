@@ -570,7 +570,7 @@ happens. What it changes:
   and skips the back-link chain for it.
 - **The document.** Nothing writes to it and nothing reads it. Whether the
   record exists at all becomes the storage question the unification in
-  `docs/specs/space-model/2-storage-format.md:95` answers, and can be settled
+  `docs/history/specs/space-model/2-storage-format.md:95` answers, and can be settled
   there.
 
 What this plan does in anticipation: stream-ness decisions key on the link
@@ -581,7 +581,7 @@ new is written onto the stream document that a migration would have to carry.
 ## Not in scope
 
 - Unifying streams with value cells, which
-  `docs/specs/space-model/2-storage-format.md:95` floats; the follow-up above is
+  `docs/history/specs/space-model/2-storage-format.md:95` floats; the follow-up above is
   the step toward it this plan commits to.
 - Changing derived-cell identity or the manifest format; the follow-up takes
   the identity change for streams.

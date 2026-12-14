@@ -4,7 +4,7 @@ Storage and memory internals of the Common Fabric runtime. Pattern authors
 rarely need these terms — for author-facing concepts see the
 [main glossary](../common/concepts/glossary.md).
 
-The full treatment is [the memory v2 specification](../specs/memory-v2/README.md);
+The full treatment is [the memory v2 specification](../history/specs/memory-v2/README.md);
 this page gives the vocabulary a reader of `runtime/runner/src/storage/` needs
 to follow the code.
 
@@ -52,7 +52,7 @@ write through it lands there. A link whose payload sets `overwrite: "redirect"`
 is a **write redirect**, meaning a write through it lands at the target rather
 than replacing the link.
 
-[Identity and References](../specs/space-model/3-identity-and-references.md)
+[Identity and References](../history/specs/space-model/3-identity-and-references.md)
 specifies the format; `runner/src/link-types.ts` defines it.
 
 ## `$alias` Binding

@@ -2,7 +2,7 @@
 status: historical
 created: 2026-07-07
 archived: 2026-08-02
-superseded-by: docs/specs/server-side-execution/README.md
+superseded-by: docs/history/specs/server-side-execution/v2/README.md
 reason: "Learning-run artifact of the first server-primary implementation (the original server-primary execution design); the arc was concluded 2026-08-02 in favor of a rebuild from an updated spec."
 ---
 
@@ -34,13 +34,13 @@ recorded inline; unimplemented phases remain design requirements rather than
 descriptions of current behavior. Operator procedure lives in the
 [server-primary execution runbook](../../../development/server-primary-execution.md).
 
-Related specs: [scheduler v2](../../../specs/scheduler-v2/),
+Related specs: [scheduler v2](../scheduler-v2/),
 [persistent scheduler state](../persistent-scheduler-state.md),
-[content-addressed action identity](../../../specs/content-addressed-action-identity.md),
+[content-addressed action identity](../content-addressed-action-identity.md),
 [pattern ID retirement](../../specs/pattern-id-retirement.md),
-[memory v2](../../../specs/memory-v2/),
-[toolshed access control](../../../specs/toolshed-access-control.md), and
-[CFC write-prefix provenance](../../../specs/cfc-write-prefix-provenance.md).
+[memory v2](../memory-v2/),
+[toolshed access control](../toolshed-access-control.md), and
+[CFC write-prefix provenance](../cfc-write-prefix-provenance.md).
 Related PRs: #4288 (scheduler-v2 cutover, assumed baseline);
 #4495 (conflict catch-up, landed); #4139 (seq-token draft), #4115
 (closeSpace), and #2659 (per-space LLM throttling) remain in flight.
@@ -930,7 +930,7 @@ claims, the overlay, and explicit settlements.
 **Model.** Clients do not commit at all. A UI event becomes a **signed
 event envelope**: `{space, piece, handler-link, payload, provenance,
 user-DID, session, nonce/expiry, signature}` — the request-proof format of
-[Toolshed Access Control](../../../specs/toolshed-access-control.md) applied to events,
+[Toolshed Access Control](../toolshed-access-control.md) applied to events,
 replacing the
 non-serializable WeakSet trusted-event mark
 (the `rendererTrustedEvents` WeakSet,

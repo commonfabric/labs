@@ -28,7 +28,7 @@ is a companion change below.
 
 ## What the documents say today
 
-[`cfc-protected-initialization.md`](../specs/cfc-protected-initialization.md),
+[`cfc-protected-initialization.md`](../history/specs/cfc-protected-initialization.md),
 "Attribution of an initialized value", states the rule this plan changes:
 
 > No owner is bound by such an initialization: the field's `ownerPrincipal`

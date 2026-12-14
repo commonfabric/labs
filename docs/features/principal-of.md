@@ -257,7 +257,7 @@ name still loading as not written, and runs again when it lands.
 ## What the result discloses
 
 What a claim names is public by design. The label-metadata classification in
-[the label-metadata confidentiality design](../specs/cfc-label-metadata-confidentiality.md)
+[the label-metadata confidentiality design](../history/specs/cfc-label-metadata-confidentiality.md)
 §2 classes the `kind` and the `subject` of both claim kinds as public: they are
 the attribution a product displays, and the replica already carries them to
 every client holding the value. So the observation of a claim adds no

@@ -602,7 +602,7 @@ cells are unlinked and merely unguessable.
 Scope is not the whole confidentiality story: a result derived from labeled
 data carries CFC confidentiality labels of its own, so a stored invocation
 record is subject to the same label rules as any other cell
-(`docs/specs/cfc-label-metadata-confidentiality.md`). Retention and readback
+(`docs/history/specs/cfc-label-metadata-confidentiality.md`). Retention and readback
 therefore need checking against those rules, not only against cell scope. The
 same is true of any extracted execution-provenance view: rich `AgentActor`
 metadata may contain a role, tool/session context, or a reference to a

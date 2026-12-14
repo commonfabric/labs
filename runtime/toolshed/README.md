@@ -310,9 +310,9 @@ operation moved it. Only the service writes it: the store refuses it in an
 authored or derived commit, the server's direct write path (`writeDocument`)
 refuses it too, and a branch restore leaves it as it is. A memory server whose
 service writes it advertises `spaceInvitesRevision` in its handshake
-([protocol](../../docs/specs/memory-v2/04-protocol.md#411-websocket)), so a
-client reads the flag on the connection its session is on, from the process that
-tells that session of the move. `ISpaceReplica.invitesRevisionWatchable()`
+([protocol](../../docs/history/specs/memory-v2/04-protocol.md#411-websocket)),
+so a client reads the flag on the connection its session is on, from the process
+that tells that session of the move. `ISpaceReplica.invitesRevisionWatchable()`
 answers `true` only for a session that asked for the default branch, which is
 narrower than the sessions that see the document move: a server that refuses a
 principal the fork it asked for opens its session on the default branch, and
@@ -334,10 +334,10 @@ requires the issuer to remain an explicit OWNER.
 
 The memory server runs the same service for `create`, `list`, `revoke`, and
 `receipts` sent as a `space.invite` request on a memory session on the space
-(`docs/specs/memory-v2/04-protocol.md` §4.3.11). The operation runs as the DID
-the session was opened as, and takes the same body and returns the same result
-as its HTTP route, without the route's per-client rate limits: it is bounded as
-the session's other requests are. A refusal is an error named
+(`docs/history/specs/memory-v2/04-protocol.md` §4.3.11). The operation runs as
+the DID the session was opened as, and takes the same body and returns the same
+result as its HTTP route, without the route's per-client rate limits: it is
+bounded as the session's other requests are. A refusal is an error named
 `SpaceInviteRefusal` carrying the service's code. Redemption cannot be a
 `space.invite`, since the redeeming identity holds no grant on the space and
 cannot open a session on it; instead a `session.open` carries the invitation in
@@ -443,8 +443,8 @@ identities see `invite-unavailable` for unknown, wrong-code, expired, revoked,
 exhausted, or issuer-invalid invitations. Proof failures use `invalid-proof`;
 owner failures use `not-owner`. Every operation, `create`, `redeem`, `preview`,
 `list`, `revoke` and `receipts` alike, on a
-[deleted space](../../docs/specs/random-space-identities.md#deleting-a-space) is
-refused with `space-deleted` and HTTP status 410 (Gone), since no grant can
+[deleted space](../../docs/history/specs/random-space-identities.md#deleting-a-space)
+is refused with `space-deleted` and HTTP status 410 (Gone), since no grant can
 admit anyone to such a space. Over HTTP that check comes after rate limiting,
 proof verification and body validation, so a request that fails any of those
 gets the refusal it would get for a live space, and learns nothing about the

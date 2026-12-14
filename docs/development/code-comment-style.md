@@ -668,7 +668,7 @@ first wins and the conflict is recorded in `$comment`.
 On such a type, then, a doc comment is program output, and a `#hashtag` written
 as an aside becomes a tag whether or not one was meant. Which comment attaches
 where is settled by section 12 of
-[the type mapping spec](../specs/schema-generator/ts_to_json_schema_mapping.md).
+[the type mapping spec](../history/specs/schema-generator/ts_to_json_schema_mapping.md).
 
 ### How one starts
 

@@ -148,7 +148,7 @@ is unique about a recorded time: two messages can carry the same `sentAt`,
 and a time identifies nothing.
 
 Every recorded time is a
-[`FabricEpochNsec`](../space-model-formal-spec/1-fabric-values.md): an exact
+[`FabricEpochNsec`](../../history/specs/space-model-formal-spec/1-fabric-values.md): an exact
 count of nanoseconds since the POSIX epoch, held as a `bigint`.
 
 ## Identity
@@ -207,7 +207,7 @@ shape above doesn't close them off.
 - **Links as items.** Links in a message held as items of their own rather than
   as text inside `body`: both web URLs and in-model links to cells in other
   spaces, including spaces served by other hosts (see [Common Fabric
-  URLs](../fabric-urls.md)). An in-model link would carry its target's label
+  URLs](../../history/specs/fabric-urls.md)). An in-model link would carry its target's label
   across the space boundary, as every link in this design does. A client that
   shows a preview of a web link has to decide who fetches it, since fetching
   tells the linked site that someone is reading.

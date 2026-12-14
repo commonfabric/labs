@@ -1,6 +1,6 @@
 ---
 name: spec-audit
-description: Map and verify the CTS/schema documentation corpus against its normative contracts, implementation, tests, fixtures, and runtime consumers. Use for claim-level audits or updates in docs/specs/ts-transformer, docs/specs/schema-generator, package guidance, and author-facing CTS docs, especially after transformer/schema changes or before releases.
+description: Verify CTS and schema documentation against the package sources, tests, fixtures and runtime consumers. Use for audits of package guidance and author-facing CTS docs.
 ---
 
 # Spec audit: docs vs code for the CTS compiler surface
@@ -14,10 +14,12 @@ load-bearing evidence quickly.
 
 ## The map
 
-- Start at `docs/specs/ts-transformer/README.md` for the corpus and each
-  document's authority. Normative target-language/lowering contracts win over
-  code; descriptive current-behavior and schema-mapping specs follow code and
-  passing tests.
+- For the compiled row language and lowering, start at
+  `docs/specs/compiled-row-runtime/02-pattern-language.md` and
+  `docs/specs/compiled-row-runtime/03-compiler-and-plan.md`. For the CTS
+  implementation, see `base/ts-transformers/AGENTS.md` and
+  `base/schema-generator/AGENTS.md`. The CTS contracts and mapping at cutover
+  are indexed in `docs/history/specs/ts-transformer/README.md`.
 - Ground implementation claims in the relevant canonical constant or source,
   targeted tests, and—where output shape matters—the
   `base/ts-transformers/test/fixtures/**` input/expected corpus. Inspect live

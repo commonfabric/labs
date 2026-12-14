@@ -68,18 +68,18 @@ forward.
 This plan is constrained by the surrounding specs rather than by any specific
 current implementation shape:
 
-- `docs/specs/json_schema.md` defines `ifc` as a schema extension
-- `docs/specs/verifiable-execution/06-cfc-and-trust.md` defines the
+- `docs/history/specs/json_schema.md` defines `ifc` as a schema extension
+- `docs/history/specs/verifiable-execution/06-cfc-and-trust.md` defines the
   path-granular label-map direction and trust terminology
-- `docs/specs/ts-transformer/cfc_authoring_contract.md` defines the authoring
+- `docs/history/specs/ts-transformer/cfc_authoring_contract.md` defines the authoring
   surface for richer `ifc` keys such as `integrity`, `addIntegrity`,
   `requiredIntegrity`, `maxConfidentiality`, `writeAuthorizedBy`, `projection`,
   and collection rules
-- `docs/specs/ts-transformer/cfc_ui_helper_contract.md` defines the UI-helper
+- `docs/history/specs/ts-transformer/cfc_ui_helper_contract.md` defines the UI-helper
   authoring surface that lowers into `ifc.uiContract` hints plus runtime
   `data-ui-*` markers consumed by the trusted UI provenance path
-- `docs/specs/memory-v2/README.md` and
-  `docs/specs/memory-v2/03-commit-model.md` define the seq-addressed JSON write
+- `docs/history/specs/memory-v2/README.md` and
+  `docs/history/specs/memory-v2/03-commit-model.md` define the seq-addressed JSON write
   path and the adjunct/system-entity surfaces we should reuse for schema
   persistence and code identity; phase 1 persists canonical schemas as regular
   v2 entities addressed by `cid:<hash>` so the boundary model does not depend
@@ -464,7 +464,7 @@ therefore carries its own guard:
   that leaves a stored declared confidentiality clause's path with no
   declared entry, unless the space's owner signs it and the clauses are
   theirs alone to release ("What the store refuses of a handed envelope" in
-  [`cfc-stored-envelope.md`](../specs/cfc-stored-envelope.md)). An unsynced
+  [`cfc-stored-envelope.md`](../history/specs/cfc-stored-envelope.md)). An unsynced
   writer can still erase the other components.
 - A guard on a seam governs writes to it, not the runtime entry points that
   write it while doing their own work. The same reach that hands a handler

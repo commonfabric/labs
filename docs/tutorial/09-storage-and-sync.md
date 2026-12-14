@@ -189,7 +189,7 @@ executors rehydrate action read/write indexes across processes).
 ## The SQLite capability (cells as databases)
 
 Patterns can also declare cells that *are* SQLite databases (the
-`sqlite-builtin`, `docs/specs/sqlite-builtin`): the cell's entity id names a
+`sqlite-builtin`, `docs/history/specs/sqlite-builtin`): the cell's entity id names a
 per-`(space, id)` database file. The design is asymmetric, deliberately:
 
 - **Writes** ride inside ordinary commits as `{op: "sqlite", db, sql, params}`

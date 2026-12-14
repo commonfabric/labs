@@ -7,9 +7,9 @@ memory server's history and branch commands, the runtime that runs a fork, and
 the shell's history panel.
 
 The storage rules are in
-[`../specs/memory-v2/06-branching.md`](../specs/memory-v2/06-branching.md),
+[`../history/specs/memory-v2/06-branching.md`](../history/specs/memory-v2/06-branching.md),
 sections 6.15 to 6.18, and the wire commands in
-[`../specs/memory-v2/04-protocol.md`](../specs/memory-v2/04-protocol.md),
+[`../history/specs/memory-v2/04-protocol.md`](../history/specs/memory-v2/04-protocol.md),
 section 4.3.8. Inspecting a store's history offline, without a server, is the
 state inspector's job; see the `state-inspector` skill.
 
@@ -117,7 +117,7 @@ done in a fork is therefore not carried into the space: restoring from a fork
 sets the space back to the step the fork was taken at. A restore that keeps a
 fork's changes is planned as a replay of the fork's events on top of the
 restored step, so that the space's own computation produces the result
-([`06-branching.md`](../specs/memory-v2/06-branching.md), section 6.15.5).
+([`06-branching.md`](../history/specs/memory-v2/06-branching.md), section 6.15.5).
 
 Listing history and forking need the access they read and write with: READ to
 list, WRITE to fork or delete a fork. Restoring needs OWNER. A fork is as
@@ -170,7 +170,7 @@ and cannot fork.
 pieces recorded: the source revisions of every piece the space lists and of
 each piece the caller names beside them, which the panel uses for the piece
 in view, as a piece's own source history holds them
-([`../specs/piece-source-lifecycle.md`](../specs/piece-source-lifecycle.md)),
+([`../history/specs/piece-source-lifecycle.md`](../history/specs/piece-source-lifecycle.md)),
 each with the operation that made it, the pattern the piece pointed at
 afterwards, where that pattern came from, and whether the piece is on that
 revision now. A source revision records the time it was made and no `seq`, so

@@ -6,7 +6,7 @@ Concept design. No implementation or deployment is currently planned. The
 one-shot implementation details remain here so the design can be evaluated
 independently if it is reconsidered.
 
-[Common Fabric URLs](../specs/fabric-urls.md) is the source of truth for URL
+[Common Fabric URLs](../history/specs/fabric-urls.md) records the proposed URL
 syntax, DNS namespace resolution, registry targets, redirects, and displayed
 URLs. This plan describes one implementation of that specification.
 
@@ -46,7 +46,7 @@ random space identities use existing DID routes without this registry.
 
 ## Connected specifications
 
-- [Common Fabric URLs](../specs/fabric-urls.md) is the normative contract. This
+- [Common Fabric URLs](../history/specs/fabric-urls.md) is the archived design. This
   plan does not narrow its namespace, redirect, registration, or presentation
   behavior.
 - [CFC space principals](https://github.com/commonfabric/specs/blob/5fb2c64357f643f7344d00cdb049f0d9e5983ef0/cfc/03-core-concepts.md#361-space-principals)
@@ -58,10 +58,10 @@ random space identities use existing DID routes without this registry.
   makes the ACL the membership record. The displayed-URL algorithm reads that
   ownership fact rather than treating registration ownership as space
   ownership.
-- [Pattern import resolution](../specs/pattern-imports/README.md#open-questions)
+- [Pattern import resolution](../history/specs/pattern-imports/README.md#open-questions)
   keeps stable `cf:` source references DID-based. Browser names resolve through
   Common Fabric URLs before a retained source reference is stored.
-- [Piece source routing](../specs/piece-source-lifecycle.md#common-fabric-browser-link-receipt)
+- [Piece source routing](../history/specs/piece-source-lifecycle.md#common-fabric-browser-link-receipt)
   consumes the ASP and DID produced by Common Fabric URL resolution. The move
   redirect proposed here preserves old browser URLs. Replacing an open storage
   session remains part of the separate space-transfer and runtime-routing work.
@@ -75,7 +75,7 @@ random space identities use existing DID routes without this registry.
 - The [FUSE path specification](../specs/fuse-filesystem/2-path-scheme.md#space-name-resolution)
   uses explicit name-to-DID mappings. It can remember a resolved Common Fabric
   URL, but directory lookup does not claim or derive a registry name.
-- [Toolshed request authentication](../specs/toolshed-access-control.md#request-proof-format)
+- [Toolshed request authentication](../history/specs/toolshed-access-control.md#request-proof-format)
   supplies the existing identity-proof vocabulary for registry mutations.
 - [Toolshed storage configuration](../development/CONFIGURATION.md#memory-store)
   describes Common Memory storage rather than a deployment-wide metadata
@@ -182,7 +182,7 @@ random space identities use existing DID routes without this registry.
 - Define one parser and formatter for Common Fabric paths.
   - Percent-decode each component exactly once before validation.
   - Recognize the optional `@namespace`, optional space, and optional piece DID
-    from [Common Fabric URLs](../specs/fabric-urls.md).
+    from [Common Fabric URLs](../history/specs/fabric-urls.md).
   - Accept namespaces only in the lowercase ASCII DNS-hostname form specified
     there. Enforce its total and per-label byte limits. Reject a trailing dot,
     empty label, uppercase input, and a label whose first or last character is

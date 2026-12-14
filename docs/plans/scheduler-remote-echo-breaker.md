@@ -48,7 +48,7 @@ because every individual run of `A` is healthy:
   bounds *conflict* retries. An echo run reads the foreign value as its fresh
   basis and commits without conflict, so backpressure never engages.
 - **Convergence backoff** (§7.7 of
-  [`../specs/scheduler-v2/README.md`](../specs/scheduler-v2/README.md),
+  [`../history/specs/scheduler-v2/README.md`](../history/specs/scheduler-v2/README.md),
   `PASS_RUN_BUDGET` and the settle cap) bounds a single settle pass that will
   not converge *locally*. Each echo run converges in one pass; the re-trigger
   arrives from outside, between passes, as a fresh remote notification.

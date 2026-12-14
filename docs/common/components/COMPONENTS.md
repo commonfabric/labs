@@ -1486,7 +1486,7 @@ array, `card` is the row itself:
 ## cf-custody-seal
 
 `cf-custody-seal` seals the actor's draft into the custody of a room's trusted
-declassifier policy, as the [custody seal](../../specs/cfc-custody-seal.md)
+declassifier policy, as the [custody seal](../../history/specs/cfc-custody-seal.md)
 specifies. Bind `$draft` to the value to seal, `$terms` to the room's terms
 document, `$policy` to the room's custody policy, and `$sources` to the actor's
 source policy: a list of the actor's own `Context` and `Resource` atoms in the
@@ -1575,7 +1575,7 @@ failure, such as a lost worker connection or a slot the seal did not write,
 shows as an alert. It fires `cf-published` once the published answer is shown,
 with `detail.instance` when this component published it.
 `patterns/examples/cfc-exchange-rules/custody-answer-room.tsx` is a room built
-this way; the [custody seal spec](../../specs/cfc-custody-seal.md) says what it
+this way; the [custody seal spec](../../history/specs/cfc-custody-seal.md) says what it
 does not cover.
 
 ## CFC Authorship

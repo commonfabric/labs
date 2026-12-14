@@ -181,7 +181,7 @@ wrong. These rules hold that agreement:
   the branch's own schema where one branch matched, the schema adopted from
   the hop where a bare branch was the one, and otherwise the compound with the
   branches' markers removed, as
-  [the traversal spec](../specs/space-model/8-traversal.md#merging-branch-results)
+  [the traversal spec](../history/specs/space-model/8-traversal.md#merging-branch-results)
   records. No reading of the schema alone reproduces that, so at a view's
   child such a union is handed to the traverser from the hop, exactly the
   position the parent's eager traversal evaluates, and the merge mints the
@@ -232,7 +232,7 @@ wrong. These rules hold that agreement:
   can say only what such a schema's object and array readings both admit; a
   read that holds the value settles the type first, so an object's key narrows
   through the properties and an array's element through the items, on both
-  paths. [How a step narrows](../specs/json_schema.md#how-a-step-narrows)
+  paths. [How a step narrows](../history/specs/json_schema.md#how-a-step-narrows)
   states the whole rule, including how an enumeration narrows.
 - **Deciding by which keys are there observes each key's existence.** An eager
   read walks every child it selects, and each of those reads consumes the
@@ -309,7 +309,7 @@ holds for an argument that did not resolve because a document it reads is in
 transit. A document whose load has settled is no longer in transit, whether the
 load failed or ended without delivering it, as a load from a space that refuses
 this replica ends, so the run after that clears the result.
-[`speculation.md`](../specs/server-side-execution/speculation.md) §2 states the
+[`speculation.md`](../history/specs/server-side-execution/v2/speculation.md) §2 states the
 rule and the decision behind it.
 
 The view withdraws the record for a refusal it catches itself — the optional
@@ -432,9 +432,9 @@ is the unmarked ones that stand.
 
 - [`immutable-cell-identifiers.md`](immutable-cell-identifiers.md) — the identifiers an
   inline array element is rebased onto.
-- [`../specs/space-model/7-schemas.md`](../specs/space-model/7-schemas.md) —
+- [`../history/specs/space-model/7-schemas.md`](../history/specs/space-model/7-schemas.md) —
   what a schema means on a read.
-- [`../specs/space-model/8-traversal.md`](../specs/space-model/8-traversal.md) —
+- [`../history/specs/space-model/8-traversal.md`](../history/specs/space-model/8-traversal.md) —
   the eager traversal a view has to agree with.
 - [`../development/EXPERIMENTAL_OPTIONS.md`](../development/EXPERIMENTAL_OPTIONS.md)
   — the `lazyMaterialization` flag while it exists.

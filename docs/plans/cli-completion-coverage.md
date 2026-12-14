@@ -35,7 +35,7 @@ needs a space, `--space` is required on every command that reads one, and
 `--space` completes to space DIDs discovered from local stores while a caller
 often knows a Home-space display label instead. A DID does not reveal that
 personal label. The dormant
-[Common Fabric URL registry](../specs/fabric-urls.md) concept describes a
+[Common Fabric URL registry](../history/specs/fabric-urls.md) concept describes a
 different possible public naming source, but no deployment is planned and this
 completion plan does not depend on it.
 

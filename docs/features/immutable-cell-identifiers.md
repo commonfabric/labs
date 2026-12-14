@@ -208,6 +208,6 @@ stripping an entity scheme. `hasEntityUriScheme` returns false and
 
 ## Related documents
 
-- [Computed cell identity](../specs/computed-cell-identity.md)
-- [Identity and references](../specs/space-model/3-identity-and-references.md)
-- [The memory protocol](../specs/memory-v2/04-protocol.md)
+- [Computed cell identity](../history/specs/computed-cell-identity.md)
+- [Identity and references](../history/specs/space-model/3-identity-and-references.md)
+- [The memory protocol](../history/specs/memory-v2/04-protocol.md)

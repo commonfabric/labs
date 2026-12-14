@@ -1268,7 +1268,7 @@ files, and why `deno task check-local-program` refuses a
   conversation fixtures.
 - [UI_TESTING.md](UI_TESTING.md) — testing shadow DOM components in browser
   integration tests.
-- [../specs/pattern-update-testing.md](../specs/pattern-update-testing.md) —
+- [../history/specs/pattern-update-testing.md](../history/specs/pattern-update-testing.md) —
   the two CI gates standing between an incompatible pattern and every piece
   running it: contract compatibility (`deno task pattern-compat`) and state
   continuity (`deno task pattern-vintage`), what each proves, and what an
@@ -1276,4 +1276,4 @@ files, and why `deno task check-local-program` refuses a
 - [../common/workflows/pattern-testing.md](../common/workflows/pattern-testing.md)
   — writing and running pattern tests with `cf test`. The agent-oriented version
   is [../common/ai/pattern-testing-guide.md](../common/ai/pattern-testing-guide.md),
-  and the design reference is [../specs/PATTERN_TESTING_SPEC.md](../specs/PATTERN_TESTING_SPEC.md).
+  and the design reference is [../history/specs/PATTERN_TESTING_SPEC.md](../history/specs/PATTERN_TESTING_SPEC.md).

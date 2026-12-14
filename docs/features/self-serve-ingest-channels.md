@@ -3,7 +3,7 @@
 *Minting an ingest channel is a user action — "let my own device write into my own space." A user holding their own identity key mints into a space they own, with no operator in the loop. This closes the create-authorization gap named in [ingest-channels-journal-sink.md](../plans/ingest-channels-journal-sink.md) §"Security model & the create-authorization gap".*
 
 **Status:** implemented, mounted on every deployment · **Updated:**
-2026-10-09 · **Depends on:** the landed `journal` sink (labs #4446) and first-party HTTP request proofs (`docs/specs/toolshed-access-control.md`)
+2026-10-09 · **Depends on:** the landed `journal` sink (labs #4446) and first-party HTTP request proofs (`docs/history/specs/toolshed-access-control.md`)
 
 ---
 
@@ -154,7 +154,7 @@ authority. So: a narrow predicate, in a toolshed seam, with its own tests.
   `base/api/cfc.ts:66-71` already describes the `ExternalIngest` mark as "an
   owner-granted, revocable append authority held by an outside service." This
   makes the registration literally that. When CFC grant records
-  (`audience`/`expiresAt`/`revoked`, `docs/specs/cfc-persisted-declassification.md:63-75`)
+  (`audience`/`expiresAt`/`revoked`, `docs/history/specs/cfc-persisted-declassification.md:63-75`)
   extend from read-side declassification to write authority, the registration
   migrates into that envelope and the ACL check becomes a capability check —
   same seam, same shape.
@@ -189,7 +189,7 @@ genesis commit needs — and grants it only what the ACL says after that
 OWNER, and on an already-valid ACL the only constraints are shape plus "at least
 one concrete OWNER survives" (`runtime/memory/acl.ts`). New spaces are created
 with a random key that signs genesis and is then dropped
-([random space identities](../specs/random-space-identities.md)). A space
+([random space identities](../history/specs/random-space-identities.md)). A space
 created before that, however, was given a key derived from a public passphrase
 and its name, and while the server still treated the space DID as a permanent
 owner, anyone could sign as such a space and write `{ attacker: "OWNER" }` into
@@ -242,7 +242,7 @@ concrete:
 1. The data plane carries `cors({ origin: "*" })` (`ingest.index.ts`).
    Mounting a credentialed control plane under a wildcard-CORS prefix violates a
    written invariant: "The protected routes do not expose wildcard CORS"
-   (`docs/specs/toolshed-access-control.md`).
+   (`docs/history/specs/toolshed-access-control.md`).
 2. `POST /api/ingest/channels` collides with `POST /api/ingest/:id` at the
    router.
 3. Data plane and control plane should not share middleware. Keep `ingest` and
@@ -287,7 +287,9 @@ otherwise force arbitrary allocation with a garbage signature.
 
 ### Client
 
-`cf ingest mint|ls|rotate|revoke`, alongside `cf acl`. A mint decides what
+`cf ingest` manages channels. Use `cf ingest mint` to create a channel,
+`cf ingest ls` to list channels, `cf ingest rotate` to replace a token and
+`cf ingest revoke` to disable a channel. A mint decides what
 kind of channel it makes, which cannot change afterwards: a device channel,
 records in per-day partition cells under a cause prefix that a device POSTs
 to with the token, or, when the mint names a target cell and carries a
@@ -342,7 +344,7 @@ Four hazards that this change introduces or amplifies, each with its fix:
 
 1. **Replay mints a live credential.** There is no replay cache on first-party
    proofs; TLS is the assumed defense
-   (`docs/specs/toolshed-access-control.md:94-110`). On the three routes
+   (`docs/history/specs/toolshed-access-control.md:94-110`). On the three routes
    protected today, a replay re-runs an action. On `mint`/`rotate`, a replay
    **returns a fresh live token to whoever replays the bytes**, converting a
    ≤300s window into permanent append authority — and silently killing the
@@ -427,7 +429,7 @@ revoked?: { at: string; by: string }; // an audit record, not a deletion
 ```
 
 These are the exact envelope fields of `CfcGrant`
-(`docs/specs/cfc-persisted-declassification.md:63-75`), which is real code
+(`docs/history/specs/cfc-persisted-declassification.md:63-75`), which is real code
 (`runtime/runner/src/cfc/grants.ts`) — but not usable as-is here, since grant
 writes require a trusted builtin identity and `space === owner`
 (`grants.ts:411-421`), which the toolshed operator cannot satisfy on a user's

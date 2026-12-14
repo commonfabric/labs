@@ -112,8 +112,8 @@ matches that copy, so a name on a pill is one a `#` query in the same editor
 offers back for the same destination — as far as the query's grammar reaches,
 the sigil taking digits, so a collection naming its members in words has those
 names shown but not offered. That is the round trip
-`docs/specs/collection-naming.md` asks of a rendered spelling, under "Choosing
-the spelling".
+`docs/history/specs/collection-naming.md` asks of a rendered spelling, under
+"Choosing the spelling".
 
 A name is shown only while the editor can find it that way. A universe that
 changes takes every pill's name away until its rows have resolved again, and
@@ -124,18 +124,19 @@ subscription, so a mention whose destination has not delivered its title yet
 still shows it.
 
 The document's own text does not change. The label is the person's wording and
-the short name is display, which is what `docs/specs/collection-naming.md`
-settles under "Rendering": a reference's spelling is computed from where it is
-read and is never stored. The name reaches the view as a `setRefShortNames`
-effect, is held in `refShortNameField`, and lands on the pill as a
-`data-short-name` attribute the stylesheet renders.
+the short name is display, which is what
+`docs/history/specs/collection-naming.md` settles under "Rendering": a
+reference's spelling is computed from where it is read and is never stored. The
+name reaches the view as a `setRefShortNames` effect, is held in
+`refShortNameField`, and lands on the pill as a `data-short-name` attribute the
+stylesheet renders.
 
 Being display, it does not travel. Generated content sits in no text node, so
 the number is absent from `textContent`, from a copy taken out of the editor,
 and from anything reading the raw body — a copy carries the document's own text,
 which is the label and the key. That is a bound rather than a gap: the spelling
 a reference needs once it leaves is the fully qualified form
-`docs/specs/collection-naming.md` describes under "Copying", which is a
+`docs/history/specs/collection-naming.md` describes under "Copying", which is a
 clipboard flavor nothing here writes yet.
 
 ## Two triggers, one mention
@@ -244,9 +245,9 @@ destination outright, while `#42` names a member of whichever collection is
 being read through.
 
 A mention is therefore made where an author picks a destination, and what gets
-stored is the destination. That is `docs/specs/collection-naming.md` under
-"Storage": references canonicalize on write, and the bare form is settled at
-authoring time, in the context the author is typing in. Scanning later would
+stored is the destination. That is `docs/history/specs/collection-naming.md`
+under "Storage": references canonicalize on write, and the bare form is settled
+at authoring time, in the context the author is typing in. Scanning later would
 resolve it in whatever context the text ended up in, against a namespace that
 has since grown — a `#42` written on one board and pasted into a note under
 another would acquire a destination nobody chose.

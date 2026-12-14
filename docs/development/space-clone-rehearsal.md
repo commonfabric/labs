@@ -363,7 +363,7 @@ These are all failures that actually happened, not hypotheticals:
   earlier release than that. So while the piece's running pattern loads, it
   keeps that pattern; only one that cannot load, with no recorded move from the
   offered source, takes the earlier release as a rescue
-  ([pattern updates](../specs/pattern-imports/pattern-updates.md), step 4 of the
+  ([pattern updates](../history/specs/pattern-imports/pattern-updates.md), step 4 of the
   loop). Nothing reports it: opening the piece starts its old pattern, and a
   rehearsal of an update that never happened passes every check here. Serve
   with `TOOLSHED_RELEASED_AT`, as step 2 does, and check that the piece's

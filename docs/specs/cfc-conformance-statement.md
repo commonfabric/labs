@@ -1,5 +1,8 @@
 # CFC conformance statement: the reactive-runtime profile
 
+This statement covers the runner adapters and the agent harness. For the
+compiled row engine, see [Labels and policy](compiled-row-runtime/08-labels-and-policy.md).
+
 The Contextual Flow Control specification in `commonfabric/specs` under `cfc/`
 says, in §18.6.4 of `18-runtime-implementation-profiles.md`, that a deployment
 claiming the reactive-runtime profile MUST document nine things. This document
@@ -39,9 +42,9 @@ renamed, moved or changes what it decides; whenever a dial default in
 changes in the specification; and whenever the snapshot is regenerated, at
 which point every section is checked against the specification at the new
 commit and the pin above is updated. Each item marked "not established" below
-is a follow-up tracked under "Conformance statement follow-ups" in
-[`cfc-runner-future-work.md`](cfc-runner-future-work.md); establishing one
-replaces the sentence here with what was found, in which direction.
+needs a finding here when resolved, including the direction of any
+non-conformance. The [runner audit](../history/specs/cfc-runner-future-work.md)
+records the follow-ups identified at cutover.
 
 ## 1. The relevance mechanism (§18.6.1)
 
@@ -131,7 +134,7 @@ snapshot of `addUnique` in `cell.ts`;
 `storedQueryState` and `storedRequestHash` in `builtins/sqlite-builtins.ts`;
 `storedCellsRead` in `builtins/fetch.ts`; the setup's comparison of the
 projection it builds with the stored result (`#nextResultProjection` in
-`runner.ts`); and the document-root read in `storage/v2-transaction.ts`. [`cfc-write-destination-reads.md`](cfc-write-destination-reads.md)
+`runner.ts`); and the document-root read in `storage/v2-transaction.ts`. [`cfc-write-destination-reads.md`](../history/specs/cfc-write-destination-reads.md)
 is the design, with the unobservability argument under "Why the exclusion
 carries no label out" and the residual under "What it costs".
 
@@ -161,7 +164,7 @@ check, and in conflict detection.
 `builtins/` the collection builtins `map.ts`, `filter.ts`, `flatmap.ts`,
 `aggregate.ts`, `collection-index.ts`, `collection-index-membership.ts`,
 `resume-republish.ts` and `scope-policy.ts`.
-[`cfc-observation-classes.md`](cfc-observation-classes.md) §6 describes the
+[`cfc-observation-classes.md`](../history/specs/cfc-observation-classes.md) §6 describes the
 class.
 
 **Non-conformances, with direction.**
@@ -315,7 +318,7 @@ statement.
 
 - The mint is omitted when the writing identity is ambiguous or the join is
   empty: an under-claim of integrity, the fail-safe direction, stated in
-  [`cfc-transformed-by-input-witnesses.md`](cfc-transformed-by-input-witnesses.md)
+  [`cfc-transformed-by-input-witnesses.md`](../history/specs/cfc-transformed-by-input-witnesses.md)
   under "What fails closed".
 - A schema declaration carrying `TransformedBy` is admitted as declared,
   where §15.4 requires the runtime to refuse or strip the atom at admission.
@@ -366,7 +369,7 @@ statement.
   observation and the flow of external content join as read. The integrity
   that satisfied a rule is recorded on the derived value's `TransformedBy`
   only where the input-witness summary retains it
-  ([`cfc-transformed-by-input-witnesses.md`](cfc-transformed-by-input-witnesses.md)),
+  ([`cfc-transformed-by-input-witnesses.md`](../history/specs/cfc-transformed-by-input-witnesses.md)),
   an under-claim of integrity. And a refusal names no read for a clause a
   rule rewrote, since the sources are matched on the clause as stored.
 - Within one location, `labelForEntriesAtPath` in `cfc/consumed-label.ts` unions
@@ -532,7 +535,7 @@ dials.
 - A served run is measured as any run is: its whole join fits a target by
   §8.12.4 and the options of §8.12.5, whichever store a clause was read from.
   A serving host reads what its acting principal's own runtime could not
-  (`docs/specs/server-side-execution/protocol.md` §2b, "read a foreign doc"),
+  (`docs/history/specs/server-side-execution/v2/protocol.md` §2b, "read a foreign doc"),
   so a served run can carry a clause its acting principal does not satisfy
   into a store that principal reads, where it lands labeled. Two boundaries
   then let it out, and both are open: an under-taint each. The memory server
@@ -577,7 +580,7 @@ document is ensured; equality is computed after the cross-space transform of
 
 - With `cfcContentAddressedLabels` on, its default, a stored version-1
   envelope with unchanged labels is rewritten once in version 2;
-  [`content-addressed-cfc-labels.md`](content-addressed-cfc-labels.md) under
+  [`content-addressed-cfc-labels.md`](../history/specs/content-addressed-cfc-labels.md) under
   "Idempotence and the merge loop" and `SC-11` state this as the one
   exception. It is an extra write with no taint direction.
 - The runtime drops a per-value entry whose clauses the declared component
@@ -679,9 +682,9 @@ entry when a deleted path is re-created. Cross-space persistence commits the
 source-bearing fields of atoms through `transformCfcLabelForCrossSpacePersist`
 in `cfc/label-representation.ts`, classified by
 `runtime/memory/v2/cfc-label-fields.ts`, under `cfcLabelMetadataProtection:
-enforce`. [`cfc-template-population.md`](cfc-template-population.md),
-[`cfc-observation-classes.md`](cfc-observation-classes.md) and
-[`cfc-label-metadata-confidentiality.md`](cfc-label-metadata-confidentiality.md)
+enforce`. [`cfc-template-population.md`](../history/specs/cfc-template-population.md),
+[`cfc-observation-classes.md`](../history/specs/cfc-observation-classes.md) and
+[`cfc-label-metadata-confidentiality.md`](../history/specs/cfc-label-metadata-confidentiality.md)
 are the designs.
 
 The two owner releases of §8.12.7, routes 2c and 2d, are the operations that
@@ -694,7 +697,7 @@ privileged write, and `planConfidentialityRelease` in
 stated, its recommended refusal of a request the path would still show an
 unkept clause after included; the request is an authenticated host command
 and the record a create-only receipt
-([`cfc-persisted-declassification.md`](cfc-persisted-declassification.md)
+([`cfc-persisted-declassification.md`](../history/specs/cfc-persisted-declassification.md)
 §3.3). A release at a link slot lowers the link-carried component stored
 there, and its refusal reads the path without the link's target, whose content
 labels §8.12.8 excludes from that component.

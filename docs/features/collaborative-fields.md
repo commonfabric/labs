@@ -22,7 +22,7 @@ existing debounce behavior keep their existing whole-value write path.
 
 Live participant names, carets, and selections travel over the memory
 connection the runtime already holds, as presence rooms the memory server
-relays ([`../specs/memory-v2/04-protocol.md`](../specs/memory-v2/04-protocol.md),
+relays ([`../history/specs/memory-v2/04-protocol.md`](../history/specs/memory-v2/04-protocol.md),
 section 4.13). A room lives under a space and holds one membership per
 connection, owned by the session that joined it; the server remembers each
 member's latest record and nothing else, receives no document contents or
@@ -172,7 +172,7 @@ plus a hash of the entity id, scope and path), in the field's own scope, and
 its value is a map from anchor id to offset. Anyone who may write the space
 changes the anchors by writing that document, as they would any entity, and
 Memory refuses a write that leaves anything other than such a map in it
-([`../specs/memory-v2/07-op-views-and-annotations.md`](../specs/memory-v2/07-op-views-and-annotations.md),
+([`../history/specs/memory-v2/07-op-views-and-annotations.md`](../history/specs/memory-v2/07-op-views-and-annotations.md),
 §7.8). In the transaction that integrates an edit, Memory rewrites the
 document's value where the edit moved an anchor, and labels every anchor
 with the field's confidentiality, moved or not, as described below. The rest
@@ -332,5 +332,5 @@ OpenTelemetry instruments use the `ct.memory.operation.*` prefix for accepted
 apply count, transform suffix length, submitted payload bytes, integration
 duration, reset count, codec failures, and observed active-watch count.
 
-The normative storage and protocol contract is
-[`../specs/memory-v2/07-op-views-and-annotations.md`](../specs/memory-v2/07-op-views-and-annotations.md).
+The Memory v2 storage and protocol design is archived in
+[`../history/specs/memory-v2/07-op-views-and-annotations.md`](../history/specs/memory-v2/07-op-views-and-annotations.md).

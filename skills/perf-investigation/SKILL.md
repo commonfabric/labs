@@ -164,10 +164,9 @@ running server's main thread over the inspector, and `heap-retained.ts` and
 without knowing which arm it was on describes neither. Under the ON arm servers
 do the compute that is stored, clients commit only intent, and a client's own
 derivation runs divert into a process-local speculation overlay — an echo. The
-registry entry in `docs/development/EXPERIMENTAL_OPTIONS.md` defines both arms;
-`docs/specs/server-side-execution/testing.md` binds how they are measured. What
-follows is what to have in mind before pointing an instrument anywhere, the
-walkthrough's server section being where the requests and their fields live.
+registry entry in `docs/development/EXPERIMENTAL_OPTIONS.md` defines both arms.
+For compiled row measurements, use
+`docs/specs/compiled-row-runtime/01-targets-and-measurement.md`.
 
 **The posture is a fact you check, not one you set.** Which arm a server is on,
 and which arm the browser shell was _built_ for, are both one request away — and
@@ -220,15 +219,12 @@ the later of the two signals by construction, so its share is a read on how long
 the client held a value it had already been told about — which is the half of an
 interaction's latency that no server-side counter can see.
 
-**The workload stays uninstrumented.**
-`docs/specs/server-side-execution/testing.md` §1 makes this binding for v2
-measurement, and it is the one rule here that cuts against the rest of this
-skill: probes added to the measured path warm it and understate its cost, which
-is how v1 measured itself faster than it was. Under ON the reach is longer than
-it looks, because the server runs the same pattern code — a probe added for the
-client arm is now also running inside the wave it is timing. Instrument the
-runtime and the serving loop, which every arm shares; leave the workload
-byte-identical across arms and read the difference from outside.
+**The workload stays uninstrumented.** Probes added to the measured path warm it
+and understate its cost. Under ON the reach is longer than it looks, because the
+server runs the same pattern code — a probe added for the client arm is now also
+running inside the wave it is timing. Instrument the runtime and the serving
+loop, which every arm shares; leave the workload byte-identical across arms and
+read the difference from outside.
 
 ## The logger names it; the profiler weighs it
 

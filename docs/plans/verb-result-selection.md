@@ -303,7 +303,7 @@ follow-up cleanup on a separate review path, and nothing here depends on it.
 
 **A bare hash is not a complete identity**, which is why the emitted form keeps
 its scheme. An entity's kind lives only there and the hash preimage is kind-free
-([computed-cell-identity.md](../specs/computed-cell-identity.md)), so stripping
+([computed-cell-identity.md](../history/specs/computed-cell-identity.md)), so stripping
 to `fid1:<h>` discards the distinction and re-resolving silently defaults to the
 `of:` sibling.
 

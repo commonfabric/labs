@@ -75,7 +75,7 @@ Concurrent requests may create unreferenced candidate spaces. A crash before
 the association commits can leave one as well. These candidates receive no
 meeting panels, Home entry or invitations from this operation, and are
 abandoned under the ordinary
-[random space creation contract](../specs/random-space-identities.md). A daemon
+[random space creation contract](../history/specs/random-space-identities.md). A daemon
 never receives its losing candidate as the canonical result. Once the
 association commits, retries, process restarts and later participants return
 the retained address without creating another candidate. Before requesting an

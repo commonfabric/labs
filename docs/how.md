@@ -512,7 +512,7 @@ status, and where it is headed.
 
 Attestation — what would let a machine prove which runtime it is running
 before your data arrives — is specified rather than built.
-`docs/specs/verifiable-execution/` has the commit model, receipts, the
+`docs/history/specs/verifiable-execution/` has the commit model, receipts, the
 append-only log, and the trust profiles a verifier uses to say how much
 of a claim it will take on evidence. That is a larger shape than this
 document covers, including receipts that leave the fabric as claims other
