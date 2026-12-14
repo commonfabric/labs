@@ -66,6 +66,7 @@ pub(crate) enum Ty {
     Opaque,
     Principal,
     CurrentPrincipal,
+    AnyOf(Rc<Vec<Ty>>),
     Bytes,
     View,
     Regex,
@@ -288,6 +289,7 @@ impl Ty {
             Self::Opaque => "Opaque",
             Self::Undefined | Self::Void => "Unit",
             Self::Writable(_) => "FieldRef",
+            Self::AnyOf(_) => "AnyOf",
             Self::CurrentPrincipal => "CurrentPrincipal",
             Self::Principal => "Principal",
             Self::Bytes => "Bytes",
@@ -411,8 +413,11 @@ pub(crate) struct Facts<'a> {
     pub utc: Map<(String, u32, u32), &'a Expression<'a>>,
     pub regions: Map<(String, u32), usize>,
     pub applications: Map<(String, u32), Key>,
+    pub bound_contracts: Map<(String, u32), (Ty, Ty)>,
     pub instance_args: Map<(String, u32), Ty>,
     pub instance_sites: Map<(String, u32), String>,
+    pub listing_permissions: Set<(String, u32)>,
+    pub record_policies: Map<(String, u32), (String, Option<Ty>)>,
     pub decorated_records: Set<(String, u32)>,
     pub sender_handlers: Set<(String, u32)>,
     pub writes: Set<(String, u32)>,
@@ -713,6 +718,32 @@ impl<'a> Checker<'a, '_> {
                         }
                     }
                     true
+                }
+                (T::Pattern(input, output), T::Pattern(expected, minimum)) => {
+                    let (Some(parameters), Some(arguments), Some(required)) =
+                        (input.fields(), expected.fields(), minimum.fields())
+                    else {
+                        return Ok(false);
+                    };
+                    // Calls through the minimum must supply every required parameter
+                    // and may never supply a parameter already removed by bind().
+                    if arguments.keys().any(|key| !parameters.contains_key(key)) {
+                        return Ok(false);
+                    }
+                    for (name, field) in parameters {
+                        if let Some(arg) = arguments.get(name) {
+                            if (arg.default
+                                && !field.default
+                                && !matches!(field.ty, T::Optional(_)))
+                                || !c.assignable(&arg.ty, &field.ty)?
+                            {
+                                return Ok(false);
+                            }
+                        } else if !field.default && !matches!(field.ty, T::Optional(_)) {
+                            return Ok(false);
+                        }
+                    }
+                    c.assignable(output, &T::Record(required.clone().into()))?
                 }
                 (T::Instance(actual), T::Instance(required)) => {
                     let Some(fields) = required.fields() else {

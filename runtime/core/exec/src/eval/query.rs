@@ -355,7 +355,7 @@ impl Read<'_, '_> {
             .skip(results.len())
         {
             let usage = &demand[i];
-            let rows = if let Some(rows) = filtered.take() {
+            let mut rows = if let Some(rows) = filtered.take() {
                 rows
             } else if let Some((source, key)) = usage.fused.clone() {
                 let Operator::Window { spec, .. } = &node.operator else {
@@ -382,6 +382,25 @@ impl Read<'_, '_> {
             } else {
                 Vec::new()
             };
+            // Apply a provider-approved omission only at the requested edge.
+            // In particular it must not pull older rows into a bounded window.
+            if self.evaluator.plan.interface.listing_reads.get(&id) == Some(&NodeId(i as u32)) {
+                self.charge(rows.len())?;
+                let mut kept = Vec::new();
+                for row in rows {
+                    let key = row_key(&row.record)?;
+                    // LABEL-41 keeps the private audit separate from the result.
+                    if !self
+                        .evaluator
+                        .world
+                        .listing_omissions
+                        .contains_key(&(id, key.clone()))
+                    {
+                        kept.push(row)
+                    }
+                }
+                rows = kept;
+            }
             if !usage.windowed && rows.len() > MAX_ELEMENTS {
                 return Err(Refusal::Limit);
             }
@@ -877,10 +896,10 @@ impl Read<'_, '_> {
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn scan(&mut self, relation: RelationId, references: bool) -> Result<Rows, Refusal> {
-        let skip = self
-            .queries
-            .last()
-            .is_some_and(|id| self.evaluator.plan().queries[id].row_set_mode == RowSetMode::Skip);
+        let skip = self.queries.last().is_some_and(|id| {
+            self.evaluator.plan().queries[id].row_set_mode == RowSetMode::Skip
+                && !self.evaluator.plan.interface.listing_reads.contains_key(id)
+        });
         if skip {
             if !self.evaluator.plan().relations[&relation].allow_skip {
                 return Err(Refusal::Refused);

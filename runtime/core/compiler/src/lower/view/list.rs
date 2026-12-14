@@ -4,6 +4,7 @@ use super::*;
 
 #[derive(Default)]
 struct Pipeline {
+    skip: Option<NodeId>,
     nodes: Vec<QueryNode>,
     inputs: Set<ViewInput>,
     parameters: Vec<Parameter>,
@@ -719,7 +720,7 @@ impl<'a> Lower<'a, '_> {
                 rel.policies.existence,
                 rel.policies.write_ceiling != rel.policies.declared_floor,
             ));
-            if pipe.wish.is_some() {
+            if pipe.wish.is_some() || slot.field.is_some() {
                 let input = slot.input;
                 pipe.inputs.insert(ViewInput::Binding { input });
                 return Ok(pipe.add(
@@ -814,6 +815,17 @@ impl<'a> Lower<'a, '_> {
                     }
                     _ => Err(Error::error(&file, "PLAN-61", "unsupported list stage")),
                 }
+            }
+            Ty::Author(name) if name == "listWithSkip" => {
+                let edge = self.list_source(pipe, args[0], depth + 1)?;
+                if pipe.skip.replace(edge.node).is_some() {
+                    return Err(Error::error(
+                        &file,
+                        "PLAN-61",
+                        "request skip once per listing",
+                    ));
+                }
+                Ok(edge)
             }
             Ty::Author(name) if name == "searchText" => {
                 let from = self.list_source(pipe, args[0], depth + 1)?;
@@ -999,14 +1011,57 @@ impl<'a> Lower<'a, '_> {
         p: &mut Projection,
         c: &'a CallExpression<'a>,
     ) -> Result<TemplateNode> {
-        let path = &self.lists[&(f.file.clone(), c.span.start)];
-        let view = ViewId(self.lock.views.active[path]);
-        let template = TemplateId(self.lock.templates.active[path]);
+        let path = self.lists[&(f.file.clone(), c.span.start)].clone();
         let source = c
             .callee
             .as_member_expression()
             .ok_or_else(|| f.fail("expected a mapped list"))?
             .object();
+        let mut choice = source.get_inner_expression();
+        for _ in 0..64 {
+            let Expression::Identifier(id) = choice else {
+                break;
+            };
+            let Some(init) = self
+                .graph
+                .symbol(&f.file, id)
+                .and_then(|key| self.graph.initializer(&key))
+            else {
+                break;
+            };
+            choice = init.get_inner_expression();
+        }
+        if matches!(choice, Expression::ConditionalExpression(_)) {
+            return self.list_arm(f, p, c, choice, &path);
+        }
+        self.list_arm(f, p, c, source, &path)
+    }
+
+    // Each branch owns a separate list query. Mounting the chosen template
+    // demands only its comparator, including for strict reads of labeled keys.
+    fn list_arm(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        c: &'a CallExpression<'a>,
+        source: &'a Expression<'a>,
+        path: &str,
+    ) -> Result<TemplateNode> {
+        if let Expression::ConditionalExpression(branch) = source.get_inner_expression() {
+            let ids = [0, 1]
+                .map(|i| TemplateId(self.lock.templates.active[&format!("{path}/{i}/region")]));
+            return self.branch_template(f, p, &branch.test, ids, |this, inner, arm, i| {
+                this.list_arm(
+                    inner,
+                    arm,
+                    c,
+                    [&branch.alternate, &branch.consequent][i],
+                    &format!("{path}/{i}"),
+                )
+            });
+        }
+        let view = ViewId(self.lock.views.active[path]);
+        let template = TemplateId(self.lock.templates.active[path]);
         p.nodes += 1;
         // A literal tuple has a fixed child count and captures the enclosing
         // item. Each child still computes its own event and attribute values.
@@ -1073,6 +1128,9 @@ impl<'a> Lower<'a, '_> {
         let from = self.list_source(&mut pipe, source, 0)?;
         let output = self.project(&mut pipe, from, c, Some((view, template)))?;
         let query = QueryId(view.0);
+        if let Some(source) = pipe.skip {
+            self.plan.interface.listing_reads.insert(query, source);
+        }
         let last = self.pipeline_labels(query, &mut pipe);
         self.sinks.push(Sink {
             destination: Trace::new(),
@@ -1109,7 +1167,11 @@ impl<'a> Lower<'a, '_> {
                 viewer_dependent: inputs.contains(&ViewInput::Viewer),
                 inputs,
                 identity: key.clone(),
-                row_set_mode: RowSetMode::Strict,
+                row_set_mode: if pipe.skip.is_some() {
+                    RowSetMode::Skip
+                } else {
+                    RowSetMode::Strict
+                },
                 evaluation: Evaluation::Recompute,
                 guards: pipe.guards,
             },

@@ -5,8 +5,10 @@
 
 // deno-lint-ignore cf-package/no-self-import -- This survey exercises the public authoring entry point.
 import {
+  type AllowListingSkip,
   type AnyOf,
   type Confidential,
+  type CurrentPrincipal,
   handler,
   type InstanceRef,
   pattern,
@@ -14,14 +16,20 @@ import {
   type Principal,
 } from "@commonfabric/pattern-language";
 
-import type { ChatHost } from "./interfaces.ts";
+import type { ChatHost, MessageBody } from "./interfaces.ts";
 
 /** Either party to the exchange, including its existence. */
 type Audience = readonly [
   AnyOf<
     readonly [
-      { type: "https://commonfabric.org/cfc/survey/Sender" },
-      { type: "https://commonfabric.org/cfc/survey/Recipient" },
+      {
+        type: "https://commonfabric.org/cfc/atom/User";
+        subject: { input: "sender" };
+      },
+      {
+        type: "https://commonfabric.org/cfc/atom/User";
+        subject: { input: "recipient" };
+      },
     ]
   >,
 ];
@@ -43,25 +51,49 @@ interface Input {
 
 /** Message whose existence and contents share the same audience. */
 export const Whisper = pattern((
-  state: PatternState<Confidential<Input, Audience>>,
+  state: PatternState<AllowListingSkip<Confidential<Input, Audience>>>,
 ) => ({
   summary: state.summary,
   activity: state.activity,
 }));
 
+/** Before creation the event binds the sender through authenticated context. */
+type SenderAudience = readonly [
+  AnyOf<
+    readonly [
+      {
+        type: "https://commonfabric.org/cfc/atom/User";
+        subject: CurrentPrincipal;
+      },
+      {
+        type: "https://commonfabric.org/cfc/atom/User";
+        subject: { input: "recipient" };
+      },
+    ]
+  >,
+];
+
 /** Bound by the sender to the chosen conversation and recipient. */
 export const sendWhisper = handler<
-  { summary: Confidential<string, Audience> },
+  { summary: Confidential<string, SenderAudience> },
   { chat: InstanceRef<Pick<ChatHost, "post">>; recipient: Principal }
 >(
   ({ summary }, { chat, recipient }, { issuer, time }) => {
-    const body = Whisper({
+    const body: InstanceRef<MessageBody<string>> = Whisper({
       sender: issuer,
       recipient,
-      summary,
+      summary: `${summary}`,
       activity: time,
     });
     // RULING-PENDING(CORE-102) The poster and the sender are the same person.
     chat.post({ body });
   },
 );
+
+/** Sender-side entry for creating and posting the protected instance atomically. */
+export const WhisperSender = pattern((
+  state: PatternState<{
+    chat: InstanceRef<Pick<ChatHost, "post">>;
+    recipient: Principal;
+  }>,
+) => ({ sendWhisper: sendWhisper(state) }));

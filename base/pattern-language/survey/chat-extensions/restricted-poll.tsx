@@ -17,7 +17,10 @@ import {
 
 /** Audience named by this instance's reader roster. */
 type Readers = readonly [
-  { type: "https://commonfabric.org/cfc/survey/RestrictedPollReader" },
+  {
+    type: "https://commonfabric.org/cfc/atom/User";
+    subject: { input: "readers" };
+  },
 ];
 
 /** Option whose identity is independent of its display name. */

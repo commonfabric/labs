@@ -117,10 +117,33 @@ impl Machine<'_, '_, '_> {
                 event,
             } => {
                 let receiver = self.arg(frame, member)?;
-                (
-                    Destination::Member(interface, verb),
-                    Change::SendMember(receiver, interface, verb, self.payload(frame, event)?),
-                )
+                let payload = self.payload(frame, event)?;
+                if let Some(setter) = self
+                    .plan
+                    .interface
+                    .member_setters
+                    .get(&interface)
+                    .and_then(|setters| setters.get(&verb))
+                {
+                    let writer = self
+                        .environment
+                        .world
+                        .member_writers
+                        .get(&(Self::handle(&receiver)?, interface, setter.field))
+                        .ok_or_else(Failure::policy_unavailable)?
+                        .clone();
+                    self.use_read_label(&receiver.label)?;
+                    self.use_read_label(&writer.label)?;
+                    (
+                        Destination::Verb(Self::handle(&writer)?),
+                        Change::SendVerb(writer, payload),
+                    )
+                } else {
+                    (
+                        Destination::Member(interface, verb),
+                        Change::SendMember(receiver, interface, verb, payload),
+                    )
+                }
             }
             SendVerb { reference, event } => {
                 let receiver = self.arg(frame, reference)?;
@@ -352,6 +375,84 @@ impl Machine<'_, '_, '_> {
                 self.branch_on()?;
                 for argument in &arguments {
                     self.inspect(argument, true)?;
+                }
+                if *op == LibraryOpId::UNAVAILABLE {
+                    return self.immutable_result(Value::Bool(matches!(
+                        *arguments[0].value,
+                        Value::Reason(_)
+                    )));
+                }
+                if let Some((kind, receiver, field)) = op.member_parts() {
+                    let TypeDef::Reference {
+                        kind: RefKind::Instance { interface },
+                    } = self.plan.types[receiver.0 as usize]
+                    else {
+                        return Err(Failure::invalid_plan());
+                    };
+                    let handle = Self::handle(&arguments[0])?;
+                    let world = self.environment.world;
+                    if matches!(
+                        kind,
+                        LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::VIEW_UNAVAILABLE
+                    ) {
+                        let status = world
+                            .member_unavailable
+                            .get(&(
+                                handle,
+                                interface,
+                                (kind == LibraryOpId::MEMBER_UNAVAILABLE).then_some(field),
+                            ))
+                            .ok_or_else(Failure::read_refused)?;
+                        if !matches!(*status.value, Value::Bool(_)) {
+                            return Err(Failure::invalid_value());
+                        }
+                        self.use_read_label(&status.label)?;
+                        return self.select(status.clone());
+                    }
+                    let mut value = world
+                        .member_values
+                        .get(&(
+                            handle,
+                            interface,
+                            (kind != LibraryOpId::MEMBER_VIEW).then_some(field),
+                        ))
+                        .cloned()
+                        .ok_or_else(Failure::invalid_value)?;
+                    self.use_read_label(&value.label)?;
+                    if kind != LibraryOpId::MEMBER_VIEW {
+                        let output = &self
+                            .plan
+                            .interface
+                            .requires
+                            .get(&interface)
+                            .ok_or_else(Failure::invalid_plan)?
+                            .outputs[&field];
+                        self.check_integrity(output.ty.requires_integrity, &value.label)?;
+                    }
+                    if kind == LibraryOpId::MEMBER_VALUE || kind == LibraryOpId::MEMBER_VIEW {
+                        // Selection contributes confidentiality. The direct export
+                        // retains only the evidence on that exact stored value.
+                        let observed = self.operation_label()?;
+                        value.label = self.overwrite_label(&observed, &value.label)?;
+                        return Ok(Some(Slot::immutable(value)));
+                    }
+                    // RULING-PENDING(LABEL-95) Keep the projected source's label on ranges.
+                    let link = world
+                        .member_text
+                        .get(&(handle, interface, field))
+                        .cloned()
+                        .ok_or_else(Failure::invalid_value)?;
+                    self.use_read_label(&link.label)?;
+                    let mut args = arguments;
+                    args[0] = link;
+                    return self.text_operation(
+                        if kind == LibraryOpId::MEMBER_VERSION {
+                            LibraryOpId::TEXT_VERSION
+                        } else {
+                            LibraryOpId::TEXT_RANGE
+                        },
+                        &args,
+                    );
                 }
                 if op.is_text_field() {
                     return self.text_operation(*op, &arguments);
@@ -840,7 +941,23 @@ impl Machine<'_, '_, '_> {
             .get(&use_id)
             .ok_or_else(Failure::invalid_plan)?
             .site;
-        let target = self.pattern_bind(frame, reference, bindings)?;
+        let mut target = self.pattern_bind(frame, reference, bindings)?;
+        let mut captured = PlanTable::new();
+        if let Some(captures) = self.plan.interface.verb_captures.get(&use_id) {
+            let Value::Reference(Reference::Pattern { bindings, .. }) = &mut target else {
+                return Err(Failure::invalid_value());
+            };
+            for (input, capture) in captures {
+                let row = bindings.get_mut(input).ok_or_else(Failure::invalid_value)?;
+                self.existence(Self::row_key(row)?, row)?;
+                let handle = self.created_id(site)?;
+                captured.insert(handle, (capture.clone(), row.clone()));
+                *row = Datum::new(
+                    Value::Reference(Reference::Handle(handle)),
+                    self.operation_label()?,
+                );
+            }
+        }
         let label = self.operation_label()?;
         let target = self.freeze(Datum::new(target, label), 0)?;
         let instance = Value::Reference(Reference::Handle(self.created_id(site)?));
@@ -854,6 +971,11 @@ impl Machine<'_, '_, '_> {
                 instance: instance.clone(),
             },
         )?;
+        self.overlay
+            .staged
+            .last_mut()
+            .ok_or_else(Failure::invalid_plan)?
+            .bound_verbs = captured;
         Ok(Some(Slot::immutable(instance)))
     }
 

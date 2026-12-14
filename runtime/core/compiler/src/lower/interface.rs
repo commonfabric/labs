@@ -25,6 +25,10 @@ fn contract_shape(t: &Ty) -> String {
                 .collect::<Vec<_>>();
             format!("{{{}}}", parts.join(","))
         }
+        Ty::AnyOf(items) => format!(
+            "any{:?}",
+            items.iter().map(contract_shape).collect::<Vec<_>>()
+        ),
         Ty::Tuple(items) => format!(
             "tuple{:?}",
             items.iter().map(contract_shape).collect::<Vec<_>>()
@@ -39,6 +43,13 @@ fn contract_shape(t: &Ty) -> String {
         Ty::Array(t, _) => format!("array({})", contract_shape(t)),
         _ => t.shape(),
     }
+}
+
+/// An input keeps its identity when earlier inputs are bound.
+pub(super) fn contract_input(name: &str) -> ExportFieldId {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(name.as_bytes());
+    ExportFieldId(u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]))
 }
 
 fn contract_path(input: Option<&Ty>, output: &Ty) -> String {
@@ -122,9 +133,13 @@ impl<'a> Lower<'a, '_> {
         let mut inputs = Map::new();
         let mut outputs = Map::new();
         let mut verbs = Map::new();
-        for (i, (name, f)) in input.and_then(Ty::fields).into_iter().flatten().enumerate() {
+        for (name, f) in input.and_then(Ty::fields).into_iter().flatten() {
+            let id = contract_input(name);
+            if inputs.contains_key(&id) {
+                return Err(fail());
+            }
             inputs.insert(
-                ExportFieldId(i as u32),
+                id,
                 ContractField {
                     name: export(name),
                     ty: field_type(self.scalar(&f.ty)?),
@@ -164,14 +179,18 @@ impl<'a> Lower<'a, '_> {
                 );
             } else if name != "[UI]" {
                 let writable = matches!(&field.ty,Ty::Writable(t) if **t==Ty::Text);
-                let mut ty = if writable || field.ty == Ty::Text {
+                let optional_text = matches!(&field.ty,Ty::Optional(t) if **t==Ty::Text);
+                let mut ty = if writable || field.ty == Ty::Text || optional_text {
                     self.plan
                         .interface
                         .text_contracts
                         .entry(id)
                         .or_default()
                         .insert(ExportFieldId(i as u32), writable);
-                    field_type(self.ty(TypeDef::String))
+                    FieldType {
+                        optional: optional_text,
+                        ..field_type(self.ty(TypeDef::String))
+                    }
                 } else {
                     field_type(self.scalar(&field.ty)?)
                 };
@@ -218,7 +237,12 @@ impl<'a> Lower<'a, '_> {
     /// plans, so each name must have exactly one implementation.
     pub(super) fn provide(&mut self, root: &str, output: &Ty) -> Result<()> {
         let fail = || Error::error("", "PLAN-14", "missing interface implementation");
-        let path = contract_path(None, output);
+        let (input, output) = match output {
+            Ty::Pattern(i, o) => (Some(i.as_ref()), o.as_ref()),
+            Ty::Instance(o) => (None, o.as_ref()),
+            _ => return Err(fail()),
+        };
+        let path = contract_path(input, output);
         let id = InterfaceId(*self.lock.exports.active.get(&path).ok_or_else(fail)?);
         if self.plan.interface.provides.contains_key(&id) {
             return Ok(());
@@ -226,7 +250,7 @@ impl<'a> Lower<'a, '_> {
         let def = if let Some(def) = self.plan.interface.requires.get(&id) {
             def.clone()
         } else {
-            self.contract(None, output)?;
+            self.contract(input, output)?;
             self.plan.interface.requires.remove(&id).ok_or_else(fail)?
         };
         for contract in def.verbs.values() {
@@ -242,6 +266,15 @@ impl<'a> Lower<'a, '_> {
             {
                 return Err(fail());
             }
+        }
+        if !self.lock.views.active.contains_key(&format!("{root}.[UI]"))
+            && output
+                .fields()
+                .and_then(|fs| fs.get("[UI]"))
+                .is_some_and(|f| matches!(f.ty, Ty::Optional(_)))
+        {
+            self.plan.interface.provides.insert(id, def);
+            return Ok(());
         }
         let alias = ViewId(id.0);
         let local = ViewId(

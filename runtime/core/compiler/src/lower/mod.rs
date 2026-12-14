@@ -48,6 +48,7 @@ struct Lower<'a, 'b> {
     providers: schema::Providers,
     plan: ExecutablePlan,
     lock: PlanLock,
+    policy_inputs: Map<String, InputId>,
     state: Map<String, Slot>,
     names: Map<TypeId, Vec<String>>,
     variants: Map<TypeId, Vec<Ty>>,
@@ -242,7 +243,12 @@ fn build(
     let mut implemented = Map::<String, Vec<Ty>>::new();
     for pattern in patterns.values() {
         for (&start, app) in &pattern.applications {
-            if let Some(contract) = graph
+            if let Some(contract) = &app.contract {
+                implemented
+                    .entry(app.target.clone())
+                    .or_default()
+                    .push(contract.clone());
+            } else if let Some(contract) = graph
                 .facts
                 .instance_args
                 .get(&(pattern.body_file.clone(), start))
@@ -250,7 +256,7 @@ fn build(
                 implemented
                     .entry(app.target.clone())
                     .or_default()
-                    .push(contract.clone());
+                    .push(Ty::Instance(contract.clone().into()));
             }
         }
     }
@@ -260,6 +266,7 @@ fn build(
     let mut providers = schema::Providers::default();
     for root in sequence.into_iter().rev() {
         let Pattern {
+            origin,
             body_file,
             body,
             rows,
@@ -282,6 +289,7 @@ fn build(
             providers,
             plan: emit::new_plan(LineageId(bytes)),
             lock,
+            policy_inputs: Map::new(),
             state: Map::new(),
             names: Map::new(),
             variants: Map::new(),
@@ -309,6 +317,29 @@ fn build(
                 .insert(key.clone(), HandlerId(l.lock.handlers.active[name]));
         }
         l.schema(&root, rows, root == selected)?;
+        if let Some(attr) = l.graph.facts.record_policies.get(&origin).cloned() {
+            if !handlers.is_empty() {
+                return Err(error(
+                    "PLAN-50",
+                    "a writable record needs field and handler policies".into(),
+                ));
+            }
+            let mut record = Field::new(Ty::Void);
+            record.attributes.push(attr);
+            let floor = l.policy(&root, &record, "Confidential")?;
+            for relation in l.plan.relations.values_mut() {
+                if relation.policies.existence.is_some() {
+                    return Err(error(
+                        "PLAN-50",
+                        "conflicting record and collection policies".into(),
+                    ));
+                }
+                relation.policies.existence = floor;
+                relation.policies.declared_floor = floor;
+                relation.policies.write_ceiling = floor;
+            }
+        }
+        l.member_inputs(&root)?;
         for (key, name, callback, ts) in handlers {
             l.graph.budget.charge(&key.0, 128 * (1 + l.state.len()))?;
             let id = HandlerId(l.lock.handlers.active[&name]);
@@ -317,7 +348,53 @@ fn build(
                 l.plan.interface.sender_handlers.insert(id);
             }
         }
+        for captures in l.plan.interface.verb_captures.values() {
+            for capture in captures.values() {
+                l.plan.handlers.get_mut(&capture.handler).unwrap().bound = true;
+            }
+        }
         l.outputs(&body_file, body, &root, outputs, &output)?;
+        if l.graph.facts.listing_permissions.contains(&origin) {
+            for (&view, out) in &l.plan.interface.outputs {
+                if !out.fields.is_empty() {
+                    l.plan.interface.listing_exports.insert(view);
+                }
+            }
+        }
+        for (key, &handler) in &l.handlers.clone() {
+            if let Some(attr) = l.graph.facts.record_policies.get(key).cloned() {
+                let name = l
+                    .lock
+                    .handlers
+                    .active
+                    .iter()
+                    .find(|(_, id)| **id == handler.0)
+                    .unwrap()
+                    .0
+                    .clone();
+                let mut record = Field::new(Ty::Void);
+                record.attributes.push(attr);
+                let policy = l.write_conditions(&name, &record, None)?;
+                l.plan.handlers[&handler].exported_verb.ok_or_else(|| {
+                    error(
+                        "PLAN-50",
+                        "a trusted event requires an exported verb".into(),
+                    )
+                })?;
+                l.plan.interface.trusted_actions.insert(
+                    handler,
+                    policy
+                        .ok_or_else(|| error("PLAN-50", "missing trusted event policy".into()))?,
+                );
+            }
+        }
+        for (&view, def) in &l.plan.views {
+            if let Some(template) = def.template
+                && let Some(editors) = l.plan.interface.region_editors.remove(&template)
+            {
+                l.plan.interface.text_editors.insert(view, editors);
+            }
+        }
         for id in &l.tools {
             if l.plan.handlers[id].exported_verb.is_none() {
                 return Err(error(

@@ -154,9 +154,52 @@ impl EmbeddingBinding {
     }
 }
 
+/// Only the host can supply a verified provider and its audited omission.
+/// The host checks the current policy epoch and binds the exact projection.
+#[derive(Clone)]
+pub struct ListingOmission {
+    provider: PlanHash,
+    view: ViewId,
+}
+
+impl ListingOmission {
+    pub fn authorized(
+        provider: &commonfabric_core_verify::VerifiedPlan<'_>,
+        view: ViewId,
+    ) -> Option<Self> {
+        provider
+            .interface
+            .listing_exports
+            .contains(&view)
+            .then_some(Self {
+                provider: provider.hash(),
+                view,
+            })
+    }
+
+    /// Identifies the provider for the private omission log.
+    pub fn source(&self) -> (PlanHash, ViewId) {
+        (self.provider, self.view)
+    }
+}
+
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
+    /// Audited provider omissions. Missing evidence leaves the read strict.
+    pub listing_omissions: PlanTable<(QueryId, RowKey), ListingOmission>,
+    /// Field partitions materialized by the host for this authenticated snapshot.
+    pub scoped_fields: PlanKeys<FieldUse>,
+    /// Provider-authorized setter capabilities for exported writable fields.
+    pub member_writers: PlanTable<(Id, InterfaceId, ExportFieldId), Datum>,
+    /// Exact events admitted by trusted gesture review for this transaction.
+    pub reviewed_events: PlanTable<(HandlerId, PolicyId), Datum>,
+    /// Labeled absence or refusal decisions, independent of the withheld payload.
+    pub member_unavailable: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
+    /// Authenticated member projections, including absence and UI presence.
+    pub member_values: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
+    /// The read-only source behind a projected collaborative string.
+    pub member_text: PlanTable<(Id, InterfaceId, ExportFieldId), Datum>,
     pub positions: PlanTable<super::collaborative::Address, super::collaborative::Address>,
     pub text: PlanTable<super::collaborative::Address, super::collaborative::TextState>,
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
@@ -385,6 +428,8 @@ pub struct ReadFault {
 /// A staged operation, its destination, and its instruction site.
 #[derive(Clone, Eq, PartialEq)]
 pub struct Staged {
+    /// New verb handles and occurrence captures installed atomically with the instance.
+    pub bound_verbs: PlanTable<Id, (VerbCapture, Datum)>,
     pub text: Option<super::collaborative::TextWrite>,
     pub change: Change,
     pub destination: Destination,

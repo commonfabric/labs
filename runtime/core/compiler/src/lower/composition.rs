@@ -7,6 +7,7 @@ pub(super) struct Application {
     pub site: String,
     pub target: String,
     pub inputs: Fields,
+    pub contract: Option<Ty>,
     pub handler_fields: Set<String>,
     pub has_view: bool,
 }
@@ -14,6 +15,7 @@ pub(super) struct Application {
 type Handler<'a> = ((String, u32), String, Body<'a>, Vec<Ty>);
 
 pub(super) struct Pattern<'a> {
+    pub origin: (String, u32),
     pub body_file: String,
     pub body: Body<'a>,
     pub rows: Vec<schema::Row>,
@@ -133,6 +135,13 @@ pub(super) fn declarations<'a>(
     for ((module, _, _), (call, _, types)) in calls {
         let root = path(graph, module, call);
         let (body_file, body) = graph.resolved_callback(module, call)?;
+        if graph
+            .facts
+            .record_policies
+            .contains_key(&(module.clone(), call.span.start))
+        {
+            decl.policies.push(format!("{root}:Confidential"));
+        }
 
         let mut state = types[0]
             .fields()
@@ -205,6 +214,41 @@ pub(super) fn declarations<'a>(
                         let list = format!("{path}/list/{}", lists.len());
                         decl.views.push(list.clone());
                         decl.templates.push(list.clone());
+                        if let Some(member) = call.callee.as_member_expression() {
+                            let mut source = member.object().get_inner_expression();
+                            for _ in 0..64 {
+                                let Expression::Identifier(id) = source else {
+                                    break;
+                                };
+                                let Some(init) = graph
+                                    .symbol(module, id)
+                                    .and_then(|key| graph.initializer(&key))
+                                else {
+                                    break;
+                                };
+                                source = init.get_inner_expression();
+                            }
+                            let mut pending = vec![(source, list.clone())];
+                            while let Some((source, slot)) = pending.pop() {
+                                if let Expression::ConditionalExpression(branch) = source {
+                                    for (tag, arm) in [&branch.alternate, &branch.consequent]
+                                        .into_iter()
+                                        .enumerate()
+                                    {
+                                        let child = format!("{slot}/{tag}");
+                                        decl.templates.push(format!("{child}/region"));
+                                        if !matches!(
+                                            arm.get_inner_expression(),
+                                            Expression::ConditionalExpression(_)
+                                        ) {
+                                            decl.templates.push(child.clone());
+                                            decl.views.push(child.clone());
+                                        }
+                                        pending.push((arm.get_inner_expression(), child));
+                                    }
+                                }
+                            }
+                        }
                         lists.insert((module.clone(), call.span.start), list);
                     }
                 }
@@ -333,6 +377,7 @@ pub(super) fn declarations<'a>(
                 *start,
                 Application {
                     has_view: false,
+                    contract: None,
                     handler_fields: Set::new(),
                     site,
                     target,
@@ -340,7 +385,7 @@ pub(super) fn declarations<'a>(
                 },
             );
         }
-        let used = graph.sources[body_file.as_str()]
+        let mut used = graph.sources[body_file.as_str()]
             .refs
             .range(span.start..span.end)
             .filter_map(|(_, symbol)| {
@@ -351,6 +396,35 @@ pub(super) fn declarations<'a>(
                 Some((key.0.clone(), graph.initializer(&key)?.span().start))
             })
             .collect::<Set<_>>();
+        // Follow lexical captures from the selected pattern through handlers.
+        let mut pending: Vec<_> = used.iter().cloned().collect();
+        while let Some((file, start)) = pending.pop() {
+            let Some((call, Ty::Author(kind), _)) = graph
+                .facts
+                .calls
+                .range((file.clone(), start, 0)..=(file.clone(), start, u32::MAX))
+                .next()
+                .map(|(_, v)| v)
+            else {
+                continue;
+            };
+            if kind != "handler" {
+                continue;
+            }
+            let source = &graph.sources[file.as_str()];
+            for (_, symbol) in source.refs.range(call.span.start..call.span.end) {
+                let key = match source.origins.get(symbol) {
+                    Some(Origin::Local(module, id)) => (module.clone(), *id),
+                    _ => (file.clone(), *symbol),
+                };
+                if let Some(init) = graph.initializer(&key) {
+                    let next = (key.0, init.span().start);
+                    if used.insert(next.clone()) {
+                        pending.push(next)
+                    }
+                }
+            }
+        }
         let mut handlers = vec![];
         let mut sites = Map::new();
         let mut requests = 0;
@@ -359,6 +433,11 @@ pub(super) fn declarations<'a>(
             .calls
             .range((body_file.clone(), span.start, 0)..(body_file.clone(), span.end, 0))
         {
+            if matches!(op,Ty::Author(n) if n=="requireIntegrity") {
+                let path = format!("{root}/integrity/{}", sites.len());
+                decl.policies.push(format!("{path}:requirement"));
+                sites.insert((module.clone(), *start), path);
+            }
             if let Ty::Author(name) = op
                 && matches!(
                     name.as_str(),
@@ -442,12 +521,117 @@ pub(super) fn declarations<'a>(
             let fresh = !decl.handlers.contains(&name);
             if fresh {
                 decl.handlers.push(name.clone());
+                for (n, field) in ts[0].fields().into_iter().flatten() {
+                    if schema::attribute(field, "RequiresMemberIntegrity").is_some() {
+                        decl.policies.push(format!("{name}.{n}:requirement"));
+                    }
+                    if schema::attribute(field, "Confidential").is_some() {
+                        schema::declare_policies(&format!("{name}.{n}"), field, decl)?;
+                    }
+                }
+                if graph
+                    .facts
+                    .record_policies
+                    .contains_key(&(module.clone(), *start))
+                {
+                    decl.policies.push(format!("{name}:uiContract"));
+                }
+            }
+            for (label, field) in ts[1].fields().into_iter().flatten() {
+                if !state.contains_key(label) && matches!(field.ty, Ty::Row(..)) {
+                    decl.exports.push(format!("capture:{name}.{label}"));
+                }
             }
             let callback = graph.callback(module, call)?;
             for (key, (site, ty, _)) in graph.facts.calls.range(
                 (module.clone(), callback.body.span.start, 0)
                     ..(module.clone(), callback.body.span.end, 0),
             ) {
+                if let Ty::Pattern(i, o) = ty
+                    && !graph
+                        .facts
+                        .applications
+                        .contains_key(&(module.clone(), key.1))
+                {
+                    let path = format!("{name}/dynamic:{}", sites.len());
+                    decl.derived_sites.push(path.clone());
+                    sites.insert((module.clone(), key.1), path);
+                    interface::declare(&Ty::Pattern(i.clone(), o.clone()), decl)?;
+                    interface::declare(&Ty::Instance(o.clone()), decl)?;
+                }
+                if let Some(target) = graph.facts.applications.get(&(module.clone(), key.1))
+                    && (matches!(ty, Ty::Pattern(..)) || matches!(ty,Ty::Method(_,n) if n=="bind"))
+                {
+                    let Some(Expression::CallExpression(declaration)) = graph.initializer(target)
+                    else {
+                        return Err(error("PLAN-4", "missing pattern declaration".into()));
+                    };
+                    let target = path(graph, &target.0, declaration);
+                    let arguments = site.arguments.as_slice();
+                    let site = format!("{name}/instance:{target}");
+                    decl.derived_sites.push(site.clone());
+                    let inputs = match ty {
+                        Ty::Pattern(i, _) => i
+                            .fields()
+                            .ok_or_else(|| error("PLAN-14", "expected a record".into()))?
+                            .clone(),
+                        Ty::Method(receiver, _) => {
+                            let Ty::Pattern(i, _) = receiver.as_ref() else {
+                                return Err(error("PLAN-14", "expected pattern".into()));
+                            };
+                            i.fields()
+                                .ok_or_else(|| error("PLAN-14", "expected a record".into()))?
+                                .clone()
+                        }
+                        _ => unreachable!(),
+                    };
+                    let mut contract = None;
+                    if let Some(out) = graph.facts.instance_args.get(&(module.clone(), key.1)) {
+                        let instance = Ty::Instance(out.clone().into());
+                        interface::declare(&instance, decl)?;
+                        contract = Some(instance);
+                    }
+                    if let Some((i, o)) = graph.facts.bound_contracts.get(&(module.clone(), key.1))
+                    {
+                        let mut full = i
+                            .fields()
+                            .ok_or_else(|| error("PLAN-14", "expected a record".into()))?
+                            .clone();
+                        let [Argument::ObjectExpression(args)] = arguments else {
+                            return Err(error("PLAN-14", "name each bound input".into()));
+                        };
+                        for prop in &args.properties {
+                            let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                                return Err(error("PLAN-14", "expected bound input".into()));
+                            };
+                            let k = p
+                                .key
+                                .static_name()
+                                .ok_or_else(|| error("PLAN-14", "name each bound input".into()))?
+                                .into_owned();
+                            let field = inputs
+                                .get(&k)
+                                .ok_or_else(|| error("PLAN-14", "unknown input".into()))?;
+                            if full.insert(k, field.clone()).is_some() {
+                                return Err(error("PLAN-14", "input already bound".into()));
+                            }
+                        }
+                        let pattern = Ty::Pattern(Ty::Record(full.into()).into(), o.clone().into());
+                        interface::declare(&pattern, decl)?;
+                        contract = Some(pattern);
+                    }
+                    applications.insert(
+                        key.1,
+                        Application {
+                            site,
+                            target,
+                            inputs,
+                            contract,
+                            handler_fields: Set::new(),
+                            has_view: false,
+                        },
+                    );
+                }
                 if matches!(ty,Ty::Author(n) if n=="fetch") {
                     let path = format!(
                         "{name}/fetch/{}",
@@ -497,6 +681,7 @@ pub(super) fn declarations<'a>(
         }
 
         let pattern = Pattern {
+            origin: (module.clone(), call.span.start),
             body_file,
             body,
             state,
@@ -582,7 +767,7 @@ impl<'a> Lower<'a, '_> {
     ) -> Result<Value> {
         use commonfabric_core_ir::plan::Binding as Capture;
         if !f.pure {
-            return Err(f.fail("apply the pattern in a derived value"));
+            return self.instantiate(f, c, None);
         }
         let key = self
             .graph
@@ -697,5 +882,237 @@ impl<'a> Lower<'a, '_> {
         f.file = prior;
         f.env = env;
         Ok(output)
+    }
+}
+
+impl<'a> Lower<'a, '_> {
+    /// A handler creates an instance or captures arguments in a portable reference.
+    pub(super) fn instantiate(
+        &mut self,
+        f: &mut Frame,
+        c: &'a CallExpression<'a>,
+        remaining: Option<TypeId>,
+    ) -> Result<Value> {
+        if let Some(path) = self.sites.get(&(f.file.clone(), c.span.start)).cloned()
+            && matches!(self.graph.operation(&f.file, c)?, Ty::Pattern(..))
+        {
+            let r = self.expr(f, &c.callee)?;
+            let TypeDef::Reference {
+                kind: RefKind::PatternRef { interface },
+            } = self.plan.types[r.ty.0 as usize]
+            else {
+                return Err(f.fail("expected a pattern reference"));
+            };
+            let target = SubPlanTarget::Reference { interface };
+            let sub_plan = SubPlanUseId(self.lock.derived_sites.active[&path]);
+            let site = self
+                .lock
+                .site_id(&path)
+                .map_err(|_| f.fail("missing instance site"))?;
+            self.plan.sub_plans.insert(
+                sub_plan,
+                SubPlanUse {
+                    target,
+                    site,
+                    mode: SubPlanMode::Once,
+                    bindings: Map::new(),
+                },
+            );
+            let [Argument::ObjectExpression(args)] = c.arguments.as_slice() else {
+                return Err(f.fail("expected instance arguments"));
+            };
+            let mut bindings = Map::new();
+            let mut trace = r.trace;
+            for prop in &args.properties {
+                let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                    return Err(f.fail("name each input"));
+                };
+                let key = p
+                    .key
+                    .static_name()
+                    .ok_or_else(|| f.fail("expected a named input"))?;
+                let (&id, field) = self.plan.interface.requires[&interface]
+                    .inputs
+                    .iter()
+                    .find(|(_, f)| f.name.current.index_key() == key.as_bytes())
+                    .ok_or_else(|| f.fail("unknown instance input"))?;
+                let ty = field.ty.ty;
+                let v = if let Expression::CallExpression(bind) = p.value.get_inner_expression()
+                    && matches!(self.graph.operation(&f.file, bind)?, Ty::Handler(..))
+                {
+                    let Expression::Identifier(name) = bind.callee.get_inner_expression() else {
+                        return Err(f.fail("expected a handler"));
+                    };
+                    let key = self
+                        .graph
+                        .target(&f.file, name)
+                        .ok_or_else(|| f.fail("unknown handler"))?;
+                    let start = self
+                        .graph
+                        .initializer(&key)
+                        .ok_or_else(|| f.fail("expected declared handler"))?
+                        .span()
+                        .start;
+                    let handler = *self
+                        .handlers
+                        .get(&(key.0, start))
+                        .ok_or_else(|| f.fail("unlinked handler"))?;
+                    let [Argument::ObjectExpression(state)] = bind.arguments.as_slice() else {
+                        return Err(f.fail("name the captured state"));
+                    };
+                    let mut row = None;
+                    for p in &state.properties {
+                        let ObjectPropertyKind::ObjectProperty(p) = p else {
+                            return Err(f.fail("expected named capture"));
+                        };
+                        let label = p
+                            .key
+                            .static_name()
+                            .ok_or_else(|| f.fail("name the captured input"))?;
+                        if self.state.contains_key(label.as_ref()) {
+                            if !matches!(self.binding(f,&p.value),Some(Binding::Field(n)) if n==label)
+                            {
+                                return Err(f.fail("capture the original state binding"));
+                            }
+                        } else {
+                            if row.is_some() {
+                                return Err(f.fail("capture a single row"));
+                            }
+                            let owner = self
+                                .lock
+                                .handlers
+                                .active
+                                .iter()
+                                .find(|(_, id)| **id == handler.0)
+                                .ok_or_else(|| f.fail("unknown handler"))?
+                                .0
+                                .clone();
+                            let input = InputId(
+                                *self
+                                    .lock
+                                    .exports
+                                    .active
+                                    .get(&format!("capture:{owner}.{label}"))
+                                    .ok_or_else(|| f.fail("unknown capture"))?,
+                            );
+                            self.plan
+                                .interface
+                                .verb_captures
+                                .entry(sub_plan)
+                                .or_default()
+                                .insert(InputId(id.0), VerbCapture { handler, input });
+                            let value = self.expr(f, &p.value)?;
+                            row = Some(self.present(f, value)?);
+                        }
+                    }
+                    row.ok_or_else(|| f.fail("capture a row"))?
+                } else {
+                    self.expected(f, &p.value, ty)?
+                };
+                trace.extend(v.trace);
+                bindings.insert(InputId(id.0), v.id);
+            }
+            let Ty::Pattern(_, output) = self.graph.operation(&f.file, c)? else {
+                return Err(f.fail("expected a pattern"));
+            };
+            let ty = self.scalar(&Ty::Instance(output.clone()))?;
+            self.sink(
+                f,
+                c.span,
+                "instance",
+                trace.clone(),
+                &RelationPolicies::default(),
+                None,
+            )
+            .dynamic = true;
+            return Ok(f.push(
+                ty,
+                Operation::InstanceCreateRef {
+                    sub_plan,
+                    reference: r.id,
+                    bindings,
+                },
+                trace,
+            ));
+        }
+        let app = self
+            .applications
+            .remove(&c.span.start)
+            .ok_or_else(|| f.fail("expected a static pattern target"))?;
+        let contract = app
+            .contract
+            .ok_or_else(|| f.fail("declare the remaining or created interface"))?;
+        let ty = self.scalar(&contract)?;
+        let sub_plan = SubPlanUseId(self.lock.derived_sites.active[&app.site]);
+        let site = self
+            .lock
+            .site_id(&app.site)
+            .map_err(|_| f.fail("missing instance site"))?;
+        let [Argument::ObjectExpression(args)] = c.arguments.as_slice() else {
+            return Err(f.fail("expected named arguments"));
+        };
+        let mut bindings = Map::new();
+        let mut trace = Trace::new();
+        for property in &args.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = property else {
+                return Err(f.fail("expected a named input"));
+            };
+            let name = p
+                .key
+                .static_name()
+                .ok_or_else(|| f.fail("expected an input"))?
+                .into_owned();
+            let input = if let Ty::Pattern(..) = &contract {
+                InputId(interface::contract_input(&name).0)
+            } else {
+                InputId(self.lock.exports.active[&format!("input:{}.{}", app.target, name)])
+            };
+            let v = if let Some(Binding::Field(source)) = self.binding(f, &p.value)
+                && self.state[&source].field.is_none()
+            {
+                f.slots
+                    .get(&source)
+                    .ok_or_else(|| f.fail("pass a collection reference"))?
+                    .clone()
+            } else {
+                let want = self.scalar(&app.inputs[&name].ty)?;
+                self.expected(f, &p.value, want)?
+            };
+            trace.extend(v.trace);
+            if bindings.insert(input, v.id).is_some() {
+                return Err(f.fail("duplicate input"));
+            }
+        }
+        self.pending.insert(
+            sub_plan,
+            PendingUse {
+                site,
+                target: app.target,
+                bindings: Map::new(),
+                mode: SubPlanMode::Once,
+            },
+        );
+        if let Some(remaining) = remaining {
+            let reference = f.push(ty, Operation::PatternRef { sub_plan }, Trace::new());
+            Ok(f.push(
+                remaining,
+                Operation::PatternBind {
+                    reference: reference.id,
+                    bindings,
+                },
+                trace,
+            ))
+        } else {
+            self.sink(
+                f,
+                c.span,
+                "instance",
+                trace.clone(),
+                &RelationPolicies::default(),
+                None,
+            )
+            .dynamic = true;
+            Ok(f.push(ty, Operation::InstanceCreate { sub_plan, bindings }, trace))
+        }
     }
 }

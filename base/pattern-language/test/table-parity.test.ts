@@ -249,6 +249,8 @@ describe("T-LANG-20", () => {
           "lineNumbers": "?boolean",
           "oncf-change": "?any",
           "oncf-input": "?any",
+          "oncf-selection-change":
+            "?EventHandler<{ from: number; to: number; version: number; hasUnconfirmedBefore: boolean }>",
           "placeholder": "?string",
           "readonly": "?boolean",
           "value": "?string",

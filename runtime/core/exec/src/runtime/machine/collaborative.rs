@@ -290,6 +290,7 @@ impl Machine<'_, '_, '_> {
         let mut value = self.prepare_write(mapped)?;
         value.label = self.operation_label()?;
         self.overlay.staged.push(Staged {
+            bound_verbs: PlanTable::new(),
             label: value.label.clone(),
             change: crate::runtime::Change::Set(row.clone(), *field, value),
             destination: Destination::Field(row.relation, *field),

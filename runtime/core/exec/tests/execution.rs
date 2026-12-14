@@ -2206,6 +2206,56 @@ fn sink_checks_require_the_destination_and_the_grammar() {
 }
 
 #[test]
+fn profile_badge_requires_a_public_profile_even_for_a_cleared_viewer() {
+    use commonfabric_core_exec::cfc::{readable, sink_allowed};
+
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let clearance = viewer.clearance();
+    let world = world(&labels);
+    let public = labels.public();
+    let secret = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("reader".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let sink = SinkClass::ComponentProperty {
+        property: "profile".into(),
+    };
+    for (shape, name_label, expected) in [
+        (public.clone(), secret.clone(), false),
+        (secret, public.clone(), false),
+        (public.clone(), public, true),
+    ] {
+        let name = Datum::new(Value::Text("Ada".into()), name_label);
+        let profile = Datum::new(Value::Object(vec![("name".into(), name)]), shape);
+        assert!(readable(&profile, clearance, &mut labels).unwrap());
+        let allowed = sink_allowed(&sink, false, &profile, &world, clearance, &mut labels);
+        assert_eq!(allowed.unwrap(), expected, "{profile:?}");
+    }
+}
+
+#[test]
+fn native_profile_rejects_a_public_scalar_as_a_component_property() {
+    use commonfabric_core_exec::cfc::sink_allowed;
+
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let world = world(&labels);
+    let sink = SinkClass::ComponentProperty {
+        property: "profile".into(),
+    };
+    let profile = Datum::new(
+        Value::Text("https://example.org/profile".into()),
+        labels.public(),
+    );
+    let clearance = viewer.clearance();
+    let allowed = sink_allowed(&sink, true, &profile, &world, clearance, &mut labels);
+    assert!(!allowed.unwrap());
+}
+
+#[test]
 fn native_property_sinks_accept_only_browser_scalars() {
     use commonfabric_core_exec::cfc::sink_allowed;
 
@@ -5153,4 +5203,135 @@ fn t_call_17_hides_only_the_confidential_return_and_classifies_exhaustion() {
             reason: Reason::new(ReasonClass::Budget)
         }
     );
+}
+
+#[test]
+fn instance_readers_resolve_as_alternatives_and_missing_roles_refuse() {
+    use commonfabric_core_exec::cfc::resolve_readers;
+    let role = |input| PolicyAtom {
+        kind: atom_kind::USER,
+        parameters: vec![AtomParameter::Input {
+            input: InputId(input),
+        }],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let policy = Confidentiality {
+        clauses: [PolicyClause {
+            alternatives: [role(1), role(2)].into(),
+        }]
+        .into(),
+    };
+    let mut roles = PlanTable::from([
+        (InputId(1), vec!["sender".into()]),
+        (InputId(2), vec!["recipient".into(), "delegate".into()]),
+    ]);
+    let clauses = resolve_readers(&policy, "viewer", &roles).unwrap();
+    assert_eq!(clauses.len(), 1);
+    assert_eq!(clauses[0].len(), 3);
+    for name in ["sender", "recipient", "delegate"] {
+        assert!(clauses[0].contains(&Atom::User(name.into())))
+    }
+    roles.insert(InputId(2), vec![]);
+    assert!(resolve_readers(&policy, "viewer", &roles).is_err());
+    roles.remove(&InputId(2));
+    assert!(resolve_readers(&policy, "viewer", &roles).is_err());
+}
+
+#[test]
+fn a_public_handle_preserves_evidence_only_on_the_certified_member() {
+    use commonfabric_core_exec::runtime::Reference;
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_kernel::{IntegrityAtom, IntegrityPattern};
+    let mut plan = fixture();
+    let interface = InterfaceId(517);
+    let export = ExportFieldId(3);
+    let receiver = plan_type(
+        &mut plan,
+        TypeDef::Reference {
+            kind: RefKind::Instance { interface },
+        },
+    );
+    let boolean = plan_type(&mut plan, TypeDef::Bool);
+    let requirement = PolicyId(119);
+    plan.policies.insert(
+        requirement,
+        PolicyDef {
+            confidentiality: Confidentiality {
+                clauses: Default::default(),
+            },
+            integrity: IntegrityExpr::None,
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: None,
+        },
+    );
+    let output = ContractField {
+        name: ExportName {
+            current: "score".into(),
+            former: Default::default(),
+        },
+        ty: field(INT),
+    };
+    plan.interface.requires.insert(
+        interface,
+        MinimumInterface {
+            inputs: Default::default(),
+            outputs: [(export, output)].into(),
+            verbs: Default::default(),
+            queries: Default::default(),
+            allow_skip: false,
+        },
+    );
+    let mut body = PureBody::new(vec![receiver]);
+    let value = body.add(
+        INT,
+        Operation::Library {
+            op: LibraryOpId::member(LibraryOpId::MEMBER_VALUE, receiver, export).unwrap(),
+            arguments: vec![ValueId(0)],
+            regex: None,
+        },
+    );
+    let meets = body.add(boolean, Operation::LabelMeets { value, requirement });
+    let function = body.finish(&mut plan, boolean, meets);
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[64; 32]);
+    let mut world = world(&labels);
+    let handle = Id::from_bytes([3; 32]);
+    let receipt = IntegrityAtom::PolicyCertified {
+        policy_id: "ModeratorAuthored".into(),
+        enforcer: None,
+    };
+    let certified = labels
+        .intern(Label {
+            integrity: vec![receipt],
+            ..Default::default()
+        })
+        .unwrap();
+    let required = [IntegrityPattern::PolicyCertified {
+        policy_id: Some("ModeratorAuthored".into()),
+        enforcer: None,
+    }];
+    world.integrity.insert(
+        requirement,
+        Clearance::new(&make_principal(0, &[]), &required, MemoPosition::default()),
+    );
+    let bindings = BTreeMap::new();
+    let writers = BTreeMap::new();
+    for (label, expected) in [(certified, true), (labels.public(), false)] {
+        world.member_values.insert(
+            (handle, interface, Some(export)),
+            Datum::new(Value::Int(42), label),
+        );
+        let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+        let arg = Datum::new(Value::Reference(Reference::Handle(handle)), labels.public());
+        let result = evaluator
+            .function(function, vec![arg], &mut labels, 1_000_000)
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(*result.value, Value::Bool(expected));
+    }
 }

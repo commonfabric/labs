@@ -67,6 +67,8 @@ pub fn language() -> Table {
     for (name, kind, arities) in [
         ("AddIntegrity", "type", &[2][..]),
         ("AdmitsSender", "type", &[1][..]),
+        ("AllowListingSkip", "type", &[1][..]),
+        ("UserRole", "type", &[1][..]),
         ("AnyOf", "type", &[1][..]),
         ("AuthoredByCurrentUser", "type", &[1][..]),
         ("Available", "type", &[1][..]),
@@ -158,6 +160,7 @@ pub fn language() -> Table {
         ("RefValue", "type", &[1][..]),
         ("RepresentsCurrentUser", "type", &[1][..]),
         ("RequiresIntegrity", "type", &[2][..]),
+        ("RequiresMemberIntegrity", "type", &[4][..]),
         ("SearchSpan", "interface", &[0][..]),
         ("Statement", "interface", &[0][..]),
         ("THIS_POLICY", "const", &[0][..]),
@@ -197,6 +200,8 @@ pub fn language() -> Table {
         ("hasIntegrity", "function", &[1][..]),
         ("isObsolete", "function", &[0][..]),
         ("isPending", "function", &[0][..]),
+        ("listWithSkip", "function", &[1][..]),
+        ("requireIntegrity", "function", &[1][..]),
         ("isReady", "function", &[1][..]),
         ("isRefused", "function", &[0][..]),
         ("isSyncing", "function", &[0][..]),
@@ -739,6 +744,10 @@ pub fn language() -> Table {
                 ("lineNumbers", "?boolean"),
                 ("oncf-input", "?any"),
                 ("oncf-change", "?any"),
+                (
+                    "oncf-selection-change",
+                    "?EventHandler<{ from: number; to: number; version: number; hasUnconfirmedBefore: boolean }>",
+                ),
             ],
         ),
         (

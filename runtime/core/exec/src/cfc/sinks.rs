@@ -73,6 +73,11 @@ pub(crate) fn sink_at(
             return Ok(true);
         }
         SinkClass::ComponentProperty { property }
+            if !native && property.index_key() == b"profile" =>
+        {
+            labels.public()
+        }
+        SinkClass::ComponentProperty { property }
             if commonfabric_core_verify::safe_property(property)
                 && (!native || native_property_value(&datum.value)) =>
         {

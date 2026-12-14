@@ -274,8 +274,16 @@ pub(crate) fn derive(
 ) -> Result<(EffectSummary, PlanKeys<FunctionId>), Error> {
     let mut effects = EffectSummary::default();
     let mut calls = PlanKeys::new();
-    let mut blocks = vec![block];
-    while let Some(b) = blocks.pop() {
+    // Compaction renumbers an arm's arguments independently of its parent.
+    let mut blocks = vec![(
+        block,
+        (0..block.parameters.len() as u32)
+            .map(ValueId)
+            .collect::<Vec<_>>(),
+    )];
+    while let Some((b, origins)) = blocks.pop() {
+        let origin = |id: ValueId| origins.get(id.0 as usize).copied().unwrap_or(id);
+        let forward = |args: &[ValueId]| args.iter().copied().map(origin).collect::<Vec<_>>();
         let mut types = b.parameters.clone();
         for ins in &b.instructions {
             if let Some(ty) = ins.result {
@@ -297,7 +305,7 @@ pub(crate) fn derive(
                     effects
                         .reads
                         .through_parameters
-                        .entry(ParameterId(reference.0))
+                        .entry(ParameterId(origin(reference).0))
                         .or_default()
                         .insert(field);
                 }
@@ -315,7 +323,7 @@ pub(crate) fn derive(
                         &mut effects.writes_through_parameters
                     };
                     through
-                        .entry(ParameterId(reference.0))
+                        .entry(ParameterId(origin(*reference).0))
                         .or_default()
                         .insert(field);
                 }
@@ -370,15 +378,24 @@ pub(crate) fn derive(
                         );
                     }
                 }
-                Operation::Loop { body, .. } => blocks.push(body),
+                Operation::Loop { body, initial } => blocks.push((body, forward(initial))),
                 Operation::Switch { arms, default, .. } => {
-                    blocks.extend(arms.values().map(|a| &a.body));
+                    blocks.extend(arms.values().map(|a| (&a.body, forward(&a.arguments))));
                     if let Some(a) = default {
-                        blocks.push(&a.body)
+                        blocks.push((&a.body, forward(&a.arguments)))
                     }
                 }
                 Operation::Query { query, .. } => {
                     effects.reads.queries.insert(*query);
+                }
+                Operation::SendVerb { reference, .. } => {
+                    effects.sends.insert(EventTarget::VerbParameter {
+                        parameter: ParameterId(origin(*reference).0),
+                    });
+                }
+                Operation::InstanceCreate { sub_plan, .. }
+                | Operation::InstanceCreateRef { sub_plan, .. } => {
+                    effects.creates_instances.insert(*sub_plan);
                 }
                 Operation::SendMember {
                     interface, verb, ..
@@ -406,7 +423,7 @@ pub(crate) fn derive(
                     effects.reads.relations.insert(*relation);
                 }
                 Operation::If { yes, no, .. } => {
-                    blocks.extend([&yes.body, &no.body]);
+                    blocks.extend([yes, no].map(|a| (&a.body, forward(&a.arguments))));
                 }
                 Operation::ArraySort {
                     compare: function,

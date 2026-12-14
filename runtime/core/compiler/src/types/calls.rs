@@ -122,8 +122,10 @@ impl<'a> Checker<'a, '_> {
         let mut callee = self.expr(&call.callee, None)?;
         let outer = std::mem::take(&mut self.attributes);
         let mut ts = Vec::new();
+        let mut decorated_result = false;
         if let Some(a) = &call.type_arguments {
             for (i, node) in a.params.iter().enumerate() {
+                let before = self.attributes.len();
                 let ty = if i == 0 && matches!(&callee, T::Author(n) if n == "handler") {
                     match self.outer_annotation(node)? {
                         T::AdmitsSender(event) => {
@@ -137,6 +139,7 @@ impl<'a> Checker<'a, '_> {
                 } else {
                     self.annotation(node)?
                 };
+                decorated_result |= i != 0 && self.attributes.len() != before;
                 self.save(node.span(), &ty)?;
                 ts.push(ty);
             }
@@ -168,9 +171,41 @@ impl<'a> Checker<'a, '_> {
         }
         if !attributes.is_empty() && matches!(&callee, T::Author(n) if n=="pattern" || n=="handler")
         {
-            self.facts
-                .decorated_records
-                .insert((self.file.clone(), s.start));
+            if !decorated_result
+                && matches!(&callee,T::Author(n) if n=="pattern")
+                && attributes.iter().any(|(n, _)| n == "AllowListingSkip")
+            {
+                self.facts
+                    .listing_permissions
+                    .insert((self.file.clone(), s.start));
+                attributes.retain(|(n, _)| n != "AllowListingSkip");
+            }
+            if attributes.is_empty() {
+            } else if !decorated_result
+                && let [attr] = attributes.as_slice()
+                && matches!(&callee,T::Author(n) if (n=="pattern" && attr.0=="Confidential") || (n=="handler" && attr.0=="uiContract"))
+            {
+                self.facts
+                    .record_policies
+                    .insert((self.file.clone(), s.start), attr.clone());
+            } else {
+                self.facts
+                    .decorated_records
+                    .insert((self.file.clone(), s.start));
+            }
+        }
+        if let T::Method(owner, method) = &callee
+            && method == "bind"
+            && matches!(owner.as_ref(), T::Pattern(..))
+            && let Some(member) = call.callee.as_member_expression()
+            && let Expression::Identifier(id) = member.object().get_inner_expression()
+        {
+            self.application(s.start, id, None);
+            if let Some(T::Pattern(i, o)) = expected {
+                self.facts
+                    .bound_contracts
+                    .insert((self.file.clone(), s.start), ((**i).clone(), (**o).clone()));
+            }
         }
         self.facts.calls.insert(
             (self.file.clone(), s.start, s.end),
@@ -422,6 +457,17 @@ impl<'a> Checker<'a, '_> {
             ) => {
                 self.expr(x, None)?;
                 T::Bool
+            }
+            ("listWithSkip", [], [x]) => {
+                let t = self.expr(x, None)?;
+                if !matches!(t, T::Array(..)) {
+                    return Err(self.error(s, "expected a listing"));
+                }
+                t
+            }
+            ("requireIntegrity", [_], [x]) => {
+                self.checked(x, &T::String)?;
+                T::String
             }
             ("anchorsOf", [], [x]) => {
                 self.checked(x, &T::Text)?;

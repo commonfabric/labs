@@ -21,6 +21,7 @@ fn wrapper(name: &str) -> Option<Wrapper> {
         | "Integrity"
         | "AddIntegrity"
         | "RequiresIntegrity"
+        | "RequiresMemberIntegrity"
         | "MaxConfidentiality"
         | "WriteAuthorizedBy"
         | "Cfc"
@@ -682,6 +683,14 @@ impl<'a> Checker<'a, '_> {
             Origin::Author(n) => Ok(match (n.as_str(), args) {
                 ("JSX.Element", []) => T::View,
                 ("AdmitsSender", [event]) => T::AdmitsSender(event.clone().into()),
+                ("UserRole", [T::Literal(input)]) => T::record([
+                    (
+                        "type",
+                        T::Literal("https://commonfabric.org/cfc/atom/User".into()),
+                    ),
+                    ("subject", T::record([("input", T::Literal(input.clone()))])),
+                ]),
+                ("AnyOf", [T::Tuple(items)]) if !items.is_empty() => T::AnyOf(items.clone()),
                 ("CurrentPrincipal", []) => T::CurrentPrincipal,
 
                 ("Principal", []) => T::Principal,
@@ -707,6 +716,7 @@ impl<'a> Checker<'a, '_> {
                     "PerUser"
                     | "PerSpace"
                     | "PerSession"
+                    | "AllowListingSkip"
                     | "Kept"
                     | "AuthoredByCurrentUser"
                     | "RepresentsCurrentUser",
@@ -718,6 +728,11 @@ impl<'a> Checker<'a, '_> {
                     [t, _],
                 ) => {
                     self.attributes.push((n.clone(), args.get(1).cloned()));
+                    t.clone()
+                }
+                ("RequiresMemberIntegrity", [t, T::Literal(_), T::Literal(_), _]) => {
+                    self.attributes
+                        .push((n.clone(), Some(T::Tuple(args[1..].to_vec().into()))));
                     t.clone()
                 }
                 ("Cfc", [t, meta]) => {

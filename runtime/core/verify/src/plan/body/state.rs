@@ -335,9 +335,26 @@ impl InstructionCheck<'_, '_, '_> {
                                 kind: RefKind::PatternRef { interface },
                             },
                         )?;
-                        self.result(&TypeDef::Reference {
-                            kind: RefKind::Instance { interface },
-                        })?;
+                        let TypeDef::Reference {
+                            kind: RefKind::Instance { interface: out },
+                        } = self.outcome()?
+                        else {
+                            return Err(ResultType);
+                        };
+                        if *out != interface {
+                            let target = s.interface(interface)?;
+                            let result = s.interface(*out)?;
+                            require(
+                                result.inputs.is_empty()
+                                    && target.outputs == result.outputs
+                                    && target.verbs == result.verbs
+                                    && target.queries.values().eq(result.queries.values())
+                                    && result.allow_skip == target.allow_skip
+                                    && s.plan.interface.text_contracts.get(&interface)
+                                        == s.plan.interface.text_contracts.get(out),
+                                InvalidBinding,
+                            )?;
+                        }
                     }
                     _ => {
                         require(
@@ -353,7 +370,7 @@ impl InstructionCheck<'_, '_, '_> {
                         s.instance_interface(&sub.target, *interface)?;
                     }
                 }
-                self.instance_bindings(bindings, sub)?;
+                self.instance_bindings(bindings, *sub_plan, sub)?;
                 0
             }
             Operation::PatternRef { sub_plan } => {
@@ -387,7 +404,34 @@ impl InstructionCheck<'_, '_, '_> {
                         .ok_or(UnknownInput(id))?;
                     self.field_value(argument, &field.ty)?;
                 }
-                self.exact_result(Some(value.ty))?;
+                if self.outcome()? != s.ty(value.ty)? {
+                    let TypeDef::Reference {
+                        kind:
+                            RefKind::PatternRef {
+                                interface: remaining,
+                            },
+                    } = self.outcome()?
+                    else {
+                        return Err(InvalidReferenceKind);
+                    };
+                    let result = s.interface(*remaining)?;
+                    require(
+                        contract
+                            .inputs
+                            .iter()
+                            .filter(|(id, _)| !bindings.contains_key(&InputId(id.0)))
+                            .eq(result.inputs.iter())
+                            && s.plan.interface.text_contracts.get(interface)
+                                == s.plan.interface.text_contracts.get(remaining)
+                            && contract.outputs == result.outputs
+                            && contract.verbs == result.verbs
+                            && contract.queries.values().eq(result.queries.values())
+                            && contract.allow_skip == result.allow_skip,
+                        InvalidBinding,
+                    )?;
+                } else {
+                    require(bindings.is_empty(), InvalidBinding)?;
+                }
                 value.provenance.origins
             }
             Operation::LabelMeets { value, requirement } => {
@@ -689,7 +733,19 @@ impl InstructionCheck<'_, '_, '_> {
         }
     }
 
-    fn instance_bindings(&self, bindings: &PlanTable<InputId, ValueId>, sub: &SubPlanUse) -> Check {
+    fn instance_bindings(
+        &self,
+        bindings: &PlanTable<InputId, ValueId>,
+        id: SubPlanUseId,
+        sub: &SubPlanUse,
+    ) -> Check {
+        let captures = self.schema().plan.interface.verb_captures.get(&id);
+        if let Some(captures) = captures {
+            require(
+                captures.keys().all(|input| bindings.contains_key(input)),
+                InvalidBinding,
+            )?;
+        }
         for (&input, &value) in bindings {
             match sub.target {
                 SubPlanTarget::Reference { interface } => {
@@ -699,7 +755,11 @@ impl InstructionCheck<'_, '_, '_> {
                         .inputs
                         .get(&ExportFieldId(input.0))
                         .ok_or(UnknownInput(input))?;
-                    self.field_value(value, &field.ty)?;
+                    if let Some(capture) = captures.and_then(|m| m.get(&input)) {
+                        self.typed(value, self.schema().input(capture.input)?.ty)?;
+                    } else {
+                        self.field_value(value, &field.ty)?;
+                    }
                 }
                 SubPlanTarget::Plan { hash } => {
                     let remote = self.schema().imported(hash)?;
@@ -716,6 +776,27 @@ impl InstructionCheck<'_, '_, '_> {
 impl InstructionCheck<'_, '_, '_> {
     /// RULING-PENDING(LABEL-95) Versions and offsets are reads through the
     /// same authenticated reference and require its declared effect.
+    pub(super) fn member_range(&self, args: &[ValueId]) -> Check {
+        self.handler_only()?;
+        require(matches!(args.len(), 2 | 3), OperandType)?;
+        for id in args {
+            self.operand(*id, &TypeDef::Number)?;
+        }
+        let TypeDef::Record { fields } = self.outcome()? else {
+            return Err(ResultType);
+        };
+        require(
+            fields.len() == 2
+                && (0..2).all(|i| {
+                    fields.get(&i).is_some_and(|f| {
+                        !f.optional
+                            && f.requires_integrity.is_none()
+                            && self.schema().ty(f.ty) == Ok(&TypeDef::Number)
+                    })
+                }),
+            ResultType,
+        )
+    }
     pub(super) fn text_field(&self, op: LibraryOpId, args: &[ValueId]) -> Check<u128> {
         let s = self.schema();
         let (first, rest) = args.split_first().ok_or(OperandType)?;

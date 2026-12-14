@@ -67,7 +67,9 @@ export const Quote = pattern((state: PatternState<Input>) => {
       : (
         <blockquote>
           {text !== undefined && !isUnavailable(text) &&
-            !isUnavailable(range) && text.slice(range.from, range.to)}
+              !isUnavailable(range)
+            ? text.slice(range.from, range.to)
+            : ""}
         </blockquote>
       ),
   };

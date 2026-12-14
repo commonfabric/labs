@@ -15,13 +15,14 @@ import {
   type Text,
   type TrustedActionUiContract,
   UI,
+  type UserRole,
   type Verb,
   type Writable,
 } from "@commonfabric/pattern-language";
 
 /** Read access for the enclosing conversation's participants. */
 export type Participants = readonly [
-  { type: "https://commonfabric.org/cfc/survey/ChatParticipant" },
+  UserRole<"participants">,
 ];
 
 /** Personal data whose scope alone would grant no privacy. */
