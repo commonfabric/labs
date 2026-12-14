@@ -900,6 +900,8 @@ impl Shared {
             turn.slot.discover(&self.root, id)?;
             if turn.slot.home(id) {
                 turn.slot.wake(self, id)?;
+            } else if matches!(turn.slot.record, Registration::Unknown) {
+                self.homes.unregistered(id);
             }
         }
         Ok(())

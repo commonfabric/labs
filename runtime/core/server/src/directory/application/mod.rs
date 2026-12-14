@@ -421,7 +421,7 @@ impl Execution<'_> {
         };
         let homes = &self.application.homes;
         let fallback = homes.attach(actor, peer.map(|p| &p.verified), plan, &mut world);
-        let home_inputs = if fallback.profile.is_some() {
+        let home_inputs = if fallback.needs_binding() {
             let (caller, _) = policy.session(&session, 0, &labels).ok()?;
             let verified = commonfabric_core_verify::verify_plan(plan).ok()?;
             fallback

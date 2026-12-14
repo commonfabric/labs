@@ -266,14 +266,14 @@ impl Live {
                     operation: Some((&m.client_event_id, self.position + 1)),
                 };
                 let instance = self.core.instantiate_with(request, |store, instance| {
-                    initial
-                        .map(|bytes| {
-                            crate::exec_core::install::initial_state(
-                                store, instance, actor, &bindings, bytes,
-                            )
-                            .map_err(|_| invalid())
-                        })
-                        .transpose()
+                    if !*root || initial.is_none() && !inputs.is_empty() {
+                        return Ok(None);
+                    }
+                    crate::exec_core::install::initial_state(
+                        store, instance, actor, &bindings, initial,
+                    )
+                    .map(Some)
+                    .map_err(|_| invalid())
                 })?;
                 return Ok(Value::Bytes(instance.instance_id.as_bytes().to_vec()));
             }
