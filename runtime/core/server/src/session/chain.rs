@@ -6,8 +6,9 @@ use std::sync::Arc;
 use commonfabric_core_abi::session::{Closing, Open, Refused};
 use commonfabric_core_exec::roles::{Role, SpaceRoles, role};
 use commonfabric_core_identity::{
-    Authority, Covered, Delegation, DelegationId, Kind, LineageId, MlDsa65Did, Revocation,
-    Role as Ceiling, Scope, SpaceId, Target, verify_chain, verify_principal_signature,
+    Authority, Covered, Delegation, DelegationId, Kind, LineageId, MlDsa65Did, ReadAuthority,
+    ReadDelegation, Revocation, Role as Ceiling, Scope, SpaceId, Target, verify_chain,
+    verify_principal_signature,
 };
 use commonfabric_core_kernel::{Atom, Label, is_more_restrictive_cnf};
 use commonfabric_core_store::events::PrincipalId;
@@ -28,6 +29,7 @@ pub trait Revocations: Send + Sync {
 pub struct Policy {
     pub represents_ms: u64,
     pub acts_for_ms: u64,
+    pub reads_for_ms: u64,
     pub revocations: Arc<dyn Revocations>,
 }
 
@@ -67,6 +69,7 @@ impl Policy {
         Self {
             represents_ms: 86_400_000,
             acts_for_ms: 3_600_000,
+            reads_for_ms: 86_400_000,
             revocations: Arc::new(Local::default()),
         }
     }
@@ -113,6 +116,7 @@ pub struct Event<'a> {
 #[derive(Clone)]
 pub struct Verified {
     authority: Authority,
+    read: Option<(ReadDelegation, ReadAuthority)>,
     links: Vec<Delegation>,
     policy: Option<Policy>,
 }
@@ -121,6 +125,16 @@ pub struct Verified {
 /// RULING-PENDING(IDENT-4) RULING-PENDING(IDENT-17) RULING-PENDING(IDENT-23)
 pub fn verify_open(
     open: &Open,
+    challenge: &[u8],
+    policy: Option<&Policy>,
+    time: u64,
+) -> Result<Verified, Refused> {
+    verify_session(open, None, challenge, policy, time)
+}
+
+pub(super) fn verify_session(
+    open: &Open,
+    reads_for: Option<&[u8]>,
     challenge: &[u8],
     policy: Option<&Policy>,
     time: u64,
@@ -153,8 +167,31 @@ pub fn verify_open(
         policy.is_none_or(|p| p.revoked(link))
     })
     .map_err(|_| invalid)?;
+    let read = reads_for
+        .map(|bytes| {
+            let p = policy.ok_or(invalid)?;
+            let grant = ReadDelegation::decode(bytes).map_err(|_| invalid)?;
+            if grant
+                .expires
+                .ok_or(invalid)?
+                .saturating_sub(grant.not_before)
+                > p.reads_for_ms
+            {
+                return Err(invalid);
+            }
+            let mut actor = authority.clone();
+            actor.principal = authority.issuer.clone();
+            let access = actor
+                .verify_reads_for(&grant, time, |g| {
+                    p.revocations.revoked(&g.issuer, g.id, &g.delegate) != Some(false)
+                })
+                .map_err(|_| invalid)?;
+            Ok((grant, access))
+        })
+        .transpose()?;
     Ok(Verified {
         authority,
+        read,
         links,
         policy: policy.cloned(),
     })
@@ -173,7 +210,54 @@ impl Verified {
     }
 
     pub fn expires(&self) -> Option<u64> {
-        self.authority.expires
+        self.read
+            .as_ref()
+            .map(|(_, r)| r.expires)
+            .or(self.authority.expires)
+    }
+
+    pub(crate) fn reader(&self, space: &[u8; 32]) -> Option<PrincipalId> {
+        let (_, read) = self.read.as_ref()?;
+        (read.scope.role >= Ceiling::Reader
+            && read
+                .scope
+                .spaces
+                .contains(&crate::auth::did(space).parse().ok()?))
+        .then(|| PrincipalId(read.reads_for_principal.digest()))
+    }
+
+    pub(crate) fn has_read_grant(&self) -> bool {
+        self.read.is_some()
+    }
+
+    pub(crate) fn read_home(&self) -> Option<PrincipalId> {
+        self.reader(&self.read.as_ref()?.1.reads_for_principal.digest())
+    }
+
+    pub(crate) fn admits_read_label(&self, label: &Label) -> bool {
+        self.read
+            .as_ref()
+            .is_some_and(|(_, r)| Self::within(&r.scope, label))
+    }
+
+    pub(crate) fn chain(&self) -> &[Delegation] {
+        &self.links
+    }
+
+    pub(crate) fn publish(&self, record: &Revocation) -> HostResult<()> {
+        self.policy
+            .as_ref()
+            .ok_or("Missing revocation provider")?
+            .revocations
+            .record(&record.issuer, &record.target)
+    }
+
+    pub(crate) fn revoked(&self, link: &Delegation) -> bool {
+        self.policy.as_ref().is_none_or(|p| p.revoked(link))
+    }
+
+    pub(crate) fn accepts(&self, link: &Delegation) -> bool {
+        self.policy.as_ref().is_some_and(|p| p.accepts(link))
     }
 
     pub(crate) fn unrestricted(&self) -> bool {
@@ -229,6 +313,16 @@ impl Verified {
     /// RULING-PENDING(IDENT-20) Signatures and scopes are immutable. Recheck
     /// all time intervals and home records at the operation's clock position.
     pub fn live(&self, time: u64) -> Result<(), Closing> {
+        if let Some((grant, _)) = &self.read
+            && (!grant.holds_at(time)
+                || self.policy.as_ref().is_none_or(|p| {
+                    p.revocations
+                        .revoked(&grant.issuer, grant.id, &grant.delegate)
+                        != Some(false)
+                }))
+        {
+            return Err(Closing::Authority);
+        }
         for link in &self.links {
             if !link.holds_at(time) || self.policy.as_ref().is_none_or(|p| p.revoked(link)) {
                 return Err(Closing::Authority);
@@ -255,19 +349,28 @@ impl Verified {
         space: &SpaceId,
         members: &SpaceRoles,
         label: &Label,
-        admits: impl FnOnce(PrincipalId, &Label) -> bool,
+        mut admits: impl FnMut(PrincipalId, &Label) -> bool,
     ) -> Result<bool, Closing> {
         self.live(time)?;
-        if !self.role(space, members).is_some_and(Role::can_read)
-            || !admits(self.access_principal(), label)
+        if self.role(space, members).is_some_and(Role::can_read)
+            && self.admits_label(label)
+            && admits(self.access_principal(), label)
         {
-            return Ok(false);
+            return Ok(true);
         }
-        Ok(self.admits_label(label))
+        Ok(self.reader(&space.digest()).is_some_and(|person| {
+            role(person, members).is_some_and(Role::can_read)
+                && self.admits_read_label(label)
+                && admits(person, label)
+        }))
     }
 
     pub(crate) fn admits_label(&self, label: &Label) -> bool {
-        self.authority.scope.reads.as_ref().is_none_or(|bound| {
+        Self::within(&self.authority.scope, label)
+    }
+
+    fn within(scope: &Scope, label: &Label) -> bool {
+        scope.reads.as_ref().is_none_or(|bound| {
             let ceiling: Vec<_> = bound
                 .iter()
                 .map(|id| vec![Atom::User(id.to_string())])
@@ -324,17 +427,6 @@ impl Verified {
             issuer: self.access_principal(),
             delegations: self.links.iter().map(|l| l.id).collect(),
         })
-    }
-
-    /// RULING-PENDING(IDENT-18) Checks the live issuer session and signature
-    /// before handing the monotone record to the home space.
-    pub(super) fn revoke(&self, record: &Revocation, time: u64) -> HostResult<()> {
-        let policy = self.policy.as_ref().ok_or("Missing revocation provider")?;
-        if self.principal() != &record.issuer || !self.unrestricted() {
-            return Err("Revocation refused".into());
-        }
-        record.verify(&self.links, time, |l| policy.revoked(l))?;
-        policy.revocations.record(&record.issuer, &record.target)
     }
 }
 

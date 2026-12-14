@@ -522,10 +522,22 @@ async fn t_space_10_only_the_requested_space_is_disclosed() {
     )
     .await;
     let described = Described::decode(&desc).unwrap();
-    assert_eq!(
-        described.exports.len(),
-        core::SPACE_VIEWS.len() + core::SPACE_VERBS.len()
-    );
+    // The two delegation verbs and the listing exist only at home.
+    let mut expected: Vec<_> = core::SPACE_VIEWS
+        .iter()
+        .copied()
+        .chain(core::SPACE_VERBS.iter().map(|(name, _)| *name))
+        .filter(|name| {
+            !matches!(
+                *name,
+                "delegations" | "record-delegation" | "revoke-delegation"
+            )
+        })
+        .collect();
+    expected.sort_unstable();
+    let mut names: Vec<_> = described.exports.iter().map(|e| e.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, expected);
     check(&desc);
     for view in 1..=4 {
         check(&exchange(&mut owner, subscription(target.0, target.1, view)).await);
@@ -562,7 +574,7 @@ async fn t_space_12_only_the_authenticated_signing_device_can_confirm_a_review()
     let (mut owner, target) = setup(&server).await;
     let mut grants = vec![];
     for kind in [Kind::ActsFor, Kind::Represents] {
-        let start = now();
+        let start = now() / 1000 * 1000;
         let link = Delegation::issue(
             &key(1),
             key(2).did().clone(),

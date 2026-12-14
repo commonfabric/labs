@@ -74,6 +74,7 @@ impl Revocations for Records {
 fn policy() -> Policy {
     Policy {
         represents_ms: 120_000,
+        reads_for_ms: 120_000,
         acts_for_ms: 60_000,
         revocations: Arc::new(Records::default()),
     }
@@ -681,18 +682,14 @@ async fn t_ident_6_and_11_four_links_renewal_revocation_and_restore() {
     )
     .await;
     assert!(matches!(receive(&mut s).await,Control::Renewed{expires,..} if expires==end));
-    let (
-        owner,
-        Control::Welcome {
-            token: owner_token, ..
-        },
-    ) = server.connect(1, &[], None).await
-    else {
-        panic!()
-    };
+    // Simulate a committed home update reaching this mirror. The binary
+    // socket tests exercise the issuing session and the home transaction.
     let record = Revocation::sign(&key(1), did(1), Target::Delegate(did(2))).unwrap();
-    assert!(server.sessions.revoke(&token, &record).is_err());
-    server.sessions.revoke(&owner_token, &record).unwrap();
+    policy
+        .revocations
+        .record(&record.issuer, &record.target)
+        .unwrap();
+    server.sessions.refresh_authority();
     assert!(matches!(
         receive(&mut s).await,
         Control::Closing {
@@ -717,7 +714,6 @@ async fn t_ident_6_and_11_four_links_renewal_revocation_and_restore() {
             ..
         }
     ));
-    drop(owner);
     let dir = server.shutdown().await;
     // Reopen the worker, then replace its reversible state with an earlier
     // backup. The home hook survives both independently of the worker.

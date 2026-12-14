@@ -18,6 +18,7 @@ pub(super) struct Provider<'a> {
     public: TimedLabel,
     inputs: BTreeMap<InputId, QueryOutput>,
     members: BTreeMap<(InterfaceId, Id, Id), Datum>,
+    handles: BTreeSet<(InterfaceId, Id)>,
     mounted: BTreeMap<Id, (Id, PlanHash)>,
 }
 
@@ -37,6 +38,7 @@ impl<'a> Provider<'a> {
             public: labels.public(),
             inputs: BTreeMap::new(),
             members: BTreeMap::new(),
+            handles: BTreeSet::new(),
             mounted: Default::default(),
         };
         let inputs = demand
@@ -128,6 +130,7 @@ impl<'a> Provider<'a> {
                         };
                         fields.insert(field.0, checked(packed.restore(plan, &column.ty, labels))?);
                     }
+                    provider.handles.insert((interface, instance));
                     provider.members.insert(
                         (interface, id, instance),
                         Datum::new(Value::Record(fields), label.clone()),
@@ -187,6 +190,41 @@ impl<'a> Provider<'a> {
             }
         }
         Ok(provider)
+    }
+
+    // A stored optional reference can outlive its collection entry. Keep
+    // the field label but omit a handle with no provider the browser can mount.
+    pub fn resolve_handles(&self, view: ViewId, output: &mut views::Output) {
+        let plan = self.plan;
+        let TypeDef::Row { fields } = &plan.types[plan.views[&view].row_type.0 as usize] else {
+            return;
+        };
+        for (id, def) in fields {
+            let ty = match plan.types[def.ty.0 as usize] {
+                TypeDef::Optional { value } => value,
+                _ if def.optional => def.ty,
+                _ => continue,
+            };
+            let TypeDef::Reference {
+                kind: RefKind::Instance { interface },
+            } = plan.types[ty.0 as usize]
+            else {
+                continue;
+            };
+            if self.assets.provider(interface).is_some() {
+                continue;
+            }
+            for row in &mut output.rows {
+                if let Some(field) = row.fields.get_mut(&id.0)
+                    && let Some(Stored::Ref(bytes)) = &field.value
+                    && !self.handles.contains(&(interface, Id::from_bytes(*bytes)))
+                {
+                    field.value = None;
+                    field.wrapped = false;
+                    field.labels.truncate(1);
+                }
+            }
+        }
     }
 
     // Only released occurrences can introduce provider identities. Repeated
@@ -369,6 +407,7 @@ mod tests {
             public: public.clone(),
             inputs: Default::default(),
             members: Default::default(),
+            handles: Default::default(),
             mounted: Default::default(),
         };
         let reference = Datum::new(

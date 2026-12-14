@@ -346,13 +346,13 @@ fn signed_directory_lifecycle() {
     s.run(2, &["redeem", reserved, gift], 0);
     s.run(2, &["leave", space], 0);
     s.ok(&["withdraw", space, gift]);
-    s.run(1, &["name", space, "example", app], 11);
-    s.run(1, &["unname", space, "example"], 11);
+    s.ok(&["name", space, "example", app]);
+    s.ok(&["unname", space, "example"]);
     s.ok(&["members", space]);
     s.ok(&["lineages", space]);
     s.ok(&["instances", space]);
     s.ok(&["history", space]);
-    s.run(1, &["names", space], 11);
+    s.ok(&["names", space]);
     s.run(1, &["members", space, "--scope", r#"{"reads":[]}"#], 11);
     let home = s.ok(&["create", "--home"]);
     let home = home["address"].as_str().unwrap();
@@ -364,11 +364,11 @@ fn signed_directory_lifecycle() {
             home,
             &did(2),
             "--expires",
-            &(now() + 9500).to_string(),
+            &(now() + 60000).to_string(),
             "--out",
             "link",
         ],
-        11,
+        0,
     );
     s.run(2, &["members", space, "--delegation", "link"], 0);
     s.run(
@@ -383,8 +383,21 @@ fn signed_directory_lifecycle() {
         ],
         11,
     );
-    s.run(1, &["delegation", "list", home], 11);
-    s.run(1, &["delegation", "revoke", home, &did(2)], 11);
+    let revoked = || {
+        let listed = s.ok(&["delegation", "list", home]);
+        assert_eq!(listed["rows"].as_array().unwrap().len(), 1);
+        listed["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["op"] == "update")
+            .unwrap()["fields"]["4"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(!revoked());
+    s.ok(&["delegation", "revoke", home, &did(2)]);
+    assert!(revoked());
     let branch = s.ok(&["branch", space, &instance["position"].to_string()]);
     let number = branch["branch"].to_string();
     s.ok(&["branches", space]);

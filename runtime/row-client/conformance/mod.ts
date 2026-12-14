@@ -165,8 +165,14 @@ export async function withDeployment<T>(
           await check(process.origin);
         },
         async delegation() {
-          // The native adapter supplies the operator's revocation provider.
-          const name = "authority_is_rechecked_for_every_directory_request";
+          // The native adapter exercises signed CRAB envelopes on live sockets.
+          const names = [
+            "authority_is_rechecked_for_every_directory_request",
+            "installed_verbs_use_their_declared_roles",
+            "multiplex::t_conn_14",
+            "multiplex::t_ident_14",
+            "multiplex::t_ident_14_private_home",
+          ];
           const result = await new Deno.Command("cargo", {
             cwd: new URL("../../core/", import.meta.url),
             args: [
@@ -178,13 +184,16 @@ export async function withDeployment<T>(
               "space_admin_wire",
               "--",
               "--exact",
-              name,
+              ...names,
               "--color",
               "never",
             ],
           }).output();
           const output = new TextDecoder().decode(result.stdout);
-          if (!result.success || !output.includes("test " + name + " ... ok")) {
+          if (
+            !result.success ||
+            names.some((name) => !output.includes("test " + name + " ... ok"))
+          ) {
             throw new Error(output + new TextDecoder().decode(result.stderr));
           }
         },

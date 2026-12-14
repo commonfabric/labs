@@ -166,6 +166,30 @@ impl SpaceInstance {
         )
     }
 
+    /// Submits the signed home-space statement and its receipt in one batch.
+    pub fn change_delegation(
+        &mut self,
+        session: super::Session,
+        verb: SpaceVerbId,
+        time: i64,
+        change: impl FnOnce(&SpaceTransaction<'_, '_>) -> binding::Result<()>,
+    ) -> binding::Result<Outcome> {
+        if session.acts_for
+            || session.principal.0 != self.space_id()
+            || !matches!(
+                verb,
+                SpaceVerbId::RecordDelegation | SpaceVerbId::RevokeDelegation
+            )
+        {
+            return self.refuse(session.principal, verb, ReasonClass::Policy, time);
+        }
+        self.invocation(session.principal, verb, None, [0; 32], time)?
+            .submit(&mut self.store, None, None, |tx| {
+                change(tx)?;
+                Ok(Value::Unit)
+            })
+    }
+
     /// Binds a readable target or releases a binding under the writer lock.
     pub fn change_name(
         &mut self,

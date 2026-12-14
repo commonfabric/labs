@@ -92,7 +92,19 @@ async fn delegate(
             } else {
                 Kind::Represents
             };
-            let link = Link::issue(&root, delegate.parse()?, kind, scope, now(), Some(*expires))?;
+            // The home writer checks uses at the server's one-second event time.
+            let issued = now();
+            if *expires <= issued {
+                return Err(usage("Expected a future expiry").into());
+            }
+            let link = Link::issue(
+                &root,
+                delegate.parse()?,
+                kind,
+                scope,
+                issued / 1000 * 1000,
+                Some(*expires),
+            )?;
             let bytes = link.encode()?;
             keys::private(out, &bytes)?;
             eprintln!(

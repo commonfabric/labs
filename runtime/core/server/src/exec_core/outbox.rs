@@ -248,9 +248,16 @@ impl Activation {
             host.root.as_ref().ok_or("Missing image")?,
             Some(context.overlay),
         )?;
-        host.roots.attach(self.actor, &mut source.world);
+        let homes = host.roots.attach(self.actor, plan, &mut source.world);
         let dictionary = &mut source.dictionary;
         let (session, _) = checked(policy.session(&peer.session, 0, dictionary))?;
+        homes.bind(
+            verified,
+            &mut source.world,
+            &session,
+            host.identity.as_ref().ok_or("Missing mint")?,
+            dictionary,
+        )?;
         let bindings = Default::default();
         let authority = Default::default();
         let evaluator = Evaluator::new(
@@ -396,7 +403,7 @@ impl Invocation<'_> {
         };
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
-        host.roots.attach(self.actor, world);
+        let homes = host.roots.attach(self.actor, plan, world);
         for (&id, effect) in &plan.effects {
             if let Some((sink, _)) = self.registry.binding(verified.hash(), id, &effect.sink)
                 && (!effect.repeatable || sink.repeatable)
@@ -416,6 +423,13 @@ impl Invocation<'_> {
         }
         let (session, viewer) =
             checked(policy.session(&browser(&host.connections, self.actor), 0, dictionary))?;
+        let home_inputs = homes.bind(
+            verified,
+            world,
+            &session,
+            host.identity.as_ref().ok_or("Missing mint")?,
+            dictionary,
+        )?;
         let bindings = Default::default();
         let authority = Default::default();
         let evaluator = Evaluator::new(
@@ -445,7 +459,10 @@ impl Invocation<'_> {
         };
         let mut args = vec![argument];
         for &input in plan.handlers[&handler].state.values() {
-            args.push(checked(evaluator.input(input, dictionary))?);
+            args.push(match home_inputs.get(&input) {
+                Some(value) => value.clone(),
+                None => checked(evaluator.input(input, dictionary))?,
+            });
         }
         let (run, mut disposition) =
             match evaluator.invoke(handler, args, event.ingress, dictionary, fuel, &viewer) {

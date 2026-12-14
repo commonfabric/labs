@@ -27,7 +27,7 @@ impl Live {
         }
     }
 
-    pub(super) fn lookup(&mut self, key: Retry) -> HostResult<SettledState> {
+    pub(super) fn lookup(&mut self, key: Retry, peer: &Peer) -> HostResult<SettledState> {
         for (_, verb) in SPACE_VERBS {
             let target = self.target(verb as u32);
             if content_hash(&target.encode()) == key.target
@@ -37,10 +37,14 @@ impl Live {
                     &key.event,
                 )?
             {
+                let mut receipt = receipt;
+                if !peer.verified.owner_metadata() {
+                    receipt.disposition = call::Disposition::Undisclosed;
+                }
                 return Ok(SettledState::Found(receipt));
             }
         }
-        self.application.receipts.query(key)
+        self.application.receipts.query(key, &peer.verified)
     }
 
     fn branch_receipt(
@@ -157,6 +161,9 @@ impl Live {
         let session = peer.session;
         let actor = session.principal;
         let time = now() as i64;
+        peer.verified
+            .live(time as u64 / 1000 * 1000)
+            .map_err(|_| ReasonClass::Policy)?;
         let invalid = ReasonClass::Invalid;
         let key = &m.client_event_id;
         match m.handler {
@@ -174,6 +181,54 @@ impl Live {
                 Ok(self
                     .core
                     .invoke(&ReviewCrypto, session, key, verb, evidence.as_ref(), time)?)
+            }
+            19 | 20 => {
+                use commonfabric_core_identity::{Delegation, Revocation};
+                let args = read_arguments(&m.arguments).ok_or(invalid)?;
+                let Some(Value::Bytes(bytes)) = args.get(&1).filter(|_| args.len() == 1) else {
+                    return Err(invalid.into());
+                };
+                if session.acts_for || actor.0 != self.core.space_id() || !peer.active() {
+                    return Err(ReasonClass::Policy.into());
+                }
+                if m.handler == SpaceVerbId::RecordDelegation as u32 {
+                    let link = Delegation::decode(bytes).map_err(|_| invalid)?;
+                    if link.issuer.digest() != actor.0
+                        || !peer.verified.accepts(&link)
+                        || link.verify(time as u64).is_err()
+                    {
+                        return Err(ReasonClass::Policy.into());
+                    }
+                    if self
+                        .core
+                        .store()
+                        .delegations(actor)?
+                        .iter()
+                        .any(|d| d.id == link.id)
+                    {
+                        return Err(ReasonClass::Guard.into());
+                    }
+                    Ok(self.core.change_delegation(
+                        session,
+                        SpaceVerbId::RecordDelegation,
+                        time,
+                        |tx| tx.record_delegation(&link),
+                    )?)
+                } else {
+                    let proof = Revocation::decode(bytes).map_err(|_| invalid)?;
+                    let chain = peer.verified.chain();
+                    if proof.issuer.digest() != actor.0
+                        || proof.verify(chain, time as u64, |_| false).is_err()
+                    {
+                        return Err(ReasonClass::Policy.into());
+                    }
+                    Ok(self.core.change_delegation(
+                        session,
+                        SpaceVerbId::RevokeDelegation,
+                        time,
+                        |tx| tx.revoke_delegation(&proof, chain),
+                    )?)
+                }
             }
             17 | 18 => {
                 let args = read_arguments(&m.arguments).ok_or(invalid)?;

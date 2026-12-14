@@ -535,12 +535,10 @@ async fn administration_branch_and_reviewed_recovery() {
 async fn authority_is_rechecked_for_every_directory_request() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let (_owner, target) = setup(&server).await;
-    let (_issuer, Control::Welcome { token, .. }) = server.open(1, vec![]).await else {
-        panic!()
-    };
+    let (mut owner, target) = setup(&server).await;
+    let home = (id(1), create(&mut owner, &genesis(1, 1, 7)).await);
     for kind in [Kind::Represents, Kind::ActsFor] {
-        let start = now();
+        let start = now() / 1000 * 1000;
         let link = Delegation::issue(
             &key(1),
             key(2).did().clone(),
@@ -590,7 +588,14 @@ async fn authority_is_rechecked_for_every_directory_request() {
             Target::Id(link.id),
         )
         .unwrap();
-        server.sessions.revoke(&token, &revoke).unwrap();
+        let revoke = event(
+            home,
+            10 + kind as u8,
+            SpaceVerbId::RevokeDelegation,
+            one(revoke.encode().unwrap()),
+            None,
+        );
+        assert_eq!(result(&invoke(&mut owner, revoke).await), &Value::Unit);
         assert!(matches!(
             Control::decode(&receive(&mut device).await),
             Some(Control::Closing {
@@ -805,7 +810,7 @@ async fn instantiate_recovers_one_instance_after_interrupted_publication() {
         .join("directory/data")
         .join(hex::encode(target.0));
     let record = data.join(format!("receipt-{}", hex::encode(digest)));
-    let start = now();
+    let start = now() / 1000 * 1000;
     let link = Delegation::issue(
         &key(1),
         key(2).did().clone(),
@@ -1246,7 +1251,7 @@ async fn mixed_merge(interrupt_replay: bool) {
     let digest = content_hash(&[id(1), site, [10; 32]].concat());
     let record = data.join(format!("receipt-{}", hex::encode(digest)));
 
-    let start = now();
+    let start = now() / 1000 * 1000;
     let link = Delegation::issue(
         &key(1),
         key(2).did().clone(),
@@ -1850,7 +1855,7 @@ async fn t_conn_13_one_form() {
         read(&mut guest, shared, 2, vec![], None).await,
         ServerMessage::First(_)
     ));
-    let start = now();
+    let start = now() / 1000 * 1000;
     let link = Delegation::issue(
         &key(1),
         key(2).did().clone(),
@@ -1978,8 +1983,18 @@ impl Drop for Binary {
     }
 }
 
+#[path = "support/multiplex.rs"]
+mod multiplex;
+
 impl Binary {
-    fn launch(data: &Path, mut settings: serde_json::Value) -> Self {
+    fn launch(data: &Path, settings: serde_json::Value) -> Self {
+        Self::configured(data, settings, serde_json::json!({}))
+    }
+    fn configured(
+        data: &Path,
+        mut settings: serde_json::Value,
+        mut config: serde_json::Value,
+    ) -> Self {
         use std::{
             io::{BufRead, BufReader},
             process::{Command, Stdio},
@@ -1989,13 +2004,13 @@ impl Binary {
         let seed = data.join("seed");
         fs::write(&seed, [99; 32]).unwrap();
         let file = data.join("server.json");
-        fs::write(
-            &file,
-            serde_json::json!({"listen":"127.0.0.1:0","static_dir":public,"data_dir":data})
-                .to_string(),
-        )
-        .unwrap();
-        settings["creators"] = serde_json::json!({(did(&id(1))):3});
+        config["listen"] = "127.0.0.1:0".into();
+        config["static_dir"] = serde_json::json!(public);
+        config["data_dir"] = serde_json::json!(data);
+        fs::write(&file, config.to_string()).unwrap();
+        if settings.get("creators").is_none() {
+            settings["creators"] = serde_json::json!({(did(&id(1))):3});
+        }
         settings["sender_role"] = true.into();
         settings["invitation_lifetime_ms"] = 60000.into();
         fs::write(data.join("creation.json"), settings.to_string()).unwrap();

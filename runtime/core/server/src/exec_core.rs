@@ -429,6 +429,7 @@ impl BrowserBindings {
                 policy.floors.insert(id, floors);
             }
         }
+        self.roots.read_facts(actor, plan, &mut policy);
         Ok(policy)
     }
 }
@@ -610,6 +611,12 @@ impl BrowserBindings {
             }))
         };
         let decline = |class| finish(refused(class));
+        if let Some(auth) = self.roots.sessions.get(&actor.id)
+            && (auth.live(request.admitted_at_ms() as u64).is_err()
+                || auth.live(crate::lifecycle::now()).is_err())
+        {
+            return decline(ReasonClass::Policy);
+        }
         let refresh = request.rule.is_none() && is_refresh(&request.message);
         let required = if refresh { Role::Reader } else { Role::Writer };
         if role(actor.principal, &self.roots.roles).is_none_or(|r| r < required) {
@@ -718,11 +725,20 @@ impl BrowserBindings {
             self.root.as_ref().ok_or("Missing image")?,
             Some(overlay),
         )?;
+        self.roots
+            .check_local(actor, labels, projection.classes.keys().copied())?;
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
-        self.roots.attach(actor, world);
+        let homes = self.roots.attach(actor, plan, world);
         let (session, viewer) =
             checked(policy.session(&browser(&self.connections, actor), 0, dictionary))?;
+        let home_inputs = homes.bind(
+            &verified,
+            world,
+            &session,
+            self.identity.as_ref().ok_or("Missing mint")?,
+            dictionary,
+        )?;
         let owner = if let Some(bytes) = &message.owning_row {
             let owner = <&[u8; 32]>::try_from(bytes.as_slice()).ok().or_else(|| {
                 let cause = commonfabric_core_abi::Core::allocation_cause(bytes)?;
@@ -822,6 +838,10 @@ impl BrowserBindings {
         };
         let mut args = vec![event];
         for &input in definition.state.values() {
+            if let Some(value) = home_inputs.get(&input) {
+                args.push(value.clone());
+                continue;
+            }
             match evaluator.input(input, dictionary) {
                 Ok(value) => args.push(value),
                 Err(_) => return decline(ReasonClass::NotFound),
@@ -985,7 +1005,7 @@ impl BrowserBindings {
         actor: ActingSession,
         request: &SubscribeMessage,
     ) -> HostResult<FirstMessage> {
-        if !role(actor.principal, &self.roots.roles).is_some_and(Role::can_read) {
+        if !self.roots.can_read(actor) {
             return Err("Space read refused".into());
         }
         let row = self.resolve_root(read.store(), &request.instance)?;
@@ -1080,6 +1100,8 @@ impl BrowserBindings {
         let support = demand.support(image.sequenced(), plan, actor.principal, &rows)?;
         let mut classes = table(read.labels, &policy, &rows)?;
         classes.extend(table(read.labels, &policy, &support)?);
+        self.roots
+            .check_local(actor, read.labels, classes.keys().copied())?;
         let classes = classes.into_iter().collect::<Vec<_>>();
         let peer = self.peers.entry(actor.id).or_insert_with(|| Peer {
             actor,
@@ -1155,7 +1177,7 @@ impl BrowserBindings {
         let mut active = None;
         let mut states = Vec::new();
         let result: HostResult<FrameDelivery> = (|| {
-            if !role(peer.actor.principal, &self.roots.roles).is_some_and(Role::can_read) {
+            if !self.roots.can_read(peer.actor) {
                 return Err("Space read refused".into());
             }
             let mut classes = BTreeMap::new();
@@ -1294,6 +1316,8 @@ impl BrowserBindings {
                     })
                     .collect::<Vec<_>>();
                 classes.extend(table(labels, &policy, &updates)?);
+                self.roots
+                    .check_local(peer.actor, labels, classes.keys().copied())?;
                 let pos = seq.durable();
                 frame.deltas.push(client::ConfirmedDelta {
                     window: request.map(|w| window(&w.window)).transpose()?,
@@ -1476,7 +1500,7 @@ impl Bindings for BrowserBindings {
         Ok(delivery)
     }
     fn may_receive_plan(&self, actor: ActingSession, hash: PlanHash) -> bool {
-        if !role(actor.principal, &self.roots.roles).is_some_and(Role::can_read) {
+        if !self.roots.can_read(actor) {
             return false;
         }
         let Some(peer) = self.peers.get(&actor.id).filter(|peer| peer.actor == actor) else {
@@ -1525,7 +1549,7 @@ impl Bindings for BrowserBindings {
         actor: ActingSession,
         request: &SubscribeMessage,
     ) -> HostResult<()> {
-        if !role(actor.principal, &self.roots.roles).is_some_and(Role::can_read) {
+        if !self.roots.can_read(actor) {
             return Err("Space read refused".into());
         }
         let row = self.resolve_root(store, &request.instance)?;
@@ -2134,6 +2158,12 @@ impl ExecSpaceCore {
         self.receipts.policies.insert(target, policy);
     }
 
+    pub(crate) fn authorities(
+        &mut self,
+    ) -> &mut BTreeMap<SessionId, crate::lifecycle::chain::Verified> {
+        &mut self.bindings.roots.sessions
+    }
+
     pub(crate) fn route_roots(&mut self, space: [u8; 32], roles: SpaceRoles, homes: roots::Homes) {
         self.bindings.roots.roles = roles;
         self.bindings.roots.space = space;
@@ -2613,7 +2643,11 @@ impl Receipts {
         Ok((generation, handle))
     }
 
-    pub(crate) fn query(&mut self, key: Retry) -> HostResult<crate::protocol::SettledState> {
+    pub(crate) fn query(
+        &mut self,
+        key: Retry,
+        authority: &crate::lifecycle::chain::Verified,
+    ) -> HostResult<crate::protocol::SettledState> {
         use crate::protocol::SettledState;
         let pending = self
             .pending
@@ -2633,7 +2667,7 @@ impl Receipts {
                 receipt.event = Some(key.event.to_vec());
                 return Ok(check_delivery(
                     s,
-                    PrincipalId(key.principal),
+                    authority,
                     *instance,
                     target,
                     &self.policies,
@@ -2661,7 +2695,7 @@ impl Receipts {
 
     pub(crate) fn deliver(
         &mut self,
-        actor: PrincipalId,
+        authority: &crate::lifecycle::chain::Verified,
         instance: [u8; 32],
         target: [u8; 32],
         receipt: &mut call::Outcome,
@@ -2669,7 +2703,7 @@ impl Receipts {
         self.reader.read(|s| {
             Ok(check_delivery(
                 s,
-                actor,
+                authority,
                 instance,
                 target,
                 &self.policies,
@@ -2683,13 +2717,14 @@ impl Receipts {
 /// survived execution. A removed reference cannot confer a name on a session.
 fn check_delivery(
     snapshot: &binding::Snapshot<'_>,
-    actor: PrincipalId,
+    authority: &crate::lifecycle::chain::Verified,
     instance: [u8; 32],
     target: [u8; 32],
     policies: &BTreeMap<[u8; 32], OutcomePolicy>,
     receipt: &mut call::Outcome,
 ) -> HostResult<()> {
     use commonfabric_core_store::labels::LabelPosition;
+    let actor = authority.access_principal();
     let mut labels = LabelStore::load(snapshot)?;
     let now = crate::lifecycle::now() / 1000;
     let policy = BrowserPolicy {
@@ -2710,6 +2745,13 @@ fn check_delivery(
         receipt.disposition = Disposition::Undisclosed;
         return Ok(());
     };
+    let allows = |label: &FactoredLabel| {
+        viewer.allows(label)
+            && authority.admits_label(&Label {
+                confidentiality: label.confidentiality().to_vec(),
+                integrity: label.integrity().to_vec(),
+            })
+    };
     let permits = |part: Observation| {
         let name = subject(actor);
         let granted = part.grant.is_none_or(|id| {
@@ -2727,7 +2769,7 @@ fn check_delivery(
                     .get(&(installed.lineage, id))
                     .and_then(|def| confidentiality(def, &name).ok())
                     .and_then(|label| FactoredLabel::try_from(label).ok())
-                    .is_some_and(|label| viewer.allows(&label))
+                    .is_some_and(|label| allows(&label))
             })
     };
     let requirements = policies.get(&target).copied().unwrap_or_default();
@@ -2736,7 +2778,7 @@ fn check_delivery(
             !labels
                 .label(class)
                 .and_then(|label| labels.dictionary().resolve(label).ok())
-                .is_some_and(|label| viewer.allows(label))
+                .is_some_and(&allows)
         })
     {
         receipt.disposition = Disposition::Undisclosed;
@@ -2759,7 +2801,7 @@ fn check_delivery(
                 return Ok(false);
             }
             let existence = labels.row_label(snapshot, key, &row, LabelPosition::RowExistence)?;
-            return Ok(viewer.allows(labels.dictionary().resolve(&existence)?));
+            return Ok(allows(labels.dictionary().resolve(&existence)?));
         }
         Ok(false)
     };

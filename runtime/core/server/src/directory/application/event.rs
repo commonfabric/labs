@@ -73,10 +73,30 @@ impl Live {
             && let Some(receipt) = lookup(&self, id)?
         {
             let mut outcome = Outcome::Receipt(receipt);
-            self.filter_receipt(actor, message, &mut outcome)?;
+            self.filter_receipt(peer, message, &mut outcome)?;
             return Ok((self, outcome, false));
         }
         let time = (now() / 1000 * 1000) as i64;
+        if peer.verified.live(time as u64).is_err() || !peer.active() {
+            return Ok((self, rejected(ReasonClass::Policy), false));
+        }
+        if branch.is_none()
+            && installed.plan.inputs.values().any(|i| {
+                i.wish
+                    .as_ref()
+                    .is_some_and(|w| w.source == WishSource::Home)
+            })
+        {
+            let mut store = self.core.into_store()?;
+            self.application.homes.prepare_labels(
+                actor,
+                &peer.verified,
+                &installed.plan,
+                &mut store,
+            )?;
+            self.core = SpaceInstance::open(store, settings.sender_role)?;
+            settings.configure(&mut self.core);
+        }
         self = self.with_ingress(settings)?;
         let Some(decision) = self.application.admission.admit(
             actor,
@@ -181,7 +201,9 @@ impl Live {
                 // the same reservation only after the durable decision.
                 let (mut store, outcome) = match (prepared, installed.branch) {
                     (Err(class), _) => (self.core.into_store()?, rejected(class)),
-                    (Ok(_), Some(_)) if !peer.active() => {
+                    (Ok(_), Some(_))
+                        if !peer.active() || peer.verified.live(time as u64).is_err() =>
+                    {
                         (self.core.into_store()?, rejected(ReasonClass::Policy))
                     }
                     (Ok((overlay, _)), Some((view, _))) => {
@@ -233,7 +255,7 @@ impl Live {
             }
         };
         let mut outcome = outcome;
-        self.filter_receipt(actor, message, &mut outcome)?;
+        self.filter_receipt(peer, message, &mut outcome)?;
         Ok((self, outcome, changed))
     }
 
@@ -306,13 +328,13 @@ impl Live {
 
     fn filter_receipt(
         &mut self,
-        actor: PrincipalId,
+        peer: &Peer,
         m: &EventMessage,
         outcome: &mut Outcome,
     ) -> HostResult<()> {
         if let Outcome::Receipt(receipt) = outcome {
             self.application.receipts.deliver(
-                actor,
+                &peer.verified,
                 m.instance.as_slice().try_into()?,
                 m.outcome_target().ok_or("Invalid invocation site")?,
                 receipt,
@@ -346,8 +368,7 @@ fn verb_access(peer: &Peer, handler: u32, plan: &ExecutablePlan) -> Option<(Hand
     let export = plan.interface.verbs.get(&verb)?;
     let handler = export.handler;
     let required = verb_role(plan, handler);
-    if peer.verified.bounded()
-        || plan.handlers.get(&handler)?.exported_verb != Some(verb)
+    if plan.handlers.get(&handler)?.exported_verb != Some(verb)
         || !peer.verified.permits(
             plan.header.lineage.0,
             &String::from_utf16(&export.name.current.to_utf16()).ok()?,
@@ -401,6 +422,7 @@ impl Execution<'_> {
             policy,
             session,
             mut world,
+            home_inputs,
             mut labels,
             positions,
             mut classes,
@@ -481,7 +503,10 @@ impl Execution<'_> {
         };
         let mut args = vec![argument];
         for &input in definition.state.values() {
-            args.push(evaluator.input(input, &mut labels)?)
+            args.push(match home_inputs.get(&input) {
+                Some(value) => value.clone(),
+                None => evaluator.input(input, &mut labels)?,
+            })
         }
         let (run, mut disposition) =
             match evaluator.invoke(handler, args, event.ingress, &mut labels, fuel, &display) {
@@ -498,16 +523,19 @@ impl Execution<'_> {
         // can enter through the ordinary space writer alone.
         if let Some(core) = self.core {
             core.check_sender_commit(actor, Some(required), writes, |owner, label| {
-                policy
-                    .session(
-                        &BrowserSession {
-                            id: vec![],
-                            principal: did(&owner.0),
-                        },
-                        0,
-                        &labels,
-                    )
-                    .is_ok_and(|(_, display)| display.allows(label))
+                client::BrowserPolicy {
+                    access: Default::default(),
+                    ..policy.clone()
+                }
+                .session(
+                    &BrowserSession {
+                        id: vec![],
+                        principal: did(&owner.0),
+                    },
+                    0,
+                    &labels,
+                )
+                .is_ok_and(|(_, display)| display.allows(label))
             })?;
         }
         let class = |label: &commonfabric_core_kernel::TimedLabel| {
@@ -1028,6 +1056,7 @@ fn commit(
         sinks: registry.specs(),
         subject: did,
     };
+    let event_time = queued.admitted_at_ms as u64;
     let ingress = queued.ingress;
     let proof = caller.and_then(|(peer, _, _)| peer.provenance());
     check.submit(
@@ -1047,7 +1076,9 @@ fn commit(
         },
         |_, _| {
             if let Some((peer, message, generation)) = caller
-                && !peer.active()
+                && (!peer.active()
+                    || peer.verified.live(event_time).is_err()
+                    || peer.verified.live(time as u64).is_err())
             {
                 return Ok((
                     EventOverlay::new(invocation(

@@ -25,7 +25,7 @@ pub(super) const LINEAGE: LineageId = LineageId(*b"commonfabric-space-instance-v
 
 pub(super) fn plan() -> PlanHash {
     PlanHash(content_hash(
-        b"cf-space/v1:me,space,members,changes,invitation,invitations,redemptions,lineages,instances,history,branches,names,row;grant,revoke,leave,delete,invite,recover,withdraw,redeem,instantiate,bind,remove,forget,branch,merge,discard,undo,name,unname",
+        b"cf-space/v1:me,space,members,changes,invitation,invitations,redemptions,lineages,instances,history,branches,names,row,delegations;grant,revoke,leave,delete,invite,recover,withdraw,redeem,instantiate,bind,remove,forget,branch,merge,discard,undo,name,unname,record-delegation,revoke-delegation",
     ))
 }
 
@@ -54,6 +54,12 @@ fn columns(view: u32) -> Option<&'static [(&'static str, &'static str)]> {
         ],
         12 => &[("name", "text"), ("entity", "bytes")],
         13 => &[("row", "record")],
+        14 => &[
+            ("id", "bytes"),
+            ("delegate", "bytes"),
+            ("delegation", "bytes"),
+            ("revoked", "bool"),
+        ],
         2 => &[
             ("space", "bytes"),
             ("root?", "bytes"),
@@ -170,14 +176,23 @@ fn export(id: u32, name: &str, kind: ExportKind) -> Export {
     export
 }
 
-pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer) -> Described {
+pub(super) fn describe(
+    request_id: u32,
+    role: Role,
+    peer: &super::Peer,
+    space: [u8; 32],
+) -> Described {
+    let home = peer.session.principal.0 == space
+        && !peer.session.acts_for
+        && peer.verified.owner_metadata();
     let mut exports = Vec::new();
     for (index, name) in SPACE_VIEWS.iter().enumerate() {
         let id = index as u32 + 1;
         let Some(cols) = columns(id) else {
             continue;
         };
-        if !role.can_read() && !matches!(id, 1 | 13)
+        if id == 14 && !home
+            || !role.can_read() && !matches!(id, 1 | 13)
             || (matches!(id, 3 | 4 | 6..=11)
                 && (!role.is_owner() || !peer.verified.owner_metadata()))
             || (id == 5 && (peer.session.acts_for || !peer.verified.owner_metadata()))
@@ -202,7 +217,9 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer) -> Descr
     }
     for (name, verb) in SPACE_VERBS {
         use SpaceVerbId::*;
-        if !role.can_read() && (!matches!(verb, Leave | Redeem) || !peer.permits(verb)) {
+        if matches!(verb, RecordDelegation | RevokeDelegation) && !home
+            || !role.can_read() && (!matches!(verb, Leave | Redeem) || !peer.permits(verb))
+        {
             continue;
         }
         let mut e = export(verb as u32, name, ExportKind::Verb);
@@ -239,6 +256,8 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer) -> Descr
             Leave => &[],
             Name => &[("name", "text"), ("entity", "bytes")],
             Unname => &[("name", "text")],
+            RecordDelegation => &[("delegation", "bytes")],
+            RevokeDelegation => &[("revocation", "bytes")],
         }));
         e.result = Some(match verb {
             Redeem => fields(&[("role", "enum"), ("root?", "ref")]),
@@ -313,10 +332,9 @@ impl InstancePlan {
             crate::describe::describe_plan(m, access, self.hash, &self.plan, self.lock.as_deref())?;
         for export in &mut description.exports {
             if export.callable.is_some()
-                && (peer.verified.bounded()
-                    || !peer
-                        .verified
-                        .permits(self.plan.header.lineage.0, &export.name))
+                && (!peer
+                    .verified
+                    .permits(self.plan.header.lineage.0, &export.name))
             {
                 export.callable = Some(Callable::DoesNotMeet);
             }
@@ -338,7 +356,7 @@ impl Live {
         branch: Option<u64>,
     ) -> Option<InstancePlan> {
         let id = Id::from_bytes(id);
-        peer.access(self)?;
+        peer.read_access(self)?;
         if !self.core.live_instance(id) {
             return None;
         }
@@ -350,14 +368,20 @@ impl Live {
                 .ok()?
                 .ok()?;
             let l = labels.dictionary().resolve(labels.label(class)?).ok()?;
-            if !crate::describe::clearance(peer.session.principal, &labels).allows(l)
-                || !l.exchange_units().is_empty()
-                || !peer
-                    .verified
-                    .admits_label(&commonfabric_core_kernel::Label {
-                        confidentiality: l.confidentiality().to_vec(),
-                        integrity: l.integrity().to_vec(),
-                    })
+            let label = commonfabric_core_kernel::Label {
+                confidentiality: l.confidentiality().to_vec(),
+                integrity: l.integrity().to_vec(),
+            };
+            let direct = peer.access(self).is_some()
+                && crate::describe::clearance(peer.session.principal, &labels).allows(l);
+            let delegated = branch.is_none()
+                && peer.reader(self).is_some_and(|person| {
+                    peer.verified.admits_read_label(&label)
+                        && crate::describe::clearance(person, &labels).allows(l)
+                });
+            if !l.exchange_units().is_empty()
+                || !peer.verified.admits_label(&label)
+                || !(direct || delegated)
             {
                 return None;
             }
@@ -503,7 +527,7 @@ impl Live {
                         plan: plan(),
                     },
                     [name] => {
-                        let e = describe(1, role, peer)
+                        let e = describe(1, role, peer, self.core.space_id())
                             .exports
                             .into_iter()
                             .find(|e| e.name == *name)?;
@@ -591,7 +615,7 @@ impl Demand {
         presented: Option<commonfabric_core_exec::space_instance::Presentation>,
     ) -> Option<Self> {
         if m.instance != live.instance {
-            if !peer.access(live)?.can_read() {
+            if !peer.read_access(live)?.can_read() {
                 return None;
             }
             let plan = live.instance_plan(peer, m.instance.as_slice().try_into().ok()?, branch)?;
@@ -622,7 +646,27 @@ impl Demand {
                 actor: peer.session.principal,
                 roles: &roles,
             };
-            Some(resolver.read_row(live.core.store(), &*peer.ids.lock().ok()?, m, options)?)
+            let ids = peer.ids.lock().ok()?;
+            let direct = resolver.read_row(live.core.store(), &ids, m, options);
+            match direct {
+                Some(row) => Some(row),
+                None => {
+                    let resolver = crate::resolve::Resolver {
+                        actor: peer.reader(live)?,
+                        ..resolver
+                    };
+                    let row = resolver.read_row(live.core.store(), &ids, m, options)?;
+                    if !peer.verified.admits_read_label(&row.existence)
+                        || row
+                            .fields
+                            .values()
+                            .any(|(_, l)| !peer.verified.admits_read_label(l))
+                    {
+                        return None;
+                    }
+                    Some(row)
+                }
+            }
         } else {
             None
         };
@@ -672,7 +716,11 @@ impl Demand {
             return result;
         }
         let actor = peer.session.principal;
-        let access = peer.access(live);
+        let access = if self.row.is_some() {
+            peer.read_access(live)
+        } else {
+            peer.access(live)
+        };
         if self.view != 5
             && (!access?.can_read() && !matches!(self.view, 1 | 13)
                 || matches!(self.view, 3 | 4 | 6..=11)
@@ -751,6 +799,30 @@ impl Demand {
             });
         };
         match self.view {
+            14 => {
+                if actor.0 != live.core.space_id()
+                    || peer.session.acts_for
+                    || !peer.verified.owner_metadata()
+                    || branch.is_some()
+                {
+                    return None;
+                }
+                let store = live.core.store();
+                for link in store.delegations(actor).ok()? {
+                    add(
+                        content_hash(&link.id),
+                        vec![
+                            Some(Value::Bytes(link.id.to_vec())),
+                            Some(Value::Bytes(link.delegate.digest().to_vec())),
+                            Some(Value::Bytes(link.encode().ok()?)),
+                            Some(Value::Bool(
+                                peer.verified.revoked(&link)
+                                    || store.delegation_revoked(&link).ok()?,
+                            )),
+                        ],
+                    );
+                }
+            }
             1 => {
                 let me = live.core.me(actor).ok()?;
                 add(

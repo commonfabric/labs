@@ -34,7 +34,7 @@ pub use views::*;
 pub const SPACE_INSTANCE: &str = "~space";
 
 /// Fixed views exposed by the reserved entity.
-pub const SPACE_VIEWS: [&str; 13] = [
+pub const SPACE_VIEWS: [&str; 14] = [
     "me",
     "space",
     "members",
@@ -48,10 +48,11 @@ pub const SPACE_VIEWS: [&str; 13] = [
     "branches",
     "names",
     "row",
+    "delegations",
 ];
 
 /// Built-in verb names and permanent wire identifiers for description.
-pub const SPACE_VERBS: [(&str, SpaceVerbId); 18] = [
+pub const SPACE_VERBS: [(&str, SpaceVerbId); 20] = [
     ("grant", SpaceVerbId::Grant),
     ("revoke", SpaceVerbId::Revoke),
     ("leave", SpaceVerbId::Leave),
@@ -70,6 +71,8 @@ pub const SPACE_VERBS: [(&str, SpaceVerbId); 18] = [
     ("recover", SpaceVerbId::Recover),
     ("name", SpaceVerbId::Name),
     ("unname", SpaceVerbId::Unname),
+    ("record-delegation", SpaceVerbId::RecordDelegation),
+    ("revoke-delegation", SpaceVerbId::RevokeDelegation),
 ];
 
 /// Immutable fields from the genesis admitted by the directory.

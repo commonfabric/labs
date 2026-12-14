@@ -1024,6 +1024,7 @@ fn client_node(root: &Path, key: Arc<SigningKey>) {
     ));
     let policy = Policy {
         represents_ms: 10000,
+        reads_for_ms: 120_000,
         acts_for_ms: 10000,
         revocations: home.clone(),
     };

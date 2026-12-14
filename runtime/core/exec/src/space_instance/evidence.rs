@@ -36,6 +36,8 @@ pub enum SpaceVerbId {
     Undo = 16,
     Name = 17,
     Unname = 18,
+    RecordDelegation = 19,
+    RevokeDelegation = 20,
 }
 
 pub use commonfabric_core_store::space::Surface as ReviewSurface;

@@ -317,7 +317,7 @@ fn compact(schedule: &mut ParkSchedule) {
     schedule.watched_spaces.shrink_to_fit();
 }
 
-mod application;
+pub(crate) mod application;
 mod create;
 mod engine;
 mod gesture;
