@@ -361,13 +361,17 @@ impl RelationImage {
         self.by_id.iter().map(|(_, slot)| *slot)
     }
 
-    /// Materializes a live row, including its columnar labels.
-    pub fn row(&self, slot: Slot) -> Option<Row> {
+    /// Reads the live header without allocating field or index maps.
+    #[inline]
+    pub fn row_header(&self, slot: Slot) -> Option<Row> {
         self.touch();
-        if !self.header.live(slot) {
-            return None;
-        }
-        let mut row = self.header.row(slot);
+        self.header.live(slot).then(|| self.header.row(slot))
+    }
+
+    /// Materializes the portable fields and labels without index visibility.
+    #[inline]
+    pub fn unindexed_row(&self, slot: Slot) -> Option<Row> {
+        let mut row = self.row_header(slot)?;
         for &(id, _) in &self.layout.fields {
             let field = self.fields.get(id).expect("Declared field");
             if let Some(value) = field.value.value(slot) {
@@ -380,6 +384,12 @@ impl RelationImage {
                 row.reference_labels.insert(id, labels);
             }
         }
+        Some(row)
+    }
+
+    /// Materializes a live row, including its columnar labels and index classes.
+    pub fn row(&self, slot: Slot) -> Option<Row> {
+        let mut row = self.unindexed_row(slot)?;
         for (layout, state) in self.layout.indexes.iter().zip(self.indexes.iter()) {
             let class = state
                 .visibility
@@ -599,41 +609,45 @@ impl RelationImage {
         }
     }
 
-    /// SQLite supplies rows in ID order. Populate one column at a time so
-    /// each write shares the same mutable path through the field directory.
+    /// Populates one range in column order, sharing the mutable path
+    /// through the field directory across consecutive writes.
     #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-    pub(super) fn from_sorted_rows(
-        arena: &MemoryAccounting,
-        key: RelationKey,
-        spec: &RelationColumnSpec,
-        rows: Vec<Row>,
-    ) -> Result<Self> {
-        let mut image = Self::new::<true>(arena, key, spec)?;
-        let mut ids = Vec::with_capacity(rows.len());
-        for (i, row) in rows.iter().enumerate() {
-            if i > 0 && rows[i - 1].id >= row.id {
+    pub(super) fn append_sorted(
+        &mut self,
+        ids: &mut Vec<(RowId, Slot)>,
+        rows: &[Row],
+    ) -> Result<()> {
+        let start = ids.len();
+        for row in rows {
+            if ids.last().is_some_and(|(id, _)| *id >= row.id) {
                 return Err(Error::Format(
                     "Expected strictly increasing row identifiers",
                 ));
             }
-            image.validate(row)?;
-            let slot =
-                Slot(u32::try_from(i).map_err(|_| Error::Format("Relation slots exhausted"))?);
+            self.validate(row)?;
+            let slot = Slot(
+                u32::try_from(ids.len()).map_err(|_| Error::Format("Relation slots exhausted"))?,
+            );
             ids.push((row.id, slot));
-            image.update_visibility(slot, Some(row));
-            image.header.set(arena, slot, row);
+            self.update_visibility(slot, Some(row));
+            self.header.set(&self.arena, slot, row);
         }
-        image.by_id = Map::from_sorted(arena, &ids);
-        image.lifetime.next_slot.store(rows.len() as u64, Relaxed);
-        for &(id, kind) in &image.layout.fields {
-            let column = image
+        for &(id, kind) in &self.layout.fields {
+            let column = self
                 .fields
-                .edit(id, arena, || (FieldColumns::new(kind), 0));
-            for (row, &(_, slot)) in rows.iter().zip(&ids) {
-                column.set(arena, slot, row, id, false)?;
+                .edit(id, &self.arena, || (FieldColumns::new(kind), 0));
+            for (row, &(_, slot)) in rows.iter().zip(&ids[start..]) {
+                column.set(&self.arena, slot, row, id, false)?;
             }
         }
-        Ok(image)
+        Ok(())
+    }
+
+    /// Publishes the slot directory only after all ranges have passed validation.
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    pub(super) fn finish_sorted(&mut self, ids: &[(RowId, Slot)]) {
+        self.by_id = Map::from_sorted(&self.arena, ids);
+        self.lifetime.next_slot.store(ids.len() as u64, Relaxed);
     }
 
     pub(super) fn upsert<const ORDERED: bool>(&mut self, row: &Row) -> Result<()> {

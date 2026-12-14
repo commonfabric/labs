@@ -48,17 +48,17 @@ impl MemoryAccounting {
         spec: &RelationColumnSpec,
     ) -> binding::Result<(Positions, Arc<RelationImage>)> {
         let positions = snapshot.image_positions()?;
-        let rows = snapshot.scan_relation(relation)?;
-        let loaded = RelationImage::from_sorted_rows(
-            self,
-            relation,
-            spec,
-            rows.into_iter().map(Row::from).collect(),
-        )
-        .map_err(|error| match error {
-            Error::InvalidValue => crate::schema::key::InvalidKey.into(),
+        let convert = |error| match error {
+            Error::InvalidValue => binding::Error::from(crate::schema::key::InvalidKey),
             Error::Format(message) => binding::Error::Format(message),
+        };
+        let mut loaded = RelationImage::new::<true>(self, relation, spec).map_err(convert)?;
+        let mut ids = Vec::new();
+        snapshot.scan_batches(relation, |batch| {
+            let rows = batch.into_iter().map(Row::from).collect::<Vec<_>>();
+            loaded.append_sorted(&mut ids, &rows).map_err(convert)
         })?;
+        loaded.finish_sorted(&ids);
         Ok((positions, Arc::new(loaded)))
     }
 }

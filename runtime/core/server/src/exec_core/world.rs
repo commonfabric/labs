@@ -75,7 +75,9 @@ pub(super) fn promote_with(
         let principal = hydration.as_ref().map(|h| h.query.actor.principal);
         let (loaded, prepared) = std::thread::scope(|scope| -> HostResult<_> {
             let mut tasks = Vec::new();
-            let (tx, rx) = std::sync::mpsc::channel();
+            // Bound the backlog when the writer decodes visible values
+            // more slowly than the snapshot readers produce them.
+            let (tx, rx) = std::sync::mpsc::sync_channel(width);
             for &r in batch {
                 let relation = key(plan, r);
                 let mut columns = checked(client::storage_columns(plan, r))?;
@@ -161,12 +163,6 @@ impl Hydration<'_, '_> {
         rx: std::sync::mpsc::Receiver<Batch>,
     ) -> HostResult<(Projection, Output)> {
         let loaded = loaded_relations(plan, root);
-        let base = rows(
-            root,
-            plan,
-            self.query.actor.principal,
-            loaded.iter().copied(),
-        )?;
         let mut projection = Projection {
             loaded,
             head: (root.positions().generation, root.positions().batch),
@@ -175,14 +171,15 @@ impl Hydration<'_, '_> {
         projection
             .dictionary
             .advance_positions(self.query.policy.position)?;
-        projection.apply(
+        projection.load(
             plan,
-            self.verified.hash(),
             self.query.policy,
             self.query.labels,
-            base,
-            true,
+            root,
+            self.query.actor.principal,
+            vec![],
         )?;
+        projection.mark_current(self.verified.hash(), self.query.policy);
         // A row can refer to a later range or another relation. Register
         // every visible target before decoding the first reference. The
         // writer alone owns the dictionary and the non-Send World.
@@ -242,10 +239,10 @@ pub(super) fn rows(
             .relation(key(plan, relation))
             .ok_or("Unloaded relation")?;
         for slot in source.slots() {
-            if let Some(row) = source.row(slot)
+            if let Some(row) = source.unindexed_row(slot)
                 && visible(plan, relation, &row, p)
             {
-                rows.push(confirmed_row(relation, row));
+                rows.push(ConfirmedRow { relation, row });
             }
         }
     }
@@ -336,7 +333,7 @@ impl Worlds {
             || entry.time > policy.time
             || position != Some(policy.position)
             || entry.expiry.is_some_and(|t| t <= policy.time as i64);
-        let mut changed = if rebuild {
+        if rebuild {
             *entry = Projection::default();
             entry.dictionary.advance_positions(policy.position)?;
             entry.head = head;
@@ -346,15 +343,9 @@ impl Worlds {
                     .filter(|(r, _)| r.lineage == plan.header.lineage),
             );
             entry.loaded = loaded;
-            let mut base = rows(root, plan, p, entry.loaded.iter().copied())?;
-            if !entry.dirty.is_empty() {
-                base.retain(|r| !entry.dirty.contains(&(key(plan, r.relation), r.row.id)));
-            }
-            base
-        } else {
-            Vec::new()
-        };
-        for (k, id) in std::mem::take(&mut entry.dirty) {
+        }
+        let mut changed = Vec::new();
+        for &(k, id) in &entry.dirty {
             if !entry.loaded.contains(&k.relation) {
                 continue;
             }
@@ -382,7 +373,13 @@ impl Worlds {
                 changed.push(confirmed_row(k.relation, row));
             }
         }
-        entry.apply(plan, verified.hash(), policy, labels, changed, rebuild)?;
+        if rebuild {
+            entry.load(plan, policy, labels, root, p, changed)?;
+        } else {
+            entry.register(&changed)?;
+            entry.update(plan, policy, labels, changed, true)?;
+        }
+        entry.mark_current(verified.hash(), policy);
         if overlay.is_some() && collaborative::enabled(plan) {
             self.batch.project(entry, plan, labels)?;
         }
@@ -391,31 +388,91 @@ impl Worlds {
 }
 
 impl Projection {
-    fn apply(
-        &mut self,
-        plan: &ExecutablePlan,
-        hash: PlanHash,
-        policy: &BrowserPolicy,
-        labels: &LabelStore,
-        changed: Vec<ConfirmedRow>,
-        rebuild: bool,
-    ) -> HostResult<()> {
-        if rebuild {
-            self.references = changed.iter().map(|r| (r.row.id, r.relation)).collect();
-            if self.references.len() != changed.len() {
-                return Err("Duplicate row identity".into());
-            }
-        } else {
-            for row in &changed {
-                if self.references.insert(row.row.id, row.relation).is_some() {
-                    return Err("Duplicate row identity".into());
-                }
-            }
-        }
-        self.update(plan, policy, labels, changed, !rebuild)?;
+    fn mark_current(&mut self, hash: PlanHash, policy: &BrowserPolicy) {
+        self.dirty.clear();
         self.position = Some(policy.position);
         self.plan = Some(hash);
         self.time = policy.time;
+    }
+
+    fn register(&mut self, rows: &[ConfirmedRow]) -> HostResult<()> {
+        for row in rows {
+            if self.references.insert(row.row.id, row.relation).is_some() {
+                return Err("Duplicate row identity".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Registers all visible targets before decoding any fields. Input
+    /// binding needs just the live singleton headers. Their fields, including
+    /// references into later batches, go through the same decoder as the rest.
+    fn load(
+        &mut self,
+        plan: &ExecutablePlan,
+        policy: &BrowserPolicy,
+        labels: &LabelStore,
+        root: &image::Root,
+        principal: PrincipalId,
+        changed: Vec<ConfirmedRow>,
+    ) -> HostResult<()> {
+        const BATCH: usize = 256;
+        let inputs = policy
+            .inputs
+            .values()
+            .map(|f| f.relation)
+            .collect::<BTreeSet<_>>();
+        let mut headers = vec![];
+        let mut ranges = vec![];
+        for &relation in &self.loaded {
+            let key = key(plan, relation);
+            let source = root.relation(key).ok_or("Missing loaded relation")?;
+            let mut slots = vec![];
+            let input = inputs.contains(&relation);
+            for slot in source.slots() {
+                let row = source.row_header(slot).ok_or("Missing live row")?;
+                if !visible(plan, relation, &row, principal) || self.dirty.contains(&(key, row.id))
+                {
+                    continue;
+                }
+                if self.references.insert(row.id, relation).is_some() {
+                    return Err("Duplicate row identity".into());
+                }
+                if input {
+                    headers.push(ConfirmedRow { relation, row });
+                }
+                slots.push(slot);
+            }
+            ranges.push((relation, source, slots));
+        }
+        self.register(&changed)?;
+        for r in &changed {
+            if inputs.contains(&r.relation) {
+                headers.push(ConfirmedRow {
+                    relation: r.relation,
+                    row: image::Row {
+                        id: r.row.id,
+                        labels: r.row.labels,
+                        expiry: r.row.expiry,
+                        ..Default::default()
+                    },
+                });
+            }
+        }
+        self.update(plan, policy, labels, headers, false)?;
+        for (relation, source, slots) in ranges {
+            for chunk in slots.chunks(BATCH) {
+                let mut rows = Vec::with_capacity(chunk.len());
+                for &slot in chunk {
+                    let row = source.unindexed_row(slot).ok_or("Missing live row")?;
+                    rows.push(ConfirmedRow { relation, row });
+                }
+                self.update(plan, policy, labels, rows, true)?;
+            }
+        }
+        if !changed.is_empty() {
+            self.update(plan, policy, labels, changed, true)?;
+        }
         Ok(())
     }
 
@@ -468,6 +525,77 @@ impl Projection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_resolves_forward_references_only_to_visible_rows_across_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("db")).unwrap();
+        let labels = LabelStore::open(&store).unwrap();
+        let policy = BrowserPolicy {
+            position: labels.position(),
+            ..Default::default()
+        };
+        let mut plan = fixture::fixture();
+        let relation = plan.relations.get_mut(&fixture::REL).unwrap();
+        relation.fields.get_mut(&fixture::KEY).unwrap().ty = fixture::field(fixture::REF);
+        let columns = client::storage_columns(&plan, fixture::REL).unwrap();
+        let id = |n: u32| {
+            let mut bytes = [0; 32];
+            bytes[..4].copy_from_slice(&n.to_be_bytes());
+            bytes
+        };
+        for partition in [0, 1] {
+            let mut image = MemoryImage::new(Default::default());
+            let rows = (0..513).map(|n| image::Row {
+                id: id(n),
+                partition: if n == 512 { partition } else { 0 },
+                fields: [(fixture::KEY.0, Stored::Ref(id(512)))].into(),
+                ..Default::default()
+            });
+            let relation = image
+                .accounting()
+                .build_relation(key(&plan, fixture::REL), &columns, rows)
+                .unwrap();
+            image
+                .install_relation(relation, &Default::default(), &[])
+                .unwrap();
+            let principal = PrincipalId([9; 32]);
+            let mut projection = Projection {
+                loaded: [fixture::REL].into(),
+                ..Default::default()
+            };
+            projection
+                .dictionary
+                .advance_positions(policy.position)
+                .unwrap();
+            let result = projection.load(
+                &plan,
+                &policy,
+                &labels,
+                image.sequenced(),
+                principal,
+                vec![],
+            );
+            if partition != 0 {
+                assert!(result.is_err());
+                continue;
+            }
+            result.unwrap();
+            let all = super::rows(image.sequenced(), &plan, principal, [fixture::REL]).unwrap();
+            let expected = client::materialize(
+                &policy,
+                &plan,
+                all,
+                &mut projection.dictionary,
+                &projection.classes,
+            )
+            .unwrap();
+            assert_eq!(projection.world.rows.len(), 513);
+            for (key, row) in &expected.rows {
+                assert_eq!(&projection.world.rows[key], row);
+            }
+        }
+    }
 
     #[test]
     fn reused_projections_respect_expiry_in_both_time_directions_and_retry_failed_reads() {
