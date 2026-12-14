@@ -8,6 +8,7 @@ use crate::{
     connectors::{OutboxDispatcher, Registry},
     describe::verb_role,
     directory::{CreationPolicy, views::InstancePlan},
+    exec_core::ExecSpaceCore,
     lifecycle::now,
     protocol::{Disposition, EventMessage, Outcome, ReasonClass, call},
     queue::rejected,
@@ -292,6 +293,7 @@ impl Live {
                         let report = commit(
                             &mut store,
                             registry,
+                            Some(&installed.plan),
                             queued,
                             overlay,
                             Some((peer, message, self.generation)),
@@ -1139,15 +1141,16 @@ impl Live {
                 self.core = SpaceInstance::open(outbox.into_store(), settings.sender_role)?;
                 settings.configure(&mut self.core);
                 if !report.changed.is_empty() {
+                    self.retire_engine();
                     self.publish_response(reply.target.instance)?;
                 }
                 continue;
             }
-            let prepared = match installed {
+            let prepared = match &installed {
                 Some(_) if reply.target.owning_row.is_some() => Err(ReasonClass::Policy),
                 Some(installed) => self.execution().run(
                     Input::Response(&reply.result),
-                    &installed,
+                    installed,
                     reply.target.instance,
                     HandlerId(reply.target.handler),
                     &reply.queued,
@@ -1162,11 +1165,19 @@ impl Live {
                 )
             });
             let mut store = self.core.into_store()?;
-            let report = commit(&mut store, registry, reply.queued, prepared, None)?;
+            let report = commit(
+                &mut store,
+                registry,
+                installed.as_ref().map(|p| &p.plan),
+                reply.queued,
+                prepared,
+                None,
+            )?;
             self.application.pending |= !report.outbox.is_empty();
             self.core = SpaceInstance::open(store, settings.sender_role)?;
             settings.configure(&mut self.core);
             if !report.changed.is_empty() {
+                self.retire_engine();
                 self.publish_response(reply.target.instance)?;
             }
         }
@@ -1196,6 +1207,7 @@ fn invocation(
 fn commit(
     store: &mut Store,
     registry: &Registry,
+    plan: Option<&ExecutablePlan>,
     queued: QueuedEvent,
     (mut overlay, requests): Prepared,
     caller: Option<(&Peer, &EventMessage, u64)>,
@@ -1216,6 +1228,12 @@ fn commit(
     }
     let mut sequencer = Sequencer::open(store, limits)?;
     let time = time.max(sequencer.coarse_time_ms());
+    let text = ExecSpaceCore::directory_text(
+        sequencer.store(),
+        plan,
+        PlanHash(queued.plan_hash),
+        &overlay,
+    )?;
     let mut prepared = Some((overlay, requests));
     let check = OutboxCheck {
         sinks: registry.specs(),
@@ -1225,18 +1243,22 @@ fn commit(
     // Check its actual validity at commit, including any durable clock floor.
     let ingress = queued.ingress;
     let proof = caller.and_then(|(peer, _, _)| peer.provenance());
-    check.submit(
+    let mut prepare = text.prepare();
+    let compact = sequencer.durable().batch.is_multiple_of(4);
+    let report = check.submit(
         &mut sequencer,
         vec![queued],
         BatchOptions {
-            write_plane: proof.map(|proof| {
-                Box::new(
-                    move |writer: &commonfabric_core_store::binding::Writer<'_>,
-                          _: &[commonfabric_core_store::log::PlaneRecord]| {
-                        writer.record_provenance(ingress, &proof)
-                    },
-                ) as commonfabric_core_store::sequencer::PlaneWriter<'_>
-            }),
+            derive: Some(&mut prepare),
+            write_plane: Some(Box::new(|writer, records| {
+                if !records.is_empty() {
+                    return Err(binding::Error::Format("Unsupported plane records"));
+                }
+                if let Some(proof) = proof {
+                    writer.record_provenance(ingress, &proof)?;
+                }
+                text.write(writer, compact)
+            })),
             coarse_time_ms: time,
             ..Default::default()
         },
@@ -1258,7 +1280,13 @@ fn commit(
             }
             Ok(prepared.take().expect("single event"))
         },
-    )
+    );
+    // Only the WAL guard confirms rollback. Retire the projections so a
+    // retried event can commit before the next demand rebuilds them.
+    if matches!(report, Err(binding::Error::WalBudgetExceeded)) {
+        store.write(|w| w.retire_text_sites(0))?;
+    }
+    report
 }
 
 impl super::Worker {
@@ -1404,6 +1432,7 @@ impl super::Worker {
         let report = commit(
             store,
             &self.effects,
+            Some(&installed.plan),
             queued,
             prepared,
             Some((peer, &message, generation)),

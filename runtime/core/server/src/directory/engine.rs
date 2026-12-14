@@ -28,6 +28,7 @@ struct Client {
 
 pub(super) struct Engine {
     id: SpaceId,
+    root: commonfabric_core_store::instances::Instance,
     queue: Arc<Queue>,
     clients: BTreeMap<SpaceId, Client>,
     core: ExecSpaceCore,
@@ -73,6 +74,12 @@ pub(super) fn handles(live: &Live, peer: &Peer, message: &ClientMessage) -> bool
 }
 
 impl Live {
+    pub(super) fn retire_engine(&mut self) {
+        if let Some(engine) = self.engine.take() {
+            engine.retire();
+        }
+    }
+
     pub(super) fn engine_turn(
         mut self,
         peer: &Arc<Peer>,
@@ -110,6 +117,11 @@ impl Live {
         }
         let actor = peer.session.principal;
         let writing = matches!(message, ClientMessage::Event(_));
+        // A source save can replace the executable while the engine is
+        // paused. Its image and search ordinals belong to the old root.
+        if self.engine.as_ref().is_some_and(|e| e.root != root) {
+            self.retire_engine();
+        }
         let mut store = self.core.into_store()?;
         if self.engine.is_none() {
             let assets = PlanAssets::from_store(&store, root.plan)?;
@@ -154,6 +166,7 @@ impl Live {
             store = writer;
             self.engine = Some(Engine {
                 id,
+                root,
                 queue,
                 core,
                 members,
