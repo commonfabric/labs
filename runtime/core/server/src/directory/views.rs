@@ -9,7 +9,9 @@ use commonfabric_core_abi::{
 use commonfabric_core_address::{Address, Entity};
 use commonfabric_core_exec::{
     client::views::{self, Image, Output, Row},
-    space_instance::{ChangeCause, Role, SPACE_VERBS, SPACE_VIEWS, SpaceVerbId, Subject},
+    space_instance::{
+        ChangeCause, Role, SPACE_VERBS, SPACE_VIEWS, SpaceVerbId, Subject, following,
+    },
 };
 use commonfabric_core_ir::{
     bundle::content_hash,
@@ -25,7 +27,7 @@ pub(super) const LINEAGE: LineageId = LineageId(*b"commonfabric-space-instance-v
 
 pub(super) fn plan() -> PlanHash {
     PlanHash(content_hash(
-        b"cf-space/v1:me,space,members,changes,invitation,invitations,redemptions,lineages,instances,history,branches,names,row,delegations;grant,revoke,leave,delete,invite,recover,withdraw,redeem,instantiate,bind,remove,forget,branch,merge,discard,undo,name,unname,record-delegation,revoke-delegation",
+        b"cf-space/v1:me,space,members,changes,invitation,invitations,redemptions,lineages,instances,history,branches,names,row,delegations,publications,releases,follows;grant,revoke,leave,delete,invite,recover,withdraw,redeem,instantiate,bind,remove,forget,branch,merge,discard,undo,name,unname,record-delegation,revoke-delegation,publish,retract,deprecate,hand-over,follow,unfollow,apply",
     ))
 }
 
@@ -39,7 +41,11 @@ fn fields(columns: &[(&str, &str)]) -> Type {
                 name: name.trim_end_matches('?').into(),
                 optional: name.ends_with('?'),
                 label: "public".into(),
-                ty: Type::Scalar(ty.into()),
+                ty: if ty == "array" {
+                    Type::Array(Box::new(Type::Scalar("bytes".into())))
+                } else {
+                    Type::Scalar(ty.into())
+                },
             })
             .collect(),
     )
@@ -110,6 +116,9 @@ fn columns(view: u32) -> Option<&'static [(&'static str, &'static str)]> {
             ("hasBundle", "bool"),
             ("bundleId?", "bytes"),
             ("succession", "bytes"),
+            ("lockHash?", "bytes"),
+            ("subplans?", "bytes"),
+            ("reachDifference?", "text"),
         ],
         9 => &[
             ("instance", "bytes"),
@@ -127,7 +136,7 @@ fn columns(view: u32) -> Option<&'static [(&'static str, &'static str)]> {
             ("events", "int"),
             ("effects", "int"),
         ],
-        _ => return None,
+        _ => following::VIEWS.iter().find(|v| v.0 == view)?.2,
     })
 }
 
@@ -292,6 +301,37 @@ pub(super) fn describe(
         });
         exports.push(e);
     }
+    for &(id, name, cols) in following::VIEWS {
+        if id != 16 && !(role.is_owner() && peer.verified.owner_metadata()) {
+            continue;
+        }
+        let mut e = export(id, name, ExportKind::View);
+        if id == 16
+            && let Type::Record(params) = fields(&[("lineage", "bytes")])
+        {
+            e.parameters = params;
+        }
+        e.rows = Some(fields(cols));
+        exports.push(e);
+    }
+    if role.can_read() {
+        for &(name, verb, cols) in following::VERBS {
+            let mut e = export(verb as u32, name, ExportKind::Verb);
+            e.event = Some(fields(cols));
+            e.result = Some(if verb == following::Verb::Follow {
+                Type::Optional(Box::new(Type::Scalar("bytes".into())))
+            } else {
+                Type::Scalar("unit".into())
+            });
+            e.requirements.push("owner".into());
+            e.callable = Some(if role.is_owner() && peer.permits_follow(name, verb) {
+                Callable::AtCommit
+            } else {
+                Callable::DoesNotMeet
+            });
+            exports.push(e);
+        }
+    }
     Described {
         seq: 1,
         request_id,
@@ -327,14 +367,18 @@ impl InstancePlan {
         m: &crate::protocol::Describe,
         access: Role,
         peer: &super::Peer,
+        core: &commonfabric_core_exec::space_instance::SpaceInstance,
     ) -> Option<Described> {
         let mut description =
             crate::describe::describe_plan(m, access, self.hash, &self.plan, self.lock.as_deref())?;
         for export in &mut description.exports {
             if export.callable.is_some()
-                && (!peer
-                    .verified
-                    .permits(self.plan.header.lineage.0, &export.name))
+                && (!super::follow::permits(
+                    Some(core),
+                    peer,
+                    &self.plan,
+                    commonfabric_core_ir::plan::VerbId(export.id),
+                ))
             {
                 export.callable = Some(Callable::DoesNotMeet);
             }
@@ -411,7 +455,7 @@ impl Live {
             lock = v.lock.clone();
             snapshot = Some((view, image));
         }
-        let bytes = bytes.or_else(|| reader.read(|s| s.plan_bytes(hash)).ok().flatten())?;
+        let bytes = bytes.or_else(|| self.core.executable_bytes(hash).ok().flatten())?;
         let plan = commonfabric_core_ir::plan::decode_executable(&bytes).ok()?;
         if plan.header.lineage != row.lineage
             || commonfabric_core_ir::plan::executable_hash(&plan).ok()? != hash
@@ -419,11 +463,7 @@ impl Live {
             return None;
         }
         if branch.is_none() {
-            lock = reader
-                .read(|s| s.source_bundle(hash))
-                .ok()?
-                .and_then(|v| v.files)
-                .map(|f| f.lock);
+            lock = self.core.lineage_lock(row.lineage).ok().flatten();
         }
         Some(InstancePlan {
             hash,
@@ -466,7 +506,7 @@ impl Live {
                             instance: *entity,
                         };
                         if !p
-                            .describe(&m, role, peer)?
+                            .describe(&m, role, peer, &self.core)?
                             .exports
                             .iter()
                             .any(|e| e.id == *export && e.kind == *what)
@@ -507,7 +547,7 @@ impl Live {
                         instance: entity,
                     };
                     if !p
-                        .describe(&m, role, peer)?
+                        .describe(&m, role, peer, &self.core)?
                         .exports
                         .iter()
                         .any(|e| e.id == export && e.kind == what)
@@ -671,7 +711,7 @@ impl Demand {
             None
         };
         let width = columns(m.view)?.len() as u32;
-        if (!matches!(m.view, 5 | 13) && !matches!(m.parameters.as_slice(), [] | [0, 0, 0, 0]))
+        if (!matches!(m.view, 5 | 13 | 16) && !matches!(m.parameters.as_slice(), [] | [0, 0, 0, 0]))
             || (matches!(m.view, 5 | 13) && !options.once)
             || options
                 .projection
@@ -721,9 +761,9 @@ impl Demand {
         } else {
             peer.access(live)
         };
-        if self.view != 5
+        if !matches!(self.view, 5 | 16)
             && (!access?.can_read() && !matches!(self.view, 1 | 13)
-                || matches!(self.view, 3 | 4 | 6..=11)
+                || matches!(self.view, 3 | 4 | 6..=11 | 15 | 17)
                     && (!access?.is_owner() || !peer.verified.owner_metadata()))
         {
             return None;
@@ -737,7 +777,7 @@ impl Demand {
             .map(|v| super::branch::Image::load(live, v))
             .transpose()
             .ok()?;
-        if delta && self.view != 1 && !live.core.role(actor)?.can_read() {
+        if delta && !matches!(self.view, 1 | 16) && !live.core.role(actor)?.can_read() {
             return None;
         }
         if self.window.count > 65536 || !matches!(self.window.cursor.len(), 0 | 32) {
@@ -799,6 +839,56 @@ impl Demand {
             });
         };
         match self.view {
+            15 if branch.is_none() => {
+                for row in live.core.publications(actor).ok()? {
+                    add(row.publication.lineage, row.fields());
+                }
+            }
+            16 if branch.is_none() => {
+                if !peer.verified.covers(&live.core.space_id()) {
+                    return None;
+                }
+                let (count, value) = self.parameters.split_at_checked(4)?;
+                let args = commonfabric_core_abi::space::read_arguments(
+                    &[count, &1u32.to_le_bytes(), value].concat(),
+                )?;
+                let Value::Bytes(id) = args.get(&1)? else {
+                    return None;
+                };
+                if args.len() != 1 {
+                    return None;
+                }
+                let lineage = LineageId(id.as_slice().try_into().ok()?);
+                let member =
+                    peer.access(live).is_some_and(Role::can_read) && peer.verified.owner_metadata();
+                if !member
+                    && !live.core.store().list_publications().ok()?.iter().any(|p| {
+                        p.lineage == lineage.0 && p.audience == following::Audience::Everyone
+                    })
+                {
+                    return None;
+                }
+                for (i, r) in live.core.releases(actor, lineage).ok()?.iter().enumerate() {
+                    let mut id = content_hash(&r.bytes);
+                    id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                    add(id, following::release_fields(r));
+                }
+            }
+            17 if branch.is_none() => {
+                for row in live
+                    .core
+                    .follows_with(actor, |f| live.stages.get(&f.follow_id).cloned())
+                    .ok()?
+                {
+                    add(
+                        row.lineage.map_or_else(
+                            || content_hash(&row.origin.position.to_le_bytes()),
+                            |f| f.follow_id,
+                        ),
+                        row.fields(),
+                    );
+                }
+            }
             14 => {
                 if actor.0 != live.core.space_id()
                     || peer.session.acts_for
@@ -958,17 +1048,18 @@ impl Demand {
                         succession.extend(s.successor.0);
                         succession.push(s.same_bundle.into());
                     }
-                    add(
-                        v.lineage.0,
-                        vec![
-                            bytes(v.lineage.0),
-                            bytes(v.plan_hash.0),
-                            int(v.revision),
-                            Some(Value::Bool(v.has_bundle)),
-                            v.bundle_id.and_then(bytes),
-                            Some(Value::Bytes(succession)),
-                        ],
-                    );
+                    let mut fields = vec![
+                        bytes(v.lineage.0),
+                        bytes(v.plan_hash.0),
+                        int(v.revision),
+                        Some(Value::Bool(v.has_bundle)),
+                        v.bundle_id.and_then(bytes),
+                        Some(Value::Bytes(succession)),
+                    ];
+                    if let Ok(candidate) = live.core.release_candidate(actor, v.lineage) {
+                        fields.extend(candidate.fields());
+                    }
+                    add(v.lineage.0, fields);
                 }
             }
             9 => {

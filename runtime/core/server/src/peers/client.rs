@@ -257,6 +257,23 @@ impl Peer {
         self.send_all(kind, vec![body])?.pop().ok_or(Refusal)
     }
 
+    pub(crate) fn releases(&self, source: Key, lineage: Key, proof: &[u8]) -> Outcome<Vec<u8>> {
+        self.send(Kind::Releases, pack(&[&source, &lineage, proof])?)?
+            .wait()
+    }
+
+    pub(crate) fn material(
+        &self,
+        req: &commonfabric_core_abi::material::MaterialRequest,
+    ) -> Outcome<Vec<u8>> {
+        let bytes = self
+            .send(Kind::Material, req.encode().ok_or(Refusal)?)?
+            .wait()?;
+        req.decode_response(&bytes)
+            .and_then(|r| r.material)
+            .ok_or(Refusal)
+    }
+
     pub fn read(&self, query: &Query) -> Outcome<RemoteStageResponse> {
         let bytes = self.send(Kind::Stage, query.encode()?)?.wait()?;
         query.image(bytes)

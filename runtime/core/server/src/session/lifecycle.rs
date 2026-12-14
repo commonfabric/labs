@@ -214,7 +214,7 @@ impl Registry {
 }
 
 pub(crate) struct Deployment {
-    pub(crate) key: SigningKey,
+    pub(crate) key: Arc<SigningKey>,
     pub config: SessionConfig,
     pub sessions: Sessions,
 }
@@ -277,7 +277,7 @@ impl Deployment {
             sessions: BTreeMap::new(),
         })));
         Ok(Self {
-            key,
+            key: Arc::new(key),
             config,
             sessions,
         })

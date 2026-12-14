@@ -28,8 +28,12 @@ impl Live {
     }
 
     pub(super) fn lookup(&mut self, key: Retry, peer: &Peer) -> HostResult<SettledState> {
-        for (_, verb) in SPACE_VERBS {
-            let target = self.target(verb as u32);
+        for handler in SPACE_VERBS.into_iter().map(|(_, v)| v as u32).chain(
+            commonfabric_core_exec::space_instance::following::VERBS
+                .iter()
+                .map(|v| v.1 as u32),
+        ) {
+            let target = self.target(handler);
             if content_hash(&target.encode()) == key.target
                 && let Some(receipt) = self.core.store().space_receipt(
                     PrincipalId(key.principal),
@@ -162,7 +166,7 @@ impl Live {
         let actor = session.principal;
         let time = now() as i64;
         peer.verified
-            .live(time as u64 / 1000 * 1000)
+            .live(time as u64)
             .map_err(|_| ReasonClass::Policy)?;
         let invalid = ReasonClass::Invalid;
         let key = &m.client_event_id;

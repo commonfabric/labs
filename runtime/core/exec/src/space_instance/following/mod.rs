@@ -2,6 +2,8 @@
 //! the authenticated scope, provenance and source observations under the
 //! writer lock. All mutations settle through the space sequencer.
 
+mod cutover;
+pub use cutover::*;
 mod publication;
 mod views;
 
@@ -69,6 +71,7 @@ pub const VERBS: &[(&str, Verb, Columns)] = &[
             ("holdMs", "bytes"),
             ("keepsSource", "bool"),
             ("sourceAddress?", "text"),
+            ("viewerProof?", "bytes"),
         ],
     ),
     ("unfollow", Verb::Unfollow, &[("lineage?", "bytes")]),

@@ -72,6 +72,8 @@ pub(super) enum Registration {
 }
 
 pub(super) struct Live {
+    pub stages: BTreeMap<SpaceId, space_instance::following::Stage>,
+    pub consumers: Vec<super::follow::Subscription>,
     pub engine: Option<super::engine::Engine>,
     pub core: SpaceInstance,
     pub application: super::application::Worker,
@@ -109,6 +111,8 @@ impl Live {
             reader: std::cell::RefCell::new(reader),
             instance,
             generation,
+            stages: Default::default(),
+            consumers: vec![],
             engine: None,
             position: 1,
             subscribers: BTreeMap::new(),
@@ -196,6 +200,9 @@ impl SpaceSlot {
             && !live.application.pending
             && live.active_subscriptions() == 0
         {
+            if !live.consumers.is_empty() {
+                catalog.replace_follows(id, &super::follow::index(live)?)?;
+            }
             if !self.live.take().unwrap().park()? {
                 catalog.parked(id)?;
             }
@@ -362,7 +369,8 @@ pub(crate) struct Shared {
     pub(super) previews: Mutex<space_instance::SenderQueueQuota>,
     pub(super) ingress: Mutex<BTreeMap<SpaceId, super::routing::Ingress>>,
     registry: Arc<Mutex<Registry>>,
-    catalog: Arc<Catalog>,
+    pub(super) catalog: Arc<Catalog>,
+    pub(crate) following: super::follow::Service,
     _lock: File,
 }
 
@@ -467,6 +475,7 @@ impl Directory {
             registry: Default::default(),
             ingress: Default::default(),
             catalog: Arc::new(catalog),
+            following: Default::default(),
             _lock: lock,
         });
         for id in resume {
@@ -562,6 +571,10 @@ fn reconcile(
         match recovered.record {
             Registration::Active { owner, .. } if owner == active.owner => {
                 if let Some(live) = recovered.open(root, policy, id, effects)? {
+                    if !live.core.store().list_follows()?.is_empty() {
+                        catalog.replace_follows(id, &super::follow::index(&live)?)?;
+                        checkpoint(root, id, live.core.store())?;
+                    }
                     if !live.core.store().revocations(PrincipalId(id))?.is_empty() {
                         checkpoint(root, id, live.core.store())?;
                     }
@@ -610,6 +623,7 @@ pub(super) fn checkpoint(root: &Path, id: SpaceId, store: &Store) -> HostResult<
         Restore::default()
     };
     state.authority = store.authority_records()?;
+    state.follows = Some(store.follow_history()?);
     for proof in store.revocations(PrincipalId(id))? {
         let bytes = proof.encode()?;
         if !state.revocations.contains(&bytes) {
@@ -679,6 +693,7 @@ impl SpaceSlot {
         let Restore {
             authority: records,
             ingress,
+            follows,
             ..
         } = read_restore(&journal)?;
         commonfabric_core_store::events::IngressReservations::open(
@@ -687,6 +702,14 @@ impl SpaceSlot {
             ingress,
             |bound| record_bound(&file, bound),
         )?;
+        if let Some(history) = follows
+            && store.follow_history()? != history
+        {
+            let current = store.follow_history()?;
+            if !super::follow::prefix(&history, &current)? {
+                store.restore_follows(&history)?;
+            }
+        }
         let current = store.authority_records()?;
         if current.len() < records.len() {
             store.restore_authority(&records)?;
@@ -741,6 +764,8 @@ impl SpaceSlot {
                 self.open(&directory.root, &directory.policy, id, &directory.effects)?
             {
                 directory.prepare_live(id, &live, self.home(id))?;
+                let mut live = live;
+                directory.following.watch(&mut live)?;
                 self.live = Some(Box::new(live));
                 self.last_activity = Instant::now();
             } else {
@@ -772,6 +797,10 @@ impl Shared {
         let lease = self.lease(id);
         let guard = lease.slot.clone().lock_owned().await;
         lease.turn(guard)
+    }
+
+    pub(super) fn available(&self, id: SpaceId) -> Option<Turn> {
+        self.lease(id).try_turn()
     }
 
     fn published(&self, id: SpaceId) -> HostResult<Turn> {

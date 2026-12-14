@@ -1,0 +1,418 @@
+//! Mutually pinned server links carry only publication snapshots and
+//! hash-addressed material. The source authorizes each read independently.
+
+use super::*;
+use crate::{
+    auth::{decode_hex, parse_did},
+    peers::{Peer, Reply, Request},
+};
+use commonfabric_core_abi::material::{MaterialRequest, MaterialResponse};
+use commonfabric_core_exec::remote::Failure::Refusal;
+use commonfabric_core_identity::{PRINCIPAL_SIGNATURE_LEN, verify_principal_signature};
+use serde::Deserialize;
+use std::net::{SocketAddr, TcpStream};
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct Config {
+    operators: BTreeSet<String>,
+    pub workers: usize,
+    peers: Vec<Link>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Link {
+    server: String,
+    secret: String,
+    listen: Option<SocketAddr>,
+    connect: Option<SocketAddr>,
+    #[serde(default)]
+    sources: BTreeSet<String>,
+}
+
+impl Config {
+    pub fn open(shared: &Arc<Shared>, key: Arc<SigningKey>) -> HostResult<Self> {
+        let path = shared.root.join("follow.json");
+        let mut config: Self = if path.try_exists()? {
+            serde_json::from_slice(&std::fs::read(path)?)?
+        } else {
+            Self::default()
+        };
+        if config.workers == 0 {
+            config.workers = 4;
+        }
+        if config.workers > 256 || config.operators.iter().any(|s| parse_did(s).is_none()) {
+            return Err("Invalid follow policy".into());
+        }
+        let mut sources = BTreeSet::new();
+        for link in &config.peers {
+            let remote = parse_did(&link.server).ok_or("Unknown peer")?;
+            let secret = decode_hex::<32>(&link.secret).ok_or("Invalid peer secret")?;
+            if link
+                .sources
+                .iter()
+                .any(|s| parse_did(s).is_none() || !sources.insert(s))
+            {
+                return Err("Invalid publication route".into());
+            }
+            let Some(address) = link.listen else { continue };
+            let listener = std::net::TcpListener::bind(address)?;
+            listener.set_nonblocking(true)?;
+            let listener = tokio::net::TcpListener::from_std(listener)?;
+            let key = key.clone();
+            let stop = shared.stop.clone();
+            let directory = Arc::downgrade(shared);
+            let slots = Arc::new(Semaphore::new(config.workers));
+            tokio::spawn(async move {
+                loop {
+                    let socket = tokio::select! {
+                        _=stop.cancelled()=>break,
+                        result=listener.accept()=>result,
+                    };
+                    let Ok((socket, _)) = socket else { break };
+                    let Ok(slot) = slots.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    let (key, directory, remote) = (key.clone(), directory.clone(), remote.clone());
+                    tokio::task::spawn_blocking(move || {
+                        let _slot = slot;
+                        let Ok(socket) = socket.into_std() else {
+                            return;
+                        };
+                        if socket.set_nonblocking(false).is_err() {
+                            return;
+                        }
+                        let Ok((_link, calls)) = Peer::open(socket, key, remote, &secret, TIMEOUT)
+                        else {
+                            return;
+                        };
+                        while let Ok(call) = calls.recv_timeout(TIMEOUT) {
+                            let Some(dir) = directory.upgrade() else {
+                                break;
+                            };
+                            if call
+                                .handle(|peer, request| serve(&dir, peer, request).ok_or(Refusal))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        Ok(config)
+    }
+}
+
+impl Runtime {
+    pub(super) fn operator(&self, body: &[u8]) -> HostResult<(SpaceId, Hash)> {
+        let (signed, sig) = body
+            .split_at_checked(
+                body.len()
+                    .checked_sub(PRINCIPAL_SIGNATURE_LEN)
+                    .ok_or("Missing signature")?,
+            )
+            .ok_or("Invalid signature")?;
+        let data = signed
+            .strip_prefix(b"cf-row/wake-followers\0")
+            .ok_or("Invalid command")?;
+        let (ids, address) = data.split_at_checked(136).ok_or("Short command")?;
+        let principal = MlDsa65Did::from_digest(ids[32..64].try_into()?);
+        let time = u64::from_le_bytes(ids[64..72].try_into()?);
+        let source = ids[72..104].try_into()?;
+        if ids[..32] != self.key.did().digest()
+            || !self.config.operators.contains(principal.as_str())
+            || now().abs_diff(time) > 60_000
+            || !source_address(std::str::from_utf8(address)?, source)
+        {
+            return Err("Refused operator command".into());
+        }
+        verify_principal_signature(principal.as_str(), signed, sig)?;
+        Ok((source, ids[104..].try_into()?))
+    }
+}
+
+pub(super) fn source_address(text: &str, source: Hash) -> bool {
+    commonfabric_core_address::parse_strict(text).is_ok_and(|a| {
+        a.entity().is_none()
+            && a.tokens().is_empty()
+            && a.space() == Some(MlDsa65Did::from_digest(source).as_str())
+    })
+}
+
+fn serve(dir: &Shared, peer: &Peer, request: Request) -> Option<Reply> {
+    match request {
+        Request::Releases {
+            source,
+            lineage,
+            proof,
+        } => {
+            let records = local(dir, source, lineage, Viewer::Peer(peer, &proof), None)?.0;
+            Some(Reply::Releases(encode(&records)))
+        }
+        Request::Material(r) => {
+            let material = local(
+                dir,
+                r.source_space,
+                r.lineage,
+                Viewer::Peer(peer, &r.viewer_proof),
+                Some(r.hash),
+            )
+            .and_then(|v| v.1);
+            Some(Reply::Material(MaterialResponse {
+                request_id: r.request_id,
+                generation: r.generation,
+                material,
+            }))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn encode(records: &[RecordedStatement]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for r in records {
+        bytes.extend(r.recorded_at_ms.to_le_bytes());
+        bytes.extend((r.bytes.len() as u64).to_le_bytes());
+        bytes.extend(&r.bytes);
+    }
+    bytes
+}
+
+pub(super) fn decode(mut data: &[u8]) -> Option<Vec<RecordedStatement>> {
+    let mut rows = vec![];
+    while !data.is_empty() {
+        let (head, tail) = data.split_at_checked(16)?;
+        let (bytes, rest) = tail.split_at_checked(
+            u64::from_le_bytes(head[8..].try_into().ok()?)
+                .try_into()
+                .ok()?,
+        )?;
+        rows.push(RecordedStatement {
+            recorded_at_ms: i64::from_le_bytes(head[..8].try_into().ok()?),
+            bytes: bytes.to_vec(),
+        });
+        data = rest;
+    }
+    Some(rows)
+}
+
+enum Viewer<'a> {
+    Local(Hash),
+    Peer(&'a Peer, &'a [u8]),
+}
+
+fn local(
+    dir: &Shared,
+    source: Hash,
+    lineage: Hash,
+    viewer: Viewer<'_>,
+    hash: Option<Hash>,
+) -> Option<(Vec<RecordedStatement>, Option<Vec<u8>>)> {
+    let mut turn = dir.available(source)?;
+    turn.slot.wake(dir, source).ok()?;
+    let core = &turn.slot.live.as_ref()?.core;
+    let actor = match viewer {
+        Viewer::Local(id) => id,
+        Viewer::Peer(peer, proof) => {
+            let audience = core
+                .store()
+                .list_publications()
+                .ok()?
+                .into_iter()
+                .find(|p| p.lineage == lineage)?
+                .audience;
+            match audience {
+                api::Audience::Everyone if proof.is_empty() => [0; 32],
+                api::Audience::Members if proof.is_empty() && hash.is_none() => {
+                    return Some((vec![], None));
+                }
+                api::Audience::Members => viewer_proof(peer, source, lineage, proof)?,
+                _ => return None,
+            }
+        }
+    };
+    let records = core.releases(PrincipalId(actor), LineageId(lineage)).ok()?;
+    let bytes = match hash {
+        None => None,
+        Some(h) => Some(material(core.store(), &records, h)?),
+    };
+    Some((records, bytes))
+}
+
+fn viewer_proof(peer: &Peer, source: Hash, lineage: Hash, proof: &[u8]) -> Option<Hash> {
+    let (claim, sig) = proof.split_at_checked(40)?;
+    let issuer = MlDsa65Did::from_digest(claim[..32].try_into().ok()?);
+    let until = u64::from_le_bytes(claim[32..].try_into().ok()?);
+    if until <= now() {
+        return None;
+    }
+    let message = [
+        b"cf-row/releases/viewer\0".as_slice(),
+        &peer.remote().digest(),
+        &source,
+        &lineage,
+        claim,
+    ]
+    .concat();
+    verify_principal_signature(issuer.as_str(), &message, sig).ok()?;
+    Some(issuer.digest())
+}
+
+/// Every permitted hash is reachable from a non-retracted statement.
+/// Earlier locks and manifests remain pinned even after a source-only save.
+fn material(
+    store: &commonfabric_core_store::binding::Store,
+    records: &[RecordedStatement],
+    hash: Hash,
+) -> Option<Vec<u8>> {
+    use rusqlite::{Connection, OpenFlags};
+    let db = Connection::open_with_flags(store.path(), OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let blob = |h: Hash| {
+        db.query_row("SELECT bytes FROM blobs WHERE hash=?", [h], |r| {
+            r.get::<_, Vec<u8>>(0)
+        })
+        .ok()
+        .filter(|v| content_hash(v) == h)
+    };
+    let mut retired = BTreeSet::new();
+    for r in records.iter().rev() {
+        let Statement::Publication(p) = SignedStatement::decode(&r.bytes).ok()?.statement else {
+            return None;
+        };
+        match p.action {
+            Action::Retract { target, .. } => {
+                retired.insert(target);
+            }
+            Action::Release {
+                plan,
+                subplans,
+                lock,
+                bundle,
+                ..
+            } if !retired.contains(&p.number) => {
+                if plan == hash || subplans.contains(&hash) {
+                    return store
+                        .reader()
+                        .ok()?
+                        .read(|s| s.plan_bytes(PlanHash(hash)))
+                        .ok()?
+                        .filter(|v| content_hash(v) == hash);
+                }
+                if lock == hash || bundle == Some(hash) {
+                    return blob(hash);
+                }
+                if let Some(h) = bundle
+                    && let Ok(manifest) =
+                        commonfabric_core_ir::bundle::SourceManifest::decode(&blob(h)?)
+                    && manifest.modules.values().any(|v| *v == hash)
+                {
+                    return blob(hash);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+pub(super) struct Source<'a> {
+    directory: &'a Shared,
+    key: Key,
+    remote: Option<Peer>,
+    proof: Vec<u8>,
+    pub records: Vec<RecordedStatement>,
+    pub expires: u64,
+}
+
+impl<'a> Source<'a> {
+    /// RULING-PENDING(FOLLOW-43). Public reads name only the peer and
+    /// publication. A members-only retry requires the issuer's proof.
+    pub fn open(dir: &'a Shared, key: Key) -> Option<Self> {
+        let rt = dir.following.runtime();
+        let source = MlDsa65Did::from_digest(key.source);
+        let mut proof = vec![];
+        let mut expires = u64::MAX;
+        let (remote, records) = if let Some(link) = rt
+            .config
+            .peers
+            .iter()
+            .find(|l| l.sources.contains(source.as_str()))
+        {
+            let socket = TcpStream::connect_timeout(&link.connect?, TIMEOUT).ok()?;
+            let (peer, _) = Peer::open(
+                socket,
+                rt.key.clone(),
+                parse_did(&link.server)?,
+                &decode_hex(&link.secret)?,
+                TIMEOUT,
+            )
+            .ok()?;
+            expires = now().checked_add(5000)?;
+            let mut bytes = peer.releases(key.source, key.lineage, &[]).ok()?;
+            // An authenticated empty snapshot requests proof. Transport failures
+            // and busy writers never cause a public reader to identify itself.
+            if bytes.is_empty() {
+                proof = dir.following.proofs.lock().unwrap().get(&key).cloned()?;
+                expires = expires.min(u64::from_le_bytes(proof[32..40].try_into().ok()?));
+                if expires <= now() {
+                    return None;
+                }
+                bytes = peer.releases(key.source, key.lineage, &proof).ok()?;
+            }
+            (Some(peer), decode(&bytes)?)
+        } else {
+            (
+                None,
+                local(
+                    dir,
+                    key.source,
+                    key.lineage,
+                    Viewer::Local(key.issuer),
+                    None,
+                )?
+                .0,
+            )
+        };
+        Some(Self {
+            directory: dir,
+            key,
+            remote,
+            proof,
+            records,
+            expires,
+        })
+    }
+
+    pub fn read(&self, hash: Hash) -> Option<Vec<u8>> {
+        let Key {
+            source,
+            lineage,
+            issuer,
+        } = self.key;
+        if let Some(peer) = &self.remote {
+            peer.material(&MaterialRequest {
+                source_space: source,
+                lineage,
+                hash,
+                request_id: 1,
+                generation: self.expires,
+                viewer_proof: self.proof.clone(),
+            })
+            .ok()
+        } else {
+            local(
+                self.directory,
+                source,
+                lineage,
+                Viewer::Local(issuer),
+                Some(hash),
+            )?
+            .1
+        }
+    }
+}

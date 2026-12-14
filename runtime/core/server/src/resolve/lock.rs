@@ -21,6 +21,11 @@ impl Declarations {
         let bytes = store
             .reader()?
             .read(|s| s.plan_bytes(hash))?
+            .or_else(|| {
+                commonfabric_core_exec::space_instance::following::release_bytes(store, hash)
+                    .ok()
+                    .flatten()
+            })
             .ok_or("Missing installed plan")?;
         let plan = decode_executable(&bytes)?;
         let mut locks = Vec::new();

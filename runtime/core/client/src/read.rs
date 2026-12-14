@@ -46,7 +46,7 @@ impl Client {
         })
     }
 
-    async fn lookup(&mut self, address: &Address) -> Result<(Address, Id, Kind)> {
+    pub(crate) async fn lookup(&mut self, address: &Address) -> Result<(Address, Id, Kind)> {
         self.check_authority(address)?;
         let request = Resolve {
             request_id: 1,

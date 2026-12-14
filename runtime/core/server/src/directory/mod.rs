@@ -320,6 +320,8 @@ fn compact(schedule: &mut ParkSchedule) {
 pub(crate) mod application;
 mod catalog;
 mod create;
+#[path = "../follow/mod.rs"]
+pub(crate) mod follow;
 mod layout;
 pub use catalog::Follow;
 pub use layout::sharded_path;

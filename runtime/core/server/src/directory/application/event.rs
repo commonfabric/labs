@@ -77,7 +77,7 @@ impl Live {
             return Ok((self, outcome, false));
         }
         let time = (now() / 1000 * 1000) as i64;
-        if peer.verified.live(time as u64).is_err() || !peer.active() {
+        if peer.verified.live(now()).is_err() || !peer.active() {
             return Ok((self, rejected(ReasonClass::Policy), false));
         }
         if branch.is_none()
@@ -125,9 +125,8 @@ impl Live {
                 let compatible = message.plan.is_none_or(|hash| {
                     hash == installed.hash.0
                         || self
-                            .reader
-                            .borrow_mut()
-                            .read(|s| s.plan_bytes(PlanHash(hash)))
+                            .core
+                            .executable_bytes(PlanHash(hash))
                             .ok()
                             .flatten()
                             .and_then(|b| decode_executable(&b).ok())
@@ -201,9 +200,7 @@ impl Live {
                 // the same reservation only after the durable decision.
                 let (mut store, outcome) = match (prepared, installed.branch) {
                     (Err(class), _) => (self.core.into_store()?, rejected(class)),
-                    (Ok(_), Some(_))
-                        if !peer.active() || peer.verified.live(time as u64).is_err() =>
-                    {
+                    (Ok(_), Some(_)) if !peer.active() || peer.verified.live(now()).is_err() => {
                         (self.core.into_store()?, rejected(ReasonClass::Policy))
                     }
                     (Ok((overlay, _)), Some((view, _))) => {
@@ -351,7 +348,7 @@ impl Live {
     ) -> Option<([u8; 32], InstancePlan, HandlerId, Role)> {
         let instance = m.instance.as_slice().try_into().ok()?;
         let installed = self.instance_plan(peer, instance, branch)?;
-        let (handler, required) = verb_access(peer, m.handler, &installed.plan)?;
+        let (handler, required) = verb_access(peer, m.handler, &installed.plan, Some(&self.core))?;
         if peer.access(self)? < required
             || !self
                 .core
@@ -363,16 +360,18 @@ impl Live {
     }
 }
 
-fn verb_access(peer: &Peer, handler: u32, plan: &ExecutablePlan) -> Option<(HandlerId, Role)> {
+fn verb_access(
+    peer: &Peer,
+    handler: u32,
+    plan: &ExecutablePlan,
+    core: Option<&SpaceInstance>,
+) -> Option<(HandlerId, Role)> {
     let verb = VerbId(handler);
     let export = plan.interface.verbs.get(&verb)?;
     let handler = export.handler;
     let required = verb_role(plan, handler);
     if plan.handlers.get(&handler)?.exported_verb != Some(verb)
-        || !peer.verified.permits(
-            plan.header.lineage.0,
-            &String::from_utf16(&export.name.current.to_utf16()).ok()?,
-        )
+        || !crate::directory::follow::permits(core, peer, plan, verb)
     {
         return None;
     }
@@ -429,8 +428,13 @@ impl Execution<'_> {
         } = self
             .project_for(actor, peer, instance, installed, false)
             .ok_or(ReasonClass::NotFound)?;
+        let binding = |id: EffectId| {
+            registry
+                .binding(installed.hash, id, &plan.effects[&id].sink)
+                .or_else(|| crate::directory::follow::sink(self.core?, registry, plan, id))
+        };
         for (&id, effect) in &plan.effects {
-            if let Some((sink, _)) = registry.binding(installed.hash, id, &effect.sink)
+            if let Some((sink, _)) = binding(id)
                 && (!effect.repeatable || sink.repeatable)
             {
                 let ceiling = labels
@@ -556,9 +560,7 @@ impl Execution<'_> {
                 }
                 Change::Enqueue(id, payload) => {
                     let effect = &plan.effects[id];
-                    let (sink, binding) = registry
-                        .binding(installed.hash, *id, &effect.sink)
-                        .ok_or(ReasonClass::Policy)?;
+                    let (sink, binding) = binding(*id).ok_or(ReasonClass::Policy)?;
                     let ordinal = ordinals.entry(*id).or_default();
                     requests.push(OutboxRequest {
                         sink_id: sink.sink_id,
@@ -1056,7 +1058,8 @@ fn commit(
         sinks: registry.specs(),
         subject: did,
     };
-    let event_time = queued.admitted_at_ms as u64;
+    // A new device grant can start within this coarse execution tick.
+    // Check its actual validity at commit, including any durable clock floor.
     let ingress = queued.ingress;
     let proof = caller.and_then(|(peer, _, _)| peer.provenance());
     check.submit(
@@ -1076,9 +1079,7 @@ fn commit(
         },
         |_, _| {
             if let Some((peer, message, generation)) = caller
-                && (!peer.active()
-                    || peer.verified.live(event_time).is_err()
-                    || peer.verified.live(time as u64).is_err())
+                && (!peer.active() || peer.verified.live(now().max(time as u64)).is_err())
             {
                 return Ok((
                     EventOverlay::new(invocation(
@@ -1131,7 +1132,7 @@ impl super::Worker {
             .ok_or(ReasonClass::NotFound)?;
         let verb = u32::from_le_bytes(verb.try_into().map_err(|_| invalid)?);
         let (handler, required) =
-            verb_access(peer, verb, &installed.plan).ok_or(ReasonClass::Policy)?;
+            verb_access(peer, verb, &installed.plan, None).ok_or(ReasonClass::Policy)?;
         if !role(store.members(), actor, false).is_some_and(|r| r.can_write() && r >= required)
             || !peer.active()
             || peer.verified.live(now()).is_err()

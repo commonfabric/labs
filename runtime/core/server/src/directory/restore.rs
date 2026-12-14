@@ -18,6 +18,7 @@ use std::{
 #[serde(default)]
 pub(super) struct Restore {
     pub ingress: u64,
+    pub follows: Option<commonfabric_core_store::space::follow::FollowHistory>,
     pub authority: Vec<AuthorityRecord>,
     pub revocations: Vec<Vec<u8>>,
     attempts: Vec<Attempt>,

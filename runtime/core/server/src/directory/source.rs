@@ -170,17 +170,23 @@ impl Live {
                 return Ok(denied);
             };
             let store = self.core.store();
-            let record = store.source_bundle(hash)?;
+            let record = self.core.installed_source(hash)?;
             let Some(v) = lineages.iter().find(|v| v.plan_hash == hash).or_else(|| {
                 let bundle = record.as_ref()?.bundle_hash;
                 lineages.iter().find(|v| v.bundle_id == Some(bundle))
             }) else {
                 return Ok(denied);
             };
-            let result = if record.is_some() {
-                Fetched::read(store, hash)
-                    .and_then(fetched)
-                    .map_err(|_| "Invalid source record")?
+            let result = if let Some(record) = record {
+                if store.source_bundle(hash)?.is_some() {
+                    Fetched::read(store, hash).and_then(fetched)
+                } else {
+                    fetched(Fetched {
+                        record,
+                        history: vec![],
+                    })
+                }
+                .map_err(|_| "Invalid source record")?
             } else {
                 wire::SourceResult::NoSource
             };
@@ -292,6 +298,18 @@ impl Live {
                 super::branch::Image::load(self, view).map_err(|_| "Missing branch projection")
             })
             .transpose()?;
+        if !o.check
+            && let Some(f) = self.core.store().list_follows()?.iter().find(|f| {
+                f.status == core::following::Status::Active && f.target.lineage == lineage.0
+            })
+        {
+            reply.options.report = Some(Report {
+                refusal: Some("guard".into()),
+                changes: vec![format!("Follow {}", hex(&f.follow_id))],
+                ..Default::default()
+            });
+            return Ok((reply.encode(SaveResult::Refused, None), false));
+        }
         let (current, prior) = if let Some(branch) = &image {
             let v = branch.version(lineage);
             let lock = v
@@ -317,6 +335,11 @@ impl Live {
                 crate::source::decode_bundle(&source)
                     .map_err(|_| "Invalid previous bundle")?
                     .lock
+            } else if let Some(lock) = self.core.lineage_lock(lineage)? {
+                Some(
+                    PlanLock::parse(std::str::from_utf8(&lock)?)
+                        .map_err(|_| "Invalid lineage lock")?,
+                )
             } else if v.as_ref().is_some_and(|v| v.plan_hash.0 == prepared.hash) {
                 // A source-free installation has no previous lock. Only the
                 // identical verified executable can establish its first lock.

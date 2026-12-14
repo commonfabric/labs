@@ -254,23 +254,35 @@ impl Execution<'_> {
                 },
             )
         } else {
-            let bindings = reader
-                .read(|snapshot| {
-                    for (&relation, def) in &plan.relations {
-                        if def.scope == Scope::PerSession {
-                            continue;
+            let bindings =
+                reader
+                    .read(|snapshot| {
+                        let relations = snapshot.relations();
+                        for (&relation, def) in &plan.relations {
+                            if def.scope == Scope::PerSession {
+                                continue;
+                            }
+                            let key = RelationKey {
+                                lineage: plan.header.lineage,
+                                relation,
+                            };
+                            // A release can introduce a relation before it has any rows.
+                            if !relations.contains(&key) && self.core.is_some_and(|core| {
+                                commonfabric_core_exec::space_instance::following::release_bytes(
+                                    core.store(),
+                                    installed.hash,
+                                )
+                                .is_ok_and(|r| r.is_some())
+                            }) {
+                                continue;
+                            }
+                            for row in snapshot.scan_relation(key)? {
+                                collect(key, row);
+                            }
                         }
-                        let key = RelationKey {
-                            lineage: plan.header.lineage,
-                            relation,
-                        };
-                        for row in snapshot.scan_relation(key)? {
-                            collect(key, row);
-                        }
-                    }
-                    snapshot.bindings(Id::from_bytes(instance))
-                })
-                .ok()?;
+                        snapshot.bindings(Id::from_bytes(instance))
+                    })
+                    .ok()?;
             (
                 bindings,
                 Positions {

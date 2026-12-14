@@ -333,6 +333,13 @@ impl PlanAssets {
                 None => reader
                     .read(|s| s.plan_bytes(hash))?
                     .or_else(|| links.remove(&hash))
+                    .or_else(|| {
+                        commonfabric_core_exec::space_instance::following::release_bytes(
+                            store, hash,
+                        )
+                        .ok()
+                        .flatten()
+                    })
                     .ok_or("Missing installed plan")?,
             };
             let plan = match decode_plan(&bytes) {
@@ -445,6 +452,18 @@ impl PlanAssets {
 
     /// Installs the verified executables when the worker opens its store.
     pub fn install(&self, store: &mut Store) -> HostResult<()> {
+        let imports = self
+            .entries
+            .iter()
+            .filter(|(hash, _)| self.installed_plan(**hash).is_none())
+            .map(|(hash, asset)| {
+                Ok((
+                    *hash,
+                    encode_executable(asset.installed.verified().executable())?,
+                ))
+            })
+            .collect::<HostResult<Vec<_>>>()?;
+        commonfabric_core_exec::space_instance::following::retain_imports(store, imports)?;
         for (_, asset) in self.installed_plans() {
             store.install_plan(asset.installed.verified().executable())?;
         }
@@ -740,7 +759,16 @@ pub async fn serve(
         connections: connections.clone(),
         stopping: stopping.clone(),
     });
+    state
+        .directory
+        .shared
+        .following
+        .start(&state.directory.shared, state.auth.deployment.key.clone())?;
     let router = Router::new()
+        .route(
+            "/operator/wake-followers",
+            axum::routing::post(wake_followers),
+        )
         .route("/ws", get(websocket))
         .route("/spaces/{space}/api/bootstrap", get(bootstrap))
         .route("/health", get(socket::alive))
@@ -1116,5 +1144,13 @@ async fn bootstrap(
     match state.lookup(move || directory.bootstrap(turn, &peer)).await {
         Ok(Some(body)) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// An operator can occasion checks only on the deployment it signed for.
+async fn wake_followers(State(state): State<Arc<HttpState>>, body: Bytes) -> Response {
+    match state.directory.shared.wake_publication(&body).await {
+        Ok(count) => Json(serde_json::json!({"status":"committed","woken":count})).into_response(),
+        Err(_) => StatusCode::FORBIDDEN.into_response(),
     }
 }

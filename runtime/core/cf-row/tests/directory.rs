@@ -27,13 +27,19 @@ struct Server {
     _process: Process,
     dir: TempDir,
     origin: String,
+    deployment: u8,
 }
 
 fn did(n: u8) -> String {
     SigningKey::from_seed(&[n; 32]).did().to_string()
 }
 
-fn binary() -> PathBuf {
+fn binary() -> &'static Path {
+    static SERVER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    SERVER.get_or_init(build_server)
+}
+
+fn build_server() -> PathBuf {
     let dir = Path::new(env!("CARGO_BIN_EXE_cf-row")).parent().unwrap();
     let mut build = Command::new(env!("CARGO"));
     build.args([
@@ -53,10 +59,16 @@ fn binary() -> PathBuf {
 
 impl Server {
     fn start() -> Self {
+        Self::configured(9, json!({}))
+    }
+
+    fn configured(deployment: u8, policy: Value) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         fs::create_dir(root.join("public")).unwrap();
-        fs::write(root.join("seed"), [9; 32]).unwrap();
+        fs::write(root.join("seed"), [deployment; 32]).unwrap();
+        fs::create_dir(root.join("spaces")).unwrap();
+        fs::write(root.join("spaces/follow.json"), policy.to_string()).unwrap();
         let creation = json!({
             "creators": { did(1): 4 },
             "sender_role": true, "invitation_lifetime_ms": 120000, "invitation_by_secret": true
@@ -64,14 +76,19 @@ impl Server {
         fs::write(root.join("creation.json"), creation.to_string()).unwrap();
         let config = json!({
             "listen": "127.0.0.1:0", "static_dir": root.join("public"),
-            "data_dir": root, "server": did(9)
+            "data_dir": root, "server": did(deployment)
         });
         fs::write(root.join("config.json"), config.to_string()).unwrap();
+        Self::launch(dir, deployment)
+    }
+    fn launch(dir: TempDir, deployment: u8) -> Self {
+        let root = dir.path();
         let mut process = Process(
             Command::new(binary())
                 .args(["--compile-mode", "in-process"])
                 .arg(root.join("config.json"))
                 .env_remove("CF_ROW_AUTHORITY")
+                .env("TOKIO_WORKER_THREADS", "2")
                 .env("CF_ROW_SIGNING_SEED_FILE", root.join("seed"))
                 .stderr(Stdio::piped())
                 .spawn()
@@ -83,15 +100,33 @@ impl Server {
         let addr = line
             .trim()
             .strip_prefix("Compiled-row server listening on ")
-            .unwrap_or_else(|| panic!("{line}"));
+            .unwrap_or_else(|| panic!("Server startup {:?}: {line}", process.0.try_wait()));
         std::thread::spawn(move || {
             let _ = std::io::copy(&mut stderr, &mut std::io::stderr());
         });
         Self {
             _process: process,
+            deployment,
             dir,
             origin: format!("ws://{addr}"),
         }
+    }
+
+    fn database(&self, address: &str) -> PathBuf {
+        let did = address
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .parse::<commonfabric_core_identity::MlDsa65Did>()
+            .unwrap();
+        let hash = hex::encode(did.digest());
+        self.dir
+            .path()
+            .join("spaces/data")
+            .join(&hash[..2])
+            .join(&hash[2..4])
+            .join(hash)
+            .join("space.sqlite")
     }
 
     fn command(&self, n: u8, args: &[&str]) -> Command {
@@ -100,7 +135,7 @@ impl Server {
             .env_remove("CF_ROW_KEY_FILE")
             .env("CF_ROW_SEED", hex::encode([n; 32]))
             .env("CF_ROW_SERVER", &self.origin)
-            .env("CF_ROW_DEPLOYMENT", did(9))
+            .env("CF_ROW_DEPLOYMENT", did(self.deployment))
             .env("CF_ROW_JOURNAL", self.dir.path().join("journal"))
             .args(args);
         cmd
@@ -538,4 +573,642 @@ fn piped_follow_discloses_the_terms_before_a_remote_refusal_without_prompting() 
             }
         }
     }
+}
+
+fn release_fixture(server: &Server) -> (String, Value) {
+    let space = server.ok(&["create"])["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::write(
+        server.dir.path().join("main.tsx"),
+        MAIN.replace("./api", "@commonfabric/pattern-language"),
+    )
+    .unwrap();
+    let saved = server.ok(&["save", &space, "main.tsx", "--first"]);
+    fs::write(
+        server.dir.path().join("lock"),
+        saved["lock"].as_str().unwrap(),
+    )
+    .unwrap();
+    (space, saved)
+}
+
+fn field(reply: &Value, index: &str) -> Value {
+    reply["edits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["op"] == "update")
+        .unwrap()["fields"][index]
+        .clone()
+}
+
+#[test]
+fn t_follow_2_4_16_and_t_life_14_signed_publication_needs_an_active_follow() {
+    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    let (source, saved) = release_fixture(&s);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let follower = s.ok(&["create"]);
+    let space = follower["address"].as_str().unwrap();
+    assert_eq!(s.ok(&["publications", &source])["rows"], json!([]));
+    s.ok(&[
+        "publish",
+        &source,
+        lineage,
+        "--audience",
+        "everyone",
+        "--offer-source",
+    ]);
+    assert_eq!(
+        field(&s.ok(&["publications", &source]), "5"),
+        saved["plan_hash"]
+    );
+    assert!(field(&s.ok(&["releases", &source, lineage]), "1").is_string());
+    assert!(field(&s.run(2, &["releases", &source, lineage], 0), "1").is_string());
+    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 0);
+    assert_eq!(
+        s.run(1, &["apply", space, lineage, "1"], 26)["class"],
+        "guard"
+    );
+    assert_eq!(
+        s.run(2, &["wake-followers", &source, lineage], 1)["message"],
+        "Server returned 403 Forbidden"
+    );
+    assert_eq!(
+        s.ok(&["read", &format!("{space}/~space/lineages")])["rows"],
+        json!([])
+    );
+    s.ok(&[
+        "follow",
+        space,
+        lineage,
+        "--source",
+        &source,
+        "--publisher",
+        &did(1),
+        "--mode",
+        "auto",
+        "--hold-ms",
+        "0",
+        "--keep-source",
+    ]);
+    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 1);
+    let follows = s.ok(&["follows", space]);
+    assert_eq!(field(&follows, "17"), "current", "{follows}");
+    assert_eq!(field(&follows, "16").as_array().unwrap().len(), 1);
+    assert_eq!(
+        field(&s.ok(&["read", &format!("{space}/~space/lineages")]), "2"),
+        saved["plan_hash"]
+    );
+    assert_eq!(
+        s.ok(&["source", space, saved["plan_hash"].as_str().unwrap()])["lock"],
+        saved["lock"]
+    );
+    assert_eq!(
+        s.run(1, &["forget", &source, lineage], 26)["class"],
+        "guard"
+    );
+    s.run(
+        1,
+        &[
+            "save",
+            space,
+            "main.tsx",
+            "--lock",
+            "lock",
+            "--revision",
+            "1",
+        ],
+        26,
+    );
+    s.ok(&[
+        "check",
+        space,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--revision",
+        "1",
+    ]);
+    let app = s.ok(&["instantiate", space, lineage]);
+    let address = app["instance"].as_str().unwrap();
+    assert_eq!(
+        s.ok(&["describe", address])["plan_hash"],
+        saved["plan_hash"]
+    );
+    s.ok(&["read", &format!("{address}/count")]);
+    s.ok(&["unfollow", space, lineage]);
+    s.ok(&[
+        "save",
+        space,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--revision",
+        "1",
+    ]);
+    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 0);
+    inspect_upgrade(s, space, &source, 0);
+}
+
+fn inspect_upgrade(mut s: Server, space: &str, source: &str, index: usize) {
+    if let Some(decoder) = std::env::var_os("CF_ROW_INSPECTOR") {
+        s._process.0.kill().unwrap();
+        s._process.0.wait().unwrap();
+        let output = Command::new(decoder)
+            .arg(s.database(space))
+            .arg(did(9))
+            .arg(s.database(source))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            report["upgradeRecords"][index]["valid"], true,
+            "{}",
+            report["upgradeRecords"]
+        );
+    }
+}
+
+#[test]
+fn t_follow_3_8_11_12_mirror_and_owner_apply() {
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let secret = hex::encode([91u8; 32]);
+    let origin = Server::configured(
+        8,
+        json!({"peers":[{"listen":address,"server":did(9),"secret":secret}]}),
+    );
+    let (source, saved) = release_fixture(&origin);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let source_id = source.rsplit('/').next().unwrap();
+    let s = Server::configured(
+        9,
+        json!({"operators":[did(1)],"peers":[{"connect":address,"server":did(8),"secret":secret,"sources":[source_id]}]}),
+    );
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    origin.ok(&["publish", &source, lineage, "--audience", "members"]);
+    assert_eq!(
+        origin.run(2, &["releases", &source, lineage], 11),
+        origin.run(2, &["releases", &source, &"00".repeat(32)], 11)
+    );
+    let started = s.ok(&[
+        "follow",
+        space,
+        lineage,
+        "--source",
+        &source,
+        "--publisher",
+        &did(1),
+        "--mode",
+        "review",
+        "--hold-ms",
+        "0",
+    ]);
+    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 1);
+    let view = s.ok(&["follows", space]);
+    assert_eq!(field(&view, "17"), "staged");
+    let staged_difference = field(&view, "19");
+    assert!(staged_difference.is_string());
+    assert_eq!(
+        s.ok(&["read", &format!("{space}/~space/lineages")])["rows"],
+        json!([])
+    );
+    let branch = s.ok(&["branch", space, &started["position"].to_string()]);
+    let id = branch["branch"].to_string();
+    s.ok(&["apply", space, lineage, "1", "--branch", &id]);
+    assert_eq!(
+        field(
+            &s.ok(&["read", &format!("{space}/~space/lineages"), "--branch", &id]),
+            "2"
+        ),
+        saved["plan_hash"]
+    );
+    assert_eq!(
+        s.ok(&["read", &format!("{space}/~space/lineages")])["rows"],
+        json!([])
+    );
+    s.ok(&["apply", space, lineage, "1"]);
+    assert_eq!(
+        field(&s.ok(&["follows", space]), "16")
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // T-FOLLOW-9. The server signs exactly the difference it showed
+    // to the reviewing owner before branch rehearsal and installation.
+    let upgrades = field(&s.ok(&["follows", space]), "16");
+    let bytes = hex::decode(upgrades[0].as_str().unwrap()).unwrap();
+    use commonfabric_core_identity::releases::{SignedStatement, Statement, verify_statement};
+    let signed = SignedStatement::decode(&bytes).unwrap();
+    verify_statement(&signed, None, SigningKey::from_seed(&[9; 32]).did(), 0).unwrap();
+    let Statement::Upgrade(record) = signed.statement else {
+        panic!("Expected an upgrade")
+    };
+    assert_eq!(staged_difference, hex::encode(record.difference));
+    assert_eq!(record.number, 1);
+    // Neither an operator wake nor an apply causes these transitions.
+    // Allow the two-second poll interval and a five-second socket lease.
+    let observe = |state: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(7);
+        loop {
+            let row = s.ok(&["follows", space]);
+            if field(&row, "17") == state {
+                return row;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Expected {state}, got {}",
+                field(&row, "17")
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    origin.ok(&["publish", &source, lineage]);
+    let staged = observe("staged");
+    assert_eq!(field(&staged, "22"), hex::encode(2_u64.to_le_bytes()));
+    assert!(field(&staged, "19").is_string());
+    origin.ok(&["retract", &source, lineage, "2", "--reason", "withdrawn"]);
+    assert!(field(&observe("current"), "22").is_null());
+    drop(origin);
+    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(field(&s.ok(&["follows", space]), "17"), "unavailable");
+    assert_eq!(
+        field(&s.ok(&["read", &format!("{space}/~space/lineages")]), "2"),
+        saved["plan_hash"]
+    );
+}
+
+#[test]
+fn t_follow_5_7_8_15_hold_retraction_and_replacement() {
+    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    let (source, saved) = release_fixture(&s);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let (next, other) = release_fixture(&s);
+    let replacement = other["lineage"].as_str().unwrap();
+    assert_ne!(lineage, replacement);
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    s.ok(&["publish", &source, lineage, "--audience", "everyone"]);
+    s.ok(&["publish", &next, replacement, "--audience", "everyone"]);
+    s.ok(&[
+        "follow",
+        space,
+        lineage,
+        "--source",
+        &source,
+        "--publisher",
+        &did(1),
+        "--mode",
+        "auto",
+        "--hold-ms",
+        "3600000",
+    ]);
+    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(field(&s.ok(&["follows", space]), "17"), "waiting");
+    s.ok(&["retract", &source, lineage, "1", "--reason", "revoked"]);
+    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(
+        s.ok(&["read", &format!("{space}/~space/lineages")])["rows"],
+        json!([])
+    );
+    s.ok(&["publish", &source, lineage]);
+    s.ok(&[
+        "follow",
+        space,
+        lineage,
+        "--source",
+        &source,
+        "--publisher",
+        &did(1),
+        "--mode",
+        "auto",
+        "--hold-ms",
+        "0",
+    ]);
+    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(
+        field(&s.ok(&["read", &format!("{space}/~space/lineages")]), "2"),
+        saved["plan_hash"]
+    );
+    let map = json!({"publisher":did(1),"number":1});
+    s.ok(&[
+        "deprecate",
+        &source,
+        lineage,
+        "--note",
+        "use successor",
+        "--replacement-source",
+        &next,
+        "--replacement-lineage",
+        replacement,
+        "--replacement-map",
+        &map.to_string(),
+    ]);
+    s.ok(&["wake-followers", &source, lineage]);
+    let heads = s.ok(&["read", &format!("{space}/~space/lineages")]);
+    assert_eq!(heads["rows"].as_array().unwrap().len(), 2, "{heads}");
+    assert_eq!(
+        s.ok(&["read", &format!("{space}/~space/instances")])["rows"],
+        json!([])
+    );
+    s.ok(&["hand-over", &source, lineage, &did(2)]);
+    s.ok(&["wake-followers", &source, lineage]);
+    assert!(
+        s.ok(&["follows", space])["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["fields"]["17"] == "suspended" && e["fields"]["3"] == true)
+    );
+    inspect_upgrade(s, space, &next, 1);
+}
+
+#[test]
+fn t_label_34_t_follow_6_7_10_14_removed_issuer_and_existing_rows() {
+    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    let (source, saved) = release_fixture(&s);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let installed = s.ok(&["save", space, "main.tsx", "--lock", "lock", "--first"]);
+    assert_eq!(installed["plan_hash"], saved["plan_hash"]);
+    let mut instances = vec![];
+    for _ in 0..3 {
+        let row = s.ok(&["instantiate", space, lineage]);
+        instances.push(row["instance"].as_str().unwrap().to_owned());
+    }
+    let app = &instances[0];
+    let description = s.ok(&["describe", app]);
+    let add = description["exports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "add")
+        .unwrap();
+    let name = add["event"]["record"][0]["name"].as_str().unwrap();
+    let args = json!({name:"before"}).to_string();
+    s.ok(&["call", &format!("{app}/add"), &args]);
+    s.ok(&["grant", space, &did(2), "owner", "--confirm-stdin"]);
+    s.ok(&[
+        "follow",
+        space,
+        lineage,
+        "--source",
+        &source,
+        "--publisher",
+        &did(1),
+        "--mode",
+        "auto",
+        "--hold-ms",
+        "0",
+    ]);
+    s.run(2, &["revoke", space, &did(1), "--confirm-stdin"], 0);
+    let updated = MAIN
+        .replace("./api", "@commonfabric/pattern-language")
+        .replace(
+            "count:s.items.length",
+            "count:s.items.length,also:s.items.length",
+        );
+    fs::write(s.dir.path().join("main.tsx"), updated).unwrap();
+    let upgraded = s.ok(&[
+        "save",
+        &source,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--update-lock",
+        "--revision",
+        "1",
+    ]);
+    assert_ne!(upgraded["plan_hash"], saved["plan_hash"]);
+    s.ok(&["publish", &source, lineage, "--audience", "everyone"]);
+    for _ in 0..2 {
+        s.ok(&["wake-followers", &source, lineage]);
+    }
+    let follows = s.run(2, &["follows", space], 0);
+    assert_eq!(
+        field(&follows, "17"),
+        "current",
+        "{}",
+        field(&follows, "24")
+    );
+    assert_eq!(field(&follows, "16").as_array().unwrap().len(), 1);
+    assert!(field(&follows, "2").is_null());
+    for instance in instances.iter() {
+        assert_eq!(
+            s.run(2, &["describe", instance], 0)["plan_hash"],
+            upgraded["plan_hash"]
+        );
+    }
+    let view = format!("{app}/also");
+    assert_eq!(scalar(&s.run(2, &["read", &view], 0)), &json!(1.0));
+    s.run(2, &["call", &format!("{app}/add"), &args], 0);
+    assert_eq!(scalar(&s.run(2, &["read", &view], 0)), &json!(2.0));
+    fs::write(
+        s.dir.path().join("main.tsx"),
+        MAIN.replace("./api", "@commonfabric/pattern-language"),
+    )
+    .unwrap();
+    fs::write(
+        s.dir.path().join("present.lock"),
+        upgraded["lock"].as_str().unwrap(),
+    )
+    .unwrap();
+    let revert = [
+        "save",
+        space,
+        "main.tsx",
+        "--lock",
+        "present.lock",
+        "--update-lock",
+        "--revision",
+        "2",
+    ];
+    assert_eq!(s.run(2, &revert, 26)["class"], "guard");
+    s.run(2, &["unfollow", space, lineage], 0);
+    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 0);
+    assert_eq!(s.run(2, &revert, 0)["revision"], 3);
+    assert_eq!(
+        scalar(&s.run(2, &["read", &format!("{app}/count")], 0)),
+        &json!(2.0)
+    );
+}
+
+#[test]
+fn t_follow_13_restore_replays_reviewed_release_from_the_monotone_journal() {
+    let mut s = Server::configured(9, json!({"operators":[did(1)]}));
+    let (source, saved) = release_fixture(&s);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    s.ok(&[
+        "follow",
+        space,
+        lineage,
+        "--source",
+        &source,
+        "--publisher",
+        &did(1),
+        "--mode",
+        "review",
+        "--hold-ms",
+        "0",
+    ]);
+    s._process.0.kill().unwrap();
+    s._process.0.wait().unwrap();
+    let database = s.database(space);
+    let backup = ["", "-wal"].map(|suffix| {
+        let path = PathBuf::from(format!("{}{suffix}", database.display()));
+        let bytes = fs::read(&path).ok();
+        (path, bytes)
+    });
+    let mut s = Server::launch(s.dir, 9);
+    let local = |s: &Server, address: &str| {
+        format!(
+            "cf://{}/{}",
+            s.origin.strip_prefix("ws://").unwrap(),
+            address.rsplit('/').next().unwrap()
+        )
+    };
+    let source = local(&s, &source);
+    let space = local(&s, space);
+    s.ok(&["publish", &source, lineage, "--audience", "everyone"]);
+    s.ok(&["apply", &space, lineage, "1"]);
+    let updated = MAIN
+        .replace("./api", "@commonfabric/pattern-language")
+        .replace(
+            "count:s.items.length",
+            "count:s.items.length,also:s.items.length",
+        );
+    fs::write(s.dir.path().join("main.tsx"), updated).unwrap();
+    let second = s.ok(&[
+        "save",
+        &source,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--update-lock",
+        "--revision",
+        "1",
+    ]);
+    assert_ne!(saved["plan_hash"], second["plan_hash"]);
+    s.ok(&["publish", &source, lineage, "--base", "1"]);
+    s.ok(&["apply", &space, lineage, "2"]);
+    let upgrade = field(&s.ok(&["follows", &space]), "16");
+    assert_eq!(upgrade.as_array().unwrap().len(), 2);
+    s._process.0.kill().unwrap();
+    s._process.0.wait().unwrap();
+    let _ = fs::remove_file(format!("{}-shm", database.display()));
+    for (path, bytes) in backup {
+        match bytes {
+            Some(data) => fs::write(path, data).unwrap(),
+            None => {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    let s = Server::launch(s.dir, 9);
+    let source = local(&s, &source);
+    let space = local(&s, &space);
+    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 1);
+    assert_eq!(field(&s.ok(&["follows", &space]), "16"), upgrade);
+    assert_eq!(
+        field(&s.ok(&["read", &format!("{space}/~space/lineages")]), "2"),
+        second["plan_hash"]
+    );
+    assert_eq!(
+        field(&s.ok(&["read", &format!("{space}/~space/lineages")]), "3"),
+        2
+    );
+}
+
+#[test]
+fn t_ident_15_delegated_owner_may_follow_apply_and_unfollow() {
+    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    let (source, saved) = release_fixture(&s);
+    let lineage = saved["lineage"].as_str().unwrap();
+    s.ok(&["publish", &source, lineage, "--audience", "everyone"]);
+    let follower = s.ok(&["create"]);
+    let space = follower["address"].as_str().unwrap();
+    let home = s.ok(&["create", "--home"]);
+    s.ok(&[
+        "delegation",
+        "issue",
+        home["address"].as_str().unwrap(),
+        &did(2),
+        "--acts-for",
+        "--expires",
+        &(now() + 30000).to_string(),
+        "--out",
+        "link",
+    ]);
+    // Send the raw calls so the client-side prohibition on signing as
+    // an agent cannot stand in for the server's decision.
+    let statement = field(&s.ok(&["releases", &source, lineage]), "1");
+    for verb in ["publish", "retract", "deprecate", "hand-over"] {
+        let refusal = s.run(
+            2,
+            &[
+                "call",
+                &format!("{source}/~space/{verb}"),
+                &json!({"statement":statement}).to_string(),
+                "--delegation",
+                "link",
+            ],
+            4,
+        );
+        assert_eq!(refusal["class"], "policy");
+    }
+    s.run(
+        2,
+        &["save", space, "main.tsx", "--first", "--delegation", "link"],
+        0,
+    );
+    let scoped = |args: &[&str], name: &str, role: &str, status| {
+        let scope =
+            json!({"role":role, "verbs":[[hex::encode(b"commonfabric-space-instance-v001"),name]]})
+                .to_string();
+        s.run(
+            2,
+            &[args, &["--delegation", "link", "--scope", &scope]].concat(),
+            status,
+        );
+    };
+    let publisher = did(1);
+    let args = [
+        "follow",
+        space,
+        lineage,
+        "--source",
+        &source,
+        "--publisher",
+        &publisher,
+        "--mode",
+        "review",
+        "--hold-ms",
+        "0",
+    ];
+    scoped(&args, "apply", "owner", 4);
+    scoped(&args, "follow", "writer", 4);
+    scoped(&args, "follow", "owner", 0);
+    assert_eq!(
+        field(&s.ok(&["follows", space]), "14"),
+        hex::encode(SigningKey::from_seed(&[2; 32]).did().digest())
+    );
+    s.ok(&["wake-followers", &source, lineage]);
+    scoped(&["apply", space, lineage, "1"], "apply", "owner", 0);
+    assert_eq!(field(&s.ok(&["follows", space]), "17"), "current");
+    scoped(&["unfollow", space, lineage], "unfollow", "owner", 0);
+    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 0);
 }
