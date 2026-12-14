@@ -233,7 +233,8 @@ test("buildPreparedView: once the parses end, a build parses again what they lef
   // Each parse finishes with plain text, so that a build that uses the
   // finished results shows plain text, and one that parses again colors.
   const path = "runtime/cli/lib/view/session.ts";
-  const text = Deno.readTextFileSync("lib/view/session.ts");
+  const source = new URL("../lib/view/session.ts", import.meta.url);
+  const text = Deno.readTextFileSync(source);
   const diff = [
     `diff --git a/${path} b/${path}`,
     `--- a/${path}`,

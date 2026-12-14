@@ -122,11 +122,6 @@ export const TOP_LEVEL_COMMANDS: readonly TopLevelCommand[] = [
     load: async () => (await import("./inspect.ts")).inspect,
   },
   {
-    name: "row",
-    description: "Resolve, read and invoke compiled rows.",
-    load: async () => (await import("./row.ts")).row,
-  },
-  {
     name: "space",
     description:
       "Commands that act on a space: its root and home patterns, access " +

@@ -1,5 +1,7 @@
 {
   "name": "@commonfabric/cli",
+  // These are inputs to `cf test`, compiled by the pattern runner.
+  "test": { "exclude": ["test/fixtures/**/*.test.tsx"] },
   "tasks": {
     "cli": "deno run --allow-run --allow-env --allow-read ./launcher.ts --labs-root ../.. --config ../../deno.jsonc --cli-entrypoint ./mod.ts --",
     "cli-no-pwd-override": "deno run --allow-net --allow-ffi --allow-read --allow-write --allow-env --allow-run --allow-sys=networkInterfaces,uid ./mod.ts",

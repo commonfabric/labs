@@ -58,7 +58,15 @@ export async function openSession(
   planHash?: string,
 ) {
   const base = url.replace(/\/$/, "");
-  const socket = await sessionSocket(base, server);
+  const socket = await sessionSocket(base, server).catch((cause) => {
+    throw new Error(
+      cause instanceof Error &&
+        cause.message === "Invalid server description signature"
+        ? "Row deployment DID mismatch or invalid signature at /.well-known/cf-server. Check --fabric-deployment."
+        : "Cannot read a valid row server description at /.well-known/cf-server",
+      { cause },
+    );
+  });
   socket.binaryType = "arraybuffer";
   const ready = Promise.withResolvers<Welcome>();
   const closed = Promise.withResolvers<void>();

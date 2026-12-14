@@ -143,6 +143,7 @@ import {
 } from "./contracts/task-outcome.ts";
 import type {
   BuiltinToolId,
+  HarnessModelToolDescriptor,
   HarnessToolDescriptor,
   HarnessToolEffectClass,
 } from "./contracts/tool-descriptor.ts";
@@ -156,6 +157,8 @@ import {
   parentToolIdsForBacking,
   withheldToolIds,
 } from "./contracts/tool-descriptor.ts";
+import { RowArgumentError } from "./row-adapter/handles.ts";
+import type { RowModelTools } from "./row-adapter/model-tools.ts";
 import type { ToolOutputId, ToolResultRef } from "./contracts/tool-result.ts";
 import {
   annotateHarnessToolResultOmissions,
@@ -347,6 +350,9 @@ const BASH_CWD_MARKER_PREFIX = "__CF_HARNESS_CWD__";
 export interface CreateHarnessPromptLoopOptions
   extends CreateHarnessEngineOptions, HarnessModelLimits {
   engine?: CfHarnessEngine;
+
+  /** Exclusive function catalog of a delegated row prompt. */
+  rowTools?: RowModelTools;
 
   /**
    * Whether every call the run makes must be a read, as a subagent profile
@@ -3236,6 +3242,21 @@ const evaluateToolPolicy = (
     };
   }
 
+  return evaluateEffectPolicy(
+    cfcEnforcementMode,
+    descriptor.toolId,
+    effectClass,
+    directCommand,
+  );
+};
+
+/** Applies the prompt binding to an effect without interpreting its name as a builtin. */
+function evaluateEffectPolicy(
+  cfcEnforcementMode: CfcEnforcementMode,
+  toolId: string,
+  effectClass: HarnessToolEffectClass,
+  directCommand: boolean,
+): ToolPolicyDecision {
   switch (cfcEnforcementMode) {
     case "disabled":
       return { allowed: true, reasonCodes: ["cfc_disabled"] };
@@ -3245,7 +3266,7 @@ const evaluateToolPolicy = (
           allowed: true,
           reasonCodes: ["cfc_observe_requires_direct_command"],
           warningDetail:
-            `${descriptor.toolId} would require direct-command authorization in enforce modes`,
+            `${toolId} would require direct-command authorization in enforce modes`,
         };
       }
       return {
@@ -3272,7 +3293,7 @@ const evaluateToolPolicy = (
         reasonCodes: ["cfc_enforce_explicit_requires_direct_command"],
         denial: makeObservationDenied("not-authorized", {
           detail:
-            `${descriptor.toolId} requires direct-command authorization in enforce-explicit`,
+            `${toolId} requires direct-command authorization in enforce-explicit`,
         }),
       };
     case "enforce-strict":
@@ -3287,11 +3308,11 @@ const evaluateToolPolicy = (
         reasonCodes: ["cfc_enforce_strict_requires_direct_command"],
         denial: makeObservationDenied("not-authorized", {
           detail:
-            `${descriptor.toolId} requires direct-command authorization in enforce-strict`,
+            `${toolId} requires direct-command authorization in enforce-strict`,
         }),
       };
   }
-};
+}
 
 export class CfHarnessPromptLoop {
   readonly engine: CfHarnessEngine;
@@ -3308,6 +3329,7 @@ export class CfHarnessPromptLoop {
    * than a piece: what was found, or what was bought.
    */
   #browsed = false;
+  readonly #rowTools?: RowModelTools;
   readonly #allowedToolIds: ReadonlySet<BuiltinToolId>;
   readonly #nativeModelToolIds: readonly HarnessNativeModelToolId[];
   readonly #parentToolAllowanceMode: HarnessParentToolAllowance;
@@ -3416,13 +3438,15 @@ export class CfHarnessPromptLoop {
     this.#maxModelTurns = options.maxModelTurns ?? DEFAULT_MAX_MODEL_TURNS;
     this.#finalizeOnTurnLimit = options.finalizeOnTurnLimit ?? false;
     this.#stopOnStructuredResult = options.stopOnStructuredResult ?? false;
-    this.#parentToolAllowanceMode = options.allowedToolIds === undefined
-      ? "all-builtins"
-      : "restricted";
+    this.#rowTools = options.rowTools;
+    this.#parentToolAllowanceMode =
+      !this.#rowTools && options.allowedToolIds === undefined
+        ? "all-builtins"
+        : "restricted";
     // The gated tools join the tool surface exactly when the run can back
     // them; see the backing-specific tool-id sets above.
     const availability = this.#toolBackingAvailability();
-    const requestedToolIds = options.allowedToolIds ??
+    const requestedToolIds = this.#rowTools ? [] : options.allowedToolIds ??
       parentToolIdsForBacking(availability);
     const withheld = withheldToolIds(availability);
     // A subagent-only tool never reaches a parent, however it was asked for.
@@ -3455,7 +3479,7 @@ export class CfHarnessPromptLoop {
     const browsingRun = this.engine.browsing !== undefined;
     this.#readOnly = options.readOnly === true;
     this.#allowedSubagentProfiles = new Set(
-      browsingRun ? [] : options.allowedSubagentProfiles ??
+      browsingRun || this.#rowTools ? [] : options.allowedSubagentProfiles ??
         (options.allowedToolIds === undefined
           ? [DEFAULT_SUBAGENT_PROFILE]
           : []),
@@ -3469,7 +3493,9 @@ export class CfHarnessPromptLoop {
           (toolId !== "finish_task" && toolId !== "weaver_action"))
       ),
     );
-    this.#nativeModelToolIds = options.nativeModelToolIds ?? [];
+    this.#nativeModelToolIds = this.#rowTools
+      ? []
+      : options.nativeModelToolIds ?? [];
     this.#browserAccess = options.browserAccess;
     this.#cacheAffinityKey = options.cacheAffinityKey;
     this.#promptCacheMode = options.promptCacheMode;
@@ -3573,6 +3599,7 @@ export class CfHarnessPromptLoop {
         runManifestPath: runState.runManifestPath,
         promptSlotBinding,
         promptSlotBindingSource,
+        row: this.#rowTools?.binding,
         parentToolAllowance: this.#parentToolAllowance(),
         allowedToolIds: this.#allowedToolIdsForSnapshot(),
         allowSkillScripts: this.engine.config.allowSkillScripts === true,
@@ -4131,6 +4158,7 @@ export class CfHarnessPromptLoop {
     ]);
     this.#restorePatternSearchRecords(transcript);
     const maxModelTurns = options.maxModelTurns ?? this.#maxModelTurns;
+    this.#rowTools?.beginTurn();
     const toolActivity: HarnessToolActivity[] = [];
     const modelAttempts: HarnessModelAttempt[] = [];
     const modelResponses: HarnessModelResponse[] = [];
@@ -4262,6 +4290,16 @@ export class CfHarnessPromptLoop {
       promptSlotBinding,
       promptSlotBindingSource,
     );
+    if (this.#rowTools) {
+      // The catalog itself can disclose the existence of restricted exports.
+      await this.engine.recordCfcModelContextObservations([{
+        toolCallId: "describe",
+        toolId: "describe",
+        outputId: this.engine.nextToolOutputId("describe"),
+        channels: ["output"],
+        label: this.#rowTools.label,
+      }]);
+    }
     const browsing = this.engine.browsing;
     if (browsing?.role === "main") {
       await this.#observePrompt(browsing.sessions.promptConfidentiality);
@@ -4456,17 +4494,23 @@ export class CfHarnessPromptLoop {
           response = await this.modelClient.complete({
             model,
             transcript,
-            tools: finalizing ? [] : [
-              ...BUILTIN_TOOLS,
-              ...(browsing !== undefined ? BROWSING_TOOLS : []),
-            ].filter((tool) => this.#allowedToolIds.has(tool.descriptor.toolId))
-              .map((tool) =>
-                builtinToolDescriptorForRuntime(
-                  tool,
-                  sandboxDescription,
-                  toolRun,
-                )
-              ),
+            tools: finalizing
+              ? []
+              : this.#rowTools
+              ? [...this.#rowTools.catalog.values()]
+              : [
+                ...BUILTIN_TOOLS,
+                ...(browsing !== undefined ? BROWSING_TOOLS : []),
+              ].filter((tool) =>
+                this.#allowedToolIds.has(tool.descriptor.toolId)
+              )
+                .map((tool) =>
+                  builtinToolDescriptorForRuntime(
+                    tool,
+                    sandboxDescription,
+                    toolRun,
+                  )
+                ),
             nativeModelToolIds: finalizing ? [] : this.#nativeModelToolIds,
             runId: this.engine.getRunState().runId,
             ...(this.#cacheAffinityKey !== undefined
@@ -4662,13 +4706,14 @@ export class CfHarnessPromptLoop {
             options.onTranscriptEvent,
             undefined,
             toolCalls.length,
+            index,
           );
           invocations.push(invocation);
           const settled = invocation.then(() => {}, (error) => {
             turnFailure ??= { error };
             turn.abort(error);
           });
-          const holdsNothing = delegationHoldsNothingAfterIt(
+          const holdsNothing = !this.#rowTools && delegationHoldsNothingAfterIt(
             toolCall,
             this.engine.browsing !== undefined,
           );
@@ -4718,10 +4763,10 @@ export class CfHarnessPromptLoop {
             );
           }
         };
-        // A run that browses in sessions records labels before the text they
-        // label, so that no recorded transcript of one holds text its run state
-        // does not label.
-        const labelsFirst = this.engine.browsing !== undefined;
+        // Persist labels before the corresponding text in a browser or row
+        // session so the run state always covers the recorded transcript.
+        const labelsFirst = this.#rowTools !== undefined ||
+          this.engine.browsing !== undefined;
         if (labelsFirst) await recordLabels();
         for (const invokedToolCall of invokedToolCalls) {
           const toolMessage = invokedToolCall.toolMessage;
@@ -4745,7 +4790,7 @@ export class CfHarnessPromptLoop {
           // result's `outputId` and the source artifact under it exist only
           // once the call has run. One assistant message may carry several
           // calls, and each result collapses what it supersedes.
-          if (toolMessage.toolName === "run_pattern") {
+          if (!this.#rowTools && toolMessage.toolName === "run_pattern") {
             collapseSupersededRunPatternDiagnostics(transcript);
             collapseSupersededRunPatternSources(
               transcript,
@@ -5206,6 +5251,144 @@ export class CfHarnessPromptLoop {
     };
   }
 
+  /** Applies the run's effect policy before dispatching to the authenticated export. */
+  async #invokeRowToolCall(
+    row: RowModelTools,
+    descriptor: HarnessModelToolDescriptor,
+    toolCall: HarnessToolCall,
+    ordinal: number,
+    sequence: number,
+    recordActivity: (activity: HarnessToolActivity) => void,
+    promptSlotBinding?: PromptSlotBinding,
+    signal?: AbortSignal,
+  ): Promise<InvokedToolCallMessages> {
+    const name = descriptor.toolId;
+    const { runId, updatedAt: startedAt, cfcEnforcementMode } = this.engine
+      .getRunState();
+    const args = parseToolArguments(toolCall);
+    if ("invalid" in args) {
+      return await this.#rejectInvalidToolCall({
+        toolCall,
+        invalid: args.invalid,
+        sequence,
+        startedAt,
+        promptSlotBinding,
+        recordActivity,
+      });
+    }
+    const effectClass = descriptor.effectClass;
+    const decision = evaluateEffectPolicy(
+      cfcEnforcementMode,
+      name,
+      effectClass,
+      hasDirectCommandBinding(promptSlotBinding),
+    );
+    const detail = decision.allowed
+      ? decision.warningDetail
+      : decision.denial.detail;
+    const policyDecision = !decision.allowed
+      ? "denied"
+      : detail
+      ? "warned"
+      : "allowed";
+    const binding = {
+      toolCallId: toolCall.id,
+      toolId: name,
+      effectClass,
+      cfcEnforcementMode,
+      ...(promptSlotBinding ? { promptSlot: promptSlotBinding } : {}),
+    };
+    const indexes: number[] = [];
+    if (!decision.allowed || detail) {
+      indexes.push(this.engine.getRunState().policyEvents.length);
+      await this.engine.recordPolicyEvent({
+        ...binding,
+        severity: decision.allowed ? "warning" : "denied",
+        mode: cfcEnforcementMode,
+        detail: detail ?? "Row call denied",
+        ...(!decision.allowed ? { observationDenied: decision.denial } : {}),
+      });
+    }
+    await this.engine.recordPolicyDecision({
+      ...binding,
+      toolActivitySequence: sequence,
+      decision: policyDecision,
+      reasonCodes: decision.reasonCodes,
+      detail,
+      ...optionalPolicyEventIndexes(indexes),
+    });
+    const record = (
+      executionStatus: HarnessToolActivity["executionStatus"],
+      resultRef?: ToolResultRef,
+    ) =>
+      recordActivity({
+        ...binding,
+        type: "cf-harness.tool-activity",
+        sequence,
+        runId,
+        startedAt,
+        endedAt: this.engine.getRunState().updatedAt,
+        policyDecision,
+        executionStatus,
+        resultRef,
+        ...optionalPolicyEventIndexes(indexes),
+      });
+    const message = {
+      role: "tool",
+      toolCallId: toolCall.id,
+      toolName: name,
+    } as const;
+    if (!decision.allowed) {
+      record("not-run");
+      return {
+        toolMessage: { ...message, content: JSON.stringify(decision.denial) },
+      };
+    }
+    try {
+      signal?.throwIfAborted();
+      const { output, label } = await row.invoke(
+        descriptor,
+        args.input,
+        toolCall.id,
+        ordinal,
+      );
+      const resultRef = await this.engine.recordRowToolOutput(name, output);
+      record("completed", resultRef);
+      return {
+        toolMessage: {
+          ...message,
+          content: JSON.stringify(output),
+          resultRef,
+        },
+        cfcModelContextObservations: [{
+          toolId: name,
+          toolCallId: toolCall.id,
+          outputId: resultRef.outputId,
+          channels: ["output"],
+          label,
+        }],
+      };
+    } catch (error) {
+      record(signal?.aborted ? "canceled" : "failed");
+      if (!(error instanceof RowArgumentError)) throw error;
+      const invalid = createHarnessInvalidToolCall({
+        reason: "invalid-argument",
+        field: "arguments",
+        expected:
+          "arguments matching the offered row schema and current handles",
+      });
+      this.engine.appendFailureRecord(createHarnessFailureRecord({
+        kind: "invalid_tool_call",
+        source: "tool_call",
+        detail: invalid.detail,
+        at: this.engine.getRunState().updatedAt,
+        toolId: name,
+        toolCallId: toolCall.id,
+      }));
+      return { toolMessage: { ...message, content: JSON.stringify(invalid) } };
+    }
+  }
+
   async #invokeToolCall(
     toolCall: HarnessToolCall,
     model: string,
@@ -5218,6 +5401,7 @@ export class CfHarnessPromptLoop {
     onTranscriptEvent?: (event: HarnessTranscriptEvent) => void | Promise<void>,
     origin?: HarnessToolInvocationOrigin,
     toolCallCount = 1,
+    ordinal = 0,
   ): Promise<InvokedToolCallMessages> {
     // The name the model wrote stays out of the complaint: it is model text,
     // and a tool name carries injected instruction as readily as any other
@@ -5228,7 +5412,9 @@ export class CfHarnessPromptLoop {
         toolCall,
         invalid: {
           reason: "unknown-tool",
-          expected: `one of ${this.#allowedToolIdsForSnapshot().join(", ")}`,
+          expected: this.#rowTools
+            ? "an offered row tool"
+            : `one of ${this.#allowedToolIdsForSnapshot().join(", ")}`,
         },
         sequence,
         startedAt: this.engine.getRunState().updatedAt,
@@ -5240,6 +5426,25 @@ export class CfHarnessPromptLoop {
     // a tool id. What it returns carries the canonical id, so the rest of the
     // call works from `toolId` rather than from the string the model wrote.
     const { name } = toolCall.function;
+    if (this.#rowTools) {
+      const row = this.#rowTools;
+      const descriptor = row.catalog.get(name);
+      if (
+        !descriptor || (this.#readOnly && descriptor.effectClass !== "read")
+      ) {
+        return await rejectUnknownTool();
+      }
+      return await this.#invokeRowToolCall(
+        row,
+        descriptor,
+        toolCall,
+        ordinal,
+        sequence,
+        recordActivity,
+        promptSlotBinding,
+        signal,
+      );
+    }
     const tool = getBuiltinTool(name) ??
       (this.engine.browsing === undefined ? undefined : getBrowsingTool(name));
     if (tool === undefined) {

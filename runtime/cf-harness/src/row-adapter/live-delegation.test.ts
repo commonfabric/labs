@@ -368,7 +368,7 @@ export const Page = pattern((s: PatternState<{}>) => ({[UI]: <p>Hello</p>}));`;
     });
   });
 
-  it("boots the shipped harness with a signed delegation and reads from the selected space", async () => {
+  it("runs the operation driver with a signed delegation and reads from the selected space", async () => {
     const issuer = new SigningKey();
     await withDirectory(issuer, async (url, server, directory) => {
       const seed = crypto.getRandomValues(new Uint8Array(32));
@@ -403,9 +403,7 @@ export const Page = pattern((s: PatternState<{}>) => ({[UI]: <p>Hello</p>}));`;
             "run",
             "--frozen",
             "-A",
-            fromFileUrl(new URL("../main.ts", import.meta.url)),
-            "--backend",
-            "row",
+            fromFileUrl(new URL("./operation-driver.ts", import.meta.url)),
             dir + "/run.json",
           ],
         }).output();
