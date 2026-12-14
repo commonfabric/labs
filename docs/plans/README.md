@@ -376,7 +376,8 @@ a record: archive it to `docs/history/plans/` following the procedure in
   whatever a principal signs names its signer by the key's `did:key`, the
   signature is the ML-DSA-65 signature alone, and every other mention of the
   principal stays its `did:peer:3`. It gives the rule, what each carrier of a
-  signature costs in both forms, where the tree stands, and the steps.
+  signature costs in both forms, where the tree stands, and the steps, and has
+  a deployment run without the memory router until the router does the same.
 
 ## Concepts not planned for deployment
 

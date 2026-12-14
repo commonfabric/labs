@@ -177,6 +177,28 @@ the carrier it touches in the same change.
    is removed. `signAsPrincipal`'s concatenation goes with it once the bound
    form no longer builds on it.
 
+## The memory router
+
+The memory router ([routed Mode A](../specs/memory-v2/routed-mode-a.md))
+replaces the authentication of each `session.open` with authentication of the
+connection. A client authenticates to the router with a signed `mra1` statement
+in `connection.auth`. The router verifies the statement and vouches for the
+client to each toolshed with an issuance and a receipt it signs, and the
+client's sessions then open without a signature of their own. The router is a
+Rust program in another repository, `commonfabric/infra/memory-router`, and it
+reads, verifies and signs Ed25519 alone.
+
+A principal that signs with an ML-DSA-65 key cannot authenticate through a
+router that does not verify its statement. Until the router verifies and signs
+with ML-DSA-65 keys in the form this plan gives, a deployment whose principals
+sign with them runs with the router off: it leaves `MEMORY_PUBLIC_URL` unset, so
+its clients open Memory at the toolshed, which verifies each `session.open` or
+`connection.auth` itself.
+
+With the router off no routed record is signed with an ML-DSA-65 key. Step 5 and
+the open question about a routed record's principal are therefore settled with
+the router's own change, and do not have to land before step 2 of the rollout.
+
 ## Open
 
 - **A bound Ed25519 principal.** It signs as its Ed25519 `did:key` with an
