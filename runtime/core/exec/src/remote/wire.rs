@@ -452,6 +452,7 @@ impl Wire for IngestKind {
 impl Wire for Atom {
     fn write(&self, w: &mut Writer) -> Outcome<()> {
         match self {
+            Self::ModulePolicy(_) | Self::SpaceReader { .. } | Self::CustodySeal => Err(Refusal),
             Self::User(x) => {
                 w.put(&[0])?;
                 x.write(w)
@@ -496,6 +497,7 @@ impl Wire for Atom {
 impl Wire for IntegrityAtom {
     fn write(&self, w: &mut Writer) -> Outcome<()> {
         match self {
+            Self::TransformedBy(_) => Err(Refusal),
             Self::PolicyCertified {
                 policy_id,
                 enforcer,

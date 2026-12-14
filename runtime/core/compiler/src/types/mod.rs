@@ -21,7 +21,7 @@ use {
 mod annotations;
 mod bodies;
 mod calls;
-mod exchange;
+pub(crate) mod exchange;
 mod expressions;
 mod jsx;
 type Result<T> = std::result::Result<T, Diagnostic>;

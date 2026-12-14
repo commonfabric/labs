@@ -45,6 +45,11 @@ impl Machine<'_, '_, '_> {
     }
 
     pub(super) fn use_read_label(&mut self, label: &TimedLabel) -> Step<()> {
+        if let Some(inputs) = &mut self.handler_inputs
+            && inputs.last() != Some(label)
+        {
+            inputs.push(label.clone());
+        }
         self.operand(label)?;
         self.branch_on()?;
         if !self
@@ -930,6 +935,19 @@ impl Machine<'_, '_, '_> {
         Ok(policy.integrity.is_some())
     }
 
+    /// Only the installed entry handler can witness its own field writes.
+    fn stamp_field(&mut self, site: &InstructionSite, value: &mut Datum) -> Step<()> {
+        if let Some(inputs) = &self.handler_inputs
+            && self
+                .handler
+                .is_some_and(|h| self.plan.handlers[&h].function == site.function)
+            && let Some(operation) = self.verified_operation(site.function)?
+        {
+            value.label = self.labels.stamp(&value.label, inputs, &operation)?;
+        }
+        Ok(())
+    }
+
     /// Checks the whole batch under the dependencies of atomic admission.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn commit(&mut self) -> Step<()> {
@@ -999,6 +1017,7 @@ impl Machine<'_, '_, '_> {
             }
             if let Change::Set(key, field, value) = &mut entry.change {
                 Self::join_into(self.labels, overwrite.as_ref(), &mut value.label)?;
+                self.stamp_field(&entry.site, value)?;
                 self.attest(key, *field, value, false, Some(&entry.site))?;
                 let has_integrity_floor =
                     self.admit(&entry.destination, &value.label, &entry.site)?;
@@ -1027,6 +1046,7 @@ impl Machine<'_, '_, '_> {
                 Self::join_into(self.labels, admission.as_ref(), &mut row.existence)?;
                 for (field, value) in row.fields.iter_mut() {
                     Self::join_into(self.labels, self.branch.as_ref(), &mut value.label)?;
+                    self.stamp_field(&entry.site, value)?;
                     self.attest(key, *field, value, true, None)?;
                     self.charge(1)?;
                     self.admit(

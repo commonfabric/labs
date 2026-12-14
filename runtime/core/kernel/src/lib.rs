@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 pub mod clearance;
 pub mod decisions;
 pub mod dictionary;
+mod exchange;
+pub use exchange::*;
 mod factored;
 pub mod flows;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -57,6 +59,9 @@ pub enum Atom {
     DisplayableToUser(String),
     Expires(u64),
     Ttl(u64),
+    ModulePolicy(Box<PolicyRef>),
+    SpaceReader { space: [u8; 32], principal: String },
+    CustodySeal,
     Runtime { environment: RuntimeEnvironment },
 }
 
@@ -127,6 +132,7 @@ pub type Confidentiality = Vec<Clause>;
     serde(rename_all = "snake_case", deny_unknown_fields)
 )]
 pub enum IntegrityAtom {
+    TransformedBy(TransformedBy),
     PolicyCertified {
         policy_id: String,
         #[cfg_attr(

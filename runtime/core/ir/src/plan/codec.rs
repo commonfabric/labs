@@ -1280,3 +1280,24 @@ fn grouped_operands_stop_at_the_variant_boundary() {
     assert_eq!(reader.position(), 1);
     assert_eq!(reader.budget.depth, MAX_DEPTH - 1);
 }
+
+/// Commits the export to its exact lowered body, function slot and module.
+pub fn transformation_binding(
+    plan: &ExecutablePlan,
+    id: super::FunctionId,
+    module: &[u8; 32],
+    symbol: &Text,
+) -> Result<[u8; 32]> {
+    let mut writer = Writer {
+        bytes: b"CRTF\x01".to_vec(),
+        budget: Budget::default(),
+    };
+    module.write(&mut writer)?;
+    symbol.write(&mut writer)?;
+    id.write(&mut writer)?;
+    plan.functions
+        .get(id.0 as usize)
+        .ok_or(CodecError::InvalidInteger)?
+        .write(&mut writer)?;
+    Ok(digest(&writer.bytes).0)
+}

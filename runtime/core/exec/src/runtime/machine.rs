@@ -191,6 +191,7 @@ struct Machine<'p, 'e, 'k> {
     overlay: super::Overlay,
     represented_rows: super::RowTable<String>,
     handler: Option<HandlerId>,
+    handler_inputs: Option<Vec<TimedLabel>>,
     ingress: u64,
     ordinals: PlanTable<SiteId, u64>,
     occurrence_ordinal: u64,
@@ -279,6 +280,7 @@ pub(crate) fn execute(
         operands: None,
         overlay: Default::default(),
         handler,
+        handler_inputs: None,
         represented_rows: Default::default(),
         ingress,
         ordinals: PlanTable::new(),
@@ -302,6 +304,9 @@ pub(crate) fn execute(
             return vm.with_branch(Datum::new(Value::Undefined, vm.labels.public()));
         }
         if let Some(id) = handler {
+            if vm.environment.plan.endorsed_operation(function).is_some() {
+                vm.handler_inputs = Some(vm.witness_inputs(args.iter().cloned())?);
+            }
             vm.check_event(id, args.first())?;
         }
         let mut inputs = crate::map_vec(args, Slot::immutable);
@@ -309,7 +314,12 @@ pub(crate) fn execute(
             let arg = &mut inputs[index];
             *arg = Slot::scan(rows, arg.datum.label.clone());
         }
-        let value = vm.evaluate(function, inputs, evaluator.depth)?;
+        let value =
+            if handler.is_none() && vm.environment.plan.endorsed_operation(function).is_some() {
+                vm.nested_call(function, inputs, evaluator.depth, None)?
+            } else {
+                vm.evaluate(function, inputs, evaluator.depth)?
+            };
         let snapshot = vm.freeze(value, 0)?;
         vm.commit()?;
         vm.with_branch(snapshot)
@@ -637,6 +647,33 @@ impl<'p> Machine<'p, '_, '_> {
         }
     }
 
+    fn verified_operation(
+        &self,
+        function: FunctionId,
+    ) -> Step<Option<commonfabric_core_kernel::Operation>> {
+        let Some(op) = self.environment.plan.endorsed_operation(function) else {
+            return Ok(None);
+        };
+        let operation =
+            std::str::from_utf8(op.symbol.index_key()).map_err(|_| Failure::invalid_plan())?;
+        Ok(Some(commonfabric_core_kernel::Operation::Verified {
+            code_hash: op.module,
+            operation: operation.into(),
+        }))
+    }
+
+    /// Collects each consumed location before the ordinary join drops value-bound evidence.
+    fn witness_inputs(&mut self, values: impl IntoIterator<Item = Datum>) -> Step<Vec<TimedLabel>> {
+        let mut inputs = vec![];
+        let mut pending: Vec<_> = values.into_iter().collect();
+        while let Some(value) = pending.pop() {
+            self.charge(1)?;
+            inputs.push(value.label.clone());
+            pending.extend(value.children().cloned());
+        }
+        Ok(inputs)
+    }
+
     /// Carries an exact result and work bound out of an executed call.
     /// The machine still computes all operand, control and fuel labels.
     fn nested_call(
@@ -646,10 +683,26 @@ impl<'p> Machine<'p, '_, '_> {
         calls: usize,
         dependencies: Option<TimedLabel>,
     ) -> Step<Datum> {
+        let transform = if let Some(identity) = self.verified_operation(function)?
+            && self.plan.functions[function.0 as usize].effects == EffectSummary::default()
+            && args
+                .iter()
+                .all(|slot| slot.mutable.is_none() && !slot.datum.has_aliases())
+        {
+            let inputs = self.witness_inputs(args.iter().map(|slot| slot.datum.clone()))?;
+            Some((identity, inputs))
+        } else {
+            None
+        };
         let mut result = self.evaluate(function, args, calls)?;
         if let Some(label) = dependencies {
             self.operand(&label)?;
             result.label = self.operation_label()?;
+        }
+        if let Some((identity, inputs)) = transform {
+            result.label = self.labels.transformed(&result.label, &inputs, &identity)?;
+            // The computation cannot authorize caller control flow or its work observation.
+            Self::join_into(self.labels, self.branch.as_ref(), &mut result.label)?;
         }
         if let Some(bound) = self.environment.result_bound(function, self.labels)
             && result.label == bound
@@ -887,6 +940,12 @@ impl<'p> Machine<'p, '_, '_> {
             _ => RunFault::ReadRefused,
         })?;
         self.use_read_label(&output.existence)?;
+        if self.handler_inputs.is_some() {
+            let rows = self.witness_inputs(output.rows.iter().map(|row| row.record.clone()))?;
+            if let Some(inputs) = &mut self.handler_inputs {
+                inputs.extend(rows);
+            }
+        }
         let label = self.operation_label()?;
         let mut records = Vec::with_capacity(output.rows.len());
         for row in output.rows {

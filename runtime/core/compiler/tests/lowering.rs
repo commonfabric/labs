@@ -3730,6 +3730,8 @@ fn exchange_refuses_ambiguous_ownership_unbound_variables_and_forged_witnesses()
             .unwrap()
             .into(),
         READER_RULES.replace("user(v(\"who\"))", "user(v(\"other\"))"),
+        // A self-referential postcondition cannot enter the closed rule grammar.
+        READER_RULES.replace(r#"cfcPattern.user(v("who"))"#, "THIS_POLICY"),
         READER_RULES.replace("THIS_POLICY.subject", "\"space\""),
         READER_RULES.replace("appliesTo: THIS_POLICY", "appliesTo: {thisPolicy:true}"),
         READER_RULES.replace("appliesTo:", "guard: {}, appliesTo:"),
@@ -3838,4 +3840,31 @@ fn exchange_keeps_both_reader_and_transformation_rules_in_declared_order() {
     );
     assert_ne!(policy.policy_digest, other.policy_digest);
     assert_eq!(other.manifest["template"]["exchangeRules"][0], rules[1]);
+}
+
+#[test]
+fn exchange_implementation_identity_is_the_defining_export_even_with_matching_bodies() {
+    let src = format!(
+        r#"{WITNESSED_RULES}
+        import {{pattern, type PatternState}} from "@commonfabric/pattern-language";
+        export function relay(x:string):string {{return x;}}
+        type State = {{ secret: Secret }};
+        export default pattern((s:PatternState<State>) => ({{
+            result: tally(commit(submit(s.secret))), other: relay(s.secret)
+        }}));"#
+    );
+    let (_, plan) = accepted(&request(&src));
+    let (digest, policy) = plan.interface.module_policies.first_key_value().unwrap();
+    assert_eq!(Some(*digest), policy.digest());
+    let mut names = plan
+        .interface
+        .transformations
+        .values()
+        .map(|op| {
+            assert_eq!(op.module, policy.module);
+            std::str::from_utf8(op.symbol.index_key()).unwrap()
+        })
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    assert_eq!(names, ["commit", "submit", "tally"]);
 }

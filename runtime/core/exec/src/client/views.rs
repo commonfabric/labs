@@ -250,9 +250,20 @@ fn pack_output(
 ) -> Result<Output, Refusal> {
     let plan = evaluator.plan();
     let types = columns(plan, id)?;
+    // Direct delivery must apply the declared export floor even when
+    // the query reads only public arguments or returns a constant.
+    let view = plan.views.get(&id).ok_or(Refusal::InvalidInput)?;
+    let existence = if let LabelExpr::Declared { .. } = &view.label {
+        let floor = evaluator.view_label(&view.label, view.query, &[], labels)?;
+        labels
+            .join_ids(&output.existence, &floor)
+            .map_err(|_| Refusal::Refused)?
+    } else {
+        output.existence.clone()
+    };
     for clearance in [evaluator.session.clearance(), display] {
         if !labels
-            .can_access_id(clearance, &output.existence)
+            .can_access_id(clearance, &existence)
             .map_err(|_| Refusal::Refused)?
         {
             return Err(crate::cfc::Cause::Clearance.refused());
@@ -335,7 +346,7 @@ fn pack_output(
         .collect::<Result<_, Refusal>>()?;
     let packed = Output {
         support: Default::default(),
-        existence: portable(labels, &output.existence)?,
+        existence: portable(labels, &existence)?,
         rows,
         members: Default::default(),
     };

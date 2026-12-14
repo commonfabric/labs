@@ -81,7 +81,38 @@ impl Record<'_> {
     }
 }
 
+fn invalid_atom(atom: &StoredAtom) -> Option<&'static str> {
+    match atom {
+        StoredAtom::Confidentiality(Atom::SpaceReader { .. }) => {
+            return Some("access evidence in a stored label");
+        }
+        StoredAtom::Confidentiality(Atom::ModulePolicy(reference))
+            if reference.symbol.is_empty()
+                || reference.module == [0; 32]
+                || reference.digest == [0; 32] =>
+        {
+            return Some("invalid module policy reference");
+        }
+        StoredAtom::Integrity(IntegrityAtom::TransformedBy(witness))
+            if witness.operations().is_empty()
+                || witness.operations().len()
+                    > commonfabric_core_kernel::INPUT_WITNESS_MAX_DEPTH + 1
+                || witness.operations().iter().any(|op| {
+                    matches!(op,commonfabric_core_kernel::Operation::Verified{code_hash,operation}
+                    if operation.is_empty() || *code_hash == [0;32])
+                }) =>
+        {
+            return Some("invalid transformation witness");
+        }
+        _ => {}
+    }
+    None
+}
+
 pub(super) fn encode_atom(atom: &StoredAtom) -> Result<Vec<u8>> {
+    if let Some(reason) = invalid_atom(atom) {
+        return Err(Error::Write(reason));
+    }
     match atom {
         StoredAtom::Confidentiality(atom) => encode_tagged(0, atom),
         StoredAtom::Integrity(atom) => encode_tagged(1, atom),
@@ -97,6 +128,9 @@ pub(super) fn decode_atom(record: Record<'_>) -> Result<StoredAtom> {
     };
     if matches!(atom, StoredAtom::Confidentiality(Atom::Expires(time)) if time != 0) {
         return Err(record.error(2, "absolute deadline in a class atom"));
+    }
+    if let Some(reason) = invalid_atom(&atom) {
+        return Err(record.error(2, reason));
     }
     record.check_canonical(&encode_atom(&atom)?, "noncanonical atom encoding")?;
     Ok(atom)
@@ -475,4 +509,59 @@ fn after_payload_marker(marker: Marker, mut body: &[u8]) -> Option<&[u8]> {
         Ext8 | Ext16 | Ext32 | FixExt1 | FixExt2 | FixExt4 | FixExt8 | FixExt16
     );
     body.get(size.checked_add(usize::from(extension))?..)
+}
+
+#[cfg(test)]
+mod exchange_tests {
+    use super::*;
+    use commonfabric_core_kernel::{
+        Operation, PolicyRef, decisions::exchange::derive_transformed_label,
+    };
+
+    #[test]
+    fn module_references_and_ordered_witnesses_round_trip_but_access_facts_stay_ephemeral() {
+        let policy = Atom::ModulePolicy(Box::new(PolicyRef {
+            module: [1; 32],
+            symbol: "rules".into(),
+            digest: [2; 32],
+            space: [3; 32],
+        }));
+        let mut input = Label {
+            confidentiality: vec![vec![policy.clone()]],
+            ..Default::default()
+        };
+        for name in ["submit", "commit", "tally"] {
+            input = derive_transformed_label(
+                &[input],
+                &Operation::Verified {
+                    code_hash: [1; 32],
+                    operation: name.into(),
+                },
+            );
+        }
+        for atom in input
+            .integrity
+            .into_iter()
+            .map(StoredAtom::Integrity)
+            .chain([StoredAtom::Confidentiality(policy)])
+        {
+            let bytes = encode_atom(&atom).unwrap();
+            assert_eq!(
+                decode_atom(Record {
+                    table: "atoms",
+                    id: 1,
+                    bytes: &bytes
+                })
+                .unwrap(),
+                atom
+            );
+        }
+        assert!(
+            encode_atom(&StoredAtom::Confidentiality(Atom::SpaceReader {
+                space: [3; 32],
+                principal: "ada".into()
+            }))
+            .is_err()
+        );
+    }
 }

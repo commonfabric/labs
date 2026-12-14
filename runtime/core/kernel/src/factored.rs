@@ -218,6 +218,59 @@ impl FactoredLabel {
                 .all(|unit| unit.allows(principal))
     }
 
+    pub(crate) fn has_module_policy(&self) -> bool {
+        self.confidentiality()
+            .iter()
+            .flatten()
+            .any(|atom| matches!(atom, Atom::ModulePolicy(_)))
+    }
+
+    pub(crate) fn exchange(
+        &self,
+        records: &[crate::ModulePolicy],
+        facts: &[Atom],
+    ) -> Option<Cow<'_, Self>> {
+        if !self.has_module_policy() {
+            return Some(Cow::Borrowed(self));
+        }
+        let label = crate::decisions::exchange::evaluate_exchange_rules(
+            &self.plain,
+            facts,
+            records,
+            crate::DEFAULT_EXCHANGE_FUEL,
+        )
+        .ok()?;
+        Some(Cow::Owned(Self::canonicalize(
+            label,
+            self.exchange_units.clone(),
+        )))
+    }
+
+    pub(crate) fn transformed(&self, inputs: &[&Self], operation: &crate::Operation) -> Self {
+        let labels = inputs
+            .iter()
+            .map(|input| {
+                let mut label = input.plain.clone();
+                if !input.exchange_units.is_empty() && label.confidentiality.is_empty() {
+                    // A factored restriction still counts as a confidential input.
+                    label.confidentiality.push(vec![]);
+                }
+                label
+            })
+            .collect::<Vec<_>>();
+        let mut plain = self.plain.clone();
+        let mut units = self.exchange_units.clone();
+        for input in inputs {
+            plain
+                .confidentiality
+                .extend(input.plain.confidentiality.iter().cloned());
+            units.extend(input.exchange_units.iter().cloned());
+        }
+        plain.integrity =
+            crate::decisions::exchange::derive_transformed_label(&labels, operation).integrity;
+        Self::canonicalize(plain, units)
+    }
+
     /// Tests whether the two confidentiality expressions flow in both directions.
     pub fn confidentiality_equivalent(&self, other: &Self) -> bool {
         self == other || (self.fits(other) && other.fits(self))
@@ -306,7 +359,11 @@ fn normalize_confidentiality(mut clauses: Confidentiality) -> Confidentiality {
     while index < clauses.len() {
         let current = &clauses[index];
         if clauses.iter().any(|clause| {
+            // Removing a module alternative can expose the larger clause's residual constraint.
             clause.len() < current.len()
+                && !clause
+                    .iter()
+                    .any(|atom| matches!(atom, Atom::ModulePolicy(_)))
                 && clause
                     .iter()
                     .all(|atom| current.binary_search(atom).is_ok())

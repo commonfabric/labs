@@ -20,6 +20,7 @@ pub mod atom_kind {
     pub const OWNER_PRINCIPAL: u32 = 8;
     pub const UI_ACTION: u32 = 9;
     pub const ADD_INTEGRITY: u32 = 10;
+    pub const MODULE_POLICY: u32 = 11;
     pub const POLICY_CERTIFIED: u32 = 0x8000_0000;
 }
 

@@ -2,7 +2,7 @@
 //! Authoring tokens are lexical bindings. Lookalike data has no authority.
 
 use super::*;
-use commonfabric_core_ir::bundle::{SourceManifest, content_hash};
+use commonfabric_core_ir::bundle::SourceManifest;
 use serde_json::{Value, json};
 
 const TRANSFORMED: &str = "https://commonfabric.org/cfc/atom/TransformedBy";
@@ -370,7 +370,9 @@ impl<'a> Checker<'a, '_> {
             let manifest = json!({"formatVersion":1,"moduleIdentity":identity,"symbol":name,
                 "template":{"templateVersion":1,"exchangeRules":selected,
                     "dependencies":{"authorityOnly":[],"dataBearing":[]},"integrityRequirements":{}}});
-            let policy_digest = digest(&manifest);
+            let policy_digest = portable(&manifest)
+                .and_then(|m| m.digest())
+                .ok_or_else(|| self.policy_error(arg.span(), "invalid exchange manifest"))?;
             self.analysis
                 .get_mut(&self.file)
                 .unwrap()
@@ -391,50 +393,57 @@ impl<'a> Checker<'a, '_> {
     }
 }
 
-/// The fid1 projection of the closed manifest grammar (04-label-representation.md §4.3.6).
-/// Only dense arrays, Unicode strings, booleans, version numbers and records occur here.
-fn digest(manifest: &Value) -> [u8; 32] {
-    fn text(out: &mut Vec<u8>, s: &str) {
-        if s.len() <= 64 {
-            out.extend([0x24, s.len() as u8]);
-            out.extend(s.as_bytes());
+/// Projects the checked declaration onto the closed wire grammar.
+pub(crate) fn portable(manifest: &Value) -> Option<commonfabric_core_ir::plan::ModulePolicy> {
+    use commonfabric_core_ir::plan::{ExchangeGuard, ExchangeRule, ModulePolicy, WitnessStep};
+    let hash = manifest["moduleIdentity"]
+        .as_str()?
+        .strip_prefix("sha256:")?;
+    if hash.len() != 64 || !hash.is_ascii() {
+        return None;
+    }
+    let mut module = [0; 32];
+    for (index, byte) in module.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hash[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    let mut rules = Vec::new();
+    for rule in manifest["template"]["exchangeRules"].as_array()? {
+        let mut atom = &rule["preCondition"]["integrity"][0];
+        let guard = if let Some(variable) = atom["principal"]["var"].as_str() {
+            ExchangeGuard::Reader {
+                variable: variable.into(),
+            }
         } else {
-            out.push(0xf0);
-            out.extend(content_hash(s.as_bytes()));
-        }
+            let mut chain = vec![];
+            loop {
+                let identity = &atom["identity"];
+                chain.push(match identity["kind"].as_str()? {
+                    "verified" => WitnessStep::Export {
+                        symbol: identity["symbol"].as_str()?.into(),
+                    },
+                    "builtin" if identity["builtinId"] == SEAL => WitnessStep::CustodySeal,
+                    _ => return None,
+                });
+                let Some(next) = atom.get("inputWitness") else {
+                    break;
+                };
+                atom = next;
+            }
+            ExchangeGuard::Transformation {
+                chain,
+                to_seal: !rule["postCondition"]["confidentiality"]
+                    .as_array()?
+                    .is_empty(),
+            }
+        };
+        rules.push(ExchangeRule {
+            name: rule["name"].as_str()?.into(),
+            guard,
+        });
     }
-    fn feed(out: &mut Vec<u8>, v: &Value) {
-        match v {
-            Value::Object(map) => {
-                out.push(0x11);
-                // The workspace may enable serde_json's insertion-order feature.
-                let entries: Map<_, _> = map.iter().collect();
-                for (key, value) in entries {
-                    text(out, key);
-                    feed(out, value);
-                }
-                out.push(0);
-            }
-            Value::Array(items) => {
-                out.push(0x10);
-                for value in items {
-                    feed(out, value);
-                }
-                out.push(0);
-            }
-            Value::String(s) => text(out, s),
-            Value::Bool(b) => out.extend([0x22, *b as u8]),
-            Value::Number(n) => {
-                out.push(0x23);
-                out.extend(n.as_f64().unwrap().to_be_bytes());
-            }
-            Value::Null => unreachable!("manifest grammar"),
-        }
-    }
-    let mut bytes = Vec::new();
-    feed(
-        &mut bytes,
-        &json!({"domain":"cfc/policy-manifest/v1","manifest":manifest}),
-    );
-    content_hash(&bytes)
+    Some(ModulePolicy {
+        module,
+        symbol: manifest["symbol"].as_str()?.into(),
+        rules,
+    })
 }

@@ -165,6 +165,9 @@ impl Binary for Atom {
     }
     fn write(&self, out: &mut Writer) -> Result<()> {
         match self {
+            Self::ModulePolicy(_) | Self::CustodySeal | Self::SpaceReader { .. } => {
+                Err(Error::Encoding)
+            }
             Self::User(s) => {
                 out.byte(0)?;
                 s.write(out)
@@ -216,6 +219,7 @@ impl Binary for IntegrityAtom {
     }
     fn write(&self, out: &mut Writer) -> Result<()> {
         match self {
+            Self::TransformedBy(_) => Err(Error::Encoding),
             Self::PolicyCertified {
                 policy_id,
                 enforcer,

@@ -1,5 +1,7 @@
 //! Pure decisions corresponding to the pinned CFC spec functions.
 
+pub mod exchange;
+
 use super::{Atom, Clause, Confidentiality, IntegrityAtom, Label, Principal};
 
 /// Joins confidentiality by concatenating the two conjunctions.
@@ -21,7 +23,8 @@ pub fn join_integrity(a: &[IntegrityAtom], b: &[IntegrityAtom]) -> Vec<Integrity
                 // Value-bound claims under §15.
                 IntegrityAtom::RepresentsPrincipal { .. }
                 | IntegrityAtom::AuthoredBy { .. }
-                | IntegrityAtom::ExternalIngest(_) => false,
+                | IntegrityAtom::ExternalIngest(_)
+                | IntegrityAtom::TransformedBy(_) => false,
                 // Environment provenance under §15.
                 IntegrityAtom::RuntimeImage { .. } => false,
             };
@@ -52,7 +55,7 @@ pub fn can_access(principal: &Principal<'_>, label: &Label) -> bool {
     label.confidentiality.iter().all(|clause| {
         clause.iter().any(|atom| match atom {
             Atom::Expires(timestamp) => principal.now <= *timestamp,
-            Atom::Ttl(_) => false,
+            Atom::Ttl(_) | Atom::ModulePolicy(_) | Atom::SpaceReader { .. } => false,
             _ => principal.facts.contains(atom),
         })
     })

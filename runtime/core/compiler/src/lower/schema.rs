@@ -581,7 +581,10 @@ impl Lower<'_, '_> {
                     t => std::slice::from_ref(t),
                 }
                 .iter()
-                .map(|item| atom(item, &self.policy_inputs).ok_or_else(fail))
+                .map(|item| match item {
+                    Ty::Policy(key) => self.module_policy(key).ok_or_else(fail),
+                    _ => atom(item, &self.policy_inputs).ok_or_else(fail),
+                })
                 .collect::<Result<_>>()?,
             });
         }
@@ -1433,6 +1436,71 @@ impl Lower<'_, '_> {
                     source: RelationSource::Stored,
                 },
             );
+        }
+        Ok(())
+    }
+}
+
+impl Lower<'_, '_> {
+    fn module_policy(&mut self, key: &Key) -> Option<PolicyAtom> {
+        let symbol = self.graph.sources[key.0.as_str()]
+            .value_exports
+            .get(&key.1)?
+            .first()?;
+        let record = self.graph.analysis[&key.0].exchange.policies.get(symbol)?;
+        let policy = crate::types::exchange::portable(&record.manifest)?;
+        let parameters = vec![
+            AtomParameter::Digest {
+                bytes: policy.module,
+            },
+            AtomParameter::Text {
+                value: policy.symbol.clone(),
+            },
+            AtomParameter::Digest {
+                bytes: record.policy_digest,
+            },
+        ];
+        self.plan
+            .interface
+            .module_policies
+            .insert(record.policy_digest, policy);
+        Some(PolicyAtom {
+            kind: atom_kind::MODULE_POLICY,
+            parameters,
+            guards: Default::default(),
+            evidence: Default::default(),
+        })
+    }
+
+    pub(super) fn bind_operations(&mut self) -> Result<()> {
+        for (&id, (file, name)) in &self.operations {
+            let Some(source) = self.graph.analysis.get(file) else {
+                continue;
+            };
+            for record in source.exchange.policies.values() {
+                let Some(policy) = self
+                    .plan
+                    .interface
+                    .module_policies
+                    .get(&record.policy_digest)
+                else {
+                    continue;
+                };
+                let symbol = Text::from(name.as_str());
+                if policy.mentions(&symbol) {
+                    let module = policy.module;
+                    let binding = transformation_binding(&self.plan, id, &module, &symbol)
+                        .map_err(|_| policy_error("invalid exchange operation"))?;
+                    self.plan.interface.transformations.insert(
+                        id,
+                        Transformation {
+                            module,
+                            symbol,
+                            binding,
+                        },
+                    );
+                }
+            }
         }
         Ok(())
     }

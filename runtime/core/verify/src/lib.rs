@@ -44,6 +44,7 @@ pub fn reader_parameters(atom: &commonfabric_core_ir::plan::PolicyAtom) -> bool 
         ) => true,
         (atom_kind::EXPIRES, [P::Time { ticks }]) => *ticks >= 0,
         (atom_kind::TTL, [P::Int { value }]) => *value >= 0,
+        (atom_kind::MODULE_POLICY, _) => atom.module_reference().is_some(),
         _ => false,
     }
 }

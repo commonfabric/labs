@@ -33,6 +33,8 @@ pub use image::{
 /// Authenticated evidence for a subscription, refreshed with its delivered rows.
 #[derive(Default, Clone, Eq, PartialEq)]
 pub struct BrowserPolicy {
+    /// Owning space authenticated by the host when resolving module policies.
+    pub policy_space: Option<[u8; 32]>,
     /// Checked views for each visible directory application or member slot.
     /// Some with no entries keeps parent addresses for later deltas.
     pub mounts: Option<Vec<views::Mount>>,
