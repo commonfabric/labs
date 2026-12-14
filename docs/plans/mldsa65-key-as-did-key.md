@@ -139,8 +139,12 @@ the carrier it touches in the same change.
    the access list with is the identifier.
 4. **HTTP requests.** The request names its signer by its `did:key`, and the
    route receives the identifier.
-5. **Routed records.** Each signed record's signature is the bare signature,
-   once "Open" settles how a record's verifier gets the key.
+5. **Routed records.** Each signed record names its signer by its `did:key` and
+   ends in the bare signature. The `text` field that names a signer grows from
+   256 bytes to hold a `did:key`, and a statement's payload limit of 1,024 bytes
+   grows by as much; a signed statement stays within the 8,192 bytes a signed
+   record may have. The receipt names the statement's principal by its
+   identifier, and `verifyRoutedProof` compares identifiers.
 6. **An owner's release by intent.** The request names its signer by its
    `did:key`, the record's `owner` is the identifier, and the comparison with
    the space's owner is of identifiers.
@@ -167,9 +171,10 @@ sign with them runs with the router off: it leaves `MEMORY_PUBLIC_URL` unset, so
 its clients open Memory at the toolshed, which verifies each `session.open` or
 `connection.auth` itself.
 
-With the router off no routed record is signed with an ML-DSA-65 key. Step 5 and
-the open question about a routed record's principal are therefore settled with
-the router's own change, and do not have to land before step 2 of the rollout.
+With the router off no routed record is signed with an ML-DSA-65 key. Step 5
+therefore lands with the router's own change, and does not have to land before
+step 2 of the rollout. A routed `connection.auth` keeps its frame: the statement
+travels as base64url in JSON.
 
 ## Open
 
@@ -178,12 +183,6 @@ the router's own change, and do not have to land before step 2 of the rollout.
   of the binding statement. Which field carries the ML-DSA-65 key's `did:key`,
   and which the binding statement's signature, is not decided. From step 2 of
   the rollout every Ed25519 principal signs in this form.
-- **A routed record's principal.** A `did:key` of 2,678 characters fits neither
-  a `text` field of 256 bytes nor a statement's 1,024-byte payload. Either the
-  limits grow or the key reaches the verifier another way. The receipt names the
-  statement's principal without signing as it, so the comparison between the two
-  is of identifiers. The statement keeps travelling as base64url in the JSON
-  frame of a routed `connection.auth`.
 - **A request's two copies of its DID.** Whether a request sends two copies of
   the `did:key`, or one header carries the identifier. With two, a request's
   headers grow by about 2,600 characters, which matters to a server that limits
