@@ -121,6 +121,9 @@ export class Identity<ID extends PrincipalDID = PrincipalDID>
    * its `ed25519Seed` when the signer holds material, and the `mldsa65Seed` of
    * the ML-DSA-65 key it binds, if any; an ML-DSA-65 principal passes its
    * `mldsa65Seed` alone. Use the static factories rather than this.
+   *
+   * @throws If a seed the principal needs is missing, or `mldsa65Seed` is not
+   *   32 bytes long.
    */
   constructor(
     { ed25519, ed25519Seed, mldsa65Seed, signsWithMldsa65 }: {
@@ -136,6 +139,12 @@ export class Identity<ID extends PrincipalDID = PrincipalDID>
     ) {
       throw new Error(
         "An identity signing with an ML-DSA-65 key needs its seed.",
+      );
+    }
+    if (mldsa65Seed !== undefined && mldsa65Seed.length !== SEED_LENGTH) {
+      throw new RangeError(
+        `An ML-DSA-65 seed is ${SEED_LENGTH} bytes; this one is ` +
+          `${mldsa65Seed.length}.`,
       );
     }
     if (
