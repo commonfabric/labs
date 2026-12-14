@@ -118,6 +118,10 @@ impl InstructionCheck<'_, '_, '_> {
                 arguments,
                 regex,
             } => {
+                if op.is_text_field() {
+                    require(regex.is_none(), OperandType)?;
+                    return self.text_field(*op, arguments);
+                }
                 profile::library_call(
                     s,
                     *op,

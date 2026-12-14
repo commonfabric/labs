@@ -183,6 +183,15 @@ impl<'a> Checker<'a, '_> {
                     props.insert(n.into(), Field::new(T::String.optional()));
                 }
             }
+            if tag == "cf-code-editor" {
+                props.insert("$value".into(), Field::new(T::Text.optional()));
+                let range = T::record([("from", T::Number), ("to", T::Number)]);
+                let highlight = T::record([("active", T::Bool), ("range", range)]);
+                props.insert(
+                    "highlights".into(),
+                    Field::new(T::Array(highlight.into(), Mode::Readonly).optional()),
+                );
+            }
             if tag == "textarea" {
                 props.insert("rows".into(), Field::new(T::Number.optional()));
             }

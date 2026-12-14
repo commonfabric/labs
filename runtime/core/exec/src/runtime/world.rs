@@ -157,6 +157,8 @@ impl EmbeddingBinding {
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
+    pub positions: PlanTable<super::collaborative::Address, super::collaborative::Address>,
+    pub text: PlanTable<super::collaborative::Address, super::collaborative::TextState>,
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub wishes: crate::wish::Sources,
     pub inputs: PlanTable<InputId, (RowKey, FieldId)>,
@@ -381,8 +383,9 @@ pub struct ReadFault {
 }
 
 /// A staged operation, its destination, and its instruction site.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Staged {
+    pub text: Option<super::collaborative::TextWrite>,
     pub change: Change,
     pub destination: Destination,
     pub site: InstructionSite,
@@ -391,6 +394,21 @@ pub struct Staged {
     /// [`Change::Set`], the value label carries the integrity checked against
     /// the write-side floor.
     pub label: TimedLabel,
+}
+
+// Keep ordinary writes comparable with the independent executor's traces.
+impl std::fmt::Debug for Staged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut out = f.debug_struct("Staged");
+        out.field("change", &self.change)
+            .field("destination", &self.destination)
+            .field("site", &self.site)
+            .field("label", &self.label);
+        if let Some(text) = &self.text {
+            out.field("text", text);
+        }
+        out.finish()
+    }
 }
 
 impl Staged {
@@ -488,6 +506,7 @@ pub fn apply_rows(world: &mut World, changes: &[Staged], partition: &[u8]) {
             }
             _ => {}
         }
+        world.apply_text(entry);
     }
     for (keys, label, moved) in sequences.into_values().flatten() {
         for (index, key) in keys.into_iter().enumerate() {

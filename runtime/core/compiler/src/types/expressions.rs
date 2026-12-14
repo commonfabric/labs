@@ -205,6 +205,8 @@ impl<'a> Checker<'a, '_> {
                     return Err(c.error(s, "narrow the receiver before reading this field"));
                 }
                 T::Tuple(_) if name == "length" => return Ok(T::Number),
+                T::Text if name=="version"=>return Ok(T::Number),
+                T::Text if c.table.members["Text"].contains_key(name)=>"Text",
                 T::Writable(_) => "Writable",
                 T::Pattern(..) => "PatternRef",
                 T::Array(_, Mode::Collection)
@@ -375,17 +377,23 @@ impl<'a> Checker<'a, '_> {
                     let field = if let Some(f) = fields.and_then(|fs| fs.get(&k)) {
                         let mut field = f.clone();
                         let actual = self.checked(&p.value, &f.ty)?;
-                        field.ty = if matches!(f.ty.present(), T::Union(_) | T::Literal(_)) {
-                            actual
-                        } else {
-                            actual.wide()
-                        };
+                        field.ty =
+                            if matches!(f.ty.present(), T::Union(_) | T::Literal(_) | T::Text) {
+                                actual
+                            } else {
+                                actual.wide()
+                            };
                         field
                     } else {
                         if fields.is_some() && k != "[UI]" {
                             return Err(self.error(p.span, &format!("unexpected field {k}")));
                         }
-                        Field::new(self.expr(&p.value, None)?.wide())
+                        let actual = self.expr(&p.value, None)?;
+                        Field::new(if actual == T::Text {
+                            actual
+                        } else {
+                            actual.wide()
+                        })
                     };
                     fs.insert(k, field);
                 }
@@ -603,7 +611,7 @@ impl<'a> Checker<'a, '_> {
                         .as_simple_assignment_target()
                         .ok_or_else(|| c.bad(s, "write a single assignment"))?,
                 )?;
-                let v = c.checked(&a.right, &t)?;
+                let v = c.checked(&a.right, if t == T::Text { &T::String } else { &t })?;
                 if !matches!(a.operator.as_str(), "=" | "??=" | "||=" | "&&=") {
                     c.binary(a.operator.as_str().trim_end_matches('='), t, v.clone(), s)?;
                 }
@@ -708,7 +716,7 @@ impl Ty {
     pub(super) fn owner(&self) -> &str {
         match self {
             T::Array(..) => "Array",
-            T::String | T::Literal(_) => "String",
+            T::Text | T::String | T::Literal(_) => "String",
             T::Number | T::Numeric(_) => "Number",
             T::Regex => "RegExp",
             T::Set(_) => "Set",

@@ -22,6 +22,7 @@ use super::{
 
 #[derive(Default)]
 pub(super) struct PreparedBatch {
+    pub(super) text: Vec<super::text::Operation>,
     pub(super) rows: BatchRows,
     pub(super) handler_row_writes: usize,
     pub(super) derived_row_writes: usize,
@@ -42,6 +43,17 @@ pub(super) enum PlaneApplication<'a> {
 }
 
 impl PreparedBatch {
+    pub(super) fn text_records(&self) -> Result<Vec<PlaneRecord>> {
+        self.text
+            .iter()
+            .map(|op| {
+                Ok(PlaneRecord::Text {
+                    record: op.encode()?,
+                })
+            })
+            .collect()
+    }
+
     /// Requires a transactional writer for authority changes that must apply.
     pub(super) fn plane_application<'a>(
         &self,
@@ -93,6 +105,10 @@ impl PreparedBatch {
             derived_row_writes: self.derived_row_writes,
             ..BatchReport::default()
         };
+        let text_records = self.text_records()?;
+        for op in &self.text {
+            writer.write_op(|db| super::text::write(db, batch, op))?;
+        }
         let mut prior_rows = Vec::with_capacity(self.rows.changes.len());
         for ((relation, id), RowChange { before, after }) in self.rows.changes {
             let prior = writer.get(relation, &id)?;
@@ -134,6 +150,7 @@ impl PreparedBatch {
             PlaneApplication::Replay(write, records) => write(writer, &records)?,
         }
 
+        self.plane_records.extend(text_records);
         let record = BatchRecord {
             header: Header {
                 batch: self.positions.batch,

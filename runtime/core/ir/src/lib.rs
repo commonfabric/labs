@@ -25,3 +25,5 @@ pub mod bundle;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pattern_test;
+
+pub mod collaborative;

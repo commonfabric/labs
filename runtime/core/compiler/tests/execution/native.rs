@@ -508,6 +508,17 @@ impl Survey {
         event: Value,
         label: TimedLabel,
     ) -> Result<(), RunFault> {
+        self.dispatch_writes(child, handler, event, label)
+            .map(|_| ())
+    }
+
+    fn dispatch_writes(
+        &mut self,
+        child: Option<PlanHash>,
+        handler: HandlerId,
+        event: Value,
+        label: TimedLabel,
+    ) -> Result<Vec<commonfabric_core_exec::runtime::Staged>, RunFault> {
         self.ingress += 1;
         let imports = self.library.iter().map(|(p, _)| p).collect::<Vec<_>>();
         let verified = match child {
@@ -551,7 +562,7 @@ impl Survey {
             Err(e) => panic!("{handler:?} refused before execution: {e:?}"),
         };
         apply_rows(&mut self.world, &changes, &[1]);
-        Ok(())
+        Ok(changes)
     }
 
     fn send(&mut self, name: &str, values: Vec<Value>) {
@@ -3055,3 +3066,269 @@ fn unbound_writable_uses_the_instances_own_scoped_default() {
 }
 
 mod pattern_test;
+
+#[test]
+fn shared_text_reads_versions_and_moves_a_selection_with_handler_edits() {
+    let source = r#"
+import {type Text,type TextRange,type FieldAnchors,anchorsOf,type Default, type PatternState, pattern, handler, UI} from "@commonfabric/pattern-language";
+interface State {body:Default<Text,"abc">;mark?:TextRange}
+const select=handler<{offset:number;version:number},State>((e,s)=>{
+  s.mark=s.body.range(e.offset,2,e.version);
+});
+const stamp=handler<void,State>((_,s)=>{
+  const held:FieldAnchors=anchorsOf(s.body);
+  s.body.applyChanges([{from:0,to:0,insert:"!"}]);
+});
+const reset=handler<void,State>((_,s)=>{s.body="";});
+const combined=handler<void,State>((_,s)=>{
+  const prior=s.body.version;
+  s.body.applyChanges([{from:0,to:0,insert:"xyz"}]);
+  s.mark=s.body.range(1,2,prior);
+});
+export const Note=pattern((s:PatternState<State>)=>({[UI]:<cf-code-editor $value={s.body}/>,version:s.body.version,body:s.body,select:select(s),stamp:stamp(s),reset:reset(s),combined:combined(s)}));
+"#;
+    let mut app = Survey::compile(CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    assert_eq!(app.output("version"), number(0.));
+    app.send("stamp", vec![]);
+    app.send("select", vec![number(1.), number(0.)]);
+    app.send("stamp", vec![]);
+    assert_eq!(app.output("body"), text("!!abc"));
+    assert_eq!(app.output("version"), number(2.));
+    let source = app.input("body");
+    assert_eq!(
+        app.world.text[&source]
+            .anchors
+            .keys()
+            .map(|k| k.0)
+            .collect::<Vec<_>>(),
+        [3, 4]
+    );
+    app.send("combined", vec![]);
+    assert_eq!(
+        app.world.text[&source]
+            .anchors
+            .keys()
+            .map(|k| k.0)
+            .collect::<Vec<_>>(),
+        [4, 5]
+    );
+    app.send("reset", vec![]);
+    assert_eq!(app.output("version"), number(4.));
+    assert!(app.world.text[&source].anchors.keys().all(|k| k.0 == 0));
+}
+
+#[test]
+fn handler_and_client_edits_share_one_batch_and_restore_the_range() {
+    use commonfabric_core_exec::runtime::collaborative::{Address, durable};
+    use commonfabric_core_ir::collaborative;
+    use commonfabric_core_store::{
+        binding::{Row as StoredRow, RowLabels, Store},
+        log::EventOutcome,
+        schema::{RelationKey, Value as Stored},
+        sequencer::{BatchLimits, EventOverlay, OverlayView, QueuedEvent, Sequencer, text::Field},
+    };
+    let source = r#"
+import {type Text,type TextRange,type Default,type PatternState,pattern,handler,UI} from "@commonfabric/pattern-language";
+interface State {body:Default<Text,"abc">;mark?:TextRange}
+const stamp=handler<void,State>((_,s)=>{
+  s.mark=s.body.range(1,2);
+  s.body.applyChanges([{from:0,to:0,insert:"!"}]);
+});
+export const Note=pattern((s:PatternState<State>)=>({[UI]:<cf-code-editor $value={s.body} highlights={s.mark ? [{range:s.mark,active:true}] : []}/>,version:s.body.version,stamp:stamp(s)}));
+"#;
+    let mut app = Survey::compile(CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let body = app.input("body");
+    let mark = app.input("mark");
+    let handler = HandlerId(app.lock.handlers.active["entry#stamp"]);
+    let public = app.labels.public();
+    let writes = app
+        .dispatch_writes(None, handler, app.record(vec![]), public.clone())
+        .unwrap();
+    let mut store = Store::open_in_memory().unwrap();
+    store.install_plan(&app.plan).unwrap();
+    let plan_hash = executable_hash(&app.plan).unwrap().0;
+    let resolve = |address: &Address| {
+        Ok(Field {
+            relation: RelationKey {
+                lineage: app.plan.header.lineage,
+                relation: address.0.relation,
+            },
+            row: *address.0.id.as_bytes(),
+            field: address.1.0,
+        })
+    };
+    let target = resolve(&body).unwrap();
+    let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+    let events = (1..=2)
+        .map(|ingress| QueuedEvent {
+            ingress,
+            principal: [ingress as u8; 32],
+            target: vec![1],
+            retry_key: None,
+            plan_hash,
+            arguments: vec![],
+            evidence: None,
+            admitted_at_ms: 0,
+            random_seed: [0; 32],
+        })
+        .collect();
+    let report = seq
+        .submit(
+            events,
+            &mut |event: &QueuedEvent, view: &mut OverlayView<'_>| {
+                let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                if event.ingress == 1 {
+                    let row = StoredRow {
+                        id: target.row,
+                        partition: 0,
+                        owner: [1; 32],
+                        issuer: None,
+                        labels: RowLabels {
+                            declared: 0,
+                            derived: 0,
+                            integrity: 0,
+                            existence: 0,
+                            link: 0,
+                        },
+                        expiry: None,
+                        version: -1,
+                        occurrence: None,
+                        fields: [
+                            (target.field, Stored::Text(b"abc".to_vec())),
+                            (
+                                mark.1.0,
+                                Stored::Record(
+                                    [(0, Stored::number(1.)), (1, Stored::number(2.))].into(),
+                                ),
+                            ),
+                        ]
+                        .into(),
+                        field_labels: Default::default(),
+                        reference_labels: Default::default(),
+                        visibility: [(commonfabric_core_store::schema::Index::Owner, 0)].into(),
+                    };
+                    overlay.upserts.push((target.relation, row));
+                    for write in &writes {
+                        durable::stage(view, &mut overlay, write, resolve, |_| Ok(0))?;
+                    }
+                } else {
+                    let change = collaborative::Change {
+                        from: 0,
+                        to: 0,
+                        insert: vec![63],
+                    };
+                    assert_eq!(
+                        view.edit_text(&mut overlay, target, Some(0), vec![change])?,
+                        Ok(2)
+                    );
+                }
+                Ok(overlay)
+            },
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(report.physical_row_writes, 1);
+    app.world.text.clear();
+    app.world.positions.clear();
+    store
+        .reader()
+        .unwrap()
+        .read(|snapshot| {
+            let stored = snapshot.get(target.relation, &target.row)?.unwrap();
+            assert_eq!(
+                stored.fields[&target.field],
+                Stored::Text(b"!?abc".to_vec())
+            );
+            app.world
+                .rows
+                .get_mut(&body.0)
+                .unwrap()
+                .fields
+                .insert(body.1, Datum::new(text("!?abc"), public.clone()));
+            durable::restore(
+                &mut app.world,
+                snapshot,
+                target,
+                &mut app.labels,
+                |field| {
+                    Ok((
+                        RowKey {
+                            relation: field.relation.relation,
+                            id: Id::from_bytes(field.row),
+                        },
+                        FieldId(field.field),
+                    ))
+                },
+                |_| Ok(public.clone()),
+            )
+        })
+        .unwrap();
+    assert_eq!(app.output("version"), number(2.));
+    assert_eq!(app.world.positions[&mark], body);
+    assert_eq!(
+        app.world.text[&body]
+            .anchors
+            .keys()
+            .map(|k| k.0)
+            .collect::<Vec<_>>(),
+        [3, 4]
+    );
+    let range = &app.world.rows[&mark.0].fields[&mark.1];
+    let record = match &*range.value {
+        Value::Some(inner) => &*inner.value,
+        other => other,
+    };
+    let Value::Record(fields) = record else {
+        panic!("missing restored range")
+    };
+    assert_eq!(*fields[&0].value, number(3.));
+    assert_eq!(*fields[&1].value, number(4.));
+    let input = *app
+        .plan
+        .interface
+        .text_editors
+        .values()
+        .next()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    let session = app.session();
+    assert!(
+        app.world
+            .may_receive_presence(&mut app.labels, session.clearance(), input)
+    );
+    let private = app
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("bob".into())]],
+            integrity: vec![],
+        })
+        .unwrap();
+    app.world
+        .rows
+        .get_mut(&body.0)
+        .unwrap()
+        .fields
+        .get_mut(&body.1)
+        .unwrap()
+        .label = private;
+    assert!(
+        !app.world
+            .may_receive_presence(&mut app.labels, session.clearance(), input)
+    );
+    assert!(app.invoke("stamp", app.record(vec![]), public).is_err());
+    assert_eq!(app.world.text[&body].version(), 2);
+}

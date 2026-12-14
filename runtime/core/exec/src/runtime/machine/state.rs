@@ -236,6 +236,19 @@ impl Machine<'_, '_, '_> {
             .get(&key.relation)
             .and_then(|relation| relation.fields.get(&field))
             .ok_or_else(Failure::invalid_plan)?;
+        // RULING-PENDING(LABEL-95) Moving a stored position can reveal
+        // a later edit whose label differs from the original selection.
+        if let Some((source, column)) = self.environment.world.positions.get(&(key.clone(), field))
+        {
+            let label = self
+                .row(source)
+                .and_then(|r| r.fields.get(column))
+                .ok_or_else(Failure::read_refused)?
+                .label
+                .clone();
+            self.use_read_label(&label)?;
+            value.label = Self::join(self.labels, &value.label, &label)?;
+        }
         self.use_read_label(&value.label)?;
         self.overlay
             .reads
@@ -650,6 +663,7 @@ impl Machine<'_, '_, '_> {
         }
         let label = self.operation_label()?;
         self.overlay.staged.push(Staged {
+            text: None,
             change,
             destination,
             label,
@@ -869,12 +883,23 @@ impl Machine<'_, '_, '_> {
         }
         value.label = self.operation_label()?;
         self.attest(key, field, &mut value, false)?;
+        let text = self.text_write(
+            (key.clone(), field),
+            &value,
+            field_info.storage == StorageClass::CollaborativeText,
+            row.fields.get(&field),
+        )?;
         row.fields.insert(field, value.clone());
         self.stage(
             frame,
             Destination::Field(key.relation, field),
             Change::Set(key.clone(), field, value),
         )?;
+        self.overlay
+            .staged
+            .last_mut()
+            .ok_or_else(Failure::invalid_plan)?
+            .text = text;
         self.overlay.rows.insert(key.clone(), Some(row));
         Ok(())
     }
@@ -946,6 +971,25 @@ impl Machine<'_, '_, '_> {
             Destination::Membership(relation),
             Change::Create(key.clone(), row.clone()),
         )?;
+        if !self.overlay.text_values.is_empty() {
+            let mut created = Vec::new();
+            for (field, value) in &row.fields {
+                if let Some(crate::runtime::collaborative::TextWrite::Position {
+                    source,
+                    version,
+                }) = self.text_write((key.clone(), *field), value, false, None)?
+                {
+                    created.push((*field, source, version));
+                }
+            }
+            if !created.is_empty() {
+                self.overlay
+                    .staged
+                    .last_mut()
+                    .ok_or_else(Failure::invalid_plan)?
+                    .text = Some(crate::runtime::collaborative::TextWrite::Created(created));
+            }
+        }
         self.overlay.rows.insert(key.clone(), Some(row));
         Ok(Value::Reference(Reference::Row(key)))
     }

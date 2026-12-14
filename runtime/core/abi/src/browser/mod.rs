@@ -19,6 +19,7 @@ use crate::{
     wire::{self, Reader, Writer},
 };
 
+mod collaborative;
 mod evidence;
 pub mod outcome;
 mod render;
@@ -46,6 +47,10 @@ impl Core {
     pub fn submit(&mut self, bytes: &[u8]) -> Vec<u8> {
         reply((|| {
             let mut read = Reader::new(bytes)?;
+            if bytes[wire::HEADER.len()..].starts_with(&u64::MAX.to_le_bytes()) {
+                read.u64()?;
+                return collaborative::map(read);
+            }
             let now_ms = time(&mut read)?;
             let gesture = Gesture {
                 instance: render::read_instance(&mut read, 0)?,

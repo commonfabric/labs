@@ -102,6 +102,16 @@ pub(crate) fn trim_one(
                 }
             }
         }
+        if removed
+            .plane_records
+            .iter()
+            .any(|op| matches!(op, super::PlaneRecord::Text { .. }))
+        {
+            db.execute(
+                "DELETE FROM text_ops WHERE batch = ?",
+                [sql_position(floor)?],
+            )?;
+        }
         db.execute(
             "DELETE FROM batch_log WHERE batch = ?",
             [sql_position(floor)?],

@@ -5,6 +5,7 @@
 mod change_index;
 mod commit;
 mod overlay;
+pub mod text;
 
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
@@ -122,6 +123,7 @@ pub struct RuleFiring {
 
 /// An event's uncommitted writes and effects. All are discarded on refusal.
 pub struct EventOverlay {
+    text: Vec<text::Operation>,
     pub upserts: Vec<(RelationKey, Row)>,
     pub deletes: Vec<(RelationKey, RowId)>,
     /// Asserts a client-observed pre-batch durable version or absence (`None`).
@@ -137,6 +139,7 @@ impl EventOverlay {
     /// Creates an empty overlay with a handler verdict.
     pub fn new(commit_decision: EventOutcome) -> Self {
         Self {
+            text: Vec::new(),
             upserts: Vec::new(),
             deletes: Vec::new(),
             version_guards: Vec::new(),
@@ -546,7 +549,17 @@ impl<'a> Sequencer<'a> {
                     "Replay handlers cannot submit new plane records",
                 ));
             }
-            prepared.plane_records.clone_from(&record.plane_records);
+            let (text, plane) = record
+                .plane_records
+                .iter()
+                .cloned()
+                .partition::<Vec<_>, _>(|r| matches!(r, PlaneRecord::Text { .. }));
+            if text != prepared.text_records()? {
+                return Err(Error::Format(
+                    "Replay text operations differ from the batch log",
+                ));
+            }
+            prepared.plane_records = plane;
         }
         if settlement.is_some() && prepared.events[0].0.outcome.applied() {
             prepared.positions.space_position = next_version(&self.state.durable, 0)? as u64;
@@ -688,6 +701,7 @@ impl<'a> Sequencer<'a> {
         crate::log::sql_position(pending.positions.batch)?;
         for mut event in events {
             let mut view = OverlayView {
+                text: &pending.text,
                 predecessors: &pending.events,
                 base: BatchView {
                     snapshot,
@@ -727,6 +741,19 @@ impl<'a> Sequencer<'a> {
                 }
                 pending.outbox.extend(overlay.outbox);
                 pending.rule_firings.extend(overlay.rule_firings);
+                if overlay
+                    .plane_records
+                    .iter()
+                    .any(|op| matches!(op, PlaneRecord::Text { .. }))
+                {
+                    return Err(Error::Format(
+                        "Text operations require an admitted row write",
+                    ));
+                }
+                for mut op in overlay.text {
+                    op.attribute(event.principal);
+                    pending.text.push(op);
+                }
                 pending.plane_records.extend(overlay.plane_records);
             }
             let retry_key = event.retry_key.take();

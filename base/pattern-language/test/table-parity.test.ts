@@ -83,7 +83,8 @@ function declarations(ts: typeof TS) {
           own[name] = {
             signature: compact(n),
             writes: item.name === "Collection" ||
-              item.name === "Writable" && name === "set",
+              item.name === "Writable" && name === "set" ||
+              item.name === "Text" && name === "applyChanges",
           };
         } else if (
           ts.isTypeLiteralNode(n) || ts.isIntersectionTypeNode(n) ||
@@ -277,6 +278,7 @@ describe("T-LANG-20", () => {
       "Collection.push",
       "Collection.remove",
       "Row.assign",
+      "Text.applyChanges",
       "Writable.set",
     ]);
   });

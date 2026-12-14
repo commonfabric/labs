@@ -841,6 +841,16 @@ impl<'a> Lower<'a, '_> {
                 let v = self.expr(f, &m.object)?;
                 self.tuple_field(f, &v, index.value as u32)
             }
+            Expression::StaticMemberExpression(m)
+                if m.property.name == "version"
+                    && matches!(
+                        self.graph
+                            .checked(&f.file, m.object.get_inner_expression().span())?,
+                        Ty::Text
+                    ) =>
+            {
+                self.text_operation(f, &m.object, LibraryOpId::TEXT_VERSION, &[], s)
+            }
             Expression::StaticMemberExpression(m) if m.property.name == "length" => {
                 let v = self.expr(f, &m.object)?;
                 if matches!(self.plan.types[v.ty.0 as usize], TypeDef::Record { .. })
@@ -870,6 +880,26 @@ impl<'a> Lower<'a, '_> {
                 self.library_call(f, c)
             }
             Expression::CallExpression(c) => {
+                if matches!(self.graph.operation(&f.file,c)?,Ty::Author(n) if n=="anchorsOf") {
+                    let e = c
+                        .arguments
+                        .first()
+                        .and_then(|a| a.as_expression())
+                        .ok_or_else(|| f.fail("expected a text field"))?;
+                    return self.text_operation(f, e, LibraryOpId::TEXT_ANCHORS, &[], s);
+                }
+                if let Ty::Method(receiver, n) = self.graph.operation(&f.file, c)?
+                    && **receiver == Ty::Text
+                    && matches!(n.as_str(), "range" | "anchor")
+                    && let Some(m) = c.callee.as_member_expression()
+                {
+                    let op = if n == "range" {
+                        LibraryOpId::TEXT_RANGE
+                    } else {
+                        LibraryOpId::TEXT_ANCHOR
+                    };
+                    return self.text_operation(f, m.object(), op, &c.arguments, s);
+                }
                 if let Ty::Method(receiver, n) = self.graph.operation(&f.file, c)?
                     && matches!(receiver.as_ref(), Ty::Writable(_))
                     && n == "get"
@@ -881,7 +911,7 @@ impl<'a> Lower<'a, '_> {
                     return self.expr(f, m.object());
                 }
                 if let Ty::Method(receiver, method) = self.graph.operation(&f.file, c)?
-                    && matches!(&**receiver, Ty::String | Ty::Literal(_))
+                    && matches!(&**receiver, Ty::String | Ty::Text | Ty::Literal(_))
                     && let Some(m) = c.callee.as_member_expression()
                 {
                     let (op, ty) = match method.as_str() {
@@ -1328,6 +1358,63 @@ impl<'a> Lower<'a, '_> {
             TypeDef::Number => Ok(f.push(ty, Operation::NumberCompare { op, left, right }, trace)),
             _ => Err(f.fail("use a numeric or boolean comparison")),
         }
+    }
+
+    /// Retains the reference beside the normal string read. The read supplies
+    /// the same flow trace and reference effects as an ordinary field access.
+    fn text_operation(
+        &mut self,
+        f: &mut Frame,
+        object: &'a Expression<'a>,
+        op: LibraryOpId,
+        args: &'a [Argument<'a>],
+        span: Span,
+    ) -> Result<Value> {
+        let Some(Binding::Field(name)) = self.binding(f, object) else {
+            return Err(f.fail("expected a stored Text field"));
+        };
+        let slot = &self.state[&name];
+        let field = slot.field.ok_or_else(|| f.fail("expected a text field"))?;
+        if self.plan.relations[&slot.relation].fields[&field].storage
+            != StorageClass::CollaborativeText
+        {
+            return Err(f.fail("expected a stored Text field"));
+        }
+        let reference = f
+            .slots
+            .get(&name)
+            .ok_or_else(|| f.fail("missing text binding"))?
+            .id;
+        let mut trace = self.read(f, &name, span)?.trace;
+        let mut arguments = vec![reference];
+        for arg in args {
+            let e = arg
+                .as_expression()
+                .ok_or_else(|| f.fail("expected a positional argument"))?;
+            let value = if op == LibraryOpId::TEXT_APPLY {
+                let element = self.scalar(&Ty::text_change())?;
+                let ty = self.ty(TypeDef::Array { element });
+                self.expected(f, e, ty)?
+            } else {
+                self.expr(f, e)?
+            };
+            trace.extend(value.trace);
+            arguments.push(value.id);
+        }
+        let ty = if op == LibraryOpId::TEXT_APPLY {
+            self.ty(TypeDef::String)
+        } else {
+            self.scalar(&self.graph.checked(&f.file, span)?.clone())?
+        };
+        Ok(f.push(
+            ty,
+            Operation::Library {
+                op,
+                arguments,
+                regex: None,
+            },
+            trace,
+        ))
     }
 
     fn call(&mut self, f: &mut Frame, c: &'a CallExpression<'a>) -> Result<Option<Value>> {
@@ -1937,6 +2024,16 @@ impl<'a> Lower<'a, '_> {
                     .as_expression()
                     .ok_or_else(|| f.fail("write one argument"))?;
                 match self.graph.operation(&f.file, c)? {
+                    Ty::Method(_, method) if method == "applyChanges" => {
+                        let value = self.text_operation(
+                            f,
+                            m.object(),
+                            LibraryOpId::TEXT_APPLY,
+                            &c.arguments,
+                            c.span,
+                        )?;
+                        self.write(f, &name, c.span, value)
+                    }
                     Ty::Method(_, method) if method == "set" => {
                         self.write_value(f, &name, c.span, arg)
                     }

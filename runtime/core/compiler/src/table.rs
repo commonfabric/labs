@@ -172,6 +172,12 @@ pub fn language() -> Table {
         ("Vector", "interface", &[1][..]),
         ("Verb", "type", &[1][..]),
         ("Wish", "type", &[3][..]),
+        ("Anchor", "type", &[0][..]),
+        ("Text", "type", &[0][..]),
+        ("TextRange", "type", &[0][..]),
+        ("TextChange", "interface", &[0][..]),
+        ("FieldAnchors", "type", &[0][..]),
+        ("anchorsOf", "function", &[0][..]),
         ("Writable", "interface", &[1][..]),
         ("WriteAuthorizedBy", "type", &[2][..]),
         ("WritePolicyAnyOf", "type", &[2][..]),
@@ -219,6 +225,32 @@ pub fn language() -> Table {
         );
     }
     let mut members = Names::new();
+    members.insert(
+        "Text",
+        Names::from([
+            (
+                "anchor",
+                Member {
+                    signature: "anchor(offset: number, version?: number): Anchor;",
+                    writes: false,
+                },
+            ),
+            (
+                "range",
+                Member {
+                    signature: "range(from: number, to: number, version?: number): TextRange;",
+                    writes: false,
+                },
+            ),
+            (
+                "applyChanges",
+                Member {
+                    signature: "applyChanges(changes: readonly TextChange[]): void;",
+                    writes: true,
+                },
+            ),
+        ]),
+    );
     members.insert(
         "Collection",
         Names::from([

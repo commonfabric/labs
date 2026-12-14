@@ -12,7 +12,7 @@ pub(super) struct Row {
     key: Option<Key>,
 }
 
-fn attribute<'a>(field: &'a Field, name: &str) -> Option<&'a Ty> {
+pub(super) fn attribute<'a>(field: &'a Field, name: &str) -> Option<&'a Ty> {
     field.attributes.iter().find(|(n, _)| n == name)?.1.as_ref()
 }
 
@@ -802,7 +802,7 @@ impl Lower<'_, '_> {
             }
             Ty::Number | Ty::Numeric(_) => TypeDef::Number,
             Ty::Bool | Ty::Boolean(_) => TypeDef::Bool,
-            Ty::String | Ty::Literal(_) => TypeDef::String,
+            Ty::Text | Ty::String | Ty::Literal(_) => TypeDef::String,
             Ty::Int => TypeDef::Int,
             Ty::Principal => TypeDef::Principal,
             _ => {
@@ -864,6 +864,13 @@ impl Lower<'_, '_> {
                 let path = format!("{parent}.{name}");
                 let field = FieldId(self.lock.fields[&relation.0].active[name]);
                 let optional = matches!(f.ty, Ty::Optional(_));
+                let storage = if matches!(&f.ty, Ty::Text)
+                    || matches!(&f.ty,Ty::Writable(t) if **t==Ty::Text)
+                {
+                    StorageClass::CollaborativeText
+                } else {
+                    StorageClass::Column
+                };
                 let ty = self.scalar(match &f.ty {
                     Ty::Writable(t) | Ty::Optional(t) => t,
                     other => other,
@@ -918,7 +925,7 @@ impl Lower<'_, '_> {
                             requires_integrity: requirement,
                         },
                         nested_path: None,
-                        storage: StorageClass::Column,
+                        storage,
                         default,
                         floor,
                         write_ceiling,
@@ -1018,6 +1025,7 @@ impl Lower<'_, '_> {
                             let def = &source.fields[&id];
                             let local = &fields[&field];
                             if def.ty != local.ty
+                                || def.storage != local.storage
                                 || source.scope != row.scope
                                 || [local.floor, local.write_ceiling]
                                     .into_iter()
@@ -1078,6 +1086,15 @@ impl Lower<'_, '_> {
                                 writes: Set::new(),
                             },
                         ),
+                        _ if def.storage == StorageClass::CollaborativeText => (
+                            self.ty(TypeDef::Reference {
+                                kind: RefKind::FieldRef { row_type, field },
+                            }),
+                            InputKind::Reference {
+                                reads: [field].into(),
+                                writes: Set::new(),
+                            },
+                        ),
                         _ => (value_ty, InputKind::Value),
                     };
                     self.plan.inputs.insert(
@@ -1087,7 +1104,11 @@ impl Lower<'_, '_> {
                             scope: wish(&row.fields[name]).map(|_| row.scope),
                             ty,
                             kind,
-                            default: def.default,
+                            default: if def.storage == StorageClass::CollaborativeText {
+                                None
+                            } else {
+                                def.default
+                            },
                             requires_integrity: def.ty.requires_integrity,
                         },
                     );

@@ -11,6 +11,20 @@ use serde::{Deserialize, Serialize};
 
 use super::{Index, RelationKey, Value, key::Kind, semantic::FieldTypeShape};
 
+pub(crate) const TEXT_TABLES: &str = r"
+CREATE TABLE IF NOT EXISTS text_heads (field BLOB PRIMARY KEY, source BLOB NOT NULL,
+    version INTEGER NOT NULL) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS text_source ON text_heads(source);
+CREATE TABLE IF NOT EXISTS text_ops (field BLOB NOT NULL, version INTEGER NOT NULL,
+    batch INTEGER NOT NULL, op BLOB NOT NULL, PRIMARY KEY(field,version)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS text_retention ON text_ops(batch);
+CREATE TABLE IF NOT EXISTS text_anchors (holder BLOB PRIMARY KEY, owner BLOB NOT NULL,
+    target BLOB NOT NULL, source BLOB NOT NULL, offset INTEGER NOT NULL, anchor BLOB NOT NULL) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS text_positions ON text_anchors(target,offset);
+CREATE INDEX IF NOT EXISTS anchor_owner ON text_anchors(owner);
+CREATE INDEX IF NOT EXISTS anchor_source ON text_anchors(source);
+";
+
 pub(crate) const METADATA: &str = r"
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS partitions (part INTEGER PRIMARY KEY, principal BLOB NOT NULL,
@@ -102,6 +116,8 @@ pub(crate) struct Field {
     pub(crate) column: bool,
     pub(crate) reference: bool,
     pub(crate) path: Option<(u32, Vec<Member>)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) collaborative: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -156,7 +172,7 @@ impl Field {
     }
 
     pub(crate) fn same_type(&self, other: &Self) -> bool {
-        self.shape == other.shape
+        self.shape == other.shape && self.collaborative == other.collaborative
     }
 
     pub(crate) fn accepts(&self, value: &Value) -> bool {
@@ -306,7 +322,7 @@ impl Schema {
                     let shape = FieldTypeShape::derive(plan, &def.ty)?;
                     let kind = shape.ty.kind();
                     let column = columns.contains(&field)
-                        || def.storage == commonfabric_core_ir::plan::StorageClass::Column;
+                        || def.storage != commonfabric_core_ir::plan::StorageClass::Packed;
                     let reference = kind == Kind::Ref;
                     if reference && column {
                         indexes.insert(
@@ -340,6 +356,8 @@ impl Schema {
                     fields.insert(
                         field.0,
                         Field {
+                            collaborative: def.storage
+                                == commonfabric_core_ir::plan::StorageClass::CollaborativeText,
                             shape,
                             kind,
                             column,

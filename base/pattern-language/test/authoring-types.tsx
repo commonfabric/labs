@@ -2,6 +2,8 @@
 
 import {
   type AdmitsSender,
+  type Anchor,
+  anchorsOf,
   type AnyOf,
   type AuthoredByCurrentUser,
   type Available,
@@ -14,6 +16,7 @@ import {
   type CurrentPrincipal,
   type Default,
   embed,
+  type FieldAnchors,
   handler,
   hasError,
   hasIntegrity,
@@ -38,6 +41,8 @@ import {
   type RequiresIntegrity,
   searchText,
   type Statement,
+  type Text,
+  type TextRange,
   UI,
   type Vector,
   type Verb,
@@ -695,3 +700,36 @@ export const presentation = (
 
 // @ts-expect-error Style declarations are flat.
 export const nestedStyle = <div style={{ color: { value: "red" } }} />;
+
+type SharedNote = {
+  body: Default<Text, "">;
+  cursor?: Anchor;
+  selection?: TextRange;
+};
+
+/** Selections keep the version observed by the editor. */
+export const selectText = handler<
+  { start: number; end: number; version: number },
+  SharedNote
+>((event, note) => {
+  const offsets: FieldAnchors = anchorsOf(note.body);
+  note.cursor = note.body.anchor(offsets.get("start") ?? 0);
+  note.selection = note.body.range(event.start, event.end, event.version);
+  note.body.applyChanges([{
+    from: 0,
+    to: note.body.length,
+    insert: note.body.trim(),
+  }]);
+  // @ts-expect-error A computed string has no field identity.
+  anchorsOf(note.body.trim());
+  // @ts-expect-error The index belongs to the runtime.
+  offsets.set("start", 0);
+});
+
+/** A shared editor takes the stored field and a list of positioned highlights. */
+export const sharedEditor = (body: Text, range: TextRange) => (
+  <cf-code-editor $value={body} highlights={[{ range, active: true }]} />
+);
+
+// @ts-expect-error An ordinary string has no version.
+export const unboundEditor = <cf-code-editor $value="plain" />;

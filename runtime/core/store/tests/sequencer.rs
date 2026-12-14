@@ -2188,3 +2188,213 @@ fn membership_survives_rewind_restore_and_plan_upgrade() {
     store.park().unwrap();
     check(&Store::open(&path).unwrap());
 }
+
+#[test]
+fn t_store_25_text_history_and_positions_share_the_commit_and_replay() {
+    use commonfabric_core_ir::collaborative::{Change, Error as Invalid};
+    use commonfabric_core_store::{
+        log::trim_batch_log,
+        sequencer::text::{self, Anchor, Field},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text");
+    let field = Field {
+        relation: RELATION,
+        row: id(1),
+        field: 4,
+    };
+    let holder = Field {
+        row: id(2),
+        ..field
+    };
+    let mut schema = plan();
+    schema
+        .relations
+        .get_mut(&RELATION.relation)
+        .unwrap()
+        .fields
+        .get_mut(&FieldId(4))
+        .unwrap()
+        .storage = StorageClass::CollaborativeText;
+    let installed = |path: &Path| {
+        let mut store = Store::open(path).unwrap();
+        store.install_plan(&schema).unwrap();
+        store
+    };
+    let hash = executable_hash(&schema).unwrap().0;
+    let input = |n| QueuedEvent {
+        plan_hash: hash,
+        ..event(n)
+    };
+    let insert = || {
+        vec![Change {
+            from: 0,
+            to: 0,
+            insert: vec![65],
+        }]
+    };
+    let mut run = |event: &QueuedEvent, view: &mut OverlayView<'_>| {
+        let mut overlay = accepted();
+        match event.ingress {
+            1 => {
+                let mut note = row(1, 0, 1);
+                note.fields.insert(4, Value::Text(b"abc".to_vec()));
+                note.field_labels.insert(4, 8);
+                overlay.upserts.push((RELATION, note));
+                overlay.upserts.push((RELATION, row(2, 0, 2)));
+            }
+            3 => {
+                let anchor = Anchor {
+                    holder,
+                    slot: 0,
+                    offset: 1,
+                    right: false,
+                    writer_label: 11,
+                    field_label: 0,
+                };
+                let mapped = view
+                    .anchor_text(&mut overlay, field, Some(0), anchor)?
+                    .unwrap();
+                assert_eq!(mapped.offset, 2);
+            }
+            _ => {
+                view.edit_text(&mut overlay, field, Some(0), insert())?
+                    .unwrap();
+            }
+        }
+        Ok(overlay)
+    };
+    {
+        let mut store = installed(&path);
+        let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+        seq.submit(vec![input(1)], &mut run, Default::default())
+            .unwrap();
+        let report = seq
+            .submit((2..=52).map(input).collect(), &mut run, Default::default())
+            .unwrap();
+        assert_eq!(report.physical_row_writes, 1);
+        assert_eq!(report.handler_row_writes, 50);
+        let report = seq
+            .submit(
+                vec![input(53)],
+                &mut run,
+                BatchOptions {
+                    check: Some(
+                        &mut |_: &QueuedEvent, _: &OverlayView<'_>, _: &EventOverlay| {
+                            Err(RefusalReason::class(ReasonClass::Policy))
+                        },
+                    ),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(report.refused, 1);
+        let failed = seq.submit(
+            vec![input(54)],
+            &mut run,
+            BatchOptions {
+                write_plane: Some(Box::new(|_, _| {
+                    Err(Error::Format("abort after row writes"))
+                })),
+                ..Default::default()
+            },
+        );
+        assert!(failed.is_err());
+    }
+    let mut store = Store::open(&path).unwrap();
+    let check = |store: &Store| {
+        store
+            .reader()
+            .unwrap()
+            .read(|snapshot| {
+                assert_eq!(text::version(snapshot, field)?, 50);
+                let log = text::since(snapshot, field, 0)?.unwrap();
+                assert_eq!(log.len(), 50);
+                assert!(
+                    log.iter()
+                        .all(|e| e.label == 8 && e.principal == SPACE_PRINCIPAL)
+                );
+                let anchors = text::anchors(snapshot, field)?;
+                assert_eq!(anchors.len(), 1);
+                assert_eq!(
+                    (
+                        anchors[0].offset,
+                        anchors[0].field_label,
+                        anchors[0].writer_label
+                    ),
+                    (51, 8, 11)
+                );
+                let current = snapshot.get(RELATION, &id(1))?.unwrap();
+                assert_eq!(
+                    current.fields[&4],
+                    Value::Text(format!("{}abc", "A".repeat(50)).into_bytes())
+                );
+                Ok(())
+            })
+            .unwrap()
+    };
+    check(&store);
+    let mut other = installed(&dir.path().join("replay"));
+    let mut replay = Sequencer::open(&mut other, BatchLimits::default()).unwrap();
+    store
+        .reader()
+        .unwrap()
+        .read(|snapshot| {
+            for batch in 1..=3 {
+                replay.replay_batch(
+                    snapshot,
+                    0,
+                    batch,
+                    &mut |_, e, v| run(e, v),
+                    Default::default(),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    check(&other);
+    for _ in 0..3 {
+        trim_batch_log(&mut store, 3).unwrap();
+    }
+    let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+    seq.submit(
+        vec![input(55)],
+        &mut |_: &QueuedEvent, view: &mut OverlayView<'_>| {
+            let mut overlay = accepted();
+            assert_eq!(
+                view.edit_text(&mut overlay, field, Some(49), insert())?,
+                Err(Invalid::Stale)
+            );
+            assert_eq!(
+                view.edit_text(&mut overlay, field, Some(51), insert())?,
+                Err(Invalid::Future)
+            );
+            assert_eq!(
+                view.edit_text(&mut overlay, field, Some(50), insert())?,
+                Ok(51)
+            );
+            Ok(overlay)
+        },
+        Default::default(),
+    )
+    .unwrap();
+    seq.submit(
+        vec![input(56)],
+        &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+            let mut overlay = accepted();
+            overlay.deletes.push((RELATION, holder.row));
+            Ok(overlay)
+        },
+        Default::default(),
+    )
+    .unwrap();
+    store
+        .reader()
+        .unwrap()
+        .read(|snapshot| {
+            assert!(text::anchors(snapshot, field)?.is_empty());
+            assert_eq!(text::since(snapshot, field, 50)?.unwrap().len(), 1);
+            Ok(())
+        })
+        .unwrap();
+}

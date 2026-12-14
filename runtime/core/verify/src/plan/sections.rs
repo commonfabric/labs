@@ -53,8 +53,74 @@ impl Schema<'_> {
         Ok(editors)
     }
 
+    fn text_binding(&self, input: InputId) -> Check<bool> {
+        let (row, field, writable) = match *self.reference(self.input(input)?.ty)? {
+            RefKind::FieldRef { row_type, field } => (row_type, field, false),
+            RefKind::Writable { row_type, field } => (row_type, field, true),
+            _ => return Err(InvalidBinding),
+        };
+        let relations = self.relations_for(row);
+        require(!relations.is_empty(), InvalidBinding)?;
+        for id in relations {
+            require(
+                self.relation(*id)?
+                    .fields
+                    .get(&field)
+                    .is_some_and(|f| f.storage == StorageClass::CollaborativeText),
+                InvalidBinding,
+            )?;
+        }
+        Ok(writable)
+    }
+
     fn exports(&self) -> Check {
         let interface = &self.plan.interface;
+        for (&view, &input) in &interface.text_exports {
+            self.text_binding(input)?;
+            let output = interface.outputs.get(&view).ok_or(InvalidBinding)?;
+            require(
+                output.fields.len() == 1
+                    && output
+                        .fields
+                        .values()
+                        .all(|f| matches!(self.ty(f.ty.ty), Ok(TypeDef::String))),
+                InvalidBinding,
+            )?;
+        }
+        for (&view, editors) in &interface.text_editors {
+            let template = self
+                .view(view)?
+                .template
+                .and_then(|id| self.plan.templates.get(&id))
+                .ok_or(InvalidTemplate)?;
+            require(!editors.is_empty(), InvalidTemplate)?;
+            for (&hole, &input) in editors {
+                let h = template.holes.get(&hole).ok_or(InvalidTemplate)?;
+                require(
+                    self.text_binding(input)?
+                        && self.ty(h.ty)? == &TypeDef::String
+                        && matches!(&h.sink,SinkClass::ComponentProperty{property} if property.index_key()==b"value"),
+                    InvalidTemplate,
+                )?;
+            }
+        }
+        for (&id, fields) in &interface.text_contracts {
+            let contract = self.interface(id)?;
+            require(!fields.is_empty(), InvalidBinding)?;
+            for (&field, &writable) in fields {
+                let expected = contract.outputs.get(&field).ok_or(InvalidBinding)?;
+                require(self.ty(expected.ty.ty)? == &TypeDef::String, InvalidBinding)?;
+                if interface.provides.contains_key(&id) {
+                    let (&view, _) = interface
+                        .outputs
+                        .iter()
+                        .find(|(_, out)| out.name.accepts(&expected.name))
+                        .ok_or(InvalidBinding)?;
+                    let input = *interface.text_exports.get(&view).ok_or(InvalidBinding)?;
+                    require(self.text_binding(input)? || !writable, InvalidBinding)?;
+                }
+            }
+        }
         for (&id, output) in &interface.outputs {
             let view = self.view(id)?;
             require(view.row_type == output.row_type, ViewType)?;

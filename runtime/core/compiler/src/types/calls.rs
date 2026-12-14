@@ -379,6 +379,10 @@ impl<'a> Checker<'a, '_> {
                 self.expr(x, None)?;
                 T::Bool
             }
+            ("anchorsOf", [], [x]) => {
+                self.checked(x, &T::Text)?;
+                T::Map(T::String.into(), T::Number.into())
+            }
             ("toVector", [], [x]) => {
                 self.checked(x, &T::Array(T::Number.into(), Mode::Readonly))?;
                 T::Vector(T::Literal("numbers".into()).into())
@@ -481,6 +485,7 @@ impl<'a> Checker<'a, '_> {
             T::Array(_, Mode::Collection) if self.table.members["Collection"].contains_key(n) => {
                 "Collection"
             }
+            T::Text if self.table.members["Text"].contains_key(n) => "Text",
             T::Writable(_) => "Writable",
             T::Pattern(..) => "PatternRef",
             _ => obj.owner(),
@@ -490,6 +495,20 @@ impl<'a> Checker<'a, '_> {
             self.facts.writes.insert((self.file.clone(), s.start));
         }
         let result = match (obj, n, args) {
+            (T::Text, "applyChanges", [changes]) => {
+                self.checked(changes, &T::Array(T::text_change().into(), Mode::Readonly))?;
+                T::Void
+            }
+            (T::Text, "anchor", [_] | [_, _]) | (T::Text, "range", [_, _] | [_, _, _]) => {
+                for x in args {
+                    self.checked(x, &T::Number)?;
+                }
+                if n == "anchor" {
+                    T::record([("offset", T::Number)])
+                } else {
+                    T::record([("from", T::Number), ("to", T::Number)])
+                }
+            }
             (T::Writable(t), "get", []) => (**t).clone(),
             (T::Writable(t), "set", [x]) => {
                 self.checked(x, t)?;
