@@ -372,8 +372,9 @@ impl<'a> Checker<'a, '_> {
 
 fn attribute_type(text: &str) -> Option<Ty> {
     match text {
-        "boolean" => Some(T::Bool),
-        "string" => Some(T::String),
+        "string[]" => Some(T::Array(T::String.into(), Mode::Readonly)),
+        "boolean" | "boolean | CellLike<boolean>" => Some(T::Bool),
+        "string" | "string | CellLike<string>" => Some(T::String),
         "number" => Some(T::Number),
         s if s.starts_with(['"', '|']) => {
             let variants = s

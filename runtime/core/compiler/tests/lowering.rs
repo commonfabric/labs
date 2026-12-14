@@ -2607,3 +2607,269 @@ fn member_text_resolves_the_provider_reference_and_refuses_a_computed_string() {
         CompileResponse::Rejected(_)
     ));
 }
+
+#[test]
+fn system_wished_list_guards_its_own_query() {
+    use commonfabric_core_ir::plan::Operator;
+    let source = r#"
+import {pattern,UI,isReady,isUnavailable,isRefused,type PatternState,type Wish} from "@commonfabric/pattern-language";
+interface Piece { name:string }
+interface Input { xs:Wish<Piece[],"home","favorites"> }
+export default pattern((s:PatternState<Input>)=>({[UI]:<div>
+    {isUnavailable(s.xs) && <p>Unavailable</p>}
+    {isReady(s.xs) && s.xs.filter(p=>p.name!=="").map(p=><span>{p.name}</span>)}
+</div>}));"#;
+    accepted(&request(
+        &source
+            .replace(r#""home","favorites""#, r#""space","mentionable""#)
+            .replace(r#".filter(p=>p.name!=="")"#, ""),
+    ));
+    refused(
+        &request(
+            &source
+                .replace("xs:Wish", r#"other:Wish<string,"home","others">; xs:Wish"#)
+                .replace("isReady(s.xs)", "isReady(s.other)"),
+        ),
+        "PLAN-61",
+    );
+    for guard in ["isUnavailable", "isRefused"] {
+        let (_, plan) = accepted(&request(
+            &source.replace("isUnavailable(s.xs)", &format!("{guard}(s.xs)")),
+        ));
+        let q = plan
+            .queries
+            .values()
+            .find(|q| {
+                q.nodes
+                    .iter()
+                    .any(|n| matches!(n.operator, Operator::Input { .. }))
+            })
+            .unwrap();
+        assert!(q.viewer_dependent && !q.guards.is_empty());
+        let mut unguarded = plan.clone();
+        for query in unguarded.queries.values_mut().filter(|q| {
+            q.nodes
+                .iter()
+                .any(|n| matches!(n.operator, Operator::Input { .. }))
+        }) {
+            query.guards.clear();
+        }
+        assert!(verify_plan(&unguarded).is_err());
+    }
+    refused(
+        &request(&source.replace(
+            r#"isReady(s.xs) && s.xs.filter(p=>p.name!=="").map(p=><span>{p.name}</span>)"#,
+            "s.xs.length",
+        )),
+        "PLAN-61",
+    );
+    refused(
+        &request(&source.replace("isReady(s.xs) && ", "")),
+        "PLAN-61",
+    );
+    refused(
+        &request(&source.replace("isReady(s.xs) &&", "isUnavailable(s.xs) &&")),
+        "Type error",
+    );
+}
+
+#[test]
+fn system_members_project_fields_and_preserve_handles() {
+    use commonfabric_core_ir::plan::{Operator, RefKind, TypeDef};
+    let source = r#"
+import {pattern,isReady,type PatternState,type Wish,type Members,type InstanceRef} from "@commonfabric/pattern-language";
+interface Piece { name?:string; summary?:string }
+type Input={mentionable:Wish<Members<Piece>,"space","mentionable">};
+export default pattern((s:PatternState<Input>)=>({
+    entries:isReady(s.mentionable)
+        ? s.mentionable.filter(p=>(p.summary??"").trim()!=="")
+          .map(p=>({piece:p,name:p.name??"",summary:p.summary??""}))
+        : []
+}));"#;
+    for ty in ["Members<Piece>", "InstanceRef<Piece>[]"] {
+        let (_, plan) = accepted(&request(&source.replace("Members<Piece>", ty)));
+        let q = plan
+            .queries
+            .values()
+            .find(|q| {
+                q.nodes
+                    .iter()
+                    .any(|n| matches!(n.operator, Operator::Members { .. }))
+            })
+            .unwrap();
+        assert!(!q.guards.is_empty());
+        let q = plan
+            .queries
+            .values()
+            .find(|q| {
+                !q.guards.is_empty()
+                    && matches!(
+                        plan.types[q.output.row_type.0 as usize],
+                        TypeDef::Row { .. }
+                    )
+            })
+            .unwrap();
+        let TypeDef::Row { fields } = &plan.types[q.output.row_type.0 as usize] else {
+            panic!()
+        };
+        let TypeDef::Array { element } = plan.types[fields.values().next().unwrap().ty.0 as usize]
+        else {
+            panic!()
+        };
+        let TypeDef::Record { fields } = &plan.types[element.0 as usize] else {
+            panic!()
+        };
+        assert!(fields.values().any(|f| matches!(
+            plan.types[f.ty.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::Instance { .. }
+            }
+        )));
+    }
+}
+
+#[test]
+fn system_picture_bytes_survive_event_and_optional_storage() {
+    use commonfabric_core_ir::plan::TypeDef;
+    let source = r#"
+import {pattern,handler,type PatternState} from "@commonfabric/pattern-language";
+interface Input { picture?:Uint8Array }
+const set=handler<{detail:{bytes:Uint8Array}},Input>((event,s)=>{s.picture=event.detail.bytes});
+export default pattern((s:PatternState<Input>)=>({set:set(s),picture:s.picture}));"#;
+    accepted(&request(&source.replace("Uint8Array", "Bytes")));
+    for field in ["picture?", "picture"] {
+        let (_, plan) = accepted(&request(&source.replace("picture?", field)));
+        assert!(
+            plan.relations
+                .values()
+                .flat_map(|r| r.fields.values())
+                .any(|f| f.ty.optional == field.ends_with('?')
+                    && plan.types[f.ty.ty.0 as usize] == TypeDef::Bytes)
+        );
+    }
+}
+
+#[test]
+fn system_picture_length_requires_executor_support() {
+    let req = request(
+        r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export default pattern((s:PatternState<{picture:Uint8Array}>)=>({size:s.picture.length}));"#,
+    );
+    assert!(matches!(
+        check_types(&req),
+        CompileResponse::Analyzed { .. }
+    ));
+    assert!(refused(&req, "PLAN-61").message.contains("byte length"));
+}
+
+#[test]
+fn system_wished_profile_sends_the_declared_verb() {
+    let (_, plan) = accepted(&request(
+        r#"
+import {pattern,handler,type Wish,type PatternState,type Verb} from "@commonfabric/pattern-language";
+interface Profile {name:string; setName:Verb<{name:string}>}
+interface Input {profile?:Wish<Profile,"home","profile">}
+const set=handler<{name:string},Input>(({name},s)=>{if(s.profile) s.profile.setName({name})});
+export default pattern((s:PatternState<Input>)=>({set:set(s)}));"#,
+    ));
+    let send = plan
+        .functions
+        .iter()
+        .flat_map(|f| &f.body.instructions)
+        .find_map(|guard| {
+            let Operation::If { yes, .. } = &guard.operation else {
+                return None;
+            };
+            yes.body.instructions.iter().find_map(|i| {
+                if let Operation::SendMember {
+                    interface, verb, ..
+                } = i.operation
+                {
+                    Some((interface, verb))
+                } else {
+                    None
+                }
+            })
+        });
+    let (interface, verb) = send.unwrap();
+    assert_eq!(
+        plan.interface.requires[&interface].verbs[&verb]
+            .name
+            .current
+            .index_key(),
+        b"setName"
+    );
+}
+
+#[test]
+fn system_string_index_of_with_start() {
+    accepted(&request(
+        r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export default pattern((s:PatternState<{did:string}>)=>({i:s.did.indexOf(":",1),first:s.did.indexOf(":")}));"#,
+    ));
+}
+
+#[test]
+fn system_string_after_early_return() {
+    let source = r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
+function short(did:string|undefined):string {if(!did)return "";return did.replace("did:","")}
+export default pattern((s:PatternState<{did?:string}>)=>({name:short(s.did)}));"#;
+    accepted(&request(source));
+    accepted(&request(
+        &source.replace("did:string|undefined", "did?:string"),
+    ));
+    refused(
+        &request(&source.replace("if(!did)return \"\";", "")),
+        "Type error",
+    );
+}
+
+#[test]
+fn system_utc_iso() {
+    for expr in [
+        "Date.now()",
+        "new Date().toISOString()",
+        "new Date(s.ms).toLocaleDateString()",
+        "new Date(s.ms).toString()",
+        "Date.parse(s.ms)",
+        "new Date(s.iso).toISOString()",
+    ] {
+        let source = format!(
+            r#"import {{pattern,type PatternState}} from "@commonfabric/pattern-language";
+export default pattern((s:PatternState<{{ms:number;iso:string}}>)=>({{value:{expr}}}));"#
+        );
+        assert!(
+            matches!(parity(&request(&source)), CompileResponse::Rejected(_)),
+            "{expr}"
+        );
+    }
+    for expr in ["new Date(s.ms).toISOString()", "Date.parse(s.iso)"] {
+        accepted(&request(&format!(
+            r#"import {{pattern,type PatternState}} from "@commonfabric/pattern-language";
+export default pattern((s:PatternState<{{ms:number;iso:string}}>)=>({{value:{expr}}}));"#
+        )));
+    }
+}
+
+#[test]
+fn system_component_bindings() {
+    let source = r#"import {pattern,handler,type PatternState,type InstanceRef,UI} from "@commonfabric/pattern-language";
+interface Piece { name:string }
+interface State {piece:InstanceRef<Piece>}
+const close=handler<{},State>((_,s)=>{});
+export default pattern((s:PatternState<State>)=>({[UI]:<div>
+<cf-cell-link $cell={s.piece}/><cf-render variant="tile" $cell={s.piece}/>
+<cf-tags tags={["tag"]}/><cf-fab expanded={true} oncf-fab-escape={close(s)}/><cf-pattern-install patternId="id"/>
+</div>}));"#;
+    accepted(&request(source));
+    refused(&request(&source.replace("$cell=", "cell=")), "Type error");
+    accepted(&request(
+        r#"
+import {pattern,type PatternState,type Members,type Wish,UI,isReady} from "@commonfabric/pattern-language";
+interface Piece { name:string }
+interface State {pieces:Wish<Members<Piece>,"space","mentionable">}
+export default pattern((s:PatternState<State>)=>({[UI]:<div>
+{isReady(s.pieces) && s.pieces.map(p=><cf-cell-link label={p.name} $cell={p}/>)}
+</div>}));"#,
+    ));
+}

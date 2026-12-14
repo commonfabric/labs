@@ -658,7 +658,56 @@ pub fn language() -> Table {
             vec![
                 ("link", "?string"),
                 ("label", "?string"),
-                ("cell", "?CellLike<any>"),
+                ("$cell", "?CellLike<any>"),
+                ("spaceName", "?string"),
+                ("static", "?boolean"),
+            ],
+        ),
+        (
+            "cf-render",
+            "CFRender",
+            vec![
+                ("$cell", "CellLike<any>"),
+                ("variant", r#"?"full" | "chip" | "tile""#),
+            ],
+        ),
+        (
+            "cf-tags",
+            "CFTags",
+            vec![
+                ("tags", "?string[]"),
+                ("readonly", "?boolean"),
+                ("oncf-change", "?EventHandler<{ tags: string[] }>"),
+            ],
+        ),
+        (
+            "cf-fab",
+            "CFFab",
+            vec![
+                ("expanded", "?boolean"),
+                ("variant", r#"?"default" | "primary""#),
+                (
+                    "position",
+                    r#"?| "bottom-right" | "bottom-left" | "top-right" | "top-left" | "bottom-center""#,
+                ),
+                ("pending", "?boolean"),
+                ("pinCount", "?number"),
+                ("$messages", "?CellLike<any[]>"),
+                ("$previewMessage", "?CellLike<string | null>"),
+                ("placeholder", "?string"),
+                ("oncf-fab-backdrop-click", "?EventHandler<{}>"),
+                ("oncf-fab-escape", "?EventHandler<{}>"),
+            ],
+        ),
+        (
+            "cf-pattern-install",
+            "CFPatternInstall",
+            vec![
+                ("patternId", "?string | CellLike<string>"),
+                ("patternTitle", "?string | CellLike<string>"),
+                ("author", "?string | CellLike<string>"),
+                ("destinationName", "?string | CellLike<string>"),
+                ("disabled", "?boolean | CellLike<boolean>"),
             ],
         ),
         (

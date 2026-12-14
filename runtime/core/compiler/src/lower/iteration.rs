@@ -545,6 +545,46 @@ impl<'a> Lower<'a, '_> {
             })
             .collect::<Result<Vec<_>>>()?;
         let target = self.graph.operation(&f.file, c)?.clone();
+        if let Some(&arg) = self
+            .graph
+            .facts
+            .utc
+            .get(&(f.file.clone(), c.span.start, c.span.end))
+        {
+            let Ty::Method(_, name) = target else {
+                return Err(f.fail("expected a Date method"));
+            };
+            let crate::frontend::Origin::Local(module, symbol) =
+                &self.graph.exports[crate::frontend::UTC].names[&name]
+            else {
+                return Err(f.fail("missing UTC helper"));
+            };
+            let key = (module.clone(), *symbol);
+            let body = self
+                .graph
+                .helper(&key)
+                .ok_or_else(|| f.fail("missing UTC helper body"))?;
+            let value = self.expr(f, arg)?;
+            let inner = self.helper_frame(f, &key, c.span)?;
+            let result = self.graph.checked(&f.file, c.span)?.clone();
+            let signature = Ty::Function(
+                vec![
+                    self.graph
+                        .checked(&f.file, arg.get_inner_expression().span())?
+                        .clone(),
+                ]
+                .into(),
+                result.into(),
+                false,
+            );
+            return self
+                .invoke_helper(f, inner, key, body, vec![Binding::Local(value)], &signature)?
+                .ok_or_else(|| f.fail("missing UTC result"));
+        }
+        if matches!(&target,Ty::Builtin(n) if n=="Number") {
+            let value = self.expr(f, args[0])?;
+            return Ok(self.library(f, Op::NumberConvert, TypeDef::Number, vec![value]));
+        }
         if matches!(&target,Ty::Builtin(n) if n=="String") {
             let value = self.expr(f, args[0])?;
             return self.stringify(f, value);
@@ -623,30 +663,21 @@ impl<'a> Lower<'a, '_> {
             } = self.plan.types[self.plan.inputs[&slot.input].ty.0 as usize]
         {
             let input = slot.input;
-            let query = QueryId(input.0);
-            let element = self.ty(TypeDef::Reference {
-                kind: RefKind::Instance { interface },
+            // Identity tests need only the handles. Give the projection its
+            // own stable query ID so both forms can occur in one pattern.
+            let project =
+                f.pure && !matches!(name.as_str(), "includes" | "indexOf" | "lastIndexOf");
+            let query = QueryId(if project {
+                slot.writable
+                    .ok_or_else(|| f.fail("missing member field"))?
+                    .0
+            } else {
+                input.0
             });
-            self.plan.queries.entry(query).or_insert_with(|| QueryDef {
-                parameters: vec![],
-                nodes: vec![QueryNode {
-                    row_type: element,
-                    operator: Operator::Input {
-                        input,
-                        arguments: Map::new(),
-                    },
-                }],
-                output: QueryEdge {
-                    node: NodeId(0),
-                    row_type: element,
-                },
-                viewer_dependent: false,
-                inputs: [ViewInput::Binding { input }].into(),
-                identity: ElementIdentity::Input { from: NodeId(0) },
-                row_set_mode: RowSetMode::Strict,
-                evaluation: Evaluation::Recompute,
-                guards: vec![],
-            });
+            if self.plan.inputs[&input].wish.is_some() && !f.ready.contains(&input) {
+                return Err(f.fail("handle refusal before reading a wished collection"));
+            }
+            let element = self.member_query(&f.file, query, input, interface, project)?;
             let trace = self.read(f, &n, c.span)?.trace;
             f.push(
                 self.ty(TypeDef::Array { element }),

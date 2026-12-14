@@ -64,7 +64,7 @@ impl<'a> Graph<'a, '_> {
     ) -> Diagnostic {
         Diagnostic::at(
             file,
-            &self.request.modules[file],
+            self.sources[file].program.source_text,
             span.start as usize,
             rule,
             message,

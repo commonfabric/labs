@@ -79,6 +79,46 @@ impl<'a> Checker<'a, '_> {
     ) -> Result<Ty> {
         let s = call.span;
         let args = self.args(&call.arguments)?;
+        // Admit only the two complete forms so no clock or host Date
+        // object enters the value language.
+        if call.type_arguments.is_none()
+            && !call.optional
+            && let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression()
+            && !m.optional
+        {
+            let utc = match (
+                m.object.get_inner_expression(),
+                m.property.name.as_str(),
+                args.as_slice(),
+            ) {
+                (Expression::Identifier(id), "parse", [iso])
+                    if id.name == "Date" && self.symbol(id).is_none() =>
+                {
+                    Some((*iso, T::String, T::Number))
+                }
+                (Expression::NewExpression(n), "toISOString", [])
+                    if n.type_arguments.is_none()
+                        && matches!(&n.callee,Expression::Identifier(id) if id.name=="Date" && self.symbol(id).is_none())
+                        && n.arguments.len() == 1 =>
+                {
+                    n.arguments[0]
+                        .as_expression()
+                        .map(|ms| (ms, T::Number, T::String))
+                }
+                _ => None,
+            };
+            if let Some((arg, input, result)) = utc {
+                self.checked(arg, &input)?;
+                let key = (self.file.clone(), s.start, s.end);
+                let target = T::Method(
+                    T::Builtin("Date".into()).into(),
+                    m.property.name.to_string(),
+                );
+                self.facts.utc.insert(key.clone(), arg);
+                self.facts.calls.insert(key, (call, target, vec![]));
+                return Ok(result);
+            }
+        }
         let mut callee = self.expr(&call.callee, None)?;
         let outer = std::mem::take(&mut self.attributes);
         let mut ts = Vec::new();

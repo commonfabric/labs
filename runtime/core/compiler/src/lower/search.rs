@@ -255,7 +255,7 @@ impl<'a> Lower<'a, '_> {
         args: &[&'a Expression<'a>],
         name: &str,
     ) -> Result<Value> {
-        if matches!(name, "isReady" | "isUnavailable") {
+        if matches!(name, "isReady" | "isUnavailable" | "isRefused") {
             let Some(Binding::Field(field)) = self.binding(f, args[0]) else {
                 return Err(f.fail("guard a wished input"));
             };
@@ -264,20 +264,7 @@ impl<'a> Lower<'a, '_> {
                 .get(&format!("?{field}"))
                 .ok_or_else(|| f.fail("guard a wished input"))?
                 .id;
-            let boolean = self.ty(TypeDef::Bool);
-            let missing = f.push(
-                boolean,
-                Operation::ReasonIs {
-                    value,
-                    reason: UnavailableReason::Refused,
-                },
-                Trace::new(),
-            );
-            return Ok(if name == "isReady" {
-                f.push(boolean, Operation::Not { value: missing.id }, missing.trace)
-            } else {
-                missing
-            });
+            return self.wish_guard(f, value, name);
         }
         if name == "toVector" {
             let numbers = self.expr(f, args[0])?;

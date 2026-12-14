@@ -602,6 +602,7 @@ impl<'a> Lower<'a, '_> {
             arm.values = std::mem::take(&mut p.values);
             let mut inner = self.branch_frame(f, (1 - index) as u32)?;
             inner.branch.extend(condition.trace.iter().cloned());
+            self.narrow_wish(&mut inner, test, index == 1)?;
             let root = build(self, &mut inner, &mut arm, index)?;
             self.install_template(id, root, &mut arm);
             // The renderer refreshes the active arm through its selector,
@@ -854,6 +855,7 @@ impl<'a> Lower<'a, '_> {
             let key = id.name.as_str();
             let key = match key {
                 "$value" if tag == "cf-code-editor" => "value",
+                "$cell" | "$messages" | "$previewMessage" => &key[1..],
                 "className" => "class",
                 "strokeWidth" => "stroke-width",
                 "strokeLinecap" => "stroke-linecap",
@@ -895,7 +897,11 @@ impl<'a> Lower<'a, '_> {
                         } else {
                             SinkClass::Attribute
                         };
-                        let hole = p.hole(self.expr(f, e)?, sink);
+                        let mut value = self.expr(f, e)?;
+                        if id.name == "$cell" && self.member_records.contains(&value.ty) {
+                            value = self.instance(f, value)?.0;
+                        }
+                        let hole = p.hole(value, sink);
                         if tag == "cf-code-editor" && id.name == "$value" {
                             let Some(Binding::Field(name)) = self.binding(f, e) else {
                                 return Err(f.fail("bind the editor to a stored Text field"));
@@ -1562,6 +1568,13 @@ impl<'a> Lower<'a, '_> {
                 )?;
             }
             let function = self.finish(f, result, false)?;
+            for nested in &self.plan.functions[function.0 as usize]
+                .effects
+                .reads
+                .queries
+            {
+                inputs.extend(self.plan.queries[nested].inputs.iter().cloned());
+            }
             for &relation in &self.plan.functions[function.0 as usize]
                 .effects
                 .reads

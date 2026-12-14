@@ -3,6 +3,71 @@
 use super::*;
 
 impl<'a> Lower<'a, '_> {
+    /// Records readiness only on the edge proved by the input's own guard.
+    pub(super) fn narrow_wish(
+        &self,
+        f: &mut Frame,
+        test: &'a Expression<'a>,
+        yes: bool,
+    ) -> Result<()> {
+        match test.get_inner_expression() {
+            Expression::UnaryExpression(u) if u.operator.as_str() == "!" => {
+                self.narrow_wish(f, &u.argument, !yes)?
+            }
+            Expression::LogicalExpression(l)
+                if (yes && l.operator.as_str() == "&&")
+                    || (!yes && l.operator.as_str() == "||") =>
+            {
+                self.narrow_wish(f, &l.left, yes)?;
+                self.narrow_wish(f, &l.right, yes)?;
+            }
+            Expression::CallExpression(c) => {
+                let guard = if yes { "isReady" } else { "isUnavailable" };
+                if let Ty::Author(name) = self.graph.operation(&f.file, c)?
+                    && name == guard
+                    && let Some(arg) = c.arguments.first().and_then(Argument::as_expression)
+                    && let Some(Binding::Field(field)) = self.binding(f, arg)
+                    && let Some(slot) = self.state.get(&field)
+                {
+                    f.ready.insert(slot.input);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn wish_guard(
+        &mut self,
+        f: &mut Frame,
+        value: ValueId,
+        name: &str,
+    ) -> Result<Value> {
+        let boolean = self.ty(TypeDef::Bool);
+        let reason_is = |f: &mut Frame, reason| {
+            f.push(boolean, Operation::ReasonIs { value, reason }, Trace::new())
+        };
+        let mut missing = reason_is(f, UnavailableReason::Refused);
+        if name == "isRefused" {
+            return Ok(missing);
+        }
+        // Exactly one reason can match, so inequality combines disjoint tests.
+        for reason in [
+            UnavailableReason::Pending,
+            UnavailableReason::Syncing,
+            UnavailableReason::Error,
+            UnavailableReason::Obsolete,
+        ] {
+            let other = reason_is(f, reason);
+            missing = self.binary(f, missing, "!==", other)?;
+        }
+        Ok(if name == "isReady" {
+            f.push(boolean, Operation::Not { value: missing.id }, missing.trace)
+        } else {
+            missing
+        })
+    }
+
     pub(super) fn record_type(
         &mut self,
         names: Vec<String>,
@@ -571,6 +636,7 @@ impl<'a> Lower<'a, '_> {
             TypeDef::Reference { .. }
             | TypeDef::Record { .. }
             | TypeDef::Array { .. }
+            | TypeDef::Bytes
             | TypeDef::Vector { .. } => {
                 let mut yes = self.literal(f, TypeDef::Bool, Literal::Bool { value: true });
                 yes.trace = v.trace;
@@ -584,10 +650,11 @@ impl<'a> Lower<'a, '_> {
         &mut self,
         f: &mut Frame,
         left: Value,
-        op: &str,
-        right: &'a Expression<'a>,
-        span: Span,
+        expression: &'a LogicalExpression<'a>,
     ) -> Result<Value> {
+        let op = expression.operator.as_str();
+        let right = &expression.right;
+        let span = expression.span;
         if matches!(
             self.plan.types[left.ty.0 as usize],
             TypeDef::Reference { .. }
@@ -616,6 +683,9 @@ impl<'a> Lower<'a, '_> {
         let and = op == "&&";
         let mut keep = self.branch_frame(f, u32::from(and))?;
         let mut evaluate = self.branch_frame(f, u32::from(!and))?;
+        if op != "??" {
+            self.narrow_wish(&mut evaluate, &expression.left, and)?;
+        }
         evaluate.branch.extend(left.trace.iter().cloned());
         let mut trace = left.trace.clone();
         let other = if self.undefined(f, right) {
