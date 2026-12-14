@@ -328,6 +328,18 @@ impl<'a> Checker<'a, '_> {
                         }
                         Some(&"theme") => matches!(actual.wide(), T::String | T::Record(_)),
                         Some(_) if k.starts_with("on") => false,
+                        Some(&"string | Record<string, string>") => {
+                            actual.wide() == T::String
+                                || actual.fields().is_some_and(|fields| {
+                                    fields.values().all(|field| field.ty.wide() == T::String)
+                                })
+                        }
+                        Some(&"CellLike<any>") if tag == "cf-profile-badge" => {
+                            matches!(
+                                actual.present(),
+                                T::Writable(_) | T::Row(..) | T::Record(_) | T::Instance(_)
+                            )
+                        }
                         Some(text) if text.starts_with("CellLike") => {
                             matches!(actual, T::Writable(_))
                                 || (*text == "CellLike<any>"

@@ -855,7 +855,7 @@ impl<'a> Lower<'a, '_> {
             let key = id.name.as_str();
             let key = match key {
                 "$value" if tag == "cf-code-editor" => "value",
-                "$cell" | "$messages" | "$previewMessage" => &key[1..],
+                "$cell" | "$profile" | "$messages" | "$previewMessage" => &key[1..],
                 "className" => "class",
                 "strokeWidth" => "stroke-width",
                 "strokeLinecap" => "stroke-linecap",
@@ -898,7 +898,9 @@ impl<'a> Lower<'a, '_> {
                             SinkClass::Attribute
                         };
                         let mut value = self.expr(f, e)?;
-                        if id.name == "$cell" && self.member_records.contains(&value.ty) {
+                        if matches!(key, "cell" | "profile")
+                            && self.member_records.contains(&value.ty)
+                        {
                             value = self.instance(f, value)?.0;
                         }
                         let hole = p.hole(value, sink);
@@ -1197,6 +1199,47 @@ impl<'a> Lower<'a, '_> {
                 f.context.insert(name.into(), v);
             }
         }
+        // Allocate caller arguments before the body emits instructions. Each
+        // projection keeps only its own parameters during SSA compaction.
+        let mut queries = Map::new();
+        for (name, expr) in &outputs {
+            let symbol = match expr.get_inner_expression() {
+                Expression::Identifier(id) => self.graph.symbol(file, id),
+                _ => None,
+            };
+            let Some(&number) = self.lock.views.active.get(&format!("{root}.{name}")) else {
+                continue;
+            };
+            let Some(ty) = declared
+                .get(name)
+                .map(|d| &d.ty)
+                .or_else(|| self.graph.checked(file, expr.span()).ok())
+            else {
+                continue;
+            };
+            self.tool_views
+                .insert(name.clone(), (ViewId(number), ty.clone(), symbol.clone()));
+            if let Ty::Function(args, _, false) = ty {
+                let Expression::ArrowFunctionExpression(arrow) = symbol
+                    .as_ref()
+                    .and_then(|key| self.graph.initializer(key))
+                    .unwrap_or_else(|| expr.get_inner_expression())
+                else {
+                    return Err(f.fail("expected a query arrow"));
+                };
+                let ([arg], [param]) = (args.as_slice(), arrow.params.items.as_slice()) else {
+                    return Err(f.fail("expected one query parameter"));
+                };
+                let ty = self.scalar(&arg.clone())?;
+                let v = f.param(ty);
+                parameters.push(Parameter {
+                    id: ParameterId(v.id.0),
+                    source: ParameterSource::Caller,
+                    ty,
+                });
+                queries.insert(name.clone(), (arrow, param, v));
+            }
+        }
         self.response_inputs(&mut f, &mut parameters, &mut inputs)?;
         for st in &body.body.statements[..body.body.statements.len() - 1] {
             self.statement(&mut f, st)?
@@ -1303,27 +1346,7 @@ impl<'a> Lower<'a, '_> {
             } else if declared_text {
                 return Err(f.fail("a Text export requires a stored text field"));
             }
-            // Caller parameters belong to this export only. Put them before
-            // instructions so SSA IDs stay aligned with the function ABI.
-            let caller = if let Expression::ArrowFunctionExpression(arrow) =
-                e.get_inner_expression()
-            {
-                let Some(Ty::Function(args, _, false)) = declared.get(&name).map(|d| &d.ty) else {
-                    return Err(f.fail("expected a query signature"));
-                };
-                let ([arg], [param]) = (args.as_slice(), arrow.params.items.as_slice()) else {
-                    return Err(f.fail("expected one query parameter"));
-                };
-                if !f.block.instructions.is_empty() {
-                    return Err(f.fail("a query must start from pattern inputs"));
-                }
-                let ty = self.scalar(arg)?;
-                let v = f.param(ty);
-                parameters.push(Parameter {
-                    id: ParameterId(v.id.0),
-                    source: ParameterSource::Caller,
-                    ty,
-                });
+            let caller = if let Some((arrow, param, v)) = queries.remove(&name) {
                 self.bind_value(&mut f, &param.pattern, v)?;
                 let body = Body::arrow(arrow);
                 let returned = body

@@ -332,10 +332,18 @@ impl<'a> Lower<'a, '_> {
                 _ => return Err(f.fail("unsupported handler context")),
             }
         }
-        if self.body(&mut f, body)?.is_some() {
-            return Err(f.fail("handler must return void"));
-        }
-        let result = self.ty(TypeDef::Unit);
+        let result = match self.body(&mut f, body)? {
+            Some(value) => value.ty,
+            None => self.ty(TypeDef::Unit),
+        };
+        let returned = if let Some(expr) = body.returned()
+            && self.plan.types[result.0 as usize] != TypeDef::Unit
+        {
+            self.graph.checked(file, expr.span())?.clone()
+        } else {
+            Ty::Void
+        };
+        self.tool_signatures.insert(id, (args[0].clone(), returned));
         let function = self.finish(f, result, true)?;
         let effects = self.plan.functions[function.0 as usize].effects.clone();
         self.plan.handlers.insert(
@@ -1142,6 +1150,22 @@ impl<'a> Lower<'a, '_> {
             let value = if self.undefined(f, branch) {
                 let ty = self.scalar(&self.graph.checked(&f.file, span)?.clone())?;
                 inner.push(ty, Operation::OptionalNone, Trace::new())
+            } else if f.path.is_empty()
+                && let Expression::CallExpression(call) = branch.get_inner_expression()
+                && let Ty::Author(name) = self.graph.operation(&f.file, call)?.clone()
+                && matches!(
+                    name.as_str(),
+                    "fetch" | "fetchText" | "fetchJson" | "generateText" | "generateObject"
+                )
+            {
+                self.request_value(&mut inner, call, &name, Some((f, &condition, index)))?
+            } else if matches!(
+                branch.get_inner_expression(),
+                Expression::ObjectExpression(_)
+            ) && let Ty::Record(fields) = self.graph.checked(&f.file, span)?
+            {
+                let ty = self.scalar(&Ty::Record(fields.clone()))?;
+                self.expected(&mut inner, branch, ty)?
             } else {
                 self.expr(&mut inner, branch)?
             };
@@ -1710,7 +1734,12 @@ impl<'a> Lower<'a, '_> {
                         && let Ty::Author(n) = self.graph.operation(&f.file, c)?
                         && matches!(
                             n.as_str(),
-                            "llmDialog" | "generateText" | "generateObject" | "fetchText" | "fetch"
+                            "llmDialog"
+                                | "generateText"
+                                | "generateObject"
+                                | "fetchText"
+                                | "fetchJson"
+                                | "fetch"
                         )
                     {
                         if n == "llmDialog" {

@@ -187,7 +187,7 @@ export declare function handler<Event, State extends object>(
       event: Event,
       state: PatternState<State>,
       context: HandlerContext,
-    ) => void | undefined)
+    ) => void | PlainData | undefined)
     & StoredTypeCheck<NoInfer<Event>>
     & StoredTypeCheck<NoInfer<State>>,
 ): (state: State) => Verb<Event>;
@@ -453,10 +453,35 @@ interface DemandResult<T> {
   error?: string;
 }
 
+/** JSON data with optional object members. */
+type PlainData =
+  | string
+  | number
+  | boolean
+  | readonly PlainData[]
+  | { readonly [key: string]: PlainData | undefined };
+
+/** Rejects capabilities and nulls in nested replies, including array items. */
+type InvalidReply<T> = T extends string | number | boolean ? false
+  : T extends readonly (infer Item)[] ? InvalidReply<Item>
+  : T extends object ? typeof instance extends keyof T ? true
+    : typeof field extends keyof T ? true
+    : T extends (...args: never[]) => unknown ? true
+    : {
+      [K in keyof T]-?: InvalidReply<Exclude<T[K], undefined>>;
+    }[keyof T]
+  : true;
+
+/** Requires a concrete plain reply. */
+type ReplyCheck<T> = true extends InvalidReply<T> ? never : unknown;
+
 /** A prompt for a model installed by the host. */
 interface Generation extends DemandOptions {
   /** Text to complete. */
-  prompt: string;
+  prompt: string | undefined;
+
+  /** Plain data supplied alongside the prompt. */
+  context?: PlainData;
 
   /** Instructions included in the model request. */
   system?: string;
@@ -473,13 +498,18 @@ export declare function generateText(request: Generation): DemandResult<string>;
 
 /** Decodes a structured model response as plain stored data. */
 export declare function generateObject<T extends object>(
-  request: Generation & StoredTypeCheck<T>,
+  request: Generation & ReplyCheck<T>,
 ): DemandResult<T>;
 
 /** Reads text at a path relative to the installed HTTP destination. */
 export declare function fetchText(
-  request: DemandOptions & { url: string },
+  request: DemandOptions & { url: string | undefined },
 ): DemandResult<string>;
+
+/** Decodes a GET response against its declared data type. */
+export declare function fetchJson<T>(
+  request: DemandOptions & { url: string | undefined } & ReplyCheck<T>,
+): DemandResult<T>;
 
 /** Reads a repeatable GET or enqueues a mutation from a handler. */
 export declare function fetch(
@@ -495,10 +525,18 @@ export declare function fetch(
   },
 ): void;
 
+/** A bound action or a read from the same instance's exports. */
+type DialogTool =
+  | ((event: never) => unknown)
+  | { kind: "view"; view: string | ((parameters: never) => unknown) };
+
 /** Messages and bound actions of one durable dialog. */
 export declare function llmDialog(options: {
   /** Installed model destination. */
   sink?: string;
+
+  /** Model name allowed by the destination. */
+  model?: string;
 
   /** Text sent with each turn. */
   system?: string;
@@ -513,7 +551,7 @@ export declare function llmDialog(options: {
   };
 
   /** Tools selected from the pattern's own exports. */
-  tools?: Record<string, Verb<{ input: string }>>;
+  tools?: Record<string, DialogTool>;
 }): {
   /** Conversation in turn order. */
   messages: { role: string; state: string; text: string }[];
@@ -526,4 +564,7 @@ export declare function llmDialog(options: {
 
   /** Stops the pending turn. */
   stop: Verb<Record<never, never>>;
+
+  /** Cancels pending work and empties the conversation. */
+  clear: Verb<Record<never, never>>;
 };

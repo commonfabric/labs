@@ -116,6 +116,7 @@ function declarations(ts: typeof TS) {
   // Read the additional controls from their own registrations.
   for (
     const tag of [
+      "cf-copy-button",
       "cf-render",
       "cf-tags",
       "cf-fab",
@@ -207,6 +208,7 @@ describe("T-LANG-20", () => {
         "generateText",
         "generateObject",
         "fetchText",
+        "fetchJson",
         "fetch",
         "llmDialog",
       ]
@@ -256,10 +258,9 @@ describe("T-LANG-20", () => {
       "cf-profile-badge": {
         "element": "CFProfileBadge",
         "attributes": {
-          "fallbackName": "?string",
+          ...expected.components["cf-profile-badge"].attributes,
           "profile": "?CellLike<any>",
           "showName": "?boolean",
-          "size": "?string",
         },
       },
       "cf-screen": {

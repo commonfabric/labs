@@ -16,7 +16,10 @@ import {
   type CurrentPrincipal,
   type Default,
   embed,
+  fetchJson,
   type FieldAnchors,
+  generateObject,
+  generateText,
   handler,
   hasError,
   hasIntegrity,
@@ -27,6 +30,7 @@ import {
   isPending,
   type JSX,
   type Kept,
+  llmDialog,
   type Members,
   nearest,
   type Pattern,
@@ -733,3 +737,26 @@ export const sharedEditor = (body: Text, range: TextRange) => (
 
 // @ts-expect-error An ordinary string has no version.
 export const unboundEditor = <cf-code-editor $value="plain" />;
+
+type ConnectorRating = { confidence: "high" | "low"; values?: number[] };
+
+export function connectorTypes(active: boolean) {
+  const prompt = active ? "rate" : undefined;
+  const request = { prompt, context: { items: [1, 2] }, model: "small" };
+  generateText(request);
+  generateObject<ConnectorRating>(request);
+  fetchJson<ConnectorRating[]>({ url: active ? "/ratings" : undefined });
+  // @ts-expect-error A decoded reply cannot construct an instance reference.
+  fetchJson<{ target: InstanceRef<ConnectorRating> }>({ url: "/ratings" });
+  // @ts-expect-error Optional data can be absent but cannot be null.
+  generateObject<{ score?: number | null }>(request);
+  const save = handler<ConnectorRating, object>((event) => ({
+    saved: event.confidence,
+  }));
+  const lookup = (query: { name: string }) => query.name;
+  const dialog = llmDialog({
+    model: "small",
+    tools: { save: save({}), lookup: { kind: "view", view: lookup } },
+  });
+  dialog.clear({});
+}

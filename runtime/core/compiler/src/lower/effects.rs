@@ -31,6 +31,42 @@ fn schema(t: &Ty) -> Json {
         Ty::Optional(t) => schema(t),
         Ty::Array(t, _) => json!({"type":"array","items":schema(t)}),
         Ty::String => json!({"type":"string"}),
+        Ty::Literal(value) => {
+            json!({"type":"string","const":String::from_utf16_lossy(&value.to_utf16())})
+        }
+        Ty::Numeric(n) => json!({"type":"number","const":n.parse::<f64>().ok()}),
+        Ty::Boolean(b) => json!({"type":"boolean","const":b}),
+        Ty::Union(items) if items.iter().all(|item| matches!(item, Ty::Literal(_))) => {
+            let names = items
+                .iter()
+                .filter_map(|item| match item {
+                    Ty::Literal(name) => Some(name),
+                    _ => None,
+                })
+                .collect::<Set<_>>();
+            json!({"type":"string","enum":names.iter().map(|n| String::from_utf16_lossy(&n.to_utf16())).collect::<Vec<_>>()})
+        }
+        Ty::Union(items) if t.printable() => {
+            // The scalar layout shares one tag across literals of each primitive.
+            let mut cases: Vec<Json> = vec![];
+            for item in items.iter() {
+                let member = schema(item);
+                if let Some(case) = cases.iter_mut().find(|c| c["type"] == member["type"]) {
+                    if let Some(value) = member.get("const") {
+                        if let Some(values) = case["enum"].as_array_mut() {
+                            values.push(value.clone());
+                        }
+                    } else {
+                        *case = member;
+                    }
+                } else if let Some(value) = member.get("const") {
+                    cases.push(json!({"type":member["type"],"enum":[value]}));
+                } else {
+                    cases.push(member);
+                }
+            }
+            json!({"anyOf":cases})
+        }
         Ty::Number => json!({"type":"number"}),
         Ty::Bool => json!({"type":"boolean"}),
         Ty::Record(fields) | Ty::Row(_, fields) => {
@@ -171,7 +207,50 @@ impl<'a> Lower<'a, '_> {
     fn text_value(&mut self, f: &mut Frame, s: &str) -> Value {
         self.literal(f, TypeDef::String, Literal::String { value: s.into() })
     }
-    fn http(&mut self, f: &mut Frame, o: &Options<'a>, derived: bool) -> Result<Value> {
+    fn data_schema(&self, f: &Frame, ty: &Ty) -> Result<Json> {
+        let mut check = vec![ty];
+        while let Some(data) = check.pop() {
+            match data {
+                Ty::Row(key, _) if self.row_types.contains_key(key) => {
+                    return Err(f.fail("EFFECT-41 forbids stored row references in connector data"));
+                }
+                Ty::Record(fields) | Ty::Row(_, fields) => {
+                    check.extend(fields.values().map(|f| &f.ty))
+                }
+                Ty::Array(t, _) | Ty::Optional(t) => check.push(t),
+                Ty::Union(items) if data.printable() => check.extend(items.iter()),
+                Ty::Number
+                | Ty::Bool
+                | Ty::String
+                | Ty::Boolean(_)
+                | Ty::Numeric(_)
+                | Ty::Literal(_) => {}
+                _ => return Err(f.fail("EFFECT-41 requires plain JSON data without references")),
+            }
+        }
+        Ok(schema(ty))
+    }
+
+    fn demand_text(&mut self, f: &mut Frame, o: &Options<'a>, key: &str) -> Result<Value> {
+        let expr = o.get(key).ok_or_else(|| f.fail("missing request input"))?;
+        let ty = self.ty(TypeDef::String);
+        let ty = if self.undefined(f, expr)
+            || matches!(self.graph.checked(&f.file, expr.span())?, Ty::Optional(_))
+        {
+            self.optional(ty)
+        } else {
+            ty
+        };
+        self.expected(f, expr, ty)
+    }
+
+    fn http(
+        &mut self,
+        f: &mut Frame,
+        o: &Options<'a>,
+        derived: bool,
+        schema: Option<&str>,
+    ) -> Result<Value> {
         let method = string(f, o, "method", "GET")?;
         if (method == "GET") != derived || (derived && o.contains_key("body")) {
             return Err(self.graph.error(
@@ -181,11 +260,19 @@ impl<'a> Lower<'a, '_> {
                 "Use GET for demand and enqueue mutations in a handler",
             ));
         }
-        let url = self.option_text(f, o, "url")?;
+        let url = if derived {
+            self.demand_text(f, o, "url")?
+        } else {
+            self.option_text(f, o, "url")?
+        };
         let method = self.text_value(f, &method);
         let body = self.option_text(f, o, "body")?;
-        let ty = self.layout(&[url.ty, method.ty, body.ty]);
-        Ok(self.value_record(f, ty, &[url, method, body]))
+        let mut values = vec![url, method, body];
+        if let Some(schema) = schema {
+            values.push(self.text_value(f, schema));
+        }
+        let ty = self.layout(&values.iter().map(|v| v.ty).collect::<Vec<_>>());
+        Ok(self.value_record(f, ty, &values))
     }
 
     pub(super) fn request_value(
@@ -193,6 +280,7 @@ impl<'a> Lower<'a, '_> {
         f: &mut Frame,
         c: &'a CallExpression<'a>,
         name: &str,
+        guard: Option<(&Frame, &Value, u32)>,
     ) -> Result<Value> {
         let path = self
             .sites
@@ -214,15 +302,31 @@ impl<'a> Lower<'a, '_> {
             ) && !(if http {
                 matches!(k.as_str(), "url" | "method")
             } else {
-                matches!(k.as_str(), "prompt" | "system" | "model" | "maxTokens")
+                matches!(
+                    k.as_str(),
+                    "prompt" | "system" | "model" | "maxTokens" | "context"
+                )
             }) {
                 return Err(f.fail(&format!("unsupported {name} option {k}")));
             }
         }
+        let descriptor = match self.graph.facts.calls[&(f.file.clone(), c.span.start, c.span.end)]
+            .2
+            .first()
+        {
+            Some(ty) => self.data_schema(f, ty)?.to_string(),
+            None => String::new(),
+        };
         let payload = if http {
-            self.http(f, &opts, true)?
+            self.http(
+                f,
+                &opts,
+                true,
+                (name == "fetchJson").then_some(descriptor.as_str()),
+            )?
         } else {
-            let prompt = self.option_text(f, &opts, "prompt")?;
+            let descriptor = self.text_value(f, &descriptor);
+            let prompt = self.demand_text(f, &opts, "prompt")?;
             let system = self.option_text(f, &opts, "system")?;
             let model = self.option_text(f, &opts, "model")?;
             let tokens = limit(f, &opts, "maxTokens", 0)?;
@@ -233,30 +337,16 @@ impl<'a> Lower<'a, '_> {
                     value: tokens.into(),
                 },
             );
-            let descriptor = if name == "generateObject" {
-                let ty = &self.graph.facts.calls[&(f.file.clone(), c.span.start, c.span.end)].2[0];
-                let mut check = vec![ty];
-                while let Some(data) = check.pop() {
-                    match data {
-                        Ty::Row(key, _) if self.row_types.contains_key(key) => {
-                            return Err(f.fail(
-                                "EFFECT-41 forbids stored row references in a model response",
-                            ));
-                        }
-                        Ty::Record(fields) | Ty::Row(_, fields) => {
-                            check.extend(fields.values().map(|f| &f.ty))
-                        }
-                        Ty::Array(t, _) | Ty::Optional(t) => check.push(t),
-                        _ => {}
-                    }
-                }
-                schema(ty).to_string()
-            } else {
-                String::new()
-            };
-            let schema = self.text_value(f, &descriptor);
-            let ty = self.layout(&[prompt.ty, system.ty, model.ty, tokens.ty, schema.ty]);
-            self.value_record(f, ty, &[prompt, system, model, tokens, schema])
+            let mut values = vec![prompt, system, model, tokens, descriptor];
+            if let Some(context) = opts.get("context") {
+                let checked = self.graph.checked(&f.file, context.span())?.clone();
+                let shape = self.data_schema(f, &checked)?;
+                let ty = self.scalar(&checked)?;
+                values.push(self.expected(f, context, ty)?);
+                values.push(self.text_value(f, &shape.to_string()));
+            }
+            let ty = self.layout(&values.iter().map(|v| v.ty).collect::<Vec<_>>());
+            self.value_record(f, ty, &values)
         };
         let interval = limit(f, &opts, "freshness_interval_ms", 0)?;
         if interval == 0 && opts.contains_key("freshness_interval_ms") {
@@ -264,8 +354,39 @@ impl<'a> Lower<'a, '_> {
         }
         let max = limit(f, &opts, "maxRequests", 64)?;
         let input = InputId(self.lock.exports.active[&format!("response:{path}")]);
+        // Keep the condition in the independent request projection. An
+        // inactive arm has no payload and evaluates none of its options.
+        let guarded;
+        let (frame, payload) = if let Some((parent, condition, index)) = guard {
+            let mut outer = parent.clone();
+            let mut active = f.clone();
+            let mut inactive = self.branch_frame(parent, 1 - index)?;
+            let ty = self.optional(payload.ty);
+            let some = self.cast_value(&mut active, payload, ty)?;
+            let none = inactive.push(ty, Operation::OptionalNone, Trace::new());
+            let mut yes = Box::new(active.arm(ty, Some(some.id)));
+            let mut no = Box::new(inactive.arm(ty, Some(none.id)));
+            if index == 1 {
+                std::mem::swap(&mut yes, &mut no);
+            }
+            let mut trace = some.trace;
+            trace.extend(condition.trace.iter().cloned());
+            let value = outer.push(
+                ty,
+                Operation::If {
+                    condition: condition.id,
+                    yes,
+                    no,
+                },
+                trace,
+            );
+            guarded = outer;
+            (&guarded, value)
+        } else {
+            (&*f, payload)
+        };
         self.derived_request(
-            f,
+            frame,
             c.span,
             &sink,
             &payload,
@@ -300,7 +421,7 @@ impl<'a> Lower<'a, '_> {
             return Err(f.fail("invalid mutation options"));
         }
         let sink = string(f, &opts, "sink", "http")?;
-        let payload = self.http(f, &opts, false)?;
+        let payload = self.http(f, &opts, false, None)?;
         let effect = EffectId(self.lock.relations.active[&path]);
         let receiver = HandlerId(self.lock.handlers.active[&format!("{path}/receive")]);
         let mut body = self.frame(&f.file, true);
@@ -356,7 +477,7 @@ impl<'a> Lower<'a, '_> {
         let sink = string(f, &opts, "sink", "model")?;
         if opts
             .keys()
-            .any(|k| !matches!(k.as_str(), "sink" | "system" | "budget" | "tools"))
+            .any(|k| !matches!(k.as_str(), "sink" | "system" | "model" | "budget" | "tools"))
         {
             return Err(f.fail("unknown dialog option"));
         }
@@ -384,8 +505,11 @@ impl<'a> Lower<'a, '_> {
             values.push(self.literal(f, TypeDef::Int, Literal::Int { value: n.into() }));
         }
         let mut bindings = Map::new();
-        for (name, suffix, target) in [("addMessage", "add", "append"), ("stop", "stop", "cancel")]
-        {
+        for (name, suffix, target) in [
+            ("addMessage", "add", "append"),
+            ("stop", "stop", "cancel"),
+            ("clear", "clear", "reset"),
+        ] {
             let id = HandlerId(self.lock.handlers.active[&format!("{path}/{suffix}")]);
             let mut fields = Map::new();
             let mut events = Map::new();
@@ -416,33 +540,63 @@ impl<'a> Lower<'a, '_> {
         let mut tools = Map::new();
         if let Some(e) = opts.get("tools") {
             for (name, expr) in search::options(f, e)? {
-                let id = self
-                    .verb(f, expr)?
-                    .ok_or_else(|| f.fail("bind an exported verb for each tool"))?;
-                let handler = &self.plan.handlers[&id];
-                let TypeDef::Row { fields } =
-                    &self.plan.types[handler.argument_row_type.0 as usize]
-                else {
-                    return Err(f.fail("expected a tool event"));
+                let descriptor = if let Some(id) = self.verb(f, expr)? {
+                    let (event, result) = self
+                        .tool_signatures
+                        .get(&id)
+                        .ok_or_else(|| f.fail("expected a declared tool handler"))?;
+                    if !matches!(event, Ty::Record(_) | Ty::Row(..)) {
+                        return Err(f.fail("use a record event for a dialog tool"));
+                    }
+                    let input = self.data_schema(f, event)?;
+                    let result = if matches!(result, Ty::Void) {
+                        json!("unit")
+                    } else {
+                        self.data_schema(f, result)?
+                    };
+                    self.tools.insert(id);
+                    json!({"kind":"verb","handler":id.0,"input":input,"result":result})
+                } else {
+                    let target =
+                        if matches!(expr.get_inner_expression(), Expression::ObjectExpression(_)) {
+                            let options = search::options(f, expr)?;
+                            if options.len() != 2 || string(f, &options, "kind", "")? != "view" {
+                                return Err(f.fail("expected a view tool"));
+                            }
+                            *options
+                                .get("view")
+                                .ok_or_else(|| f.fail("missing tool view"))?
+                        } else {
+                            expr
+                        };
+                    let (id, signature, _) = match target.get_inner_expression() {
+                        Expression::StringLiteral(name) => self.tool_views.get(name.value.as_str()),
+                        Expression::Identifier(ident) => {
+                            self.graph.symbol(&f.file, ident).and_then(|key| {
+                                self.tool_views
+                                    .values()
+                                    .find(|(_, _, symbol)| symbol.as_ref() == Some(&key))
+                            })
+                        }
+                        _ => None,
+                    }
+                    .ok_or_else(|| f.fail("bind an exported view or verb for each tool"))?;
+                    let (arg, ret) = match signature {
+                        Ty::Function(args, ret, false) if args.len() == 1 => {
+                            (&args[0], ret.as_ref())
+                        }
+                        other => (&Ty::record([]), other),
+                    };
+                    if !matches!(arg, Ty::Record(_) | Ty::Row(..)) {
+                        return Err(f.fail("use record parameters for a view tool"));
+                    }
+                    json!({"kind":"view","view":id.0,"input":self.data_schema(f,arg)?,"result":self.data_schema(f,ret)?})
                 };
-                if fields.len() != 1
-                    || self.events[&id].get("input") != Some(&FieldId(0))
-                    || fields[&FieldId(0)].optional
-                    || self.plan.types[fields[&FieldId(0)].ty.0 as usize] != TypeDef::String
-                    || self.plan.types[handler.result.0 as usize] != TypeDef::Unit
-                {
-                    return Err(
-                        f.fail("tools require a verb with a string input and a unit result")
-                    );
-                }
-                self.tools.insert(id);
-                tools.insert(
-                    name,
-                    json!({"handler":id.0,"input":{"input":"string"},"result":"unit"}),
-                );
+                tools.insert(name, descriptor);
             }
         }
         values.push(self.text_value(f, &json!(tools).to_string()));
+        values.push(self.option_text(f, &opts, "model")?);
         let ty = self.layout(&values.iter().map(|v| v.ty).collect::<Vec<_>>());
         let payload = self.value_record(f, ty, &values);
         let input = InputId(self.lock.exports.active[&format!("response:{path}")]);

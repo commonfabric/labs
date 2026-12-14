@@ -66,6 +66,8 @@ struct Lower<'a, 'b> {
     projection: Option<(Frame, Vec<Parameter>)>,
     request_parameters: Vec<Parameter>,
     tools: Set<HandlerId>,
+    tool_signatures: Map<HandlerId, (Ty, Ty)>,
+    tool_views: Map<String, (ViewId, Ty, Option<Key>)>,
     regions: Map<(String, u32), Vec<[String; 2]>>,
 }
 
@@ -299,6 +301,8 @@ fn build(
             projection: None,
             request_parameters: vec![],
             tools: Set::new(),
+            tool_signatures: Map::new(),
+            tool_views: Map::new(),
         };
         for (key, name, _, _) in &handlers {
             l.handlers
