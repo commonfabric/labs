@@ -4,6 +4,7 @@ use super::*;
 use crate::schema::{
     Column, Value, index_name,
     key::{self, Kind},
+    table,
 };
 
 /// A grouped count or sum. The index covers the group and summand labels.
@@ -402,7 +403,7 @@ impl Snapshot<'_> {
     /// sensitive read falls back while the source has expiring contributors.
     pub fn aggregate_has_expiries(&self, target: RelationKey) -> Result<bool> {
         let source = self.catalog.definition(target)?.source;
-        let table = table(source);
+        let table = self.catalog.schema(source)?.table(source);
         let sql = format!(
             "SELECT 1 FROM {table} INDEXED BY {table}_exp WHERE expiry IS NOT NULL LIMIT 1"
         );

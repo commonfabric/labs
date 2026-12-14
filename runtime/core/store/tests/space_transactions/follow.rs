@@ -634,3 +634,144 @@ pub(super) fn memory_round_trip() {
     assert_eq!(store.take_work().bytes_written, 0);
     store.park().unwrap();
 }
+
+#[test]
+fn release_schema_needs_the_same_transaction_and_the_exact_signed_plan() {
+    use commonfabric_core_store::space::follow::ReleaseInstall;
+    let mut store = Store::open_in_memory().unwrap();
+    owner(&mut store);
+    let id = follow(&mut store);
+    let server = SigningKey::from_seed(&[91; 32]);
+    let next = plan(LINEAGE, 1, 2);
+    let hash = executable_hash(&next).unwrap();
+    let install = |digest| ReleaseInstall {
+        number: 1,
+        prior: [0; 32],
+        digest,
+        restored_position: None,
+        migration: None,
+        evidence: None,
+    };
+    for attempt in 0..3 {
+        let admission = fresh(&mut store, OWNER, 11, 2 + attempt);
+        let result = submit(&mut store, &event(&admission), |tx| {
+            let Statement::Upgrade(mut record) = upgrade(&server, id, 1).statement else {
+                unreachable!()
+            };
+            record.prior_plan = [0; 32];
+            record.new_plan = hash.0;
+            record.position = tx.positions.space_position;
+            let signed = Statement::Upgrade(record).sign(&server).unwrap();
+            let digest = signed.digest().unwrap();
+            tx.writer
+                .advance_follow_installed(server.did(), &signed, observation(None))?;
+            if attempt == 0 {
+                tx.install_release(&plan(LINEAGE, 3, 4), install(digest))?;
+            }
+            tx.install_release(&next, install(digest))?;
+            if attempt == 1 {
+                tx.install_release(&next, install(digest))?;
+            }
+            Ok(Value::Unit.into())
+        });
+        assert_eq!(result.is_ok(), attempt == 2);
+        assert_eq!(
+            store.list_upgrade_records(id).unwrap().len(),
+            usize::from(attempt == 2)
+        );
+        assert_eq!(
+            store
+                .reader()
+                .unwrap()
+                .read(|s| s.plan_bytes(hash))
+                .unwrap()
+                .is_some(),
+            attempt == 2
+        );
+        assert!(store.install_plan(&next).is_err());
+    }
+}
+
+#[test]
+fn reference_registration_and_scoped_follow_commit_together() {
+    use commonfabric_core_store::instances::PatternReference;
+    let mut store = Store::open_in_memory().unwrap();
+    owner(&mut store);
+    store.prepare_instances().unwrap();
+    let next = plan(LINEAGE, 1, 2);
+    store.install_plan(&next).unwrap();
+    let admission = fresh(&mut store, OWNER, 10, 1);
+    submit(&mut store, &event(&admission), |tx| {
+        tx.record_standing_follow(
+            StandingScope {
+                publisher: Some(HOME.publisher),
+                source_space: Some(HOME.source_space),
+            },
+            SETTINGS,
+            &[],
+        )?;
+        Ok(Value::Unit.into())
+    })
+    .unwrap();
+    store.set_reference_publisher(std::sync::Arc::new(|home, lineage, actor| {
+        assert_eq!((home, lineage, actor), (HOME.source_space, LINEAGE, OWNER));
+        Some((HOME.publisher, 123))
+    }));
+    let r = PatternReference {
+        home: HOME.source_space,
+        lineage: LINEAGE,
+        hash: executable_hash(&next).unwrap().0,
+        inputs: Default::default(),
+    };
+    assert!(
+        store
+            .write(|w| {
+                w.register_pattern(&r)?;
+                assert!(w.is_lineage_followed(LINEAGE)?);
+                Err::<(), _>(Error::Format("Abort registration"))
+            })
+            .is_err()
+    );
+    assert!(store.reference_homes().unwrap().is_empty());
+    assert!(store.list_follows().unwrap().is_empty());
+    store.write(|w| w.register_pattern(&r)).unwrap();
+    let f = store.list_follows().unwrap()[0];
+    assert_eq!(
+        (f.target, f.origin.owner, f.settings),
+        (HOME, OWNER, SETTINGS)
+    );
+    store.write(|w| w.unfollow_lineage(LINEAGE)).unwrap();
+    store.write(|w| w.register_pattern(&r)).unwrap();
+    assert!(!store.is_lineage_followed(LINEAGE).unwrap());
+    assert_eq!(store.list_standing_follows().unwrap().len(), 1);
+}
+
+#[test]
+fn automatic_refusal_is_local_to_one_follow_and_release_across_restart() {
+    use commonfabric_core_store::space::follow::Refusal;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("space.sqlite");
+    let mut store = Store::open(&path).unwrap();
+    owner(&mut store);
+    let id = follow(&mut store);
+    store
+        .refuse_release(
+            id,
+            [4; 32],
+            Refusal {
+                reason: "guard".into(),
+                changes: Some(vec![1]),
+                difference: Some(vec![2]),
+            },
+        )
+        .unwrap();
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert!(store.release_refusal(id, [5; 32]).unwrap().is_none());
+    assert!(store.release_refusal([3; 32], [4; 32]).unwrap().is_none());
+    let r = store.release_refusal(id, [4; 32]).unwrap().unwrap();
+    assert_eq!(r.reason, "guard");
+    assert_eq!(r.changes, Some(vec![1]));
+    assert_eq!(r.difference, Some(vec![2]));
+    assert!(store.list_upgrade_records(id).unwrap().is_empty());
+}

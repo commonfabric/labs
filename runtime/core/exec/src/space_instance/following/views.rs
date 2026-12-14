@@ -102,6 +102,7 @@ pub struct FollowView {
     pub settings: Settings,
     pub active: bool,
     pub lineage: Option<Follow>,
+    pub scope: StandingScope,
     pub upgrades: Vec<Vec<u8>>,
     pub state: State,
     pub stage: Option<Stage>,
@@ -120,8 +121,12 @@ impl FollowView {
             self.issuer_role.map(|r| Value::Enum(r as u32)),
             Some(Value::Bool(self.active)),
             f.map(|f| bytes(f.target.lineage)),
-            f.map(|f| bytes(f.target.source_space)),
-            f.map(|f| bytes(f.target.publisher.0)),
+            f.map(|f| f.target.source_space)
+                .or(self.scope.source_space)
+                .map(bytes),
+            f.map(|f| f.target.publisher)
+                .or(self.scope.publisher)
+                .map(|p| bytes(p.0)),
             f.map(|f| bytes(f.follow_id)),
             Some(Value::Enum(self.settings.mode as u32)),
             number(self.settings.hold_ms),
@@ -235,6 +240,7 @@ impl SpaceInstance {
                 settings: f.settings,
                 active,
                 lineage: Some(f),
+                scope: StandingScope::default(),
                 upgrades,
                 state,
                 stage,
@@ -248,6 +254,7 @@ impl SpaceInstance {
                 settings: s.settings,
                 active,
                 lineage: None,
+                scope: s.scope,
                 upgrades: vec![],
                 state: if active {
                     State::Current

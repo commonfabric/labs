@@ -251,6 +251,8 @@ impl Sequencer<'_> {
                     imports,
                     std::slice::from_ref(root),
                     Some(&checked),
+                    None,
+                    true,
                     &mut source::existing_visibility,
                 )
             })),

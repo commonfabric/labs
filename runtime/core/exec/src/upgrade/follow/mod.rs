@@ -3,6 +3,8 @@
 
 mod carry;
 mod identity;
+mod migration;
+pub use migration::Migration;
 mod reach;
 mod replacement;
 

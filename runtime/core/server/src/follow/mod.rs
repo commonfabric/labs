@@ -112,6 +112,15 @@ impl Service {
         let Some(rt) = self.runtime.get() else {
             return Ok(());
         };
+        let host = rt.host.clone();
+        live.core
+            .set_reference_publisher(Arc::new(move |source, lineage, issuer| {
+                let dir = host.upgrade()?;
+                Some((
+                    stage::publisher(&dir, source, lineage, issuer)?,
+                    now() as i64,
+                ))
+            }));
         let id = live.core.space_id();
         let mut active = BTreeSet::new();
         let mut keys = BTreeSet::new();

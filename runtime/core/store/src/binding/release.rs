@@ -1,0 +1,447 @@
+//! A private SQLite generation for a release. Ordinary writes continue
+//! against the published tables. Triggers remember affected identities
+//! until the last writer turn drains them and publishes the catalog.
+
+use super::*;
+use std::collections::VecDeque;
+
+type Id = [u8; 32];
+
+/// Unpublished layouts, bound to the candidate and the exact source tables.
+pub struct ReleaseMigration {
+    _lease: Arc<()>,
+    plan: PlanHash,
+    jobs: BTreeMap<RelationKey, Job>,
+    scans: VecDeque<Scan>,
+}
+
+struct Job {
+    schema: Schema,
+    sources: BTreeMap<RelationKey, Schema>,
+    indexes: Vec<Index>,
+}
+
+struct Scan {
+    dest: RelationKey,
+    source: RelationKey,
+    after: Vec<u8>,
+}
+
+const STALE: Error = Error::Format("Stale release migration");
+
+impl ReleaseMigration {
+    /// Installs private indexes before copying any data. The layout number
+    /// gives every attempt a fresh name, including after a process crash.
+    pub fn begin(
+        store: &mut Store,
+        candidate: &ExecutablePlan,
+        work: BTreeMap<RelationId, BTreeSet<RelationId>>,
+    ) -> Result<Self> {
+        let plan = executable_hash(candidate)?;
+        let lineage = candidate.header.lineage;
+        let mut schemas = Schema::derive(candidate).map_err(Error::Format)?;
+        let mut jobs = BTreeMap::new();
+        let mut scans = VecDeque::new();
+        store.write(|w| {
+            w.write_op(|db| {
+                let mut catalog = w.catalog.clone();
+                db.batch(
+                    "CREATE TABLE IF NOT EXISTS release_spares(
+                lineage BLOB, relation INTEGER, generation INTEGER, schema BLOB NOT NULL,
+                PRIMARY KEY(lineage,relation,generation)) WITHOUT ROWID",
+                )?;
+                for (relation, inputs) in work {
+                    let dest = RelationKey { lineage, relation };
+                    if catalog.aggregates.contains_key(&dest) || inputs.is_empty() {
+                        return Err(Error::Format("Invalid release rewrite"));
+                    }
+                    let mut schema = schemas.remove(&relation).ok_or(STALE)?;
+                    schema.layout = catalog
+                        .layouts
+                        .last_key_value()
+                        .map_or(Some(1), |(&n, _)| n.checked_add(1))
+                        .ok_or(STALE)?;
+                    schema.generation = schema.layout;
+                    let table = schema.table(dest);
+                    let packed = schema
+                        .fields
+                        .iter()
+                        .filter_map(|(&field, def)| (!def.column).then_some((field, def.kind)))
+                        .collect();
+                    let layout = Layout::new(schema.layout, packed);
+                    db.execute(
+                        "INSERT INTO layouts VALUES (?,?,?)",
+                        params![schema.layout, table, to_bytes(&layout)?],
+                    )?;
+                    catalog
+                        .layouts
+                        .insert(schema.layout, (table.clone(), layout));
+                    spare(db, dest, &schema)?;
+                    db.batch(&schema.create_table(&table))?;
+                    for ddl in schema.create_indexes(&table) {
+                        db.batch(&ddl)?;
+                    }
+                    rows::cover_windows(db, candidate, dest, &schema)?;
+                    db.batch(&format!(
+                        "CREATE TABLE {table}_dirty(id BLOB PRIMARY KEY) WITHOUT ROWID"
+                    ))?;
+                    let mut sources = BTreeMap::new();
+                    for relation in inputs {
+                        let source = RelationKey { lineage, relation };
+                        let old = catalog.schema(source)?;
+                        let name = old.table(source);
+                        for (op, row) in [("INSERT", "NEW"), ("DELETE", "OLD"), ("UPDATE", "NEW")] {
+                            db.batch(&format!(
+                                "CREATE TRIGGER {table}_{name}_{op} AFTER {op} ON {name}
+                             BEGIN INSERT INTO {table}_dirty VALUES ({row}.id)
+                             ON CONFLICT DO NOTHING; END"
+                            ))?;
+                        }
+                        sources.insert(source, old.clone());
+                        scans.push_back(Scan {
+                            dest,
+                            source,
+                            after: vec![],
+                        });
+                    }
+                    let indexes = schema.indexes.keys().map(|s| index_id(s)).collect();
+                    jobs.insert(
+                        dest,
+                        Job {
+                            schema,
+                            sources,
+                            indexes,
+                        },
+                    );
+                }
+                w.installed.set(catalog).map_err(|_| STALE)
+            })
+        })?;
+        let lease = Arc::new(());
+        store
+            .release_jobs
+            .entry(lineage)
+            .or_default()
+            .push(Arc::downgrade(&lease));
+        Ok(Self {
+            _lease: lease,
+            plan,
+            jobs,
+            scans,
+        })
+    }
+
+    /// Copies one primary-key page, or revisits a page changed by writers.
+    /// The caller discards the stage after any failed transaction.
+    pub fn turn(
+        &mut self,
+        store: &mut Store,
+        limit: u32,
+        mut transform: impl FnMut(RelationId, BTreeMap<RelationId, Row>, &[Index]) -> Result<Row>,
+    ) -> Result<bool> {
+        if limit == 0 {
+            return Err(STALE);
+        }
+        store.write(|w| {
+            w.write_op(|db| {
+                let (dest, ids) = if let Some(scan) = self.scans.front_mut() {
+                    let src = &self.jobs[&scan.dest].sources[&scan.source];
+                    if w.catalog.schema(scan.source)? != src {
+                        return Err(STALE);
+                    }
+                    let name = src.table(scan.source);
+                    let ids = db.query(
+                        &format!("SELECT id FROM {name} WHERE id>? ORDER BY id LIMIT ?"),
+                        params![scan.after, limit],
+                        |r| r.get::<_, Id>(0),
+                    )?;
+                    let dest = scan.dest;
+                    if ids.len() < limit as usize {
+                        self.scans.pop_front();
+                    } else {
+                        scan.after = ids.last().unwrap().to_vec();
+                    }
+                    (dest, ids)
+                } else {
+                    let Some(page) = self.dirty(db, limit)? else {
+                        return Ok(true);
+                    };
+                    page
+                };
+                let job = &self.jobs[&dest];
+                let name = job.schema.table(dest);
+                for id in ids {
+                    let mut sources = BTreeMap::new();
+                    for &source in job.sources.keys() {
+                        if let Some(row) = w.get(source, &id)? {
+                            sources.insert(source.relation, row);
+                        }
+                    }
+                    if sources.is_empty() {
+                        remove(db, w.catalog, &name, &job.schema, id)?;
+                    } else {
+                        if sources.len() != job.sources.len() {
+                            return Err(Error::Format("Missing migration input"));
+                        }
+                        let sql = "SELECT class,position FROM label_deadlines
+                             WHERE lineage=? AND relation=? AND row_id=?";
+                        let deadlines =
+                            db.query(sql, params![dest.lineage.0, dest.relation.0, id], |r| {
+                                Ok((r.get::<_, u32>(0)?, r.get::<_, i64>(1)?))
+                            })?;
+                        let row = transform(dest.relation, sources, &job.indexes)?;
+                        for (class, position) in deadlines {
+                            let preserved =
+                                crate::labels::row_label_positions(&row).any(|(p, c)| {
+                                    c == class && (position == -1 || p.encode() == position)
+                                });
+                            if !preserved {
+                                return Err(Error::Format(
+                                    "Migration changed a timed label binding",
+                                ));
+                            }
+                        }
+                        if row.id != id {
+                            return Err(STALE);
+                        }
+                        rows::upsert(db, w.catalog, &name, &name, &job.schema, &row)?;
+                    }
+                    db.execute(&format!("DELETE FROM {name}_dirty WHERE id=?"), [id])?;
+                }
+                Ok(self.scans.is_empty() && self.dirty(db, 1)?.is_none())
+            })
+        })
+    }
+
+    fn dirty(&self, db: &Database, limit: u32) -> Result<Option<(RelationKey, Vec<Id>)>> {
+        for (&key, job) in &self.jobs {
+            let name = job.schema.table(key);
+            let ids = db.query(
+                &format!("SELECT id FROM {name}_dirty ORDER BY id LIMIT ?"),
+                [limit],
+                |r| r.get(0),
+            )?;
+            if !ids.is_empty() {
+                return Ok(Some((key, ids)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Runs inside the signed installation. Dropping the dirty tables also
+    /// changes SQLite's schema cookie so open readers reload their catalogs.
+    pub(super) fn publish(
+        &self,
+        db: &Database,
+        catalog: &mut Catalog,
+        plan: &ExecutablePlan,
+    ) -> Result<()> {
+        if executable_hash(plan)? != self.plan
+            || !self.scans.is_empty()
+            || self.dirty(db, 1)?.is_some()
+        {
+            return Err(STALE);
+        }
+        for job in self.jobs.values() {
+            for (&key, schema) in &job.sources {
+                if catalog.schema(key)? != schema {
+                    return Err(STALE);
+                }
+            }
+        }
+        for (&key, job) in &self.jobs {
+            let schema = &job.schema;
+            let name = schema.table(key);
+            detach(db, &name)?;
+            db.batch(&format!("DROP TABLE {name}_dirty"))?;
+            if db.execute(
+                "DELETE FROM release_spares WHERE lineage=? AND relation=? AND generation=?",
+                params![key.lineage.0, key.relation.0, schema.generation],
+            )? != 1
+            {
+                return Err(STALE);
+            }
+            if let Some(old) = catalog.schemas.insert(key, schema.clone()) {
+                spare(db, key, &old)?;
+            }
+            db.execute(
+                "INSERT OR REPLACE INTO relation_schema VALUES(?,?,?)",
+                params![key.lineage.0, key.relation.0, to_bytes(schema)?],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn spare(db: &Database, key: RelationKey, schema: &Schema) -> Result<()> {
+    db.execute(
+        "INSERT INTO release_spares VALUES(?,?,?,?)",
+        params![
+            key.lineage.0,
+            key.relation.0,
+            schema.generation,
+            to_bytes(schema)?
+        ],
+    )?;
+    Ok(())
+}
+
+fn detach(db: &Database, name: &str) -> Result<()> {
+    for trigger in db.query(
+        "SELECT name FROM sqlite_schema WHERE type='trigger' AND name GLOB ?",
+        [format!("{name}_r_*")],
+        |r| r.get::<_, String>(0),
+    )? {
+        if !trigger
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(STALE);
+        }
+        db.batch(&format!("DROP TRIGGER {trigger}"))?;
+    }
+    Ok(())
+}
+
+fn remove(db: &Database, catalog: &Catalog, name: &str, schema: &Schema, id: Id) -> Result<()> {
+    let select = format!(
+        "SELECT {} FROM {name} WHERE id=?",
+        schema.value_columns().join(", ")
+    );
+    if let Some(row) = rows::select_rows(db, &select, [id], schema)?.pop() {
+        for hash in row.blob_hashes(catalog, name, schema)? {
+            release_blob(db, &hash)?;
+        }
+        db.execute(&format!("DELETE FROM {name} WHERE id=?"), [id])?;
+    }
+    Ok(())
+}
+
+impl Store {
+    /// Detects changes such as promoting a packed column for a new query.
+    pub fn changed_release_layouts(&self, candidate: &ExecutablePlan) -> Result<Vec<RelationId>> {
+        let mut changed = Vec::new();
+        for (relation, mut schema) in Schema::derive(candidate).map_err(Error::Format)? {
+            let key = RelationKey {
+                lineage: candidate.header.lineage,
+                relation,
+            };
+            if let Some(prior) = self.catalog.schemas.get(&key) {
+                schema.generation = prior.generation;
+                schema.layout = prior.layout;
+                if &schema != prior {
+                    changed.push(relation);
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Reclaims a bounded page of a retired or abandoned generation. Run
+    /// between attempts for this lineage, never on the opening path.
+    pub fn reclaim_release(&mut self, lineage: LineageId, limit: u32) -> Result<bool> {
+        if limit == 0 {
+            return Err(STALE);
+        }
+        if let Some(jobs) = self.release_jobs.get_mut(&lineage) {
+            jobs.retain(|job| job.strong_count() > 0);
+            if !jobs.is_empty() {
+                return Ok(false);
+            }
+        }
+        if self
+            .db
+            .query(
+                "SELECT 1 FROM sqlite_schema WHERE name='release_spares'",
+                [],
+                |_| Ok(()),
+            )?
+            .is_empty()
+            || self
+                .db
+                .query(
+                    "SELECT 1 FROM release_spares WHERE lineage=? LIMIT 1",
+                    [lineage.0],
+                    |_| Ok(()),
+                )?
+                .is_empty()
+        {
+            return Ok(false);
+        }
+        // Deleting a row can rebalance every secondary index. SQLite
+        // rolls the page back at its WAL bound, so retry from the same IDs.
+        let mut rows = limit;
+        loop {
+            match self.write(|w| reclaim_page(w, lineage, rows)) {
+                Err(Error::WalBudgetExceeded) if rows > 1 => rows /= 2,
+                result => return result,
+            }
+        }
+    }
+}
+
+fn reclaim_page(w: &Writer<'_>, lineage: LineageId, limit: u32) -> Result<bool> {
+    w.write_op(|db| {
+        // Detach abandoned stages before deleting their former inputs.
+        // Otherwise cleanup itself would generate a dirty ID per row.
+        let sql = "SELECT relation,schema FROM release_spares
+                   WHERE lineage=? ORDER BY generation DESC LIMIT 1";
+        let Some((relation, bytes)) = db
+            .query(sql, [lineage.0], |r| {
+                Ok((RelationId(r.get(0)?), r.get::<_, Vec<u8>>(1)?))
+            })?
+            .pop()
+        else {
+            return Ok(false);
+        };
+        let key = RelationKey { lineage, relation };
+        let schema: Schema = from_bytes(&bytes)?;
+        if w.catalog
+            .schemas
+            .get(&key)
+            .is_some_and(|live| live.generation == schema.generation)
+        {
+            return Err(STALE);
+        }
+        let name = schema.table(key);
+        let dirty = format!("{name}_dirty");
+        if !db
+            .query(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
+                [&dirty],
+                |_| Ok(()),
+            )?
+            .is_empty()
+        {
+            detach(db, &name)?;
+            // A crash can leave an arbitrary number of concurrent writes
+            // tracked. Reclaim their IDs under the same budget as row data.
+            let sql = format!(
+                "DELETE FROM {dirty} WHERE id IN
+                             (SELECT id FROM {dirty} ORDER BY id LIMIT ?)"
+            );
+            if db.execute(&sql, [limit])? == limit as usize {
+                return Ok(true);
+            }
+            db.batch(&format!("DROP TABLE {dirty}"))?;
+            return Ok(true);
+        }
+        let sql = format!("SELECT id FROM {name} ORDER BY id LIMIT ?");
+        let ids = db.query(&sql, [limit], |r| r.get::<_, Id>(0))?;
+        for &id in &ids {
+            remove(db, w.catalog, &name, &schema, id)?;
+        }
+        if ids.len() < limit as usize {
+            db.batch(&format!("DROP TABLE {name}"))?;
+            db.execute(
+                "DELETE FROM release_spares WHERE lineage=? AND relation=? AND generation=?",
+                params![lineage.0, relation.0, schema.generation],
+            )?;
+            db.execute("DELETE FROM layouts WHERE relation=?", [&name])?;
+            let mut catalog = w.catalog.clone();
+            catalog.layouts.retain(|_, (table, _)| table != &name);
+            w.installed.set(catalog).map_err(|_| STALE)?;
+        }
+        Ok(true)
+    })
+}

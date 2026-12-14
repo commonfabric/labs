@@ -170,7 +170,7 @@ impl LabelPosition {
         })
     }
 
-    fn encode(self) -> i64 {
+    pub(crate) fn encode(self) -> i64 {
         let (tag, id) = match self {
             Self::RowDeclared => (0, 0),
             Self::RowDerived => (1, 0),
