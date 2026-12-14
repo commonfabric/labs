@@ -252,7 +252,8 @@ function blockedAttribute(name: string): boolean {
     BLOCKED_ATTRIBUTES.has(name);
 }
 
-function scalarText(value: unknown): string | undefined {
+/** Formats a display scalar without coercing objects. */
+export function scalarText(value: unknown): string | undefined {
   switch (typeof value) {
     case "string":
     case "number":
@@ -264,7 +265,7 @@ function scalarText(value: unknown): string | undefined {
 }
 
 /** Validates URL syntax while retaining the original DOM string. */
-function safeUrl(value: string): boolean {
+export function safeUrl(value: string): boolean {
   if (value === "") return true;
   if (
     !/^(?:https?:\/\/|mailto:|\/(?!\/)|\.\.?\/|#)/i.test(value) ||
@@ -283,6 +284,18 @@ function propertyWriter(
 ): Writer {
   if (component && element.localName === "cf-tabs" && property === "$value") {
     property = "value";
+  }
+  // These inputs require an explicit data binding. The HTML attribute
+  // named `profile` remains a URL sink.
+  if (
+    component && (
+      (element.localName === "cf-cell-link" && property === "$cell") ||
+      (element.localName === "cf-profile-badge" &&
+        (property === "profile" || property === "$profile"))
+    )
+  ) {
+    const binding = registry?.bindProperty?.(element, property);
+    return binding ? bindingWriter(binding) : { write: () => false };
   }
   const lower = property.toLowerCase();
   if (
@@ -305,23 +318,7 @@ function propertyWriter(
     };
   }
   const binding = registry?.bindProperty?.(element, property);
-  if (binding) {
-    if (typeof binding === "function") {
-      return {
-        write(value) {
-          binding(value);
-          return true;
-        },
-      };
-    }
-    return {
-      write(value) {
-        binding.write(value);
-        return true;
-      },
-      dispose: binding.dispose?.bind(binding),
-    };
-  }
+  if (binding) return bindingWriter(binding);
   const custom = component && element.localName.includes("-");
   if (!custom && !SAFE_PROPERTIES.has(property)) return { write: () => false };
   const existed = property in element;
@@ -341,5 +338,26 @@ function propertyWriter(
         value === undefined ? initial : value,
       );
     },
+  };
+}
+
+/** Adapts a registered component's writer to the sink result contract. */
+function bindingWriter(
+  binding: ComponentBinding | ComponentBinding["write"],
+): Writer {
+  if (typeof binding === "function") {
+    return {
+      write(value) {
+        binding(value);
+        return true;
+      },
+    };
+  }
+  return {
+    write(value) {
+      binding.write(value);
+      return true;
+    },
+    dispose: binding.dispose?.bind(binding),
   };
 }

@@ -1,5 +1,51 @@
 # Part 2 integration tracker
 
+## Wave 78b · Row view settlement
+
+**The checkbox now toggles in both directions. All ten Home cases pass the
+Profile click.** One of six unchanged pattern files passes in full. Across seven
+suites, two passed, four failed in their test bodies and one failed in setup.
+Six steps passed and ten failed. The disabled checkbox step never ran.
+
+| Chrome file                                                | Port | Earlier passes | Current passes | First remaining blocker                                        |
+| ---------------------------------------------------------- | ---: | -------------: | -------------: | -------------------------------------------------------------- |
+| [Checkbox](./cf-checkbox.test.ts)                          | 8293 |            2/3 |            3/3 | Separate disabled suite throws at line 158 before its one step |
+| [Private inbox](./home-private-inbox.test.ts)              | 8294 |            0/1 |            0/1 | No trusted `CreateProfile` target at line 66                   |
+| [Profile reload](./home-profile-reload-durability.test.ts) | 8295 |            0/2 |            0/2 | Both wait for `rt.idle()` at line 64                           |
+| [Profile](./home-profile.test.ts)                          | 8296 |            0/5 |            0/5 | All five wait for `rt.idle()` at line 127                      |
+| [Rehydration](./home-rehydration-churn.test.ts)            | 8297 |            0/2 |            0/2 | Both wait for `rt.allSynced()` at line 93                      |
+| [Counter](./counter.test.ts)                               | 8298 |            3/3 |            3/3 | None. Initial value, live update and refresh passed            |
+
+Earlier counts come from Wave 73b for Checkbox, 74a for Counter and 76c for
+Home. Checkbox counts include only the bound control suite in both runs. The
+other suite explicitly throws `Row fixture missing for cf-checkbox-disabled.tsx`
+on the row engine.
+
+Each Home failure followed a 15,000 ms wait with Profile content in the DOM. The
+row shell exposes `commonfabric.viewSettled()`. It has no legacy
+`commonfabric.rt`. The reload cases cover single and rapid creates. The five
+Profile cases cover creation, appending, editing, changing the default and
+keyboard submission. The rehydration cases cover recommits and a post-reload
+create. These waits precede the operations those cases set out to check. In the
+inbox case the local Create profile button lacks the trusted
+`data-ui-action="CreateProfile"` that the helper requires. No profile durability
+or private inbox assertion passed.
+
+All five shell steps passed on port 8292. The packaged Home test held back a
+real event receipt across two animation frames and observed settlement only
+after release, a worker tick and the Profile summary in the DOM. The linked
+device reload and all three entry cases passed.
+
+The run used `deno task row-assets` with prebuilt browser Wasm, build
+`3c2cee1ebe6a27997428232da4514acc33526186dd367f92141c870044f9e83b`. Each pattern
+file used a fresh loopback deployment serving that directory,
+`CF_INTEGRATION_ENGINE=row`, `CF_ROW_SERVER` set to its HTTP origin,
+`CF_WAIT_FOR_CONDITION_TIMEOUT_MS=15000` and
+`deno test -A --frozen --no-check --shuffle=78`. The shell command used
+`CF_ROW_LISTEN=127.0.0.1:8292` and `CF_ROW_TEST_PORT=8292` with type checking
+enabled. Temporary build adapters selected the shared binaries, libraries and
+Wasm. Only disposable test helpers linked against those libraries.
+
 ## Wave 76c Home
 
 **Chrome can switch Home tabs. All ten browser cases stop before the first
@@ -22,8 +68,8 @@ Each Chrome case reported
 ms. Every last probe showed `visible: true` and `disabled: false`.
 [`settleAndMarkTargets`](./cfc-browser-helpers.ts#L398-L401) returns false
 before it searches for the control when `globalThis.commonfabric?.viewSettled`
-is absent. The row shell exposes no such method. None of the ten cases reached a
-profile write or a later assertion.
+is absent. The Wave 76c shell exposed no such method. None of the ten cases
+reached a profile write or a later assertion.
 
 An independent Chrome run clicked Profile, Favorites, Self, Agent runs, Chats,
 Social spaces, Spaces and Profile again. Each click showed just the requested
@@ -356,7 +402,7 @@ equivalent behavior.
 | [cell-flip-shaping.test.ts](./cell-flip-shaping.test.ts)                                                           | Shape input echo                    | Other   | `not-run`                        | Instrumented renderer writes and scheduler wake counts.                                               |
 | [cellset-lww-lost-update.test.ts](./cellset-lww-lost-update.test.ts)                                               | LWW list                            | Multi   | `not-run`                        | Blind remove and concurrent push on the same cell.                                                    |
 | [cellset-lww.test.ts](./cellset-lww.test.ts)                                                                       | Drafted chat                        | Multi   | `not-run`                        | Concurrent writes to a bound scalar cell.                                                             |
-| [cf-checkbox.test.ts](./cf-checkbox.test.ts)                                                                       | Checkbox cell and disabled fixture  | Shell   | `needs-step-or-assertion-change` | Two cases pass. Click requires viewSettled. Disabled fixture missing.                                 |
+| [cf-checkbox.test.ts](./cf-checkbox.test.ts)                                                                       | Checkbox cell and disabled fixture  | Shell   | `needs-step-or-assertion-change` | All three bound steps pass. Disabled fixture missing in setup at L158.                                |
 | [cf-code-editor-collaboration.test.ts](./cf-code-editor-collaboration.test.ts)                                     | Collaborative code editor           | Shell   | `not-run`                        | No port of the two-browser editor fixture or cell observer.                                           |
 | [cf-code-editor.test.ts](./cf-code-editor.test.ts)                                                                 | Code editor cell                    | Shell   | `needs-step-or-assertion-change` | All 28 mounts succeeded. The control has no CodeMirror _editorView.                                   |
 | [cf-iframe-bridge-multi-user.test.ts](./cf-iframe-bridge-multi-user.test.ts)                                       | Iframe bridge                       | Shell   | `not-run`                        | Guest bridge and per-user host cells.                                                                 |
@@ -429,10 +475,10 @@ equivalent behavior.
 | [fetch-json.test.ts](./fetch-json.test.ts)                                                                         | Fetch JSON                          | Shell   | `not-run`                        | No port of the HTTP example.                                                                          |
 | [home-interface-schemas.test.ts](./home-interface-schemas.test.ts)                                                 | Home                                | Other   | `passes-unchanged`               | Legacy runtime only, 1/1 schema step. No row coverage.                                                |
 | [home-interface-upgrade.test.ts](./home-interface-upgrade.test.ts)                                                 | Home                                | Other   | `passes-unchanged`               | Legacy runtime only, 8/8 upgrade steps. No row coverage.                                              |
-| [home-private-inbox.test.ts](./home-private-inbox.test.ts)                                                         | Home                                | Shell   | `needs-step-or-assertion-change` | Profile visible at L64. Missing viewSettled blocks 1 case.                                            |
-| [home-profile-reload-durability.test.ts](./home-profile-reload-durability.test.ts)                                 | Home                                | Shell   | `needs-step-or-assertion-change` | Profile visible at L99. Missing viewSettled blocks 2 cases.                                           |
-| [home-profile.test.ts](./home-profile.test.ts)                                                                     | Home                                | Shell   | `needs-step-or-assertion-change` | Profile visible at L190 and four other clicks. Missing viewSettled blocks 5 cases.                    |
-| [home-rehydration-churn.test.ts](./home-rehydration-churn.test.ts)                                                 | Home                                | Shell   | `needs-step-or-assertion-change` | Profile visible at L117. Missing viewSettled blocks 2 cases.                                          |
+| [home-private-inbox.test.ts](./home-private-inbox.test.ts)                                                         | Home                                | Shell   | `needs-step-or-assertion-change` | Profile click passes. No trusted CreateProfile target at L66.                                         |
+| [home-profile-reload-durability.test.ts](./home-profile-reload-durability.test.ts)                                 | Home                                | Shell   | `needs-step-or-assertion-change` | Profile click passes. Both cases wait for rt.idle() at L64.                                           |
+| [home-profile.test.ts](./home-profile.test.ts)                                                                     | Home                                | Shell   | `needs-step-or-assertion-change` | Profile clicks pass. All five cases wait for rt.idle() at L127.                                       |
+| [home-rehydration-churn.test.ts](./home-rehydration-churn.test.ts)                                                 | Home                                | Shell   | `needs-step-or-assertion-change` | Profile click passes. Both cases wait for rt.allSynced() at L93.                                      |
 | [home-shared-space-catalog.test.ts](./home-shared-space-catalog.test.ts)                                           | Home catalog                        | Other   | `passes-unchanged`               | Legacy runtime only, 57/57 catalog steps. No row coverage.                                            |
 | [iframe-donut-menu.test.ts](./iframe-donut-menu.test.ts)                                                           | Donut menu                          | Shell   | `not-run`                        | Iframe guest driver and legacy guest UI.                                                              |
 | [iframe-firebreak-commons.test.ts](./iframe-firebreak-commons.test.ts)                                             | Firebreak Commons                   | Shell   | `not-run`                        | Iframe guest actions and local selection.                                                             |

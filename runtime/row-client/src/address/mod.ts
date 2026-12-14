@@ -141,6 +141,12 @@ export function encodeAddressComponent(address: Address): string {
   return encode(formatAddress(address));
 }
 
+/** Returns the shell route for a canonical address in the current deployment. */
+export function rowPath(address: string, embed: boolean) {
+  const target = encodeAddressComponent(parseAddressStrict(address));
+  return (embed ? "/.embed/row/" : "/row/") + target;
+}
+
 /** Merges a relative path before decoding escaped slashes (RFC 3986 §5.2). */
 function resolve(input: string, base?: Address): [Authority, string[]] {
   if (/[?#@]/.test(input) || input.startsWith("//")) refuse();

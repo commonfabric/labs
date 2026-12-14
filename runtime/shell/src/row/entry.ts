@@ -97,6 +97,8 @@ async function browserRuntime(
   route?: ReturnType<typeof readLocation> | "personal",
   assets?: PatternAssets,
 ) {
+  const page: typeof globalThis & { commonfabric?: Record<string, unknown> } =
+    globalThis;
   let session: RowSession;
   let primary: DeviceConnection;
   let pattern: Awaited<ReturnType<typeof mountPattern>>;
@@ -108,7 +110,11 @@ async function browserRuntime(
     panel?.().catch(report);
     const active = pattern;
     pattern = undefined;
-    active?.close().catch(report);
+    if (active) {
+      const api = page.commonfabric;
+      if (api?.viewSettled === active.whenSettled) delete api.viewSettled;
+      active.close().catch(report);
+    }
   }
   let stopped = false;
   let ending = false;
@@ -314,8 +320,13 @@ async function browserRuntime(
               await active?.close();
               return;
             }
+            if (!active) return;
             pattern = active;
-            active?.socket.addEventListener("close", () => {
+            page.commonfabric = {
+              ...page.commonfabric,
+              viewSettled: active.whenSettled,
+            };
+            active.socket.addEventListener("close", () => {
               if (pattern === active && !stopped && !ending) {
                 primary.socket.close();
               }

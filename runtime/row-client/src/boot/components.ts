@@ -2,6 +2,8 @@
 
 import { registerRowComponents } from "../../../ui/src/v2/row-components.ts";
 
+import { registerRowControls } from "../bindings/controls.ts";
+
 const styles = {
   "cf-theme": "display:block;color:inherit;font:inherit",
   "cf-screen": "display:flex;flex-direction:column;min-height:100%;gap:1rem",
@@ -11,7 +13,6 @@ const styles = {
     "display:inline-flex;align-items:center;padding:.15em .6em;border-radius:1em;background:#8882;font-size:.875em",
   "cf-avatar":
     "display:inline-grid;place-items:center;width:2.5em;aspect-ratio:1;border-radius:50%;overflow:hidden;background:#8882",
-  "cf-profile-badge": "display:inline-flex;align-items:center;gap:.5em",
   "cf-markdown": "display:block;line-height:1.5;overflow-wrap:anywhere",
 };
 
@@ -37,5 +38,6 @@ export function registerComponents() {
       },
     );
   }
+  registerRowControls();
   registerRowComponents();
 }

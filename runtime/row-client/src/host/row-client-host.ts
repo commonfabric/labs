@@ -80,6 +80,10 @@ export interface RowClientHostOptions {
   readonly onRenderIssues?: (issues: readonly RenderIssue[]) => void;
   readonly onLoadingChange?: (subId: number, loading: boolean) => void;
   readonly onSubscriptionRefused?: (subId: number) => void;
+
+  /** Includes journaled events replayed on this transport after reconnect. */
+  readonly hasPendingReplay?: () => boolean;
+
   /** Reports the caller-visible receipt after the frame has been applied. */
   readonly onOutcome?: (reply: EventOutcome) => void;
 
@@ -200,6 +204,9 @@ export class RowClientHost {
   #nextRequest = 0;
   #heldPlanHashes: readonly string[] = [];
   #dirty = false;
+  #editorPaints = 0;
+  #settlement?: PromiseWithResolvers<void>;
+  #cancelSettlement?: () => void;
   #cancelTurn: (() => void) | undefined;
   #cancelFrame: (() => void) | undefined;
   #tickQueued = false;
@@ -239,6 +246,18 @@ export class RowClientHost {
     readonly pendingEventSpace: (clientEventId: string) => string | undefined;
   } {
     return { pendingEventSpace: (id) => this.#pending.spaceFor(id) };
+  }
+
+  /**
+   * Waits for mounted baselines, terminal receipts and their worker and DOM
+   * updates through a quiet animation frame. A refused baseline or closed
+   * session rejects the wait.
+   */
+  whenSettled(): Promise<void> {
+    if (this.#closing) return Promise.reject(new Error("Row session closed"));
+    const wait = this.#settlement ??= Promise.withResolvers<void>();
+    this.#checkSettlement();
+    return wait.promise;
   }
 
   /** Opens a subscription. A subscription number identifies one view lifetime. */
@@ -396,6 +415,9 @@ export class RowClientHost {
     if (this.#closing) return this.#closing;
     // Cleanup can dispose the renderer once a synchronous callback returns.
     this.#closing = Promise.resolve().then(() => this.#releaseSession());
+    this.#cancelSettlement?.();
+    this.#settlement?.reject(new Error("Row session closed"));
+    this.#settlement = undefined;
     this.#cancelSources("Row session closed");
     this.#queue = [];
     this.#queuedDeliveryBytes = 0;
@@ -488,6 +510,13 @@ export class RowClientHost {
     const { subId, space } = target;
     const editor = new CollaborativeEditor(element, { subId, view, hole }, {
       core: this.#options.core,
+      trackPaint: (paint) => {
+        this.#editorPaints++;
+        paint.then(() => {
+          this.#editorPaints--;
+          this.#checkSettlement();
+        }, (error) => this.#fail(error));
+      },
       send: (message) => this.#send(message),
       submit: (edit) => {
         const event: EventMessage = {
@@ -1301,6 +1330,8 @@ export class RowClientHost {
     isolated = false,
   ): void {
     if (this.#closing) return;
+    this.#cancelSettlement?.();
+    this.#cancelSettlement = undefined;
     this.#queuedDeliveryBytes += deliveryBytes;
     this.#queue.push({ run, connectionScoped, deliveryBytes, recoveryFrame });
     if (this.#running) return;
@@ -1338,6 +1369,40 @@ export class RowClientHost {
       }
     }
     this.#running = false;
+    this.#checkSettlement();
+  }
+
+  /** Checks the same work queues on both sides of a quiet animation frame. */
+  #checkSettlement(flushed = false) {
+    const wait = this.#settlement;
+    if (
+      !wait || this.#cancelSettlement || this.#running || this.#queue.length ||
+      this.#dirty || this.#tickQueued || this.#editorPaints ||
+      this.#pending.pending || this.#deferredFrames.size ||
+      this.#recoveringSubs.size || this.#options.hasPendingReplay?.()
+    ) return;
+    for (const sub of this.#subscriptions.values()) {
+      if (!this.#connected || sub.loading) return;
+      if (!sub.confirmedWindow) {
+        this.#settlement = undefined;
+        wait.reject(new Error("Row subscription refused"));
+        return;
+      }
+    }
+    if (flushed) {
+      this.#settlement = undefined;
+      wait.resolve();
+      return;
+    }
+    // A new job invalidates this frame even when the job finishes inline.
+    const cancel = this.#scheduler.requestFrame(() => {
+      queueMicrotask(() => {
+        if (this.#cancelSettlement !== cancel) return;
+        this.#cancelSettlement = undefined;
+        this.#checkSettlement(true);
+      });
+    });
+    this.#cancelSettlement = cancel;
   }
 
   #fail(error: unknown): void {

@@ -9,6 +9,7 @@ import {
 
 import type { ComponentBindingRegistry, DomElement } from "../render/mod.ts";
 import { editorProperty } from "./collaborative.ts";
+import { registerRowControls } from "./controls.ts";
 import { registerTabs } from "./tabs.ts";
 
 export type {
@@ -233,9 +234,26 @@ export function bindSelect(element: DomElement, change?: EventHandle<string>) {
  * template's event listeners and disposes each returned value handle.
  */
 export const componentBindings: ComponentBindingRegistry = {
-  register: registerTabs,
+  register() {
+    registerTabs();
+    registerRowControls();
+  },
   bindProperty(element, property) {
     switch (element.localName) {
+      case "cf-copy-button":
+        if (property === "text") return control(element, "text", "");
+        break;
+      case "cf-profile-badge":
+        if (property === "profile" || property === "$profile") {
+          return control(element, "profile", undefined);
+        }
+        break;
+      case "cf-cell-link":
+        if (property === "$cell" || property === "cell") {
+          return control(element, "cell", undefined);
+        }
+        if (property === "link") return control(element, "link", undefined);
+        break;
       case "cf-code-editor":
         return editorProperty(element, property);
       case "cf-input":

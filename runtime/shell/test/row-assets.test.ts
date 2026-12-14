@@ -5,7 +5,11 @@ import { fromFileUrl, join } from "@std/path";
 
 import { sha256 } from "@commonfabric/content-hash";
 import { spaceDigest, verifiedBuild } from "@commonfabric/lib-shell/row";
-import type { BuildManifest } from "@commonfabric/row-client";
+import {
+  type BuildManifest,
+  decodeServerMessage,
+} from "@commonfabric/row-client";
+import { withStuckNet } from "@commonfabric/test-support/stuck-net";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
@@ -21,6 +25,10 @@ import { rowLocation } from "../src/row/location.ts";
 import { publishFiles } from "./row-shell-directory.ts";
 
 const entry = "patterns-row/system/home/main.tsx";
+
+type MountedRowPage = typeof globalThis & {
+  commonfabric: { viewSettled(): Promise<void> };
+};
 
 /** Installs the compiler's column bindings and the owner's initial directory row. */
 async function seed(
@@ -230,12 +238,69 @@ describe("row-assets", () => {
           const errors: string[] = [];
           page.on("pageerror", (error) => errors.push(error.message));
           page.on("request", (request) => requests.add(request.url()));
+          const receipt = Promise.withResolvers<void>();
+          const release = Promise.withResolvers<void>();
+          let hold = false;
+          await page.routeWebSocket("**/*", (socket) => {
+            const server = socket.connectToServer();
+            server.onMessage(async (bytes) => {
+              if (hold && typeof bytes !== "string") {
+                const message = decodeServerMessage(new Uint8Array(bytes));
+                if (message.kind === "frame" && message.outcomes.length) {
+                  receipt.resolve();
+                  await release.promise;
+                }
+              }
+              socket.send(bytes);
+            });
+          });
           await page.goto(route.href);
           await page.getByLabel("Identity key file").setInputFiles(key);
           const app = page.locator("main");
           await app.getByRole("heading", { name: "My Spaces" }).waitFor();
+          await page.evaluate(() =>
+            (globalThis as MountedRowPage).commonfabric.viewSettled()
+          );
+          hold = true;
           await app.getByRole("button", { name: "Profile", exact: true })
             .click();
+          await withStuckNet(receipt.promise, "Profile action receipt");
+          const check = await page.evaluateHandle(() => {
+            const api = (globalThis as MountedRowPage).commonfabric;
+            performance.clearMarks("row-tick");
+            const settled: Promise<void> = api.viewSettled();
+            return {
+              result: settled.then(() => ({
+                text: document.querySelector("#home-profile-summary")
+                  ?.textContent,
+                ticks: performance.getEntriesByName("row-tick").length,
+              })),
+            };
+          });
+          try {
+            expect(
+              await check.evaluate(({ result }) =>
+                Promise.race([
+                  result.then(() => "early"),
+                  new Promise((resolve) =>
+                    requestAnimationFrame(() =>
+                      requestAnimationFrame(() => resolve("waiting"))
+                    )
+                  ),
+                ])
+              ),
+            ).toBe("waiting");
+          } finally {
+            hold = false;
+            release.resolve();
+          }
+          const settled = await withStuckNet(
+            check.evaluate(({ result }) => result),
+            "Profile render",
+          );
+          await check.dispose();
+          expect(settled.ticks).toBeGreaterThan(0);
+          expect(settled.text).toContain("No profiles yet.");
           await app.getByText("No profiles yet.", { exact: true }).waitFor();
           expect(await page.getByRole("link", { name: "Inspector" }).count())
             .toBe(1);
