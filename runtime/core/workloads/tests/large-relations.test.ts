@@ -166,7 +166,7 @@ describe("large-relations", () => {
   for (const count of [30, 50]) {
     it(`opens the last ${count} of 10,000 FabriChat messages and commits sends`, async () => {
       const room = await fixture("chat", count, await chatEntry(temp, count));
-      await room.serve(async (url) => {
+      await room.serve("server", true, async (url) => {
         const samples = await wire(room, url, 1, refused);
         expect(samples["chat.commit"]).toBeDefined();
       });
@@ -206,7 +206,7 @@ describe("large-relations", () => {
           }
         });
       await room.seed((url) => visit(url, true));
-      await room.serve((url) => visit(url, false));
+      await room.serve("browser", true, (url) => visit(url, false));
     });
   }
 
@@ -222,7 +222,7 @@ describe("large-relations", () => {
       });
 
       it("commits a wire mention of the final topic and projects the backlink for a peer", async () => {
-        await demo.serve(async (url) => {
+        await demo.serve("server", true, async (url) => {
           const samples = await wire(demo, url, 1, refused);
           expect(samples["topics.reference"]).toBeDefined();
         });
@@ -232,7 +232,7 @@ describe("large-relations", () => {
         await chrome(async (page) => {
           const browser = page.context().browser()!;
           const network = await calibrate(browser, port, 0);
-          await demo.serve(async (url) => {
+          await demo.serve("browser", true, async (url) => {
             const samples = await browserSample(
               browser,
               demo,

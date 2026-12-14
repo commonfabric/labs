@@ -1236,6 +1236,7 @@ impl BrowserBindings {
         id: SessionId,
         seq: &Sequencer,
         labels: &LabelStore,
+        delivery_time: i64,
         request: Option<&WindowMessage>,
         settlements: Vec<client::Settlement>,
         changed: &[commonfabric_core_store::sequencer::RowKey],
@@ -1339,7 +1340,7 @@ impl BrowserBindings {
                         }
                     }
                 }
-                let mut policy = self.policy(plan, labels, peer.actor, policy_time(seq)?)?;
+                let mut policy = self.policy(plan, labels, peer.actor, delivery_time)?;
                 if let Some(w) = request {
                     demand.subscription.window = window(&w.window)?;
                     demand.cache.park();
@@ -1563,10 +1564,12 @@ impl Bindings for BrowserBindings {
         }) {
             return Ok(delivery);
         }
+        let delivery_time = policy_time(read.sequencer)?;
         match self.refresh(
             id,
             read.sequencer,
             read.labels,
+            delivery_time,
             None,
             vec![],
             &[],
@@ -1965,10 +1968,14 @@ impl Bindings for BrowserBindings {
         let Ok(value) = window(&request.window) else {
             return Ok(ViewReply::Refusal(Refusal::Refused));
         };
+        let Ok(delivery_time) = policy_time(read.sequencer) else {
+            return Ok(ViewReply::Refusal(Refusal::Refused));
+        };
         let Ok(delivery) = self.refresh(
             actor.id,
             read.sequencer,
             read.labels,
+            delivery_time,
             Some(&request),
             vec![],
             &[],
@@ -2103,6 +2110,7 @@ impl Bindings for BrowserBindings {
             }
             delivery.outcomes.push(outcome);
         }
+        let delivery_time = policy_time(resources.sequencer)?;
         for id in self.peers.keys().copied().collect::<Vec<_>>() {
             // A session-only write has no effects on another viewer.
             if report.changed.is_empty()
@@ -2115,6 +2123,7 @@ impl Bindings for BrowserBindings {
                 id,
                 resources.sequencer,
                 resources.labels,
+                delivery_time,
                 None,
                 replies.remove(&id).unwrap_or_default(),
                 &report.changed,
