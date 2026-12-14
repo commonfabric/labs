@@ -10,6 +10,7 @@
  * service named.
  */
 
+import { Identity } from "@commonfabric/identity";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 
 /** Crockford's base32, which has no I, L, O or U. */
@@ -200,6 +201,49 @@ export async function redeemPairingCode(
   }
   const did = typeof body?.did === "string" && body.did ? body.did : null;
   return { pkcs8, did };
+}
+
+/**
+ * The identity of the key `request`'s redeem returned, for a client to keep.
+ *
+ * Pairing hands over an Ed25519 key alone. An ML-DSA-65 seed never leaves the
+ * device that made it (`docs/specs/hybrid-identity.md`, "Where an ML-DSA-65
+ * seed comes from"), so a key that holds one, with or without an Ed25519 key,
+ * is refused.
+ *
+ * @throws LoomPairingError when the key cannot be read, holds an ML-DSA-65
+ *   seed, or is not the one the Loom named.
+ */
+export async function identityOfRedeemedKey(
+  request: LoomPairingRequest,
+  { pkcs8, did }: RedeemedKey,
+): Promise<Identity> {
+  let identity: Identity;
+  try {
+    identity = await Identity.fromKeyFile(pkcs8);
+  } catch (error) {
+    throw new LoomPairingError(
+      "invalid-response",
+      `Loom at ${request.loomUrl} returned a key this device cannot read.`,
+      { cause: error },
+    );
+  }
+  if (identity.mldsa65Did !== undefined) {
+    throw new LoomPairingError(
+      "invalid-response",
+      `Loom at ${request.loomUrl} returned an ML-DSA-65 seed, which must not ` +
+        "leave the device that made it. It was not kept. Update Loom and " +
+        "try again.",
+    );
+  }
+  if (did !== null && did !== identity.did()) {
+    throw new LoomPairingError(
+      "invalid-response",
+      `Loom at ${request.loomUrl} returned a key for a different identity ` +
+        "than the one it named.",
+    );
+  }
+  return identity;
 }
 
 /** The JSON object a response carries, or null when it carries none. */

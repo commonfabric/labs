@@ -9,7 +9,7 @@
  * KeyStore.
  */
 
-import { Identity, KeyStore } from "@commonfabric/identity";
+import { type Identity, KeyStore } from "@commonfabric/identity";
 
 import {
   createKeyFileCredential,
@@ -17,6 +17,7 @@ import {
   type StoredCredential,
 } from "./credentials.ts";
 import {
+  identityOfRedeemedKey,
   isLocalLoom,
   LoomPairingError,
   type LoomPairingFragment,
@@ -42,32 +43,14 @@ export type LoomPairingOutcome =
  * Redeem `request` and return the identity the Loom handed over.
  *
  * @throws LoomPairingError when the Loom refuses the code or cannot be
- *   reached, or when what it returned is not a key for the DID it named.
+ *   reached, or as `identityOfRedeemedKey()` does.
  */
 export async function pairWithLoom(
   request: LoomPairingRequest,
   redeem: (request: LoomPairingRequest) => Promise<RedeemedKey> = (r) =>
     redeemPairingCode(r, describeThisDevice()),
 ): Promise<Identity> {
-  const { pkcs8, did } = await redeem(request);
-  let identity: Identity;
-  try {
-    identity = await Identity.fromKeyFile(pkcs8);
-  } catch (error) {
-    throw new LoomPairingError(
-      "invalid-response",
-      `Loom at ${request.loomUrl} returned a key this browser cannot read.`,
-      { cause: error },
-    );
-  }
-  if (did !== null && did !== identity.did()) {
-    throw new LoomPairingError(
-      "invalid-response",
-      `Loom at ${request.loomUrl} returned a key for a different identity ` +
-        "than the one it named.",
-    );
-  }
-  return identity;
+  return await identityOfRedeemedKey(request, await redeem(request));
 }
 
 /** What the person is asked before a pairing link signs them in. */

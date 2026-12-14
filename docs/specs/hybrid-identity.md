@@ -283,7 +283,10 @@ that ML-DSA-65 key (from its passkey, phrase or key file) instead of making
 another.
 
 A phrase's or key file's ML-DSA-65 seed is made once, on one device, and copied
-to another only by hand or over a channel whose key exchange is ML-DSA-65.
+to another only by hand. No protocol sends one over a network: ML-DSA-65 signs,
+and cannot establish the shared secret that would encrypt it. Pairing hands over an
+Ed25519 key alone, and a client that pairs refuses an answer holding an
+ML-DSA-65 seed.
 
 ### A second binding
 
