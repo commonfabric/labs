@@ -121,6 +121,40 @@ pub enum Delegation {
     Revoke { home: String, id: String },
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Audience {
+    Members,
+    Everyone,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Mode {
+    Auto,
+    Review,
+}
+
+#[derive(Args)]
+pub struct Follow {
+    #[command(flatten)]
+    pub view: View,
+    /// Release lineage in hex. Omit for view streaming or --standing
+    #[arg(requires_all=["source","publisher","mode","hold_ms"], conflicts_with_all=["standing","count","after","projection","parameters"])]
+    pub lineage: Option<String>,
+    #[arg(long, requires = "lineage")]
+    pub source: Option<String>,
+    #[arg(long, requires = "lineage")]
+    pub publisher: Option<String>,
+    /// Follow patterns brought in by reference
+    #[arg(long,requires_all=["mode","hold_ms"], conflicts_with_all=["count","after","projection","parameters"])]
+    pub standing: bool,
+    #[arg(long)]
+    pub mode: Option<Mode>,
+    #[arg(long)]
+    pub hold_ms: Option<u64>,
+    #[arg(long)]
+    pub keep_source: bool,
+}
+
 #[derive(Subcommand)]
 pub enum Command {
     /// Compile and run local pattern tests in isolated spaces
@@ -161,8 +195,77 @@ pub enum Command {
     Describe { address: String },
     /// Read one window of a view
     Read(View),
-    /// Stream the first window and subsequent changes
-    Follow(View),
+    /// Stream a view, follow a publisher's lineage or record a standing follow
+    Follow(Follow),
+    /// Sign and publish the running compile
+    Publish {
+        space: String,
+        lineage: String,
+        /// Required on the first release only
+        #[arg(long)]
+        audience: Option<Audience>,
+        #[arg(long, default_value_t = 0)]
+        base: u64,
+        #[arg(long)]
+        offer_source: bool,
+    },
+    /// Sign a retraction of a release number
+    Retract {
+        space: String,
+        lineage: String,
+        number: u64,
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Sign a deprecation with an optional replacement pointer and map
+    Deprecate {
+        space: String,
+        lineage: String,
+        #[arg(long)]
+        note: String,
+        #[arg(long, requires = "replacement_lineage")]
+        replacement_source: Option<String>,
+        #[arg(long, requires = "replacement_source")]
+        replacement_lineage: Option<String>,
+        /// JSON object containing publisher, number, sinks and verbs
+        #[arg(long,requires="replacement_source",value_parser=parse_json)]
+        replacement_map: Option<Value>,
+    },
+    /// Transfer publication to the successor DID
+    HandOver {
+        space: String,
+        lineage: String,
+        successor: String,
+    },
+    /// Withdraw a lineage or standing follow
+    Unfollow {
+        space: String,
+        #[arg(required_unless_present = "standing", conflicts_with = "standing")]
+        lineage: Option<String>,
+        #[arg(long)]
+        standing: bool,
+    },
+    /// Immediately apply a release or a replacement map as the owner
+    Apply {
+        space: String,
+        lineage: String,
+        #[arg(
+            required_unless_present = "deprecation",
+            conflicts_with = "deprecation"
+        )]
+        number: Option<u64>,
+        /// Digest of the signed deprecation
+        #[arg(long)]
+        deprecation: Option<String>,
+    },
+    /// List publication heads
+    Publications { space: String },
+    /// Read a lineage's signed publication history
+    Releases { space: String, lineage: String },
+    /// List active and ended follows and upgrade records
+    Follows { space: String },
+    /// Ask this deployment's operator endpoint to wake following spaces
+    WakeFollowers { source: String, lineage: String },
     /// Invoke a verb with a JSON argument record
     Call {
         address: String,

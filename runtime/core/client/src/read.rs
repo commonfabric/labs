@@ -222,7 +222,7 @@ impl Client {
         .await
     }
 
-    async fn subscribe(
+    pub(crate) async fn subscribe(
         &mut self,
         address: &Address,
         instance: Id,

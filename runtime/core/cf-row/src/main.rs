@@ -10,6 +10,8 @@ mod args;
 #[cfg(not(target_arch = "wasm32"))]
 mod keys;
 #[cfg(not(target_arch = "wasm32"))]
+mod releases;
+#[cfg(not(target_arch = "wasm32"))]
 mod space;
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_command;
@@ -122,6 +124,18 @@ async fn run(cli: Cli) -> Result<Value> {
         }
         _ => (),
     }
+    if let WakeFollowers { source, lineage } = &cli.command {
+        if cli.branch.is_some() {
+            return Err(usage("This command does not accept --branch").into());
+        }
+        let endpoint = cli
+            .server
+            .as_deref()
+            .ok_or_else(|| usage("Set --server or CF_ROW_SERVER"))?;
+        let credentials = keys::credentials(&cli)?;
+        return Client::wake_followers(endpoint, &credentials, &address(source)?, fixed(lineage)?)
+            .await;
+    }
     let path = cli
         .journal_dir
         .clone()
@@ -141,6 +155,11 @@ async fn run(cli: Cli) -> Result<Value> {
                 | Preview(_)
                 | Redeem(_)
                 | Delegation(_)
+                | Publish { .. }
+                | Retract { .. }
+                | Deprecate { .. }
+                | HandOver { .. }
+                | Unfollow { .. }
         )
     {
         return Err(usage("This command does not accept --branch").into());
@@ -156,7 +175,9 @@ async fn run(cli: Cli) -> Result<Value> {
         Client::connect(endpoint, keys::credentials(&cli)?, journal, cli.branch).await?;
     let mut review = |terms: &Value| confirm(terms, cli.confirm_stdin);
     match &cli.command {
-        Test { .. } | Keygen { .. } | Identity | Journal { .. } => unreachable!(),
+        Test { .. } | Keygen { .. } | Identity | Journal { .. } | WakeFollowers { .. } => {
+            unreachable!()
+        }
         Create { home, root } => {
             client
                 .create(
@@ -193,7 +214,11 @@ async fn run(cli: Cli) -> Result<Value> {
         Resolve { address: a } => client.resolve(&address(a)?).await,
         Describe { address: a } => client.describe(&address(a)?).await,
         Read(v) => client.read(&address(&v.address)?, view(v)?).await,
-        Follow(v) => {
+        Follow(f) if f.lineage.is_none() && !f.standing => {
+            if f.mode.is_some() || f.hold_ms.is_some() || f.keep_source {
+                return Err(usage("Provide a lineage or --standing for release settings").into());
+            }
+            let v = &f.view;
             client
                 .follow(&address(&v.address)?, view(v)?, |value| {
                     writeln!(io::stdout(), "{value}")?;
@@ -203,6 +228,16 @@ async fn run(cli: Cli) -> Result<Value> {
                 .await?;
             Ok(Value::Null)
         }
+        Publish { .. }
+        | Retract { .. }
+        | Deprecate { .. }
+        | HandOver { .. }
+        | Follow(_)
+        | Unfollow { .. }
+        | Apply { .. }
+        | Publications { .. }
+        | Releases { .. }
+        | Follows { .. } => releases::run(&mut client, &cli).await,
         Call { address: a, args } => {
             client
                 .call(&address(a)?, args.clone(), event_id(&cli)?, &mut review)

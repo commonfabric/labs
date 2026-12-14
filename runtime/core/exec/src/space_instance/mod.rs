@@ -3,6 +3,7 @@
 
 pub mod admin;
 mod evidence;
+pub mod following;
 mod invitations;
 mod projection;
 mod sender;

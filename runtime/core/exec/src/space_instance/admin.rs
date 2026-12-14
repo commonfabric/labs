@@ -216,7 +216,7 @@ struct Pending {
 }
 
 impl Administration {
-    fn current(&self, lineage: LineageId) -> Option<Saved> {
+    pub(super) fn current(&self, lineage: LineageId) -> Option<Saved> {
         self.versions.get(&lineage)?.last()?.1
     }
 
@@ -227,6 +227,22 @@ impl Administration {
             .map_or(0, |s| s.revision)
             .checked_add(1)
             .ok_or(INVALID)
+    }
+
+    pub(super) fn applied_release(
+        &mut self,
+        actor: PrincipalId,
+        lineage: LineageId,
+        plan: PlanHash,
+        bundle: Option<Hash>,
+        batch: u64,
+    ) -> binding::Result<()> {
+        self.apply(Pending {
+            actor,
+            batch,
+            ingress: 0,
+            change: Change::Install(lineage, plan, bundle, None),
+        })
     }
 
     fn apply(&mut self, p: Pending) -> binding::Result<()> {
@@ -672,7 +688,7 @@ impl SpaceInstance {
         })?)
     }
 
-    fn plan(&self, hash: PlanHash) -> binding::Result<ExecutablePlan> {
+    pub(super) fn plan(&self, hash: PlanHash) -> binding::Result<ExecutablePlan> {
         let bytes = self
             .store
             .reader()?
@@ -774,6 +790,9 @@ impl SpaceInstance {
         }
         let candidate = verify_plan(root.plan).map_err(|_| ReasonClass::Invalid)?;
         let lineage = candidate.header.lineage;
+        if !request.check && self.store.is_lineage_followed(lineage.0)? {
+            return Err(ReasonClass::Guard.into());
+        }
         let plan_hash = candidate.hash();
         if !can_upgrade_plan(
             self.store.members(),
@@ -1322,7 +1341,9 @@ impl SpaceInstance {
     pub fn forget(&mut self, session: Session, lineage: LineageId, now_ms: i64) -> Result<()> {
         self.owner(session.principal)?;
         self.admin.current(lineage).ok_or(ReasonClass::NotFound)?;
-        if self.admin.instances.values().any(|i| i.lineage == lineage) {
+        if self.store.has_publication(lineage.0)?
+            || self.admin.instances.values().any(|i| i.lineage == lineage)
+        {
             return Err(ReasonClass::Guard.into());
         }
         let call = self.invocation(
@@ -1343,6 +1364,9 @@ impl SpaceInstance {
             }
         }
         self.write_admin(call, Change::Forget(lineage), |writer| {
+            if writer.has_publication(lineage.0)? {
+                return Err(Error::Format("Published lineage"));
+            }
             projection::publish(writer, projection::SAVES, saves)
         })
     }

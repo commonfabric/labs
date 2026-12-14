@@ -4,7 +4,7 @@
 [the row client library](../../runtime/core/client/) and the server's public
 protocol. Run `cargo build --locked --bin cf-row` in `runtime/core` and put
 `target/debug` on `PATH`. Use `cf-row --help` or `cf-row COMMAND --help`
-for syntax. Most commands write one JSON result to stdout. `follow` writes one
+for syntax. Most commands write one JSON result to stdout. `follow VIEW` writes one
 JSON object per line. Prompts, pending event notices and argument errors go
 to stderr.
 
@@ -94,6 +94,77 @@ cf-row read "$app/count"
   scalar. Use `{"int":7}` for an integer binding. `remove SPACE INSTANCE`
   removes an instance. `forget SPACE LINEAGE` forgets an unused lineage.
 - `delete SPACE` requests reviewed deletion of the space.
+
+## Releases and following
+
+These commands require a deployment that exposes the
+[release and follow interface](../specs/compiled-row-runtime/25-releases-and-following.md).
+The directory server in this checkout does not yet route these exports or
+the operator wake request. A missing export returns `not-found`.
+
+### Publish from the source space
+
+Saving a pattern leaves it unpublished. An owner signs each publication
+statement with the session key. The chain may contain only `represents`
+links. Only the current publisher can append another statement.
+
+- `publish SPACE LINEAGE [--audience members|everyone] [--base N]
+  [--offer-source]` prints the change in reach to stderr before sending
+  the running compile's signed hashes. Set the audience on the first
+  release only. `members` requires at least reader access in the source.
+  The base is the lowest release number that can upgrade in one event
+  (default 0). Use `--offer-source` to include the bundle. A published
+  lineage cannot be forgotten.
+- `retract SPACE LINEAGE NUMBER [--reason TEXT]` prevents new installations
+  of that release. Existing installations keep running.
+- `deprecate SPACE LINEAGE --note TEXT [--replacement-source SPACE
+  --replacement-lineage LINEAGE [--replacement-map JSON]]` signs a note
+  and optionally points to another lineage. A map also names the
+  replacement publisher DID and release number. Each pair maps an old
+  declaration ID to a new ID of the same kind. For example, use
+  `{"publisher":"DID","number":2,"sinks":[[1,4]],"verbs":[[5,7]]}`
+  with the replacement's DID.
+- `hand-over SPACE LINEAGE SUCCESSOR_DID` names the next publisher.
+  Existing follows suspend on a publisher change.
+- `publications SPACE` lists publication heads for owners.
+  `releases SPACE LINEAGE` reads signed statements and their commit times
+  as a member of the audience. For a public release outside your spaces,
+  supply the source's canonical `space_instance` address in place of
+  `SPACE` to query the audience view directly.
+
+### Follow in the destination space
+
+An owner can record a follow from a terminal, a pipe or a session acting
+for the owner with the owner role and the verb in scope. These commands
+require no gesture or confirmation. The CLI prints the terms to stderr
+before sending a follow. With `auto`, later releases install whole after
+the hold with no owner present. With `review`, an owner runs `apply`.
+The follow continues after its issuer leaves. The source server learns
+which server reads a publication and, for members-only publications,
+which principal reads it.
+
+- `follow SPACE LINEAGE --source SPACE --publisher DID --mode auto|review
+  --hold-ms N [--keep-source]` records or replaces the lineage's follow.
+  The hold is in milliseconds. Keeping source copies offered bundles.
+  While the follow is active, use `check` for a preview or withdraw the
+  follow before saving.
+- `follow SPACE --standing --mode auto|review --hold-ms N [--keep-source]`
+  covers every pattern brought in by reference with a publication the
+  issuer can read, including existing references without a follow.
+- `unfollow SPACE LINEAGE` withdraws one follow and makes the caller the
+  installer of its rules. `unfollow SPACE --standing` ends the standing
+  follow and leaves individual follows in place.
+- `apply SPACE LINEAGE NUMBER` requests an immediate upgrade as the
+  calling owner. Use a fresh event ID to try again after a refusal.
+  `apply SPACE LINEAGE --deprecation DIGEST` selects a signed replacement
+  map by its 32-byte statement digest in hex.
+- `follows SPACE` lists active and ended follows, their issuers, installed
+  numbers and signed upgrade records with changes in reach.
+- `wake-followers SOURCE_SPACE LINEAGE` uses a direct operator key to
+  request a wake on the selected deployment. It sends a signed HTTP
+  POST to `/operator/wake-followers` without opening a space session.
+  The wake itself grants no upgrade
+  authority. Each space uses its own follow.
 
 ## Read and call
 

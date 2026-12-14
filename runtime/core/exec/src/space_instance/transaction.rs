@@ -115,6 +115,17 @@ impl SpaceInstance {
         digest: [u8; 32],
         time: i64,
     ) -> binding::Result<Invocation> {
+        self.handler_invocation(actor, verb as u32, key, digest, time)
+    }
+
+    pub(super) fn handler_invocation(
+        &mut self,
+        actor: PrincipalId,
+        handler: u32,
+        key: Option<&[u8]>,
+        digest: [u8; 32],
+        time: i64,
+    ) -> binding::Result<Invocation> {
         let mut admission = self.reserve()?;
         let mut call = self.call.clone().unwrap_or_else(|| Call {
             instance: content_hash(super::SPACE_INSTANCE.as_bytes()),
@@ -125,7 +136,7 @@ impl SpaceInstance {
         });
         let target = EventTarget {
             instance: call.instance,
-            handler: verb as u32,
+            handler,
             owning_row: None,
         };
         if call.key.is_empty() {

@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod space_instance;
+
 use std::collections::BTreeMap;
 
 use commonfabric_core_exec::{
