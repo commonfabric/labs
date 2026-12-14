@@ -3476,3 +3476,103 @@ fn message_forwarding_requires_the_bound_event_detail() {
         "PLAN-61",
     );
 }
+
+#[test]
+fn fixed_authorship_is_an_exact_requirement_and_never_an_attestation() {
+    use commonfabric_core_ir::plan::{AtomParameter, IntegrityExpr, atom_kind};
+    let source = r#"import { pattern, type PatternState, type Cfc } from "@commonfabric/pattern-language";
+    type State={verifiedMessage:Cfc<string,{integrity: readonly [{kind:"authored-by"; subject:"alice"}]}>};
+    export default pattern((s:PatternState<State>)=>({message:s.verifiedMessage}));"#;
+    let (_, plan) = accepted(&request(source));
+    let column = plan
+        .relations
+        .values()
+        .flat_map(|r| r.fields.values())
+        .next()
+        .unwrap();
+    let policy = &plan.policies[&column.ty.requires_integrity.unwrap()];
+    let IntegrityExpr::Atom { atom } = &policy.integrity else {
+        panic!("missing authorship floor")
+    };
+    assert_eq!(atom.kind, atom_kind::AUTHORED_BY);
+    assert_eq!(
+        atom.parameters,
+        [AtomParameter::Principal {
+            value: "alice".into()
+        }]
+    );
+    assert!(policy.authorship.is_none());
+    assert!(column.floor.is_none());
+    for bad in [r#""""#, "string", r#""alice";scope:"other""#] {
+        refused(&request(&source.replace(r#""alice""#, bad)), "PLAN-50");
+    }
+    refused(
+        &request(&source.replace("integrity:", "addIntegrity:")),
+        "PLAN-50",
+    );
+}
+
+#[test]
+fn cfc_components_keep_public_properties_and_a_public_text_ceiling() {
+    use commonfabric_core_ir::plan::SinkClass;
+    let src = r#"import {pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+    export default pattern((s:PatternState<{body:string;sender:string}>)=>({ [UI]:<div>
+        <cf-cfc-label $value={s.body} variant="badge" />
+        <cf-cfc-render-boundary maxConfidentiality={[]} $value={s.body}><span>{s.body}</span></cf-cfc-render-boundary>
+        <cf-cfc-authorship $value={s.body} author={s.sender} verifyTextIntegrity allowLiteralText={false}
+            requiredTextIntegrity={{kind:"authored-by",subject:s.sender}}>{s.body}</cf-cfc-authorship>
+        <cf-custody-answer $terms={s.body} $policy={s.body} $output={s.body}/>
+    </div>}));"#;
+    let (_, plan) = accepted(&request(src));
+    let holes = &plan.templates.values().next().unwrap().holes;
+    for key in [
+        "value",
+        "author",
+        "allowLiteralText",
+        "requiredTextIntegrity",
+        "terms",
+        "policy",
+        "output",
+    ] {
+        assert!(holes.values().any(|hole|matches!(&hole.sink,SinkClass::ComponentProperty{property} if property.index_key()==key.as_bytes())));
+    }
+    assert!(holes.values().any(|hole|matches!(hole.sink,SinkClass::Trusted{policy} if plan.policies[&policy].confidentiality.clauses.is_empty())));
+    for (old, new) in [
+        ("variant=\"badge\"", "cfcLabel={s.body}"),
+        ("verifyTextIntegrity", "textIntegrityState=\"ok\""),
+        ("authored-by", "other"),
+        ("$output={s.body}", "answer={s.body}"),
+        ("maxConfidentiality={[]}", "maxConfidentiality={[s.body]}"),
+        (
+            "maxConfidentiality={[]}",
+            "maxConfidentiality={[]} declassifyConfidentiality={[s.body]}",
+        ),
+    ] {
+        refused(&request(&src.replace(old, new)), "Type error");
+    }
+    // Admission rechecks both destinations independently of the JSX checker.
+    for (old, new) in [
+        (
+            SinkClass::Trusted {
+                policy: plan.policies.keys().next().copied().unwrap(),
+            },
+            SinkClass::Text,
+        ),
+        (
+            SinkClass::ComponentProperty {
+                property: "value".into(),
+            },
+            SinkClass::Attribute,
+        ),
+    ] {
+        let mut forged = plan.clone();
+        let hole = forged
+            .templates
+            .values_mut()
+            .flat_map(|t| t.holes.values_mut())
+            .find(|h| h.sink == old)
+            .unwrap();
+        hole.sink = new;
+        assert!(verify_plan(&forged).is_err());
+    }
+}

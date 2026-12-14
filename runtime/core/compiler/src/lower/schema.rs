@@ -518,7 +518,7 @@ fn write_condition(role: &str, value: &Ty) -> Option<PolicyAtom> {
     })
 }
 
-fn empty_policy() -> PolicyDef {
+pub(super) fn empty_policy() -> PolicyDef {
     PolicyDef {
         confidentiality: Confidentiality {
             clauses: Default::default(),
@@ -752,6 +752,27 @@ impl Lower<'_, '_> {
                     atom: PolicyAtom {
                         kind: crate::POLICY_CERTIFIED,
                         parameters: vec![parameter],
+                        guards: Map::new(),
+                        evidence: Map::new(),
+                    },
+                });
+                continue;
+            }
+            // A fixed author is a requirement on the stored value. Only the
+            // authenticated principal can supply a new authorship attestation.
+            if let Some(fields) = item.policy_fields()
+                && fields.len() == 2
+                && matches!(fields.get("kind").map(|f| &f.ty), Some(Ty::Literal(k)) if k.index_key() == b"authored-by")
+                && let Some(Ty::Literal(subject)) = fields.get("subject").map(|f| &f.ty)
+                && !subject.index_key().is_empty()
+                && String::from_utf16(&subject.to_utf16()).is_ok()
+            {
+                terms.push(IntegrityExpr::Atom {
+                    atom: PolicyAtom {
+                        kind: atom_kind::AUTHORED_BY,
+                        parameters: vec![AtomParameter::Principal {
+                            value: subject.clone(),
+                        }],
                         guards: Map::new(),
                         evidence: Map::new(),
                     },

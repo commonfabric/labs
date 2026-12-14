@@ -258,25 +258,89 @@ impl Context<'_> {
                 .ok_or_else(bad)?
         };
         match method.property.name.as_str() {
-            "sends" | "reviews" => {
-                let reviewed = method.property.name == "reviews";
-                let args = m.args(c, if reviewed { 5 } else { 2 })?;
+            op @ ("sends" | "reviews" | "presses") => {
+                let press = op == "presses" || (op == "reviews" && c.arguments.len() == 4);
+                let reviewed = op == "reviews";
+                let count = if press { 1 } else { 2 };
+                let args = m.args(c, count + if reviewed { 3 } else { 0 })?;
                 let review = if reviewed {
-                    let Expression::ArrayExpression(tags) = args[4].get_inner_expression() else {
+                    let Expression::ArrayExpression(tags) = args[count + 2].get_inner_expression()
+                    else {
                         return Err(bad());
                     };
-                    Some(commonfabric_core_ir::plan::UiContract {
-                        action: m.string(args[2])?,
-                        trusted_pattern: m.string(args[3])?,
+                    let contract = commonfabric_core_ir::plan::UiContract {
+                        action: m.string(args[count])?,
+                        trusted_pattern: m.string(args[count + 1])?,
                         required_event_integrity: tags
                             .elements
                             .iter()
                             .map(|item| m.string(item.as_expression().ok_or_else(bad)?))
-                            .collect::<Result<_>>()?,
-                    })
+                            .collect::<Result<Vec<_>>>()?,
+                    };
+                    if contract.action.is_empty()
+                        || contract.trusted_pattern.is_empty()
+                        || contract.required_event_integrity.is_empty()
+                        || contract
+                            .required_event_integrity
+                            .iter()
+                            .any(String::is_empty)
+                    {
+                        return Err(bad());
+                    }
+                    Some(contract)
                 } else {
                     None
                 };
+                let outcome = match chain {
+                    None => Outcome::Commit,
+                    Some(("refused", x)) => {
+                        let reason = m.string(x)?;
+                        if !matches!(
+                            reason.as_str(),
+                            "invalid"
+                                | "not-found"
+                                | "expired"
+                                | "dependency"
+                                | "handler"
+                                | "policy"
+                                | "guard"
+                                | "evidence"
+                                | "budget"
+                                | "unavailable"
+                        ) {
+                            return Err(m.error(x.span(), "unknown refusal class"));
+                        }
+                        Outcome::Refused(reason)
+                    }
+                    Some(("returns", x)) if !press => {
+                        Outcome::Returns(self.expected(x, &Shape::Undefined)?)
+                    }
+                    _ => return Err(bad()),
+                };
+                if press {
+                    let control = self.control(args[0])?;
+                    if reviewed && control.role != "button" {
+                        return Err(m.error(args[0].span(), "review a button by name"));
+                    }
+                    if !reviewed && chain.is_none() {
+                        return Ok(Action::Activate(actor, control, Activation::Press));
+                    }
+                    // A send to [UI] carries a selector. The runner obtains
+                    // both the handler and its arguments from the projection.
+                    return Ok(Action::Send(
+                        actor,
+                        Export {
+                            instance: control.instance,
+                            name: "[UI]".into(),
+                        },
+                        Expr::Record(Map::from([
+                            ("role".into(), Expr::String(control.role)),
+                            ("name".into(), Expr::String(control.name)),
+                        ])),
+                        outcome,
+                        review,
+                    ));
+                }
                 let (target, ty) = self.export(args[0])?;
                 let Shape::Verb(event) = ty else {
                     return Err(m.error(args[0].span(), "expected a verb"));
@@ -300,30 +364,6 @@ impl Context<'_> {
                         }
                     }
                 }
-                let outcome = match chain {
-                    None => Outcome::Commit,
-                    Some(("refused", x)) => {
-                        let reason = m.string(x)?;
-                        if !matches!(
-                            reason.as_str(),
-                            "invalid"
-                                | "not-found"
-                                | "expired"
-                                | "dependency"
-                                | "handler"
-                                | "policy"
-                                | "guard"
-                                | "evidence"
-                                | "budget"
-                                | "unavailable"
-                        ) {
-                            return Err(m.error(x.span(), "unknown refusal class"));
-                        }
-                        Outcome::Refused(reason)
-                    }
-                    Some(("returns", x)) => Outcome::Returns(self.expected(x, &Shape::Undefined)?),
-                    _ => return Err(bad()),
-                };
                 Ok(Action::Send(actor, target, event, outcome, review))
             }
             "sees" => {
@@ -353,7 +393,7 @@ impl Context<'_> {
                     self.expected(args[1], ty)?,
                 ))
             }
-            op @ ("presses" | "fills" | "lacks") if chain.is_none() => {
+            op @ ("fills" | "lacks") if chain.is_none() => {
                 let args = m.args(c, if op == "fills" { 2 } else { 1 })?;
                 let control = self.control(args[0])?;
                 let action = match op {
@@ -363,7 +403,6 @@ impl Context<'_> {
                         false,
                         true,
                     )?),
-                    "presses" => Activation::Press,
                     _ => Activation::Lacks,
                 };
                 Ok(Action::Activate(actor, control, action))
@@ -413,6 +452,14 @@ impl Context<'_> {
             }
         };
         let shape = match property.as_str() {
+            "requiredTextIntegrity" => Shape::Record(Map::from([
+                ("kind".into(), Shape::Literal("authored-by".into())),
+                (
+                    "subject".into(),
+                    Shape::Union(vec![Shape::String, Shape::Principal]),
+                ),
+            ])),
+            "maxConfidentiality" => Shape::Array(Box::new(Shape::Opaque)),
             "count" if !all => Shape::Number,
             "count" => return Err(self.module.error(e.span(), "use .count on the selector")),
             "textContent" | "style" | "message" | "url" | "className" => Shape::String,

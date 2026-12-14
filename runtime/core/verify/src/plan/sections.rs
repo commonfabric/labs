@@ -577,6 +577,109 @@ impl Schema<'_> {
         })
     }
 
+    // The renderer owns label observations, badge state and custody publication.
+    // A template supplies only the inputs of those operations.
+    fn cfc_component(
+        &self,
+        template: &TemplateDef,
+        tag: &[u8],
+        props: &PlanTable<Text, Attribute>,
+        children: &[TemplateNode],
+    ) -> Check {
+        let attr = |name: &str| props.get(&Text::from(name));
+        let bound = |name: &str| matches!(attr(name), Some(Attribute::Hole { .. }));
+        let constant = |attr: &Attribute| match attr {
+            Attribute::Constant { value } => self.plan.constants.get(value.0 as usize),
+            _ => None,
+        };
+        let valid = match tag {
+            b"cf-cfc-label" => bound("value") && children.is_empty(),
+            b"cf-custody-answer" => {
+                ["terms", "policy", "output"].into_iter().all(bound) && children.is_empty()
+            }
+            b"cf-cfc-authorship" => {
+                bound("value")
+                    && bound("author")
+                    && (attr("requiredTextIntegrity").is_none() || bound("requiredTextIntegrity"))
+            }
+            b"cf-cfc-render-boundary" => {
+                self.public_children(template, children)?;
+                matches!(attr("maxConfidentiality").and_then(constant), Some(Constant::Value{value:Literal::Array{elements},..}) if elements.is_empty())
+            }
+            _ => false,
+        };
+        require(valid, InvalidTemplate)?;
+        for (name, prop) in props {
+            let key = name.index_key();
+            let allowed = match (tag, key) {
+                (_, b"class" | b"id" | b"title" | b"role" | b"aria-label" | b"slot") => true,
+                (
+                    b"cf-cfc-label",
+                    b"value" | b"kind" | b"atom" | b"variant" | b"text" | b"data-cfc-label-surface",
+                ) => true,
+                (b"cf-custody-answer", b"terms" | b"policy" | b"output") => true,
+                (b"cf-cfc-render-boundary", b"maxConfidentiality" | b"value") => true,
+                (b"cf-cfc-authorship", b"avatar") => {
+                    matches!(prop, Attribute::Hole { .. })
+                        || matches!(constant(prop), Some(Constant::Value{value:Literal::String{value},..}) if String::from_utf16(&value.to_utf16()).is_ok_and(|s| safe_preview_url(&s)))
+                }
+                (
+                    b"cf-cfc-authorship",
+                    b"value"
+                    | b"author"
+                    | b"authorName"
+                    | b"badgePlacement"
+                    | b"data-badge-placement"
+                    | b"data-authorship-surface"
+                    | b"verifyTextIntegrity"
+                    | b"allowLiteralText"
+                    | b"requiredTextIntegrity",
+                ) => true,
+                _ => false,
+            };
+            require(allowed, InvalidTemplate)?;
+        }
+        Ok(())
+    }
+
+    // Every dynamic descendant of a public boundary needs a public sink.
+    // Branches, lists and applications carry additional existence channels.
+    fn public_children(&self, template: &TemplateDef, children: &[TemplateNode]) -> Check {
+        for node in children {
+            match node {
+                TemplateNode::Text { .. } => {}
+                TemplateNode::Hole { hole } => {
+                    let slot = template.holes.get(hole).ok_or(UnknownHole(*hole))?;
+                    let SinkClass::Trusted { policy } = slot.sink else {
+                        return Err(InvalidTemplate);
+                    };
+                    require(
+                        self.plan
+                            .policies
+                            .get(&policy)
+                            .is_some_and(|p| p.confidentiality.clauses.is_empty()),
+                        InvalidTemplate,
+                    )?;
+                }
+                TemplateNode::Fragment { children } => self.public_children(template, children)?,
+                TemplateNode::Element {
+                    attributes,
+                    events,
+                    children,
+                    ..
+                } if events.is_empty()
+                    && attributes
+                        .values()
+                        .all(|a| matches!(a, Attribute::Constant { .. })) =>
+                {
+                    self.public_children(template, children)?
+                }
+                _ => return Err(InvalidTemplate),
+            }
+        }
+        Ok(())
+    }
+
     fn template_node(
         &self,
         template: &TemplateDef,
@@ -633,14 +736,30 @@ impl Schema<'_> {
                 }
                 let editor = self.editor(node);
                 let native = node.uses_native_properties();
-                let public_properties = [
-                    b"cf-empty-state".as_slice(),
-                    b"cf-link-preview",
-                    b"cf-message-input",
-                    b"cf-image-input",
+                let cfc = [
+                    b"cf-cfc-label".as_slice(),
+                    b"cf-cfc-authorship",
+                    b"cf-cfc-render-boundary",
+                    b"cf-custody-answer",
                 ]
                 .iter()
-                .any(|component| tag.index_key().eq_ignore_ascii_case(component));
+                .any(|name| tag.index_key().eq_ignore_ascii_case(name));
+                if cfc {
+                    require(
+                        matches!(node, TemplateNode::Component { .. }) && events.is_empty(),
+                        InvalidTemplate,
+                    )?;
+                    self.cfc_component(template, tag.index_key(), attributes, children)?;
+                }
+                let public_properties = cfc
+                    || [
+                        b"cf-empty-state".as_slice(),
+                        b"cf-link-preview",
+                        b"cf-message-input",
+                        b"cf-image-input",
+                    ]
+                    .iter()
+                    .any(|component| tag.index_key().eq_ignore_ascii_case(component));
                 for (name, attribute) in attributes {
                     if name
                         .index_key()

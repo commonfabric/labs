@@ -23,6 +23,7 @@ struct RenderedControl<'a> {
     tag: String,
     template: TemplateId,
     attributes: &'a PlanTable<Text, Attribute>,
+    children: &'a [TemplateNode],
     content: String,
     role: String,
     name: String,
@@ -56,12 +57,7 @@ impl<'a> Tree<'a> {
         row.field(self.plan.templates[&t].holes[&h].field)
             .map_err(debug)
     }
-    fn property(&self, node: &RenderedControl, query: &Observation) -> Result<Json> {
-        let name = match query.property.as_str() {
-            "className" => "class",
-            "textContent" => return Ok(json!(node.content)),
-            name => name,
-        };
+    fn attribute(&self, node: &RenderedControl, name: &str) -> Result<(TypeId, Datum)> {
         let attr = node
             .attributes
             .get(&Text::from(name))
@@ -78,7 +74,108 @@ impl<'a> Tree<'a> {
                 (slot.ty, node.row.field(slot.field).map_err(debug)?.clone())
             }
         };
-        let rendered = value::project(self.plan, ty, &datum, &Shape::Opaque)?;
+        Ok((ty, datum))
+    }
+
+    // Only observations of the delivered, labeled projection can establish
+    // authorship. A sender name or a literal child contributes no evidence.
+    fn authorship(&self, node: &RenderedControl, labels: &LabelDictionary) -> Result<Json> {
+        use commonfabric_core_kernel::{
+            IntegrityAtom, IntegrityPattern, integrity_satisfies_floor,
+        };
+        let (_, value) = self.attribute(node, "value")?;
+        let evidence = labels.resolve(&value.label).map_err(debug)?.integrity();
+        if !evidence
+            .iter()
+            .any(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
+        {
+            return Ok(json!("unknown"));
+        }
+        let (_, author) = self.attribute(node, "author")?;
+        let Value::Principal(id) = &*author.value else {
+            return Ok(json!("unverified"));
+        };
+        let requirement = [IntegrityPattern::AuthoredBy {
+            sender: Some(text(id)),
+            message_id: None,
+        }];
+        let matches = |v: &Datum| -> Result<bool> {
+            Ok(integrity_satisfies_floor(
+                labels.resolve(&v.label).map_err(debug)?.integrity(),
+                &requirement,
+                &Default::default(),
+            ))
+        };
+        if !matches(&value)? {
+            return Ok(json!("unverified"));
+        }
+        let flag = |name: &str| -> Result<bool> {
+            if !node.attributes.contains_key(&Text::from(name)) {
+                return Ok(false);
+            }
+            match *self.attribute(node, name)?.1.value {
+                Value::Bool(flag) => Ok(flag),
+                _ => Err(format!("expected boolean {name}")),
+            }
+        };
+        if !flag("verifyTextIntegrity")? {
+            return Ok(json!("verified"));
+        }
+        if !node
+            .attributes
+            .contains_key(&Text::from("requiredTextIntegrity"))
+        {
+            return Ok(json!("unverified"));
+        }
+        let (_, claim) = self.attribute(node, "requiredTextIntegrity")?;
+        let Value::Record(fields) = &*claim.value else {
+            return Err("expected authorship claim".into());
+        };
+        if !matches!(fields.get(&0).map(|kind| &*kind.value), Some(Value::Text(kind)) if kind.index_key()==b"authored-by")
+            || !matches!(fields.get(&1),Some(subject) if subject.value == author.value)
+        {
+            return Ok(json!("unverified"));
+        }
+        let literal = flag("allowLiteralText")?;
+        let mut pending: Vec<_> = node.children.iter().collect();
+        while let Some(child) = pending.pop() {
+            match child {
+                TemplateNode::Element { children, .. } | TemplateNode::Fragment { children } => {
+                    pending.extend(children)
+                }
+                TemplateNode::Text { .. } if literal => {}
+                TemplateNode::Hole { hole }
+                    if matches(self.hole(node.row, node.template, *hole)?)? => {}
+                _ => return Ok(json!("unverified")),
+            }
+        }
+        Ok(json!("verified"))
+    }
+
+    fn property(
+        &self,
+        node: &RenderedControl,
+        query: &Observation,
+        labels: &LabelDictionary,
+    ) -> Result<Json> {
+        let name = match query.property.as_str() {
+            "authorshipState" if node.tag == "cf-cfc-authorship" => {
+                return self.authorship(node, labels);
+            }
+            "className" => "class",
+            "textContent" => return Ok(json!(node.content)),
+            name => name,
+        };
+        let (ty, datum) = self.attribute(node, name)?;
+        let shape = match name {
+            "requiredTextIntegrity" => Shape::Record(Map::from([
+                ("kind".into(), Shape::String),
+                ("subject".into(), Shape::Opaque),
+            ])),
+            "maxConfidentiality" => Shape::Array(Box::new(Shape::Opaque)),
+            _ => Shape::Opaque,
+        };
+        let rendered = value::project(self.plan, ty, &datum, &shape)?;
         if let Some(key) = &query.style {
             let css = rendered.as_str().ok_or("expected inline style text")?;
             return inline_style(css, key).map(Json::String);
@@ -197,6 +294,7 @@ impl<'a> Tree<'a> {
         let index = self.controls.len();
         self.controls.push(RenderedControl {
             tag: text(tag),
+            children,
             template: t,
             attributes,
             role,
@@ -290,7 +388,7 @@ impl Runner<'_> {
         }
         if query.all {
             return found
-                .map(|c| tree.property(c, &query))
+                .map(|c| tree.property(c, &query, &self.labels))
                 .collect::<Result<Vec<_>>>()
                 .map(Json::Array);
         }
@@ -298,7 +396,7 @@ impl Runner<'_> {
         if found.next().is_some() {
             return Err("ambiguous control".into());
         }
-        tree.property(hit, &query)
+        tree.property(hit, &query, &self.labels)
     }
 
     pub(super) fn activate(
@@ -306,7 +404,8 @@ impl Runner<'_> {
         actor: usize,
         target: &Control,
         action: &Activation,
-    ) -> Result<()> {
+        review: Option<&UiContract>,
+    ) -> Result<Option<Disposition>> {
         let index = target.instance;
         let value = if let Activation::Fill(e) = action {
             Some(self.eval(actor, e, &mut vec![])?)
@@ -322,7 +421,7 @@ impl Runner<'_> {
             .filter(|c| c.matches(&target.role, &target.name));
         let hit = found.next();
         if hit.is_none() && matches!(action, Activation::Lacks) {
-            return Ok(());
+            return Ok(None);
         }
         let visible = || {
             tree.controls
@@ -335,6 +434,7 @@ impl Runner<'_> {
         let RenderedControl {
             tag,
             template,
+            attributes,
             events,
             row,
             name,
@@ -345,6 +445,28 @@ impl Runner<'_> {
                 "unexpected or ambiguous control; received [{}]",
                 visible()
             ));
+        }
+        if let Some(contract) = review {
+            // The signed protocol covers singleton actions. A repeated
+            // button would also need a nonce bound to its list row.
+            let root = &projection[&(plan.views[&view].query, 0)].rows[0];
+            let action = attributes.get(&Text::from("data-ui-action"));
+            if !std::ptr::eq(*row, root)
+                || !matches!(tag.as_str(), "button" | "cf-button")
+                || !events.contains_key(&Text::from("click"))
+                || !matches!(action, Some(Attribute::Constant {value}) if matches!(&*tree.constant(*value)?.value, Value::Text(name) if text(name)==contract.action))
+            {
+                return Ok(Some(execution::refused(ReasonClass::Evidence)));
+            }
+            if let Some(attr) = attributes.get(&Text::from("disabled")) {
+                let disabled = match attr {
+                    Attribute::Constant { value } => tree.constant(*value)?,
+                    Attribute::Hole { hole } => tree.hole(row, *template, *hole)?.clone(),
+                };
+                if !matches!(*disabled.value, Value::Bool(false) | Value::Undefined) {
+                    return Ok(Some(execution::refused(ReasonClass::Evidence)));
+                }
+            }
         }
         let send = tag == "cf-message-input" && events.contains_key(&Text::from("cf-send"));
         let draft = if send {
@@ -361,7 +483,7 @@ impl Runner<'_> {
                 .or_else(|| events.get(&Text::from("change")))
                 .or_else(|| events.get(&Text::from("cf-change")))
             else {
-                return Ok(());
+                return Ok(None);
             };
             (binding, None)
         } else if send {
@@ -411,15 +533,11 @@ impl Runner<'_> {
             index,
             handler,
             Datum::new(Value::Record(args), tree.public),
-            None,
+            review,
         )?;
-        if matches!(disposition, Disposition::Committed { .. }) {
-            if send && value.is_none() {
-                self.staged.remove(&key);
-            }
-            Ok(())
-        } else {
-            Err(describe(&disposition))
+        if matches!(disposition, Disposition::Committed { .. }) && send && value.is_none() {
+            self.staged.remove(&key);
         }
+        Ok(Some(disposition))
     }
 }

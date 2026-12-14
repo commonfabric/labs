@@ -87,7 +87,7 @@ pub fn compile_test_bundle(
     })?
 }
 
-/// Reads a test and its relative imports under the entry's directory.
+/// Reads a test's local sources and the shared trusted surfaces in patterns-row.
 pub fn compile_test_file(path: impl AsRef<Path>) -> std::result::Result<TestPlan, Vec<Diagnostic>> {
     let path = path.as_ref();
     let entry = path
@@ -95,29 +95,84 @@ pub fn compile_test_file(path: impl AsRef<Path>) -> std::result::Result<TestPlan
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_owned();
-    let root = path
+    let local = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
         .canonicalize()
         .map_err(|e| Diagnostic::error(&entry, "PLAN-3", e.to_string()))?;
+    let workspace = local.ancestors().find(|p| p.ends_with("patterns-row"));
+    let root = workspace.unwrap_or(&local);
+    let shared = workspace.map(|p| p.join("system/cfc/trusted-surfaces"));
+    let allowed = |path: &Path| {
+        path.starts_with(&local) || shared.as_ref().is_some_and(|dir| path.starts_with(dir))
+    };
+    let prefix = local.strip_prefix(root).unwrap();
+    let bundle_path = |path: &Path| {
+        path.to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/")
+    };
+    let mut entry = bundle_path(&prefix.join(entry));
+    let relative = |mut error: Diagnostic| {
+        // The CLI resolves diagnostics relative to the test file.
+        if let Ok(name) = Path::new(&error.file).strip_prefix(prefix) {
+            error.file = bundle_path(name);
+        } else if !error.file.is_empty() {
+            error.file = format!(
+                "{}{}",
+                "../".repeat(prefix.components().count()),
+                error.file
+            );
+        }
+        error
+    };
     let modules = frontend::collect_test_modules(&entry, |name| {
         let path = root.join(name);
+        if !allowed(&path) {
+            return Err(std::io::Error::other("outside test bundle"));
+        }
         if !path.is_file() {
             return Ok(None);
         }
         let path = path.canonicalize()?;
-        if !path.starts_with(&root) {
+        if !allowed(&path) {
             return Err(std::io::Error::other("outside test bundle"));
         }
         std::fs::read_to_string(path).map(Some)
-    })?;
+    })
+    .map_err(relative)?;
+    // Keep the source identity and deterministic lineage of standalone tests.
+    let standalone = !prefix.as_os_str().is_empty()
+        && modules
+            .keys()
+            .all(|name| Path::new(name).starts_with(prefix));
+    let modules = if standalone {
+        entry = bundle_path(Path::new(&entry).strip_prefix(prefix).unwrap());
+        modules
+            .into_iter()
+            .map(|(key, value)| {
+                (
+                    bundle_path(Path::new(&key).strip_prefix(prefix).unwrap()),
+                    value,
+                )
+            })
+            .collect()
+    } else {
+        modules
+    };
     compile_test_bundle(&CompileRequest {
         entry,
         modules,
         limits: Default::default(),
         lock: None,
         lock_mode: LockMode::Init,
+    })
+    .map_err(|errors| {
+        if standalone {
+            errors
+        } else {
+            errors.into_iter().map(relative).collect()
+        }
     })
 }
 
@@ -368,6 +423,8 @@ impl Module<'_> {
                 if !interface.types.contains(&export) {
                     return Err(fail().into());
                 }
+            } else if spec == MODULE && export == "controlTest" {
+                self.functions.insert(local, "test".into());
             } else if spec == MODULE
                 && matches!(
                     export.as_str(),

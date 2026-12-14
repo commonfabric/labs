@@ -82,8 +82,39 @@ pub(crate) fn sink_at(
         {
             return Ok(true);
         }
+        // Patterns can request an integrity check but cannot report its
+        // result, inject a host label or grant a declassification.
         SinkClass::ComponentProperty { property }
-            if !native && property.index_key().eq_ignore_ascii_case(b"url") =>
+            if [
+                b"cfcLabel".as_slice(),
+                b"textIntegrityState",
+                b"authorshipState",
+                b"declassifyConfidentiality",
+                b"maxConfidentiality",
+            ]
+            .iter()
+            .any(|name| property.index_key().eq_ignore_ascii_case(name)) =>
+        {
+            return Ok(false);
+        }
+        SinkClass::ComponentProperty { property }
+            if !native && property.index_key() == b"requiredTextIntegrity" =>
+        {
+            let Value::Record(fields) = &*datum.value else {
+                return Ok(false);
+            };
+            if fields.len() != 2
+                || !matches!(fields.get(&0).map(|f| &*f.value), Some(Value::Text(kind)) if kind.index_key()==b"authored-by")
+                || !matches!(fields.get(&1).map(|f| &*f.value), Some(Value::Text(subject) | Value::Principal(subject)) if !subject.index_key().is_empty() && String::from_utf16(&subject.to_utf16()).is_ok())
+            {
+                return Ok(false);
+            }
+            labels.public()
+        }
+        SinkClass::ComponentProperty { property }
+            if !native
+                && (property.index_key().eq_ignore_ascii_case(b"url")
+                    || property.index_key().eq_ignore_ascii_case(b"avatar")) =>
         {
             if *datum.value != Value::Undefined
                 && !string
@@ -184,6 +215,19 @@ mod tests {
             ("url", "https://example.org/", true),
             ("url", "javascript:alert(1)", false),
             ("url", "//example.org", false),
+            ("author", "alice", true),
+            ("avatar", "https://example.org/alice", true),
+            ("avatar", "javascript:alert(1)", false),
+            ("avatar", "//example.org", false),
+            ("cfcLabel", "verified", false),
+            ("authorshipState", "verified", false),
+            ("textIntegrityState", "ok", false),
+            ("declassifyConfidentiality", "release", false),
+            ("maxConfidentiality", "public", false),
+            ("requiredTextIntegrity", "alice", false),
+            ("terms", "terms", true),
+            ("policy", "policy", true),
+            ("output", "answer", true),
             ("message", "Empty", true),
             ("placeholder", "Add", true),
             ("buttonText", "Upload", true),
@@ -202,6 +246,55 @@ mod tests {
                 sink_allowed(&sink, false, &datum, &world, &display, &mut labels).unwrap(),
                 public,
                 "{property}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cleared_reader_cannot_put_a_private_subject_in_an_authorship_claim() {
+        let mut labels = LabelDictionary::new();
+        let reader = Atom::User("alice".into());
+        let display = Clearance::new(
+            &make_principal(0, std::slice::from_ref(&reader)),
+            &[],
+            MemoPosition::default(),
+        );
+        let public = labels.public();
+        let private = labels
+            .intern(Label {
+                confidentiality: vec![vec![reader]],
+                ..Default::default()
+            })
+            .unwrap();
+        for (kind, subject, label, allowed) in [
+            ("authored-by", "alice", public.clone(), true),
+            ("authored-by", "alice", private, false),
+            ("authored-by", "", public.clone(), false),
+            ("other", "alice", public.clone(), false),
+        ] {
+            let claim = Datum::new(
+                Value::Record(
+                    [
+                        (0, Datum::new(Value::Text(kind.into()), public.clone())),
+                        (1, Datum::new(Value::Principal(subject.into()), label)),
+                    ]
+                    .into(),
+                ),
+                public.clone(),
+            );
+            assert_eq!(
+                sink_allowed(
+                    &SinkClass::ComponentProperty {
+                        property: "requiredTextIntegrity".into()
+                    },
+                    false,
+                    &claim,
+                    &World::default(),
+                    &display,
+                    &mut labels
+                )
+                .unwrap(),
+                allowed
             );
         }
     }

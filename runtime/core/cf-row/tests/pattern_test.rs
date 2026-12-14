@@ -661,3 +661,173 @@ fn a_message_cannot_supply_a_sibling_fields_payload() {
     let failure = run(dir.path(), &["main.test.ts"], 1);
     assert!(failure.contains("missing field title"), "{failure}");
 }
+
+#[test]
+fn imports_shared_trusted_surfaces_but_keeps_the_test_bundle_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("patterns-row");
+    let test = root.join("examples/save");
+    let shared = root.join("system/cfc/trusted-surfaces");
+    fs::create_dir_all(&test).unwrap();
+    fs::create_dir_all(&shared).unwrap();
+    fs::write(test.join("main.test.ts"), TEST).unwrap();
+    fs::write(shared.join("mod.ts"), "export * from './library.ts';").unwrap();
+    fs::write(shared.join("library.ts"), "export const title='Save';").unwrap();
+    let entry = test.join("main.tsx");
+    let check = |path: &str, code| {
+        fs::write(&entry, format!("export * from '{path}';\n{PATTERN}")).unwrap();
+        let report: Value =
+            serde_json::from_str(&run(&test, &["--json", "main.test.ts"], code)).unwrap();
+        if code == 0 {
+            assert_eq!(report["kind"], "Passed");
+        } else {
+            assert_eq!(report["diagnostics"][0]["rule"], "PLAN-3");
+            let expected = if path == "../../../outside.ts" {
+                "main.tsx"
+            } else {
+                path
+            };
+            assert_eq!(report["diagnostics"][0]["file"], expected);
+        }
+    };
+    check("../../system/cfc/trusted-surfaces/mod.ts", 0);
+    fs::write(dir.path().join("outside.ts"), "export const outside=1;").unwrap();
+    fs::write(root.join("other.ts"), "export const other=1;").unwrap();
+    check("../../../outside.ts", 2);
+    check("../../other.ts", 2);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.path().join("outside.ts"), shared.join("outside.ts"))
+            .unwrap();
+        check("../../system/cfc/trusted-surfaces/outside.ts", 2);
+    }
+}
+
+#[test]
+fn a_review_signs_only_the_selected_enabled_button_for_the_acting_principal() {
+    let app = r#"import {pattern,handler,type PatternState,type Cfc,type CurrentPrincipal,type TrustedActionWrite,type Default,UI} from "@commonfabric/pattern-language";
+    type State={title:Cfc<TrustedActionWrite<Default<string,"">,typeof save,"Save","Review">,{ownerPrincipal:CurrentPrincipal}>};
+    const save=handler<{},State>((_,s)=>{s.title="saved";});
+    export default pattern((s:PatternState<State>)=>({title:s.title,[UI]:<div>
+        <cf-button onClick={save(s)}>Plain</cf-button>
+        <cf-button disabled data-ui-action="Save" onClick={save(s)}>Disabled</cf-button>
+        <cf-button data-ui-action="Other" onClick={save(s)}>Other</cf-button>
+        <cf-button data-ui-action="Save" onClick={save(s)}>Reviewed</cf-button>
+    </div>}));"#;
+    let test = r#"import {button,test} from "@commonfabric/pattern-language/test";
+    import App from "./main.tsx";
+    export const presses=test("only a matching review commits",t=>{
+      const a=t.owner("Alice");const b=t.writer("Bob");const p=App({});
+      return [
+        a.presses(button("Plain")).refused("policy"),
+        a.presses(button("Reviewed")).refused("policy"),
+        a.reviews(button("Plain"),"Save","Review",["Review"]).refused("evidence"),
+        a.reviews(button("Disabled"),"Save","Review",["Review"]).refused("evidence"),
+        a.reviews(button("Other"),"Save","Review",["Review"]).refused("evidence"),
+        a.reviews(button("Reviewed"),"Save","Other",["Review"]).refused("evidence"),
+        a.reviews(button("Reviewed"),"Save","Review",["Other"]).refused("evidence"),
+        b.reviews(button("Reviewed"),"Save","Review",["Review"]).refused("policy"),
+        a.sees(p.title,""),
+        a.reviews(button("Reviewed"),"Save","Review",["Review"]),
+        a.sees(p.title,"saved")
+      ];
+    });"#;
+    let dir = scenario(app, test);
+    run(dir.path(), &["main.test.ts"], 0);
+    for (replacement, message) in [
+        ("a.presses(button(\"Reviewed\"))", "refused policy"),
+        (
+            "a.presses(button(\"Missing\")).refused(\"policy\")",
+            "control not found",
+        ),
+        (
+            "a.presses(button(\"Reviewed\")).refused(\"evidence\")",
+            "refused policy",
+        ),
+    ] {
+        let bad = test.replace(
+            r#"a.presses(button("Reviewed")).refused("policy")"#,
+            replacement,
+        );
+        fs::write(dir.path().join("main.test.ts"), bad).unwrap();
+        assert!(run(dir.path(), &["main.test.ts"], 1).contains(message));
+    }
+}
+
+#[test]
+fn projected_authorship_rejects_literal_and_unsigned_descendants() {
+    let app = r#"import {pattern,handler,type PatternState,type Principal,type AuthoredByCurrentUser,type WriteAuthorizedBy,type Default,UI} from "@commonfabric/pattern-language";
+    type State={alice:Principal;body:AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"">,typeof sign>>;copy:Default<string,"hello">};
+    const sign=handler<void,State>((_,s)=>{s.body="hello";});
+    export default pattern((s:PatternState<State>)=>({sign:sign(s),[UI]:
+      <cf-cfc-authorship $value={s.body} author={s.alice} verifyTextIntegrity allowLiteralText={false}
+        requiredTextIntegrity={{kind:"authored-by", subject:s.alice}}><span>{s.body}</span></cf-cfc-authorship>}));"#;
+    let test = r#"import {test,control} from "@commonfabric/pattern-language/test";
+    import Chat from "./main.tsx";
+    export const claims=test("a name cannot certify text",t=>{
+        const alice=t.owner("Alice");const chat=Chat({alice});
+        return [
+          alice.sees(control("cf-cfc-authorship","").authorshipState,"unknown"),
+          alice.sends(chat.sign,undefined),
+          alice.sees(control("cf-cfc-authorship","").authorshipState,"verified")
+        ];
+    });"#;
+    for (child, state) in [
+        ("{s.body}", "verified"),
+        ("hello", "unverified"),
+        ("{s.copy}", "unverified"),
+    ] {
+        let dir = scenario(
+            &app.replace(">{s.body}<", &format!(">{child}<")),
+            &test.replace("verified", state),
+        );
+        run(dir.path(), &["main.test.ts"], 0);
+    }
+    for (options, state) in [
+        ("verifyTextIntegrity", "verified"),
+        ("", "verified"),
+        ("verifyTextIntegrity allowLiteralText", "verified"),
+    ] {
+        let source = app.replace("verifyTextIntegrity allowLiteralText={false}", options);
+        let source = if options.contains("allowLiteralText") {
+            source.replace(">{s.body}<", ">hello<")
+        } else {
+            source
+        };
+        let dir = scenario(&source, &test.replace("verified", state));
+        run(dir.path(), &["main.test.ts"], 0);
+    }
+    let claim = r#"requiredTextIntegrity={{kind:"authored-by", subject:s.alice}}"#;
+    for (options, state) in [("verifyTextIntegrity", "unverified"), ("", "verified")] {
+        let source = app
+            .replace("verifyTextIntegrity allowLiteralText={false}", options)
+            .replace(claim, "");
+        let dir = scenario(&source, &test.replace("verified", state));
+        run(dir.path(), &["main.test.ts"], 0);
+    }
+}
+
+#[test]
+fn an_authorship_requirement_refuses_an_unsigned_write_and_rolls_back_the_batch() {
+    let app = r#"import {pattern,handler,type Default,type PatternState,type Cfc,UI} from "@commonfabric/pattern-language";
+    type State={
+      marker:Default<string,"before">;
+      verifiedMessage:Cfc<Default<string,"">,{integrity:readonly [{kind:"authored-by";subject:"alice"}]}>
+    };
+    const write=handler<void,State>((_,s)=>{s.marker="after";s.verifiedMessage="unsigned";});
+    export default pattern((s:PatternState<State>)=>({write:write(s),marker:s.marker,[UI]:
+      <cf-cfc-render-boundary maxConfidentiality={[]}><span>{s.marker}</span></cf-cfc-render-boundary>}));"#;
+    let test = r#"import {test,control} from "@commonfabric/pattern-language/test";
+    import Chat from "./main.tsx";
+    export const claims=test("an integrity requirement cannot sign",t=>{
+        const alice=t.owner("alice");const chat=Chat({});
+        return [
+          alice.sends(chat.write,undefined).refused("policy"),
+          alice.sees(chat.marker,"before"),
+          alice.sees(control("cf-cfc-render-boundary","").maxConfidentiality,[]),
+          alice.sees(control("cf-cfc-render-boundary","").textContent,"before")
+        ];
+    });"#;
+    let dir = scenario(app, test);
+    run(dir.path(), &["main.test.ts"], 0);
+}

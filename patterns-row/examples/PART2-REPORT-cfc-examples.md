@@ -1,15 +1,21 @@
 # CFC examples and policy patterns
 
-**1 rebuilt and passing, 16 blocked.** The list names 13 example directories
-including the agent demo, plus four other targets. The 38 original test files
-contain **264 pattern assertion steps and 46 helper expectations**. The table
-counts each `assertion:` step, including repeated checks after different
-actions. There are 255 distinct `assert()` call sites. Group chat adds 19
-`expect()` calls in 15 unit tests and redaction adds 27 in 16. The table shows
-those helper counts after a plus sign. Compound predicates count once.
+**Wave 85c covers 4 of 17 suites and 26 of 264 original assertion steps.** Three
+new suites account for 18 steps. Staged Publish covers another eight. The 13
+blocked suites account for 238 steps and all 46 helper expectations. The native
+run passes **238/238 tests across 88 files**, including **8/8** tests in the
+four CFC suites. Native tests can group several original steps.
+
+The list names 13 example directories including the agent demo, plus four other
+targets. The 38 original test files contain **264 pattern assertion steps and 46
+helper expectations**. The table counts each `assertion:` step, including
+repeated checks after different actions. There are 255 distinct `assert()` call
+sites. Group chat adds 19 `expect()` calls in 15 unit tests and redaction adds
+27 in 16. The table shows those helper counts after a plus sign. Compound
+predicates count once.
 
 Paths in the first column are relative to [patterns](../../patterns/). The last
-column gives the first diagnostic from a minimal native probe, or the passing
+column gives a blocking diagnostic from a minimal native probe, or the passing
 test under [patterns-row](../). Brackets give the CLI's rule when available. The
 other IDs identify the relevant
 [compiled-row requirements](../../docs/specs/compiled-row-runtime/README.md). A
@@ -18,23 +24,49 @@ unrepresentable policy. Probe passes earn no credit toward a rebuild.
 
 | Original path                               | Assertions | Status            | Requirement and first diagnostic or passing test                                                                                                                            |
 | ------------------------------------------- | ---------: | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `examples/cfc-authorized-save/`             |          8 | Blocked           | LABEL-25, CLIENT-65, LIFE-79, LIFE-81, LIFE-83. Host button press gives `refused policy (Reason { class: Policy, detail: None })` and stops the test.                       |
-| `examples/cfc-authorship-chat/`             |          8 | Blocked           | LANG-55, LANG-26, LABEL-11. `[Type error] unregistered component` for `cf-cfc-authorship`.                                                                                  |
+| `examples/cfc-authorized-save/`             |          8 | Rebuilt & Passing | [cfc-authorized-save/main.test.tsx](cfc-authorized-save/main.test.tsx) · **2/2**                                                                                            |
+| `examples/cfc-authorship-chat/`             |          8 | Rebuilt & Passing | [cfc-authorship-chat/main.test.tsx](cfc-authorship-chat/main.test.tsx) · **1/1**                                                                                            |
 | `examples/cfc-exchange-rules/`              |         42 | Blocked           | LANG-27, PLAN-50, LABEL-13. `[Unresolved type] expected a value export` at `exchangeRule` in every defining module. See breakdown below.                                    |
-| `examples/cfc-group-chat-demo/`             |    46 + 19 | Blocked           | LANG-55, LANG-25, LABEL-11. `[Type error] unregistered component` for `cf-cfc-authorship` in the trusted conversation preview.                                              |
+| `examples/cfc-group-chat-demo/`             |    46 + 19 | Blocked           | LANG-25, LABEL-11. A signed profile save with `RepresentsCurrentUser` on the profile record gives `refused policy`.                                                         |
 | `examples/cfc-input-cell-demo/`             |         18 | Blocked           | LANG-23, LABEL-9, PLAN-50. Both entries give `[PLAN-50] unresolved Confidential policy on entry#default.secret`.                                                            |
-| `examples/cfc-render-policy-demo/`          |          5 | Blocked           | LANG-55, LABEL-9, LABEL-25. `[Type error] unregistered component` for `cf-cfc-render-boundary`.                                                                             |
+| `examples/cfc-render-policy-demo/`          |          5 | Blocked           | LANG-23, LABEL-9, PLAN-50. The health resource gives `[PLAN-50] unresolved Confidential policy on entry#default.content`. Trusted disclosure also needs release authority.  |
 | `examples/cfc-row-label-mailbox/`           |         13 | Blocked           | LABEL-36–40, LABEL-91, LANG-29. `[Unresolved type] no authoring export cfSqlite`.                                                                                           |
 | `examples/cfc-row-label-records/`           |          8 | Blocked           | LABEL-36–39, LABEL-90, LANG-23. `[Unresolved type] no authoring export cfSqlite`.                                                                                           |
-| `examples/cfc-spec-gallery/`                |         13 | Blocked           | LANG-55, LABEL-9, PLAN-50. `[Type error] unregistered component` for `cf-cfc-label`.                                                                                        |
+| `examples/cfc-spec-gallery/`                |         13 | Blocked           | LANG-23, LABEL-9, PLAN-50. The prompt-influence caveat gives `[PLAN-50] unresolved Confidential policy on entry#default.content`.                                           |
 | `examples/cfc-staged-publish/`              |          8 | Rebuilt & Passing | [examples/cfc-staged-publish/main.test.tsx](cfc-staged-publish/main.test.tsx) · **4/4**                                                                                     |
-| `examples/cfc-trusted-component-examples/`  |         24 | Blocked           | LANG-55, LABEL-9, PLAN-50. `[Type error] unregistered component` for `cf-cfc-label` in the disclaimer gallery.                                                              |
-| `examples/cfc-trusted-surfaces/`            |          2 | Blocked           | LANG-108, PLAN-91. `` [PLAN-3] outside bundle `../../system/cfc/trusted-surfaces/mod.ts` `` on the re-export.                                                               |
+| `examples/cfc-trusted-component-examples/`  |         24 | Blocked           | LANG-23, LABEL-9, PLAN-50. The disclaimer gallery’s prompt-influence caveat gives `[PLAN-50] unresolved Confidential policy on entry#default.content`.                      |
+| `examples/cfc-trusted-surfaces/`            |          2 | Rebuilt & Passing | [cfc-trusted-surfaces/main.test.tsx](cfc-trusted-surfaces/main.test.tsx) · **1/1**                                                                                          |
 | `examples/cfc-agent-prompt-injection-demo/` |         23 | Blocked           | EFFECT-39–41, EFFECT-43–44, EFFECT-46. `[Unresolved type] no authoring export agent`. The actual `llmDialog()` ceiling gives `[PLAN-61] unknown dialog option`.             |
 | `dev/test/cfc-trusted-write/`               |          9 | Blocked           | LANG-59, LIFE-78, LABEL-46–47. `[LIFE-78] unsupported or ill-typed pure test expression` binding `note.pinned` into the other pattern. Frozen has a separate blocker below. |
 | `apps/budget-tracker/confidential.tsx`      |          3 | Blocked           | LANG-23, LABEL-9, PLAN-50. `[PLAN-50] unresolved Confidential policy on entry#default.expenses.description`.                                                                |
 | `apps/redactor/policy.tsx`                  |    31 + 27 | Blocked           | LANG-27, PLAN-50, LABEL-13. `[Unresolved type] expected a value export` on `releaseRedactedDraft` at the call to `exchangeRule`.                                            |
 | `showcase/inductor/pool/pool-policy.tsx`    |          3 | Blocked           | LANG-27, PLAN-50, LABEL-13, LABEL-46–47. `[Unresolved type] expected a value export` on `releaseThresholdConsensus` at the call to `exchangeRule`.                          |
+
+## Wave 85c parity
+
+- **Trusted Surfaces** covers the name and both parts of the landing text in
+  three reads. The entry re-exports the
+  [shared module](../system/cfc/trusted-surfaces/mod.ts) and its transitive
+  dependencies. Authorized Save also imports the shared save handler directly.
+- **Authorized Save** covers five snapshot assertions and three checks after
+  untrusted and trusted actions. The two tests make 30 reads and check seven
+  refusals. Both buttons bind the same handler. A direct send and unsigned
+  presses on either button fail policy. A signed review needs the marked button
+  and matching action, surface and event integrity. The tests check the draft,
+  saved value, name and rendered output across two saves.
+- **Authorship Chat** covers the title, three names, three compound surface
+  checks and the card channels in 33 reads. The subjects are the test principals
+  for Alice, Bob and Casey. Each claim reads the stored sender's ID. Alice signs
+  both messages and their displayed names and bodies in one transaction because
+  projected fields carry their own labels. The runner checks the delivered
+  labels. Alice verifies, Bob's claim over Alice's message fails and Casey's
+  unsigned import stays unknown. A fixed `authored-by` requirement alone cannot
+  sign a message.
+
+These results exercise the native compiler and test runner. The four component
+registrations accept public property bindings. The render boundary supports a
+static public ceiling and public text. The tests do not establish browser
+behavior, grant disclosure authority, or implement host custody publication.
 
 ## Staged Publish parity map
 
@@ -71,34 +103,27 @@ module stays separate. Every row is blocked at the same
 `[Unresolved type] expected a value export` on `exchangeRule` (LANG-27, PLAN-50,
 LABEL-13). Locations refer to the reduced probe.
 
-| Original test stem    | Assertions | First location                 | Policy that must survive                                                                                                                                                   |
-| --------------------- | ---------: | ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `direct-release`      |          2 | `probe.tsx:3:37`               | Add the space reader alternative only with role evidence.                                                                                                                  |
-| `imported-policy`     |          2 | `direct-release.tsx:2:37`      | Retain the defining module's identity and subject.                                                                                                                         |
-| `blessed-object`      |          3 | `probe.tsx:3:30`               | Release the object and counts from `countBallot` and refuse hand counts.                                                                                                   |
-| `blessed-computation` |          4 | `probe.tsx:3:29`               | Release `tallyBallot` and refuse the other function and raw note.                                                                                                          |
-| `derived-release`     |          6 | `blessed-computation.tsx:2:29` | Keep the tally public through derivations and refuse a mix with private input.                                                                                             |
-| `custody-projector`   |          8 | `probe.tsx:3:30`               | Preserve the projector-only rule, proposal, incomplete seats and malformed or conflicting terms.                                                                           |
-| `custody-answer-room` |          9 | `probe.tsx:3:30`               | Preserve the seal input witness, seal-only release, write-once terms and published answer. `cf-custody-answer` also gives `[Type error] unregistered component` (LANG-55). |
-| `witnessed-chain`     |          8 | `probe.tsx:3:29`               | Require the submit → commit → tally witnesses. Refuse relay, appended vote, forged list and planted brief.                                                                 |
+| Original test stem    | Assertions | First location                 | Policy that must survive                                                                                                              |
+| --------------------- | ---------: | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `direct-release`      |          2 | `probe.tsx:3:37`               | Add the space reader alternative only with role evidence.                                                                             |
+| `imported-policy`     |          2 | `direct-release.tsx:2:37`      | Retain the defining module's identity and subject.                                                                                    |
+| `blessed-object`      |          3 | `probe.tsx:3:30`               | Release the object and counts from `countBallot` and refuse hand counts.                                                              |
+| `blessed-computation` |          4 | `probe.tsx:3:29`               | Release `tallyBallot` and refuse the other function and raw note.                                                                     |
+| `derived-release`     |          6 | `blessed-computation.tsx:2:29` | Keep the tally public through derivations and refuse a mix with private input.                                                        |
+| `custody-projector`   |          8 | `probe.tsx:3:30`               | Preserve the projector-only rule, proposal, incomplete seats and malformed or conflicting terms.                                      |
+| `custody-answer-room` |          9 | `probe.tsx:3:30`               | Preserve the seal input witness, seal-only release, write-once terms and published answer. The host must seal and publish the answer. |
+| `witnessed-chain`     |          8 | `probe.tsx:3:29`               | Require the submit → commit → tally witnesses. Refuse relay, appended vote, forged list and planted brief.                            |
 
-## Top Missing Features Blocking Remaining CFC Patterns
+## Remaining blockers
 
-Ranked by the number of targets each feature reaches, then by the number of
-original checks. Counts overlap where a pattern needs several features.
-
-1. **Trusted CFC components and their rendered properties** (six targets).
-   Authorship Chat rejects literal text and checks each claimed subject. Only
-   Alice matches. Bob is a forged claim and Casey is unsigned. Its structured
-   `authored-by` probe also gives
-   `[PLAN-50] unresolved integrity requirement on entry#default.verifiedMessage`.
-   Group Chat needs the same component for the actual message body, alongside
-   per-user profiles, roster changes, admin revocation, imported claims and
-   deterministic ordering. Its `group-chat-admin` endorsement compiles. Render
-   Policy needs separate raw and trusted boundaries and both reveal and conceal.
-   The worked gallery needs all 16 examples, including the bounded forward,
-   separate send authorization and safe-link release. Both galleries need real
-   label rendering. The answer room needs the host's custody answer.
+1. **Represented profiles** (Group Chat). The
+   [profile policy](../../patterns/examples/cfc-group-chat-demo/trusted.tsx)
+   requires the current principal's representation on a record. The
+   [executor](../../runtime/core/exec/src/runtime/machine/state.rs) accepts a
+   matching principal or an already represented row reference. A signed save of
+   the record fails. Dropping the requirement makes the reduced probe pass but
+   loses the guarantee. Preserve the profile, roster changes, admin revocation,
+   imported claims and ordering together.
 2. **Exact confidentiality atoms and label compatibility** (six targets). The
    health resource and the two galleries' prompt-influence caveats each give
    `[PLAN-50] unresolved Confidential policy on entry#default.content`. The
@@ -114,14 +139,12 @@ original checks. Counts overlap where a pattern needs several features.
    `redactDraft`. The raw draft and restored reply must stay out of public
    prompts. Pool needs the contribution writer, author, nested private rules,
    seal, witness and threshold floor, including the planted list at the floor.
-4. **Shared trusted modules in test bundles** (three targets). The
-   [test loader](../../runtime/core/compiler/src/pattern_test/mod.rs) roots the
-   bundle at the test directory. The landing page must re-export the system
-   library. The same PLAN-3 error occurs on surface imports for the worked
-   gallery and the send/publish, confirmation/release and process hosts. The
-   disclaimer hosts need the label component above. Keep all 52 examples, decoy
-   controls and ordered catalogs. A page-only test would omit the library
-   contract.
+4. **Trusted rendering and publication**. The two galleries require the original
+   prompt-influence source resources and real label rendering. Keep all 16
+   worked examples and the 52 examples in the trusted component catalogs,
+   including decoys and their order. Render Policy needs the original health
+   resource and authorized reveal and conceal. The custody answer room needs a
+   seal witness and projector-only release.
 5. **Data-derived row and column policies** (two targets). Native collection
    probes give
    `[PLAN-50] unresolved Confidential policy on entry#default.emails.body` for a
@@ -145,28 +168,19 @@ original checks. Counts overlap where a pattern needs several features.
    `[Type error] String is not assignable to Record` and
    `[Type error] Number is not assignable to Array` (LANG-36, LANG-104). Static
    rejection cannot demonstrate the required commit refusals.
-8. **Reviewed activations and expected press refusals** (one target, eight
-   steps). Authorized Save's direct send is refused and a signed review
-   succeeds. Both buttons bound to that verb give the same policy refusal,
-   including the one with `data-ui-action="TrustedSaveTitle"`.
-   `presses(...).refused("policy")` gives
-   `[LIFE-78] invalid test step or outcome`. The
-   [activation path](../../runtime/core/workloads/src/pattern_test/controls.rs)
-   sends no review and requires commitment. A second direct send cannot
-   establish the distinction between these two rendered buttons.
 
 ## Reproduction
 
-Use the prebuilt `cf-row` for source base `f7039a7803`, SHA-256
-`9b46952a8f5ce5e536411cff9ff1075af334ad74c35b23f5650196ca96238110`. The probes
-use `cf-row test --json` on a local test importing a minimal entry from the same
-directory. A plain entry and test pass before adding the isolated declaration,
-component or step. Probe failures identify the first unsupported construct only.
-No blocked source is included. The full run passes 234/234 tests across 85 files
-at seed 0, including 4/4 in Staged Publish. The latter also passes at seed 85.
+From the repository root, build the native CLI and run all native tests with the
+default seed of zero. The four CFC suites also pass with seed 85. The blocked
+rows retain the Wave 85a diagnostics except where Wave 85c reached a later
+blocker. Reduced probes establish individual blockers only. No partial suite or
+probe contributes to the totals.
 
 ```sh
-"$CF_ROW_BIN" test patterns-row/examples/cfc-staged-publish/main.test.tsx
+(cd runtime/core && cargo build -p commonfabric-core-cf-row)
+CF_ROW_BIN=runtime/core/target/debug/cf-row
+"$CF_ROW_BIN" test --seed 85 patterns-row/examples/cfc-*/*.test.tsx
 find patterns-row -type f \( -name '*.test.ts' -o -name '*.test.tsx' \) -print0 |
   xargs -0 "$CF_ROW_BIN" test --json
 ```
