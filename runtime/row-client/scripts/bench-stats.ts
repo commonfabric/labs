@@ -138,6 +138,8 @@ export function matchesFixture(
   snapshot: { digest: string; count: number },
   layout?: { history: number[]; recent: number },
 ) {
+  // Historical builds can be measured after the run that sets the baseline.
+  if (row.backfill === true) return false;
   if (row.schemaVersion !== 1 || row.quick !== quick) return false;
   if (fixture === "chat.scale.10000") {
     const recorded = row.chatScale10000;
