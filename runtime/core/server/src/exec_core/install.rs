@@ -38,9 +38,7 @@ pub(crate) fn configured(
         return Ok(None);
     };
     let state: Installation = serde_json::from_slice(&descriptor)?;
-    Ok(store
-        .reader()?
-        .read(|s| s.instance(Id::from_bytes(state.owner)))?)
+    Ok(store.read(|s| s.instance(Id::from_bytes(state.owner)))?)
 }
 
 /// Recovers the root bindings from the same durable installation as the plan.
@@ -71,11 +69,11 @@ pub(crate) fn bindings(store: &Store, lineage: LineageId) -> HostResult<Bootstra
 
 impl BrowserBindings {
     pub(super) fn preflight(&mut self, store: &Store) -> HostResult<()> {
-        let existing = store.reader()?.read(|s| Ok(s.relations()))?;
+        let existing = store.read(|s| Ok(s.relations()))?;
         // A saved plan can have a schema before it has an instance.
         // Only a prior installation or stored rows require instance bindings.
         let has_rows = |lineage| {
-            store.reader()?.read(|s| {
+            store.read(|s| {
                 for key in existing.iter().filter(|r| r.lineage == lineage) {
                     if !s.live_classes(*key, Index::Owner, i64::MIN)?.is_empty() {
                         return Ok(true);
@@ -120,7 +118,7 @@ impl BrowserBindings {
             }
             let owner = match &previous {
                 Some(prior) => prior.owner,
-                None => match store.reader()?.read(|s| s.root_instance())? {
+                None => match store.read(|s| s.root_instance())? {
                     Some(root) if root.lineage == lineage => *root.id.as_bytes(),
                     _ => *store.configured_instance(lineage)?.as_bytes(),
                 },
@@ -222,10 +220,10 @@ impl BrowserBindings {
             let mut bound = Vec::new();
             if root
                 && inputs.is_empty()
-                && let Some(instance) = store.reader()?.read(|s| s.root_instance())?
+                && let Some(instance) = store.read(|s| s.root_instance())?
                 && instance.id.as_bytes() == &owner
                 && instance.plan == *hash
-                && let bindings = store.reader()?.read(|s| s.bindings(instance.id))?
+                && let bindings = store.read(|s| s.bindings(instance.id))?
                 && !bindings.is_empty()
             {
                 let policy = resolve_inputs(store, plan, instance, &bindings, &mut bound)?;

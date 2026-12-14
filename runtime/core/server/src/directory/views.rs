@@ -16,7 +16,7 @@ use commonfabric_core_exec::{
 use commonfabric_core_ir::{
     bundle::content_hash,
     identity::Id,
-    plan::{LineageId, PlanHash, ViewId, WorkCounts},
+    plan::{ExecutablePlan, LineageId, PlanHash, ViewId, WorkCounts},
 };
 use commonfabric_core_store::schema::Value;
 
@@ -395,13 +395,13 @@ impl InstancePlan {
 }
 
 impl Live {
-    pub(super) fn instance_plan(
+    /// Checks live access to the current instance, including its existence label.
+    fn visible_instance(
         &self,
         peer: &super::Peer,
-        id: [u8; 32],
+        id: Id,
         branch: Option<u64>,
-    ) -> Option<InstancePlan> {
-        let id = Id::from_bytes(id);
+    ) -> Option<commonfabric_core_store::instances::Instance> {
         peer.read_access(self)?;
         if !self.core.live_instance(id) {
             return None;
@@ -434,6 +434,44 @@ impl Live {
         } else if !peer.verified.admits_label(&Default::default()) {
             return None;
         }
+        Some(row)
+    }
+
+    /// Inspects the current executable for routing. Reuse a verified engine plan
+    /// only while its complete stored bytes still match this installation.
+    pub(super) fn inspect_plan<T>(
+        &self,
+        peer: &super::Peer,
+        id: [u8; 32],
+        inspect: impl FnOnce(PlanHash, &ExecutablePlan) -> T,
+    ) -> Option<T> {
+        let row = self.visible_instance(peer, Id::from_bytes(id), None)?;
+        let bytes = self.core.executable_bytes(row.plan).ok()??;
+        let decoded;
+        let plan = if let Some(plan) = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.plan(row.plan, &bytes))
+        {
+            plan
+        } else {
+            decoded = commonfabric_core_ir::plan::decode_executable(&bytes).ok()?;
+            if commonfabric_core_ir::plan::executable_hash(&decoded).ok()? != row.plan {
+                return None;
+            }
+            &decoded
+        };
+        (plan.header.lineage == row.lineage).then(|| inspect(row.plan, plan))
+    }
+
+    pub(super) fn instance_plan(
+        &self,
+        peer: &super::Peer,
+        id: [u8; 32],
+        branch: Option<u64>,
+    ) -> Option<InstancePlan> {
+        let id = Id::from_bytes(id);
+        let row = self.visible_instance(peer, id, branch)?;
         let mut hash = row.plan;
         let mut lock = None;
         let mut bytes = None;

@@ -34,11 +34,16 @@ pub enum Reference {
     },
 }
 
+pub(super) type ScanRows = Rc<Vec<(RowKey, TimedLabel)>>;
+
 /// Mutable storage shared by aliases. The index points into insertion order.
 pub(super) struct LocalCollection {
     pub datum: Datum,
     pub index: Option<Box<CollectionIndex>>,
     pub capacity: usize,
+    // A large relation stays as ordered keys with per-occurrence labels.
+    // Only indexed access or a bounded slice produces a value.
+    pub rows: Option<ScanRows>,
 }
 
 impl LocalCollection {
@@ -51,6 +56,7 @@ impl LocalCollection {
         Self {
             datum,
             index: None,
+            rows: None,
             capacity,
         }
     }

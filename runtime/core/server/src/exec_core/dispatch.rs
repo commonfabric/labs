@@ -342,7 +342,7 @@ pub(super) fn prepare(
     };
     let plan = reader.executable();
     let mut candidates = BTreeSet::new();
-    store.reader()?.read(|snapshot| {
+    store.read(|snapshot| {
         for (&id, binding) in &seed.members {
             let Some(input) = plan.inputs.get(&InputId(id)) else {
                 continue;

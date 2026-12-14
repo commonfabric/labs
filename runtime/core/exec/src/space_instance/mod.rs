@@ -129,7 +129,7 @@ impl SpaceInstance {
         let genesis = store
             .space_genesis()?
             .ok_or(Error::Format("Missing space genesis"))?;
-        let head = store.reader()?.read(|s| s.image_positions())?;
+        let head = store.read(|s| s.image_positions())?;
         let mut space = Self {
             founder: genesis.first_owner,
             journal: None,

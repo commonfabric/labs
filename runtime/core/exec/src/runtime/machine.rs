@@ -12,12 +12,16 @@ use commonfabric_core_oplib::{
 
 use super::{Datum, FaultObservation, PolicyError, Run, RunFault, Value};
 
-use super::value::LocalCollection;
+use super::value::{LocalCollection, ScanRows};
 mod collaborative;
 mod collections;
 mod operations;
 use crate::eval::{EvalCounters, Evaluator};
+#[cfg(not(target_arch = "wasm32"))]
+mod projection;
 mod state;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use projection::Projection;
 
 const MAX_CALLS: usize = 16;
 const MAX_FRAMES: usize = 64;
@@ -90,6 +94,7 @@ type Step<T> = Result<T, Failure>;
 struct Slot {
     datum: Datum,
     mutable: Option<Rc<RefCell<LocalCollection>>>,
+    scan_item: bool,
 }
 
 impl Slot {
@@ -97,7 +102,20 @@ impl Slot {
         Self {
             datum,
             mutable: None,
+            scan_item: false,
         }
+    }
+
+    /// Keeps a snapshot of membership and order across loop iterations.
+    fn scan(rows: ScanRows, label: TimedLabel) -> Self {
+        let datum = Datum::new(Value::Undefined, label);
+        let local = LocalCollection {
+            datum: datum.clone(),
+            index: None,
+            capacity: 0,
+            rows: Some(rows),
+        };
+        Self::alias(datum, Rc::new(RefCell::new(local)))
     }
 
     fn selected(datum: Datum) -> Self {
@@ -114,6 +132,7 @@ impl Slot {
         Self {
             datum: Datum::new(Value::Undefined, datum.label),
             mutable: Some(cell),
+            scan_item: false,
         }
     }
 }
@@ -178,6 +197,17 @@ struct Machine<'p, 'e, 'k> {
     allocated: usize,
     collections: Vec<Rc<RefCell<LocalCollection>>>,
     legacy_reasons: bool,
+    trace_reads: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    projection: Option<Projection>,
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct QueryInputs {
+    pub scans: Vec<(usize, ScanRows)>,
+    pub trace_reads: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub projection: Option<Projection>,
 }
 
 /// Selects the inherited control label and host state for a function run.
@@ -191,6 +221,7 @@ pub(crate) enum ExecutionOrigin {
     Query {
         branch: TimedLabel,
         legacy_reasons: bool,
+        inputs: QueryInputs,
     },
 }
 
@@ -218,6 +249,10 @@ pub(crate) fn execute(
         ExecutionOrigin::Setter(input) => Some((input, true)),
         _ => None,
     };
+    let mut query = QueryInputs {
+        trace_reads: true,
+        ..Default::default()
+    };
     let (ingress, branch, legacy_reasons) = match origin {
         #[cfg(not(target_arch = "wasm32"))]
         ExecutionOrigin::Editor(_) | ExecutionOrigin::Setter(_) => (0, None, false),
@@ -226,7 +261,11 @@ pub(crate) fn execute(
         ExecutionOrigin::Query {
             branch,
             legacy_reasons,
-        } => (0, Some(branch), legacy_reasons),
+            inputs,
+        } => {
+            query = inputs;
+            (0, Some(branch), legacy_reasons)
+        }
     };
     let mut vm = Machine {
         plan: evaluator.plan(),
@@ -246,6 +285,9 @@ pub(crate) fn execute(
         occurrence_ordinal: 0,
         allocated: 0,
         collections: Vec::new(),
+        trace_reads: query.trace_reads,
+        #[cfg(not(target_arch = "wasm32"))]
+        projection: query.projection,
         legacy_reasons,
     };
     #[cfg(not(target_arch = "wasm32"))]
@@ -262,11 +304,12 @@ pub(crate) fn execute(
         if let Some(id) = handler {
             vm.check_event(id, args.first())?;
         }
-        let value = vm.evaluate(
-            function,
-            crate::map_vec(args, Slot::immutable),
-            evaluator.depth,
-        )?;
+        let mut inputs = crate::map_vec(args, Slot::immutable);
+        for (index, rows) in query.scans {
+            let arg = &mut inputs[index];
+            *arg = Slot::scan(rows, arg.datum.label.clone());
+        }
+        let value = vm.evaluate(function, inputs, evaluator.depth)?;
         let snapshot = vm.freeze(value, 0)?;
         vm.commit()?;
         vm.with_branch(snapshot)
@@ -387,7 +430,12 @@ impl<'p> Machine<'p, '_, '_> {
     fn datum(&mut self, slot: &Slot) -> Step<Datum> {
         let mut datum = slot.datum.clone();
         if let Some(cell) = &slot.mutable {
-            let current = &cell.borrow().datum;
+            let local = cell.borrow();
+            if local.rows.is_some() {
+                self.observe_scan(slot, &local)?;
+                return Err(Failure::limit());
+            }
+            let current = &local.datum;
             datum.replace_data(current);
             datum.alias = Some(Rc::downgrade(cell));
             datum.label = Self::join(self.labels, &datum.label, &current.label)?;
@@ -429,8 +477,12 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     fn transfer(&mut self, mut slot: Slot) -> Step<Slot> {
-        let current = self.datum(&slot)?;
-        slot.datum.label = self.with_branch(current)?.label;
+        if let Some(cell) = &slot.mutable {
+            slot.datum.label =
+                Self::join(self.labels, &slot.datum.label, &cell.borrow().datum.label)?;
+        }
+        self.operand(&slot.datum.label)?;
+        Self::join_into(self.labels, self.branch.as_ref(), &mut slot.datum.label)?;
         Ok(slot)
     }
 
@@ -622,6 +674,15 @@ impl<'p> Machine<'p, '_, '_> {
         let locals = Rc::new(RefCell::new(vec![None; def.locals.len()]));
         let root = Frame::new(function, &def.body, locals, vec![], args)?;
         let mut stack = vec![root];
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut prefix = if let Some(project) = self.projection.take() {
+            let entry = self.branch.clone().ok_or_else(Failure::invalid_plan)?;
+            let fuel = self.fuel.remaining();
+            project.resume(self, &mut stack[0])?;
+            (stack[0].next == 0).then_some((project, entry, fuel))
+        } else {
+            None
+        };
         loop {
             self.operands = None;
             self.charge(1)?;
@@ -751,6 +812,13 @@ impl<'p> Machine<'p, '_, '_> {
             stack.truncate(leave);
             if let Some(parent) = stack.last_mut() {
                 self.publish(parent, output)?;
+                #[cfg(not(target_arch = "wasm32"))]
+                if parent.next == 4
+                    && parent.path.is_empty()
+                    && let Some((project, entry, fuel)) = prefix.take()
+                {
+                    project.save(self, parent, entry, fuel);
+                }
             } else {
                 let datum = match output {
                     Some(slot) => self.datum(&slot)?,

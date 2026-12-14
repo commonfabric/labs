@@ -1,0 +1,251 @@
+/**
+ * Exercises signed release servers and Chrome on relations larger than the
+ * value array bound. Uses the same release artifacts as `bench-row-demos`.
+ */
+
+import { expect } from "@std/expect";
+import { join, resolve } from "@std/path";
+
+import { rows } from "@commonfabric/pattern-language/fidelity/fabrichat";
+import {
+  afterAll,
+  beforeAll,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
+
+import { seed } from "../../../../base/pattern-language/fidelity/topics/test/snapshot.ts";
+import { connectDirectory } from "../../../row-client/demo/session.ts";
+import { chrome, run } from "../../../row-client/integration/browser.ts";
+import { messages } from "../../../row-client/scripts/bench-chat.ts";
+import {
+  browserSample,
+  calibrate,
+} from "../../../row-client/scripts/bench-chrome.ts";
+import { core, type Demo } from "../../../row-client/scripts/bench-fixtures.ts";
+import {
+  compile,
+  install,
+  tools,
+} from "../../../row-client/scripts/bench-install.ts";
+import { wire } from "../../../row-client/scripts/bench-wire.ts";
+import { buildRelease } from "../../../row-client/scripts/bench-workloads.ts";
+import { commitGesture } from "../../../row-client/scripts/browser-transfers.ts";
+
+const port = 8388;
+const historySize = 10000;
+
+function refused() {
+  throw new Error("Mention refused at the row budget");
+}
+
+/** Seeds one body and one message per occurrence, all in the active room. */
+function conversation() {
+  const history = messages(historySize);
+  for (const row of history) {
+    if (row.relation.startsWith("history")) row.relation = "messages";
+    if (row.relation.startsWith("oldBodies")) row.relation = "bodies";
+  }
+  expect(history.filter((row) => row.relation === "messages")).toHaveLength(
+    historySize,
+  );
+  expect(history.filter((row) => row.relation === "bodies")).toHaveLength(
+    historySize,
+  );
+  return [
+    ...rows.filter((row) => !["bodies", "messages"].includes(row.relation))
+      .map((row) => ({ ...row, singleton: false })),
+    {
+      relation: "/PerUser",
+      fields: { profile: { 0: "Mira", 1: { context: "principal" } } },
+      attest: ["profile"],
+    },
+    ...history,
+  ];
+}
+
+/** Configures the benchmark window in a private copy of the stock pattern. */
+async function chatEntry(dir: string, count: number) {
+  const source = resolve(core, "../../patterns-row/system/fabrichat");
+  if (count === 30) return join(source, "main.tsx");
+  const copy = join(dir, "fabrichat");
+  await run("cp", ["-R", source, copy]);
+  const path = join(copy, "rows.tsx");
+  const text = await Deno.readTextFile(path);
+  const setting = "count: PerSession<Default<number, 30>>";
+  expect(text).toContain(setting);
+  await Deno.writeTextFile(
+    path,
+    text.replace(setting, setting.replace("30", String(count))),
+  );
+  return join(copy, "main.tsx");
+}
+
+describe("large-relations", () => {
+  let temp: string, release: string;
+  let build: Awaited<ReturnType<typeof tools>>;
+  beforeAll(async () => {
+    temp = await Deno.makeTempDir();
+    ({ release } = await buildRelease(false, false, true, false));
+    build = await tools(temp, release);
+  });
+  afterAll(async () => {
+    await Deno.remove(temp, { recursive: true });
+  });
+
+  /** Installs a private space and locates its compiled root on the server. */
+  async function fixture(
+    name: "chat" | "topics",
+    size: number,
+    entry: string,
+  ): Promise<Demo> {
+    const app = await compile(
+      join(temp, name + "-plan-" + size),
+      release,
+      entry,
+    );
+    const space = await install(
+      join(temp, name + "-" + size),
+      join(release, "commonfabric-row-server"),
+      port,
+      build,
+      app,
+      name === "chat" ? conversation() : [],
+      2,
+    );
+    const term = "Destination";
+    let root!: Demo["root"];
+    await space.seed(async (url) => {
+      const origin = url + "/spaces/" + space.space;
+      if (name === "topics") {
+        await seed(
+          origin,
+          app.dir,
+          Array.from({ length: size }, (_, i) => ({
+            id: "top/" + (i + 1),
+            numericId: i + 1,
+            author: { name: "Taylor" },
+            confidentiality: "public",
+            title: i + 1 === size ? term : "Topic " + (i + 1),
+            body: "Agenda",
+            comments: [],
+            links: [],
+            mentions: [],
+          })),
+          space.signers,
+        );
+      }
+      const { socket, metadata } = await connectDirectory(
+        origin,
+        0,
+        space.signers,
+      );
+      socket.close();
+      root = metadata.instances[0];
+      expect(root.planHash).toBe(app.hash);
+    });
+    return {
+      ...space,
+      root,
+      name,
+      key: name,
+      scenario: { kind: "scale", size: name === "chat" ? historySize : size },
+      topicCount: name === "topics" ? size : 0,
+      topicRelation: name === "topics" ? app.relation("topics") : 0,
+      topicViews: app.lock.views.active,
+      linked: new Set(),
+      term,
+      matches: [size],
+      reference: { from: 1, to: size, term },
+      options: [],
+      optionRelation: 0,
+      voteView: 0,
+    };
+  }
+
+  for (const count of [30, 50]) {
+    it(`opens the last ${count} of 10,000 FabriChat messages and commits sends`, async () => {
+      const room = await fixture("chat", count, await chatEntry(temp, count));
+      await room.serve(async (url) => {
+        const samples = await wire(room, url, 1, refused);
+        expect(samples["chat.commit"]).toBeDefined();
+      });
+
+      const expected = Array.from(
+        { length: count },
+        (_, i) => "Message " + (historySize - count + i + 1),
+      );
+      const visit = (url: string, send: boolean) =>
+        chrome(async (page) => {
+          await page.addInitScript(({ url, value }) => {
+            if (location.origin === url) {
+              sessionStorage.setItem("row-fixture", value);
+            }
+          }, { url, value: room.credentials(0) });
+          const opened = page.waitForEvent("websocket");
+          await page.goto(url + "/?viewer=0");
+          const socket = await opened;
+          const timeline = page.locator("article cf-markdown");
+          const check = async () => {
+            await timeline.filter({ hasText: expected.at(-1)! }).waitFor();
+            expect(await timeline.allTextContents()).toEqual(expected);
+          };
+          await check();
+          if (send) {
+            await page.locator("footer cf-textarea textarea").fill(
+              "Chrome send",
+            );
+            await commitGesture(
+              socket,
+              () =>
+                page.getByRole("button", { name: "Send", exact: true }).click(),
+            );
+            expected.shift();
+            expected.push("Chrome send");
+            await check();
+          }
+        });
+      await room.seed((url) => visit(url, true));
+      await room.serve((url) => visit(url, false));
+    });
+  }
+
+  for (const size of [4222, 10000]) {
+    describe(`Topics with ${size} topics`, () => {
+      let demo: Demo;
+      beforeAll(async () => {
+        demo = await fixture(
+          "topics",
+          size,
+          resolve(core, "../../base/pattern-language/fidelity/topics/main.tsx"),
+        );
+      });
+
+      it("commits a wire mention of the final topic and projects the backlink for a peer", async () => {
+        await demo.serve(async (url) => {
+          const samples = await wire(demo, url, 1, refused);
+          expect(samples["topics.reference"]).toBeDefined();
+        });
+      });
+
+      it("commits a Chrome mention of the final topic and renders both directions for a peer", async () => {
+        await chrome(async (page) => {
+          const browser = page.context().browser()!;
+          const network = await calibrate(browser, port, 0);
+          await demo.serve(async (url) => {
+            const samples = await browserSample(
+              browser,
+              demo,
+              url,
+              network,
+              1,
+              refused,
+            );
+            expect(samples["topics.reference.ack"]).toBeDefined();
+            expect(samples["topics.reference.peer"]).toBeDefined();
+          });
+        });
+      });
+    });
+  }
+});

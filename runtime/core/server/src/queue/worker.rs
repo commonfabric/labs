@@ -385,10 +385,7 @@ impl Running {
         expected: Option<u64>,
     ) -> HostResult<Self> {
         if let Some(generation) = expected
-            && store
-                .reader()?
-                .read(|s| Ok(s.image_positions()?.generation))?
-                != generation
+            && store.read(|s| Ok(s.image_positions()?.generation))? != generation
         {
             return Err("Space restore generation mismatch".into());
         }

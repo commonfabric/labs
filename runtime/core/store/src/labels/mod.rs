@@ -212,9 +212,8 @@ struct ClassEntry {
 impl LabelStore {
     /// Rebuilds the label state from a stable snapshot of the sequencer's store.
     pub fn open(store: &Store) -> Result<Self> {
-        let mut reader = store.reader()?;
         let mut rejected = None;
-        let mut labels = reader
+        let mut labels = store
             .read(|snapshot| binding_result(Self::load(snapshot), &mut rejected))
             .map_err(|error| restore_error(error, rejected))?;
         if labels.identity != Some(store.db().identity()?) {

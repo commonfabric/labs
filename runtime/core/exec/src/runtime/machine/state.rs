@@ -9,7 +9,7 @@ use commonfabric_core_kernel::{
     integrity_satisfies_floor,
 };
 
-use super::{Datum, Failure, Frame, Machine, RunFault, Step, Value};
+use super::{Datum, Failure, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::runtime::{
     Change, Destination, Read, Reference, Row, RowKey, SnapshotReader, Staged, World,
 };
@@ -64,7 +64,9 @@ impl Machine<'_, '_, '_> {
 
     /// Records the row dependency before resolving its membership label.
     fn link_label(&mut self, key: &RowKey, link: &Datum) -> Step<TimedLabel> {
-        self.overlay.reads.rows.insert(key.clone());
+        if self.trace_reads {
+            self.overlay.reads.rows.insert(key.clone());
+        }
         let relation = self.relation_existence(key.relation)?;
         Self::join(self.labels, &relation, &link.label)
     }
@@ -102,7 +104,7 @@ impl Machine<'_, '_, '_> {
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    pub(super) fn scan_references(&mut self, relation: RelationId) -> Step<Value> {
+    pub(super) fn scan_references(&mut self, relation: RelationId) -> Step<Slot> {
         self.overlay.reads.scans.insert(relation);
         let label = self.relation_existence(relation)?;
         self.use_read_label(&label)?;
@@ -110,6 +112,29 @@ impl Machine<'_, '_, '_> {
         let mut keys = Vec::new();
         let mut records = crate::runtime::RowTable::default();
         let start = RowKey::start(relation);
+        // Probe only a bounded prefix of this partition. A full prefix
+        // selects key-only accounting. The traversal below still observes
+        // every membership and order label, including for an early match.
+        let cursor = world.rows.len().saturating_add(self.overlay.rows.len()) > super::MAX_ELEMENTS
+            && world
+                .rows
+                .range(start.clone()..)
+                .take_while(|(key, _)| key.relation == relation)
+                .filter(|(key, _)| {
+                    self.environment.in_scope(key)
+                        && !matches!(self.overlay.rows.get(key), Some(None))
+                })
+                .map(|_| ())
+                .chain(
+                    self.overlay
+                        .rows
+                        .range(start.clone()..)
+                        .take_while(|(key, _)| key.relation == relation)
+                        .filter(|(key, row)| row.is_some() && !world.rows.contains_key(key))
+                        .map(|_| ()),
+                )
+                .nth(super::MAX_ELEMENTS)
+                .is_some();
         let snapshot = world
             .rows
             .range(start.clone()..)
@@ -120,7 +145,7 @@ impl Machine<'_, '_, '_> {
             }
             self.charge(1)?;
             keys.push(key.clone());
-            if let Some(value) = self.scan_reference(key)? {
+            if let Some(value) = self.scan_reference(key, cursor)? {
                 records.insert(key.clone(), value);
             }
         }
@@ -138,13 +163,10 @@ impl Machine<'_, '_, '_> {
             bound = std::ops::Bound::Excluded(key.clone());
             self.charge(1)?;
             if !world.rows.contains_key(&key)
-                && let Some(value) = self.scan_reference(&key)?
+                && let Some(value) = self.scan_reference(&key, cursor)?
             {
                 records.insert(key, value);
             }
-        }
-        if records.len() > super::MAX_ELEMENTS {
-            return Err(Failure::limit());
         }
         let sort_cost =
             |n: usize| (n as u64).saturating_mul(u64::from(usize::BITS - n.leading_zeros()));
@@ -176,32 +198,36 @@ impl Machine<'_, '_, '_> {
         if reordered {
             self.allocate(records.len().saturating_mul(128))?;
         }
-        let mut result = Vec::with_capacity(records.len());
-        for key in keys {
-            if let Some(record) = records.remove(&key) {
-                result.push(record);
-            }
+        let len = records.len();
+        let entries = keys
+            .into_iter()
+            .filter_map(|key| records.remove(&key).map(|label| (key, label)));
+        if len > super::MAX_ELEMENTS {
+            let mut rows = Vec::with_capacity(len);
+            rows.extend(entries);
+            return Ok(Slot::scan(rows.into(), self.operation_label()?));
         }
-        Ok(Value::Array(result))
+        let items = entries
+            .map(|(key, label)| Datum::new(Value::Reference(Reference::Row(key)), label))
+            .collect();
+        self.result(Value::Array(items), false)
     }
 
-    fn scan_reference(&mut self, key: &RowKey) -> Step<Option<Datum>> {
-        let Some((count, label)) = self
-            .row(key)
-            .map(|row| (row.fields.len(), row.existence.clone()))
-        else {
+    fn scan_reference(&mut self, key: &RowKey, cursor: bool) -> Step<Option<TimedLabel>> {
+        let Some(row) = self.row(key) else {
             return Ok(None);
         };
-        self.charge(count as u64 + 1)?;
-        self.allocate(count.saturating_mul(64).saturating_add(256))?;
+        let label = row.existence.clone();
+        // Keep the reference cost for materialized scans. The cursor
+        // copies no fields and pays for field reads on demand.
+        let fields = if cursor { 0 } else { row.fields.len() };
+        self.charge(fields as u64 + 1)?;
+        self.allocate(fields.saturating_mul(64).saturating_add(256))?;
         if let Some((_, order)) = self.environment.world.row_order.get(key) {
             self.use_read_label(order)?;
         }
         self.use_read_label(&label)?;
-        Ok(Some(Datum::new(
-            Value::Reference(Reference::Row(key.clone())),
-            self.operation_label()?,
-        )))
+        self.operation_label().map(Some)
     }
 
     pub(super) fn exists(&mut self, link: &Datum) -> Step<bool> {
@@ -278,10 +304,12 @@ impl Machine<'_, '_, '_> {
             }
         }
         self.use_read_label(&value.label)?;
-        self.overlay
-            .reads
-            .fields
-            .insert((key.clone(), field), value.clone());
+        if self.trace_reads {
+            self.overlay
+                .reads
+                .fields
+                .insert((key.clone(), field), value.clone());
+        }
         self.check_field_integrity(&definition.ty, &value.label)?;
         self.remember_representation(&value)?;
         let observed = self.operation_label()?;

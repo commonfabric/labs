@@ -34,7 +34,7 @@ pub(super) type Rows = BTreeMap<[u8; 32], Element>;
 
 pub(super) fn load(store: &Store, number: u32) -> Result<Rows> {
     let def = definition(number);
-    store.reader()?.read(|s| {
+    store.read(|s| {
         let mut rows = Rows::new();
         if s.kept_ready(&def)? {
             for (id, _) in s.kept_contents(&def)? {
@@ -67,7 +67,7 @@ pub(super) fn publish(w: &Writer<'_>, number: u32, rows: Rows) -> Result<()> {
 
 pub(super) fn get(store: &Store, number: u32, id: [u8; 32]) -> Result<Option<Element>> {
     let def = definition(number);
-    store.reader()?.read(|s| {
+    store.read(|s| {
         if s.kept_ready(&def)? {
             s.kept_get(&def, Id::from_bytes(id))
         } else {

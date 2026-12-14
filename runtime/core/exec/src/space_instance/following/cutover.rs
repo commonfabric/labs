@@ -166,7 +166,7 @@ impl SpaceInstance {
     }
 
     pub fn executable_bytes(&self, hash: PlanHash) -> binding::Result<Option<Vec<u8>>> {
-        match self.store.reader()?.read(|s| s.plan_bytes(hash))? {
+        match self.store.read(|s| s.plan_bytes(hash))? {
             Some(bytes) => Ok(Some(bytes)),
             None => release_bytes(&self.store, hash),
         }

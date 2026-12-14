@@ -9,6 +9,68 @@ use crate::runtime::numeric::{as_number, index, number};
 use std::rc::Rc;
 
 impl Machine<'_, '_, '_> {
+    pub(super) fn observe_scan(&mut self, slot: &Slot, local: &LocalCollection) -> Step<()> {
+        let label = Self::join(self.labels, &slot.datum.label, &local.datum.label)?;
+        self.operand(&label)?;
+        self.branch_on()
+    }
+
+    /// Handles row sequences without constructing an array for the full source.
+    fn scan_operation(
+        &mut self,
+        frame: &Frame<'_>,
+        instruction: &Instruction,
+        slot: &Slot,
+        local: &LocalCollection,
+        rows: &[(crate::RowKey, commonfabric_core_kernel::TimedLabel)],
+    ) -> Step<Option<Slot>> {
+        use Operation::*;
+        self.observe_scan(slot, local)?;
+        let item = |(key, label): &(crate::RowKey, commonfabric_core_kernel::TimedLabel)| {
+            Datum::new(
+                Value::Reference(crate::Reference::Row(key.clone())),
+                label.clone(),
+            )
+        };
+        match instruction.operation {
+            ArrayLen { .. } => {
+                self.charge(1)?;
+                self.immutable_result(self.size(instruction.result, rows.len()))
+            }
+            ArrayGet {
+                index,
+                ref out_of_range,
+                ..
+            } => {
+                self.charge(1)?;
+                match self.array_position(frame, index, rows.len())? {
+                    Some(i) => {
+                        let (key, label) = &rows[i];
+                        self.operand(label)?;
+                        let mut slot = self
+                            .result(Value::Reference(crate::Reference::Row(key.clone())), false)?;
+                        slot.scan_item = true;
+                        Ok(Some(slot))
+                    }
+                    None if *out_of_range == OutOfRange::Absent => {
+                        self.immutable_result(Value::Undefined)
+                    }
+                    None => Err(RunFault::Range.into()),
+                }
+            }
+            ArraySlice { start, end, .. } => {
+                self.charge(rows.len() as u64)?;
+                let range = self.array_limits(frame, rows.len(), start, end)?;
+                if range.len() > MAX_ELEMENTS {
+                    return Err(Failure::limit());
+                }
+                self.allocate(range.len() * 128)?;
+                self.array_result(rows[range].iter().map(item).collect())
+            }
+            _ => Err(Failure::limit()),
+        }
+    }
+
     fn mutate(&mut self, slot: &Slot, value: Value) -> Step<()> {
         let cell = slot.mutable.as_ref().ok_or_else(Failure::invalid_value)?;
         self.allocate_value(&value)?;
@@ -68,6 +130,56 @@ impl Machine<'_, '_, '_> {
         calls: usize,
     ) -> Step<Option<Slot>> {
         use Operation::*;
+        if let ArrayLen { array } | ArrayGet { array, .. } | ArraySlice { array, .. } =
+            instruction.operation
+            && let slot = frame.slot(array)?
+            && let Some(cell) = &slot.mutable
+            && let local = cell.borrow()
+            && let Some(rows) = &local.rows
+        {
+            return self.scan_operation(frame, instruction, slot, &local, rows);
+        }
+        if let ArrayPush { array, value } = instruction.operation
+            && let slot = frame.slot(array)?
+            && let Some(cell) = &slot.mutable
+            && frame.slot(value)?.scan_item
+            && cell.borrow().capacity >= MAX_ELEMENTS
+            && (cell.borrow().rows.is_some()
+                || matches!(&*cell.borrow().datum.value, Value::Array(items) if items.len() == MAX_ELEMENTS))
+        {
+            self.observe_scan(slot, &cell.borrow())?;
+            self.charge(1)?;
+            let value = self.arg(frame, value)?;
+            let mut local = cell.borrow_mut();
+            let key = |item: &Datum| {
+                if item.query_cursor().is_some() {
+                    return Err(Failure::limit());
+                }
+                let Value::Reference(crate::Reference::Row(key)) = &*item.value else {
+                    return Err(Failure::limit());
+                };
+                Ok((key.clone(), item.label.clone()))
+            };
+            let entry = key(&value)?;
+            if local.rows.is_none() {
+                let Value::Array(items) = &*local.datum.value else {
+                    return Err(Failure::invalid_value());
+                };
+                self.charge(items.len() as u64)?;
+                self.allocate(items.len() * 128)?;
+                local.rows = Some(Rc::new(items.iter().map(key).collect::<Step<Vec<_>>>()?));
+                local.datum = Datum::new(Value::Undefined, self.operation_label()?);
+            }
+            self.allocate(128)?;
+            local.datum.label = self.operation_label()?;
+            let rows = local
+                .rows
+                .as_mut()
+                .and_then(Rc::get_mut)
+                .ok_or_else(Failure::invalid_value)?;
+            rows.push(entry);
+            return self.immutable_result(self.size(instruction.result, rows.len()));
+        }
         let value = match &instruction.operation {
             ArrayLen { array } => {
                 let value = self.branch_arg(frame, *array)?;

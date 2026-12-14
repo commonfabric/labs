@@ -5,7 +5,7 @@ use crate::try_map;
 use std::collections::BTreeMap;
 use std::{cmp::Ordering, rc::Rc};
 
-use crate::runtime::{ExecutionOrigin, QueryCursor, QueryOrder};
+use crate::runtime::{ExecutionOrigin, QueryCursor, QueryInputs, QueryOrder};
 use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, mint},
     plan::*,
@@ -401,7 +401,15 @@ impl Read<'_, '_> {
                 }
                 rows = kept;
             }
-            if !usage.windowed && rows.len() > MAX_ELEMENTS {
+            // Intermediate row references are bounded by graph bytes and fuel.
+            // The result and all materialized value arrays retain their own cap.
+            let references = matches!(
+                self.evaluator.plan.types[node.row_type.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { .. }
+                }
+            );
+            if !usage.windowed && rows.len() > MAX_ELEMENTS && (i == end || !references) {
                 return Err(Refusal::Limit);
             }
             self.charge(rows.len())?;
@@ -613,8 +621,8 @@ impl Read<'_, '_> {
                 Ok(output)
             }
             Operator::Apply { sources, function } => {
-                let args = self.query_arrays(sources, graph)?;
-                let result = self.function(*function, args)?;
+                let (args, inputs) = self.query_arrays(*function, sources, graph)?;
+                let (result, _) = self.call_observed(*function, args, &[], inputs)?;
                 let mut site = self.evaluator.plan().header.lineage.0;
                 let ordinal = (graph.len() as u32).to_le_bytes();
                 for (index, byte) in id.0.to_le_bytes().into_iter().chain(ordinal).enumerate() {
@@ -628,8 +636,9 @@ impl Read<'_, '_> {
                 function,
                 site,
             } => {
-                let (args, guarded) = self.query_arguments(sources, graph, arguments, params)?;
-                let result = self.call(*function, args, &guarded)?;
+                let (mut args, inputs) = self.query_arrays(*function, sources, graph)?;
+                let guarded = self.append_arguments(&mut args, arguments, params)?;
+                let (result, _) = self.call_observed(*function, args, &guarded, inputs)?;
                 self.applied_rows(result, *site, true)
             }
             Operator::IndexedSearch {
@@ -692,11 +701,34 @@ impl Read<'_, '_> {
         params: &Params<'_>,
     ) -> Result<Rows, Refusal> {
         let mut output = Vec::new();
-        let (args, guarded) = match operator {
+        let (args, guarded, inputs) = match operator {
             Operator::Project {
-                sources, arguments, ..
-            } => self.query_arguments(sources, graph, arguments, params)?,
-            _ => (Vec::new(), Vec::new()),
+                function,
+                sources,
+                arguments,
+                ..
+            } => {
+                let (mut args, inputs) = self.query_arrays(*function, sources, graph)?;
+                let guarded = self.append_arguments(&mut args, arguments, params)?;
+                #[cfg(not(target_arch = "wasm32"))]
+                let inputs = if input.len() > 1
+                    && !args.is_empty()
+                    && inputs.scans.is_empty()
+                    && self.counts.observations.is_none()
+                    && self.evaluator.derivations.is_none()
+                    && self.unavailable.is_empty()
+                {
+                    let block = &self.evaluator.plan().functions[function.0 as usize].body;
+                    QueryInputs {
+                        projection: crate::runtime::Projection::for_block(block),
+                        ..inputs
+                    }
+                } else {
+                    inputs
+                };
+                (args, guarded, inputs)
+            }
+            _ => (Vec::new(), Vec::new(), QueryInputs::default()),
         };
         for row in input {
             let record = match operator {
@@ -704,7 +736,7 @@ impl Read<'_, '_> {
                     function, filter, ..
                 } => {
                     let Some(record) =
-                        self.project_row(*function, &args, &guarded, *filter, row)?
+                        self.project_row(*function, &args, &guarded, *filter, row, inputs.clone())?
                     else {
                         continue;
                     };
@@ -779,11 +811,12 @@ impl Read<'_, '_> {
         guarded: &[usize],
         filter: bool,
         row: &OutputRow,
+        inputs: QueryInputs,
     ) -> Result<Option<Datum>, Refusal> {
         self.charge(args.len() + 1)?;
         let mut bound = args.to_vec();
         bound.push(row.record.clone());
-        let result = self.call(function, bound, guarded)?;
+        let (result, _) = self.call_observed(function, bound, guarded, inputs)?;
         let record = if filter {
             self.observe(&result.label)?;
             match *result.value {
@@ -826,15 +859,60 @@ impl Read<'_, '_> {
         ))
     }
 
-    /// Records guarded argument positions after the leading source arrays.
-    fn query_arguments(
+    /// Passes large relation inputs as ordered keys. The parameter's array
+    /// shape and each reference are checked before entering the machine.
+    fn query_arrays(
         &mut self,
+        function: FunctionId,
         sources: &[QueryEdge],
         graph: &[Rows],
+    ) -> Result<(Vec<Datum>, QueryInputs), Refusal> {
+        let mut inputs = QueryInputs::default();
+        let mut bytes = 0usize;
+        self.charge(sources.len())?;
+        let mut args = Vec::with_capacity(sources.len());
+        for source in sources {
+            let rows = &graph[source.node.0 as usize];
+            self.charge(rows.len())?;
+            bytes = bytes.saturating_add(rows.len().saturating_mul(128));
+            if bytes > MAX_VALUE_BYTES {
+                return Err(Refusal::Limit);
+            }
+            let items = if rows.len() > MAX_ELEMENTS {
+                let plan = self.evaluator.plan();
+                let ty = plan.functions[function.0 as usize].body.parameters[args.len()];
+                let TypeDef::Array { element } = plan.types[ty.0 as usize] else {
+                    return Err(Refusal::InvalidInput);
+                };
+                if rows.len() >= super::types::MAX_INPUT_NODES {
+                    return Err(Refusal::Limit);
+                }
+                let keys = try_map(rows, |row| {
+                    super::types::check_bound(
+                        plan,
+                        element,
+                        &row.record,
+                        Some(self.evaluator.world),
+                    )?;
+                    Ok((row_key(&row.record)?.clone(), row.record.label.clone()))
+                })?;
+                inputs.scans.push((args.len(), Rc::new(keys)));
+                Vec::new()
+            } else {
+                crate::map_vec(rows, |row| row.record.clone())
+            };
+            args.push(Datum::new(Value::Array(items), self.observation.clone()));
+        }
+        Ok((args, inputs))
+    }
+
+    /// Records guarded argument positions after the leading source arrays.
+    fn append_arguments(
+        &mut self,
+        args: &mut Vec<Datum>,
         arguments: &[QueryArgument],
         params: &Params<'_>,
-    ) -> Result<(Vec<Datum>, Vec<usize>), Refusal> {
-        let mut args = self.query_arrays(sources, graph)?;
+    ) -> Result<Vec<usize>, Refusal> {
         let mut guarded = Vec::new();
         for argument in arguments {
             if matches!(argument, QueryArgument::GuardedParameter { .. }) {
@@ -842,27 +920,7 @@ impl Read<'_, '_> {
             }
             args.push(self.argument(argument, params)?);
         }
-        Ok((args, guarded))
-    }
-
-    /// Packs source rows in their current order and labels the array shape.
-    fn query_arrays(
-        &mut self,
-        sources: &[QueryEdge],
-        graph: &[Rows],
-    ) -> Result<Vec<Datum>, Refusal> {
-        self.charge(sources.len())?;
-        try_map(sources, |source| {
-            let rows = &graph[source.node.0 as usize];
-            if rows.len() > MAX_ELEMENTS {
-                return Err(Refusal::Limit);
-            }
-            self.charge(rows.len())?;
-            Ok(Datum::new(
-                Value::Array(crate::map_vec(rows, |row| row.record.clone())),
-                self.observation.clone(),
-            ))
-        })
+        Ok(guarded)
     }
 
     fn bound_output(&mut self, output: QueryOutput) -> Result<Rows, Refusal> {
@@ -1275,7 +1333,7 @@ impl Read<'_, '_> {
         args: Vec<Datum>,
         guarded: &[usize],
     ) -> Result<Datum, Refusal> {
-        self.call_observed(id, args, guarded)
+        self.call_observed(id, args, guarded, QueryInputs::default())
             .map(|(value, _)| value)
     }
 
@@ -1284,7 +1342,9 @@ impl Read<'_, '_> {
         id: FunctionId,
         args: Vec<Datum>,
         guarded: &[usize],
+        mut inputs: QueryInputs,
     ) -> Result<(Datum, Option<FunctionId>), Refusal> {
+        inputs.trace_reads = self.counts.observations.is_some();
         let mut scoped;
         let evaluator = if self.unavailable.is_empty() {
             if self.evaluator.world.reasons.is_empty() {
@@ -1338,6 +1398,7 @@ impl Read<'_, '_> {
             ExecutionOrigin::Query {
                 branch: self.observation.clone(),
                 legacy_reasons: !self.unavailable.is_empty(),
+                inputs,
             },
             self.labels,
             self.fuel.remaining(),
@@ -1355,7 +1416,12 @@ impl Read<'_, '_> {
     }
 
     fn predicate(&mut self, function: FunctionId, row: &OutputRow) -> Result<bool, Refusal> {
-        let (value, shared) = self.call_observed(function, vec![row.record.clone()], &[])?;
+        let (value, shared) = self.call_observed(
+            function,
+            vec![row.record.clone()],
+            &[],
+            QueryInputs::default(),
+        )?;
         if let Some(source) = shared {
             self.evaluator.record_reuse(source);
         } else {

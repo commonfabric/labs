@@ -528,21 +528,55 @@ impl World {
         self.sort_keys(&mut keys);
         keys
     }
+
+    /// Returns the first free position after the stored order if every row
+    /// has a position and all the new occurrences fit. An unpositioned row
+    /// sorts after every explicit position, so it needs a dense assignment.
+    fn append_start(&self, relation: RelationId, count: usize) -> Option<u64> {
+        let start = RowKey::start(relation);
+        let mut order = self.row_order.range(start.clone()..);
+        let mut next = 0;
+        for (key, _) in self.rows.range(start..) {
+            if key.relation != relation {
+                break;
+            }
+            let (ordered, (position, _)) = order.next()?;
+            if ordered != key {
+                return None;
+            }
+            next = next.max(position.checked_add(1)?);
+        }
+        next.checked_add(count as u64 - 1)?;
+        Some(next)
+    }
 }
 
 /// Applies a transaction's row changes to a private working snapshot.
 pub fn apply_rows(world: &mut World, changes: &[Staged], partition: &[u8]) {
-    let mut sequences = PlanTable::<RelationId, Option<_>>::new();
+    let mut edits = PlanTable::<RelationId, Vec<&Staged>>::new();
     for entry in changes {
         if let Change::Create(key, _) | Change::MoveAfter(key, _) = &entry.change {
-            let (keys, label, moved) = sequences
-                .entry(key.relation)
-                .or_default()
-                .get_or_insert_with(|| (world.ordered_keys(key.relation), &entry.label, false));
-            entry.change.reorder(keys);
-            *label = &entry.label;
-            *moved |= matches!(entry.change, Change::MoveAfter(..));
+            edits.entry(key.relation).or_default().push(entry);
         }
+    }
+    let mut sequences = Vec::with_capacity(edits.len());
+    for (relation, entries) in edits {
+        let moved = entries
+            .iter()
+            .any(|e| matches!(e.change, Change::MoveAfter(..)));
+        // A pure append preserves sparse order keys. Renumbering the prefix
+        // would force the writer to persist every unchanged row and index.
+        let (mut keys, start) =
+            if !moved && let Some(start) = world.append_start(relation, entries.len()) {
+                (Vec::with_capacity(entries.len()), start)
+            } else {
+                (world.ordered_keys(relation), 0)
+            };
+        let label = &entries.last().expect("nonempty sequence").label;
+        for entry in entries {
+            entry.change.reorder(&mut keys);
+        }
+        sequences.push((keys, start, label, moved));
     }
     for entry in changes {
         match &entry.change {
@@ -565,16 +599,17 @@ pub fn apply_rows(world: &mut World, changes: &[Staged], partition: &[u8]) {
         }
         world.apply_text(entry);
     }
-    for (keys, label, moved) in sequences.into_values().flatten() {
+    for (keys, start, label, moved) in sequences {
         for (index, key) in keys.into_iter().enumerate() {
             if world.rows.contains_key(&key) {
+                let next = start + index as u64;
                 if let Some((position, prior)) = world.row_order.get_mut(&key) {
-                    *position = index as u64;
+                    *position = next;
                     if moved {
                         *prior = label.clone();
                     }
                 } else {
-                    world.row_order.insert(key, (index as u64, label.clone()));
+                    world.row_order.insert(key, (next, label.clone()));
                 }
             }
         }

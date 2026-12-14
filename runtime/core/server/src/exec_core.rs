@@ -328,7 +328,7 @@ impl BrowserBindings {
             }
             let mut seeds = self.initial_rows(plan, state, &labels)?;
             store.record_installation(plan.header.lineage, &state.descriptor)?;
-            store.reader()?.read(|s| {
+            store.read(|s| {
                 for &(relation, id) in &seeds.keys().copied().collect::<Vec<_>>() {
                     if s.get(relation, &id)?.is_some() {
                         seeds.remove(&(relation, id));
@@ -1527,7 +1527,7 @@ impl Bindings for BrowserBindings {
             return Ok(false);
         }
         if self.root_required() {
-            if let Some(root) = store.reader()?.read(|s| s.root_instance())? {
+            if let Some(root) = store.read(|s| s.root_instance())? {
                 let plan = self
                     .assets
                     .root(root.plan)
@@ -1600,7 +1600,7 @@ impl Bindings for BrowserBindings {
     fn load(&mut self, store: &Store) -> HostResult<Option<MemoryImage>> {
         let mut image = world::load(store)?;
         if self.root_required()
-            && let Some(root) = store.reader()?.read(|s| s.root_instance())?
+            && let Some(root) = store.read(|s| s.root_instance())?
         {
             let verified = self
                 .assets
@@ -2263,6 +2263,12 @@ pub struct ExecSpaceCore<B = BrowserBindings> {
 }
 
 impl ExecSpaceCore {
+    /// Returns an installed plan for the exact bytes read under this writer turn.
+    pub(crate) fn matching_plan(&self, hash: PlanHash, bytes: &[u8]) -> Option<&ExecutablePlan> {
+        let asset = self.assets.installed_plan(hash)?;
+        (asset.bytes.as_ref() == bytes).then(|| asset.installed.verified().executable())
+    }
+
     /// Binds additional delivery requirements to an invocation site. The host
     /// supplies these with its installation, never from a client request.
     pub fn set_outcome_policy(&mut self, target: [u8; 32], policy: OutcomePolicy) {
@@ -2744,9 +2750,7 @@ impl Receipts {
     ) -> HostResult<(u64, ReceiptHandle)> {
         let Some(core) = core.downcast_ref::<ExecSpaceCore>() else {
             // Test and non-browser adapters do not store browser invocations.
-            let generation = store
-                .reader()?
-                .read(|s| Ok(s.image_positions()?.generation))?;
+            let generation = store.read(|s| Ok(s.image_positions()?.generation))?;
             return Ok((generation, Default::default()));
         };
         let handle = core.receipts.handle.clone();

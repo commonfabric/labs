@@ -340,6 +340,7 @@ pub struct Store {
     path: PathBuf,
     page_size: u64,
     readers: Arc<ReadGate>,
+    idle_reader: RefCell<Option<Reader>>,
     pub(crate) reference_publisher: Option<Arc<crate::space::follow::ReferencePublisher>>,
     // Weak leases distinguish live staging work from crash leftovers.
     release_jobs: BTreeMap<LineageId, Vec<std::sync::Weak<()>>>,
@@ -406,6 +407,7 @@ impl Store {
             page_size,
             checkpointer: None,
             readers: Arc::default(),
+            idle_reader: RefCell::default(),
             retry_limits: Default::default(),
             release_jobs: Default::default(),
             reference_publisher: None,
@@ -513,6 +515,7 @@ impl Store {
             path,
             page_size,
             readers: Arc::default(),
+            idle_reader: RefCell::default(),
             retry_limits: Default::default(),
             release_jobs: Default::default(),
             reference_publisher: None,
@@ -797,6 +800,18 @@ impl Store {
         Ok(value)
     }
 
+    /// Runs a fresh read transaction on a connection local to this store.
+    /// A nested read opens its own snapshot. Only one idle connection survives.
+    pub fn read<T>(&self, query: impl FnOnce(&Snapshot<'_>) -> Result<T>) -> Result<T> {
+        let mut reader = match self.idle_reader.take() {
+            Some(reader) => reader,
+            None => self.reader()?,
+        };
+        let value = reader.read(query)?;
+        self.idle_reader.replace(Some(reader));
+        Ok(value)
+    }
+
     /// Opens a separate read-only connection to the same space.
     pub fn reader(&self) -> Result<Reader> {
         Reader::open(&self.path, self.readers.clone(), self.lock.is_none())
@@ -942,6 +957,7 @@ impl Store {
     }
 
     fn require_closed_readers(&self) -> Result<()> {
+        self.idle_reader.take();
         // Only the store and each live reader own references. A reader drops
         // its connection before releasing its reference.
         if Arc::strong_count(&self.readers) != 1 {
@@ -979,6 +995,7 @@ impl Store {
 impl Drop for Store {
     fn drop(&mut self) {
         self.members.close();
+        self.idle_reader.take();
         self.readers.close();
     }
 }
@@ -1821,6 +1838,27 @@ mod tests {
             .query("SELECT v FROM meta WHERE k = 'position'", [], |row| {
                 row.get(0)
             })
+    }
+
+    #[test]
+    fn reused_readers_release_snapshots_on_success_and_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("reuse")).unwrap();
+        write_position(&mut store, 1).unwrap();
+        store
+            .read(|outer| {
+                assert_eq!(read_position(outer)?, store.read(read_position)?);
+                Ok(())
+            })
+            .unwrap();
+        assert!(store.idle_reader.borrow().is_some());
+        write_position(&mut store, 2).unwrap();
+        assert_eq!(store.read(read_position).unwrap(), [2_u64.to_le_bytes()]);
+        let failed: Result<()> = store.read(|_| Err(Error::Format("Failed read")));
+        assert!(failed.is_err());
+        assert!(store.idle_reader.borrow().is_none());
+        assert_eq!(store.read(read_position).unwrap(), [2_u64.to_le_bytes()]);
+        store.park().unwrap();
     }
 
     fn cross_high_water(store: &mut Store) {
