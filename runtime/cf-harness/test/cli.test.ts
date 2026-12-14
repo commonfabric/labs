@@ -2534,6 +2534,18 @@ test("parseCfHarnessCliArgs rejects unknown subagent profiles", async () => {
   );
 });
 
+test("rejects `--allow-tool start_browsing` without the embedder's browsing inputs", async () => {
+  await assertRejects(
+    () =>
+      parseCfHarnessCliArgs(
+        ["--prompt", "hi", "--allow-tool", "start_browsing"],
+        { cwd: "/tmp/project", env: {} },
+      ),
+    Error,
+    "allowed tools must be one or more of",
+  );
+});
+
 test("parseCfHarnessCliArgs rejects browser as a parent allow-tool", async () => {
   await assertRejects(
     () =>
@@ -3149,6 +3161,9 @@ test("runCfHarnessCli gives the job's agent the means to start browsing runs in 
         "Find the opening hours",
         "--prompt-slot-role",
         role,
+        ...(role === "direct-command"
+          ? ["--allow-tool", "start_browsing"]
+          : []),
         "--model",
         "gpt-5.4",
       ],

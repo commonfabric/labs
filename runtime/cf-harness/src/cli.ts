@@ -1812,7 +1812,9 @@ export const parseCfHarnessCliArgs = async (
   );
   const allowedToolIds = parseBuiltinToolIds(
     args["allow-tool"],
-    deps.browsing === undefined ? new Set() : BROWSING_MAIN_TOOL_IDS,
+    deps.browsing === undefined
+      ? new Set()
+      : new Set<BuiltinToolId>([...BROWSING_MAIN_TOOL_IDS, "start_browsing"]),
   );
   const allowedSubagentProfiles = resolveAllowedSubagentProfiles(
     allowedToolIds,
