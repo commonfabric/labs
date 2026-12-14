@@ -409,35 +409,7 @@ impl State {
         for (holder, source, version) in positions {
             checked(world.restore_position(holder, &source, version))?;
         }
-        world
-            .scoped_fields
-            .extend(plan.interface.field_scopes.keys().cloned());
-        for &site in plan.sub_plans.keys() {
-            let mut ceiling = labels.public();
-            if let Some(captures) = plan.interface.verb_captures.get(&site) {
-                for capture in captures.values() {
-                    let TypeDef::Reference {
-                        kind: RefKind::RowRef { row_type },
-                    } = plan.types[plan.inputs[&capture.input].ty.0 as usize]
-                    else {
-                        return Err("Invalid capture".into());
-                    };
-                    let (&rel, _) = plan
-                        .relations
-                        .iter()
-                        .find(|(_, r)| r.row_type == row_type)
-                        .ok_or("Invalid captured relation")?;
-                    ceiling = labels.join_ids(&ceiling, &world.existence[&rel])?;
-                }
-            }
-            world.destinations.insert(
-                Destination::Instance(site),
-                WritePolicy {
-                    ceiling,
-                    integrity: None,
-                },
-            );
-        }
+        Frame::prepare(plan, &mut world, labels)?;
         Ok(Frame {
             read_only: false,
             world,
@@ -547,6 +519,70 @@ pub struct Frame {
 }
 
 impl Frame {
+    pub(crate) fn bound_arguments(&self) -> &BTreeMap<InputId, Datum> {
+        &self.arguments
+    }
+
+    pub(crate) fn prepare(
+        plan: &ExecutablePlan,
+        world: &mut World,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<()> {
+        world
+            .scoped_fields
+            .extend(plan.interface.field_scopes.keys().cloned());
+        for &site in plan.sub_plans.keys() {
+            let mut ceiling = labels.public();
+            if let Some(captures) = plan.interface.verb_captures.get(&site) {
+                for capture in captures.values() {
+                    let TypeDef::Reference {
+                        kind: RefKind::RowRef { row_type },
+                    } = plan.types[plan.inputs[&capture.input].ty.0 as usize]
+                    else {
+                        return Err("Invalid capture".into());
+                    };
+                    let (&rel, _) = plan
+                        .relations
+                        .iter()
+                        .find(|(_, r)| r.row_type == row_type)
+                        .ok_or("Invalid captured relation")?;
+                    ceiling = labels.join_ids(&ceiling, &world.existence[&rel])?;
+                }
+            }
+            world.destinations.insert(
+                Destination::Instance(site),
+                WritePolicy {
+                    ceiling,
+                    integrity: None,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Attaches a verified directory snapshot to the same provider operations
+    /// used for native instance composition.
+    pub(crate) fn directory(
+        hash: PlanHash,
+        instance: Id,
+        actor: BrowserSession,
+        session: Session,
+        world: World,
+        revision: u64,
+    ) -> Self {
+        Self {
+            read_only: false,
+            world,
+            session,
+            arguments: Default::default(),
+            revision,
+            hidden: vec![],
+            actor,
+            instance,
+            hash,
+        }
+    }
+
     pub fn run(
         &self,
         decl: &Declaration,

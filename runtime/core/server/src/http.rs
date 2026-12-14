@@ -984,6 +984,12 @@ pub async fn serve(
         .route("/spaces/{space}/api/bootstrap", get(bootstrap))
         .route("/health", get(socket::alive))
         .route("/.well-known/cf-server", get(description))
+        .route(
+            "/api/composition-policy",
+            get(|State(state): State<Arc<HttpState>>| async move {
+                Json(state.directory.shared.policy.composition)
+            }),
+        )
         .route("/api/compile", get(compile_socket))
         .route("/build-manifest.json", get(build_asset))
         .route("/assets/{*path}", get(build_asset))

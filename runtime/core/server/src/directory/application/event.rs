@@ -32,7 +32,8 @@ use commonfabric_core_store::{
 };
 use std::collections::BTreeMap;
 
-type Prepared = (EventOverlay, Vec<OutboxRequest>);
+use super::compose::Effects;
+type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 
 pub(super) enum Input<'a> {
     Demand(&'a Peer, &'a super::demand::Activation),
@@ -70,7 +71,8 @@ impl Live {
         {
             return Ok((self, rejected(ReasonClass::Invalid), false));
         }
-        let controls = branch.and_then(|id| {
+        let controls = ui.and_then(|_| {
+            let id = branch.unwrap_or(0);
             self.application
                 .mounts
                 .borrow()
@@ -286,17 +288,22 @@ impl Live {
                             false,
                         )),
                         vec![],
+                        Effects::default(),
                     )),
                     ok => ok,
                 };
                 // Each admission consumes one ingress. Both writers replenish
                 // the same reservation only after the durable decision.
+                let destination = prepared
+                    .as_ref()
+                    .ok()
+                    .and_then(|(_, _, effects)| effects.destination.as_ref().map(|(id, _)| *id));
                 let (mut store, outcome) = match (prepared, installed.branch) {
                     (Err(class), _) => (self.core.into_store()?, rejected(class)),
                     (Ok(_), Some(_)) if !peer.active() || peer.verified.live(now()).is_err() => {
                         (self.core.into_store()?, rejected(ReasonClass::Policy))
                     }
-                    (Ok((mut overlay, _)), Some((view, _))) => {
+                    (Ok((mut overlay, _, _)), Some((view, _))) => {
                         let id = view.branch_id;
                         let mut queued = queued;
                         if ui.is_some() {
@@ -324,7 +331,7 @@ impl Live {
                             receipt.disposition,
                             Disposition::Committed { .. } | Disposition::Undisclosed
                         );
-                        if changed && let (Some(ui), Some(controls)) = (ui, controls) {
+                        if changed && let (Some(ui), Some(controls)) = (ui, &controls) {
                             controls
                                 .lock()
                                 .expect("branch controls")
@@ -355,6 +362,17 @@ impl Live {
                 self.application.admission = admission(&mut store)?;
                 self.core = SpaceInstance::open(store, settings.sender_role)?;
                 settings.configure(&mut self.core);
+                if branch.is_none()
+                    && matches!(&outcome,Outcome::Receipt(r) if matches!(r.disposition,Disposition::Committed{..}))
+                    && let (Some(ui), Some(controls)) = (ui, controls)
+                {
+                    let edits = ui.edits.take();
+                    changed |= !edits.is_empty();
+                    controls.lock().expect("live controls").extend(edits);
+                }
+                if changed && let Some(target) = destination {
+                    self.publish_response(target)?;
+                }
                 outcome
             }
         };
@@ -399,6 +417,17 @@ impl Live {
         } else {
             resolver.checked_arguments(store, &ids, &message, true)?
         };
+        drop(ids);
+        if !p.plan.interface.requires.is_empty() {
+            super::inputs::check_arguments(
+                self,
+                peer,
+                p,
+                p.plan.handlers[&handler].argument_row_type,
+                &input,
+            )
+            .ok_or(ReasonClass::Invalid)?;
+        }
         let Value::Record(fields) = &*input.value else {
             return Err(ReasonClass::Invalid);
         };
@@ -455,9 +484,18 @@ impl Live {
     ) -> Option<([u8; 32], InstancePlan, HandlerId, Role)> {
         let instance = m.instance.as_slice().try_into().ok()?;
         let mut installed = self.instance_plan(peer, instance, branch)?;
-        let (handler, required) = if let Some(id) = branch
-            && peer.engine
+        let bound = HandlerId(m.handler);
+        let (handler, required) = if peer.engine
+            && (branch.is_some()
+                || crate::exec_core::is_refresh(m)
+                || !installed
+                    .plan
+                    .interface
+                    .verbs
+                    .contains_key(&VerbId(m.handler))
+                    && installed.plan.handlers.get(&bound).is_some_and(|h| h.bound))
         {
+            let id = branch.unwrap_or(0);
             if !peer.verified.unrestricted()
                 || peer.session.acts_for
                 || m.plan != Some(installed.hash.0)
@@ -473,7 +511,14 @@ impl Live {
             if !crate::exec_core::is_refresh(m) && !installed.plan.handlers.get(&handler)?.bound {
                 return None;
             }
-            (handler, Role::Owner)
+            (
+                handler,
+                if branch.is_some() {
+                    Role::Owner
+                } else {
+                    verb_role(&installed.plan, handler).max(Role::Writer)
+                },
+            )
         } else {
             verb_access(peer, m.handler, &installed.plan, Some(&self.core))?
         };
@@ -517,8 +562,19 @@ impl Execution<'_> {
         registry: &Registry,
     ) -> Result<Prepared, ReasonClass> {
         let plan = &installed.plan;
-        let verified =
-            commonfabric_core_verify::verify_plan(plan).map_err(|_| ReasonClass::Invalid)?;
+        let assets;
+        let verified = if installed.branch.is_none() && !plan.sub_plans.is_empty() {
+            let core = self.core.ok_or(ReasonClass::Invalid)?;
+            assets = crate::http::PlanAssets::from_store(core.store(), installed.hash)
+                .map_err(|_| ReasonClass::Invalid)?;
+            assets
+                .root(installed.hash)
+                .ok_or(ReasonClass::Invalid)?
+                .installed
+                .verified()
+        } else {
+            commonfabric_core_verify::verify_plan(plan).map_err(|_| ReasonClass::Invalid)?
+        };
         let actor = PrincipalId(event.principal);
         let declined = |d| {
             let outcome = match input {
@@ -527,7 +583,7 @@ impl Execution<'_> {
                     EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
                 }
             };
-            Ok((EventOverlay::new(outcome), vec![]))
+            Ok((EventOverlay::new(outcome), vec![], Effects::default()))
         };
         let (peer, definition, required) = match input {
             Input::Verb(peer, m, required, _) => {
@@ -550,14 +606,20 @@ impl Execution<'_> {
             session,
             mut world,
             home_inputs,
+            mut external_fields,
+            mut borrowed,
             mut labels,
             positions,
             mut classes,
             mut contextual,
             ..
-        } = self
-            .project_for(actor, peer, instance, installed, false)
-            .ok_or(ReasonClass::NotFound)?;
+        } = match (self.live, peer) {
+            (Some(live), Some(peer)) if installed.branch.is_none() => {
+                live.projection(peer, instance, installed, false)
+            }
+            _ => self.project_for(actor, peer, instance, installed, false),
+        }
+        .ok_or(ReasonClass::NotFound)?;
         let binding = |id: EffectId| {
             registry
                 .binding(installed.hash, id, &plan.effects[&id].sink)
@@ -735,6 +797,18 @@ impl Execution<'_> {
                 )
             }
         };
+        let mut argument = argument;
+        if let Some(floors) = plan.interface.event_floors.get(&handler) {
+            let Value::Record(fields) = std::rc::Rc::make_mut(&mut argument.value) else {
+                return Err(ReasonClass::Invalid);
+            };
+            for (id, policy) in floors {
+                let v = fields.get_mut(&id.0).ok_or(ReasonClass::Invalid)?;
+                v.label = labels
+                    .join_ids(&v.label, &world.policies[policy])
+                    .map_err(|_| ReasonClass::Policy)?;
+            }
+        }
         let mut args = vec![argument];
         for &input in definition.state.values() {
             args.push(match home_inputs.get(&input) {
@@ -776,6 +850,81 @@ impl Execution<'_> {
                 _ => true,
             });
         }
+        let mut effects = Effects::default();
+        // A forwarding verb has no local write. Admit its target under the
+        // original principal and commit the receiver's overlay with the
+        // original invocation receipt. Mixed or recursive sends fail closed.
+        let origin = (instance, installed);
+        let mut forwarded = None;
+        let (instance, installed, required, policy) = if let [entry] = run.changes.as_slice()
+            && let Change::SendMember(target, ..) = &entry.change
+        {
+            let (Some(live), Some(peer)) = (self.live, peer) else {
+                return Err(ReasonClass::Policy);
+            };
+            if installed.branch.is_some()
+                || peer.session.acts_for
+                || !peer.verified.unrestricted()
+                || claim.is_some()
+            {
+                return Err(ReasonClass::Policy);
+            }
+            let Value::Reference(commonfabric_core_exec::Reference::Handle(id)) = *target.value
+            else {
+                return Err(ReasonClass::Invalid);
+            };
+            let id = *id.as_bytes();
+            let forwarded = forwarded.insert(
+                live.instance_plan(peer, id, None)
+                    .ok_or(ReasonClass::NotFound)?,
+            );
+            let origin = super::compose::Program::load(live.core.store(), installed)
+                .ok_or(ReasonClass::Invalid)?;
+            let provider = super::compose::Program::load(live.core.store(), forwarded)
+                .ok_or(ReasonClass::Invalid)?;
+            let destination = provider.declaration();
+            let mut recipient = live
+                .composed(peer, id, forwarded, false, labels, 0)
+                .ok_or(ReasonClass::Policy)?;
+            let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
+            labels = recipient.labels;
+            external_fields = recipient.external_fields;
+            borrowed = recipient.borrowed;
+            let (handler, argument) = frame
+                .receive(&origin.declaration(), &destination, entry, &mut labels)
+                .map_err(|_| ReasonClass::Policy)?;
+            let verb = forwarded.plan.handlers[&handler]
+                .exported_verb
+                .ok_or(ReasonClass::NotFound)?;
+            let (_, role) =
+                verb_access(peer, verb.0, &forwarded.plan, self.core).ok_or(ReasonClass::Policy)?;
+            if peer.access(live).is_none_or(|r| r < role)
+                || !live.core.admits_verb(actor, Some(role))
+                || forwarded
+                    .plan
+                    .interface
+                    .trusted_actions
+                    .contains_key(&handler)
+                || !forwarded.plan.effects.is_empty()
+            {
+                return Err(ReasonClass::Policy);
+            }
+            run = frame
+                .run(
+                    &destination,
+                    &self.application.identity,
+                    &mut labels,
+                    handler,
+                    argument,
+                    event.ingress,
+                )
+                .map_err(|_| ReasonClass::Policy)?;
+            world = frame.world;
+            (id, &*forwarded, role, recipient.policy)
+        } else {
+            (instance, installed, required, policy)
+        };
+        let plan = &installed.plan;
         let writes = run
             .changes
             .iter()
@@ -816,6 +965,18 @@ impl Execution<'_> {
                 | Change::Set(key, ..)
                 | Change::MoveAfter(key, _) => {
                     changed.insert(key.clone());
+                }
+                Change::CreateInstance { .. } if installed.branch.is_none() => {
+                    let live = self.live.ok_or(ReasonClass::Policy)?;
+                    if effects.child.is_some() || !matches!(input, Input::Verb(..)) {
+                        return Err(ReasonClass::Policy);
+                    }
+                    effects.child = Some(
+                        super::compose::child(
+                            live, installed, instance, entry, &world, &labels, &classes,
+                        )
+                        .map_err(|_| ReasonClass::Policy)?,
+                    );
                 }
                 Change::Enqueue(id, payload) => {
                     let effect = &plan.effects[id];
@@ -871,6 +1032,42 @@ impl Execution<'_> {
                 _ => return Err(ReasonClass::Policy),
             }
         }
+        let mut originals = BTreeMap::new();
+        for entry in &run.changes {
+            if let (
+                Change::Set(key, field, value),
+                Some(commonfabric_core_exec::runtime::collaborative::TextWrite::Edit(_)),
+            ) = (&entry.change, &entry.text)
+            {
+                if installed.branch.is_some() {
+                    return Err(ReasonClass::Policy);
+                }
+                let address = commonfabric_core_store::sequencer::text::Field {
+                    relation: RelationKey {
+                        lineage: plan.header.lineage,
+                        relation: key.relation,
+                    },
+                    row: *key.id.as_bytes(),
+                    field: field.0,
+                };
+                let initial = world
+                    .rows
+                    .get(key)
+                    .and_then(|r| r.fields.get(field))
+                    .ok_or(ReasonClass::Invalid)?;
+                originals.insert(
+                    (key.clone(), *field),
+                    client::encode_field(
+                        plan,
+                        plan.relations[&key.relation].fields[field].ty.ty,
+                        initial,
+                    )?,
+                );
+                effects
+                    .edits
+                    .push((address, entry.clone(), class(&value.label)?));
+            }
+        }
         let previous = world.row_order.clone();
         apply_rows(&mut world, &run.changes, &policy.partition.to_le_bytes());
         changed.extend(
@@ -904,6 +1101,9 @@ impl Execution<'_> {
             None
         };
         for k in changed {
+            if borrowed.contains(&k.relation) {
+                return Err(ReasonClass::Policy);
+            }
             let relation = relation_key(k.relation);
             let def = &plan.relations[&k.relation];
             let partition = match def.scope {
@@ -973,8 +1173,83 @@ impl Execution<'_> {
             stored.field_labels.clear();
             stored.labels.existence = class(&row.existence)?;
             for (&field, v) in &row.fields {
+                let column = FieldUse {
+                    relation: k.relation,
+                    field,
+                };
+                if external_fields.contains(&column) {
+                    if run
+                        .changes
+                        .iter()
+                        .any(|s| matches!(&s.change,Change::Set(row,f,_) if *row==k && *f==field))
+                    {
+                        return Err(ReasonClass::Policy);
+                    }
+                    continue;
+                }
+                if def.scope == Scope::PerSpace
+                    && let Some(scope) = plan.interface.field_scopes.get(&column)
+                    && *scope != Scope::PerSpace
+                {
+                    let written = run
+                        .changes
+                        .iter()
+                        .any(|s| matches!(&s.change,Change::Set(row,f,_) if *row==k && *f==field));
+                    if written {
+                        if *scope != Scope::PerUser || installed.branch.is_some() {
+                            return Err(ReasonClass::Policy);
+                        }
+                        effects.flag(
+                            plan,
+                            &k,
+                            &column,
+                            commonfabric_core_store::instances::Labeled {
+                                value: client::encode_field(plan, def.fields[&field].ty.ty, v)?,
+                                label: class(&v.label)?,
+                            },
+                        );
+                    }
+                    let constant = def.fields[&field].default.ok_or(ReasonClass::Policy)?;
+                    let Constant::Value { value, .. } = &plan.constants[constant.0 as usize] else {
+                        return Err(ReasonClass::Invalid);
+                    };
+                    let initial =
+                        commonfabric_core_exec::eval::constant_datum(value, &labels.public());
+                    if !written && v.value != initial.value && *scope == Scope::PerSession {
+                        return Err(ReasonClass::Policy);
+                    }
+                    stored.fields.insert(
+                        field.0,
+                        client::encode_field(plan, def.fields[&field].ty.ty, &initial)?,
+                    );
+                    stored.field_labels.insert(field.0, stored.labels.existence);
+                    continue;
+                }
                 stored.field_labels.insert(field.0, class(&v.label)?);
-                if !matches!(*v.value, Value::Undefined) {
+                if let Some(original) = originals.remove(&(k.clone(), field)) {
+                    stored.fields.insert(field.0, original);
+                    continue;
+                }
+                if matches!(
+                    *v.value,
+                    Value::Reference(commonfabric_core_exec::Reference::Pattern { .. })
+                ) {
+                    if origin.0 == instance {
+                        return Err(ReasonClass::Policy);
+                    }
+                    let config = super::pattern::Configuration::new(
+                        self.live.ok_or(ReasonClass::Policy)?,
+                        peer.ok_or(ReasonClass::Policy)?,
+                        origin.1,
+                        origin.0,
+                        v,
+                        &labels,
+                        &classes,
+                    )
+                    .ok_or(ReasonClass::Invalid)?;
+                    stored.fields.insert(field.0, config.value()?);
+                    effects.patterns.push((plan.header.lineage, config));
+                } else if !matches!(*v.value, Value::Undefined) {
                     stored.fields.insert(
                         field.0,
                         client::encode_field(plan, def.fields[&field].ty.ty, v)?,
@@ -1042,7 +1317,10 @@ impl Execution<'_> {
                     });
             }
         }
-        Ok((overlay, requests))
+        if let Some(plan) = forwarded {
+            effects.destination = Some((instance, plan));
+        }
+        Ok((overlay, requests, effects))
     }
 }
 
@@ -1273,6 +1551,7 @@ impl Live {
                 (
                     EventOverlay::new(EventOutcome::Refused(RefusalReason::class(class))),
                     vec![],
+                    Effects::default(),
                 )
             });
             let mut store = self.core.into_store()?;
@@ -1320,7 +1599,7 @@ fn commit(
     registry: &Registry,
     plan: Option<&ExecutablePlan>,
     queued: QueuedEvent,
-    (mut overlay, requests): Prepared,
+    (mut overlay, requests, effects): Prepared,
     caller: Option<(&Peer, &EventMessage, u64)>,
 ) -> binding::Result<BatchReport> {
     let limits = BatchLimits::default();
@@ -1345,12 +1624,20 @@ fn commit(
         )),
         _ => return Err(binding::Error::Format("Invalid application claims")),
     };
+    if let Some(child) = &effects.child
+        && let Some((peer, _, _)) = caller
+    {
+        child.prepare(store, peer.session.principal)?;
+    }
     let mut sequencer = Sequencer::open(store, limits)?;
     let time = time.max(sequencer.coarse_time_ms());
     let text = ExecSpaceCore::directory_text(
         sequencer.store(),
-        plan,
-        PlanHash(queued.plan_hash),
+        effects.destination.as_ref().map(|(_, p)| &p.plan).or(plan),
+        effects
+            .destination
+            .as_ref()
+            .map_or(PlanHash(queued.plan_hash), |(_, p)| p.hash),
         &overlay,
     )?;
     let mut prepared = Some((overlay, requests));
@@ -1384,12 +1671,15 @@ fn commit(
                 if let Some(proof) = proof {
                     writer.record_provenance(ingress, &proof)?;
                 }
+                if let Some((peer, _, _)) = caller {
+                    effects.commit(writer, ingress, peer.session.principal)?;
+                }
                 text.write(writer, compact)
             })),
             coarse_time_ms: time,
             ..Default::default()
         },
-        |_, _| {
+        |_, view| {
             if let Some((peer, message, generation)) = caller
                 && (!peer.active() || peer.verified.live(now().max(time as u64)).is_err())
             {
@@ -1405,7 +1695,17 @@ fn commit(
                     vec![],
                 ));
             }
-            Ok(prepared.take().expect("single event"))
+            let (mut overlay, requests) = prepared.take().expect("single event");
+            for (field, entry, class) in &effects.edits {
+                commonfabric_core_exec::runtime::collaborative::durable::stage(
+                    view,
+                    &mut overlay,
+                    entry,
+                    |_| Ok(*field),
+                    |_| Ok(*class),
+                )?;
+            }
+            Ok((overlay, requests))
         },
     );
     if let (Ok(batch), Some((id, _)), Some((peer, _, _))) = (&report, claims, caller)
@@ -1535,6 +1835,7 @@ impl super::Worker {
             event.random_seed,
         );
         let execution = Execution {
+            live: None,
             core: None,
             reader: &reader,
             application: self,
@@ -1560,6 +1861,7 @@ impl super::Worker {
                         false,
                     )),
                     vec![],
+                    Effects::default(),
                 )
             });
         let report = commit(

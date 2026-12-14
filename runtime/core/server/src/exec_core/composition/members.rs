@@ -49,7 +49,12 @@ impl Frame {
             commonfabric_core_exec::eval::composition::direct(&decl.plan, view, column.field)
             && let Some((row, field)) = self.world.inputs.get(&input)
         {
-            let source = &self.world.rows[row].fields[field];
+            let source = self
+                .world
+                .rows
+                .get(row)
+                .and_then(|r| r.fields.get(field))
+                .ok_or("Missing direct export")?;
             if source.value != datum.value {
                 return Err("Changed direct export".into());
             }

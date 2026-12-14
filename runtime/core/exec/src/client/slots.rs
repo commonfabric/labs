@@ -297,7 +297,7 @@ pub(super) struct Library<'a> {
     request: &'a Subscription,
     identity: &'a SpaceIdentity,
     state: &'a [SessionOverlay],
-    bases: PlanTable<PlanHash, World>,
+    bases: PlanTable<PlanHash, Result<World, Refusal>>,
     support: crate::runtime::RowTable<Row>,
     members: crate::runtime::RowTable<Row>,
     minimum: PlanTable<(InterfaceId, Id), (ExportFieldId, Datum)>,
@@ -397,8 +397,12 @@ impl<'a> Library<'a> {
             evidence
                 .floors
                 .retain(|id, _| evaluator.plan().policies.get(id) == plan.policies.get(id));
-            crate::cfc::resolve(plan, &evidence, &core.classes, labels, &mut world)?;
-            bases.insert(hash, world);
+            // An unmounted creation site can require policies supplied only by
+            // a future instance. Retain its exact refusal for any attempted
+            // mount, including it in provider ambiguity checks in the meantime.
+            let base = crate::cfc::resolve(plan, &evidence, &core.classes, labels, &mut world)
+                .map(|_| world);
+            bases.insert(hash, base);
         }
         let mut members = crate::runtime::RowTable::default();
         for (key, row) in image.values().flat_map(|o| &o.members) {
@@ -592,7 +596,7 @@ impl render::Snapshot for Library<'_> {
             .iter()
             .find(|(_, def)| def.template.is_some())
             .map_or(ViewId(0), |(&id, _)| id);
-        let mut world = self.bases.get(&hash).ok_or(Refusal::Missing)?.clone();
+        let mut world = self.bases.get(&hash).ok_or(Refusal::Missing)?.clone()?;
         // Copy only reachable rows, never the whole parent window per mount.
         let mut pending = Vec::with_capacity(inputs.len());
         for value in inputs.values() {

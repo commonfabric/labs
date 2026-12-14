@@ -175,7 +175,10 @@ fn unwrap_singleton(mut expr: &IntegrityExpr) -> &IntegrityExpr {
     expr
 }
 
-fn integrity_floor(expr: &IntegrityExpr, name: &str) -> HostResult<Vec<IntegrityPattern>> {
+pub(crate) fn integrity_floor(
+    expr: &IntegrityExpr,
+    name: &str,
+) -> HostResult<Vec<IntegrityPattern>> {
     // The kernel requires every pattern in the floor. Only a
     // conjunction of bound atoms can be represented by this list.
     if matches!(expr, IntegrityExpr::None) {
@@ -237,7 +240,7 @@ fn confidentiality(def: &PolicyDef, name: &str) -> HostResult<Label> {
     audience(def, name, &BTreeMap::new())
 }
 
-fn audience(
+pub(crate) fn audience(
     def: &PolicyDef,
     name: &str,
     roles: &PlanTable<InputId, Vec<String>>,
@@ -273,7 +276,7 @@ fn key(plan: &ExecutablePlan, relation: RelationId) -> RelationKey {
     }
 }
 
-fn empty(id: [u8; 32], owner: [u8; 32], partition: u32, indexes: &[Index]) -> Row {
+pub(crate) fn empty(id: [u8; 32], owner: [u8; 32], partition: u32, indexes: &[Index]) -> Row {
     Row {
         id,
         owner,

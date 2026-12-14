@@ -351,7 +351,7 @@ impl Live {
         );
         let mut store = self.core.into_store()?;
         let mut changed = false;
-        if let Ok((overlay, requests)) = prepared
+        if let Ok((overlay, requests, _)) = prepared
             && overlay.commit_decision.applied()
             && overlay.upserts.is_empty()
             && overlay.deletes.is_empty()

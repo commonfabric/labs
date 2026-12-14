@@ -49,13 +49,16 @@ CREATE TABLE IF NOT EXISTS instances(
     id BLOB PRIMARY KEY, plan BLOB NOT NULL, owner BLOB, lineage BLOB NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS instances_lineage ON instances(lineage);
+CREATE TABLE IF NOT EXISTS linked_instances(
+    id BLOB PRIMARY KEY REFERENCES instances(id) ON DELETE CASCADE
+) WITHOUT ROWID;
 CREATE TRIGGER IF NOT EXISTS upgrade_instances AFTER UPDATE OF bundle_hash ON plans
 BEGIN
     UPDATE instances SET plan=NEW.hash
     WHERE lineage IN (
         SELECT h.lineage FROM plan_history h WHERE h.plan=NEW.hash
         AND h.position=(SELECT max(position) FROM plan_history WHERE lineage=h.lineage)
-    ) AND plan<>NEW.hash;
+    ) AND plan<>NEW.hash AND id NOT IN (SELECT id FROM linked_instances);
 END;
 CREATE INDEX IF NOT EXISTS instances_owner ON instances(owner) WHERE owner IS NOT NULL;
 CREATE TABLE IF NOT EXISTS bindings(
@@ -215,6 +218,9 @@ impl Store {
             if !db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pattern_references'", [], |_| Ok(()))?.is_empty() {
                 db.batch("ALTER TABLE pattern_references RENAME TO pattern_refs")?;
             }
+            if db.query("SELECT 1 FROM sqlite_master WHERE name='linked_instances'",[],|_|Ok(()))?.is_empty(){
+                db.batch("DROP TRIGGER IF EXISTS upgrade_instances")?;
+            }
             db.batch(SCHEMA)?;
             // Unscoped retries belong to the founding principal.
             if db.query("SELECT 1 FROM pragma_table_info('root_events') WHERE name='actor'", [], |_| Ok(()))?.is_empty() {
@@ -308,7 +314,7 @@ impl Writer<'_> {
                 return Err(Error::Format("Invalid root candidate"));
             }
             db.execute(
-                "UPDATE instances SET plan=? WHERE lineage=? AND plan<>?",
+                "UPDATE instances SET plan=? WHERE lineage=? AND plan<>? AND id NOT IN (SELECT id FROM linked_instances)",
                 params![instance.plan.0, instance.lineage.0, instance.plan.0],
             )?;
             Ok(())
@@ -338,6 +344,23 @@ impl Writer<'_> {
                     params![instance.id.as_bytes(), input.0, encode(binding)?],
                 )?;
             }
+            Ok(())
+        })
+    }
+
+    /// Linked declarations share their origin lineage but keep their exact
+    /// verified executable when the lineage root is saved again.
+    pub fn create_linked(
+        &self,
+        instance: Instance,
+        bindings: &BTreeMap<InputId, Binding>,
+    ) -> Result<()> {
+        self.create_instance(instance, bindings)?;
+        self.write_op(|db| {
+            db.execute(
+                "INSERT INTO linked_instances VALUES(?)",
+                params![instance.id.as_bytes()],
+            )?;
             Ok(())
         })
     }

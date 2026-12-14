@@ -32,10 +32,19 @@ use std::time::SystemTime;
 
 const _: () = assert!(PROOF_BYTES == PRINCIPAL_SIGNATURE_LEN);
 
+/// Deployment choices for reviewed transfers and integrity-sensitive listings.
+#[derive(Clone, Copy, Default, Serialize)]
+pub struct CompositionPolicy {
+    pub release_by_gesture: bool,
+    pub skip_for_integrity: bool,
+}
+
 /// Per-creator limits keyed by canonical principal DID. A named limit takes precedence over the default.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreationPolicy {
+    #[serde(skip)]
+    pub composition: CompositionPolicy,
     #[serde(default)]
     pub default: Option<usize>,
     #[serde(default)]
@@ -377,7 +386,7 @@ pub(crate) struct Shared {
     pub(super) tasks: tokio_util::task::TaskTracker,
     pub(super) deliveries: Arc<tokio::sync::Semaphore>,
     pub(super) root: PathBuf,
-    pub(super) policy: CreationPolicy,
+    pub(crate) policy: CreationPolicy,
     pub(super) previews: Mutex<space_instance::SenderQueueQuota>,
     pub(super) ingress: Mutex<BTreeMap<SpaceId, super::routing::Ingress>>,
     registry: Arc<Mutex<Registry>>,
