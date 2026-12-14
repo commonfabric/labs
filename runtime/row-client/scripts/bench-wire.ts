@@ -12,6 +12,7 @@ import {
   type SubscribeMessage,
 } from "../src/protocol/mod.ts";
 import type { Demo } from "./bench-fixtures.ts";
+import { burst, checkVotes } from "./bench-stress.ts";
 import type { Samples } from "./bench-stats.ts";
 
 const text = (value: string): ResultValue => ({ kind: "text", value });
@@ -23,6 +24,7 @@ const detail = (value: string): ResultValue => ({
 /** Reads the root twice, then submits the pattern's own handler with its compiled field order. */
 export async function wire(demo: Demo, url: string, index: number) {
   const { signers, space, handlers, root, name } = demo;
+  if (demo.scenario.kind === "burst") return await burst(demo, url);
   const socket = await sessionSocket(url, signers.identity);
   const samples: Samples = {};
   try {
@@ -77,7 +79,7 @@ export async function wire(demo: Demo, url: string, index: number) {
         ) throw new Error("Missing delta for " + name + "." + key);
       }
       if (key) {
-        samples[name + "." + key] = {
+        samples[demo.key + "." + key] = {
           ms,
           sentBytes: bytes.length,
           payloadBytes: bytes.length + reply.length,
@@ -130,6 +132,10 @@ export async function wire(demo: Demo, url: string, index: number) {
         );
         break;
       case "poll":
+        if (demo.scenario.kind === "readScale") {
+          await checkVotes(demo, url, demo.voteView, demo.scenario.votes);
+          break;
+        }
         await event("", "entry#join");
         await event("commit", "entry#addOption", detail(title));
         break;

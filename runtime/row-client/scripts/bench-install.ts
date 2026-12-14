@@ -1,0 +1,410 @@
+/** Installs native CLI plans in disposable signed directories for repeatable restarts. */
+
+import { dirname, join, resolve } from "@std/path";
+
+import { sha256 } from "@commonfabric/content-hash";
+import {
+  decodeExecutablePlan,
+  parsePlanLock,
+} from "@commonfabric/pattern-compiler";
+
+import { run, withServer } from "../integration/browser.ts";
+import { createSpace, instantiate, receive } from "../integration/directory.ts";
+import { buildShell } from "../src/boot/assets.ts";
+import { assetPath, buildManifest } from "../src/boot/manifest.ts";
+import { RowDriver } from "../src/driver/mod.ts";
+import { authenticateSocket, sessionSocket } from "../src/host/transport.ts";
+import { parseDid, SigningKey } from "../src/identity/mod.ts";
+import {
+  decodeServerMessage,
+  decodeSpaceMessage,
+  encodeMessage,
+  encodeSpaceMessage,
+  type ResultValue,
+  spaceArguments,
+  spaceReviewEvidence,
+  spaceReviewSigningBytes,
+  spaceVerbs,
+} from "../src/protocol/mod.ts";
+import { buildFixture } from "./native-fixture.ts";
+import { spaceDatabase } from "./space-path.ts";
+
+const client = resolve(import.meta.dirname!, "..");
+const wasm = "commonfabric_core_wasm.wasm";
+
+/** Resolves the fixture loader and bundles the static demo once for all routes. */
+export async function tools(temp: string, release: string, rebuild = false) {
+  const external = Deno.env.has("CF_ROW_RELEASE_DIR") &&
+    !rebuild;
+  const fixture = external
+    ? Deno.env.get("CF_ROW_FIXTURE") ?? join(release, "fixture")
+    : (await buildFixture(temp, join(client, "demo/fixtures.rs"))).fixture;
+  await Deno.stat(fixture);
+  const binary = external
+    ? join(dirname(release), "browser", wasm)
+    : join(temp, wasm);
+  if (!external) {
+    await run("bash", [join(client, "../core/wasm/build-browser.sh"), binary]);
+  }
+  const bytes = await Deno.readFile(binary);
+  const { js, worker } = await buildShell();
+  const source = new TextDecoder().decode(js)
+    .replaceAll(
+      '"/main.js"',
+      JSON.stringify(assetPath("worker.js", sha256(worker).toHex())),
+    )
+    .replaceAll(
+      '"/' + wasm + '"',
+      JSON.stringify(assetPath(wasm, sha256(bytes).toHex())),
+    );
+  const encoder = new TextEncoder();
+  const assets = join(temp, "public");
+  const resources = {
+    [wasm]: bytes,
+    "main.js": encoder.encode(source),
+    "worker.js": worker,
+    "index.html": encoder.encode(
+      '<!doctype html><meta charset=utf-8><meta name="viewport" content="width=device-width,initial-scale=1"><title>Row client</title><link rel="icon" href="data:,"><main id="app"></main><script type=module src="/main.js"></script>',
+    ),
+  };
+  const manifest = buildManifest(resources);
+  for (const file of manifest.files) {
+    const target = join(assets, file.path);
+    await Deno.mkdir(dirname(target), { recursive: true });
+    await Deno.writeFile(target, resources[file.name]);
+    await Deno.link(target, join(assets, file.name));
+  }
+  const inventory = encoder.encode(JSON.stringify(manifest));
+  const path = join(
+    assets,
+    assetPath("build-manifest.json", sha256(inventory).toHex()),
+  );
+  await Deno.mkdir(dirname(path), { recursive: true });
+  await Deno.writeFile(path, inventory);
+  await Deno.writeTextFile(
+    join(assets, "build-manifest.json"),
+    JSON.stringify(manifest),
+  );
+  return {
+    assets,
+    fixture,
+    jsBytes: resources["main.js"].length + worker.length,
+    wasmBytes: bytes.length,
+  };
+}
+
+/** Named columns in a pattern fixture are resolved against the actual native lock. */
+export type SeedRow = {
+  relation: string;
+  id?: string;
+  singleton?: boolean;
+  fields: Record<string, unknown>;
+  attest?: string[];
+  subject?: number;
+};
+
+/** Follows only executable dependencies reachable from the selected root. */
+export async function compile(dir: string, release: string, entry: string) {
+  await Deno.mkdir(dir);
+  await run(join(release, "commonfabric-compiler"), [
+    "--compile",
+    entry,
+    "--out-dir",
+    dir,
+  ]);
+  const manifest: {
+    root: { root: string; planHash: string };
+    links: { planHash: string; plan: string }[];
+  } = JSON.parse(await Deno.readTextFile(join(dir, "manifest.json")));
+  const root = manifest.root.root;
+  for (const suffix of ["plan", "lock"]) {
+    await Deno.link(
+      join(dir, "root." + suffix),
+      join(dir, "instance." + suffix),
+    );
+  }
+  const lock = parsePlanLock(
+    await Deno.readTextFile(join(dir, "instance.lock")),
+  );
+  const read = async (file: string) =>
+    decodeExecutablePlan(await Deno.readFile(join(dir, file)));
+  // A standalone executable needs only its lock for binding singleton fields.
+  const plan = manifest.links.length ? await read("root.plan") : undefined;
+  const plans = [join(dir, "root.plan")];
+  const reachable = new Set<string>();
+  function dependencies(p: Awaited<ReturnType<typeof read>>) {
+    for (const { target } of p.subPlans.values()) {
+      if (target.variant === "Plan") reachable.add(target.hash.toHex());
+    }
+  }
+  if (plan) dependencies(plan);
+  for (const link of manifest.links.toReversed()) {
+    if (!reachable.has(link.planHash)) continue;
+    dependencies(await read(link.plan));
+    plans.splice(1, 0, join(dir, link.plan));
+  }
+  const inputs: number[][] = [];
+  const members: Record<number, unknown> = {};
+  if (plan) {
+    for (const [id, def] of plan.inputs) {
+      const type = plan.types[def.ty];
+      if (type.variant === "Reference" && type.kind.variant === "Members") {
+        const order = plan.interface.requires.get(type.kind.interface)?.outputs
+          .keys().next().value;
+        if (order === undefined) throw new Error("Missing member ordering");
+        members[id] = {
+          order,
+          collection: Array.from(
+            sha256(new TextEncoder().encode(lock.lineage + "/" + id)),
+          ),
+        };
+      }
+    }
+  }
+  for (const [name, relation] of Object.entries(lock.relations.active)) {
+    if (!name.startsWith(root + "/")) continue;
+    for (const [key, field] of Object.entries(lock.fields[relation].active)) {
+      if (lock.exports.active["input:" + root + "." + key] in members) continue;
+      for (const prefix of ["state", "input"]) {
+        const id = lock.exports.active[prefix + ":" + root + "." + key];
+        if (id !== undefined && (!plan || plan.inputs.has(id))) {
+          inputs.push([id, relation, field]);
+        }
+      }
+    }
+  }
+  const relation = (name: string) => {
+    const id =
+      lock.relations.active[root + (name.startsWith("/") ? "" : ".") + name];
+    if (id === undefined) throw new Error("Unknown relation " + name);
+    return id;
+  };
+  function bootstrap(rows: SeedRow[], owner: string) {
+    return {
+      inputs,
+      members,
+      rows: rows.map(
+        ({ relation: path, fields, attest, subject, ...other }) => {
+          const id = relation(path);
+          const field = (name: string) => {
+            const key = lock.fields[id].active[name];
+            if (key === undefined) throw new Error("Unknown field " + name);
+            return key;
+          };
+          return {
+            ...other,
+            relation: id,
+            subject: subject === 0 ? owner : undefined,
+            attest: attest?.map(field),
+            fields: Object.fromEntries(
+              Object.entries(fields).map((
+                [name, value],
+              ) => [
+                field(name),
+                value && typeof value === "object" && "row" in value &&
+                  typeof value.row === "string"
+                  ? { row: relation(value.row) }
+                  : value,
+              ]),
+            ),
+          };
+        },
+      ),
+    };
+  }
+  return {
+    dir,
+    plans,
+    lock,
+    bootstrap,
+    relation,
+    hash: manifest.root.planHash,
+  };
+}
+
+/** Adds the other signed writers to a newly created benchmark space. */
+async function grant(
+  url: string,
+  identity: string,
+  keys: SigningKey[],
+  space: string,
+  instance: string,
+) {
+  const socket = await sessionSocket(url, identity);
+  try {
+    const key = keys[0];
+    await authenticateSocket(socket, { identity, key });
+    const verbId = spaceVerbs.grant;
+    for (const [i, writer] of keys.entries()) {
+      if (i < 2) continue;
+      const response = receive(socket);
+      socket.send(
+        encodeSpaceMessage({ kind: "review", requestId: i, space, verbId }),
+      );
+      const review = decodeSpaceMessage(await response);
+      if (review.kind !== "nonce") throw new Error("Writer review failed");
+      const args = spaceArguments(
+        new Map<number, ResultValue>([[1, {
+          kind: "bytes",
+          value: parseDid(writer.did)!,
+        }], [2, { kind: "enum", value: 2 }]]),
+      );
+      const signed = spaceReviewSigningBytes({
+        space,
+        verbId,
+        arguments: args,
+        nonce: review.nonce,
+        gestureTimeMs: BigInt(Date.now()),
+        surface: "terminal",
+      });
+      const receipt = receive(socket);
+      socket.send(encodeMessage({
+        kind: "event",
+        space,
+        instance,
+        handler: verbId,
+        clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+        createdAtMs: Date.now(),
+        arguments: args,
+        sessionValues: new Uint8Array(),
+        dependencies: [],
+        evidence: spaceReviewEvidence(signed, key.sign(signed)),
+      }));
+      const reply = decodeServerMessage(await receipt);
+      if (reply.kind !== "frame" || reply.outcomes[0]?.kind !== "committed") {
+        throw new Error("Grant failed for writer " + i);
+      }
+    }
+  } finally {
+    socket.close();
+  }
+}
+
+/** Keeps each parked directory immutable while a measured server owns its copy. */
+export async function install(
+  base: string,
+  server: string,
+  port: number,
+  build: Awaited<ReturnType<typeof tools>>,
+  app: Awaited<ReturnType<typeof compile>>,
+  rows: SeedRow[],
+  count: number,
+) {
+  const source = join(base, "parked"), data = join(base, "sample");
+  await Deno.mkdir(source, { recursive: true });
+  const seed = join(base, "deployment.seed");
+  const random = () => crypto.getRandomValues(new Uint8Array(32));
+  await Deno.writeFile(seed, random(), { mode: 0o600 });
+  const identity = new SigningKey(await Deno.readFile(seed)).did;
+  const secrets = Array.from({ length: count }, random);
+  const keys = secrets.map((bytes) => new SigningKey(bytes));
+  const viewers = keys.map((k) => k.did);
+  const signers = { identity, keys };
+  await Deno.writeTextFile(
+    join(source, "creation.json"),
+    JSON.stringify({ creators: { [viewers[0]]: 1 } }),
+  );
+  const listen = "127.0.0.1:" + port;
+  const url = "http://" + listen;
+  const host = async (dir: string, visit: (url: string) => Promise<void>) => {
+    const config = join(base, "server.json");
+    await Deno.writeTextFile(
+      config,
+      JSON.stringify({ listen, static_dir: build.assets, data_dir: dir }),
+    );
+    await withServer(
+      server,
+      ["--compile-mode", "in-process", config],
+      async (address) => {
+        if (address !== listen) {
+          throw new Error(
+            "Unexpected address " + address,
+          );
+        }
+        await visit(url);
+      },
+      { CF_ROW_SIGNING_SEED_FILE: seed },
+    );
+  };
+  let space = "";
+  await host(source, async (url) => {
+    const created = await createSpace(
+      url,
+      identity,
+      keys[0],
+      app.lock.lineage,
+      viewers[1],
+    );
+    space = created.space;
+    if (count > 2) await grant(url, identity, keys, space, created.instance);
+  });
+  const db = spaceDatabase(source, space);
+  const load = (bootstrap: object | null) =>
+    run(build.fixture, [], undefined, [
+      db,
+      app.plans,
+      [],
+      viewers,
+      bootstrap,
+      false,
+    ]);
+  const inputs = JSON.parse(await load(null));
+  if (inputs !== null) {
+    await host(source, async (url) => {
+      const driver = await RowDriver.connectDirectory(
+        url,
+        keys[0],
+        identity,
+        space,
+      );
+      try {
+        await instantiate(driver, app.lock.lineage, true, inputs);
+      } finally {
+        await driver.close();
+      }
+    });
+  }
+  // A large offline import needs larger SQLite pages to fit in a single
+  // fixture transaction. Restore the original page size before any host visit.
+  async function resize(size: number) {
+    const result = await run("sqlite3", [
+      "-batch",
+      "-init",
+      "/dev/null",
+      db,
+      "PRAGMA page_size; PRAGMA journal_mode=DELETE; PRAGMA page_size=" + size +
+      "; VACUUM; PRAGMA journal_mode=WAL; PRAGMA page_size;",
+    ]);
+    const [before, mode, restored, after] = result.trim().split(/\s+/);
+    if (
+      !Number(before) || mode !== "delete" || restored !== "wal" ||
+      Number(after) !== size
+    ) {
+      throw new Error("Unexpected fixture storage settings " + result);
+    }
+    return Number(before);
+  }
+  const original = rows.length > 1000 ? await resize(65536) : undefined;
+  await load(app.bootstrap(rows, viewers[0]));
+  if (original) await resize(original);
+  return {
+    space,
+    signers,
+    handlers: app.lock.handlers.active,
+    credentials: (viewer: number) =>
+      JSON.stringify({ seed: secrets[viewer].toHex(), identity, space }),
+    seed: (visit: (url: string) => Promise<void>) => host(source, visit),
+    async serve(visit: (url: string) => Promise<void>) {
+      try {
+        await run("cp", [
+          Deno.build.os === "darwin" ? "-cR" : "-R",
+          source,
+          data,
+        ]);
+        await host(data, visit);
+      } finally {
+        await Deno.remove(data, { recursive: true });
+      }
+    },
+  };
+}

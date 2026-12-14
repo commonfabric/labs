@@ -1,14 +1,16 @@
-/** Builds five signed, disposable spaces and restarts the release host per sample. */
+/** Builds signed, disposable spaces and restarts the release host per sample. */
 
-import { dirname, join, resolve } from "@std/path";
+import { join, resolve } from "@std/path";
 
 import { sha256 } from "@commonfabric/content-hash";
 import { searchText } from "@commonfabric/pattern-language";
 import { rows } from "@commonfabric/pattern-language/fidelity/fabrichat";
 
 import { connectDirectory } from "../demo/session.ts";
-import { provision } from "../demo/serve.ts";
-import { run, withServer } from "../integration/browser.ts";
+import { run } from "../integration/browser.ts";
+import { chatLayout, messages } from "./bench-chat.ts";
+import { compile, install, type SeedRow, tools } from "./bench-install.ts";
+import { checkVotes, type Scenario, seedPoll } from "./bench-stress.ts";
 import {
   readTopics,
   seed,
@@ -52,7 +54,16 @@ async function snapshot(path?: string, quick = false) {
     };
   }
   console.error("No Topics snapshot found. Using 200 synthetic public topics.");
-  const topics: SnapshotTopic[] = Array.from({ length: 200 }, (_, i) => ({
+  return {
+    topics: generate(200),
+    source: "synthetic",
+    digest: "synthetic-200",
+  };
+}
+
+/** Generates public topics with a deterministic search order and cross-references. */
+function generate(length: number): SnapshotTopic[] {
+  return Array.from({ length }, (_, i) => ({
     numericId: i + 1,
     id: "top/" + (i + 1),
     author: { name: "Taylor" },
@@ -61,9 +72,8 @@ async function snapshot(path?: string, quick = false) {
     body: "Meeting agenda",
     comments: [],
     links: [],
-    mentions: [],
+    mentions: i === length - 1 ? ["top/1"] : [],
   }));
-  return { topics, source: "synthetic", digest: "synthetic-200" };
 }
 
 const home = [
@@ -103,176 +113,224 @@ const entries = {
   topics: "../base/pattern-language/fidelity/topics/main.tsx",
 };
 
-/** Prepares the shared browser build using the repository's standalone builder. */
-async function compile(temp: string, target: string) {
-  // The standalone builder invokes unprofiled Cargo builds and links its
-  // verifier with rustc. Scope the release defaults to that subprocess.
-  const path = Deno.env.get("PATH")!;
-  for (const tool of ["cargo", "rustc"]) {
-    const flags = tool === "cargo"
-      ? 'if [ "$1" = build ]; then shift; set -- build --release "$@"; fi'
-      : 'set -- -O "$@"';
-    await Deno.writeTextFile(
-      join(temp, tool),
-      `#!/bin/sh
-${flags}
-PATH="$BENCH_PATH" exec ${tool} "$@"
-`,
-      { mode: 0o700 },
-    );
-  }
-  const results = await Promise.allSettled(
-    Object.entries(entries).map(async ([name, entry]) => {
-      const dir = join(temp, name);
-      let bootstrap = join(
-        import.meta.dirname!,
-        "../demo",
-        entry.split("/")[1] + ".json",
-      );
-      if (name === "home" || name === "chat") {
-        bootstrap = dir + ".json";
-        await Deno.writeTextFile(
-          bootstrap,
-          JSON.stringify({ rows: name === "home" ? home : chat }),
-        );
-      }
-      const result = await new Deno.Command(Deno.execPath(), {
-        args: [
-          "run",
-          "-A",
-          "--frozen",
-          join(import.meta.dirname!, "build-browser.ts"),
-          resolve(core, "../../patterns-row", entry),
-          dir,
-          "--compiler=rust",
-          ...(name === "note" || name === "topics"
-            ? []
-            : ["--bootstrap", bootstrap]),
-        ],
-        env: {
-          PATH: temp + ":" + path,
-          BENCH_PATH: path,
-          CARGO_TARGET_DIR: target,
-        },
-        stderr: "inherit",
-      }).output();
-      if (!result.success) throw new Error("Build failed for " + name);
-      return { name, dir };
-    }),
+const emptyRoom = chat.filter((row) =>
+  row.relation !== "bodies" && row.relation !== "messages"
+);
+
+/** Compiles the scale variant in a private copy, keeping the room UI and send verb. */
+async function windowedChat(temp: string, partitioned: boolean) {
+  const dir = join(temp, partitioned ? "partitioned" : "windowed");
+  await run("cp", [
+    "-R",
+    resolve(core, "../../patterns-row/system/fabrichat"),
+    dir,
+  ]);
+  const path = join(dir, "rows.tsx");
+  const source = await Deno.readTextFile(path);
+  let changed = source.replace(
+    "count: PerSession<Default<number, 30>>",
+    "count: PerSession<Default<number, 50>>",
   );
-  return results.map((result) => {
-    if (result.status === "rejected") throw result.reason;
-    return result.value;
-  });
+  if (changed === source) throw new Error("Unexpected chat window declaration");
+  const entry = join(dir, "main.tsx");
+  if (partitioned) {
+    // Each collection requires a distinct row type. An archived top-level
+    // message has no thread, quote, deletion or attachment.
+    const lengths = ["s.messages.length"];
+    for (const i of chatLayout.history.keys()) {
+      changed = changed.replace(
+        "export interface Chat {",
+        `export interface Chat {
+        history${i}: Default<Archived${i}[], []>;
+        oldBodies${i}: Default<OldBody${i}[], []>;`,
+      );
+      changed += `
+        interface OldBody${i} extends Body {}
+        interface Archived${i} {
+          room: string;
+          body: OldBody${i};
+          stamp: string;
+          sent: number;
+          replies: number;
+          edited: boolean;
+          status: string;
+        }
+      `;
+      lengths.push("s.history" + i + ".length");
+    }
+    const main = await Deno.readTextFile(entry);
+    const counted = main.replace(
+      "<h4>Conversations</h4>",
+      `$&<small>{${lengths.join("+")}} messages</small>`,
+    );
+    if (main === counted) throw new Error("Missing chat header");
+    await Deno.writeTextFile(entry, counted);
+  }
+  await Deno.writeTextFile(path, changed);
+  return entry;
 }
 
-/** Installs each root through the real signed directory. All database writes stay in temp. */
+/** Computes the independent ordered search result for each board. */
+function search(topics: SnapshotTopic[]) {
+  const term = topics.some((t) => /sqlite/i.test(t.body + " " + t.title))
+    ? "sqlite"
+    : topics[0]?.title.match(/[\p{L}\p{N}]+/u)?.[0] ?? "topics";
+  const matches = searchText(topics, term, {
+    fields: (row) => [row.title, row.body],
+    weights: [2, 1],
+    prefix: true,
+  }).slice(0, 50).map((hit) => hit.row.numericId);
+  if (topics.length && !matches.length) {
+    throw new Error("Expected a matching topic");
+  }
+  return { term, matches, topicCount: topics.length };
+}
+
+/** Installs one pristine database per size. Each measured visit restarts on a copy. */
 export async function prepare(
   temp: string,
   release: string,
   port: number,
   path?: string,
   quick = false,
+  suite = "all",
+  rebuild = false,
 ) {
-  const { topics, source, digest } = await snapshot(path, quick && !path);
-  const term = topics.some((t) => /sqlite/i.test(t.body + " " + t.title))
-    ? "sqlite"
-    : topics[0].title.match(/[\p{L}\p{N}]+/u)?.[0] ?? "topics";
-  const matches = searchText(topics, term, {
-    fields: (row) => [row.title, row.body],
-    weights: [2, 1],
-    prefix: true,
-  }).slice(0, 50).map((hit) => hit.row.numericId);
-  if (!matches.length) throw new Error("Expected a matching topic");
-  const server = join(release, "commonfabric-row-server");
+  const board = await snapshot(path, quick && !path);
   Deno.env.set("ROW_FIXTURE_RELEASE", "1");
-  Deno.env.set("CARGO_TARGET_DIR", dirname(release));
-  const routes = await compile(temp, dirname(release));
-  await using resources = new AsyncDisposableStack();
-  const sourceDir = join(temp, "parked");
-  await Deno.mkdir(sourceDir);
-  const data = join(temp, "sample");
-  const { child, ids, signers } = await provision(
-    resources,
-    routes,
-    sourceDir,
-    server,
-  );
-  const demos = [];
-  for (const [i, { name, dir }] of routes.entries()) {
-    const space = ids[i];
-    if (name === "topics") {
-      console.error("Seeding", topics.length, source, "topics");
-      await seed(child.native + "/spaces/" + space, dir, topics, signers);
+  Deno.env.set("CARGO_TARGET_DIR", resolve(release, ".."));
+  const build = await tools(temp, release, rebuild);
+  const server = join(release, "commonfabric-row-server");
+  const poll: SeedRow[] = JSON.parse(
+    await Deno.readTextFile(
+      new URL("../demo/lunch-poll.json", import.meta.url),
+    ),
+  ).rows;
+  const compiled = new Map<string, Awaited<ReturnType<typeof compile>>>();
+  async function create(name: keyof typeof entries, scenario: Scenario) {
+    const { kind } = scenario;
+    const key = name +
+      (kind === "core"
+        ? ""
+        : kind === "burst"
+        ? ".burst." + scenario.users + "x" + scenario.rounds
+        : kind === "scale"
+        ? ".scale." + scenario.size
+        : ".readScale." + scenario.votes);
+    console.error("Preparing", key);
+    const target = name === "chat" && kind === "scale"
+      ? scenario.size === 10000 ? "partitioned-chat" : "windowed-chat"
+      : name;
+    let app = compiled.get(target);
+    if (!app) {
+      const entry = target !== name
+        ? await windowedChat(temp, target === "partitioned-chat")
+        : resolve(core, "../../patterns-row", entries[name]);
+      app = await compile(join(temp, "build-" + target), release, entry);
+      compiled.set(target, app);
     }
-    const lock = JSON.parse(
-      await Deno.readTextFile(join(dir, "instance.lock")),
+    const topics = name === "topics"
+      ? (kind === "scale" ? generate(scenario.size) : board.topics)
+      : [];
+    const users = kind === "burst"
+      ? scenario.users
+      : kind === "readScale"
+      ? Math.ceil(scenario.votes / 14) + 1
+      : 2;
+    const rows = name === "home"
+      ? home
+      : name === "chat"
+      ? kind === "core"
+        ? chat
+        : kind === "scale"
+        ? [...emptyRoom, ...messages(scenario.size)]
+        : emptyRoom
+      : name === "poll"
+      ? poll
+      : [];
+    const installed = await install(
+      join(temp, key),
+      server,
+      port,
+      build,
+      app,
+      rows,
+      users,
     );
-    const config = join(dir, "server.json");
-    const listen = "127.0.0.1:" + port;
-    await Deno.writeTextFile(
-      config,
-      JSON.stringify({
-        listen,
-        static_dir: join(dir, "public"),
-        data_dir: data,
-      }),
-    );
-    const handlers: Record<string, number> = lock.handlers.active;
-    const { socket, metadata } = await connectDirectory(
-      child.native + "/spaces/" + space,
-      0,
-      signers,
-    );
-    socket.close();
-    const root: { instanceId: string; rootViewId: number; planHash: string } =
-      metadata.instances[0];
-    demos.push({
-      name,
-      space,
-      root,
-      signers,
-      handlers,
-      term,
-      matches,
-      topicCount: topics.length,
-      async serve(visit: (url: string) => Promise<void>) {
-        await run("cp", [
-          Deno.build.os === "darwin" ? "-cR" : "-R",
-          sourceDir,
-          data,
-        ]);
-        try {
-          await withServer(
-            server,
-            ["--compile-mode", "in-process", config],
-            async (host) => {
-              if (host !== listen) {
-                throw new Error("Unexpected benchmark server address");
-              }
-              await visit("http://" + host);
-            },
-            { CF_ROW_SIGNING_SEED_FILE: join(data, "deployment.seed") },
-          );
-        } finally {
-          await Deno.remove(data, { recursive: true });
-        }
-      },
-      async credentials(viewer: number) {
-        const seed =
-          (await Deno.readFile(join(sourceDir, "viewer-" + viewer + ".seed")))
-            .toHex();
-        return JSON.stringify({ seed, identity: signers.identity, space });
-      },
+    const { space, signers } = installed;
+    const optionRelation = name === "poll" ? app.relation("options") : 0;
+    const voteView = app.lock.views.active["entry#LunchPoll.votes"];
+    let options: string[] = [];
+    let root!: { instanceId: string; rootViewId: number; planHash: string };
+    const { dir, hash } = app;
+    await installed.seed(async (url) => {
+      const origin = url + "/spaces/" + space;
+      if (topics.length) await seed(origin, dir, topics, signers);
+      const { socket, metadata } = await connectDirectory(origin, 0, signers);
+      socket.close();
+      root = metadata.instances[0];
+      if (root.planHash !== hash) {
+        throw new Error("Unexpected installed root " + name);
+      }
+      if (name === "poll" && kind !== "core") {
+        const votes = kind === "readScale" ? scenario.votes : 0;
+        const count = kind === "burst" ? scenario.rounds : 14;
+        const context = { ...installed, root, optionRelation };
+        options = await seedPoll(context, url, users, count, votes);
+        await checkVotes(context, url, voteView, votes);
+      }
     });
+    return {
+      ...installed,
+      name,
+      key,
+      scenario,
+      options,
+      optionRelation,
+      voteView,
+      root,
+      linked: new Set(
+        topics.filter((t) => t.mentions.length).map((t) => t.numericId),
+      ),
+      referenceTerms: topics.slice(0, 2).map((topic) =>
+        topic.title.match(/[\p{L}\p{N}]+/u)?.[0] ?? "topics"
+      ),
+      ...search(topics),
+    };
   }
-  const size = async (file: string) =>
-    (await Deno.stat(join(routes[0].dir, "public", file))).size;
+  const demos = [];
+  if (suite !== "stress") {
+    for (const name of ["home", "chat", "poll", "note"] as const) {
+      demos.push(await create(name, { kind: "core" }));
+    }
+  }
+  // Both suites exercise the real board. A combined run samples it once.
+  demos.push(await create("topics", { kind: "core" }));
+  if (suite !== "core") {
+    const n = quick ? 2 : 10;
+    demos.push(await create("poll", { kind: "burst", users: n, rounds: n }));
+    for (const votes of quick ? [14] : [74, 296, 1184]) {
+      demos.push(await create("poll", { kind: "readScale", votes }));
+    }
+    demos.push(
+      await create("chat", { kind: "burst", users: quick ? 2 : 4, rounds: 2 }),
+    );
+    for (const size of quick ? [60] : [10, 30, 100, 300, 10000]) {
+      demos.push(await create("chat", { kind: "scale", size }));
+    }
+    for (const size of quick ? [100] : [100, 1000, 10000]) {
+      demos.push(await create("topics", { kind: "scale", size }));
+    }
+  }
   return {
     demos,
-    snapshot: { source, digest, count: topics.length },
-    jsBytes: await size("main.js") + await size("worker.js"),
-    wasmBytes: await size("commonfabric_core_wasm.wasm"),
+    snapshot: {
+      source: board.source,
+      digest: board.digest,
+      count: board.topics.length,
+    },
+    jsBytes: build.jsBytes,
+    wasmBytes: build.wasmBytes,
   };
 }
 
