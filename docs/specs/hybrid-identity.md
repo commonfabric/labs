@@ -31,8 +31,8 @@ as that identifier carries the key beside the proof.
   passkey's PRF output, the entropy of a BIP-39 phrase, or the bytes of an
   Ed25519 key file.
 - An *ML-DSA-65 seed* is the 32 bytes of secret an ML-DSA-65 key derives from,
-  made on the device that uses it and never sent anywhere. It is not the
-  key-generation seed ξ of FIPS 204, which HKDF derives from it.
+  which never crosses a network. It is not the key-generation seed ξ of FIPS
+  204, which HKDF derives from it.
 - An *ML-DSA-65 key* is the ML-DSA-65 public key a principal signs with, 1,952
   bytes.
 - An *ML-DSA-65 identifier* is the `did:peer:3` that names an ML-DSA-65 key (see
@@ -143,13 +143,14 @@ legacy space was created signs with one.
 
 ### Where an ML-DSA-65 seed comes from
 
-An ML-DSA-65 seed is made on the device that uses it and never leaves it. In
-particular, the ML-DSA-65 key an Ed25519 principal binds never derives from that
-principal's Ed25519 seed. That seed, the 32 bytes of its Ed25519 private key,
-has crossed networks protected only by classical key exchange: pairing sent it
-to new devices, device links carried it in a URL, and key files reached servers
-over SSH. Anyone who recorded that traffic and later breaks X25519 would learn
-it, and with it any ML-DSA-65 key derived from it, and could sign the binding as
+An ML-DSA-65 seed is made on a device that uses it, and never crosses a network.
+Its person may copy it by hand to another of their devices. In particular, the
+ML-DSA-65 key an Ed25519 principal binds never derives from that principal's
+Ed25519 seed. That seed, the 32 bytes of its Ed25519 private key, has crossed
+networks protected only by classical key exchange: pairing sent it to new
+devices, device links carried it in a URL, and key files reached servers over
+SSH. Anyone who recorded that traffic and later breaks X25519 would learn it,
+and with it any ML-DSA-65 key derived from it, and could sign the binding as
 well.
 
 Each Ed25519 principal therefore gets an ML-DSA-65 seed of its own, without
@@ -163,8 +164,11 @@ enrolling again:
 - A recovery phrase's person gets 32 fresh random bytes, shown to them as a
   second 24-word phrase to keep with the first.
 
-An ML-DSA-65 principal's seed is made the same ways. Pairing gives a new device
-a key of its own rather than sending a seed.
+An ML-DSA-65 principal's seed is made the same ways.
+
+Pairing hands a new device an Ed25519 key alone, and a client that pairs refuses
+an answer holding an ML-DSA-65 seed. Pairing that gives the device a key of its
+own, and a delegation to it, is to replace this.
 
 ## Identifiers
 
@@ -283,10 +287,8 @@ that ML-DSA-65 key (from its passkey, phrase or key file) instead of making
 another.
 
 A phrase's or key file's ML-DSA-65 seed is made once, on one device, and copied
-to another only by hand. No protocol sends one over a network: ML-DSA-65 signs,
-and cannot establish the shared secret that would encrypt it. Pairing hands over an
-Ed25519 key alone, and a client that pairs refuses an answer holding an
-ML-DSA-65 seed.
+to another only by hand. No protocol sends one: ML-DSA-65 signs, and cannot
+establish the shared secret that would encrypt it.
 
 ### A second binding
 

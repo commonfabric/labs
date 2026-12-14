@@ -89,9 +89,9 @@ export interface IdentityCreateConfig extends Ed25519CreateConfig {
   /**
    * The seed of the ML-DSA-65 key an Ed25519 principal binds. It is a seed of
    * its own, never the principal's Ed25519 seed, which may have crossed a
-   * network protected only by classical cryptography; it must never have left
-   * the device that holds it (`docs/specs/hybrid-identity.md`, "Deriving keys
-   * from a seed").
+   * network protected only by classical cryptography; it must never have
+   * crossed one (`docs/specs/hybrid-identity.md`, "Where an ML-DSA-65 seed
+   * comes from").
    */
   mldsa65Seed?: Uint8Array;
 }
@@ -463,7 +463,8 @@ export class Identity<ID extends PrincipalDID = PrincipalDID>
    * for a PKCS#8 block, binding the ML-DSA-65 key of an ML-DSA-65 seed block
    * beside it; an ML-DSA-65 principal for an ML-DSA-65 seed block alone.
    *
-   * @throws If `keyFile` holds neither kind of block.
+   * @throws If `keyFile` holds neither kind of block, or its ML-DSA-65 seed
+   *   is not 32 bytes long.
    */
   static async fromKeyFile<ID extends PrincipalDID>(
     keyFile: Uint8Array,

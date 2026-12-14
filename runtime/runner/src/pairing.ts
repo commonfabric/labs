@@ -206,10 +206,9 @@ export async function redeemPairingCode(
 /**
  * The identity of the key `request`'s redeem returned, for a client to keep.
  *
- * Pairing hands over an Ed25519 key alone. An ML-DSA-65 seed never leaves the
- * device that made it (`docs/specs/hybrid-identity.md`, "Where an ML-DSA-65
- * seed comes from"), so a key that holds one, with or without an Ed25519 key,
- * is refused.
+ * Pairing hands over an Ed25519 key alone. An ML-DSA-65 seed never crosses a
+ * network (`docs/specs/hybrid-identity.md`, "Where an ML-DSA-65 seed comes
+ * from"), so a key that holds one, with or without an Ed25519 key, is refused.
  *
  * @throws LoomPairingError when the key cannot be read, holds an ML-DSA-65
  *   seed, or is not the one the Loom named.
@@ -232,8 +231,8 @@ export async function identityOfRedeemedKey(
     throw new LoomPairingError(
       "invalid-response",
       `Loom at ${request.loomUrl} returned an ML-DSA-65 seed, which must not ` +
-        "leave the device that made it. It was not kept. Update Loom and " +
-        "try again.",
+        "cross a network. It was not kept, and the code is spent. Update " +
+        "Loom, then make a new code and pair again.",
     );
   }
   if (did !== null && did !== identity.did()) {

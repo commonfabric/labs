@@ -101,6 +101,21 @@ describe("pairing", () => {
         }
       });
 
+      it("keeps the key alone when the service sends other text around it", async () => {
+        const key = served.pkcs8;
+        const seed = new TextDecoder().decode(
+          Identity.generateKeyFile({ mldsa65Did: true }),
+        );
+        served.pkcs8 = new TextEncoder().encode(
+          new TextDecoder().decode(key) + "\n" +
+            seed.replace(/^.*BEGIN.*\n/, ""),
+        );
+        const target = `${directory}/identity.key`;
+
+        expect(await pair(target)).toEqual({ did: served.did, wrote: true });
+        expect(await Deno.readFile(target)).toEqual(key);
+      });
+
       it("keeps nothing when the key is not the one the service names", async () => {
         served.did = Identity.generateMldsa65().did();
         const target = `${directory}/identity.key`;
@@ -210,7 +225,7 @@ describe("pairing", () => {
         await Deno.writeTextFile(target, "notes");
 
         expect(await refusal(pair(target))).toMatch(
-          /exists and holds no key/,
+          /exists and holds no key cf can read \(.*no key-file PEM block/,
         );
         expect(sent).toEqual([]);
         expect(await Deno.readTextFile(target)).toBe("notes");
