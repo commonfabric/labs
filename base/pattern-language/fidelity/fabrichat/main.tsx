@@ -538,23 +538,22 @@ export const FabriChat = pattern(
                   post({ name, erase: false, text: s.draft, inThread: false })}
               />
               <div style="display:flex;gap:6px;align-items:center">
-                {/* The shared catalog keeps its occurrence IDs across room and editor changes. */}
-                <details style="flex-grow:1">
-                  <summary>＋ Attach a piece</summary>
-                  {s.cards.map(
-                    (card) => (
-                      <button
-                        type="button"
-                        style={actionStyle}
-                        disabled={editing ||
-                          card.room !== current}
-                        onClick={() => pick({ card })}
-                      >
-                        {card.title}
-                      </button>
-                    ),
-                  )}
-                </details>
+                {s.editing === undefined && (
+                  <details style="flex-grow:1">
+                    <summary>＋ Attach a piece</summary>
+                    {s.cards.filter((card) => card.room === current).map(
+                      (card) => (
+                        <button
+                          type="button"
+                          style={actionStyle}
+                          onClick={() => pick({ card })}
+                        >
+                          {card.title}
+                        </button>
+                      ),
+                    )}
+                  </details>
+                )}
                 {picked !== undefined && (
                   <button
                     type="button"

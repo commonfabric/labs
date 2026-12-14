@@ -5,6 +5,8 @@ mod context;
 mod demand;
 pub(super) use context::Edit;
 mod event;
+mod member;
+pub(super) use member::Members;
 mod read;
 mod ui;
 

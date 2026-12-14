@@ -25,7 +25,7 @@ use std::{
 };
 
 pub(in crate::directory) struct Ui {
-    inputs: Option<Vec<[u32; 3]>>,
+    pub(super) inputs: Option<Vec<[u32; 3]>>,
     pub(super) edits: std::cell::RefCell<Controls>,
 }
 

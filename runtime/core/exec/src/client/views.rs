@@ -14,6 +14,7 @@ pub struct Output {
     pub existence: Label,
     pub rows: Vec<Row>,
     pub support: crate::runtime::RowTable<Row>,
+    pub(super) members: crate::runtime::RowTable<Row>,
 }
 /// Zero is the subscription window. Positive ordinals identify distinct
 /// list windows in the verified template table, shared by both builds.
@@ -284,11 +285,19 @@ pub fn pack(
         })
         .collect::<Result<_, Refusal>>()?;
     let support = application_support(evaluator, display, id, &rows, labels)?;
-    Ok(Output {
+    let packed = Output {
         support,
         existence: portable(labels, &output.existence)?,
         rows,
-    })
+        members: Default::default(),
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let packed = {
+        let mut packed = packed;
+        member::project(evaluator, id, &output.rows, &mut packed, labels)?;
+        packed
+    };
+    Ok(packed)
 }
 
 // Packed fields index row and field references at every nesting level.
@@ -336,7 +345,7 @@ fn application_support(
         }
     }
     while let Some((key, depth)) = pending.pop_front() {
-        let row = match support_row(evaluator, display, &key, labels) {
+        let row = match support_row(evaluator, display, &key, labels, None) {
             Ok(row) => row,
             // An absent target and a denied target produce the same delivery.
             Err(Refusal::Refused) => continue,
@@ -350,16 +359,19 @@ fn application_support(
     Ok(support)
 }
 
-// Only shared rows can enter a child world. Withhold the whole row and
-// its outgoing references if either clearance excludes any part of it.
-fn support_row(
+// Applications follow shared rows. Member views select bound fields from the
+// provider's own partition. Both clearances must admit the whole selection.
+pub(super) fn support_row(
     evaluator: &Evaluator,
     display: &Clearance,
     key: &RowKey,
     labels: &mut LabelDictionary,
+    selected: Option<&PlanKeys<FieldUse>>,
 ) -> Result<Row, Refusal> {
     let plan = evaluator.plan();
-    if !evaluator.in_scope(key) || plan.relations[&key.relation].scope != Scope::PerSpace {
+    if !evaluator.in_scope(key)
+        || (selected.is_none() && plan.relations[&key.relation].scope != Scope::PerSpace)
+    {
         return Err(Refusal::Refused);
     }
     let clearances = [evaluator.session.clearance(), display];
@@ -386,6 +398,14 @@ fn support_row(
     }
     let mut fields = PlanTable::new();
     for (&field, value) in &target.fields {
+        if selected.is_some_and(|s| {
+            !s.contains(&FieldUse {
+                relation: key.relation,
+                field,
+            })
+        }) {
+            continue;
+        }
         let ty = &plan.relations[&key.relation].fields[&field].ty;
         let value = crate::cfc::project_field(
             evaluator.world,
@@ -468,32 +488,42 @@ pub(super) fn restore_support(
 ) -> Result<crate::runtime::RowTable<crate::Row>, Refusal> {
     let mut rows = crate::runtime::RowTable::default();
     for (key, row) in image.values().flat_map(|o| &o.support) {
-        let relation = plan.relations.get(&key.relation).ok_or(Refusal::Missing)?;
-        let existence = labels
-            .intern(row.label.clone())
-            .map_err(|_| Refusal::Refused)?;
-        let mut fields = PlanTable::new();
-        for (&id, field) in &row.fields {
-            let id = FieldId(id);
-            let ty = &relation.fields.get(&id).ok_or(Refusal::Missing)?.ty;
-            fields.insert(id, field.restore(plan, ty, labels)?);
-        }
-        for clearance in [sub.session.clearance(), &sub.display] {
-            if !labels
-                .can_access_id(clearance, &existence)
-                .map_err(|_| Refusal::Refused)?
-            {
-                return Err(Refusal::Refused);
-            }
-            for value in fields.values() {
-                if !crate::cfc::readable(value, clearance, labels).map_err(|_| Refusal::Refused)? {
-                    return Err(Refusal::Refused);
-                }
-            }
-        }
-        rows.insert(key.clone(), crate::Row { existence, fields });
+        rows.insert(key.clone(), restore_row(plan, key, row, sub, labels)?);
     }
     Ok(rows)
+}
+
+pub(super) fn restore_row(
+    plan: &ExecutablePlan,
+    key: &RowKey,
+    row: &Row,
+    sub: &Subscription,
+    labels: &mut LabelDictionary,
+) -> Result<crate::Row, Refusal> {
+    let relation = plan.relations.get(&key.relation).ok_or(Refusal::Missing)?;
+    let existence = labels
+        .intern(row.label.clone())
+        .map_err(|_| Refusal::Refused)?;
+    let mut fields = PlanTable::new();
+    for (&id, field) in &row.fields {
+        let id = FieldId(id);
+        let ty = &relation.fields.get(&id).ok_or(Refusal::Missing)?.ty;
+        fields.insert(id, field.restore(plan, ty, labels)?);
+    }
+    for clearance in [sub.session.clearance(), &sub.display] {
+        if !labels
+            .can_access_id(clearance, &existence)
+            .map_err(|_| Refusal::Refused)?
+        {
+            return Err(Refusal::Refused);
+        }
+        for value in fields.values() {
+            if !crate::cfc::readable(value, clearance, labels).map_err(|_| Refusal::Refused)? {
+                return Err(Refusal::Refused);
+            }
+        }
+    }
+    Ok(crate::Row { existence, fields })
 }
 
 pub fn restore(
@@ -618,32 +648,19 @@ pub fn diff(old: &Image, next: &Image) -> Changes {
         let after = next.get(&id).map_or(&[][..], |o| o.rows.as_slice());
         let previous = before.iter().map(|r| (r.id, r)).collect::<PlanMap<_, _>>();
         let remaining = after.iter().map(|r| r.id).collect::<PlanSet<_>>();
-        let mut edits = vec![];
-        let empty = crate::runtime::RowTable::default();
-        let prior = old.get(&id).map_or(&empty, |o| &o.support);
-        let current = next.get(&id).map_or(&empty, |o| &o.support);
-        for (key, row) in current {
-            if prior.get(key) != Some(row) {
-                edits.push(Edit::Update {
-                    support: Some(key.relation),
-                    id: key.id,
-                    label: Some(row.label.clone()),
-                    fields: row
-                        .fields
-                        .iter()
-                        .map(|(&f, v)| (f, Some(v.clone())))
-                        .collect(),
-                });
-            }
+        let before_output = old.get(&id);
+        let after_output = next.get(&id);
+        let members = diff_support(
+            before_output.map(|o| &o.members),
+            after_output.map(|o| &o.members),
+        );
+        if !members.is_empty() {
+            result.insert((id.0, id.1 | MEMBER), members);
         }
-        for key in prior.keys().filter(|k| !current.contains_key(k)) {
-            edits.push(Edit::Update {
-                support: Some(key.relation),
-                id: key.id,
-                label: None,
-                fields: Default::default(),
-            });
-        }
+        let mut edits = diff_support(
+            before_output.map(|o| &o.support),
+            after_output.map(|o| &o.support),
+        );
         let existence = next
             .get(&id)
             .map(|o| o.existence.clone())
@@ -701,9 +718,62 @@ pub fn diff(old: &Image, next: &Image) -> Changes {
     result
 }
 
+fn diff_support(
+    before: Option<&crate::runtime::RowTable<Row>>,
+    after: Option<&crate::runtime::RowTable<Row>>,
+) -> Vec<Edit> {
+    let empty = crate::runtime::RowTable::default();
+    let prior = before.unwrap_or(&empty);
+    let current = after.unwrap_or(&empty);
+    let mut edits = Vec::new();
+    for (key, row) in current {
+        if prior.get(key) != Some(row) {
+            edits.push(Edit::Update {
+                support: Some(key.relation),
+                id: key.id,
+                label: Some(row.label.clone()),
+                fields: row
+                    .fields
+                    .iter()
+                    .map(|(&f, v)| (f, Some(v.clone())))
+                    .collect(),
+            });
+        }
+    }
+    for key in prior.keys().filter(|k| !current.contains_key(k)) {
+        edits.push(Edit::Update {
+            support: Some(key.relation),
+            id: key.id,
+            label: None,
+            fields: Default::default(),
+        });
+    }
+    edits
+}
+
+// Window ordinals are bounded by the template table. The high bit selects
+// support owned by the provider rather than a relation in the parent plan.
+const MEMBER: u32 = 1 << 31;
+
 pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal> {
     for (&view, edits) in changes {
-        let output = image.entry(view).or_default();
+        let output = image.entry((view.0, view.1 & !MEMBER)).or_default();
+        let support_rows = if view.1 & MEMBER == 0 {
+            &mut output.support
+        } else {
+            if edits.iter().any(|edit| {
+                !matches!(
+                    edit,
+                    Edit::Update {
+                        support: Some(_),
+                        ..
+                    }
+                )
+            }) {
+                return Err(Refusal::InvalidInput);
+            }
+            &mut output.members
+        };
         let rows = &mut output.rows;
         let mut order = crate::map_vec(&*rows, |r| r.id);
         // Track positions independently of the payloads so taking a row
@@ -753,7 +823,7 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
                         for (&key, value) in fields {
                             values.insert(key, value.clone().ok_or(Refusal::InvalidInput)?);
                         }
-                        output.support.insert(
+                        support_rows.insert(
                             key,
                             Row {
                                 id: *id,
@@ -761,7 +831,7 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
                                 fields: values,
                             },
                         );
-                    } else if !fields.is_empty() || output.support.remove(&key).is_none() {
+                    } else if !fields.is_empty() || support_rows.remove(&key).is_none() {
                         return Err(Refusal::InvalidInput);
                     }
                 }

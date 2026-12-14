@@ -102,8 +102,11 @@ async function check(
     await gesture(() => button("● Amara").click());
     await alice.getByRole("heading", { name: "Amara" }).waitFor();
     expect(await alice.locator("article").count()).toBe(0);
+    expect(await alice.locator("footer details button").count()).toBe(0);
+    expect(await alice.locator("nav strong[title]").count()).toBe(3);
     await gesture(() => button("# Design studio").click());
     await alice.locator("article").nth(29).waitFor();
+    expect(await alice.locator("footer details button").count()).toBe(5);
     const secret = "Unsent " + crypto.randomUUID();
     await gesture(() => draft.fill(secret));
     expect(await draft.inputValue()).toBe(secret);
@@ -168,31 +171,38 @@ async function check(
   if (scenario === "obliterate" || scenario === "lifecycle") {
     await second(() => bob.locator("footer textarea").fill("For moderation"));
     await second(() => other("Send").click());
+    const authored = bob.locator("article").last();
     await last.getByText("For moderation").waitFor();
+    await authored.getByText("For moderation").waitFor();
     expect(await last.innerText()).toContain("Mira");
-    expect(await bob.locator("article").last().innerText()).toContain("You");
+    expect(await authored.innerText()).toContain("You");
     if (scenario === "lifecycle") {
       await second(() => other("Edit").click());
+      await bob.locator("footer details").waitFor({ state: "detached" });
+      expect(await bob.locator("nav strong[title]").count()).toBe(3);
       await second(() =>
         bob.locator("footer textarea").fill("Author revision")
       );
       await second(() => other("Save").click());
       await last.getByText("Author revision").waitFor();
+      await bob.locator("footer summary").waitFor();
+      expect(await bob.locator("footer details button").count()).toBe(5);
       await second(() => other("Delete").click());
       await second(() => other("Confirm removal").click());
       await last.getByText("Message deleted").waitFor();
+      await authored.getByText("Message deleted").waitFor();
       expect(await last.innerText()).toContain("Mira");
-      expect(await bob.locator("article").last().innerText()).toContain("You");
+      expect(await authored.innerText()).toContain("You");
     }
     await gesture(() => button("Obliterate").last().click());
     await gesture(() => button("Confirm removal").click());
     await bob.getByText("Message deleted").waitFor();
     await last.getByText("Mira").waitFor({ state: "detached" });
-    await bob.locator("article").last().getByText("You").waitFor({
+    await authored.getByText("You").waitFor({
       state: "detached",
     });
     expect(await last.innerText()).not.toContain("Mira");
-    expect(await bob.locator("article").last().innerText()).not.toContain(
+    expect(await authored.innerText()).not.toContain(
       "You",
     );
     expect(await other("Edit").count()).toBe(0);
@@ -410,14 +420,14 @@ export async function buildConversation(dir: string, bind = false) {
 async function run() {
   const dir = await Deno.makeTempDir({ dir: work });
   try {
-    const { config, pairs, providers, rootHash } = await buildConversation(
+    const { config, pairs, providers } = await buildConversation(
       dir,
       true,
     );
-    // The native bootstrap enumerates installed roots in plan hash order.
-    // Imported children share the chat lineage and have no instance index.
-    const roots = [rootHash, ...providers.map(({ plan }) => plan.hash)].sort();
-
+    // The directory advertises only the designated chat root.
+    const server = JSON.parse(await Deno.readTextFile(config));
+    server.listen = "127.0.0.1:0";
+    await Deno.writeTextFile(config, JSON.stringify(server));
     await withShell(
       ["runtime/row-client/demo/serve.ts", config],
       (address) =>
@@ -449,7 +459,6 @@ async function run() {
           function monitor(
             page: Sessions["pages"][number],
             i: number,
-            chat: boolean,
           ) {
             page.setDefaultTimeout(10000);
             page.on("pageerror", failed.reject);
@@ -457,7 +466,7 @@ async function run() {
               if (m.type() === "error") failed.reject(new Error(m.text()));
             });
             page.on("websocket", (socket) => {
-              if (chat) connections[i] = socket;
+              connections[i] = socket;
               socket.on("socketerror", failed.reject);
               socket.on("close", closed);
               socket.on("framereceived", ({ payload }) => {
@@ -465,10 +474,10 @@ async function run() {
                   return failed.reject(new Error("Expected binary delivery"));
                 }
                 const bytes = new Uint8Array(payload);
-                if (chat) frames[i].push(bytes);
+                frames[i].push(bytes);
                 const msg = decodeServerMessage(bytes);
                 if (msg.kind === "frame") {
-                  if (chat && msg.identifiers.length) {
+                  if (msg.identifiers.length) {
                     checkBindings(msg.identifiers);
                     refreshes[i]++;
                   }
@@ -482,12 +491,15 @@ async function run() {
             });
           }
 
-          const start = async (page: Sessions["pages"][number], i: number) => {
-            monitor(page, i, true);
-            const response = await page.goto(
-              `http://${address}/?viewer=${i}&instance=${
-                roots.indexOf(rootHash)
-              }`,
+          const start = async (
+            page: Sessions["pages"][number],
+            i: number,
+            reload = false,
+          ) => {
+            if (reload) connections[i].off("close", closed);
+            else monitor(page, i);
+            const response = reload ? await page.reload() : await page.goto(
+              `http://${address}/?viewer=${i}`,
             );
             if (response?.status() !== 200) {
               throw new Error(await page.locator("body").innerText());
@@ -505,28 +517,15 @@ async function run() {
             return page.getByLabel("Development identity").inputValue();
           };
 
-          /** Observes the actual provider roots independently of the chat receipt. */
+          /** Observe the provider-owned holes independently of the chat receipt. */
           async function pin() {
-            for (const { ordinal, plan } of providers) {
+            for (const { ordinal } of providers) {
               const title = String(rows[ordinal].fields.title);
-              const tabs = await Promise.all(pages.map(async (chat, i) => {
-                const page = await chat.context().newPage();
-                monitor(page, i, false);
-                const connected = page.waitForEvent("websocket");
-                const url = new URL(chat.url());
-                url.searchParams.set(
-                  "instance",
-                  String(roots.indexOf(plan.hash)),
-                );
-                const response = await page.goto(url.href);
-                expect(response?.status()).toBe(200);
-                await page.locator('body[data-ready="true"]').waitFor();
-                const badge = page.locator("main strong");
-                expect(await badge.getAttribute("title")).toBe(title);
-                const label = await badge.innerText();
-                expect(label).not.toContain("Pinned");
-                return { page, socket: await connected, label };
-              }));
+              const kind = rows[ordinal].id;
+              const name = kind === "link"
+                ? "Link"
+                : kind && implementations.get(kind);
+              if (!name) throw new Error("Unknown provider " + kind);
               const toggle = (i: number) =>
                 commitGesture(connections[i], () =>
                   pages[i].getByRole("button", {
@@ -544,40 +543,45 @@ async function run() {
                     .first().waitFor();
                 }
               };
+              const embedded = async (pinned: boolean) => {
+                for (const page of pages) {
+                  const label = name + (pinned ? " · Pinned" : "");
+                  for (const location of ["nav", "section"]) {
+                    const badge = page.locator(
+                      `${location} strong[title="${title}"]`,
+                    );
+                    await page.getByText(label, { exact: true }).and(badge)
+                      .waitFor();
+                    expect(await badge.innerText()).toBe(label);
+                  }
+                }
+              };
+              const reloadChats = async () => {
+                const identities = await Promise.all(
+                  pages.map((page, i) => start(page, i, true)),
+                );
+                expect(identities).toEqual(viewers);
+              };
+              await embedded(false);
               await toggle(0);
               await changes(1);
-              for (const { page, label } of tabs) {
-                await page.locator("main").getByText(
-                  label + " · Pinned",
-                  { exact: true },
-                ).waitFor();
-              }
-              const peer = tabs[1];
-              peer.socket.off("close", closed);
-              expect((await peer.page.reload())?.status()).toBe(200);
-              await peer.page.locator('body[data-ready="true"]').waitFor();
-              expect(await peer.page.locator("main strong").innerText()).toBe(
-                peer.label + " · Pinned",
-              );
-              console.log(
-                "Embedded badge after provider reload",
-                await pages[1].locator("nav strong").filter({
-                  hasText: peer.label,
-                }).innerText(),
-              );
+              await embedded(true);
+              await reloadChats();
+              await embedded(true);
               await toggle(1);
               await changes(2);
-              for (const { page, label } of tabs) {
-                await page.locator("main").getByText(label, {
-                  exact: true,
-                }).waitFor();
-              }
-              console.log(title, "pinned live, reloaded and unpinned by peer");
+              await embedded(false);
+              await reloadChats();
+              await embedded(false);
+              console.log(
+                title,
+                "both embedded badges pinned and unpinned live and after reload",
+              );
             }
           }
 
           const viewers = await Promise.race([
-            Promise.all(pages.map(start)),
+            Promise.all(pages.map((page, i) => start(page, i))),
             failed.promise,
           ]);
           expect(new Set(viewers).size).toBe(2);

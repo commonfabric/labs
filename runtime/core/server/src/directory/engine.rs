@@ -31,6 +31,7 @@ pub(super) struct Engine {
     queue: Arc<Queue>,
     clients: BTreeMap<SpaceId, Client>,
     core: ExecSpaceCore,
+    members: Option<super::application::Members>,
     paused: Option<Paused>,
 }
 
@@ -134,6 +135,7 @@ impl Live {
                 limits: peer.limits.clone(),
             };
             let queue = config.queue(true)?;
+            let members = super::application::Members::new(&store, &assets, &seed)?;
             let mut core = ExecSpaceCore::new(assets, principals, seed);
             for (target, ceiling) in &policy.outcome_policies {
                 core.set_outcome_policy(
@@ -154,6 +156,7 @@ impl Live {
                 id,
                 queue,
                 core,
+                members,
                 paused: Some(paused),
                 clients: BTreeMap::new(),
             });
@@ -248,7 +251,17 @@ impl Live {
         let mut running = engine.paused.take().unwrap().resume(store);
         loop {
             while let Some(step) = queue.take_step() {
-                running.step(queue, &mut engine.core, &mut Worlds::default(), step)?;
+                let source = engine
+                    .members
+                    .as_ref()
+                    .map(|m| m.source(running.store()))
+                    .transpose()?;
+                let run = || running.step(queue, &mut engine.core, &mut Worlds::default(), step);
+                if let Some(source) = source {
+                    commonfabric_core_exec::client::member::with_source(source, run)?;
+                } else {
+                    run()?;
+                }
             }
             let mut resync = false;
             for client in engine.clients.values_mut() {
