@@ -322,7 +322,6 @@ function collectAgain(tile: Tile, collect = () => collectFromPublished(tile)): v
     collectAgainWhenIdle.set(tile.label, collect);
     return;
   }
-  if (!lastRun.has(tile.label)) return;
   collect().catch((error) =>
     console.error(`tile "${tile.label}" could not be collected again:`, error)
   );
@@ -342,12 +341,16 @@ function collectAgainIfIdle(tiles: readonly Tile[]): void {
 
 // Collects a tile that reads no run sources with `base` and publishes its view.
 async function refreshTile(tile: Tile, base: Ctx): Promise<void> {
+  // A tile the board holds no collection of is left for the next tick.
+  const again = async () => {
+    if (lastRun.has(tile.label)) await refreshTile(tile, base);
+  };
   beginTileUpdate(tile, Date.now());
   let view: TileView;
   try {
     view = await collectView(
       tile,
-      { ...base, collectAgain: () => collectAgain(tile, () => refreshTile(tile, base)) },
+      { ...base, collectAgain: () => collectAgain(tile, again) },
       (intermediate) => publishIntermediateView(tile, intermediate),
     );
   } finally {
