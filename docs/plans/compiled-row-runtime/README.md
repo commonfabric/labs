@@ -151,11 +151,11 @@ These come from
 10. **Each restart is a test.** Anything that holds in a running process is
     also checked after closing and reopening the database.
 
-## Proposals awaiting a ruling
+## Accepted proposals
 
-- [How an instance is launched](launch-path.md) proposes the form in which
-  a person starts a server and serves the shell from this repository: one
+- [How an instance is launched](launch-path.md) gives the form in which a
+  person starts a server and serves the shell from this repository: one
   `cf-row` binary that is also the server host, browser files that Deno
   bundles at build time and a release build embeds, one command for a
   developer, what a first run sets up, and how the agent harness is pointed
-  at a server.
+  at a server. It is built before the cutover decision.

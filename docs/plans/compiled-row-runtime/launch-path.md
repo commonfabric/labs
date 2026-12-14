@@ -1,9 +1,10 @@
 # Proposal: how an instance of the compiled row runtime is launched
 
-Status: proposed, awaiting the owner's ruling. This document changes no
-requirement and no work package.
+Status: accepted by the owner on 2026-12-13, to be built before the cutover
+decision. This document changes no requirement and no work package.
 ["Changes this asks of the specification and the plan"](#changes-this-asks-of-the-specification-and-the-plan)
-lists what a ruling would change.
+lists the changes, and each is made in the pull request that builds what it
+describes.
 
 This proposal says in what form a person starts an instance of
 [the compiled row runtime](../../specs/compiled-row-runtime/README.md) from
@@ -125,8 +126,8 @@ Whether Deno can be left out entirely depends on the step:
   for it.
 - **To run the agent harness and the mount: no**, while D35 stands as
   proposed. Both keep the TypeScript row client, so both are Deno programs
-  when they run. ["The agent harness"](#the-agent-harness) says what that
-  means for the owner's direction.
+  when they run. ["The agent harness"](#the-agent-harness) holds the
+  owner's ruling on it.
 
 ## One command for a developer
 
@@ -289,10 +290,9 @@ runs, and the mount is in the same position.
 | The harness is compiled to one file with `deno compile` for a deployment | Deno is still what runs it. A machine that runs agents needs no Deno installed. Not tried. |
 | The harness is rewritten in Rust on the client library | The harness holds the model providers, the sandbox, the console, and its own enforcement of labels. It is a rewrite of a product, and D35 would change. |
 
-**Pick: it stays a Deno program**, and the direction is read as covering the
-server, the command line, and what a browser loads. The owner may rule
-otherwise. A ruling that the harness is no longer a Deno program is a work
-package of its own after the cutover and changes D35.
+**Ruled by the owner on 2026-12-13: the harness stays a Deno program.** The
+direction covers the server, the command line, and what a browser loads. The
+mount has no ruling and stays a Deno program as D35 proposes.
 
 ### The file of operations
 
@@ -427,8 +427,8 @@ None is made by this document.
   of an isolated compile is that binary. Give D35 and D36 rows in
   [the decision register](../../specs/compiled-row-runtime/decisions.md),
   which has none for either.
-- **D35, on Deno.** State that the agent harness and the mount are Deno
-  programs when they run, or rule that they are not.
+- **D35, on Deno.** State that the agent harness is a Deno program when it
+  runs, as the owner ruled, and that the mount is one as proposed.
 - **A new decision.** Deno is used to bundle the browser's files when they
   are built. No server, no command of `cf-row`, and nothing a browser loads
   needs Deno to run.
