@@ -8,6 +8,7 @@ import { debugStr } from "@commonfabric/data-model";
 import {
   createTestSpace,
   env,
+  installRowPattern,
   Page,
   waitForCondition,
 } from "@commonfabric/integration";
@@ -83,6 +84,17 @@ describe("fabrichat integration test", () => {
         [thirdIdentity.did()]: "WRITE",
       },
     });
+    if (env.ROW_ENGINE) {
+      pieceId = await installRowPattern(
+        firstIdentity,
+        spaceDid,
+        "system/fabrichat/main.tsx",
+      );
+      storedBodies = () => {
+        throw new Error("The diagnostic message sink requires a result cell");
+      };
+      return;
+    }
     cc = await initializePiecesController({
       space: spaceDid,
       apiUrl: new URL(API_URL),

@@ -25,6 +25,7 @@
 import {
   createTestSpace,
   env,
+  installRowPattern,
   type Page,
   waitFor,
 } from "@commonfabric/integration";
@@ -205,6 +206,14 @@ describe("lunch poll: two users vote on a shared option", () => {
     spaceDid = await createTestSpace(hostIdentity, {
       grants: { [guestIdentity.did()]: "WRITE" },
     });
+    if (env.ROW_ENGINE) {
+      pieceId = await installRowPattern(
+        hostIdentity,
+        spaceDid,
+        "apps/lunch-poll/main.tsx",
+      );
+      return;
+    }
     cc = await initializePiecesController({
       space: spaceDid,
       apiUrl: new URL(API_URL),
