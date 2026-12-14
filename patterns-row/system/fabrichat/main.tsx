@@ -93,7 +93,8 @@ const accept = handler<
   },
 );
 
-const earlier = handler<{ count: number }, Pick<Chat, "count">>(
+/** Expands the current session’s timeline up to one hundred messages. */
+export const earlier = handler<{ count: number }, Pick<Chat, "count">>(
   ({ count }, s) => {
     s.count = count === 30 ? 60 : count === 60 ? 90 : 100;
   },
@@ -138,7 +139,8 @@ const cancel = handler<void, Pick<Chat, "quote" | "editing" | "pending">>(
     s.pending = undefined;
   },
 );
-const detach = handler<void, Pick<Chat, "picked">>((_, s) => {
+/** Removes a pending attachment from the composer. */
+export const detach = handler<void, Pick<Chat, "picked">>((_, s) => {
   s.picked = undefined;
 });
 const focus = handler<
@@ -217,7 +219,8 @@ const togglePiece = handler<
   card.pinChanges = card.pinChanges + 1;
 });
 
-const choose = handler<
+/** Picks a card from the current room. */
+export const choose = handler<
   { card: Card },
   Pick<Chat, "current" | "cards" | "picked">
 >(({ card }, s) => {
@@ -255,15 +258,20 @@ const react = handler<
   },
 );
 
-const input = handler<Change, Pick<Chat, "draft">>(({ detail }, s) => {
+/** Replaces the main draft for this session. */
+export const input = handler<Change, Pick<Chat, "draft">>(({ detail }, s) => {
   s.draft = detail.value;
 });
 
-const keepReply = handler<Change, Pick<Chat, "replyDraft">>(({ detail }, s) => {
-  s.replyDraft = detail.value;
-});
+/** Replaces the reply draft for this session. */
+export const keepReply = handler<Change, Pick<Chat, "replyDraft">>(
+  ({ detail }, s) => {
+    s.replyDraft = detail.value;
+  },
+);
 
-const clear = handler<void, Pick<Chat, "draft">>((_, s) => {
+/** Discards only the main draft. */
+export const clear = handler<void, Pick<Chat, "draft">>((_, s) => {
   s.draft = "";
 });
 
