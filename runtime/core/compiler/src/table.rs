@@ -869,7 +869,7 @@ pub fn language() -> Table {
         (
             "cf-link-preview",
             "CFLinkPreview",
-            vec![("url", "?string | CellLike<string>")],
+            vec![("url", "?CellLike<string> | string")],
         ),
         (
             "cf-message-input",

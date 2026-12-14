@@ -125,6 +125,13 @@ function declarations(ts: typeof TS) {
       "cf-tab-list",
       "cf-tab",
       "cf-tab-panel",
+      "cf-cfc-authorship",
+      "cf-cfc-label",
+      "cf-custody-answer",
+      "cf-empty-state",
+      "cf-image-input",
+      "cf-link-preview",
+      "cf-message-input",
     ]
   ) {
     const entry = parse(`runtime/ui/src/v2/components/${tag}/index.ts`);
@@ -239,7 +246,71 @@ describe("T-LANG-20", () => {
       },
       "cf-card": {
         "element": "CFCard",
-        "attributes": { "clickable": "?boolean" },
+        "attributes": {
+          "clickable": "?boolean",
+          "data-authorship-card": "?string",
+        },
+      },
+      "cf-cfc-authorship": {
+        "element": "CFCFCAuthorship",
+        "attributes": {
+          "$author": "?CfcBinding",
+          "$value": "CfcBinding",
+          "data-authorship-surface": "?string",
+          "data-badge-placement": '?"start" | "end"',
+          "allowLiteralText": "?boolean",
+          "author": "?CfcBinding",
+          "authorName": "?string",
+          "avatar": "?string",
+          "badgePlacement": '?"start" | "end"',
+          "requiredTextIntegrity": "?AuthorshipClaim",
+          "verifyTextIntegrity": "?boolean",
+        },
+      },
+      "cf-cfc-label": {
+        "element": "CFCFCLabel",
+        "attributes": {
+          "$value": "CfcBinding",
+          "data-cfc-label-surface": "?string",
+          "atom": "?string",
+          "kind": "?string",
+          "text": "?string",
+          "variant": '?"full" | "badge"',
+        },
+      },
+      "cf-cfc-render-boundary": {
+        "element": "CFCFCRenderBoundary",
+        "attributes": {
+          "$value": "?CfcBinding",
+          "maxConfidentiality": "PublicCeiling",
+        },
+      },
+      "cf-custody-answer": {
+        "element": "CFCustodyAnswer",
+        "attributes": {
+          "$output": "CfcBinding",
+          "$policy": "CfcBinding",
+          "$terms": "CfcBinding",
+        },
+      },
+      "cf-image-input": {
+        "element": "CFImageInput",
+        "attributes": {
+          "oncf-change": "?EventHandler<any>",
+          "oncf-click": "?EventHandler<any>",
+          "buttonText": "?string",
+          "disabled": "?boolean",
+          "includeData": "?boolean",
+          "maxImages": "?number",
+          "maxSizeBytes": "?number",
+          "multiple": "?boolean",
+          "previewSize": '?"sm" | "md" | "lg"',
+          "removable": "?boolean",
+          "showPreview": "?boolean",
+          "size": '?"default" | "sm" | "lg" | "icon"',
+          "variant":
+            '?"default" | "primary" | "secondary" | "outline" | "ghost" | "link" | "destructive"',
+        },
       },
       "cf-code-editor": {
         "element": "CFCodeEditor",
@@ -287,15 +358,21 @@ describe("T-LANG-20", () => {
     };
     expect(
       Object.fromEntries(
-        Object.keys(rowComponents).map((
-          tag,
-        ) => [tag, expected.components[tag].element]),
+        Object.keys(rowComponents)
+          .filter((tag) => tag !== "cf-cfc-render-boundary")
+          .map((
+            tag,
+          ) => [tag, expected.components[tag].element]),
       ),
     ).toEqual({
       "cf-avatar": "CFAvatar",
       "cf-badge": "CFBadge",
       "cf-card": "CFCard",
+      "cf-cfc-authorship": "CFCFCAuthorship",
+      "cf-cfc-label": "CFCFCLabel",
       "cf-code-editor": "CFCodeEditor",
+      "cf-custody-answer": "CFCustodyAnswer",
+      "cf-image-input": "CFImageInput",
       "cf-profile-badge": "CFProfileBadge",
       "cf-screen": "CFScreen",
       "cf-submit-input": "CFSubmitInput",
