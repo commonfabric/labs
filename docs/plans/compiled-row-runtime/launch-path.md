@@ -38,8 +38,9 @@ that document.
   `cf-row home setup` creates a person's home space as that person, on a
   session.
 - **The agent harness takes no selector for this engine.** The address it is
-  given selects the row client, and two settings carry what a row session
-  needs that today's settings do not: the agent's delegation and its key.
+  given selects the row client. Two new settings carry what a row session
+  needs that today's settings do not: the agent's delegation and the
+  deployment's identifier.
 - **Nothing collides before the cutover.** The names in use until then are
   `cf-row`, `CF_ROW_*`, `~/.cf-row/`, port 8090, and the `/row/` routes.
 
@@ -233,15 +234,17 @@ tool: the tool selects it only when it connects to a server of this engine.
 At the cutover the other branch is deleted and no setting is left over.
 
 So selecting the engine needs no new flag and no new environment variable.
-A run does need two things that today's settings do not carry, and each is one
-setting with a default from the environment:
+A run does need two things that today's settings do not carry, the agent's
+delegation and the deployment's identifier. Each is one new setting with a
+default from the environment, and the existing setting for the key takes a
+key in this engine's form:
 
 | Setting | Default from | What it carries |
 | --- | --- | --- |
 | `--fabric-space ADDRESS` (exists) | `CF_HARNESS_FABRIC_SPACE` | The target: a space's address ending in an instance, a bound name, `~root`, or `~space`. `--fabric-api-url` is refused beside it, because the address holds the authority. |
 | `--fabric-identity FILE` (exists) | `CF_HARNESS_FABRIC_IDENTITY` | The agent's own key, in the form `cf-row keygen` writes. A key file of the runtime being replaced is refused with a message. |
 | `--fabric-delegation FILE` (new, repeatable) | `CF_HARNESS_FABRIC_DELEGATION` | The `acts-for` chain from the person to the agent, in issuer order, each file as `cf-row delegation issue --out` writes it. It is the same input as `cf-row --delegation`. |
-| `--fabric-deployment DID` (new) | `CF_HARNESS_FABRIC_DEPLOYMENT` | The deployment's identifier, which the session checks, as `cf-row --deployment` does. |
+| `--fabric-deployment DID` (new, required) | `CF_HARNESS_FABRIC_DEPLOYMENT` | The deployment's identifier. The session refuses a server whose description states another. `cf-row --deployment` carries the same value and is optional there. It is required here because no person is present to see which server a run reached. |
 | `--max-confidentiality JSON` (exists) | none | The run's read ceiling. The row session states it as its bound on reads when it opens ([IDENT-17](../../specs/compiled-row-runtime/22-identity-and-delegation.md)). |
 
 The directory that holds proposals for a person's review
@@ -256,7 +259,7 @@ absent from it.
 
 `bin/cf-row dev --agent` also makes an agent key and an `acts-for` link from
 the developer's key, scoped to the spaces of the development deployment and
-expiring in a day, and prints the three environment variables. By hand it is:
+expiring in a day, and prints the four environment variables. By hand it is:
 
 ```bash
 cf-row keygen ~/.cf-row/agent.key
@@ -267,7 +270,7 @@ cf-row delegation issue HOME AGENT_DID --acts-for --expires MS --out ~/.cf-row/a
 ```
 
 ```bash
-CF_HARNESS_FABRIC_SPACE=ADDRESS CF_HARNESS_FABRIC_IDENTITY=~/.cf-row/agent.key CF_HARNESS_FABRIC_DELEGATION=~/.cf-row/agent.link deno task run -- --model-provider NAME --prompt TEXT
+CF_HARNESS_FABRIC_SPACE=ADDRESS CF_HARNESS_FABRIC_DEPLOYMENT=DID CF_HARNESS_FABRIC_IDENTITY=~/.cf-row/agent.key CF_HARNESS_FABRIC_DELEGATION=~/.cf-row/agent.link deno task run -- --model-provider NAME --prompt TEXT
 ```
 
 The first two commands exist and are in the record. The settings in the

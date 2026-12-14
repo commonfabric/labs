@@ -9,8 +9,11 @@ reason: "Record of 2026-12-13 of what the compiled row runtime implementation (b
 
 Subject: branch `compiled-row/v2` at commit `6c1768275b`, the head of pull
 request #10529 when it was fetched on 2026-12-13, checked out detached in a
-worktree. Nothing in the repository was changed. Every server ran on port
-8190 or 8191 and was stopped by its process identifier.
+worktree. Nothing in the repository was changed. Every server started by
+hand listened on port 8190 or 8191. The demo server and the tests each
+started a private server of their own on a port they chose. Every process
+that was started was stopped by its process identifier or ended with the
+program that started it.
 
 Machine: macOS, cargo 1.93.0, Deno 2.9.8. `wasm-opt`, `wasm-pack`, and
 `wasm-bindgen` were not installed.
@@ -272,7 +275,7 @@ Read from the tree:
   `CF_HARNESS_FABRIC_SPACE`. `--max-confidentiality` is the run's read
   ceiling.
 - The package's `deno-test` task names the directories `test` and
-  `audit/test`. The adapter's five test files are under `src/row-adapter/`.
+  `audit/test`. The adapter's four test files are under `src/row-adapter/`.
   No workflow file names them.
 - `runtime/cli/lib/row/operations.ts` imports the adapter's `handles.ts`.
 
@@ -299,10 +302,11 @@ cd runtime/cf-harness && deno task run --backend row $S/run4/run.json
   agreed.
 - The run took under one second.
 
-`deno test -A --no-check runtime/cf-harness/src/row-adapter/`: 2 files
-passed and 2 failed, with 13 steps passed and 8 failed. Each failing step
-starts a server with a configuration that holds a `principals` field, and
-the server exits with "unknown field `principals`".
+`deno test -A --no-check runtime/cf-harness/src/row-adapter/` ran all four
+files. `delegation.test.ts` and `tools.test.ts` passed. `adapter.test.ts`
+failed in 1 step and `live-delegation.test.ts` in 7, and 13 steps passed in
+all. Each failing step starts a server with a configuration that holds a
+`principals` field, and the server exits with "unknown field `principals`".
 
 ## Timing that bears on a wrapper
 
