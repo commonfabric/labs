@@ -5,7 +5,7 @@
  * whose it is.
  */
 
-import type { FabricValue } from "@commonfabric/data-model";
+import { debugStr, type FabricValue } from "@commonfabric/data-model";
 import { type DID, Identity } from "@commonfabric/identity";
 import type { ACL } from "@commonfabric/memory/acl";
 import type { Server } from "@commonfabric/memory/v2/server";
@@ -68,8 +68,12 @@ export interface HarnessCounterpart {
  * Adds a person labeled `label` to `harness` for long enough to write a
  * profile of their own, and returns them. The harness's space admits them only
  * meanwhile, by a grant `host`, an OWNER of it, makes and takes back, so its
- * access list is then what it was. `cfc` is the settings their session runs
- * under, which a harness whose sessions name theirs needs.
+ * access list is then what it was, whether or not the profile was written.
+ * `cfc` is the settings their session runs under, which a harness whose
+ * sessions name theirs needs.
+ *
+ * @throws The error of the one step that fails, or an `AggregateError` holding
+ *   each failure, the earliest first, when undoing a step fails as well.
  */
 export async function addCounterpart(
   harness: MultiRuntimeHarness,
@@ -83,15 +87,36 @@ export async function addCounterpart(
   );
   const did = identity.did();
   await host.grantOwner(harness.spaceDid, did);
-  const session = await harness.addSession({
-    label,
-    identity,
-    ...(cfc === undefined ? {} : { cfc }),
-  });
-  const profile = await session.createOwnProfile(label, PROFILE_SPACE_GRANTS);
-  await harness.settle();
-  await harness.closeSession(label);
-  await host.removeFromAccessList(harness.spaceDid, did);
+  // What undoes each step taken, the latest first.
+  const undo = [() => host.removeFromAccessList(harness.spaceDid, did)];
+  const failures: unknown[] = [];
+  let profile: FabricValue;
+  try {
+    const session = await harness.addSession({
+      label,
+      identity,
+      ...(cfc === undefined ? {} : { cfc }),
+    });
+    undo.unshift(() => harness.closeSession(label));
+    profile = await session.createOwnProfile(label, PROFILE_SPACE_GRANTS);
+    await harness.settle();
+  } catch (error) {
+    failures.push(error);
+  }
+  for (const step of undo) {
+    try {
+      await step();
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) {
+    throw new AggregateError(
+      failures,
+      debugStr`Adding ${label}, and then undoing it, failed`,
+    );
+  }
   await harness.settle();
   return { did, profile };
 }
