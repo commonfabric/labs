@@ -149,16 +149,17 @@ the smallest a tile is shown: zoomed in, the board scrolls rather than show its
 tiles any smaller than that; zoomed out, it fits whole in a smaller window. A
 board that fits whole fills its window at any zoom.
 
-Every arrangement but the single column keeps related tiles beside each
-other, in a line across or down, in the same order: the tiles of each
-repository, each kind of tile across the repositories (trust, duration, flakes,
-selection, coverage), the two benchmark tiles, the two production tiles, the
-three spend tiles, and the three counts of people. A line can run across in one
-arrangement and down in another; six across is four across turned on its side.
-A single column cannot keep each kind of tile across the repositories together
-and each repository's tiles together too. It keeps the kinds: the ci tile, then
-trust, duration, flakes, selection and coverage across the repositories, then
-the benchmarks, production, spend, the counts of people, and the onboarding tile.
+Every arrangement but the single column keeps related tiles beside each other,
+in a line across or down, in the same order: the tiles of each repository, each
+kind of tile across the repositories (trust, duration, flakes, selection,
+coverage), the two benchmark tiles, the two production tiles, the three spend
+tiles, and the people, which are the onboarding tile and the three counts of
+people. A line can run across in one arrangement and down in another; six across
+is four across turned on its side, and eight across is three across turned on
+its side. A single column cannot keep each kind of tile across the repositories
+together and each repository's tiles together too. It keeps the kinds: the ci
+tile, then trust, duration, flakes, selection and coverage across the
+repositories, then the benchmarks, production, spend, and the people.
 
 Every arrangement fills every cell. The placeholder fills a cell that the other
 tiles leave over, as they do in five across, and the other arrangements hide it.

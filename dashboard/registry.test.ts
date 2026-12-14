@@ -24,16 +24,16 @@ describe("registry", () => {
       "all benchmarks",
       "labs flakes",
       "cfs flakes",
-      "onboarding",
       "github spend",
+      "production",
       "labs selection",
       "cfs selection",
-      "production",
       "cloud spend",
+      "prod errors",
       "labs coverage debt",
       "cfs coverage debt",
-      "prod errors",
       "model spend",
+      "onboarding",
       "dau",
       "github users",
       "discord online",
@@ -84,7 +84,7 @@ describe("registry", () => {
       ["key benchmarks", "all benchmarks"],
       ["github spend", "cloud spend", "model spend"],
       ["production", "prod errors"],
-      ["dau", "github users", "discord online"],
+      ["onboarding", "dau", "github users", "discord online"],
     ];
     const brokenLines = (arrangement: string[][]) => {
       const at = (label: string) => {

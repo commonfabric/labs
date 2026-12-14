@@ -190,29 +190,6 @@ const TILE_LAYOUT_FIXTURE_INPUTS: readonly TileLayoutFixture[] = [
     },
   },
   {
-    label: "onboarding",
-    view: {
-      status: "bad",
-      value: "10 need staff",
-      valueLabel: "10 need staff",
-      sub: "for 12d · 4 problems",
-      extra: stepChart({
-        steps: Object.fromEntries(
-          ["tailnet", "github", "discord", "apple", "email", "host", "index"]
-            .map((id) => [
-              id,
-              { failed: 1, waiting: 20, invited: 1, working: 1, done: 20 },
-            ]),
-        ),
-        failing: ["github", "discord", "apple"],
-        notSetUp: [],
-        live: { github: "down" },
-      }),
-      hint: "testers ↗",
-      href: "https://example.com/onboarding",
-    },
-  },
-  {
     label: "github spend",
     subSelector: ".sub",
     view: {
@@ -224,6 +201,32 @@ const TILE_LAYOUT_FIXTURE_INPUTS: readonly TileLayoutFixture[] = [
       duration: 30 * DAY,
       hint: "billing ↗",
       href: "https://example.com/billing",
+    },
+  },
+  {
+    label: "production",
+    view: {
+      status: "bad",
+      value: "commonfabric.com down",
+      valueLabel: "commonfabric.com down",
+      extra: detailList(
+        [
+          "commonfabric.com",
+          "estuary",
+          "rapids",
+          "bastion",
+          "prod shell",
+          "stage shell",
+          "LLM",
+          "sandbox",
+        ].map((name) => ({
+          status: "bad" as Status,
+          name,
+          detail: "connection refused",
+          href: `https://example.com/${name}`,
+        })),
+        { subject: "Production target details", focusKey: "targets" },
+      ),
     },
   },
   {
@@ -255,32 +258,6 @@ const TILE_LAYOUT_FIXTURE_INPUTS: readonly TileLayoutFixture[] = [
     },
   },
   {
-    label: "production",
-    view: {
-      status: "bad",
-      value: "commonfabric.com down",
-      valueLabel: "commonfabric.com down",
-      extra: detailList(
-        [
-          "commonfabric.com",
-          "estuary",
-          "rapids",
-          "bastion",
-          "prod shell",
-          "stage shell",
-          "LLM",
-          "sandbox",
-        ].map((name) => ({
-          status: "bad" as Status,
-          name,
-          detail: "connection refused",
-          href: `https://example.com/${name}`,
-        })),
-        { subject: "Production target details", focusKey: "targets" },
-      ),
-    },
-  },
-  {
     label: "cloud spend",
     view: {
       status: "good",
@@ -290,6 +267,18 @@ const TILE_LAYOUT_FIXTURE_INPUTS: readonly TileLayoutFixture[] = [
       sub: "billing account spend",
       extra: history(),
       duration: 30 * DAY,
+    },
+  },
+  {
+    label: "prod errors",
+    view: {
+      status: "good",
+      value: "0.24%",
+      sub: "12 err / 5000 spans · last 12h",
+      extra: history(),
+      duration: 30 * DAY,
+      hint: "traces ↗",
+      href: "https://example.com/traces",
     },
   },
   {
@@ -315,18 +304,6 @@ const TILE_LAYOUT_FIXTURE_INPUTS: readonly TileLayoutFixture[] = [
     },
   },
   {
-    label: "prod errors",
-    view: {
-      status: "good",
-      value: "0.24%",
-      sub: "12 err / 5000 spans · last 12h",
-      extra: history(),
-      duration: 30 * DAY,
-      hint: "traces ↗",
-      href: "https://example.com/traces",
-    },
-  },
-  {
     label: "model spend",
     subSelector: ".sub",
     view: {
@@ -336,6 +313,29 @@ const TILE_LAYOUT_FIXTURE_INPUTS: readonly TileLayoutFixture[] = [
       aside: `<span class="hfacet" title="$440 MTD">$440 MTD</span>`,
       extra: spendSub("OpenAI • Anthropic • OR $0") + twoLines(),
       duration: 30 * DAY,
+    },
+  },
+  {
+    label: "onboarding",
+    view: {
+      status: "bad",
+      value: "10 need staff",
+      valueLabel: "10 need staff",
+      sub: "for 12d · 4 problems",
+      extra: stepChart({
+        steps: Object.fromEntries(
+          ["tailnet", "github", "discord", "apple", "email", "host", "index"]
+            .map((id) => [
+              id,
+              { failed: 1, waiting: 20, invited: 1, working: 1, done: 20 },
+            ]),
+        ),
+        failing: ["github", "discord", "apple"],
+        notSetUp: [],
+        live: { github: "down" },
+      }),
+      hint: "testers ↗",
+      href: "https://example.com/onboarding",
     },
   },
   {
