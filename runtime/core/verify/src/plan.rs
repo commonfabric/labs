@@ -536,7 +536,7 @@ mod kind {
     pub const VECTOR: u16 = 1 << 9;
     pub const OPTIONAL: u16 = 1 << 10;
     pub const UNION: u16 = 1 << 11;
-    pub const ARRAY: u16 = 1 << 12;
+    pub const ARRAY_OR_BYTES: u16 = 1 << 12;
     pub const DATE: u16 = 1 << 13;
     pub const TIME: u16 = 1 << 14;
     const ENUM: u16 = 1 << 15;
@@ -561,7 +561,7 @@ mod kind {
             TypeDef::Vector { .. } => VECTOR,
             TypeDef::Optional { .. } => OPTIONAL,
             TypeDef::Union { .. } => UNION,
-            TypeDef::Array { .. } => ARRAY,
+            TypeDef::Array { .. } | TypeDef::Bytes => ARRAY_OR_BYTES,
             TypeDef::Time => TIME,
             TypeDef::Date => DATE,
             TypeDef::Enum { .. } => ENUM,

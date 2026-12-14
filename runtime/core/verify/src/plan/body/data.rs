@@ -47,7 +47,9 @@ impl InstructionCheck<'_, '_, '_> {
                 self.fixed(*value, None, &[kind::OPTIONAL, BOOL])?
             }
             Operation::UnionTag { value } => self.fixed(*value, None, &[kind::UNION, INT])?,
-            Operation::ArrayLen { array } => self.fixed(*array, None, &[kind::ARRAY, INT])?,
+            Operation::ArrayLen { array } => {
+                self.fixed(*array, None, &[kind::ARRAY_OR_BYTES, INT])?
+            }
             Operation::ContextNumber { value } => {
                 self.fixed(*value, None, &[kind::DATE | kind::TIME, NUMBER])?
             }

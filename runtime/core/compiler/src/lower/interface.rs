@@ -51,6 +51,25 @@ fn contract_path(input: Option<&Ty>, output: &Ty) -> String {
     format!("interface:{:x}", Sha256::digest(shape))
 }
 
+/// Only data outputs can carry a read floor and an integrity requirement.
+/// Open contracts have no column on which to enforce a write declaration.
+fn check_contract_field(field: &Field, data_output: bool) -> Result<()> {
+    for (name, _) in &field.attributes {
+        match name.as_str() {
+            "Default" | "PerSpace" | "PerUser" | "PerSession" => {}
+            "Confidential" | "RequiresIntegrity" if data_output => {}
+            _ => {
+                return Err(Error::error(
+                    "",
+                    "PLAN-50",
+                    format!("cannot enforce {name} on this open interface field"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn declare(t: &Ty, d: &mut Declarations) -> Result<()> {
     let (input, output) = match t {
         Ty::Instance(t) => (None, &**t),
@@ -70,13 +89,22 @@ pub(super) fn declare(t: &Ty, d: &mut Declarations) -> Result<()> {
     }
     d.exports.push(path.clone());
     if let Some(input) = input {
+        for (_, field) in input.fields().into_iter().flatten() {
+            check_contract_field(field, false)?;
+        }
         declare(input, d)?;
     }
     for (name, field) in output.fields().into_iter().flatten() {
         schema::declare_policies(&format!("{path}.{name}"), field, d)?;
-        if matches!(field.ty, Ty::Verb(_)) {
+        if let Ty::Verb(event) = &field.ty {
+            check_contract_field(field, false)?;
+            for (_, argument) in event.fields().into_iter().flatten() {
+                check_contract_field(argument, false)?;
+            }
             d.handlers.push(format!("{path}.{name}"));
             d.handlers.push(format!("provide:{path}.{name}"));
+        } else {
+            check_contract_field(field, name != "[UI]")?;
         }
         declare(&field.ty, d)?;
     }

@@ -509,3 +509,41 @@ fn profile_collections_preserve_results_and_fuel_at_the_boundary() {
         }
     }
 }
+
+#[cfg(feature = "text")]
+#[test]
+fn profile_string_operations_preserve_utf16_and_compose_nfc() {
+    use crate::profile::{BootstrapLibraryOp::*, operation};
+    let run = |op, args| {
+        operation(op as u32)
+            .unwrap()
+            .run(args, None, &mut Fuel::new(10000))
+            .unwrap()
+    };
+    assert_eq!(
+        run(
+            StringNormalize,
+            vec![Data::text("e\u{301}"), Data::text("NFC")]
+        ),
+        Data::text("é")
+    );
+    let emoji = Data::text("😀");
+    assert_eq!(
+        run(StringSplit, vec![emoji.clone(), Data::text("")]),
+        Data::Array(
+            [0xd83d, 0xde00]
+                .map(|unit| Data::Scalar(ScalarValue::String(vec![unit])))
+                .to_vec()
+        )
+    );
+    for (index, expected) in [
+        (0., Data::number(128512.)),
+        (1., Data::number(56832.)),
+        (2., UNDEFINED),
+    ] {
+        assert_eq!(
+            run(StringCodePointAt, vec![emoji.clone(), Data::number(index)]),
+            expected
+        );
+    }
+}

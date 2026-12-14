@@ -69,6 +69,12 @@ impl Machine<'_, '_, '_> {
     ) -> Step<Option<Slot>> {
         use Operation::*;
         let value = match &instruction.operation {
+            ArrayLen { array } => {
+                let value = self.branch_arg(frame, *array)?;
+                let len = array_length(&value.value)?;
+                self.charge(1)?;
+                self.size(instruction.result, len)
+            }
             ArrayNew { elements } => {
                 self.elements(elements.len())?;
                 let shape = self.operands.clone();
@@ -90,8 +96,7 @@ impl Machine<'_, '_, '_> {
             }
             operation => {
                 let array = match operation {
-                    ArrayLen { array }
-                    | ArrayGet { array, .. }
+                    ArrayGet { array, .. }
                     | ArrayPush { array, .. }
                     | ArraySet { array, .. }
                     | ArraySlice { array, .. }
@@ -106,16 +111,12 @@ impl Machine<'_, '_, '_> {
                 let (slot, datum) = self.collection(
                     frame,
                     array,
-                    !matches!(
-                        operation,
-                        ArrayGet { .. } | ArrayLen { .. } | ArrayPush { .. }
-                    ),
+                    !matches!(operation, ArrayGet { .. } | ArrayPush { .. }),
                 )?;
                 let Value::Array(items) = &*datum.value else {
                     return Err(Failure::invalid_value());
                 };
                 match operation {
-                    ArrayLen { .. } => self.size(instruction.result, items.len()),
                     ArrayGet {
                         index: position,
                         out_of_range,
@@ -598,6 +599,16 @@ impl Machine<'_, '_, '_> {
     }
 }
 
+/// Byte buffers have a byte budget independent of the collection element limit.
+fn array_length(value: &Value) -> Step<usize> {
+    match value {
+        Value::Bytes(bytes) => Ok(bytes.0.len()),
+        Value::Array(items) if items.len() <= MAX_ELEMENTS => Ok(items.len()),
+        Value::Array(_) => Err(Failure::limit()),
+        _ => Err(Failure::invalid_value()),
+    }
+}
+
 fn array_index(value: f64) -> Option<usize> {
     (value.is_finite() && value >= 0.0 && value.fract() == 0.0).then_some(value as usize)
 }
@@ -620,6 +631,15 @@ commonfabric_core_oplib::select_build! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_length_counts_bytes_independently_of_the_array_element_limit() {
+        for len in [0, 3, MAX_ELEMENTS + 1] {
+            let value = Value::Bytes(Bytes(vec![255; len]));
+            assert_eq!(array_length(&value).ok(), Some(len));
+        }
+        assert!(array_length(&Value::Opaque(Bytes(vec![1]))).is_err());
+    }
 
     #[test]
     fn indexing_past_duplicate_keys_preserves_the_first_match() {
