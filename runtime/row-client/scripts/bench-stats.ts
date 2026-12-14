@@ -119,6 +119,46 @@ export function compare(key: string, current: Timing, previous?: Timing) {
   };
 }
 
+/** Aligns numeric columns while keeping fixture and endpoint labels flush left. */
+export function formatTable(lines: string[][]) {
+  const widths = lines[0].map((_, i) =>
+    lines.reduce((width, line) => Math.max(width, line[i].length), 0)
+  );
+  return lines.map((line) =>
+    line.map((v, i) => i === 0 ? v.padEnd(widths[i]) : v.padStart(widths[i]))
+      .join("  ")
+  ).join("\n");
+}
+
+/** Checks run mode and fixture identity for both timings and resource deltas. */
+export function matchesFixture(
+  row: Record<string, unknown>,
+  fixture: string | undefined,
+  quick: boolean,
+  snapshot: { digest: string; count: number },
+  layout?: { history: number[]; recent: number },
+) {
+  if (row.schemaVersion !== 1 || row.quick !== quick) return false;
+  if (fixture === "chat.scale.10000") {
+    const recorded = row.chatScale10000;
+    if (layout) {
+      if (
+        !recorded || typeof recorded !== "object" ||
+        Reflect.get(recorded, "recent") !== layout.recent ||
+        JSON.stringify(Reflect.get(recorded, "history")) !==
+          JSON.stringify(layout.history)
+      ) return false;
+    } else if (recorded !== undefined) return false;
+  }
+  if (
+    fixture === "topics" &&
+    (!row.snapshot || typeof row.snapshot !== "object" ||
+      Reflect.get(row.snapshot, "digest") !== snapshot.digest ||
+      Reflect.get(row.snapshot, "count") !== snapshot.count)
+  ) return false;
+  return true;
+}
+
 /** Finds the most recent matching endpoint, including across partial runs. */
 export function previous(
   history: Record<string, unknown>[],
@@ -127,26 +167,14 @@ export function previous(
   snapshot: { digest: string; count: number },
   layout?: { history: number[]; recent: number },
 ): Timing | undefined {
+  const fixture = key.includes(".chat.scale.10000.")
+    ? "chat.scale.10000"
+    : key.includes(".topics.") && !key.includes(".topics.scale.") &&
+        !key.startsWith("server.rust.")
+    ? "topics"
+    : undefined;
   for (const row of history) {
-    if (row.schemaVersion !== 1 || row.quick !== quick) continue;
-    if (key.includes(".chat.scale.10000.")) {
-      const recorded = row.chatScale10000;
-      if (layout) {
-        if (
-          !recorded || typeof recorded !== "object" ||
-          Reflect.get(recorded, "recent") !== layout.recent ||
-          JSON.stringify(Reflect.get(recorded, "history")) !==
-            JSON.stringify(layout.history)
-        ) continue;
-      } else if (recorded !== undefined) continue;
-    }
-    if (
-      key.includes(".topics.") && !key.includes(".topics.scale.") &&
-      !key.startsWith("server.rust.") &&
-      (!row.snapshot || typeof row.snapshot !== "object" ||
-        Reflect.get(row.snapshot, "digest") !== snapshot.digest ||
-        Reflect.get(row.snapshot, "count") !== snapshot.count)
-    ) continue;
+    if (!matchesFixture(row, fixture, quick, snapshot, layout)) continue;
     const layer = key.startsWith("server.") ? "server" : "browser";
     const data = row[layer];
     if (!data || typeof data !== "object") continue;
