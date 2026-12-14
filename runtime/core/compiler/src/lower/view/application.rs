@@ -278,6 +278,25 @@ impl<'a> Lower<'a, '_> {
                 bindings,
             },
         );
+        // A defaulted Text has a string projection even when its provider
+        // requires no arguments. The binding itself stays on the provider.
+        for (name, field) in &provider.inputs {
+            if field.ty == Ty::Text
+                && !values.contains_key(name)
+                && let Some(Ty::Literal(value)) = schema::attribute(field, "Default")
+            {
+                values.insert(
+                    name.clone(),
+                    self.literal(
+                        f,
+                        TypeDef::String,
+                        Literal::String {
+                            value: value.clone(),
+                        },
+                    ),
+                );
+            }
+        }
         let fields = values
             .values()
             .enumerate()

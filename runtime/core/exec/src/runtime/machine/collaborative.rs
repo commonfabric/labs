@@ -1,0 +1,227 @@
+//! Evaluates LANG-94 operations against an authenticated field binding.
+
+use super::*;
+use crate::runtime::{
+    Reference,
+    collaborative::{Address, TextWrite},
+    numeric,
+};
+use commonfabric_core_ir::collaborative::{Change, Edit};
+
+fn integer(arg: &Datum) -> Step<u64> {
+    let n = numeric::as_number(&arg.value)?;
+    if !n.is_finite() || n.fract() != 0. || !(0.0..=9007199254740991.).contains(&n) {
+        return Err(Failure::invalid_value());
+    }
+    Ok(n as u64)
+}
+
+fn offset(arg: &Datum) -> Step<u32> {
+    integer(arg)?
+        .try_into()
+        .map_err(|_| Failure::invalid_value())
+}
+
+impl Machine<'_, '_, '_> {
+    pub(super) fn text_operation(&mut self, op: LibraryOpId, args: &[Datum]) -> Step<Option<Slot>> {
+        let (link, rest) = args.split_first().ok_or_else(Failure::invalid_plan)?;
+        let Reference::Field { row, field, .. } = Self::reference(link)? else {
+            return Err(Failure::invalid_value());
+        };
+        let address = (row.clone(), *field);
+        let current = self.read_field(row, *field, link)?;
+        let Value::Text(text) = &*current.value else {
+            return Err(Failure::invalid_value());
+        };
+        let state = self.environment.world.text.get(&address);
+        let committed = state.map_or(0, |s| s.version());
+        self.charge(self.overlay.staged.len() as u64)?;
+        let pending = self
+            .overlay
+            .staged
+            .iter()
+            .filter_map(|entry| match (&entry.change, &entry.text) {
+                (super::super::Change::Set(r, f, _), Some(TextWrite::Edit(edit)))
+                    if r == row && f == field =>
+                {
+                    Some(edit.clone())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let version = committed + pending.len() as u64;
+        if op == LibraryOpId::TEXT_VERSION {
+            return self.immutable_result(numeric::number(version as f64));
+        }
+        if op == LibraryOpId::TEXT_ANCHORS {
+            let mut values = Vec::new();
+            if let Some(state) = state {
+                for ((offset, (holder, column), slot), writer) in &state.anchors {
+                    self.charge(1)?;
+                    self.use_read_label(writer)?;
+                    let label = super::super::collaborative::offset_label(
+                        self.labels,
+                        writer,
+                        &current.label,
+                    )?;
+                    let name = Text::from(
+                        format!("{}:{}:{}:{}", holder.relation.0, holder.id, column.0, slot)
+                            .as_str(),
+                    );
+                    let pos = pending
+                        .iter()
+                        .try_fold(*offset, |n, e| e.position(n, false))
+                        .map_err(|_| Failure::invalid_value())?;
+                    let pos = Datum::new(numeric::number(pos as f64), label.clone());
+                    values.push((Datum::new(Value::Text(name), label), pos));
+                }
+            }
+            return self.immutable_result(Value::Map(values));
+        }
+        let len = text.length(&mut self.fuel).map_err(numeric::fault)? as u32;
+        let (value, write) = if op == LibraryOpId::TEXT_APPLY {
+            let Value::Array(items) = &*rest[0].value else {
+                return Err(Failure::invalid_value());
+            };
+            let mut changes = Vec::new();
+            for item in items {
+                let Value::Record(fields) = &*item.value else {
+                    return Err(Failure::invalid_value());
+                };
+                let Value::Text(insert) =
+                    &*fields.get(&1).ok_or_else(Failure::invalid_value)?.value
+                else {
+                    return Err(Failure::invalid_value());
+                };
+                self.charge(1 + insert.index_key().len() as u64)?;
+                changes.push(Change {
+                    from: offset(fields.get(&0).ok_or_else(Failure::invalid_value)?)?,
+                    to: offset(fields.get(&2).ok_or_else(Failure::invalid_value)?)?,
+                    insert: insert.to_utf16(),
+                });
+            }
+            let edit = Edit::new(len, changes).map_err(|_| Failure::invalid_value())?;
+            self.allocate(
+                (len as usize)
+                    .saturating_add(edit.output_len() as usize)
+                    .saturating_mul(2),
+            )?;
+            let result = edit
+                .apply(&text.to_utf16())
+                .map_err(|_| Failure::invalid_value())?;
+            (
+                Value::Text(Text::from_utf16(&result)),
+                TextWrite::Edit(edit),
+            )
+        } else {
+            let count = if op == LibraryOpId::TEXT_RANGE { 2 } else { 1 };
+            let base = rest.get(count).map(integer).transpose()?.unwrap_or(version);
+            let mut fields = PlanTable::new();
+            let mut prior = 0;
+            for (i, arg) in rest[..count].iter().enumerate() {
+                let mut n = offset(arg)?;
+                if base > version {
+                    return Err(Failure::invalid_value());
+                }
+                if base < committed {
+                    let state = state.ok_or_else(Failure::invalid_value)?;
+                    self.charge(state.edits.len() as u64)?;
+                    n = state
+                        .position(base, n)
+                        .map_err(|_| Failure::invalid_value())?;
+                }
+                for edit in &pending[base.saturating_sub(committed) as usize..] {
+                    self.charge(1 + edit.changes().len() as u64)?;
+                    n = edit
+                        .position(n, false)
+                        .map_err(|_| Failure::invalid_value())?;
+                }
+                if n > len || n < prior {
+                    return Err(Failure::invalid_value());
+                }
+                prior = n;
+                let label = super::super::collaborative::offset_label(
+                    self.labels,
+                    &arg.label,
+                    &current.label,
+                )?;
+                fields.insert(i as u32, Datum::new(numeric::number(n as f64), label));
+            }
+            (
+                Value::Record(fields),
+                TextWrite::Position {
+                    source: address.clone(),
+                    version,
+                },
+            )
+        };
+        let result = self.result(value, false)?;
+        self.overlay
+            .text_values
+            .push((result.datum.value.clone(), address, write));
+        Ok(Some(result))
+    }
+
+    pub(super) fn text_write(
+        &mut self,
+        address: Address,
+        value: &Datum,
+        stored: bool,
+        previous: Option<&Datum>,
+    ) -> Step<Option<TextWrite>> {
+        let value = if let Value::Some(inner) = &*value.value {
+            inner
+        } else {
+            value
+        };
+        // An edit is consumed by its write. Reassigning the same string
+        // later still replaces the whole field, even with shared storage.
+        if let Some(index) = self
+            .overlay
+            .text_values
+            .iter()
+            .rposition(|(result, source, write)| {
+                Rc::ptr_eq(&value.value, result)
+                    && match write {
+                        TextWrite::Edit(_) => stored && source == &address,
+                        TextWrite::Position { .. } => !stored,
+                        _ => false,
+                    }
+            })
+        {
+            return Ok(Some(if stored {
+                self.overlay.text_values.remove(index).2
+            } else {
+                self.overlay.text_values[index].2.clone()
+            }));
+        }
+        if !stored {
+            let bound = self.environment.world.positions.contains_key(&address)
+                || !self.overlay.text_values.is_empty()
+                    && self.overlay.staged.iter().any(|entry| {
+                        matches!((&entry.change,&entry.text),
+                        (super::super::Change::Set(r,f,_),Some(TextWrite::Position{..}))
+                            if r == &address.0 && *f == address.1)
+                    });
+            return Ok(bound.then_some(TextWrite::Clear));
+        }
+        let Some(Value::Text(old)) = previous.map(|d| &*d.value) else {
+            return Err(Failure::invalid_value());
+        };
+        let Value::Text(next) = &*value.value else {
+            return Err(Failure::invalid_value());
+        };
+        let len = old.length(&mut self.fuel).map_err(numeric::fault)? as u32;
+        self.charge(next.index_key().len() as u64)?;
+        let edit = Edit::new(
+            len,
+            vec![Change {
+                from: 0,
+                to: len,
+                insert: next.to_utf16(),
+            }],
+        )
+        .map_err(|_| Failure::invalid_value())?;
+        Ok(Some(TextWrite::Edit(edit)))
+    }
+}

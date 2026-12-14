@@ -2472,3 +2472,96 @@ fn shared_literal_field_cannot_select_a_tagged_case() {
     "#,
     ));
 }
+
+#[test]
+fn stored_text_references_survive_the_codec_and_reject_forged_operations() {
+    use commonfabric_core_ir::plan::{LibraryOpId, StorageClass};
+    let source = r#"
+import {type Text,type TextRange,type FieldAnchors,anchorsOf,type Default,type PatternState,pattern,handler,UI} from "@commonfabric/pattern-language";
+interface Note {body:Default<Text,"abc">;mark?:TextRange}
+const stamp=handler<void,Note>((_,s)=>{
+ const points:FieldAnchors=anchorsOf(s.body);
+ s.mark=s.body.range(1,2);
+ s.body.applyChanges([{from:1,to:2,insert:"ok"}]);
+});
+export const Pad=pattern((s:PatternState<Note>)=>({[UI]:<cf-code-editor $value={s.body}/>,body:s.body,stamp:stamp(s),version:s.body.version}));
+"#;
+    let (_, plan) = accepted(&request(source));
+    assert_eq!(plan.interface.text_editors.len(), 1);
+    assert_eq!(plan.interface.text_exports.len(), 1);
+    let mut changed = plan.clone();
+    for field in changed
+        .relations
+        .values_mut()
+        .flat_map(|r| r.fields.values_mut())
+    {
+        field.storage = StorageClass::Column;
+    }
+    assert!(verify_plan(&changed).is_err());
+    let mut changed = plan;
+    let args = changed
+        .functions
+        .iter_mut()
+        .flat_map(|f| f.body.instructions.iter_mut())
+        .find_map(|i| match &mut i.operation {
+            Operation::Library {
+                op: LibraryOpId::TEXT_ANCHORS,
+                arguments,
+                ..
+            } => Some(arguments),
+            _ => None,
+        })
+        .unwrap();
+    args.clear();
+    assert!(verify_plan(&changed).is_err());
+    for bad in [
+        source.replace("Default<Text", "Default<string"),
+        source.replace("anchorsOf(s.body)", "anchorsOf(s.body.slice(1))"),
+        source.replace("s.body.range(1,2)", "s.body.range(1,\"2\")"),
+        source.replace("insert:\"ok\"", "insert:9"),
+        source.replace(
+            "FieldAnchors=anchorsOf(s.body)",
+            "FieldAnchors=s.body.version",
+        ),
+    ] {
+        assert!(
+            matches!(parity(&request(&bad)), CompileResponse::Rejected(_)),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn member_text_resolves_the_provider_reference_and_refuses_a_computed_string() {
+    let source = r#"
+    import {pattern,UI,type Text,type Default,type InstanceRef,type PatternState} from '@commonfabric/pattern-language';
+    interface NoteBody {body:Text}
+    export const Note=pattern((s:PatternState<{body:Default<Text,"draft">}>)=>({
+        body:s.body,[UI]:<article>{s.body.trim()}</article>
+    }));
+    export const Adapter=pattern((s:PatternState<{item:InstanceRef<NoteBody>}>)=>({[UI]:<section>{s.item.body}{s.item}</section>}));
+    export const App=pattern((s:PatternState<{}>)=>{
+      const note=Note({});
+      return {[UI]:<div><Adapter item={note}/></div>};
+    });
+    export default App;"#;
+    let (app, _) = linked(&request(source));
+    let adapter = child_plan(&app, "Adapter");
+    let note = child_plan(&app, "Note");
+    let reader = verify_plan(&adapter).unwrap();
+    let provider = verify_plan(&note).unwrap();
+    let (&id, contract) = adapter.interface.text_contracts.iter().next().unwrap();
+    let field = *contract.keys().next().unwrap();
+    let input = reader.member_text(id, field, &provider, false).unwrap();
+    assert_eq!(Some(&input), note.interface.text_exports.values().next());
+    assert!(reader.member_text(id, field, &provider, true).is_err());
+    let mut forged = note.clone();
+    forged.interface.text_exports.clear();
+    assert!(verify_plan(&forged).is_err());
+    assert!(matches!(
+        parity(&request(
+            &source.replace("body:s.body,", "body:s.body.trim(),")
+        )),
+        CompileResponse::Rejected(_)
+    ));
+}

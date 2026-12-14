@@ -135,7 +135,18 @@ impl<'a> Lower<'a, '_> {
                     },
                 );
             } else if name != "[UI]" {
-                let mut ty = field_type(self.scalar(&field.ty)?);
+                let writable = matches!(&field.ty,Ty::Writable(t) if **t==Ty::Text);
+                let mut ty = if writable || field.ty == Ty::Text {
+                    self.plan
+                        .interface
+                        .text_contracts
+                        .entry(id)
+                        .or_default()
+                        .insert(ExportFieldId(i as u32), writable);
+                    field_type(self.ty(TypeDef::String))
+                } else {
+                    field_type(self.scalar(&field.ty)?)
+                };
                 if let Some(id_floor) =
                     self.policy(&format!("{path}.{name}"), field, "Confidential")?
                 {

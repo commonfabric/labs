@@ -307,6 +307,7 @@ tagged! {
     StorageClass {
         0 => Packed,
         1 => Column,
+        2 => CollaborativeText,
     }
 }
 
@@ -589,6 +590,13 @@ pub struct InterfaceDef {
     pub verbs: PlanTable<VerbId, ExportVerb>,
     /// Handlers that admit the `sender` role. All others require `writer` (SHARE-14).
     pub sender_handlers: PlanKeys<HandlerId>,
+    /// A stored field behind a scalar output. Writable exports bind the
+    /// checked writable input, read-only exports bind the read reference.
+    pub text_exports: PlanMap<ViewId, InputId>,
+    /// Bound editor value holes and their input references.
+    pub text_editors: PlanMap<ViewId, PlanMap<HoleId, InputId>>,
+    /// Text members of each minimum interface, with their write requirement.
+    pub text_contracts: PlanMap<InterfaceId, PlanMap<ExportFieldId, bool>>,
     pub provides: PlanTable<InterfaceId, MinimumInterface>,
     pub requires: PlanTable<InterfaceId, MinimumInterface>,
     pub relation_work: PlanMap<RelationId, WorkCounts>,
@@ -616,6 +624,15 @@ impl Wire for InterfaceDef {
         if !self.sender_handlers.is_empty() {
             writer.tag(0xfd)?;
             self.sender_handlers.write(writer)?;
+        }
+        if !self.text_exports.is_empty()
+            || !self.text_editors.is_empty()
+            || !self.text_contracts.is_empty()
+        {
+            writer.tag(0xfc)?;
+            self.text_exports.write(writer)?;
+            self.text_editors.write(writer)?;
+            self.text_contracts.write(writer)?;
         }
         Ok(())
     }
@@ -648,6 +665,18 @@ impl Wire for InterfaceDef {
             reader.tag()?;
             interface.sender_handlers = Wire::read(reader)?;
             if interface.sender_handlers.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xfc) {
+            reader.tag()?;
+            interface.text_exports = Wire::read(reader)?;
+            interface.text_editors = Wire::read(reader)?;
+            interface.text_contracts = Wire::read(reader)?;
+            if interface.text_exports.is_empty()
+                && interface.text_editors.is_empty()
+                && interface.text_contracts.is_empty()
+            {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
         }

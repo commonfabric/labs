@@ -282,6 +282,25 @@ pub(crate) fn derive(
                 types.push(ty)
             }
             match &ins.operation {
+                Operation::Library { op, arguments, .. } if op.is_text_field() => {
+                    let reference = arguments[0];
+                    let TypeDef::Reference {
+                        kind: RefKind::FieldRef { field, .. } | RefKind::Writable { field, .. },
+                    } = plan.types[types[reference.0 as usize].0 as usize]
+                    else {
+                        return Err(Error::error(
+                            "",
+                            "PLAN-45",
+                            "expected a text field reference",
+                        ));
+                    };
+                    effects
+                        .reads
+                        .through_parameters
+                        .entry(ParameterId(reference.0))
+                        .or_default()
+                        .insert(field);
+                }
                 Operation::FieldGet { reference } | Operation::FieldSet { reference, .. } => {
                     let ty = types[reference.0 as usize];
                     let TypeDef::Reference {

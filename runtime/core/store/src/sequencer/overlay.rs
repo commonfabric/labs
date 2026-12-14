@@ -63,6 +63,7 @@ impl BatchView<'_> {
 
 /// The handler's view of preceding accepted writes and on-demand derivation.
 pub struct OverlayView<'a> {
+    pub(super) text: &'a [super::text::Operation],
     pub(super) predecessors: &'a [(crate::log::LoggedEvent, Option<Vec<u8>>)],
     pub(super) base: BatchView<'a>,
     pub(super) positions: &'a SpacePositions,

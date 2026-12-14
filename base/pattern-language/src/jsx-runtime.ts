@@ -2,7 +2,7 @@
 
 import type { JSXElement } from "@commonfabric/api";
 
-import type { InstanceRef, Wish } from "./authoring.ts";
+import type { InstanceRef, Text, TextRange, Wish } from "./authoring.ts";
 
 type ViewChild<Native> =
   | Native
@@ -50,6 +50,7 @@ export declare namespace JSX {
   interface IntrinsicElements extends
     Omit<
       NativeIntrinsic,
+      | "cf-code-editor"
       | "a"
       | "form"
       | "textarea"
@@ -61,6 +62,12 @@ export declare namespace JSX {
       | "rect"
       | "line"
     > {
+    "cf-code-editor":
+      & Omit<NativeIntrinsic["cf-code-editor"], "$value" | "highlights">
+      & {
+        $value?: Text;
+        highlights?: readonly { range: TextRange; active: boolean }[];
+      };
     a: Omit<NativeIntrinsic["a"], "rel" | "target"> & {
       rel?: string;
       target?: string;

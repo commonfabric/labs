@@ -591,6 +591,11 @@ impl<'a> Checker<'a, '_> {
                 ("Wish", _) => {
                     return Err(self.error(s, "Wish requires a literal source and export name"));
                 }
+                ("Text", []) => T::Text,
+                ("Anchor", []) => T::record([("offset", T::Number)]),
+                ("TextChange", []) => T::text_change(),
+                ("TextRange", []) => T::record([("from", T::Number), ("to", T::Number)]),
+                ("FieldAnchors", []) => T::Map(T::String.into(), T::Number.into()),
                 ("Default", [t, d]) => {
                     self.attributes.push((n.clone(), Some(d.clone())));
                     if !matches!((t,d),(T::Array(..),T::Tuple(v)) if v.is_empty()) {
@@ -598,7 +603,7 @@ impl<'a> Checker<'a, '_> {
                             return Err(self.error(s, "write a literal default or `[]`"));
                         }
                         let value = if let T::Writable(inner) = t { inner } else { t };
-                        self.require(d, value, s)?
+                        self.require(d, if value == &T::Text { &T::String } else { value }, s)?
                     }
                     t.clone()
                 }

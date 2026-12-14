@@ -712,3 +712,80 @@ impl InstructionCheck<'_, '_, '_> {
         Ok(())
     }
 }
+
+impl InstructionCheck<'_, '_, '_> {
+    /// RULING-PENDING(LABEL-95) Versions and offsets are reads through the
+    /// same authenticated reference and require its declared effect.
+    pub(super) fn text_field(&self, op: LibraryOpId, args: &[ValueId]) -> Check<u128> {
+        let s = self.schema();
+        let (first, rest) = args.split_first().ok_or(OperandType)?;
+        let value = self.value(*first)?;
+        let (row, field, writable) = match *s.reference(value.ty)? {
+            RefKind::FieldRef { row_type, field } => (row_type, field, false),
+            RefKind::Writable { row_type, field } => (row_type, field, true),
+            _ => return Err(InvalidReferenceKind),
+        };
+        let relations = s.relations_for(row);
+        require(!relations.is_empty(), InvalidRelationShape)?;
+        for id in relations {
+            require(
+                s.relation(*id)?
+                    .fields
+                    .get(&field)
+                    .is_some_and(|f| f.storage == StorageClass::CollaborativeText),
+                InvalidRelationShape,
+            )?;
+        }
+        self.field_access(value, row, field, false)?;
+        let record = |ty: &TypeDef, types: &[TypeDef]| -> Check {
+            let TypeDef::Record { fields } = ty else {
+                return Err(OperandType);
+            };
+            require(fields.len() == types.len(), OperandType)?;
+            for (i, t) in types.iter().enumerate() {
+                let f = fields.get(&(i as u32)).ok_or(OperandType)?;
+                require(
+                    !f.optional && f.requires_integrity.is_none() && s.ty(f.ty)? == t,
+                    OperandType,
+                )?;
+            }
+            Ok(())
+        };
+        match (op, rest) {
+            (LibraryOpId::TEXT_VERSION, []) => self.result(&TypeDef::Number)?,
+            (LibraryOpId::TEXT_ANCHORS, []) => {
+                let TypeDef::Map { key, value } = self.outcome()? else {
+                    return Err(ResultType);
+                };
+                require(
+                    s.ty(*key)? == &TypeDef::String && s.ty(*value)? == &TypeDef::Number,
+                    ResultType,
+                )?;
+            }
+            (LibraryOpId::TEXT_APPLY, [changes]) => {
+                self.handler_only()?;
+                require(writable, InvalidReferenceKind)?;
+                self.field_access(value, row, field, true)?;
+                let TypeDef::Array { element } = self.ty(*changes)? else {
+                    return Err(OperandType);
+                };
+                record(
+                    s.ty(*element)?,
+                    &[TypeDef::Number, TypeDef::String, TypeDef::Number],
+                )?;
+                self.result(&TypeDef::String)?;
+            }
+            (LibraryOpId::TEXT_ANCHOR, [_] | [_, _])
+            | (LibraryOpId::TEXT_RANGE, [_, _] | [_, _, _]) => {
+                self.handler_only()?;
+                for id in rest {
+                    self.operand(*id, &TypeDef::Number)?;
+                }
+                let n = if op == LibraryOpId::TEXT_RANGE { 2 } else { 1 };
+                record(self.outcome()?, &[TypeDef::Number, TypeDef::Number][..n])?;
+            }
+            _ => return Err(OperandType),
+        }
+        Ok(0)
+    }
+}

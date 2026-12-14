@@ -56,6 +56,7 @@ pub(crate) enum Ty {
     Number,
     Int,
     String,
+    Text,
     Literal(commonfabric_core_ir::plan::Text),
     Numeric(String),
     Boolean(bool),
@@ -181,11 +182,18 @@ impl Ty {
     }
     fn wide(&self) -> Self {
         match self {
-            Self::Literal(_) => Self::String,
+            Self::Literal(_) | Self::Text => Self::String,
             Self::Numeric(_) => Self::Number,
             Self::Boolean(_) => Self::Bool,
             _ => self.clone(),
         }
+    }
+    pub(crate) fn text_change() -> Self {
+        Self::record([
+            ("from", T::Number),
+            ("insert", T::String),
+            ("to", T::Number),
+        ])
     }
     fn record<const N: usize>(pairs: [(&str, Self); N]) -> Self {
         Self::Record(Rc::new(
@@ -206,7 +214,7 @@ impl Ty {
         match self {
             Self::Array(t, _) | Self::Set(t) => Some((**t).clone()),
             Self::Map(k, v) => Some(Self::Tuple(Rc::new(vec![(**k).clone(), (**v).clone()]))),
-            Self::String | Self::Literal(_) => Some(Self::String),
+            Self::String | Self::Text | Self::Literal(_) => Some(Self::String),
             _ => None,
         }
     }
@@ -268,6 +276,7 @@ impl Ty {
             Self::Number | Self::Numeric(_) => "Number",
             Self::Int => "Int",
             Self::Literal(_) | Self::String => "String",
+            Self::Text => "Text",
             Self::Union(xs) if xs.iter().all(|x| matches!(x, T::Literal(_))) => "Enum",
             Self::Union(_) => "Union",
             Self::Record(_) | Self::Tuple(_) => "Record",
@@ -656,7 +665,7 @@ impl<'a> Checker<'a, '_> {
                 (_, T::Opaque)
                 | (T::Undefined, T::Void | T::Optional(_))
                 | (T::Null, T::Nullable(_))
-                | (T::Literal(_), T::String)
+                | (T::Literal(_) | T::Text, T::String)
                 | (T::Numeric(_), T::Number)
                 | (T::Boolean(_), T::Bool) => true,
                 (T::Available(x), T::Available(y))

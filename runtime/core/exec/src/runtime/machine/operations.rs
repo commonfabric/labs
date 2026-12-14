@@ -353,6 +353,9 @@ impl Machine<'_, '_, '_> {
                 for argument in &arguments {
                     self.inspect(argument, true)?;
                 }
+                if op.is_text_field() {
+                    return self.text_operation(*op, &arguments);
+                }
                 let regex = regex
                     .map(|id| {
                         self.plan

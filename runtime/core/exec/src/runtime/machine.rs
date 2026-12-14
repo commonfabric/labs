@@ -13,6 +13,7 @@ use commonfabric_core_oplib::{
 use super::{Datum, FaultObservation, PolicyError, Run, RunFault, Value};
 
 use super::value::LocalCollection;
+mod collaborative;
 mod collections;
 mod operations;
 use crate::eval::{EvalCounters, Evaluator};

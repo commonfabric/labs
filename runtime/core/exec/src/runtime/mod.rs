@@ -19,6 +19,7 @@ commonfabric_core_oplib::select_build! {
     }
 }
 
+pub mod collaborative;
 mod value;
 mod world;
 pub(crate) use machine::{ExecutionOrigin, execute};
@@ -39,6 +40,11 @@ pub struct Observations {
 
 #[derive(Default)]
 struct Overlay {
+    text_values: Vec<(
+        std::rc::Rc<Value>,
+        collaborative::Address,
+        collaborative::TextWrite,
+    )>,
     staged: Vec<Staged>,
     rows: RowTable<Option<Row>>,
     reads: Observations,

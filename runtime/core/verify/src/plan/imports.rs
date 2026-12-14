@@ -33,6 +33,7 @@ impl<'a> Schema<'a> {
             }
             SubPlanTarget::Plan { hash } => {
                 let remote = self.imported(hash)?;
+                require(text_contract_fits(self.plan, remote, id), InvalidBinding)?;
                 let provided = remote
                     .interface
                     .provides
@@ -232,6 +233,57 @@ fn named<T>(mut matches: impl Iterator<Item = T>) -> Check<Option<T>> {
 }
 
 impl VerifiedPlan<'_> {
+    /// Resolves DATA-88 to a verified provider input. The reader's minimum
+    /// controls whether a writable provider can be used for editing.
+    pub fn member_text(
+        &self,
+        interface: InterfaceId,
+        field: ExportFieldId,
+        provider: &VerifiedPlan<'_>,
+        write: bool,
+    ) -> Admission<InputId> {
+        let budget = schema::Budget::default();
+        let check = || -> Check<_> {
+            let expected = schema::contract(self.plan, interface)?
+                .outputs
+                .get(&field)
+                .ok_or(InvalidBinding)?;
+            let permission = self
+                .interface
+                .text_contracts
+                .get(&interface)
+                .and_then(|fields| fields.get(&field))
+                .ok_or(InvalidBinding)?;
+            require(!write || *permission, InvalidBinding)?;
+            require(
+                text_contract_fits(self.plan, provider.plan, interface),
+                InvalidBinding,
+            )?;
+            let declared = provider
+                .interface
+                .provides
+                .get(&interface)
+                .and_then(|contract| contract.outputs.get(&field))
+                .ok_or(InvalidBinding)?;
+            require(declared.name.accepts(&expected.name), InvalidBinding)?;
+            let (&view, _) = named(
+                provider
+                    .interface
+                    .outputs
+                    .iter()
+                    .filter(|(_, out)| out.name.accepts(&declared.name)),
+            )?
+            .ok_or(InvalidBinding)?;
+            provider
+                .interface
+                .text_exports
+                .get(&view)
+                .copied()
+                .ok_or(InvalidBinding)
+        };
+        check().map_err(|failure| budget.rejection(failure))
+    }
+
     /// Resolves the reader's declared view by name. A provider without
     /// that view uses the reader's minimum (CLIENT-41).
     pub fn member_view(
@@ -242,6 +294,10 @@ impl VerifiedPlan<'_> {
     ) -> Admission<Option<ViewId>> {
         let budget = schema::Budget::default();
         let check = || -> Check<_> {
+            require(
+                text_contract_fits(self.plan, provider.plan, interface),
+                InvalidBinding,
+            )?;
             let expected = schema::contract(self.plan, interface)?
                 .queries
                 .get(&ExportQueryId(view.0))
@@ -374,4 +430,23 @@ impl VerifiedPlan<'_> {
         )
         .unwrap_or(false)
     }
+}
+
+/// DATA-88. A projected string alone cannot supply a text binding.
+fn text_contract_fits(reader: &ExecutablePlan, provider: &ExecutablePlan, id: InterfaceId) -> bool {
+    reader
+        .interface
+        .text_contracts
+        .get(&id)
+        .is_none_or(|expected| {
+            provider
+                .interface
+                .text_contracts
+                .get(&id)
+                .is_some_and(|actual| {
+                    expected.iter().all(|(field, write)| {
+                        actual.get(field).is_some_and(|have| !*write || *have)
+                    })
+                })
+        })
 }

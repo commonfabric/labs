@@ -299,3 +299,123 @@ fn crash_child() {
     }
     panic!("Did not reach {point}");
 }
+
+#[test]
+fn t_store_25_killed_text_transactions_recover_one_consistent_version() {
+    use crate::sequencer::text;
+    for (point, committed) in [
+        ("before batch commit", false),
+        ("during WAL write", false),
+        ("during WAL sync", true),
+        ("after batch sync", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        kill_test_at("crash_tests::text_child", dir.path(), point);
+        let store = Store::open(dir.path().join("text.sqlite")).unwrap();
+        store
+            .reader()
+            .unwrap()
+            .read(|snapshot| {
+                let field = text::Field {
+                    relation: RELATION,
+                    row: id(1),
+                    field: 1,
+                };
+                assert_eq!(read_batch(snapshot, 0, 2)?.is_some(), committed, "{point}");
+                assert_eq!(text::version(snapshot, field)?, u64::from(committed));
+                assert_eq!(
+                    text::since(snapshot, field, 0)?.unwrap().len(),
+                    usize::from(committed)
+                );
+                let anchors = text::anchors(snapshot, field)?;
+                assert_eq!(anchors[0].offset, 1 + u32::from(committed));
+                let expected = if committed { "!abc" } else { "abc" };
+                assert_eq!(
+                    snapshot.get(RELATION, &id(1))?.unwrap().fields[&1],
+                    Value::Text(expected.as_bytes().to_vec())
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+#[ignore = "child entry point for process-kill recovery"]
+fn text_child() {
+    use crate::sequencer::{
+        EventOverlay, OverlayView, QueuedEvent,
+        text::{Anchor, Field},
+    };
+    use commonfabric_core_ir::{
+        collaborative::Change,
+        plan::{FieldId, StorageClass, TypeDef},
+    };
+    let Some(directory) = child_directory() else {
+        return;
+    };
+    let path = directory.join("text.sqlite");
+    let mut space = lifecycle(&path, 1);
+    let open = wake(&mut space, &path).unwrap();
+    let mut schema = plan();
+    schema.types[0] = TypeDef::String;
+    schema
+        .relations
+        .get_mut(&RELATION.relation)
+        .unwrap()
+        .fields
+        .get_mut(&FieldId(1))
+        .unwrap()
+        .storage = StorageClass::CollaborativeText;
+    open.install_plan(&schema).unwrap();
+    let field = Field {
+        relation: RELATION,
+        row: id(1),
+        field: 1,
+    };
+    let first = admit(open, b"base");
+    open.submit(
+        vec![first],
+        &mut |_: &QueuedEvent, view: &mut OverlayView<'_>| {
+            let mut overlay = EventOverlay::new(outcome());
+            let mut doc = fixture::row(1, 0);
+            doc.fields.insert(1, Value::Text(b"abc".to_vec()));
+            overlay.upserts.push((RELATION, doc));
+            let anchor = Anchor {
+                holder: Field { field: 2, ..field },
+                slot: 0,
+                offset: 1,
+                right: false,
+                writer_label: 0,
+                field_label: 0,
+            };
+            view.anchor_text(&mut overlay, field, None, anchor)?
+                .unwrap();
+            Ok(overlay)
+        },
+        Default::default(),
+    )
+    .unwrap();
+    let edit = admit(open, b"edit");
+    fault::arm();
+    open.submit(
+        vec![edit],
+        &mut |_: &QueuedEvent, view: &mut OverlayView<'_>| {
+            let mut overlay = EventOverlay::new(outcome());
+            view.edit_text(
+                &mut overlay,
+                field,
+                None,
+                vec![Change {
+                    from: 0,
+                    to: 0,
+                    insert: vec![33],
+                }],
+            )?
+            .unwrap();
+            Ok(overlay)
+        },
+        Default::default(),
+    )
+    .unwrap();
+}

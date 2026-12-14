@@ -163,6 +163,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Default)]
 struct Catalog {
+    collaborative: bool,
     aggregates: BTreeMap<RelationKey, Vec<aggregate::Definition>>,
     schemas: BTreeMap<RelationKey, Schema>,
     layouts: BTreeMap<u32, (String, Layout)>,
@@ -187,7 +188,9 @@ impl Catalog {
                 lineage: LineageId(lineage),
                 relation: RelationId(relation),
             };
-            catalog.schemas.insert(key, from_bytes(&schema)?);
+            let schema: Schema = from_bytes(&schema)?;
+            catalog.collaborative |= schema.fields.values().any(|f| f.collaborative);
+            catalog.schemas.insert(key, schema);
         }
         for (id, relation, fields) in
             db.query("SELECT layout, relation, fields FROM layouts", [], |row| {
@@ -213,6 +216,10 @@ impl Catalog {
     ) -> Result<PlanHash> {
         let schemas = Schema::derive(plan).map_err(Error::Format)?;
         for (relation, mut schema) in schemas {
+            if !self.collaborative && schema.fields.values().any(|f| f.collaborative) {
+                db.batch(crate::schema::TEXT_TABLES)?;
+                self.collaborative = true;
+            }
             let key = RelationKey {
                 lineage: plan.header.lineage,
                 relation,

@@ -580,6 +580,9 @@ impl Writer<'_> {
                 release_blob(self.db, &hash)?;
             }
             clear_row_deadlines(self.db, relation, id)?;
+            if self.catalog.collaborative {
+                crate::sequencer::text::remove(self.db, relation, *id)?;
+            }
             Ok(true)
         })
     }

@@ -853,6 +853,7 @@ impl<'a> Lower<'a, '_> {
             };
             let key = id.name.as_str();
             let key = match key {
+                "$value" if tag == "cf-code-editor" => "value",
                 "className" => "class",
                 "strokeWidth" => "stroke-width",
                 "strokeLinecap" => "stroke-linecap",
@@ -894,9 +895,24 @@ impl<'a> Lower<'a, '_> {
                         } else {
                             SinkClass::Attribute
                         };
-                        Attribute::Hole {
-                            hole: p.hole(self.expr(f, e)?, sink),
+                        let hole = p.hole(self.expr(f, e)?, sink);
+                        if tag == "cf-code-editor" && id.name == "$value" {
+                            let Some(Binding::Field(name)) = self.binding(f, e) else {
+                                return Err(f.fail("bind the editor to a stored Text field"));
+                            };
+                            let slot = &self.state[&name];
+                            self.plan
+                                .interface
+                                .text_editors
+                                .entry(p.view)
+                                .or_default()
+                                .insert(
+                                    hole,
+                                    slot.writable
+                                        .ok_or_else(|| f.fail("editor needs a writable field"))?,
+                                );
                         }
+                        Attribute::Hole { hole }
                     }
                 }
                 Some(JSXAttributeValue::StringLiteral(l)) => {
@@ -1227,6 +1243,30 @@ impl<'a> Lower<'a, '_> {
             let mut parameters = parameters.clone();
             let view = ViewId(self.lock.views.active[&path]);
             let mut projection = Projection::new(view);
+            let declared_text = declared.get(&name).is_some_and(|field| {
+                matches!(&field.ty, Ty::Text)
+                    || matches!(&field.ty,Ty::Writable(t) if **t==Ty::Text)
+            });
+            if let Some(Binding::Field(source)) = self.binding(&f, e)
+                && let Some(slot) = self.state.get(&source)
+                && let Some(field) = slot.field
+                && self.plan.relations[&slot.relation].fields[&field].storage
+                    == StorageClass::CollaborativeText
+                && (declared_text || !declared.contains_key(&name))
+            {
+                let writable = declared
+                    .get(&name)
+                    .is_some_and(|field| matches!(field.ty, Ty::Writable(_)));
+                let input = if writable {
+                    slot.writable
+                        .ok_or_else(|| f.fail("missing writable text binding"))?
+                } else {
+                    slot.input
+                };
+                self.plan.interface.text_exports.insert(view, input);
+            } else if declared_text {
+                return Err(f.fail("a Text export requires a stored text field"));
+            }
             // Caller parameters belong to this export only. Put them before
             // instructions so SSA IDs stay aligned with the function ABI.
             let caller = if let Expression::ArrowFunctionExpression(arrow) =

@@ -341,3 +341,24 @@ tagged! {
         1 => Vector { metric: Metric },
     }
 }
+
+/// LANG-94 intrinsics take an authenticated field reference. Reads return
+/// ordinary plan values. Apply returns the replacement for a checked FieldSet.
+impl LibraryOpId {
+    pub const TEXT_VERSION: Self = Self(0xffff_0100);
+    pub const TEXT_ANCHORS: Self = Self(0xffff_0101);
+    pub const TEXT_ANCHOR: Self = Self(0xffff_0102);
+    pub const TEXT_RANGE: Self = Self(0xffff_0103);
+    pub const TEXT_APPLY: Self = Self(0xffff_0104);
+
+    pub fn is_text_field(self) -> bool {
+        matches!(
+            self,
+            Self::TEXT_VERSION
+                | Self::TEXT_ANCHORS
+                | Self::TEXT_ANCHOR
+                | Self::TEXT_RANGE
+                | Self::TEXT_APPLY
+        )
+    }
+}

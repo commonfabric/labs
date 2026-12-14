@@ -41,7 +41,7 @@ export type PerSession<T extends NonNullValue> = Scope<T, "session">;
 /** A field whose value starts at `Value`. */
 export type Default<
   T extends NonNullValue,
-  Value extends T & StoredTypeCheck<T>,
+  Value extends (T extends Text ? string : T) & StoredTypeCheck<T>,
 > =
   & T
   & StoredTypeCheck<Value>
@@ -383,3 +383,42 @@ export function hasError(value: unknown): value is Unavailable<"error"> {
 export function isObsolete(value: unknown): value is Unavailable<"obsolete"> {
   return isUnavailable(value) && value.reason === "obsolete";
 }
+
+/** A UTF-16 replacement in the version read by the handler. */
+export interface TextChange {
+  /** First replaced code unit. */
+  from: number;
+
+  /** Exclusive end. */
+  to: number;
+
+  /** Replacement text. */
+  insert: string;
+}
+
+/** A persistent position that moves with its source field. */
+export type Anchor = { readonly offset: number };
+
+/** A half-open highlight in a stored text field. */
+export type TextRange = { readonly from: number; readonly to: number };
+
+/** Positions indexed by the identifier of their holding field. */
+export type FieldAnchors = ReadonlyMap<string, number>;
+
+/** A stored string with versioned edits and persistent positions. */
+export type Text = string & {
+  /** Number of committed edits. */
+  readonly version: number;
+
+  /** Replaces disjoint ranges in the handler's snapshot. */
+  applyChanges(changes: readonly TextChange[]): void;
+
+  /** Makes a position, optionally from an earlier selection. */
+  anchor(offset: number, version?: number): Anchor;
+
+  /** Makes a highlight, optionally from an earlier selection. */
+  range(from: number, to: number, version?: number): TextRange;
+};
+
+/** Reads the offsets attached to a stored text field. */
+export declare function anchorsOf(field: Text): FieldAnchors;

@@ -693,6 +693,15 @@ impl<'a> Schema<'a> {
             .map(|p| p[1].1)
             .min();
         for (&id, slot) in &relation.fields {
+            if slot.storage == StorageClass::CollaborativeText {
+                require(
+                    matches!(relation.source, RelationSource::Stored)
+                        && !slot.ty.optional
+                        && slot.nested_path.is_none()
+                        && self.ty(slot.ty.ty)? == &TypeDef::String,
+                    InvalidRelationShape,
+                )?;
+            }
             self.storable(slot.ty.ty)?;
             self.field_type(&slot.ty)?;
             self.optional_policy(slot.floor)?;

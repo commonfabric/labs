@@ -19,6 +19,26 @@ pub struct Member {
 }
 
 impl Member {
+    /// Looks up the actual field in this member's authenticated world.
+    /// Callers still read or stage it under the acting session's policy.
+    pub fn resolve_text(
+        &self,
+        reader: &crate::VerifiedPlan,
+        provider: &crate::VerifiedPlan,
+        world: &crate::runtime::World,
+        interface: commonfabric_core_ir::plan::InterfaceId,
+        field: commonfabric_core_ir::plan::ExportFieldId,
+        write: bool,
+    ) -> Result<crate::runtime::collaborative::Address, Refusal> {
+        if self.plan != provider.hash() {
+            return Err(Refusal::Refused);
+        }
+        let input = reader
+            .member_text(interface, field, provider, write)
+            .map_err(|_| Refusal::Refused)?;
+        world.inputs.get(&input).cloned().ok_or(Refusal::Refused)
+    }
+
     /// Resolves an admitted send against the host's current instance binding.
     /// The host binds provider state and runs the returned handler under the
     /// original acting session, including the provider's caller requirements.
