@@ -4064,6 +4064,11 @@ nothing more. When the browsing scope ends while the run goes on, the embedder
 aborts `scopeEnds`, and the run lists, finds and reaches none of the scope's
 locked-down sessions from then on.
 
+The runner can pass `--allow-tool start_browsing` when it supplies browsing
+inputs to the harness. The CLI rejects that flag without those inputs. The job
+cannot request session tools such as `browser_sessions` through `--allow-tool`.
+Those tools belong to the browsing run the job starts.
+
 Nothing decides, before a job starts, whether it browses (CFC BD33). A run with
 a browser host and the person's consent to its words has a `BrowsingStarter`
 (`src/browsing/starter.ts`) and the tool `start_browsing`

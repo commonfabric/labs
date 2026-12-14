@@ -24,7 +24,7 @@ import {
   PROFILE_UNAVAILABLE,
 } from "../../src/local-jobs/lane.ts";
 import { createLocalJobApi } from "../../src/local-jobs/api.ts";
-import { scriptedJob } from "../fixtures/scripted-job.ts";
+import { answerReply, scriptedJob } from "../fixtures/scripted-job.ts";
 import { browserChild, delegatedBrowse } from "./fixtures/delegated-browse.ts";
 
 import type { LocalJobProfile } from "../../src/local-jobs/profiles.ts";
@@ -2056,6 +2056,60 @@ describe("local-jobs/lane", () => {
 
       /** The tools of a job under `ASK` that may start browsing runs. */
       const STARTING_TOOLS = [...ASK.tools, LOCAL_JOB_START_BROWSING_TOOL];
+
+      it("answers an ordinary question and offers start_browsing only with consent", async () => {
+        const store = LocalJobStore.open(":memory:");
+        const workRoot = await Deno.makeTempDir();
+        const script = scriptedJob(() => answerReply("Titan"));
+        const profile = {
+          ...ASK,
+          tools: ["read_file"],
+          browserHost: true,
+          model: "scripted",
+        };
+        const lane = new LocalJobLane({
+          store,
+          workRoot,
+          profiles: new Map([["ask", profile]]),
+          maxConcurrent: 1,
+          harnessDeps: script.deps,
+        });
+        try {
+          await lane.start();
+          for (const context of [CONSENT, { person: CONSENT.person }]) {
+            const id = idOf(
+              store.enqueue("cfs:weaver", "ask", crypto.randomUUID(), {
+                ...DECLARED,
+                task: "Name a moon of Saturn.",
+                resultSchema: {
+                  type: "object",
+                  properties: { answer: { type: "string" } },
+                  required: ["answer"],
+                },
+                context,
+              }),
+            );
+            lane.kick();
+            const job = await reached(store, id, "completed", "failed");
+            expect(job.errorDetail).toBeUndefined();
+            expect(job.state).toBe("completed");
+          }
+          const tools = script.requests.map((request) =>
+            request.tools.map((tool) => tool.toolId)
+          );
+          expect(tools).toHaveLength(2);
+          expect(tools[0]).toContain("start_browsing");
+          expect(tools[1]).not.toContain("start_browsing");
+          for (const offered of tools) {
+            expect(offered).toContain("read_file");
+            expect(offered).not.toContain("browser_sessions");
+          }
+        } finally {
+          await lane.stop();
+          store.close();
+          await Deno.remove(workRoot, { recursive: true });
+        }
+      });
 
       const done = {
         outcome: "completed" as const,

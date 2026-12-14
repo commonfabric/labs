@@ -2534,6 +2534,33 @@ test("parseCfHarnessCliArgs rejects unknown subagent profiles", async () => {
   );
 });
 
+test("rejects `--allow-tool start_browsing` without the embedder's browsing inputs", async () => {
+  await assertRejects(
+    () =>
+      parseCfHarnessCliArgs(
+        ["--prompt", "hi", "--allow-tool", "start_browsing"],
+        { cwd: "/tmp/project", env: {} },
+      ),
+    Error,
+    "allowed tools must be one or more of",
+  );
+});
+
+test("rejects session tools on a job even with browsing inputs", async () => {
+  await assertRejects(
+    () =>
+      parseCfHarnessCliArgs(
+        ["--prompt", "hi", "--allow-tool", "browser_sessions"],
+        {
+          env: {},
+          browsing: { person: "did:key:zPerson", authorizedBy: "intent-1" },
+        },
+      ),
+    Error,
+    "allowed tools must be one or more of",
+  );
+});
+
 test("parseCfHarnessCliArgs rejects browser as a parent allow-tool", async () => {
   await assertRejects(
     () =>

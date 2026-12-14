@@ -107,6 +107,9 @@ export const READING_RUN_TOOL_IDS: ReadonlySet<BuiltinToolId> = new Set(
   ["give_value"] as const,
 );
 
+/** A job can start a browsing run. Only that run manages sessions (CFC BD33). */
+export const BROWSING_START_TOOL_ID = "start_browsing" as const;
+
 /**
  * The main agent's browsing tools, which exist only in a run that has a
  * browser host's sessions to manage. None of them reads a page.
@@ -341,7 +344,7 @@ export const withheldToolIds = (
     ...(availability.progressAvailable ? [] : ["report_progress" as const]),
     ...(availability.clientActionsAvailable ? [] : CLIENT_ACTION_TOOL_IDS),
     ...(availability.browsingAvailable ? [] : BROWSING_MAIN_TOOL_IDS),
-    ...(availability.browsingStartAvailable ? [] : ["start_browsing" as const]),
+    ...(availability.browsingStartAvailable ? [] : [BROWSING_START_TOOL_ID]),
     ...(availability.browsingAvailable && availability.loomCommandsAvailable
       ? []
       : ["loom_search_released" as const, "state_need" as const]),
@@ -381,7 +384,7 @@ export const parentToolIdsForBacking = (
     ...(availability.progressAvailable ? ["report_progress" as const] : []),
     ...(availability.clientActionsAvailable ? CLIENT_ACTION_TOOL_IDS : []),
     ...(availability.browsingAvailable ? BROWSING_MAIN_TOOL_IDS : []),
-    ...(availability.browsingStartAvailable ? ["start_browsing" as const] : []),
+    ...(availability.browsingStartAvailable ? [BROWSING_START_TOOL_ID] : []),
   ].filter((toolId, index, ids) =>
     !withheld.has(toolId) && ids.indexOf(toolId) === index
   );
