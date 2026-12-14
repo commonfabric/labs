@@ -84,6 +84,7 @@ pub enum State {
 /// The latest verified observation for this follow, supplied by the
 /// staging worker. Keeping it outside SQLite avoids stale observations
 /// surviving a restart.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Stage {
     pub publisher: PrincipalId,
     pub observed_digest: Option<Hash>,

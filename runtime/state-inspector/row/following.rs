@@ -222,6 +222,36 @@ fn holding(db: &Connection, store: &Store, follows: &[Follow]) -> Result<BTreeMa
     Ok(at)
 }
 
+// A replacement records the original follow's decision, its paired
+// follow and the first signed installation in consecutive log entries.
+fn replacement_origin(
+    db: &Connection,
+    sequence: u64,
+    id: &Hash,
+    follows: &BTreeMap<Hash, &Follow>,
+) -> Result<bool> {
+    if sequence < 3 {
+        return Ok(false);
+    }
+    let change = |at: u64| -> Result<Json> {
+        let bytes: Vec<u8> = db.query_row(
+            "SELECT change FROM follow_log WHERE sequence=?",
+            [at],
+            |row| row.get(0),
+        )?;
+        Ok(rmp_serde::from_slice(&bytes)?)
+    };
+    let original: Hash = serde_json::from_value(change(sequence - 2)?["Replacement"].clone())?;
+    let created: Hash = serde_json::from_value(change(sequence - 1)?["Follow"][0].clone())?;
+    Ok(created == *id
+        && follows.get(&original).is_some_and(|f| {
+            f.replacement_applied
+                && f.origin.owner == follows[id].origin.owner
+                && f.settings == follows[id].settings
+                && f.target.lineage != follows[id].target.lineage
+        }))
+}
+
 fn difference(diff: &Difference) -> Json {
     let items = |r: &Reach| {
         r.0.iter()
@@ -356,7 +386,43 @@ pub fn inspect(
         publications.read(&source, Some(id), &mut json!({}))?;
     }
     let follows = follows(store, &publications, report)?;
-    let plans = succession(db, store, space, report)?;
+    let mut plans = succession(db, store, space, report)?;
+    let mut directory = BTreeMap::new();
+    let installs = store
+        .admin_changes(0)?
+        .into_iter()
+        .filter_map(|(batch, _, change)| {
+            if let commonfabric_core_store::space::AdminChange::Install { lineage, plan, .. } =
+                change
+            {
+                Some((batch, (lineage, plan)))
+            } else {
+                None
+            }
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut wanted = BTreeSet::new();
+    for link in commonfabric_core_exec::space_instance::following::release_links(store)? {
+        if let Some(&(lineage, plan)) = installs.get(&link.batch)
+            && link.plan == plan
+        {
+            wanted.extend([plan, link.prior]);
+            directory.insert(hex(&link.record), (lineage, link));
+        }
+    }
+    if !wanted.is_empty() {
+        read_plans(db, &wanted, &mut plans)?;
+        for hash in wanted {
+            if let Some(bytes) = commonfabric_core_exec::space_instance::following::release_bytes(
+                store,
+                commonfabric_core_ir::plan::PlanHash(hash),
+            )? && let Ok((plan, actual)) = decode_hashed_executable(&bytes)
+                && actual.0 == hash
+            {
+                plans.insert(hash, (plan.header.lineage.0, reach(&plan)?));
+            }
+        }
+    }
     let history = holding(db, store, &follows);
     report["followHistoryValid"] = json!(history.is_ok());
     let active = history.unwrap_or_default();
@@ -387,11 +453,22 @@ pub fn inspect(
         let signature =
             verify_statement(&signed, None, server.as_ref().unwrap_or(&u.server), 0).is_ok();
         by_digest.insert(digest.clone(), records.len());
+        if let Some((lineage, link)) = directory.get(&digest) {
+            report["succession"].as_array_mut().unwrap().push(json!({
+                "lineage":hex(lineage),"plan":hex(&link.plan),"priorPlan":hex(&link.prior),
+                "batchPosition":position(link.position),"admittedBy":"follow","recordDigest":digest,
+                "followId":hex(&id),"number":position(number),"releaseDigest":hex(&u.release_digest)
+            }));
+        }
         let f = by_id.get(&id);
         let prior = installed.insert(id, (number, u.release_digest, u.position));
         let held = f.is_some_and(|f| {
             active.get(&sequence) == Some(&id)
-                && f.origin.position < u.position
+                && (f.origin.position < u.position
+                    || f.origin.position == u.position
+                        && prior.is_none()
+                        && directory.contains_key(&digest)
+                        && replacement_origin(db, sequence, &id, &by_id).unwrap_or(false))
                 && f.origin.owner.0 == u.owner.digest()
                 && f.target.publisher.0 == u.publisher.digest()
                 && f.target.lineage == u.lineage

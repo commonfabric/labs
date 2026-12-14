@@ -24,7 +24,8 @@ fn can_upgrade_plan(
     match actor.1 {
         None => super::can_upgrade_plan(members, PrincipalId(actor.0), space, lineage, candidate),
         Some(proof) => {
-            proof.actor().0 == actor.0
+            proof.automatic()
+                && proof.actor().0 == actor.0
                 && proof.space() == space
                 && proof.follow().target.lineage == lineage.0
                 && candidate.header.lineage == lineage

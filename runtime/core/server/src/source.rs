@@ -582,6 +582,9 @@ impl Offer {
             }
         }
         // Running instances need a migration before their layout can change.
+        if store.is_lineage_followed(lineage.0)? {
+            return Err(SaveError::Refused);
+        }
         if store.installation(lineage)?.is_some() {
             store.check_layout(self.plans.last().unwrap().installed.verified().executable())?;
         }

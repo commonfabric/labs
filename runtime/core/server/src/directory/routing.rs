@@ -124,6 +124,15 @@ impl Peer {
         )
     }
 
+    pub(super) fn permits_follow(
+        &self,
+        name: &str,
+        verb: commonfabric_core_exec::space_instance::following::Verb,
+    ) -> bool {
+        self.verified.permits(views::LINEAGE.0, name)
+            && (!self.session.acts_for || verb as u32 >= 25)
+    }
+
     pub(super) fn permits(&self, verb: SpaceVerbId) -> bool {
         let Some((name, _)) = SPACE_VERBS.iter().find(|(_, v)| *v == verb) else {
             return false;
@@ -453,8 +462,24 @@ impl Shared {
         };
         let invitation = matches!(&request,Request::View(ClientMessage::Subscribe(m),o) if m.instance == live.instance && m.view==5 && o.once)
             || matches!(&request,Request::View(ClientMessage::Event(m),_) if m.instance == live.instance && m.handler==SpaceVerbId::Redeem as u32);
+        let publication = branch.is_none()
+            && peer.verified.covers(&id)
+            && match &request {
+                Request::View(ClientMessage::Subscribe(m), _) => {
+                    m.instance == live.instance && m.view == 16
+                }
+                Request::Resolve(_, Some(a)) => {
+                    a.entity() == Some(&commonfabric_core_address::Entity::SpaceInstance)
+                        && a.tokens() == ["releases"]
+                        && live.core.store().list_publications()?.iter().any(|p| {
+                            p.audience
+                        == commonfabric_core_exec::space_instance::following::Audience::Everyone
+                        })
+                }
+                _ => false,
+            };
         if peer.registry.principal(&peer.token).is_none()
-            || membership.is_none() && !invitation
+            || membership.is_none() && !invitation && !publication
             || invitation
                 && (branch.is_some() || peer.session.acts_for || !peer.verified.owner_metadata())
             || branch.is_some_and(|id| live.branch(peer, id).is_none())
@@ -474,7 +499,7 @@ impl Shared {
         }
         if let Request::View(ClientMessage::Event(m), _) = &request {
             let now = crate::lifecycle::now() as f64;
-            if peer.verified.live(now as u64 / 1000 * 1000).is_err() {
+            if peer.verified.live(now as u64).is_err() {
                 let mut batch = frame();
                 batch.outcomes.push(EventOutcome {
                     client_event_id: m.client_event_id.clone(),
@@ -525,9 +550,8 @@ impl Shared {
                 && let Some(current) = live.instance_plan(peer, instance, None)
                 && previous != current.hash.0
                 && let Some(bytes) = live
-                    .reader
-                    .borrow_mut()
-                    .read(|s| s.plan_bytes(commonfabric_core_ir::plan::PlanHash(previous)))?
+                    .core
+                    .executable_bytes(commonfabric_core_ir::plan::PlanHash(previous))?
                 && let Ok(old) = commonfabric_core_ir::plan::decode_executable(&bytes)
                 && let Some(verb) = old
                     .handlers
@@ -655,7 +679,7 @@ impl Shared {
             Request::Describe(m) => live
                 .instance_plan(peer, m.instance, branch)
                 .and_then(|p| {
-                    let mut d = p.describe(m, access, peer)?;
+                    let mut d = p.describe(m, access, peer, &live.core)?;
                     if branch.is_none()
                         && let Some(files) = live
                             .core
@@ -677,7 +701,7 @@ impl Shared {
             Request::View(ClientMessage::Subscribe(m), options)
                 if access.can_read()
                     || options.once
-                    || m.instance == live.instance && m.view == 1 =>
+                    || m.instance == live.instance && matches!(m.view, 1 | 16) =>
             {
                 // A socket dispatches one request at a time. Other writers can
                 // only remove subscriptions while this projection runs.
@@ -797,6 +821,44 @@ impl Shared {
                 return Ok(());
             }
             Request::View(ClientMessage::Event(m), _) if m.instance == live.instance => {
+                if (21..=27).contains(&m.handler) {
+                    let result = match self.follow_event(live, peer, m, branch) {
+                        Ok(out) => out,
+                        Err(error) => {
+                            slot.fence();
+                            return Err(error);
+                        }
+                    };
+                    let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
+                    if committed && branch.is_none() {
+                        if let Err(error) = self.refresh_following(live) {
+                            slot.fence();
+                            return Err(error);
+                        }
+                        if m.handler == 27
+                            && let Some(engine) = live.engine.take()
+                        {
+                            engine.retire();
+                        }
+                        if m.handler <= 24 {
+                            self.following.changed(id);
+                        }
+                    }
+                    return live.publish(
+                        peer,
+                        Some(EventOutcome {
+                            client_event_id: m.client_event_id.clone(),
+                            kind: result,
+                        }),
+                        committed,
+                        branch,
+                        match m.handler {
+                            21..=24 => Publication::Releases,
+                            27 => Publication::Space,
+                            _ => Publication::Private,
+                        },
+                    );
+                }
                 let Some(&(_, verb)) = SPACE_VERBS.iter().find(|(_, v)| *v as u32 == m.handler)
                 else {
                     peer.refuse(&request);
@@ -1026,6 +1088,7 @@ impl Shared {
 }
 
 enum Publication {
+    Releases,
     Home(SpaceId),
     Merge,
     Space,
@@ -1072,6 +1135,22 @@ impl Live {
 
     pub(super) fn publish_response(&mut self, instance: SpaceId) -> HostResult<()> {
         self.release(None, true, None, Publication::Application(instance))
+    }
+
+    pub(super) fn publication_changed(&mut self, installed: bool) -> HostResult<()> {
+        if installed && let Some(engine) = self.engine.take() {
+            engine.retire();
+        }
+        self.release(
+            None,
+            true,
+            None,
+            if installed {
+                Publication::Space
+            } else {
+                Publication::Private
+            },
+        )
     }
 
     fn publish(
@@ -1138,6 +1217,9 @@ impl Live {
                             return false;
                         }
                         (None, Publication::Application(_)) => return true,
+                        (None, Publication::Releases) if !matches!(demand.view, 15 | 16) => {
+                            return true;
+                        }
                         (None, Publication::Private)
                             if demand.view < 6
                                 || peer.access(self) != Some(Role::Owner)

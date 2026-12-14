@@ -158,8 +158,24 @@ impl Client {
         settings: Settings,
         id: Id,
     ) -> Result<Json> {
-        self.owner_call(base, "follow", follow_args(source, settings)?, id)
-            .await
+        let mut args = follow_args(source, settings)?;
+        if let Some(s) = source
+            && self.credentials.signer.did() == &self.principal
+        {
+            let mut proof = self.principal.digest().to_vec();
+            proof.extend((now() + 3_600_000).to_le_bytes());
+            let claim = [
+                b"cf-row/releases/viewer\0".as_slice(),
+                &self.deployment.digest(),
+                &space_id(&s.address)?,
+                &s.lineage,
+                &proof,
+            ]
+            .concat();
+            proof.extend(self.credentials.signer.try_sign(&claim)?);
+            args["viewerProof"] = json!(hex::encode(proof));
+        }
+        self.owner_call(base, "follow", args, id).await
     }
 
     pub async fn unfollow(&mut self, base: &Address, lineage: Option<Id>, id: Id) -> Result<Json> {
@@ -192,7 +208,8 @@ impl Client {
             self.check_authority(base)?;
             return self.subscribe(base, *instance, 16, read, true).await;
         }
-        self.read(&export(base, "releases")?, read).await
+        let (address, instance, _) = self.lookup(&export(base, "releases")?).await?;
+        self.subscribe(&address, instance, 16, read, true).await
     }
 
     pub async fn follows(&mut self, base: &Address) -> Result<Json> {

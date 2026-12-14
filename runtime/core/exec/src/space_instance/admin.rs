@@ -190,7 +190,7 @@ pub(super) struct Administration {
     versions: BTreeMap<LineageId, Vec<(u64, Option<Saved>)>>,
     receipts: HashMap<(PrincipalId, Hash), std::result::Result<Saved, SaveRefusal>>,
     creations: HashMap<(PrincipalId, Hash), (InstanceView, u64)>,
-    instances: BTreeMap<Id, InstanceView>,
+    pub(super) instances: BTreeMap<Id, InstanceView>,
     binders: BTreeMap<(Id, InputId), Vec<(u64, PrincipalId)>>,
     removed: HashSet<Id>,
     root_made: bool,
@@ -541,6 +541,9 @@ impl SpaceInstance {
     /// Return the lock and dependencies at the original save position.
     pub fn save_files(&self, actor: PrincipalId, saved: Saved) -> Result<(Vec<u8>, Vec<[u8; 32]>)> {
         self.owner(actor)?;
+        if let Some(files) = self.release_files(saved)? {
+            return Ok(files);
+        }
         let row = projection::get(
             &self.store,
             projection::SAVES,
@@ -660,8 +663,7 @@ impl SpaceInstance {
         }
         let saved = self.admin.current(lineage).ok_or(INVALID)?;
         let source = self
-            .store
-            .source_bundle(saved.plan_hash)?
+            .installed_source(saved.plan_hash)?
             .filter(|b| Some(b.bundle_hash) == saved.bundle_id)
             .ok_or(INVALID)?;
         Ok((saved, source))
@@ -689,11 +691,7 @@ impl SpaceInstance {
     }
 
     pub(super) fn plan(&self, hash: PlanHash) -> binding::Result<ExecutablePlan> {
-        let bytes = self
-            .store
-            .reader()?
-            .read(|s| s.plan_bytes(hash))?
-            .ok_or(INVALID)?;
+        let bytes = self.executable_bytes(hash)?.ok_or(INVALID)?;
         Ok(decode_executable(&bytes)?)
     }
 }
@@ -912,7 +910,16 @@ impl SpaceInstance {
             refusal = Some(SaveRefusal::MigrationRequired);
         }
         if downgrade && plan_hash != verified.hash() {
-            refusal = Some(SaveRefusal::Downgrade);
+            // FOLLOW-47. After unfollow, recompiling earlier modules against
+            // the release lock is a new revision. The ordinary upgrade checks
+            // above still require the lock to extend the current one.
+            let from_release = match previous {
+                Some(saved) if branch.is_none() => self.release_files(saved)?.is_some(),
+                _ => false,
+            };
+            if !from_release {
+                refusal = Some(SaveRefusal::Downgrade);
+            }
         }
         let present_revision = previous.map(|s| s.revision);
         let matches = match request.condition {

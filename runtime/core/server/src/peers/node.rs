@@ -304,6 +304,12 @@ pub enum Notice {
 }
 
 pub enum Request {
+    Releases {
+        source: Key,
+        lineage: Key,
+        proof: Vec<u8>,
+    },
+    Material(commonfabric_core_abi::material::MaterialRequest),
     Stage(Query),
     Subscribe(Query),
     Repair(RepairRequest),
@@ -322,6 +328,17 @@ impl Request {
     pub(super) fn decode(peer: &Peer, kind: Kind, data: &[u8]) -> Outcome<Self> {
         Ok(match kind {
             Kind::Hello | Kind::Proof => return Err(Refusal),
+            Kind::Releases => {
+                let [source, lineage, proof] = fields(data)?;
+                Self::Releases {
+                    source: fixed(source)?,
+                    lineage: fixed(lineage)?,
+                    proof: proof.to_vec(),
+                }
+            }
+            Kind::Material => Self::Material(
+                commonfabric_core_abi::material::MaterialRequest::decode(data).ok_or(Refusal)?,
+            ),
             Kind::Stage => Self::Stage(Query::decode(peer, data)?),
             Kind::Subscribe => Self::Subscribe(Query::decode(peer, data)?),
             Kind::Push => {
@@ -432,6 +449,8 @@ impl Incoming {
 }
 
 pub enum Reply {
+    Releases(Vec<u8>),
+    Material(commonfabric_core_abi::material::MaterialResponse),
     Ack,
     Rows(RemoteStageResponse),
     Lease(Lease, RemoteStageResponse),
@@ -477,6 +496,8 @@ impl Reply {
 
     fn encode(self, peer: &Peer, kind: Kind) -> Outcome<Vec<u8>> {
         match (kind, self) {
+            (Kind::Releases, Self::Releases(bytes)) => Ok(bytes),
+            (Kind::Material, Self::Material(response)) => response.encode().ok_or(Refusal),
             (Kind::Stage, Self::Rows(image)) => image.encode(),
             (Kind::Subscribe, Self::Lease(lease, image)) => pack(&[
                 &lease.encode()?,

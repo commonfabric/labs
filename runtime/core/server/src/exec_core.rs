@@ -14,7 +14,9 @@ mod seed;
 mod tests;
 use demand::Demand;
 pub(crate) mod install;
-pub use install::{PatternSpace, UpgradeAuthority, authorize_pattern_upgrade};
+pub use install::{
+    Offer as UpgradeOffer, PatternSpace, UpgradeAuthority, authorize_pattern_upgrade,
+};
 mod projection;
 mod provider;
 mod text;
@@ -612,8 +614,9 @@ impl BrowserBindings {
         };
         let decline = |class| finish(refused(class));
         if let Some(auth) = self.roots.sessions.get(&actor.id)
-            && (auth.live(request.admitted_at_ms() as u64).is_err()
-                || auth.live(crate::lifecycle::now()).is_err())
+            // The directory checked the grant at admission. A device
+            // linked during this tick was absent at the tick's start.
+            && auth.live(crate::lifecycle::now().max(request.admitted_at_ms() as u64)).is_err()
         {
             return decline(ReasonClass::Policy);
         }

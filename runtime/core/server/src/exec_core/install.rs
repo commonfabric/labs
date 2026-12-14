@@ -269,22 +269,56 @@ pub struct PatternSpace {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpgradeAuthority {
     Owner,
-    /// Reserved for proof of a published successor under LIFE-60.
-    SuccessorVersion,
+    SuccessorVersion {
+        follow_id: [u8; 32],
+        release: [u8; 32],
+    },
 }
 
-/// Decides LIFE-59 at execution. LIFE-60 leaves the proof of succession
-/// unspecified, so a matching lineage alone confers no authority.
+use commonfabric_core_exec::upgrade::follow::Admission;
+
+/// Only the host submits a verified release. Ordinary offers use the
+/// session principal and can never acquire authority from a plan hash.
+pub enum Offer<'a> {
+    Direct(Option<PlanHash>),
+    Follow(&'a Admission),
+}
+
+impl From<Option<PlanHash>> for Offer<'_> {
+    fn from(hash: Option<PlanHash>) -> Self {
+        Self::Direct(hash)
+    }
+}
+
+impl From<PlanHash> for Offer<'_> {
+    fn from(hash: PlanHash) -> Self {
+        Self::Direct(Some(hash))
+    }
+}
+
+/// LIFE-60 decides both cases at the current writer prefix.
 pub fn authorize_pattern_upgrade(
     actor: PrincipalId,
     space: &PatternSpace,
-    _lineage: impl Into<Option<LineageId>>,
-    _offered: impl Into<Option<PlanHash>>,
+    lineage: impl Into<Option<LineageId>>,
+    offered: Offer<'_>,
 ) -> Result<UpgradeAuthority, RefusalReason> {
-    if role(actor, &space.roles) == Some(Role::Owner) {
-        Ok(UpgradeAuthority::Owner)
-    } else {
-        Err(RefusalReason::class(ReasonClass::Policy))
+    match offered {
+        Offer::Direct(_) if role(actor, &space.roles) == Some(Role::Owner) => {
+            Ok(UpgradeAuthority::Owner)
+        }
+        Offer::Follow(proof)
+            if proof.automatic()
+                && proof.actor() == actor
+                && proof.space() == space.id
+                && lineage.into() == Some(LineageId(proof.follow().target.lineage)) =>
+        {
+            Ok(UpgradeAuthority::SuccessorVersion {
+                follow_id: proof.follow().follow_id,
+                release: proof.digest(),
+            })
+        }
+        _ => Err(RefusalReason::class(ReasonClass::Policy)),
     }
 }
 
@@ -297,7 +331,16 @@ impl PatternSpace {
         offer: Option<(LineageId, PlanHash)>,
     ) -> Result<UpgradeAuthority, RefusalReason> {
         let (lineage, hash) = offer.unzip();
-        authorize_pattern_upgrade(actor, self, lineage, hash)
+        self.decide(actor, lineage, Offer::Direct(hash))
+    }
+
+    pub(crate) fn decide(
+        &self,
+        actor: PrincipalId,
+        lineage: Option<LineageId>,
+        offer: Offer<'_>,
+    ) -> Result<UpgradeAuthority, RefusalReason> {
+        authorize_pattern_upgrade(actor, self, lineage, offer)
     }
 
     /// Stages a save or upgrade in the event's overlay only after admission.

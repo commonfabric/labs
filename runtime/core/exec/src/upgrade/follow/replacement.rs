@@ -194,6 +194,20 @@ impl Replacement<'_> {
         if !writer.has_plan(self.next.hash())? {
             return Err(binding::Error::Format("Missing replacement plan"));
         }
+        self.record_generation(writer, position, recorded_at_ms, self.next.hash())
+    }
+
+    /// Records the map alongside a private executable generation.
+    pub fn record_generation(
+        &self,
+        writer: &Writer<'_>,
+        position: u64,
+        recorded_at_ms: i64,
+        installed: PlanHash,
+    ) -> binding::Result<Digest> {
+        if installed != self.next.hash() || writer.is_lineage_followed(self.target.lineage)? {
+            return Err(binding::Error::Format("Conflicting replacement plan"));
+        }
         writer.mark_replacement_applied(self.follow.follow_id)?;
         writer.record_follow(
             Origin {

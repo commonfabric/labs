@@ -49,6 +49,8 @@ pub enum Kind {
     Fence,
     Spend,
     Record,
+    Releases,
+    Material,
 }
 
 impl Kind {
@@ -56,7 +58,7 @@ impl Kind {
         use Kind::*;
         [
             Hello, Proof, Stage, Subscribe, Push, Repair, Heartbeat, Release, Revoke, Role, Home,
-            Fence, Spend, Record,
+            Fence, Spend, Record, Releases, Material,
         ]
         .into_iter()
         .find(|k| *k as u8 == tag)

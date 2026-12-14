@@ -79,6 +79,43 @@ impl Image {
         let mut image: Self = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
         for (index, event) in events.iter().enumerate() {
             match event.target.as_slice() {
+                target
+                    if target
+                        == (commonfabric_core_store::events::EventTarget {
+                            instance: live.instance,
+                            handler: commonfabric_core_exec::space_instance::following::Verb::Apply
+                                as u32,
+                            owning_row: None,
+                        })
+                        .encode() =>
+                {
+                    if !event.outcome.applied() {
+                        image.position += 1;
+                        continue;
+                    }
+                    let [code, lock, _] = event.arguments.as_slice() else {
+                        return Err(INVALID.into());
+                    };
+                    let (plan, hash) =
+                        commonfabric_core_ir::plan::decode_hashed_executable(&code.value)
+                            .map_err(|_| INVALID)?;
+                    if hash.0 != event.plan_hash {
+                        return Err(INVALID.into());
+                    }
+                    let lineage = plan.header.lineage;
+                    let revision = image.version(lineage).map_or(0, |v| v.revision) + 1;
+                    image.install(
+                        Saved {
+                            lineage,
+                            revision,
+                            plan_hash: hash,
+                            bundle_id: None,
+                            position: index as u64 + 1,
+                        },
+                        lock.value.clone(),
+                        code.value.clone(),
+                    );
+                }
                 b"cf-space/remove" => image.remove(
                     event
                         .arguments

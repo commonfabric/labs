@@ -537,6 +537,8 @@ async fn t_space_10_only_the_requested_space_is_disclosed() {
     let mut expected: Vec<_> = core::SPACE_VIEWS
         .iter()
         .copied()
+        .chain(core::following::VIEWS.iter().map(|v| v.1))
+        .chain(core::following::VERBS.iter().map(|v| v.0))
         .chain(core::SPACE_VERBS.iter().map(|(name, _)| *name))
         .filter(|name| {
             !matches!(

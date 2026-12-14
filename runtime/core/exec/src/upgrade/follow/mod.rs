@@ -81,6 +81,7 @@ pub struct Material<'a> {
 /// lineage to this plan. It supplies no session, gesture or write integrity.
 pub struct Admission {
     follow: Follow,
+    automatic: bool,
     occasion: Occasion,
     number: u64,
     digest: Digest,
@@ -155,8 +156,32 @@ impl Publication {
         prior: Option<&VerifiedPlan<'_>>,
         material: Material<'_>,
     ) -> Option<Admission> {
+        self.check_release(follow, at, prior, material, None)
+    }
+
+    /// A named release still needs the chain, base, revision and material
+    /// checks. Its owner supplies authority independently at commit.
+    pub fn for_owner(
+        &self,
+        follow: Follow,
+        at: Occasion,
+        prior: Option<&VerifiedPlan<'_>>,
+        material: Material<'_>,
+        number: u64,
+    ) -> Option<Admission> {
+        self.check_release(follow, at, prior, material, Some(number))
+    }
+
+    fn check_release(
+        &self,
+        follow: Follow,
+        at: Occasion,
+        prior: Option<&VerifiedPlan<'_>>,
+        material: Material<'_>,
+        owner: Option<u64>,
+    ) -> Option<Admission> {
         if !self.current(&follow, at)
-            || follow.settings.mode != Mode::Auto
+            || owner.is_none() && follow.settings.mode != Mode::Auto
             || material.plan.header.lineage.0 != follow.target.lineage
             || prior.is_some_and(|p| p.header.lineage != material.plan.header.lineage)
         {
@@ -171,7 +196,8 @@ impl Publication {
             })
             .collect();
         let target = self.0.iter().rev().find(|e| {
-            e.number > follow.installed_number
+            owner.is_none_or(|n| n == e.number)
+                && e.number > follow.installed_number
                 && matches!(e.declaration, Declaration::Release { base, .. }
                 if base <= follow.installed_number)
                 && !retracted.contains(&e.number)
@@ -188,7 +214,7 @@ impl Publication {
         };
         let expected_bundle = follow.settings.keeps_source.then_some(*bundle).flatten();
         if target.publisher != follow.target.publisher.0
-            || target.time.checked_add(follow.settings.hold_ms)? > at.now_ms
+            || owner.is_none() && target.time.checked_add(follow.settings.hold_ms)? > at.now_ms
             || material.plan.hash().0 != *plan
             || content_hash(material.lock) != *lock
             || material.bundle != expected_bundle
@@ -211,6 +237,7 @@ impl Publication {
             .and_then(|e| e.plan());
         Some(Admission {
             follow,
+            automatic: owner.is_none(),
             occasion: at,
             number: target.number,
             digest: target.digest,
@@ -243,6 +270,10 @@ fn installation(f: Follow, space: Digest) -> FollowInstallation {
 }
 
 impl Admission {
+    pub fn automatic(&self) -> bool {
+        self.automatic
+    }
+
     /// FOLLOW-27 and LABEL-99 fix attribution at follow creation.
     pub fn actor(&self) -> PrincipalId {
         self.follow.origin.owner
@@ -296,6 +327,7 @@ impl Admission {
         )
     }
 
+    /// RULING-PENDING(FOLLOW-37). Hash-bound statements require successor trust.
     /// RULING-PENDING(LABEL-97). Record after cutover. The publisher signed
     /// the adjacent releases, even when the installation skipped a release.
     pub fn evidence(&self) -> Option<Evidence> {
