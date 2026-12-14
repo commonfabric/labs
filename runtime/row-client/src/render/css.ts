@@ -85,6 +85,12 @@ const properties = new Set([
   "z-index",
 ]);
 
+/** Properties with restricted values that cannot be transition targets. */
+function styleProperty(name: string) {
+  return properties.has(name) || name === "background" ||
+    name === "font-variant-numeric";
+}
+
 const custom = /^--[a-zA-Z0-9_-]+$/;
 const number = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
 const length =
@@ -133,6 +139,14 @@ function safeValue(
     !value || value.length > 4096 ||
     /[^a-zA-Z0-9_ #.,%+*/()'"\t\r\n-]/.test(value) || /\/\*/.test(value)
   ) return false;
+  // The background shorthand also accepts images. Only admit literal colors.
+  if (property === "background") {
+    return /^(?:#[0-9a-f]{3,4}|#[0-9a-f]{6}|#[0-9a-f]{8}|transparent|white|black)$/i
+      .test(value);
+  }
+  if (property === "font-variant-numeric") {
+    return /^(?:normal|tabular-nums|proportional-nums)$/.test(value);
+  }
   if (property === "position") {
     return /^(relative|sticky|static|absolute)$/.test(value);
   }
@@ -224,7 +238,7 @@ export function writeStyle(
     return false;
   };
   const allowed = (key: string, text: string) =>
-    (properties.has(key) || custom.test(key)) && safeValue(key, text, defined);
+    (styleProperty(key) || custom.test(key)) && safeValue(key, text, defined);
   if (whole) {
     if (typeof value === "string") {
       const parts = value.split(";").map((s) => s.trim()).filter(Boolean).map(
@@ -245,7 +259,7 @@ export function writeStyle(
     }
     element.removeAttribute("style");
   } else {
-    if (!properties.has(property) && !custom.test(property)) return false;
+    if (!styleProperty(property) && !custom.test(property)) return false;
     if (typeof value === "string" && safeValue(property, value, defined)) {
       element.style.setProperty(property, value);
       return true;

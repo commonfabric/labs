@@ -112,6 +112,7 @@ async function browserRuntime(
   }
   let stopped = false;
   let ending = false;
+  let restartDelay: number | undefined;
   const connections = new Map<string, Promise<DeviceConnection>>();
   const statementKey = "cf.row.delegation." + server.identity;
   const remember: RecordStatement = (_verb, bytes) => {
@@ -145,6 +146,16 @@ async function browserRuntime(
     : route;
   async function end(message: EndSession) {
     if (ending || stopped) return;
+    if (
+      current && pattern && message.kind === "closing" &&
+      message.reason === "restart"
+    ) {
+      // A directory rebind retires the browser engine. Reopen the whole
+      // subscription through the tab journal, as for a transport loss.
+      restartDelay = message.retryAfterMs ?? 0;
+      primary.socket.close();
+      return;
+    }
     ending = true;
     release();
     try {
@@ -172,6 +183,21 @@ async function browserRuntime(
       );
     }
   }
+
+  /** Rechecks the pinned deployment after the requested restart interval. */
+  async function reconnect() {
+    if (restartDelay !== undefined) {
+      const delay = restartDelay;
+      restartDelay = undefined;
+      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+      if (stopped || ending) return;
+      if ((await deployment()).identity !== server.identity) {
+        throw new Error("Deployment identity changed");
+      }
+    }
+    if (!stopped && !ending) await session.boot();
+  }
+
   function connect(did: string) {
     if (stopped || ending) throw new Error("Session closed");
     const cached = connections.get(did);
@@ -249,7 +275,7 @@ async function browserRuntime(
             document.body.replaceChildren(
               element("p", "Connection interrupted. Reconnecting…"),
             );
-            session.boot().catch(report);
+            reconnect().catch(report);
           }
         }, { once: true });
       },
@@ -299,7 +325,7 @@ async function browserRuntime(
         if (pending) {
           document.body.append(
             element(
-              "p",
+              "output",
               "Device linked. Recording the delegation is pending.",
             ),
           );

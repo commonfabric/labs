@@ -1,6 +1,7 @@
 //! Binds each installed lineage to its durable owner before seeding state.
 
 use super::*;
+use commonfabric_core_store::instances::{Binding, Instance};
 use serde::Serialize;
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -25,6 +26,7 @@ pub(super) struct State {
     pub descriptor: Vec<u8>,
     pub inputs: BTreeMap<InputId, FieldUse>,
     pub rows: Vec<SeedRow>,
+    bound: Vec<ConfirmedRow>,
 }
 
 /// Reads the configured application alongside the plan currently installed on it.
@@ -214,6 +216,28 @@ impl BrowserBindings {
             if previous.as_ref().is_some_and(|old| old != &current) {
                 return Err("Incompatible installed state bindings".into());
             }
+            // A directory root with explicit bindings stores the values on
+            // the instance. Its descriptor has no installer-supplied columns.
+            // Resolve both halves of each writable slot from this plan's lock.
+            let mut bound = Vec::new();
+            if root
+                && inputs.is_empty()
+                && let Some(instance) = store.reader()?.read(|s| s.root_instance())?
+                && instance.id.as_bytes() == &owner
+                && instance.plan == *hash
+                && let bindings = store.reader()?.read(|s| s.bindings(instance.id))?
+                && !bindings.is_empty()
+            {
+                let policy = resolve_inputs(store, plan, instance, &bindings, &mut bound)?;
+                bound.retain(|row| !row.row.field_labels.is_empty());
+                if bound
+                    .iter()
+                    .any(|row| plan.relations[&row.relation].scope != Scope::PerSpace)
+                {
+                    return Err("Expected space-scoped root bindings".into());
+                }
+                inputs = policy.inputs;
+            }
             if pending
                 .insert(
                     lineage,
@@ -222,6 +246,7 @@ impl BrowserBindings {
                         descriptor: descriptor.unwrap_or(serde_json::to_vec(&current)?),
                         inputs,
                         rows: current.rows,
+                        bound,
                     },
                 )
                 .is_some()
@@ -365,13 +390,111 @@ impl PatternSpace {
     }
 }
 
+/// Matches the value and writable slots to columns in the saved plan lock.
+fn resolve_inputs(
+    store: &Store,
+    plan: &ExecutablePlan,
+    instance: Instance,
+    bindings: &BTreeMap<InputId, Binding>,
+    rows: &mut Vec<ConfirmedRow>,
+) -> HostResult<BrowserPolicy> {
+    let files = store
+        .source_bundle(instance.plan)?
+        .and_then(|s| s.files)
+        .ok_or("Missing root source")?;
+    let mut policy = BrowserPolicy {
+        instance: *instance.id.as_bytes(),
+        ..Default::default()
+    };
+    crate::directory::application::bind_inputs(
+        plan,
+        Some(&files.lock),
+        &mut policy,
+        bindings,
+        rows,
+        &commonfabric_core_kernel::LabelDictionary::new().public(),
+    )
+    .ok_or("Invalid root bindings")?;
+    Ok(policy)
+}
+
+/// Mints the shared state site for a singleton or member collection.
+fn space_state(
+    identity: &SpaceIdentity,
+    owner: Id,
+    lineage: LineageId,
+    relation: RelationId,
+) -> Id {
+    let mut site = lineage.0;
+    site[..4].copy_from_slice(&relation.0.to_le_bytes());
+    mint(
+        identity,
+        &Cause::State {
+            owner,
+            site: SiteId(site),
+            partition: Partition::Space,
+        },
+    )
+}
+
+impl State {
+    /// A rebind retires the engine. Bring its singleton fields to the
+    /// committed binding values before loading the next browser image.
+    pub(super) fn apply_bindings(
+        &self,
+        store: &mut Store,
+        lineage: LineageId,
+        identity: &SpaceIdentity,
+    ) -> HostResult<()> {
+        if self.bound.is_empty() {
+            return Ok(());
+        }
+        let mut updates = Vec::new();
+        let mut reader = store.reader()?;
+        for bound in &self.bound {
+            let relation = bound.relation;
+            let key = RelationKey { lineage, relation };
+            let id = space_state(identity, Id::from_bytes(self.owner), lineage, relation);
+            let prior = reader.read(|s| s.get(key, id.as_bytes()))?;
+            let mut row = if let Some(row) = prior.as_ref() {
+                if row.owner != self.owner || row.partition != 0 {
+                    return Err("Invalid root state owner".into());
+                }
+                row.clone()
+            } else {
+                let mut row = empty(*id.as_bytes(), self.owner, 0, &store.indexes(key)?);
+                row.fields.extend(bound.row.fields.clone());
+                row
+            };
+            // Only explicitly supplied fields have a binding label, including
+            // public values. Defaults must not reset neighboring fields.
+            for (&field, &label) in &bound.row.field_labels {
+                row.fields.insert(field, bound.row.fields[&field].clone());
+                row.field_labels.insert(field, label);
+            }
+            if prior.as_ref() != Some(&row) {
+                updates.push((key, row));
+            }
+        }
+        if !updates.is_empty() {
+            LabelStore::open(store)?.write(store, |tx| {
+                for (key, row) in updates {
+                    tx.upsert_row(key, &row)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+}
+
 /// Prepares a root from its saved lock and any authorized initial text rows.
 /// The writer derives the principal, column map, IDs and labels.
 pub(crate) fn initial_state(
     store: &mut Store,
-    instance: commonfabric_core_store::instances::Instance,
+    instance: Instance,
     actor: PrincipalId,
-    bindings: &BTreeMap<InputId, commonfabric_core_store::instances::Binding>,
+    bindings: &BTreeMap<InputId, Binding>,
     bytes: Option<&[u8]>,
 ) -> HostResult<commonfabric_core_exec::space_instance::InitialState> {
     use commonfabric_core_store::instances::Source;
@@ -383,21 +506,7 @@ pub(crate) fn initial_state(
         .installed
         .verified()
         .executable();
-    let files = store
-        .source_bundle(instance.plan)?
-        .and_then(|s| s.files)
-        .ok_or("Missing root source")?;
-    let mut policy = BrowserPolicy::default();
-    let mut rows = Vec::new();
-    crate::directory::application::bind_inputs(
-        plan,
-        Some(&files.lock),
-        &mut policy,
-        bindings,
-        &mut rows,
-        &commonfabric_core_kernel::LabelDictionary::new().public(),
-    )
-    .ok_or("Invalid root bindings")?;
+    let policy = resolve_inputs(store, plan, instance, bindings, &mut Vec::new())?;
     let mut seed = Bootstrap::default();
     let identity = store.space_identity()?;
     // A member collection lives in the interface index. Its input and
@@ -423,16 +532,7 @@ pub(crate) fn initial_state(
             .outputs
             .first_key_value()
             .ok_or("Missing member order")?;
-        let mut site = plan.header.lineage.0;
-        site[..4].copy_from_slice(&field.relation.0.to_le_bytes());
-        let collection = mint(
-            &identity,
-            &Cause::State {
-                owner: instance.id,
-                site: SiteId(site),
-                partition: Partition::Space,
-            },
-        );
+        let collection = space_state(&identity, instance.id, plan.header.lineage, field.relation);
         seed.members.insert(
             id.0,
             MemberInput {
