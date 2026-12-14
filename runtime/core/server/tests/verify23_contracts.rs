@@ -151,6 +151,19 @@ impl Deployment {
         Self { child, addr }
     }
 
+    #[cfg(unix)]
+    fn shutdown(mut self) {
+        assert!(
+            Command::new("kill")
+                .arg("-TERM")
+                .arg(self.child.0.id().to_string())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(self.child.0.wait().unwrap().success());
+    }
+
     fn crash(mut self) {
         self.child.0.kill().unwrap();
         let status = self.child.0.wait().unwrap();
@@ -345,8 +358,12 @@ import {pattern,handler,UI,searchText,type PatternState,type Default} from '@com
 interface Item {title:string;body:string}
 interface State {needle:Default<string,"alpha">; items:Default<Item[],[]>}
 const add=handler<{},State>((_,s)=>{ s.items.push({title:"alpha result",body:"beta"}); });
+const remove=handler<{},State>((_,s)=>{
+    const row=s.items.find(r=>r.title==="alpha result");
+    if(row!==undefined)s.items.remove(row);
+});
 export const List=pattern((s:PatternState<State>)=>({
-    add:add(s), count:s.items.length,
+    add:add(s), remove:remove(s), count:s.items.length,
     hits:searchText(s.items,s.needle,{fields:r=>[r.title]}).map(hit=>hit.row.title),
     [UI]:<div>{searchText(s.items,s.needle,{
         fields:r=>[r.title,r.body],weights:[2,1],prefix:true
@@ -363,6 +380,16 @@ async fn save(s: &mut Socket, space: [u8; 32], lock: Vec<u8>, revision: u8) -> (
             "count:s.items.length,also:s.items.length",
         )
     };
+    save_source(s, space, lock, revision, source).await
+}
+
+async fn save_source(
+    s: &mut Socket,
+    space: [u8; 32],
+    lock: Vec<u8>,
+    revision: u8,
+    source: String,
+) -> (Vec<u8>, [u8; 32]) {
     let msg = SourceMessage::SavePattern {
         request_id: 1,
         space: space.to_vec(),
@@ -597,7 +624,7 @@ async fn search_view(server: &Deployment, app: Space, desc: &Described) -> (Sock
     .await
 }
 
-fn check_index(path: &Path) {
+fn check_indexes(path: &Path, expected: &[usize]) {
     let db =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap();
@@ -618,15 +645,99 @@ fn check_index(path: &Path) {
             "{name}"
         );
     }
-    let members: usize = db
-        .query_row(
-            "SELECT count(*) FROM search_members JOIN search_formats USING(idx)
-         JOIN text_sites USING(idx) WHERE ready=1",
-            [],
-            |r| r.get(0),
+    let mut sites = db
+        .prepare(
+            "SELECT count(m.n) FROM search_formats JOIN text_sites USING(idx)
+             LEFT JOIN search_members m USING(idx) WHERE ready=1 GROUP BY idx ORDER BY idx",
         )
         .unwrap();
-    assert_eq!(members, 1);
+    let counts = sites
+        .query_map([], |r| r.get::<_, usize>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(counts, expected);
+    let members: usize = db
+        .query_row("SELECT count(*) FROM search_members", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(members, expected.iter().sum::<usize>());
+}
+
+fn shows_result(rows: &[u8]) -> bool {
+    rows.windows(12).any(|s| s == b"r\0e\0s\0u\0l\0t\0")
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t_search_5_empty_index_tracks_directory_writes_across_restarts_and_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Deployment::launch(dir.path(), false);
+    let mut owner = server.connect(1).await;
+    let (_, app, desc, lock) = list(&mut owner, 10).await;
+    let db = sharded_path(&dir.path().join("spaces/data"), app.0).join("space.sqlite");
+    let (_browser, empty) = search_view(&server, app, &desc).await;
+    assert!(!shows_result(&empty.rows));
+    check_indexes(&db, &[0]);
+
+    let mut viewer = server.connect(1).await;
+    let hits = export(&desc, "hits");
+    let initial = subscribe(&mut viewer, app, hits).await;
+    assert_value(&initial.rows, Value::Array(vec![]));
+    receipt(&invoke(&mut owner, add(app, &desc, 4)).await);
+    let (frame, _) = FrameMessage::decode_batch(&receive(&mut viewer).await).unwrap();
+    assert_eq!(frame.deltas.len(), 1);
+    assert!(shows_result(&frame.deltas[0].delta));
+    check_indexes(&db, &[1]);
+    // Directory mutations retire the browser engine. Reopen it while
+    // the same process still owns the space.
+    assert!(shows_result(&search_view(&server, app, &desc).await.1.rows));
+    server.shutdown();
+
+    let server = Deployment::launch(dir.path(), true);
+    let mut owner = server.connect(1).await;
+    check_indexes(&db, &[1]);
+    check_list(&mut owner, app, &desc).await;
+    assert!(shows_result(&search_view(&server, app, &desc).await.1.rows));
+    server.shutdown();
+
+    // The writer has only the durable site catalog until a browser connects.
+    let server = Deployment::launch(dir.path(), true);
+    let mut owner = server.connect(1).await;
+    let desc = describe(&mut owner, app).await;
+    let mut remove = add(app, &desc, 5);
+    remove.handler = export(&desc, "remove");
+    receipt(&invoke(&mut owner, remove).await);
+    check_indexes(&db, &[0]);
+    assert!(!shows_result(
+        &search_view(&server, app, &desc).await.1.rows
+    ));
+    receipt(&invoke(&mut owner, add(app, &desc, 6)).await);
+    server.crash();
+
+    check_indexes(&db, &[1]);
+    let server = Deployment::launch(dir.path(), false);
+    let mut owner = server.connect(1).await;
+    check_list(&mut owner, app, &desc).await;
+    assert!(shows_result(&search_view(&server, app, &desc).await.1.rows));
+    // The first site now searches only bodies. A second site searches
+    // titles and displays the matching row's body.
+    let source = LIST.replace("[r.title,r.body],weights:[2,1]", "[r.body]").replace(
+        "</div>",
+        "{searchText(s.items,s.needle,{fields:r=>[r.title]}).slice(0,10).map(hit=><p>{hit.row.body}</p>)}</div>",
+    );
+    let (_, hash) = save_source(&mut owner, app.0, lock, 2, source).await;
+    let upgraded = describe(&mut owner, app).await;
+    assert_eq!(upgraded.plan_hash.0, hash);
+    assert_ne!(hash, desc.plan_hash.0);
+    check_list(&mut owner, app, &upgraded).await;
+    let (_, first) = search_view(&server, app, &upgraded).await;
+    assert!(!shows_result(&first.rows));
+    assert!(first.rows.windows(8).any(|s| s == b"b\0e\0t\0a\0"));
+    check_indexes(&db, &[1, 1]);
+    let mut remove = add(app, &upgraded, 7);
+    remove.handler = export(&upgraded, "remove");
+    receipt(&invoke(&mut owner, remove).await);
+    check_indexes(&db, &[0, 0]);
 }
 
 #[tokio::test]
@@ -660,7 +771,7 @@ async fn t_call_1_23_sigkill_preserves_receipt_grant_save_and_postings() {
         // The first kill follows the commit acknowledgement immediately.
         // The second leaves a live engine subscription and a populated index.
         if restart == 1 {
-            check_index(&db);
+            check_indexes(&db, &[1]);
         }
         let server = Deployment::launch(dir.path(), true);
         let mut owner = server.connect(1).await;
@@ -674,11 +785,7 @@ async fn t_call_1_23_sigkill_preserves_receipt_grant_save_and_postings() {
         assert_eq!(after.plan_hash, desc.plan_hash);
         check_list(&mut reader, app, &after).await;
         let (_view, first) = search_view(&server, app, &after).await;
-        assert!(
-            first.rows.windows(12).any(|s| s == b"r\0e\0s\0u\0l\0t\0"),
-            "{:?}",
-            first.rows
-        );
+        assert!(shows_result(&first.rows), "{:?}", first.rows);
         if restart == 0 {
             server.crash();
         }

@@ -11,12 +11,101 @@ use std::cell::RefCell;
 
 pub type Sites = BTreeMap<LineageId, BTreeMap<QueryId, Site>>;
 
+/// Binds publication to the source lineage so a directory writer can find
+/// its projections without loading unrelated plans. A definition without a
+/// lineage cannot establish that directory writes reached the index.
+fn definition(lineage: LineageId, hash: PlanHash, id: QueryId) -> Vec<u8> {
+    let mut bytes = lineage.0.to_vec();
+    bytes.extend(hash.0);
+    bytes.extend(id.0.to_le_bytes());
+    bytes.extend(commonfabric_core_store::search::sqlite_version().as_bytes());
+    bytes
+}
+
+impl ExecSpaceCore {
+    /// Reads the published ordinals under the directory writer lock. An
+    /// event can arrive before any browser has opened the space.
+    pub(crate) fn directory_text(
+        store: &Store,
+        plan: Option<&ExecutablePlan>,
+        hash: PlanHash,
+        overlay: &EventOverlay,
+    ) -> binding::Result<DirectoryText> {
+        let mut batch = DirectoryText::default();
+        if overlay.upserts.is_empty() && overlay.deletes.is_empty() {
+            return Ok(batch);
+        }
+        let plan = plan.ok_or(Error::Format("Missing application plan"))?;
+        let lineage = plan.header.lineage;
+        if overlay.upserts.iter().any(|(k, _)| k.lineage != lineage)
+            || overlay.deletes.iter().any(|(k, _)| k.lineage != lineage)
+        {
+            return Err(Error::Format(
+                "Application write outside the installed lineage",
+            ));
+        }
+        let db = rusqlite::Connection::open_with_flags(
+            store.path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='text_sites')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(batch);
+        }
+        let mut published = db
+            .prepare("SELECT idx, definition FROM text_sites WHERE substr(definition,1,32)=?")?
+            .query_map([lineage.0], |r| {
+                Ok((r.get::<_, Vec<u8>>(1)?, r.get::<_, u32>(0)?))
+            })?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        for (&id, query) in &plan.queries {
+            if published.is_empty() {
+                break;
+            }
+            if let Some(ordinal) = published.remove(&definition(lineage, hash, id)) {
+                let site = Site::new(plan, query, ordinal)
+                    .ok_or(Error::Format("Invalid published search site"))?;
+                batch.sites.entry(lineage).or_default().insert(id, site);
+            }
+        }
+        // A plan change can reassign every ordinal from the first mismatch.
+        batch.retire = published.into_values().min();
+        Ok(batch)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct DirectoryText {
+    sites: Sites,
+    pending: Batch,
+    retire: Option<u32>,
+}
+
+impl DirectoryText {
+    pub(crate) fn prepare(&self) -> impl DeriveHook + '_ {
+        Prepare(self.sites.clone(), &self.pending)
+    }
+
+    pub(crate) fn write(&self, writer: &Writer, compact: bool) -> binding::Result<()> {
+        if let Some(first) = self.retire {
+            writer.retire_text_sites(first)?;
+        }
+        self.pending.write(writer, compact)
+    }
+}
+
 pub(super) fn install(
     store: &mut Store,
     assets: &PlanAssets,
     sites: &mut Sites,
     demand: Option<(PlanHash, &BTreeSet<QueryId>)>,
 ) -> HostResult<()> {
+    if demand.is_none() {
+        sites.clear();
+    }
     let mut ordinal = 0_u32;
     for (hash, asset) in assets.roots() {
         let verified = asset.installed.verified();
@@ -33,14 +122,19 @@ pub(super) fn install(
             {
                 continue;
             }
-            let mut definition = hash.0.to_vec();
-            definition.extend(id.0.to_le_bytes());
-            definition.extend(commonfabric_core_store::search::sqlite_version().as_bytes());
+            let definition = definition(plan.header.lineage, *hash, id);
             let relation = key(plan, site.relation);
             // A single oversized projection can exceed even an indivisible
             // batch. Keep the scan evaluator until the index can be published.
             let rebuild = match prepare(store, relation, &site, &definition) {
-                Err(Error::WalBudgetExceeded) => continue,
+                Err(Error::WalBudgetExceeded) => {
+                    // A reset can roll back along with the publication change.
+                    // Retire the old definition before any writes use the new plan.
+                    if demand.is_none() {
+                        store.write(|w| w.retire_text_sites(site.index.id))?;
+                    }
+                    continue;
+                }
                 result => result?,
             };
             if rebuild {
@@ -336,22 +430,13 @@ mod tests {
         plan
     }
 
-    #[test]
-    fn interrupted_large_text_backfill_recovers_within_the_wal_bound() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db");
-        let plan = search_plan();
-        let hash = executable_hash(&plan).unwrap();
-        let file = dir.path().join("search.plan");
-        std::fs::write(&file, encode_executable(&plan).unwrap()).unwrap();
-        let assets = PlanAssets::load(&[file]).unwrap();
-        let site = Site::new(&plan, &plan.queries[&QUERY], 0).unwrap();
-        let relation = key(&plan, REL);
-        let mut store = Store::open(&path).unwrap();
-        store.install_plan(&plan).unwrap();
+    fn large_backfill(store: &mut Store, plan: &ExecutablePlan, indexed: u32) -> Site {
+        let site = Site::new(plan, &plan.queries[&QUERY], 0).unwrap();
+        let relation = key(plan, REL);
+        store.install_plan(plan).unwrap();
         let indexes = store.indexes(relation).unwrap();
         store
-            .write(|w| w.prepare_text_site(site.index, b"unfinished"))
+            .write(|w| w.prepare_text_site(site.index, b"previous"))
             .unwrap();
         // Distinct long tokens keep the partial posting list larger than one WAL batch.
         for start in (0..1024_u32).step_by(8) {
@@ -362,12 +447,10 @@ mod tests {
                         id[..4].copy_from_slice(&n.to_be_bytes());
                         let mut row = empty(id, [0; 32], 0, &indexes);
                         let value = format!("alpha {n:04}{}", "x".repeat(3000));
-                        row.fields.insert(
-                            KEY.0,
-                            Stored::Text(Text::from(value.as_str()).index_key().to_vec()),
-                        );
+                        row.fields
+                            .insert(KEY.0, Stored::text(&Text::from(value.as_str())));
                         w.upsert(relation, &row)?;
-                        if n < 960 {
+                        if n < indexed {
                             change(w, &site, None, Some(&row))?;
                         }
                     }
@@ -375,6 +458,20 @@ mod tests {
                 })
                 .unwrap();
         }
+        site
+    }
+
+    #[test]
+    fn interrupted_large_text_backfill_recovers_within_the_wal_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let plan = search_plan();
+        let hash = executable_hash(&plan).unwrap();
+        let file = dir.path().join("search.plan");
+        std::fs::write(&file, encode_executable(&plan).unwrap()).unwrap();
+        let assets = PlanAssets::load(&[file]).unwrap();
+        let mut store = Store::open(&path).unwrap();
+        large_backfill(&mut store, &plan, 960);
         drop(store);
         for restart in 0..2 {
             let mut store = Store::open(&path).unwrap();
@@ -395,6 +492,43 @@ mod tests {
             assert!(sites[&plan.header.lineage].contains_key(&QUERY));
             assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
             assert_matches_scan(&store, &plan, &sites[&plan.header.lineage], Some(1024));
+        }
+    }
+
+    #[test]
+    fn oversized_replaced_site_stays_unpublished_on_demand() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let plan = search_plan();
+        let hash = executable_hash(&plan).unwrap();
+        let file = dir.path().join("search.plan");
+        std::fs::write(&file, encode_executable(&plan).unwrap()).unwrap();
+        let assets = PlanAssets::load(&[file]).unwrap();
+        let mut store = Store::open(&path).unwrap();
+        let site = large_backfill(&mut store, &plan, 1024);
+        store
+            .write(|w| w.publish_text_site(site.index, b"previous"))
+            .unwrap();
+        // Secure deletion of the old postings exceeds one WAL transaction.
+        assert!(matches!(
+            store.write(|w| w.prepare_text_site(site.index, b"replacement")),
+            Err(Error::WalBudgetExceeded)
+        ));
+        let mut sites = Sites::new();
+        let queries = [QUERY].into();
+        for demand in [None, Some((hash, &queries))] {
+            install(&mut store, &assets, &mut sites, demand).unwrap();
+            assert!(sites.is_empty());
+            let db = rusqlite::Connection::open_with_flags(
+                &path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let published: usize = db
+                .query_row("SELECT count(*) FROM text_sites", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(published, 0);
+            assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
         }
     }
 
