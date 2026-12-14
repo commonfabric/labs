@@ -12,10 +12,7 @@ const TEST: &str = include_str!("../../compiler/tests/fixtures/pattern-test/main
 const PATTERN: &str = include_str!("../../compiler/tests/fixtures/pattern-test/main.tsx");
 
 fn fixture() -> TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("main.tsx"), PATTERN).unwrap();
-    fs::write(dir.path().join("main.test.ts"), TEST).unwrap();
-    dir
+    scenario(PATTERN, TEST)
 }
 
 fn run(dir: &Path, args: &[&str], code: i32) -> String {
@@ -163,4 +160,174 @@ fn kept_stores_reopen_and_reproduce_the_batch_log_by_seed() {
     assert!(first == batches(u64::MAX));
     assert!(first != batches(0));
     assert_eq!(fs::read_dir(dir.path().join("kept")).unwrap().count(), 3);
+}
+
+fn scenario(pattern: &str, test: &str) -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.tsx"), pattern).unwrap();
+    fs::write(dir.path().join("main.test.ts"), test).unwrap();
+    dir
+}
+
+#[test]
+fn finds_sibling_fields_and_mapped_buttons_in_the_active_projection() {
+    let dir = scenario(
+        r#"import {
+  type Default, handler, pattern, type PatternState, type PerSession, UI,
+} from "@commonfabric/pattern-language";
+type State = {
+  pieces: Default<{ title: string }[], []>;
+  query: PerSession<Default<string, "">>;
+  selected: Default<string, "">;
+};
+const search = handler<{ value: string }, State>(({ value }, s) => {
+  s.query = value;
+});
+const add = handler<{ title: string }, State>(({ title }, s) => {
+  s.pieces.push({ title });
+});
+const select = handler<{ title: string }, State>(({ title }, s) => {
+  s.selected = title;
+});
+export default pattern((s: PatternState<State>) => {
+  const choose = select(s);
+  return {
+    add: add(s), selected: s.selected, query: s.query,
+    [UI]: <section>
+      {s.pieces.map((p) => <span>{p.title}</span>)}
+      <input aria-label="Search summaries" onChange={search(s)} />
+      {s.pieces.filter((p) => p.title.includes(s.query.trim())).map((p) => (
+        <div>
+          {p.title !== "" && (
+            <button onClick={() => choose({ title: p.title })}>{p.title}</button>
+          )}
+        </div>
+      ))}
+    </section>,
+  };
+});"#,
+        r#"import { button, field, test } from "@commonfabric/pattern-language/test";
+import Grid from "./main.tsx";
+export const search = test("search summaries", (t) => {
+  const owner = t.owner("Ada");
+  const grid = Grid({});
+  return [
+    owner.fills(field("Search summaries"), " EGGS "),
+    owner.sees(grid.query, " EGGS "),
+  ];
+});
+export const buttons = test("mapped buttons", (t) => {
+  const owner = t.owner("Ada");
+  const grid = Grid({});
+  return [
+    owner.lacks(button("Empty grid", grid)),
+    owner.sends(grid.add, { title: "MILK" }),
+    owner.sends(grid.add, { title: "EGGS" }),
+    owner.presses(button("EGGS", grid)),
+    owner.sees(grid.selected, "EGGS"),
+    owner.fills(field("Search summaries"), " EGGS "),
+    owner.lacks(button("MILK", grid)),
+    owner.presses(button("EGGS", grid)),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS search summaries\nPASS mapped buttons\n"
+    );
+    let path = dir.path().join("main.test.ts");
+    let test = fs::read_to_string(&path).unwrap();
+    fs::write(&path, test.replace(r#"button("MILK""#, r#"button("EGGS""#)).unwrap();
+    let failure = run(dir.path(), &["main.test.ts"], 1);
+    assert!(
+        failure.contains("unexpected or ambiguous control"),
+        "{failure}"
+    );
+    assert!(failure.contains(r#"button "EGGS""#), "{failure}");
+}
+
+#[test]
+fn sessions_isolate_filters_share_preferences_and_commit_space_changes() {
+    let dir = scenario(
+        r#"import {
+  type Default, handler, pattern, type PatternState, type PerSession, type PerUser,
+} from "@commonfabric/pattern-language";
+type State = {
+  filter: PerSession<Default<string, "">>;
+  preference: PerUser<Default<string, "">>;
+  archived: Default<boolean, false>;
+};
+const edit = handler<{ text: string }, State>(({ text }, s) => {
+  s.filter = text;
+  s.preference = text;
+});
+const archive = handler<{ value: boolean }, State>(({ value }, s) => {
+  s.archived = value;
+});
+export default pattern((s: PatternState<State>) => ({
+  edit: edit(s), archive: archive(s),
+  filter: s.filter, preference: s.preference, archived: s.archived,
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Spaces from "./main.tsx";
+export const tabs = test("two tabs and a writer", (t) => {
+  const owner = t.owner("Ada");
+  const second = t.owner("second");
+  const writer = t.writer("Ben");
+  const spaces = Spaces({});
+  return [
+    owner.sends(spaces.edit, { text: "first" }),
+    second.sees(spaces.filter, ""),
+    second.sees(spaces.preference, "first"),
+    second.sends(spaces.edit, { text: "second" }),
+    owner.sees(spaces.filter, "first"),
+    owner.sees(spaces.preference, "second"),
+    writer.sees(spaces.preference, ""),
+    second.sends(spaces.archive, { value: true }),
+    owner.sees(spaces.archived, true),
+    writer.sees(spaces.archived, true),
+    owner.sends(spaces.archive, { value: false }),
+    second.sees(spaces.archived, false),
+    second.sees(spaces.filter, "second"),
+  ];
+});"#,
+    );
+    // In the native plan each action indexes a session. Give the second
+    // session the founder's principal and keep the writer independent.
+    let mut plan =
+        commonfabric_core_compiler::compile_test_file(dir.path().join("main.test.ts")).unwrap();
+    let principals = &mut plan.tests[0].principals;
+    principals[1] = principals[0].clone();
+    let run = |path| {
+        let report = commonfabric_core_workloads::pattern_test::run_test_plan(&plan, 0, path);
+        assert!(report.tests[0].passed, "{report}");
+        report.tests.into_iter().next().unwrap().batch_log
+    };
+    assert!(run(None) == run(Some(dir.path())));
+}
+
+#[test]
+fn binds_current_principal_and_preserves_missing_record_fields() {
+    let dir = scenario(
+        r#"import {
+  type Confidential, type CurrentPrincipal, pattern, type PatternState,
+} from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T, readonly [{
+  type: "https://commonfabric.org/cfc/atom/User";
+  subject: CurrentPrincipal;
+}]>;
+type State = { access: Private<{ address?: string; name: string }> };
+export default pattern((s: PatternState<State>) => ({ name: s.access.name }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Directory from "./main.tsx";
+export const access = test("private record", (t) => {
+  const owner = t.owner("Ada");
+  const dir = Directory({ access: { name: "Team" } });
+  return [owner.sees(dir.name, "Team")];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS private record\n"
+    );
 }

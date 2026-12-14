@@ -232,6 +232,8 @@ struct Instance<'a> {
 }
 struct Runner<'a> {
     actors: Vec<setup::Actor>,
+    // Steps and ephemeral rows use session indices. Durable rows use the principal.
+    session_principals: Vec<usize>,
     instances: Vec<Instance<'a>>,
     store: Store,
     labels: LabelDictionary,

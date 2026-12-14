@@ -120,6 +120,19 @@ pub(super) fn datum(
     v: &Json,
     label: &TimedLabel,
 ) -> Result<Datum> {
+    input_datum(plan, ty, v, label, None)
+}
+
+pub(super) fn input_datum(
+    plan: &ExecutablePlan,
+    ty: TypeId,
+    v: &Json,
+    label: &TimedLabel,
+    mut shape: Option<&Shape>,
+) -> Result<Datum> {
+    while let Some(Shape::Optional(inner)) = shape {
+        shape = Some(inner);
+    }
     let child = |ty, v| datum(plan, ty, v, label);
     let values = || {
         v.as_object()
@@ -130,7 +143,7 @@ pub(super) fn datum(
     let value = match &plan.types[ty.0 as usize] {
         TypeDef::Unit => Value::Undefined,
         TypeDef::Optional { .. } if v.is_null() => Value::Undefined,
-        TypeDef::Optional { value } => Value::Some(child(*value, v)?),
+        TypeDef::Optional { value } => Value::Some(input_datum(plan, *value, v, label, shape)?),
         TypeDef::Bool => Value::Bool(v.as_bool().ok_or_else(fail)?),
         TypeDef::String => Value::Text(v.as_str().ok_or_else(fail)?.into()),
         TypeDef::Principal => Value::Principal(v.as_str().ok_or_else(fail)?.into()),
@@ -139,7 +152,13 @@ pub(super) fn datum(
             v.as_array()
                 .ok_or_else(fail)?
                 .iter()
-                .map(|v| child(*element, v))
+                .map(|v| {
+                    let item = match shape {
+                        Some(Shape::Array(item)) => Some(item.as_ref()),
+                        _ => None,
+                    };
+                    input_datum(plan, *element, v, label, item)
+                })
                 .collect::<Result<_>>()?,
         ),
         TypeDef::Row { fields } => Value::Record(
@@ -149,13 +168,27 @@ pub(super) fn datum(
                 .map(|((&id, f), v)| Ok((id.0, child(f.ty, v)?)))
                 .collect::<Result<_>>()?,
         ),
-        TypeDef::Record { fields } => Value::Record(
-            fields
-                .iter()
-                .zip(values())
-                .map(|((&id, f), v)| Ok((id, child(f.ty, v)?)))
-                .collect::<Result<_>>()?,
-        ),
+        TypeDef::Record { fields } => {
+            // Slot numbers follow the complete schema, even when a preceding
+            // optional field is absent from the supplied record.
+            if let Some(Shape::Record(names)) = shape {
+                let mut record = PlanTable::new();
+                for ((name, shape), (&id, f)) in names.iter().zip(fields) {
+                    if let Some(value) = v.get(name).filter(|v| !f.optional || !v.is_null()) {
+                        record.insert(id, input_datum(plan, f.ty, value, label, Some(shape))?);
+                    }
+                }
+                Value::Record(record)
+            } else {
+                Value::Record(
+                    fields
+                        .iter()
+                        .zip(values())
+                        .map(|((&id, f), v)| Ok((id, child(f.ty, v)?)))
+                        .collect::<Result<_>>()?,
+                )
+            }
+        }
         _ => return Err(fail()),
     };
     Ok(Datum::new(value, label.clone()))
