@@ -56,10 +56,16 @@ async function open(
     person.origin + "/probe.wasm",
     (route) => route.fulfill({ contentType: "application/wasm", path: wasm }),
   );
-  const html =
-    '<!doctype html><main></main><script type=module src="/probe.js"></script>';
+  // Start on the deployment's discovery page and await module evaluation
+  // before using the authenticated probe on each new document.
+  const load = async () => {
+    await page.setContent("<!doctype html><main></main>");
+    await page.evaluate(async (url) => {
+      await import(url);
+    }, url);
+  };
   await page.goto(person.origin + "/.well-known/cf-server");
-  await page.setContent(html);
+  await load();
   let reloads = 0;
   const did = await page.evaluate(
     ({ seed, identity, space }) =>
@@ -135,6 +141,12 @@ async function open(
           root,
         },
       ),
+    async click(name: string, index = 0) {
+      await page.getByRole("button", { name, exact: true }).nth(index).click({
+        timeout: 4000,
+      });
+      return page.evaluate(() => document.chatProbe.clicked());
+    },
     read: (instance: string, name: string) =>
       page.evaluate(
         ({ instance, name }) => document.chatProbe.read(instance, name),
@@ -149,7 +161,7 @@ async function open(
     async reload() {
       await page.evaluate(() => document.chatProbe.close());
       await page.reload();
-      await page.setContent(html);
+      await load();
       reloads++;
       expect(
         await page.evaluate(
@@ -389,11 +401,11 @@ async function profile(enabled: boolean) {
                 "Vote for Salad",
               ]);
               const choice = child.ui!.refs[0];
-              const vote = await ada.invoke(linked, "vote", {
-                row: choice,
-                relation: entry.lock.relations.active["entry#Planner.choices"],
-              });
+              expect(parent.dom?.buttons).toContain("Vote for Soup");
+              await ada.read(id, "[UI]");
+              const vote = await ada.click("Vote for Soup");
               expect(vote.kind).toBe("committed");
+              expect(vote.instance).toBe(linked);
               const posted = await ada.invoke(id, "post", {
                 row: occurrence,
                 relation: entry.lock.relations.active["entry#Planner.polls"],
@@ -408,20 +420,34 @@ async function profile(enabled: boolean) {
               if (enabled) {
                 expect(result.ui?.text).toContain("Soup leads, 1 to 0");
               } else expect(result.kind).toBe("refusal");
-              if (enabled) {
-                expect(result.ui?.refs.filter((r) => r === linked))
-                  .toHaveLength(2);
-              }
               const ballot = await bea.read(linked, "[UI]");
               const second = ballot.ui?.refs.find((r) => r !== choice);
               if (!second) throw new Error("Missing Salad");
-              const answer = await bea.invoke(linked, "vote", {
-                row: second,
-                relation: entry.lock.relations.active["entry#Planner.choices"],
-              });
+              if (enabled) {
+                expect(
+                  result.dom?.buttons.filter((b) => b === "Vote for Salad"),
+                ).toHaveLength(2);
+                await bea.read(ids.chat, "[UI]");
+              }
+              const answer = enabled
+                ? await bea.click("Vote for Salad")
+                : await bea.invoke(linked, "vote", {
+                  row: second,
+                  relation:
+                    entry.lock.relations.active["entry#Planner.choices"],
+                });
               expect(answer.kind).toBe("committed");
+              const tally = await ada.read(id, "[UI]");
+              expect(tally.dom?.text).toContain("Soup 1");
+              expect(tally.dom?.text).toContain("Salad 1");
               const updated = await ada.read(ids.chat, "[UI]");
               if (enabled) {
+                if ("instance" in answer) expect(answer.instance).toBe(linked);
+                // Check each body independently of the repeated list summaries.
+                expect(updated.dom?.text.match(/Soup 1 Vote for Soup/g))
+                  .toHaveLength(2);
+                expect(updated.dom?.text.match(/Salad 1 Vote for Salad/g))
+                  .toHaveLength(2);
                 expect(updated.ui?.text.filter((t) => t === "Tied at 1").length)
                   .toBeGreaterThanOrEqual(2);
               }
@@ -440,6 +466,9 @@ async function profile(enabled: boolean) {
               ids.planner = id;
               reads.push({
                 name,
+                vote: vote.kind,
+                voteVia: "Planner",
+                answerVia: enabled ? "Chat" : "Poll verb",
                 create: create.kind,
                 linked,
                 occurrence,
@@ -449,6 +478,9 @@ async function profile(enabled: boolean) {
                 again: again.kind,
                 chat: result,
                 answer: answer.kind,
+                voteTarget: vote.instance,
+                answerTarget: "instance" in answer ? answer.instance : linked,
+                tally,
                 updated,
                 personal,
                 denied,
@@ -624,23 +656,46 @@ async function profile(enabled: boolean) {
               name === "announcement"
                 ? { participants, summary: "Lunch", activity: 42 }
                 : name === "whisper"
-                ? {
-                  sender: ada.did,
-                  recipient: bea.did,
-                  summary: hidden,
-                  activity: 42,
-                }
+                ? { recipient: bea.did }
+                : name === "task-list"
+                ? { tasks: [] }
                 : {};
-            const refs: Record<string, string> = name === "offer-help"
+            const refs: Record<string, string> = name === "whisper"
+              ? { chat: ids.chat }
+              : name === "offer-help"
               ? { team: group.instance }
               : {};
-            const created = await ada.create(entry, decl, fields, false, refs);
+            const created = await ada.create(
+              entry,
+              name === "whisper" ? "WhisperSender" : decl,
+              fields,
+              false,
+              refs,
+            );
+            if (["whisper", "task-list", "announcement"].includes(name)) {
+              expect(created.status, name).toBe("committed");
+            }
             if (created.instance) {
               instances.set(created.instance, entry.lock.lineage);
-              const view = name === "announcement" || name === "whisper"
-                ? "summary"
-                : "[UI]";
+
+              if (name === "whisper") {
+                const result = await ada.invoke(
+                  created.instance,
+                  "sendWhisper",
+                  hidden,
+                );
+                reads.push({ name, created, result });
+                continue;
+              }
+              const view = name === "announcement" ? "summary" : "[UI]";
               const result = await ada.read(created.instance, view);
+              if (name === "task-list") {
+                expect(result.dom?.buttons).toEqual([
+                  "Earliest first",
+                  "Latest first",
+                  "By note",
+                ]);
+              }
               reads.push({ name, created, view, result });
             } else reads.push({ name, created });
           }
@@ -722,6 +777,14 @@ async function profile(enabled: boolean) {
                 name === "text" || name === "sticker" ||
                 name === "task" && peer === ada
               ) expect(result.kind, name).toBe("first");
+              if (name === "note") {
+                if (id !== ids.note && peer === cy) {
+                  expect(result.kind).toBe("refusal");
+                } else {expect(result.dom?.buttons).toEqual([
+                    "Comment",
+                    "Stamp",
+                  ]);}
+              }
               if (name === "secret" && peer === cy) {
                 expect(result.kind).toBe("refusal");
               }
@@ -794,7 +857,6 @@ async function profile(enabled: boolean) {
             "image",
             "link",
             "checklist",
-            "note",
           ]
         ) {
           const post = await (name === "text" ? bea : ada).invoke(
@@ -805,10 +867,110 @@ async function profile(enabled: boolean) {
           expect(post.kind, name).toBe("committed");
           const result = await ada.read(ids.chat, "[UI]");
           reads.push({ name, post: post.kind, ui: result });
+          if (enabled) {
+            expect(result.kind, name).toBe("first");
+            expect(result.wasmEdits, name).toBeGreaterThan(0);
+            expect(result.paintBytes, name).toBeGreaterThan(0);
+            if (name === "text") {
+              expect(result.dom?.text).toContain("Lunch on Friday");
+              for (const button of ["Offer help", "Co-sign", "Quote"]) {
+                expect(result.dom!.buttons.filter((b) => b === button))
+                  .toHaveLength(3);
+              }
+            }
+            if (name === "secondTask") {
+              expect(result.dom?.text).toContain("Book a table");
+              expect(result.dom?.text).toContain("Bring napkins");
+              expect(result.dom?.text).toContain("Done");
+              expect(result.dom?.buttons).toContain("Mark done");
+              const finish = await ada.click("Mark done");
+              expect(finish.kind).toBe("committed");
+              expect(finish.instance).toBe(ids.secondTask);
+              const done = await bea.read(ids.secondTask, "done");
+              expect(done.values).toEqual([{ kind: "bool", value: true }]);
+              reads.push({ name, finish, via: "Chat", done });
+            }
+            if (name === "sticker") expect(result.dom?.text).toContain("★");
+            if (name === "checklist") {
+              expect(result.dom?.buttons).toContain("○ Cups");
+            }
+          }
           if (enabled && name === "poll") {
             expect(result.ui?.text).toContain("Tied at 1");
           }
         }
+        expect(control).toBeDefined();
+        const after = new Map(await ada.catalog(8));
+        expect(after.size).toBe(22);
+        expect(new Set(plans.map((p) => p.hash)).size).toBe(22);
+        for (const p of plans) expect(after.get(p.lock.lineage)).toBe(p.hash);
+        expect(new Map(await ada.catalog(9))).toEqual(instances);
+
+        if (enabled) {
+          const seen = new Set(instances.keys());
+          for (
+            const button of ["Co-sign", "Offer help", "Offer help", "Quote"]
+          ) {
+            const before = await ada.read(ids.chat, "[UI]");
+            expect(before.dom?.buttons).toContain(button);
+            const drafts = before.dom!.buttons.filter((b) =>
+              b === "Cancel"
+            ).length;
+            const opened = await ada.click(button);
+            expect(opened.kind, button).toBe("committed");
+            expect(opened.instance).toBe(ids.chat);
+            const draft = await ada.read(ids.chat, "[UI]");
+            expect(draft.dom?.buttons.filter((b) => b === "Cancel"))
+              .toHaveLength(drafts + 1);
+            const other = await bea.read(ids.chat, "[UI]");
+            expect(other.kind).toBe("first");
+            expect(other.dom?.buttons).not.toContain("Cancel");
+            expect(other.dom?.buttons).not.toContain("Sign");
+            const created = (await ada.catalog(9)).filter(([id]) =>
+              !seen.has(id)
+            );
+            expect(created).toHaveLength(1);
+            seen.add(created[0][0]);
+            reads.push({
+              name: "picker",
+              button,
+              opened,
+              draft,
+              created: created[0],
+              other: other.kind,
+              otherControls: other.dom?.buttons,
+            });
+            if (button === "Co-sign") {
+              expect(draft.dom?.buttons).toContain("Sign");
+              const result = await ada.click("Sign");
+              expect(result.instance).toBe(created[0][0]);
+              reads.push({ name: "publish", result });
+              await ada.read(ids.chat, "[UI]");
+            }
+            // A refused cancellation keeps its occurrence. Target the new
+            // draft independently of any previous refusal.
+            const cancel = await ada.click("Cancel", drafts);
+            expect(cancel.instance).toBe(ids.chat);
+            const after = await ada.read(ids.chat, "[UI]");
+            expect(after.kind).toBe("first");
+            const remaining = after.dom!.buttons.filter((b) =>
+              b === "Cancel"
+            ).length;
+            expect(remaining).toBe(
+              cancel.kind === "committed" ? drafts : drafts + 1,
+            );
+            reads.push({ name: "cancel", button, cancel, remaining });
+          }
+        }
+        const notePost = await ada.invoke(ids.chat, "post", {
+          instance: ids.note,
+        });
+        expect(notePost.kind).toBe("committed");
+        reads.push({
+          name: "note",
+          post: notePost.kind,
+          ui: await ada.read(ids.chat, "[UI]"),
+        });
         const planner = plans.find((p) => p.name === "planner")!;
         const personalPost = await ada.invoke(ids.planner, "post", {
           row: ids.private,
@@ -820,13 +982,6 @@ async function profile(enabled: boolean) {
           post: personalPost.kind,
           cy: await cy.read(ids.chat, "[UI]"),
         });
-        expect(control).toBeDefined();
-        const after = new Map(await ada.catalog(8));
-        expect(after.size).toBe(22);
-        expect(new Set(plans.map((p) => p.hash)).size).toBe(22);
-        for (const p of plans) expect(after.get(p.lock.lineage)).toBe(p.hash);
-        expect(new Map(await ada.catalog(9))).toEqual(instances);
-
         expect(new Set(people[1].samples).size).toBe(4);
         const transfers = await Promise.all(peers.map((peer) => peer.finish()));
         for (const word of [hidden, taskNote, "I have two"]) {
@@ -865,12 +1020,18 @@ async function profile(enabled: boolean) {
             "four signed Chrome contexts and Bea reload",
             "root and body receipts",
             "Cy frame canaries",
-            "Planner child identity, two posts, direct votes and private summary refusal",
+            "Planner child identity, two posts, mounted votes and private summary refusal",
             "new and borrowed collection rows, role mismatch rejection",
             "Offer help, Co-sign and Quote installation receipts",
             "Task state isolation, Checklist toggle, Note stamp activity",
             "Bea title before rename, fresh subscription, reload and Link",
-            "Wasm cold paints, checked browser DOM and missing child renders",
+            "Wasm cold paints and checked browser DOM",
+            ...(enabled
+              ? [
+                "Repeated Poll vote through Chat, mounted Task completion and Sticker",
+                "Picker creation, private controls, Sign and Cancel attempts",
+              ]
+              : []),
           ],
           gesture_release_exercised: false,
           inferredPasses: [],
@@ -897,9 +1058,11 @@ async function profile(enabled: boolean) {
             sharedNote: control,
           },
           blocked: {
-            K: "Composed body mounts and per-viewer controls",
-            R: "No live reaction draft, publication or adoption",
-            S: "S1-S5 no mounted Note",
+            K: enabled
+              ? "Partial viewer controls and restricted bodies"
+              : "Strict provider blocks populated Chat",
+            R: "Publication and adoption incomplete",
+            S: "Standalone Note controls, no shared editor in Chat",
             W: "Mixed window incomplete, scale and counters unavailable",
           },
           windowCounts: {

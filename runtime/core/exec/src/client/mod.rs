@@ -18,6 +18,7 @@ mod image;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod member;
 mod prediction;
+pub mod projected;
 mod slots;
 pub use slots::BrowserBatch;
 pub mod views;
@@ -32,6 +33,9 @@ pub use image::{
 /// Authenticated evidence for a subscription, refreshed with its delivered rows.
 #[derive(Default, Clone, Eq, PartialEq)]
 pub struct BrowserPolicy {
+    /// Checked views for each visible directory application or member slot.
+    /// Some with no entries keeps parent addresses for later deltas.
+    pub mounts: Option<Vec<views::Mount>>,
     /// The instance owning the subscription's session rows.
     pub instance: [u8; 32],
     /// Durable event targets for independently installed children.
@@ -896,6 +900,8 @@ impl BrowserCore {
         let target_instance = child
             .as_ref()
             .and_then(|_| self.snapshots[&id].policy.targets.get(&plan).copied());
+        let route = child.as_ref().and_then(|c| c.projected);
+        let projected = route.is_some();
         let child_binding;
         let (binding, child_world) = if let Some(child) = child {
             child_binding = child.binding;
@@ -976,9 +982,10 @@ impl BrowserCore {
         // sends the gesture and the declared session fields.
         let remote = match binding.target {
             EventBindingTarget::Handler { handler }
-                if verified.handlers[&handler].state.values().any(|id| {
-                    verified.inputs[id].wish.is_some() && !world.inputs.contains_key(id)
-                }) =>
+                if projected
+                    || verified.handlers[&handler].state.values().any(|id| {
+                        verified.inputs[id].wish.is_some() && !world.inputs.contains_key(id)
+                    }) =>
             {
                 Some(handler)
             }
@@ -1016,7 +1023,9 @@ impl BrowserCore {
         let mut handler = None;
         let mut confirmed_mixed = false;
         if let Some(id) = remote {
-            session_fields.extend(session_reads(&verified, &verified.handlers[&id], &policy));
+            if !projected {
+                session_fields.extend(session_reads(&verified, &verified.handlers[&id], &policy));
+            }
             for (row, field) in world.inputs.values() {
                 if session_fields.contains(&FieldUse {
                     relation: row.relation,
@@ -1205,7 +1214,7 @@ impl BrowserCore {
                 id: event_id,
                 space: request.space,
                 instance: target_instance.map_or(request.instance, |id| id.as_bytes().to_vec()),
-                plan,
+                plan: route.unwrap_or(plan),
                 handler: destination,
                 target: routed,
                 created_at: now_ms,
@@ -1603,7 +1612,20 @@ impl BrowserCore {
                 let mut roots = subscriptions.browser_scene(request.id, scene)?;
                 let mut labels = std::mem::take(&mut self.labels);
                 let mut counters = std::mem::take(&mut self.counters);
-                let result =
+                let result = if let Some(mounts) = &policy.mounts {
+                    trees.windows(
+                        request.id,
+                        subscriptions,
+                        &sub,
+                        &self.plans,
+                        mounts,
+                        &mut roots,
+                        &mut batch.children,
+                        &mut labels,
+                        &mut counters,
+                        &identity,
+                    )
+                } else {
                     slots::Library::new(self, &mut labels, &policy, &sub, &evaluator, views)
                         .and_then(|library| {
                             trees.refresh(
@@ -1618,7 +1640,8 @@ impl BrowserCore {
                                 &mut roots,
                                 &mut batch.children,
                             )
-                        });
+                        })
+                };
                 self.labels = labels;
                 self.counters = counters;
                 result?;

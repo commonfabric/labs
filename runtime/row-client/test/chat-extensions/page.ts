@@ -7,7 +7,11 @@ import { RowDriver } from "../../src/driver/mod.ts";
 import { authenticateSocket, sessionSocket } from "../../src/host/transport.ts";
 import { SigningKey } from "../../src/identity/mod.ts";
 import {
+  decodeClientMessage,
   decodeRows,
+  decodeServerMessage,
+  encodeMessage,
+  type FirstMessage,
   type ResultValue,
   spaceArguments,
 } from "../../src/protocol/mod.ts";
@@ -20,21 +24,32 @@ let driver: RowDriver;
 let engine: RowDriver;
 let key: SigningKey;
 let sub = 0;
+let active = 0;
 let observed: Promise<ResultValue[] | undefined> | undefined;
 let token: string;
 
 let screen: Renderer | undefined;
 let wasm: Promise<WebAssembly.Module> | undefined;
 
-/** Apply only server-supplied template registrations and checked render commands. */
-function paint(bytes?: Uint8Array<ArrayBuffer>) {
+let click: Promise<string> | undefined;
+/** Replay a checked frame and keep its core alive for mounted gestures. */
+async function paint(first: FirstMessage) {
+  click = undefined;
+  wasm ??= WebAssembly.compileStreaming(fetch("/probe.wasm"));
+  const { bytes, edits, submit, failure } = await coldPaint(first, await wasm);
+  if (!bytes || !submit) throw new Error(failure);
   screen?.dispose();
   screen = undefined;
   const root = document.querySelector("main")!;
   root.replaceChildren();
-  if (!bytes?.length) return;
+
   const batch = browserCoreCodec.decodeChanges(bytes);
-  screen = new Renderer(document, root);
+  screen = new Renderer(document, root, {
+    onEvent(event) {
+      click = submit(event).then((message) => encodeMessage(message).toHex());
+      click.catch(() => {});
+    },
+  });
   for (const { key, definition, constants } of batch.templates ?? []) {
     screen.registerTemplate(key, definition, constants);
   }
@@ -43,12 +58,32 @@ function paint(bytes?: Uint8Array<ArrayBuffer>) {
     throw new Error("Rejected browser render " + JSON.stringify(issues));
   }
   return {
+    wasmEdits: edits,
     text: root.innerText,
     buttons: [...root.querySelectorAll("button")].map((b) => b.innerText),
   };
 }
 
 const probe = {
+  preview(hex: string) {
+    const first = decodeServerMessage(Uint8Array.fromHex(hex));
+    if (first.kind !== "first") throw new Error("Expected first");
+    return paint(first);
+  },
+  async gesture() {
+    if (!click) throw new Error("Missing gesture");
+    return await click;
+  },
+  async clicked() {
+    const msg = decodeClientMessage(Uint8Array.fromHex(await probe.gesture()));
+    if (msg.kind !== "event") throw new Error("Missing event");
+    const result = await engine.invoke(msg);
+    return {
+      instance: msg.instance,
+      kind: result.kind,
+      reason: "reason" in result ? result.reason : undefined,
+    };
+  },
   async connect(seed: string, identity: string, space: string) {
     key = new SigningKey(Uint8Array.fromHex(seed));
     driver = await RowDriver.connectDirectory(
@@ -130,6 +165,10 @@ const probe = {
     const declaration = desc.exports.find((e) => e.name === name);
     if (!declaration) throw new Error("Missing export " + name);
     const session = name === "[UI]" ? engine : driver;
+    if (session === engine && active) {
+      engine.unsubscribe(active);
+      active = 0;
+    }
     const result = declaration.kind === "verb"
       ? await driver.call(declaration.id, spaceArguments(new Map()), {
         instance,
@@ -142,16 +181,15 @@ const probe = {
       });
     if (result.kind === "first") {
       if (name === "[UI]") {
-        wasm ??= WebAssembly.compileStreaming(fetch("/probe.wasm"));
-        const recomputed = await coldPaint(result, await wasm);
+        active = sub;
+        const dom = await paint(result);
         return {
           hash: desc.planHash,
           kind: result.kind,
           ui: visible(result.rows),
           paintBytes: result.changes?.length ?? 0,
-          dom: paint(result.changes ?? recomputed.bytes),
-          wasmEdits: recomputed.edits,
-          wasmFailure: recomputed.failure,
+          dom,
+          wasmEdits: dom.wasmEdits,
         };
       }
       const rows = decodeRows(result, sub, desc);

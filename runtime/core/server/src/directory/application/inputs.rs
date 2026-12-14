@@ -31,6 +31,7 @@ fn invalid() -> AdminError {
 pub(in crate::directory) struct Inputs {
     pub bindings: BTreeMap<InputId, Binding>,
     pub derived: BTreeSet<InputId>,
+    pub empty_members: BTreeSet<InputId>,
     collections: BTreeMap<RelationId, Vec<BTreeMap<u32, Value>>>,
 }
 
@@ -77,12 +78,12 @@ impl Inputs {
     ) -> Result<bool> {
         let def = plan.inputs.get(&input).ok_or_else(invalid)?;
         match plan.types[def.ty.0 as usize] {
-            // A fresh interface collection is allocated by the root installer.
-            // It has no scalar binding. The writer still requires the matching
-            // member descriptor before it can accept the instance.
+            // A fresh member collection has no scalar binding. The root
+            // installer resolves its own descriptors separately.
             TypeDef::Reference {
                 kind: RefKind::Members { .. },
             } => {
+                self.empty_members.insert(input);
                 if !matches!(value,Value::Array(items) if items.is_empty()) {
                     return Err(invalid());
                 }

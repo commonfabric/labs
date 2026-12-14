@@ -32,6 +32,7 @@ pub(super) struct Trees {
 
 #[derive(Clone, Default)]
 struct Tree {
+    windows: Option<projected::Windows>,
     composition: Composition,
     ids: PlanTable<u32, u32>,
     active: Vec<Rc<Context>>,
@@ -71,6 +72,7 @@ pub(super) struct EventSource {
     pub world: World,
     pub row: Option<OutputRow>,
     pub binding: EventBinding,
+    pub projected: Option<PlanHash>,
 }
 
 // An independently installed child sends its session inputs to the same
@@ -106,14 +108,14 @@ pub(super) fn bound_user_edit(
             )
 }
 
-fn explicit(instance: &mut InstanceRef) -> &mut u32 {
+pub(super) fn explicit(instance: &mut InstanceRef) -> &mut u32 {
     match instance {
         InstanceRef::Explicit(id) => id,
         InstanceRef::Region(parent, _) => explicit(parent),
     }
 }
 
-const CHILD: u32 = 1 << 31;
+pub(super) const CHILD: u32 = 1 << 31;
 
 impl Trees {
     pub fn contains(&self, id: u32) -> bool {
@@ -152,6 +154,9 @@ impl Trees {
             return Err(Refusal::Missing);
         };
         *target = local;
+        if let Some(windows) = &tree.windows {
+            return windows.event(gesture, plans, id).ok_or(Refusal::Refused);
+        }
         for hash in tree.active.iter().map(|c| c.hash).collect::<PlanSet<_>>() {
             let plan = plans[&hash].verified();
             if let Ok((key, binding, row)) = tree.composition.event(&plan, gesture) {
@@ -167,6 +172,7 @@ impl Trees {
                     world: context.world.clone(),
                     row: row.cloned(),
                     binding: binding.clone(),
+                    projected: None,
                 });
             }
         }
@@ -224,6 +230,46 @@ impl Trees {
                 roots.templates.push(template);
             }
         }
+        self.translate(id, commands, out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn windows(
+        &mut self,
+        id: u32,
+        subscriptions: &BrowserMounts,
+        root: &Subscription,
+        plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
+        mounts: &[views::Mount],
+        roots: &mut RenderBatch,
+        out: &mut Vec<Command>,
+        labels: &mut LabelDictionary,
+        counters: &mut EvalCounters,
+        identity: &SpaceIdentity,
+    ) -> Result<(), Refusal> {
+        let tree = self.trees.entry(id).or_default();
+        let commands = tree.windows.get_or_insert_default().paint(
+            id,
+            subscriptions,
+            root,
+            plans,
+            mounts,
+            roots,
+            labels,
+            counters,
+            identity,
+            &mut tree.ids,
+        )?;
+        self.translate(id, commands.into_iter(), out)
+    }
+
+    fn translate(
+        &mut self,
+        id: u32,
+        commands: impl Iterator<Item = Command>,
+        out: &mut Vec<Command>,
+    ) -> Result<(), Refusal> {
+        let tree = self.trees.get_mut(&id).ok_or(Refusal::Missing)?;
         for mut command in commands {
             let mount = match &command {
                 Command::MountSlot { instance, .. }

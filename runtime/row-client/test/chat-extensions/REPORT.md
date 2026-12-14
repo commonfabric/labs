@@ -1,24 +1,21 @@
 # M8.10 Chat Extensions in Chrome
 
-**T-VERIFY-5 is incomplete under both profiles.** The browser test passes the
-individual checks below. The demo creates a live space, installs three
-reactions, votes and posts. It exits 1 with `playable: false` because neither
-populated parent mounts. A successful write receipt, checked rows, rendered
-controls and an interaction through those controls are separate observations.
+**The local demo is playable. T-VERIFY-5 remains incomplete in both profiles.**
+Chrome 159.0.8154.58 used the browser Wasm core to vote through Planner. With
+both switches enabled, Bea also voted through the first Poll in Chat and Ada
+completed a Task through Chat.
 
-[Captured JSONL](./records.jsonl) contains the two browser records followed by
-the discovery and result records from the local demo. The browser records
-include the revision, configured settings, Chrome version, plan hashes, instance
-IDs, named reads, DOM observations, rejected operations and transfer totals. The
-records identify the base revision and mark the working tree modified. The
-tested source tree before adding this report and the JSONL is
-`51d59372131145af7dd90e9bf6676e257edd119b`. Random labels, canaries, principal
-IDs and plan lineages vary by run. No signing keys are recorded.
+[Captured JSONL](./records.jsonl) contains two signed browser runs, then the
+discovery and result records from the temporary demo. The runs identify the base
+revision and mark the worktree modified. They include the effective settings,
+Chrome version, plan hashes, catalog snapshot, named reads, DOM, receipts and
+transfer totals. The instance snapshot precedes the draft probes. The addresses,
+principal IDs, labels and canaries are specific to each run. The records contain
+no signing keys.
 
 ## Reproduction
 
-Build the worktree's debug `cf-row` and matching browser assets. From the
-repository root run
+Build the worktree's debug binary and matching assets from the repository root.
 
 ```sh
 (cd runtime/core && cargo build -p commonfabric-core-cf-row)
@@ -26,88 +23,95 @@ deno task row-assets
 deno test -A --frozen runtime/row-client/test/chat-extensions/
 ```
 
-`CF_ROW_RELEASE_DIR` can select another directory containing the executable. The
-browser harness uses its sibling `row-assets`. It starts a fresh signed
-deployment on 8381 for each profile and four loopback relays on 8382–8385. Ada
-owns the space. Bea, Cy and Dan are writers. Garden includes all four. Lunch
-excludes Dan. Bea's relay varies the transport delay by 30, 60, 90 or 120 ms
-during the editor control and the remaining steps.
+`CF_ROW_RELEASE_DIR` can select another binary directory with sibling
+`row-assets`. The harness starts a fresh signed deployment on 8381 per profile
+and four loopback relays on 8382–8385. Ada owns the space. Bea, Cy and Dan are
+writers. Garden includes all four. Lunch excludes Dan. Bea's relay applies 30,
+60, 90 or 120 ms of transport delay during the editor control and subsequent
+steps.
 
-Each Chrome context authenticates a directory and an engine connection. The test
-installs the survey source through signed saves. Chat imports only its
-interfaces. Its hash stays unchanged as the catalog grows from 1 to 22 entries,
-including a Helpers provider and an independent Publisher that imports Co-sign
-and Quote. The test uses the compiler lock's input, relation and field IDs.
-Calls go through exported verbs. It checks initial DOM with the row-client
-renderer and independently delivers each cold UI baseline to the Wasm core. The
-survey test does not drive gestures through nested DOM controls.
+Each Chrome context authenticates directory and engine connections. Signed saves
+grow the catalog from one lineage to 22 while preserving Chat's hash. The test
+uses IDs from the compiler lock. For UI reads it delivers the checked first
+frame to a cold Wasm core, ticks it, applies the resulting DOM changes and sends
+clicks back through that core and the authenticated engine. The probe gives each
+event a fresh retry ID because cold cores restart their ordinal. Most
+observations use fresh subscriptions. Only the stated live delta checks
+demonstrate updates on a retained subscription.
 
 ## Results
 
-Both booleans default to false. The test writes both to the deployment and reads
-them back at `/api/composition-policy`. **Off** means both false and **on**
-means both true. The integrity setting affects a listing that requests skip. The
-gesture setting reaches the directory configuration. No live reference release
-is implemented or claimed. The records mark `gesture_release_exercised` false.
+Off and on mean that both `release_by_gesture` and `skip_for_integrity` are
+false or both are true, respectively. Each run reads them back from
+`/api/composition-policy`. The integrity setting changes which listings can
+render. No live gesture release was exercised.
 
-A partial result covers only the stated checks. A blocked result stops before
-the scenario's distinguishing interaction. Neither counts as a full pass.
+A partial result covers only the checks in its row. Blocked means the probe
+stopped before the distinguishing action. Only a pass meets the full case.
 
-| Case    | Off     | On      | Live evidence and missing condition                                                                                                                                                                                                                                       |
-| ------- | ------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| K1      | Partial | Partial | Planner creates a Poll and posts the same handle twice. Ada and Bea vote directly on that child. Off refuses the populated Chat UI. On releases two matching handles and the changed tally. Bea also posts Text. No vote through a message mount or poster check.         |
-| K2      | Partial | Partial | Task compiles after Chat. Ada sees Mark done. Cy's direct finish commits and Bea reads done. Bea and Cy receive UI refusal on the standalone Task. No nested control.                                                                                                     |
-| K3      | Partial | Partial | The second Task reads false while the first reads true. Both posts commit. Their mounted state is unverified.                                                                                                                                                             |
-| K4      | Partial | Partial | A second Planner Poll is private. Cy's summary is refused. A readable Poll shows Cy tallies without buttons and returns `Vote refused.` on a vote. The private occurrence's fallback is unverified.                                                                       |
-| R1      | Partial | Partial | Ada installs Offer help bound to Helpers twice. A Poll in the team slot is rejected. Publisher installs Co-sign and Quote. No picker count or visible deduplication check.                                                                                                |
-| R2      | Blocked | Blocked | No mounted entry and message pair for opening drafts. Standalone reaction creations without a captured publish verb are rejected as invalid.                                                                                                                              |
-| R3      | Blocked | Blocked | No published reaction or second participant's interaction.                                                                                                                                                                                                                |
-| R4      | Blocked | Blocked | Garden is a bound destination. The separate review control signs a fixture disclosure. No live adoption, release or Dan disclosure check.                                                                                                                                 |
-| R5      | Partial | Partial | Bea's direct Installer call is refused by policy. Dan's Lunch post returns `Join this chat first.` No passed reference.                                                                                                                                                   |
-| S1      | Blocked | Blocked | Survey Note creation and posting commit. Note UI returns `refusal / not-found`. No mounted editor.                                                                                                                                                                        |
-| S2      | Blocked | Blocked | The live comment handler returns `Select words and enter a comment.` The independent shared-note control checks prefix retention and complete collapse.                                                                                                                   |
-| S3      | Blocked | Blocked | Quote installation commits. No anchored reaction.                                                                                                                                                                                                                         |
-| S4      | Partial | Partial | Cy's stamp commits and Bea observes activity 1. There is no simultaneous typing in the survey Note.                                                                                                                                                                       |
-| S5      | Partial | Partial | Cy's stamp on the restricted Note returns `Stamp refused.` Bea observes activity 0. UI refusal also affects readers, so it cannot establish selective visibility.                                                                                                         |
-| W0      | Partial | Partial | Small mixed corpus only. The full data set and per-read work counts are missing.                                                                                                                                                                                          |
-| W1      | Blocked | Blocked | No per-kind evaluation counts.                                                                                                                                                                                                                                            |
-| W2      | Partial | Partial | Standalone Text, Poll, Task, Checklist and Sticker produce readable results. The mixed fallback order is unverified.                                                                                                                                                      |
-| W3      | Partial | Partial | Document and Link reflect a committed rename. No full four-source ordering check.                                                                                                                                                                                         |
-| W4      | Partial | Partial | Votes, completion and a Checklist toggle commit. Bea reads `1 of 2 done`. No dispatch from the mixed list.                                                                                                                                                                |
-| W5      | Partial | Partial | Secret is readable to Ada and Bea and refused to Cy. Off refuses the first populated Chat read. On releases checked summaries through Checklist. Note then prevents a complete read. Announcement summary is refused. Whisper and TaskList creation attempts are invalid. |
-| W6      | Blocked | Blocked | No at-size window or measured work bound.                                                                                                                                                                                                                                 |
-| Sticker | Partial | Partial | Compiled after Chat. All three Lunch participants render ★ standalone. The post commits. No mounted Sticker in Chat.                                                                                                                                                      |
+| Case    | Off     | On      | Browser evidence and remaining conditions                                                                                                                                                                                                                                                                           |
+| ------- | ------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| K1      | Partial | Partial | Planner creates a Poll, Ada votes Soup through Planner and posts twice. Off refuses populated Chat, so Bea uses the direct Poll verb. On shows two Salad controls. Bea votes through the first, both messages and Planner show one vote each, and Bea posts Lunch on Friday. Poster attribution remains unverified. |
+| K2      | Partial | Partial | Cy finishes the first Task directly and Bea observes done. Only Ada gets the Task UI in this setup. The two open viewer sessions and Cy's mounted click remain unverified.                                                                                                                                          |
+| K3      | Partial | Pass    | The first Task is done while the second reads false. On shows both states together, Ada's mounted Mark done targets the second ID, and Bea observes its new value.                                                                                                                                                  |
+| K4      | Partial | Partial | Cy cannot read the private Poll summary. A readable Poll shows Cy tallies without buttons and refuses a vote. Private occurrence fallback remains unverified.                                                                                                                                                       |
+| R1      | Partial | Partial | Installing Offer help twice and installing Co-sign and Quote commits. A Poll in the team slot is rejected. On shows one of each choice per message. The open two-viewer and Garden picker checks remain incomplete.                                                                                                 |
+| R2      | Blocked | Partial | Ada opens four distinct instances through Chat, including two Offer help drafts. Bea sees no draft controls. Cancel is refused in Lunch. Private text entry and publication remain unverified.                                                                                                                      |
+| R3      | Blocked | Blocked | Sign returns a policy refusal. No published reaction reaches a second participant.                                                                                                                                                                                                                                  |
+| R4      | Blocked | Blocked | Garden is bound. Bea and Cy sign only a fixture disclosure. There is no live adoption or reference release.                                                                                                                                                                                                         |
+| R5      | Partial | Partial | Bea's Installer call and Dan's Lunch post are refused. No passed reference is exercised.                                                                                                                                                                                                                            |
+| S1      | Partial | Partial | Standalone readers see Comment and Stamp. Posting Note commits but the mixed listing refuses. There is no mounted shared typing check.                                                                                                                                                                              |
+| S2      | Blocked | Blocked | Comment without a selection returns Select words and enter a comment. Only the separate editor control exercises partial deletion.                                                                                                                                                                                  |
+| S3      | Blocked | Blocked | Quote is installed. No anchored quotation is published.                                                                                                                                                                                                                                                             |
+| S4      | Partial | Partial | Cy's stamp commits and Bea observes activity 1. No simultaneous typing in the survey Note.                                                                                                                                                                                                                          |
+| S5      | Partial | Partial | On the restricted Note, Ada and Bea see the controls. Cy's UI and stamp are refused. Bea observes activity 0. Presence and anchor visibility remain unverified.                                                                                                                                                     |
+| W0      | Partial | Partial | Small mixed corpus only.                                                                                                                                                                                                                                                                                            |
+| W1      | Blocked | Blocked | No per-kind evaluation counts.                                                                                                                                                                                                                                                                                      |
+| W2      | Partial | Partial | Text, Poll, Task, Checklist and Sticker have readable results. The full mixed fallback order remains unverified.                                                                                                                                                                                                    |
+| W3      | Partial | Partial | Document and Link reflect the rename. No four-source ordering check.                                                                                                                                                                                                                                                |
+| W4      | Partial | Partial | Votes, completion and a Checklist toggle commit. Bea reads 1 of 2 done. The full mixed workload remains incomplete.                                                                                                                                                                                                 |
+| W5      | Partial | Partial | Secret is visible to Ada and Bea and withheld from Cy. On renders the mixed window through Checklist. Note and Announcement still encounter refusals.                                                                                                                                                               |
+| W6      | Blocked | Blocked | No at-size window or measured work bound.                                                                                                                                                                                                                                                                           |
+| Sticker | Partial | Partial | All three Lunch participants render ★ standalone. On also renders it inside Ada's Chat.                                                                                                                                                                                                                             |
 
-The **Document regression passes** in both profiles. Bea reads Lunch, Ada
-renames it to Lunch plans, and Bea sees Lunch plans on a fresh subscription and
-after a page reload with new connections. Link also reads Lunch plans. After Ada
-renames the document again, Bea receives Friday lunch plans as a delta on the
-existing Link subscription. A second Poll can use the first Poll's choice rows
-with zero votes of its own. A Chat handle or a wider reader list is refused for
-that borrow. The separate server wire test for FabriChat covers explicit empty
-attachments and a second reader.
+The Document regression passes in both profiles. Bea sees Lunch before the
+rename, Lunch plans on a new subscription and after reload, and Friday lunch
+plans as a delta on the existing Link subscription. A second Poll can use the
+first Poll's choice rows with zero votes of its own. A Chat handle or a wider
+reader list is refused for that borrow.
 
 ## Boundaries
 
-- A per-row Chat application needs collection and verb captures. The browser
-  snapshot lacks those bindings. Planner's member slot needs a resolvable
-  provider and its view state. The checked first responses contain zero paint
-  bytes for both populated parents. Cold Wasm delivery succeeds and the first
-  tick fails with `Error: Core ABI call failed`. The directory cannot deliver a
-  working picker or publish capture from those parents. The live review request
-  carries a space and verb but lacks the occurrence and destination required by
-  the native confirmation.
-- The separate shared-note editor reaches version 12. Deleting the suffix leaves
-  `please bring along` highlighted. Removing the rest collapses it. This records
-  the observed DATA-84 behavior. Survey S2 stops before that distinction.
-  Neither the survey comment's missing selection nor an unopened Offer help or
-  Quote draft establishes the DATA-67 private-to-shared write decision. No CFC
-  refusal is overridden.
+- The directory releases checked child views and their plans for visible
+  application and member slots. The browser keeps separate mount identities for
+  repeated occurrences and routes gestures through the verified bindings. The
+  directory checks the provider again for writes. A refused child sink
+  contributes no content or event target. For example, the Image post can leave
+  its slot empty while the neighboring bodies still render.
+- The integrity listing requires permission to omit an insufficiently certified
+  member. Off refuses populated Chat. On cannot skip a strict provider such as
+  Note. Protected annotation ranges stay withheld from the component. The
+  Announcement probe supplies plain words without the required ModeratorAuthored
+  evidence. Its summary is refused.
+- TaskList with an explicit empty member collection renders three sort controls.
+  WhisperSender with its chat and recipient bindings is created. The protected
+  send combines creation and forwarding. The directory does not commit that
+  combination and the probe receives a policy refusal.
+- The writer persists the captured publish endpoint against the opening session
+  and statement. Publication requires admitting the child change and bound owner
+  update together. The directory does not implement that transaction. The live
+  Review request identifies a space and verb. It cannot bind the occurrence and
+  destination required by the native confirmation. No fixture is counted as live
+  release.
+- The independent shared-note control reaches version 12. Deleting the suffix
+  leaves `please bring along` highlighted. Removing the rest collapses it. This
+  records the observed DATA-84 behavior and leaves the partial-delete ruling
+  open. The private Offer help and Quote editors are withheld. A refused Sign or
+  missing Note selection cannot establish DATA-67's private PerSession to shared
+  write decision.
 - Cy's recorded frames contain none of the three literal canaries for the
-  secret, the assignee note and the isolated comment. This checks those strings
-  only. Transfer totals cover the probe connections and include repeated reads.
-  The isolated editor records event sizes separately. Missing storage and
-  per-window counters are null.
+  secret, assignee note and isolated comment. This checks only those strings.
+  Transfer totals include repeated reads. Storage and work counters are null.
 
 ## Local demo
 
@@ -118,8 +122,21 @@ deno run -A --frozen runtime/row-client/test/chat-extensions/deploy-demo.ts \
   --server http://127.0.0.1:8388 --key "$OWNER_KEY"
 ```
 
-The key is the creator's raw seed or hex file. The helper uses the worktree Wasm
-binary unless `ROW_ASSETS` selects another asset directory. The captured run
-reports 984, 636 and 1242 first-paint bytes for empty Chat, empty Planner and
-the linked Poll. The posted summary is `Soup leads, 1 to 0`. Both populated
-parents fail the cold render check. The recorded local address was temporary.
+The creator seed stays in Deno. An intercepted page on loopback port 8389 loads
+the browser bundle and the worktree's Wasm binary unless `ROW_ASSETS` selects
+another asset directory. The temporary owner-only demo exited 0 with
+`playable: true`. The Planner vote and post committed. Chat showed
+`Soup leads, 1 to 0`. Each of Offer help, Co-sign and Quote opened and cancelled
+through the DOM. Cancelling removed the draft controls. There were no Core ABI
+call failures.
+
+| Surface           | First-paint bytes | Wasm edits |
+| ----------------- | ----------------: | ---------: |
+| Empty Chat        |               984 |          7 |
+| Empty Planner     |               636 |          3 |
+| Populated Planner |             2,091 |         23 |
+| Linked Poll       |             1,242 |         18 |
+| Populated Chat    |             4,866 |         50 |
+
+The layout build measured 429,720 gzip bytes, up 6,055 from 423,665 on the base
+revision. Both exceed the unchanged 250,000-byte ceiling.

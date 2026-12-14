@@ -116,7 +116,14 @@ impl Configuration {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Origin {
+    pub id: Id,
+    pub digest: [u8; 32],
+}
+
 pub(super) struct Loaded {
+    digest: [u8; 32],
     row: RowKey,
     field: FieldId,
     interface: InterfaceId,
@@ -175,6 +182,7 @@ pub(super) fn extract(
                 return None;
             }
             result.push(Loaded {
+                digest,
                 row: RowKey {
                     relation: r.relation,
                     id: Id::from_bytes(r.row.id),
@@ -195,10 +203,21 @@ impl Loaded {
         self,
         live: &Live,
         world: &mut World,
+        origins: &mut BTreeMap<SubPlanUseId, Origin>,
         classes: &LabelStore,
         labels: &mut LabelDictionary,
     ) -> Option<()> {
         if !live.core.live_instance(self.origin) {
+            return None;
+        }
+        let origin = Origin {
+            id: self.origin,
+            digest: self.digest,
+        };
+        if origins
+            .insert(self.site, origin)
+            .is_some_and(|prior| prior != origin)
+        {
             return None;
         }
         let mut bindings = BTreeMap::new();

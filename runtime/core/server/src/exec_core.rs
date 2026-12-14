@@ -24,6 +24,7 @@ pub use install::{
 };
 mod projection;
 mod provider;
+pub(crate) use provider::Provider;
 mod text;
 mod world;
 use commonfabric_core_exec::client::views;

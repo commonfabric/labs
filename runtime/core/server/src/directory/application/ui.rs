@@ -244,6 +244,7 @@ pub(super) struct Browser {
     pub(super) paint: Option<Vec<u8>>,
     include_changes: bool,
     held: Vec<[u8; 32]>,
+    providers: BTreeMap<[u8; 32], State>,
     controls: State,
     rows: BTreeMap<[u8; 32], RelationId>,
     window: Option<commonfabric_core_exec::subs::ViewWindow>,
@@ -253,6 +254,7 @@ impl Browser {
     pub(super) fn new(request: &SubscribeMessage) -> Self {
         Self {
             paint: None,
+            providers: Default::default(),
             include_changes: request.include_changes,
             held: request.held_plan_hashes.clone(),
             controls: Default::default(),
@@ -285,12 +287,14 @@ impl Browser {
     pub(super) fn release(
         &mut self,
         live: &Live,
+        peer: &Peer,
         demand: &Demand,
         sub: u32,
         tables: &mut Dictionaries,
         recipient: &mut Recipient,
         installed: &InstancePlan,
         mut projection: Projection,
+        dependencies: &mut BTreeSet<[u8; 32]>,
         delta: bool,
     ) -> Option<Vec<u8>> {
         let plan = &installed.plan;
@@ -340,7 +344,7 @@ impl Browser {
         let (caller, display) = policy.session(session, 0, labels).ok()?;
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
-        let eval = Evaluator::new(
+        let mut eval = Evaluator::new(
             &verified,
             world,
             &caller,
@@ -348,6 +352,28 @@ impl Browser {
             &bindings,
             &authority,
         );
+        let directory =
+            installed.branch.is_none() && !installed.ui.as_ref().is_some_and(Ui::configured);
+        let members;
+        if directory
+            && let Some((&input, _)) = plan.inputs.iter().find(|(_, def)| {
+                matches!(
+                    plan.types[def.ty.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::Members { .. }
+                    }
+                )
+            })
+        {
+            let program = compose::Program::load(live.core.store(), installed)?;
+            members = crate::exec_core::composition::Collection::new(
+                &program.declaration(),
+                input,
+                labels.public(),
+            )
+            .ok()?;
+            eval.query_bindings = Some(&members);
+        }
         let params = request
             .params
             .iter()
@@ -393,13 +419,34 @@ impl Browser {
             };
             image.insert(
                 (id, slot),
-                views::pack(&eval, &display, id, &output, labels)?,
+                if directory {
+                    views::pack_window(&eval, &display, id, &output, labels)?
+                } else {
+                    views::pack(&eval, &display, id, &output, labels)?
+                },
             );
             Ok(output.rows)
         })
         .ok()?;
-        views::check(eval, &request, display, &image, labels).ok()?;
+        let mut windows = windows::Windows::default();
+        if directory {
+            windows.collect(live, peer, &eval, &request, &display, &image, labels, 0, 0)?;
+        }
+        let check = if directory {
+            views::check_window
+        } else {
+            views::check
+        };
+        check(eval, &request, display, &image, labels).ok()?;
         let mut policy = policy.clone();
+        if directory
+            && plan
+                .templates
+                .values()
+                .any(|t| !client::projected::sites(&t.root).is_empty())
+        {
+            policy.mounts = Some(windows.mounts);
+        }
         let rows = if installed.branch.is_some() {
             projection.local
         } else {
@@ -433,6 +480,13 @@ impl Browser {
             .iter()
             .map(|r| (r.row.id, r.relation))
             .collect::<BTreeMap<_, _>>();
+        let mut extra = vec![];
+        for (hash, bytes) in windows.plans {
+            if !self.held.contains(&hash.0) {
+                extra.push(client::PlanBytes { hash, bytes });
+            }
+        }
+        let delivered = extra.iter().map(|e| e.hash.0).collect::<Vec<_>>();
         let bytes = if delta {
             let mut edits = vec![];
             for row in rows {
@@ -451,7 +505,7 @@ impl Browser {
             let changed = self.window.as_ref() != Some(&window);
             let frame = client::Frame {
                 sequence: 1,
-                plans: vec![],
+                plans: extra,
                 settlements: vec![],
                 deltas: vec![client::ConfirmedDelta {
                     subscription: sub,
@@ -511,6 +565,11 @@ impl Browser {
                     }
                 }
             }
+            for entry in extra {
+                if seen.insert(entry.hash) {
+                    plans.push(entry);
+                }
+            }
             let first = client::First {
                 sequence: 1,
                 request_id: demand.request,
@@ -544,6 +603,18 @@ impl Browser {
             *tables = first.dictionaries;
             first.rows
         };
+        self.held.extend(delivered);
+        self.providers
+            .retain(|key, _| windows.providers.contains_key(key));
+        for (key, hash) in windows.providers {
+            let mut mounts = live.application.mounts.borrow_mut();
+            let state = mounts.get(peer, 0, key, hash).unwrap_or_default();
+            mounts
+                .0
+                .insert((peer.id, 0, key, hash), Arc::downgrade(&state));
+            self.providers.insert(key, state);
+        }
+        dependencies.extend(windows.dependencies);
         self.rows = current;
         self.window = Some(window);
         Some(bytes)
@@ -552,7 +623,7 @@ impl Browser {
 
 /// The directory publishes every changed subscription in one frame. Each
 /// checked root contributes one policy and may reuse the same label classes.
-/// Root deltas carry no plans or child binding tables.
+/// New provider plans can enter several mounted windows in the same frame.
 fn append_delta(tables: &mut Dictionaries, next: Dictionaries) -> Option<()> {
     if tables.identifiers.is_empty() {
         *tables = next;
@@ -562,14 +633,17 @@ fn append_delta(tables: &mut Dictionaries, next: Dictionaries) -> Option<()> {
         Some(u32::from_le_bytes(*bytes.first_chunk()?))
     }
     let policies = count(&tables.identifiers)?.checked_add(count(&next.identifiers)?)?;
-    if tables.labels != next.labels {
+    fn merge(left: &mut Vec<u8>, right: &[u8], width: usize) -> Option<()> {
+        if left == right {
+            return Some(());
+        }
         let mut classes = BTreeMap::new();
-        for table in [&tables.labels, &next.labels] {
+        for table in [left.as_slice(), right] {
             let mut rest = table.get(4..)?;
             for _ in 0..count(table)? {
-                let id = count(rest)?;
-                let size = count(rest.get(4..)?)? as usize;
-                let (entry, tail) = rest.split_at_checked(8 + size)?;
+                let id = rest.get(..width)?;
+                let size = count(rest.get(width..)?)? as usize;
+                let (entry, tail) = rest.split_at_checked(width + 4 + size)?;
                 if classes
                     .insert(id, entry)
                     .is_some_and(|prior| prior != entry)
@@ -586,8 +660,11 @@ fn append_delta(tables: &mut Dictionaries, next: Dictionaries) -> Option<()> {
         for entry in classes.into_values() {
             labels.extend(entry);
         }
-        tables.labels = labels;
+        *left = labels;
+        Some(())
     }
+    merge(&mut tables.labels, &next.labels, 4)?;
+    merge(&mut tables.plans, &next.plans, 32)?;
     tables.identifiers[..4].copy_from_slice(&policies.to_le_bytes());
     tables.identifiers.extend(&next.identifiers[4..]);
     Some(())
@@ -596,6 +673,29 @@ fn append_delta(tables: &mut Dictionaries, next: Dictionaries) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_merges_provider_plans_and_rejects_conflicting_bytes() {
+        let plans = |keys: &[u8]| {
+            let mut bytes = (keys.len() as u32).to_le_bytes().to_vec();
+            for key in keys {
+                bytes.extend([*key; 32]);
+                bytes.extend(1u32.to_le_bytes());
+                bytes.push(*key);
+            }
+            Dictionaries {
+                plans: bytes,
+                labels: vec![0; 4],
+                identifiers: vec![0; 4],
+            }
+        };
+        let mut frame = plans(&[1, 3]);
+        append_delta(&mut frame, plans(&[1, 2])).unwrap();
+        assert_eq!(frame.plans, plans(&[1, 2, 3]).plans);
+        let mut conflict = plans(&[2]);
+        *conflict.plans.last_mut().unwrap() = 4;
+        assert!(append_delta(&mut frame, conflict).is_none());
+    }
 
     #[test]
     fn branch_frame_keeps_both_policies_and_deduplicates_shared_labels() {

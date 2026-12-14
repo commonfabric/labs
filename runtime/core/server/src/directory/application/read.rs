@@ -140,12 +140,14 @@ impl Read {
             self.dependencies.clone_from(&projection.dependencies);
             let bytes = browser.release(
                 live,
+                peer,
                 demand,
                 sub,
                 tables,
                 &mut self.recipient,
                 &installed,
                 projection,
+                &mut self.dependencies,
                 delta,
             )?;
             return Some(bytes);
