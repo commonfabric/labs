@@ -371,6 +371,12 @@ a record: archive it to `docs/history/plans/` following the procedure in
   factory's request. It carries the shape of program that has no home without
   one, the two routes a design could take and what each gives up, and the
   provider-side stack left standing in the meantime.
+- [A signer's ML-DSA-65 key travels as a `did:key`](mldsa65-key-as-did-key.md)
+  moves an ML-DSA-65 key out of the front of every signature made with it:
+  whatever a principal signs names its signer by the key's `did:key`, the
+  signature is the ML-DSA-65 signature alone, and every other mention of the
+  principal stays its `did:peer:3`. It gives the rule, what each carrier of a
+  signature costs in both forms, where the tree stands, and the steps.
 
 ## Concepts not planned for deployment
 
