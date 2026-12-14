@@ -4,16 +4,18 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     future::Future,
+    io::Write,
     net::SocketAddr,
     path::PathBuf,
     pin::pin,
+    process::{Command, Stdio},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use axum::{
     Extension, Json, Router,
-    body::{Body, Bytes},
+    body::Bytes,
     extract::{
         ConnectInfo, Path, Request, State, WebSocketUpgrade as RawUpgrade,
         ws::{Message, WebSocket as RawSocket},
@@ -46,7 +48,6 @@ use tokio::{
     time::{timeout, timeout_at},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use tower_http::services::ServeFile;
 
 use crate::{
     HostResult,
@@ -509,8 +510,45 @@ struct Retention {
 
 #[derive(Default)]
 struct Builds {
-    files: BTreeMap<String, (&'static str, Bytes)>,
-    current: Option<Bytes>,
+    files: BTreeMap<String, Asset>,
+    roots: BTreeMap<String, String>,
+    listed: Vec<crate::lifecycle::Build>,
+}
+
+#[derive(Clone)]
+struct Asset {
+    media: &'static str,
+    bytes: Bytes,
+    gzip: Bytes,
+}
+
+impl Asset {
+    // Compress the verified snapshot once during registration. No request
+    // opens a file or asks a compressor to read a mutable asset path.
+    fn new(media: &'static str, bytes: Bytes) -> HostResult<Self> {
+        let mut child = Command::new("gzip")
+            .env_clear()
+            .args(["-n", "-9", "-c"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().expect("piped compressor input");
+        let output = std::thread::scope(|scope| -> HostResult<_> {
+            let input = &bytes;
+            let writer = scope.spawn(move || stdin.write_all(input));
+            let output = child.wait_with_output()?;
+            writer.join().expect("compressor input")?;
+            Ok(output)
+        })?;
+        if !output.status.success() {
+            return Err("Asset compression failed".into());
+        }
+        Ok(Self {
+            media,
+            bytes,
+            gzip: output.stdout.into(),
+        })
+    }
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -538,6 +576,8 @@ impl Builds {
         &mut self,
         dir: &std::path::Path,
         path: &str,
+        primary: bool,
+        previous: Option<&Self>,
     ) -> HostResult<crate::lifecycle::Build> {
         let hash = path
             .strip_prefix("/assets/")
@@ -559,6 +599,20 @@ impl Builds {
         {
             return Err("Invalid build manifest".into());
         }
+        if primary {
+            #[derive(serde::Deserialize)]
+            struct Support {
+                formats: Vec<u32>,
+                profiles: Vec<String>,
+            }
+            let support: Support =
+                serde_json::from_str(include_str!("../../browser-support.json"))?;
+            if manifest.formats != support.formats || manifest.profiles != support.profiles {
+                return Err("Unsupported browser build".into());
+            }
+            self.roots
+                .insert("/build-manifest.json".into(), path.into());
+        }
         for (file, (name, media)) in manifest.files.into_iter().zip(BUILD_FILES) {
             if file.name != name
                 || file.content_type != media
@@ -568,21 +622,32 @@ impl Builds {
             {
                 return Err("Invalid build file".into());
             }
+            if primary {
+                self.roots.insert(format!("/{name}"), file.path.clone());
+            }
             let data = match self.files.entry(file.path.clone()) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    let data = asset_bytes(dir, &file.path)?;
-                    if digest(&data) != file.sha256 {
-                        return Err("Build file digest mismatch".into());
+                    if let Some(asset) = previous.and_then(|old| old.files.get(&file.path)) {
+                        entry.insert(asset.clone())
+                    } else {
+                        let data = asset_bytes(dir, &file.path)?;
+                        if digest(&data) != file.sha256 {
+                            return Err("Build file digest mismatch".into());
+                        }
+                        entry.insert(Asset::new(media, data)?)
                     }
-                    entry.insert((media, data))
                 }
             };
-            if data.1.len() != file.length {
+            if data.bytes.len() != file.length {
                 return Err("Build file length mismatch".into());
             }
         }
-        self.files.insert(path.into(), ("application/json", bytes));
+        let asset = match previous.and_then(|old| old.files.get(path)) {
+            Some(asset) => asset.clone(),
+            None => Asset::new("application/json", bytes)?,
+        };
+        self.files.insert(path.into(), asset);
         Ok(crate::lifecycle::Build {
             identifier: manifest.identifier,
             formats: manifest.formats,
@@ -593,22 +658,25 @@ impl Builds {
 
     /// Publishes the current build first. Explicit registrations follow in
     /// operator order. Retired manifests stay pinned across process restarts.
-    fn load(dir: &std::path::Path, auth: &mut Auth) -> HostResult<Self> {
+    fn load(
+        dir: &std::path::Path,
+        config: &crate::lifecycle::SessionConfig,
+        previous: Option<&Self>,
+    ) -> HostResult<Self> {
         let mut builds = Self::default();
         let mut paths = Vec::new();
         if dir.join("build-manifest.json").try_exists()? {
             let bytes = asset_bytes(dir, "/build-manifest.json")?;
             paths.push(manifest_path(&digest(&bytes)));
-            builds.current = Some(bytes);
         }
-        let deployment = &mut auth.deployment;
-        let config = &mut deployment.config;
+
         for build in &config.builds {
             if !paths.contains(&build.manifest) {
                 paths.push(build.manifest.clone());
             }
         }
         let index = dir.join("assets/retained.json");
+        let active = paths.len();
         let mut retained: BTreeMap<String, Retention> = if index.try_exists()? {
             serde_json::from_slice(&asset_bytes(dir, "/assets/retained.json")?)?
         } else {
@@ -645,46 +713,184 @@ impl Builds {
             true
         });
         // The manifest itself supplies all advertised metadata.
-        let listed = paths
-            .iter()
-            .map(|path| builds.register(dir, path))
-            .collect::<HostResult<Vec<_>>>()?;
+        for (index, path) in paths.into_iter().enumerate() {
+            let build = builds.register(dir, &path, index == 0 && active > 0, previous)?;
+            builds.listed.push(build);
+        }
         if changed {
             let file = tempfile::NamedTempFile::new_in(dir.join("assets"))?;
             serde_json::to_writer(file.as_file(), &retained)?;
             file.as_file().sync_all()?;
             file.persist(index)?;
         }
-        config.builds = listed;
+
         Ok(builds)
     }
 }
 
+/// An explicit gzip preference overrides the wildcard, including a refusal.
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let mut wildcard = false;
+    for token in headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+    {
+        let mut parts = token.split(';');
+        let name = parts.next().unwrap().trim();
+        let enabled = parts.all(|parameter| {
+            parameter
+                .trim()
+                .split_once('=')
+                .is_some_and(|(key, value)| {
+                    key.trim().eq_ignore_ascii_case("q")
+                        && value
+                            .trim()
+                            .parse::<f32>()
+                            .is_ok_and(|q| q > 0.0 && q <= 1.0)
+                })
+        });
+        if name.eq_ignore_ascii_case("gzip") {
+            return enabled;
+        }
+        if name == "*" {
+            wildcard = enabled;
+        }
+    }
+    wildcard
+}
+
+impl HttpState {
+    /// Serializes development publications. A failed validation keeps the
+    /// previous signed inventory and its files available as a unit.
+    async fn inventory(self: &Arc<Self>) -> Arc<Builds> {
+        if self.auth.dev_reload {
+            let state = self.clone();
+            return tokio::task::spawn_blocking(move || {
+                let mut active = state.builds.lock().expect("browser builds");
+                let current = active
+                    .roots
+                    .get("/build-manifest.json")
+                    .and_then(|path| active.files.get(path));
+                if let Ok(bytes) = asset_bytes(&state.static_dir, "/build-manifest.json")
+                    && current.is_none_or(|asset| asset.bytes != bytes)
+                {
+                    match Builds::load(
+                        &state.static_dir,
+                        &state.auth.deployment.config,
+                        Some(&active),
+                    ) {
+                        Ok(next) => *active = Arc::new(next),
+                        Err(error) => eprintln!("Browser build reload failed: {error}"),
+                    }
+                }
+                active.clone()
+            })
+            .await
+            .expect("browser build loader");
+        }
+        self.builds.lock().expect("browser builds").clone()
+    }
+}
+
+/// Shares the deployment's signer and live feature registry with the new listing.
+async fn description(State(state): State<Arc<HttpState>>, headers: HeaderMap) -> Response {
+    if !state.auth.dev_reload {
+        return socket::description(State(state), headers).await;
+    }
+    let Some(authority) = socket::authority(&state, &headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let deployment = &state.auth.deployment;
+    let snapshot = crate::lifecycle::Deployment {
+        key: deployment.key.clone(),
+        sessions: deployment.sessions.clone(),
+        config: crate::lifecycle::SessionConfig {
+            builds: state.inventory().await.listed.clone(),
+            valid_for_ms: deployment.config.valid_for_ms,
+            server_build: deployment.config.server_build.clone(),
+            ..Default::default()
+        },
+    };
+    match snapshot.description(&authority) {
+        Some(body) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),
+        None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
 async fn build_asset(State(state): State<Arc<HttpState>>, request: Request) -> Response {
+    if !matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let builds = state.inventory().await;
     let path = request.uri().path();
-    let (media, bytes, cache) = if path == "/build-manifest.json" {
-        let Some(data) = &state.builds.current else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        ("application/json", data, "no-store")
-    } else if let Some((media, bytes)) = state.builds.files.get(path) {
-        (*media, bytes, "public, max-age=31536000, immutable")
-    } else {
+    let (key, cache) = match builds.roots.get(path) {
+        Some(key) => (key.as_str(), "no-store"),
+        None if path.starts_with("/assets/") => (path, "public, max-age=31536000, immutable"),
+        None if navigation(path, request.headers()) => (
+            builds.roots.get("/index.html").map_or("", String::as_str),
+            "no-store",
+        ),
+        None => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let Some(asset) = builds.files.get(key) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    (
+    let gzip = accepts_gzip(request.headers());
+    let mut response = (
         [
-            (header::CONTENT_TYPE, media),
+            (header::CONTENT_TYPE, asset.media),
             (header::CACHE_CONTROL, cache),
+            (header::VARY, "Accept-Encoding"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
-        bytes.clone(),
+        if gzip {
+            asset.gzip.clone()
+        } else {
+            asset.bytes.clone()
+        },
     )
-        .into_response()
+        .into_response();
+    if gzip {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
+    }
+    response
+}
+
+fn navigation(path: &str, headers: &HeaderMap) -> bool {
+    let mut segments = path.trim_start_matches('/').split('/');
+    match segments.next().unwrap_or_default() {
+        "" | "row" => true,
+        ".embed" => segments.next() == Some("row"),
+        "spaces" => !segments.any(|part| matches!(part, "api" | "ws" | "health")),
+        "ws"
+        | "health"
+        | ".well-known"
+        | "api"
+        | "operator"
+        | "auth"
+        | "dev"
+        | "plans"
+        | "assets"
+        | "build-manifest.json" => false,
+        _ => {
+            headers
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.contains("text/html"))
+                && !path.ends_with(".plan")
+        }
+    }
 }
 
 pub(crate) struct HttpState {
-    builds: Builds,
+    builds: Mutex<Arc<Builds>>,
     peers: Mutex<BTreeMap<[u8; 32], std::sync::Weak<crate::directory::Peer>>>,
     lookups: LookupPool,
     directory: crate::directory::Directory,
@@ -736,7 +942,13 @@ pub async fn serve(
     if let Some(policy) = &mut auth.deployment.config.delegations {
         directory.install_revocations(policy);
     }
-    let builds = Builds::load(&static_dir, &mut auth)?;
+    if auth.dev_reload && !listener.local_addr()?.ip().is_loopback() {
+        return Err("Development reload requires a loopback listener".into());
+    }
+    let builds = Builds::load(&static_dir, &auth.deployment.config, None)?;
+    if !auth.dev_reload {
+        auth.deployment.config.builds.clone_from(&builds.listed);
+    }
     let compile_frame = compile.max_frame_bytes;
     let slots = compile
         .workers
@@ -746,7 +958,7 @@ pub async fn serve(
     let connections = TaskTracker::new();
     let stopping = CancellationToken::new();
     let state = Arc::new(HttpState {
-        builds,
+        builds: Mutex::new(Arc::new(builds)),
         peers: Mutex::default(),
         directory,
         compiler,
@@ -772,11 +984,11 @@ pub async fn serve(
         .route("/ws", get(websocket))
         .route("/spaces/{space}/api/bootstrap", get(bootstrap))
         .route("/health", get(socket::alive))
-        .route("/.well-known/cf-server", get(socket::description))
+        .route("/.well-known/cf-server", get(description))
         .route("/api/compile", get(compile_socket))
         .route("/build-manifest.json", get(build_asset))
         .route("/assets/{*path}", get(build_asset))
-        .fallback(static_file)
+        .fallback(build_asset)
         .with_state(state.clone());
     eprintln!("Compiled-row server listening on {}", state.address);
     let mut shutdown = pin!(shutdown);
@@ -1096,45 +1308,6 @@ async fn websocket(
         return status.into_response();
     }
     socket::upgrade(state, headers, upgrade)
-}
-
-async fn static_file(State(state): State<Arc<HttpState>>, request: Request) -> Response {
-    if request.method() != axum::http::Method::GET && request.method() != axum::http::Method::HEAD {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let target = request.uri().path().trim_start_matches('/');
-    let target = if target.is_empty() {
-        "index.html"
-    } else {
-        target
-    };
-    let Ok(target) = percent_encoding::percent_decode_str(target).decode_utf8() else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Ok(path) = tokio::fs::canonicalize(state.static_dir.join(target.as_ref())).await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    if !path.starts_with(&state.static_dir)
-        || !path.is_file()
-        || path.extension().is_some_and(|ext| ext == "plan")
-        || path.starts_with(state.static_dir.join("api"))
-        || path.starts_with(state.static_dir.join("plans"))
-        || path.starts_with(state.static_dir.join("assets"))
-        || path == state.static_dir.join("build-manifest.json")
-    {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    match ServeFile::new(path).try_call(request).await {
-        Ok(response) => {
-            let mut response = response.map(Body::new);
-            response.headers_mut().insert(
-                header::X_CONTENT_TYPE_OPTIONS,
-                "nosniff".parse().expect("static header"),
-            );
-            response
-        }
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
 }
 
 /// A root lookup requires both a live socket and a space ID. Reuse the

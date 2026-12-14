@@ -60,8 +60,8 @@ export async function bootRowShell(
   initialUrl?: string,
 ) {
   if (mountJoinPage(invitations, initialUrl)) return;
-  const current = readLocation(new URL(location.href));
   const runtime = await start();
+  const current = readLocation(new URL(location.href));
   const session = await startSession(runtime);
   runtime.display(current);
   const { host, device } = runtime;

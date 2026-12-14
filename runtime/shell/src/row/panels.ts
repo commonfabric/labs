@@ -9,6 +9,7 @@ import {
   type RowSession,
   spaceDigest,
 } from "@commonfabric/lib-shell/row";
+import type { ViewSubscription } from "@commonfabric/row-client";
 import { parseAddressStrict } from "@commonfabric/row-client/address";
 import {
   type Described,
@@ -144,6 +145,7 @@ export async function displayPanels(
   device: DeviceIdentity,
   session: RowSession,
   connect: Connect,
+  mount?: (root: HTMLElement, sub: ViewSubscription) => Promise<void>,
 ) {
   const principal = device.principal;
   const did = localSpace(state.address);
@@ -288,6 +290,23 @@ export async function displayPanels(
     return;
   }
   const designation = result.target;
+  const ui = description.exports.find((e) =>
+    e.name === "[UI]" && e.kind !== "verb" &&
+    (designation.kind === "instance" ||
+      designation.kind === "export" && designation.export === e.id)
+  );
+  if (!state.panel && ui && mount) {
+    await mount(app, {
+      space: result.space,
+      instance,
+      view: ui.id,
+      subId: 1,
+      parameters: new Uint8Array(),
+      window: { cursor: new Uint8Array(), count: 65536 },
+      includeChanges: false,
+    });
+    return;
+  }
   const view = description.exports.find((e) =>
     designation.kind === "export"
       ? e.id === designation.export && e.kind === designation.what
@@ -306,8 +325,7 @@ export async function displayPanels(
     const toolbar = element("header");
     app.before(toolbar);
     const controller = new HistoryScrubberController(driver, projection);
-    await mountHistoryScrubber(toolbar, controller);
-    return;
+    return await mountHistoryScrubber(toolbar, controller);
   }
   await projection.show(undefined, async (handler, args, binding) => {
     const event = driver.event(handler, args, undefined, binding);

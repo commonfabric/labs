@@ -2,7 +2,6 @@
 
 import { expect } from "@std/expect";
 import { existsSync } from "@std/fs/exists";
-import { dirname } from "@std/path";
 
 import { parseAddressStrict } from "@commonfabric/row-client/address";
 import {
@@ -99,7 +98,7 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
       await withDirectory(
         owner,
         principal,
-        async (deployment, _manifest, dir) => {
+        async (deployment) => {
           const link = await invite(deployment, owner);
           const address = link.searchParams.get("address")!.replace(
             /~space$/,
@@ -111,13 +110,6 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
             owner,
             address,
           );
-          // The native static server resolves each decoded route to its HTML file.
-          for (const url of [link, root]) {
-            const path = dir + decodeURIComponent(url.pathname);
-            await Deno.mkdir(dirname(path), { recursive: true });
-            await Deno.symlink(dir + "/index.html", path);
-          }
-
           const errors: string[] = [];
           page.on("pageerror", (e) => errors.push(e.message));
           page.on("console", (msg) => {
@@ -172,7 +164,8 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
           expect(prompts).toBe(0);
           await page.getByRole("button", { name: "Join", exact: true }).click();
           await page.getByText(/^(Joined|Invitation unavailable)$/).waitFor();
-          expect(await page.locator("pre").textContent()).toBe("Joined");
+          expect(await page.locator("pre").textContent(), errors.join("\n"))
+            .toBe("Joined");
           expect(records).toHaveLength(1);
           const delegation = decodeDelegation(
             Uint8Array.fromBase64(records[0]),

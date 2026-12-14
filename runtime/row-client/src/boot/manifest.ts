@@ -2,18 +2,14 @@
 
 import { sha256 } from "@commonfabric/content-hash";
 
+import support from "../../../core/browser-support.json" with { type: "json" };
 import type { Bytes, CoreSupport } from "../protocol/mod.ts";
 
 const encoder = new TextEncoder();
 const digest = /^[0-9a-f]{64}$/;
 
 /** Execution capabilities of the browser core produced by the build script. */
-export const browserSupport: CoreSupport = {
-  formats: [1],
-  profiles: [
-    sha256(encoder.encode("commonfabric.compiled-row.bootstrap.v1")).toHex(),
-  ],
-};
+export const browserSupport: CoreSupport = support;
 
 const types = {
   "commonfabric_core_wasm.wasm": "application/wasm",
