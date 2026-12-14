@@ -285,7 +285,7 @@ other session's.
   discard the earliest dated past a count it documents; it never discards a
   `pending` one.
   [`FabriChatManager`](FabriChatManager.md#how-long-outcomes-are-kept) keeps
-  each for fifteen days, among the latest 200, not counting catalog
+  each for five days, among the latest 100, not counting catalog
   adoptions'. A request sent again after
   its outcome is discarded starts afresh: an `openDirect` still finds the
   existing room, but a `createGroup` creates another. So a reader waiting on a

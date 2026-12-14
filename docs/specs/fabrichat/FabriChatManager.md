@@ -225,8 +225,8 @@ when they open the room
 Every outcome the manager records in `requests` is dated with the handler
 clock's reading, as `at`. Each time it records one, by any act, it sends an
 event of its own (`pruneOutcomes`) that discards each `done` or `refused`
-outcome dated more than fifteen days before (`OUTCOME_RETENTION_NSEC` in
-`manager.tsx`), and, of those left, all but the latest 200 with the new one
+outcome dated more than five days before (`OUTCOME_RETENTION_NSEC` in
+`manager.tsx`), and, of those left, all but the latest 100 with the new one
 among them (`OUTCOME_COUNT_CAP`): the earliest dated go first, and among
 outcomes dated alike, the greatest ids. The new one is never discarded. The
 outcome of a catalog entry's adoption, under the adoption request id for the
@@ -238,10 +238,10 @@ an id of that form that marks no entry the catalog holds, at a revision it no
 longer has or for a space it doesn't list, is counted like any other, so the
 outcomes left uncounted are at most one per catalog entry. Discarding reads the
 catalog for that. An outcome it finds undated is dated then, so it is kept for
-fifteen days from that event, unless the count discards it at once; for such an
+five days from that event, unless the count discards it at once; for such an
 outcome, `at` is when it was found. A `pending` outcome is neither dated nor
-discarded. So `requests` holds at most a little over 200 outcomes besides
-adoptions', and two records apart by more than fifteen days leave none of the
+discarded. So `requests` holds at most a little over 100 outcomes besides
+adoptions', and two records apart by more than five days leave none of the
 earlier's outcomes behind. Discarding reads every outcome, and an outcome
 recorded from labeled data carries that label, so it runs apart from the act
 that sent it: a start that read every outcome would be held to each one's label,
@@ -249,7 +249,7 @@ and refused its write into the new room's space.
 
 What reads a discarded outcome reads it as never recorded. A start sent again
 under its id starts afresh, as [`ChatManagerOutput`](ChatManagerOutput.md#facts)
-says. A catalog entry whose adoption refusal is discarded, fifteen days after it
+says. A catalog entry whose adoption refusal is discarded, five days after it
 was recorded, is tried again at the next bring-up
 ([adopting](#adopting-the-catalogs-rooms)), and its refusal recorded anew.
 
