@@ -1,92 +1,177 @@
-# Wave 69c · System CFC and Loom
+# System CFC and Loom
 
-At `6db7d33938`, **0 of 20 pattern declarations are ready**. All 17 trusted
-surfaces, the sub-agent, the Loom root and its standalone `PanelView` are
-blocked. The admin module is a library. Its endorsement policy is also blocked.
-No port or test is retained. All 25 original test files remain open.
+## Wave 76b results
 
-I used the shared debug `cf-row test --json` at seed 0. **0 tests passed.** The
-tables map the original files to reduced native probes. The full suites could
-not run. Locations are in the temporary sources. Unless specified otherwise each
-probe exited 2 with `CompileFailed` and `tests: []`. Two isolated style cases
-reached the runner and failed. Neither counts as a passing test. Plan Rule 5
-stops each port at the missing capability. No check, refusal, control or policy
-was waived.
+On base `e5e4524f4c`, all 17 trusted surfaces and the admin library have native
+tests. The two files pass **23 of 23 tests** at seed 0 and again at seed 42. The
+table counts independent native tests once. Original assertion steps can require
+several native observations.
 
-| Original suite                                                               | Files | Original coverage                               | Status  | Native passes |
-| ---------------------------------------------------------------------------- | ----: | ----------------------------------------------- | ------- | ------------: |
-| [Trusted surfaces](../../patterns/system/cfc/trusted-surfaces/main.test.tsx) |     1 | 24 assertion steps                              | blocked |             0 |
-| [Sub-agent](../../patterns/system/cfc/prompt-injection/sub-agent.test.tsx)   |     1 | 6 assertion steps                               | blocked |             0 |
-| [Prompt helpers](../../patterns/system/cfc/prompt-injection/prompt.test.ts)  |     1 | 3 unit tests, 9 comparisons                     | blocked |             0 |
-| [Loom](../../patterns/system/loom/)                                          |    22 | 298 assertion steps, 40 expected runtime errors | blocked |             0 |
+| Target                                                                      | Original assertion steps | Native passes before | Native passes now |
+| --------------------------------------------------------------------------- | -----------------------: | -------------------: | ----------------: |
+| [Trusted surfaces](cfc/trusted-surfaces/main.test.tsx)                      |                       24 |                    0 |                20 |
+| [Admin](cfc/admin/admin.test.tsx)                                           |          No sibling test |                    0 |                 3 |
+| [Agent queue](../../patterns/system/agent-queue/)                           |                       18 |                    0 |        0, blocked |
+| [Catalog](../../patterns/system/pattern-catalog/)                           |                       27 |                    0 |        0, blocked |
+| [Fake catalog](../../patterns/system/pattern-catalog/fake-catalog.test.tsx) |                        3 |                    0 |        0, blocked |
+| [Lobby](../../patterns/product/lobby/)                                      |        19 + 7 multi-user |                    0 |        0, blocked |
 
-## Trusted surfaces
+### Trusted surfaces
 
-The [surface library](../../patterns/system/cfc/trusted-surfaces/) owns the
-action, its disclosure, and the protected write. I instantiated the policy for
-each of the 26 protected fields separately. The probes put the field on line 3
-of the named module and used the original action and surface literals. A writer
-policy named the corresponding handler with `typeof`. The UI contract included
-the default integrity tuple explicitly. The last column gives the diagnostic key
-and the exact location for each field in order.
+[The original test](../../patterns/system/cfc/trusted-surfaces/main.test.tsx)
+checks all 17 names in one assertion. Each native case checks its own `name` and
+the following original results. The remaining 23 assertions map to one result
+per action, including both fields of each pair and the job status. The
+[barrel](cfc/trusted-surfaces/mod.ts) exposes the named surfaces and selects
+Publish as the default compilation entry.
 
-| Module                  | Status  | Passed | Protected fields                                     | Diagnostic and location |
-| ----------------------- | ------- | -----: | ---------------------------------------------------- | ----------------------- |
-| `audience-publish.tsx`  | blocked |      0 | `preparedAudiencePublish`, `publishedAudiencePost`   | W 3:28, 3:26            |
-| `conversation-send.tsx` | blocked |      0 | `sentMessage`                                        | W 3:16                  |
-| `direct-command.tsx`    | blocked |      0 | `capturedCommand`, `preparedBrief`, `authorizedSend` | W 3:20, 3:18, 3:19      |
-| `disclaimer-ack.tsx`    | blocked |      0 | `acknowledgedDisclaimer`                             | I 3:27                  |
-| `fact-check-gate.tsx`   | blocked |      0 | `factCheckResult`                                    | I 3:20                  |
-| `forward.tsx`           | blocked |      0 | `preparedPreview`, `forwardedNote`                   | W 3:20, 3:18            |
-| `long-running-job.tsx`  | blocked |      0 | `jobAuthorization`, `jobCancellation`                | W 3:21, 3:20            |
-| `provenance-review.tsx` | blocked |      0 | `reviewedProvenance`                                 | I 3:23                  |
-| `publish.tsx`           | blocked |      0 | `publishedTitle`, `publishedBody`                    | U 3:19, 3:18            |
-| `recipient-confirm.tsx` | blocked |      0 | `confirmedRecipientRelease`                          | W 3:30                  |
-| `redacted-release.tsx`  | blocked |      0 | `releasedRedactedContent`                            | I 3:28                  |
-| `review.tsx`            | blocked |      0 | `reviewedTitle`, `reviewedBody`                      | U 3:18, 3:17            |
-| `safe-link.tsx`         | blocked |      0 | `preparedSafeLink`, `releasedSafeLink`               | W 3:21, 3:21            |
-| `save-draft.tsx`        | blocked |      0 | `savedTitle`, `savedBody`                            | U 3:15, 3:14            |
-| `save.tsx`              | blocked |      0 | `savedTitle`                                         | U 3:15                  |
-| `share-policy.tsx`      | blocked |      0 | `savedSharePolicy`                                   | W 3:21                  |
-| `song-id-recording.tsx` | blocked |      0 | `identifiedSongId`                                   | W 3:21                  |
+| Module              | Native case            | Results in order                                                     |
+| ------------------- | ---------------------- | -------------------------------------------------------------------- |
+| `save`              | `save`                 | Trimmed title                                                        |
+| `save-draft`        | `saveDraft`            | Independent title and body                                           |
+| `review`            | `review`, `snapshots`  | Saved title and body, publication still empty                        |
+| `publish`           | `publish`, `snapshots` | Reviewed title and body                                              |
+| `forward`           | `forward`              | First sentence addressed to the new recipient, exact copy of preview |
+| `direct-command`    | `directCommand`        | Captured command, outbound draft, separately authorized message      |
+| `safe-link`         | `safeLink`             | Summary URL, released URL without the source query                   |
+| `conversation-send` | `conversationSend`     | Message in the named conversation and thread                         |
+| `audience-publish`  | `audiencePublish`      | Addressed preview, exact copy of preview                             |
+| `disclaimer-ack`    | `disclaimerAck`        | Acknowledged disclaimer                                              |
+| `provenance-review` | `provenanceReview`     | Reviewed provenance                                                  |
+| `fact-check-gate`   | `factCheckGate`        | Released claim                                                       |
+| `song-id-recording` | `songIdRecording`      | Normalized mock song ID                                              |
+| `share-policy`      | `sharePolicy`          | Audience and scope                                                   |
+| `long-running-job`  | `longRunningJob`       | Running with authorization, cancelled with receipt                   |
+| `recipient-confirm` | `recipientConfirm`     | Recipient and payload                                                |
+| `redacted-release`  | `redactedRelease`      | Secret and ID redactions                                             |
 
-| Key | Exact diagnostic                                                                              | Requirements                               |
-| --- | --------------------------------------------------------------------------------------------- | ------------------------------------------ |
-| U   | `[Unresolved type] write a supported TrustedActionUiContract type with its arguments`         | LANG-27–28, PLAN-50, LABEL-13, LABEL-25    |
-| W   | `[Unresolved type] write a supported TrustedActionWrite type with its arguments`              | LANG-25–28, PLAN-50, LABEL-11, LABEL-25    |
-| I   | `[Unresolved type] write a supported TrustedActionWriteWithIntegrity type with its arguments` | LANG-25–28, PLAN-50, LABEL-12–13, LABEL-25 |
+All 26 original protected fields carry their action and surface. The seven
+snapshot fields use `TrustedActionUiContract`. Fifteen fields use
+`TrustedActionWrite` and four use `TrustedActionWriteWithIntegrity`. The runner
+checks 82 refusals across the surface cases.
 
-The compiler [lists these imports](../../runtime/core/compiler/src/table.rs) but
-its [type resolver](../../runtime/core/compiler/src/types/annotations.rs) cannot
-instantiate them. For example, a declared output
-`savedTitle: TrustedActionWrite<string, typeof save, "TrustedSaveTitle", "TrustedSaveSurface">`
-also gives W at `save.tsx:5:15`. Using the host's writable field as
-`savedTitle: Writable<TrustedActionUiContract<string, "TrustedSaveTitle", "TrustedSaveSurface", ["TrustedSaveSurface"]>>`
-gives U at `save.tsx:3:24` (LANG-16, LANG-59). Expanding the policy into
-`Cfc<WriteAuthorizedBy<string, typeof save>, …>` with the full `uiContract`
-gives
-`save.tsx:1:1 [PLAN-50] unsupported policy or wrapper Cfc on entry#default.savedTitle`.
+- Each of 23 actions accepts a signed review and refuses an unsigned send, a
+  wrong action and a wrong surface. Four disclosures also reject missing and
+  reversed evidence tags.
+- Five additional refusals cover missing or unsigned sources. Review and Publish
+  reuse the preceding handlers on one state record. They write the visible pair
+  and integrity-checked copies in one transaction. This keeps initial empty
+  fields readable while requiring evidence on both source values. `snapshots`
+  also saves again before publishing. `uncertified` checks nonempty seeded
+  inputs.
+- `recapture` checks that capturing another command invalidates the prepared
+  brief. Only Prepare can write that field. Capture clears its validity flag so
+  the old text disappears from the output and cannot be sent.
 
-The suite checks all names and the exact results of each action. Save and Save
-Draft have distinct protected title fields. Review snapshots the saved title and
-body before Publish copies the reviewed pair. All four use `trustedUi`. The four
-I rows additionally name `TrustedDisclaimerRenderedEvidence`,
-`TrustedFactCheckDisclaimerEvidence`, `TrustedProvenanceRenderedEvidence` and
-`TrustedRedactionRenderedEvidence`, respectively. The runner must deliver the
-evidence required by
-[CLIENT-65–69](../../docs/specs/compiled-row-runtime/09-client-and-rendering.md#trusted-actions)
-and refuse missing evidence. An ordinary send or a writer-only restriction
-cannot establish that the person saw the disclosure.
+The compiled templates use labeled native inputs, disclosure classes and bound
+buttons. The compiler rejects the source metadata, for example
+`save.tsx:17:43 [Type error] invalid attribute data-ui-pattern` in the initial
+probe. Contracts live on the native fields. The test runner supplies signed
+evidence and evaluates field bindings. Browser delivery and proof of actual
+disclosure rendering remain open under LANG-109, CLIENT-65–69 and LIFE-39–44.
 
-## Admin and prompt injection
+Each `reviews` step gets a fresh nonce. The separate prebuilt
+[server test](../../runtime/core/server/tests/space_admin_wire.rs) accepts a
+signed action once and refuses reuse of the same nonce as `Evidence`. It also
+rejects missing evidence and the wrong signer. This covers replay at the server
+boundary, outside the surface test API.
 
-Paths below are relative to [system/cfc](../../patterns/system/cfc/). The two
-`mod.ts` barrels under `trusted-surfaces` and `prompt-injection` re-export the
-blocked modules.
+### Admin
+
+[The library](cfc/admin/mod.ts) uses `ActiveAdminRole<Profile, "project-admin">`
+on each roster row's assignment. The [project registry](cfc/admin/project.ts)
+uses profile references for lookup and the creator's designated grant handler
+for writes. The identity test covers absent subjects, duplicate grants and two
+same-name profiles. Empty rosters open unless explicitly closed. Populated
+rosters open only with explicit true. The
+[certification fixture](cfc/admin/certification.fixture.ts) checks an
+endorsement consumer and atomic rollback. Five refusals cover a writer on both
+grant paths, a second owner, the wrong handler and an uncertified assignment. A
+successful grant permits the certified copy.
+
+### Blocked ports
+
+These are reduced probes against the shared binaries. The five original test
+files remain open, with 74 assertions. No partial patterns or substitute
+policies are retained.
+
+- **Agent queue**. A per-user runner with `RepresentsCurrentUser`,
+  `ownerPrincipal: CurrentPrincipal` and `WriteAuthorizedBy` compiled. The peer
+  was refused. The creator's valid registration failed at
+  `agent-queue.test.tsx:10:2` with
+  `refused policy (Reason { class: Policy, detail: None })` (0/1 probe,
+  LANG-25/27, LABEL-11/13). Resolving a writable run at its host also gave
+  `address.tsx:1:1 [Unresolved type] no authoring export cellFromUrl`
+  (LANG-10/22/108).
+- **Pattern catalog**. Each Get it request requires both tapper authorship and
+  its own trusted writer. The list gave
+  `catalog-policy.tsx:1:1 [PLAN-50] apply integrity to the fields of entry#default.getItRequests`
+  (LANG-25/27, LABEL-11/25). Tap identity gave
+  `event-key.tsx:1:1 [Unresolved type] no authoring export eventKey`
+  (LANG-3/33/108, DATA-17). The controls gave
+  `install.tsx:2:89 [Type error] invalid attribute data-ui-action`,
+  `byline.tsx:4:74 [Type error] invalid attribute $profile` and, using
+  `profile`,
+  `profile.tsx:1:1 [PLAN-7] invalid executable: Invalid(InvalidTemplate)`
+  (LANG-109).
+- **Fake catalog**. A caller-owned page result in the event gave
+  `fake-catalog.tsx:1:1 [PLAN-14] unsupported value type Writable(Optional(Record({"entries": Field { ty: Array(String, Mutable), attributes: [], readonly: false, default: false }})))`
+  (LANG-16/59, LIFE-43). The fake must answer each caller separately.
+- **Lobby**. Comparing the home wish's profile to a participant reference gave
+  `lobby.tsx:1:1 [PLAN-61] use a numeric or boolean comparison`
+  (LANG-10/38/113–114, DATA-62). The admin list requires the endorsed roles,
+  list endorsement, integrity floor and trusted lobby writer together. That
+  combination gave `lobby-policy.tsx:1:1 [PLAN-50] duplicate field wrapper`
+  (LANG-26/27, LABEL-13/25). The probes stopped before membership checks.
+
+### Verification commands
+
+Use the prebuilt debug directory for both tools. The temporary `cargo` launcher
+accepts only the prefix
+`run --quiet --locked -p commonfabric-core-compiler --bin commonfabric-compiler --`
+followed by `--compile`, shifts the eight prefix arguments and executes
+`"$COMMONFABRIC_COMPILER" "$@"`. The row check verified 68 entries and 114
+plans. The two admin entries compile their library dependency.
+
+```sh
+B=/Users/berni/labs-worktrees/compiled-row-v2/runtime/core/target/debug
+export CF_ROW="$B/cf-row" COMMONFABRIC_COMPILER="$B/commonfabric-compiler"
+S=patterns-row/system/cfc/trusted-surfaces
+A=patterns-row/system/cfc/admin
+D=$(mktemp -d)
+for f in "$S"/*.tsx "$S"/mod.ts "$A"/project.ts "$A"/certification.fixture.ts; do
+  case "$f" in *.test.tsx) continue;; esac
+  "$COMMONFABRIC_COMPILER" --compile "$f" --out-dir "$D/plans/${f##*/}"
+done
+for f in "$S"/main.test.tsx "$A"/admin.test.tsx; do
+  "$CF_ROW" test --json "$f"
+  "$CF_ROW" test --json --seed 42 "$f"
+done
+"$B/deps/space_admin_wire-8d407604cb3b90d2" --exact binary_gesture_binds_the_signed_session_and_consumes_the_nonce
+cat >"$D/cargo" <<'SH'
+#!/bin/sh
+expected="run --quiet --locked -p commonfabric-core-compiler --bin commonfabric-compiler -- --compile"
+[ "$1 $2 $3 $4 $5 $6 $7 $8 $9" = "$expected" ] || exit 1
+shift 8
+exec "$COMMONFABRIC_COMPILER" "$@"
+SH
+chmod +x "$D/cargo"
+PATH="$D:$PATH" deno task check-row-patterns
+deno fmt --check && deno lint && deno task check && deno task check-host-boundary && git diff --cached --check
+```
+
+## Wave 69c findings for prompt injection and Loom
+
+The following probes are from `6db7d33938`. Their diagnostics describe that
+snapshot only. The sub-agent's six assertions, the prompt helpers' three tests
+and Loom's 22 test files were outside the Wave 76b run.
+
+### Prompt injection
+
+Paths are relative to [system/cfc](../../patterns/system/cfc/).
 
 | Module                              | Status  | Passed | Exact diagnostic                                                                                                                                        | Requirements                              |
 | ----------------------------------- | ------- | -----: | ------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
-| `admin/mod.ts`                      | blocked |      0 | `mod.ts:1:1 [PLAN-50] unsupported policy or wrapper AddIntegrity on entry#default.admins`                                                               | LANG-23, LANG-27, PLAN-50, LABEL-13       |
 | `prompt-injection/sub-agent.tsx`    | blocked |      0 | `sub-agent.tsx:1:1 [Unresolved type] no authoring export generateObject`                                                                                | LANG-65–66, EFFECT-19–24, EFFECT-40–41    |
 | `prompt-injection/prompt.ts`        | blocked |      0 | `prompt.ts:7:44 [Type error] invalid unary operator`                                                                                                    | LANG-21, LANG-69, LANG-106, LIFE-43       |
 | `prompt-injection/result-schema.ts` | blocked |      0 | `result-schema.ts:3:3 [Unresolved type] unsupported statement` and `result-schema.ts:3:7 [Type error] invalid unary operator`                           | LANG-21, LANG-40, LANG-97, LANG-106       |
@@ -94,14 +179,6 @@ blocked modules.
 | `prompt-injection/schemas.ts`       | blocked |      0 | `atoms.ts:2:63 [Unresolved type] write a supported CfcAtom type with its arguments` and `tools.ts:1:1 [Unresolved type] no authoring export JSONSchema` | LANG-21, LANG-26–27, EFFECT-41, EFFECT-44 |
 | `prompt-injection/tools.ts`         | blocked |      0 | `tools.ts:1:1 [Unresolved type] no authoring export BuiltInLLMTool`                                                                                     | EFFECT-43–47, LANG-111                    |
 
-- **Admin** — An array of `ActiveAdminRole<Profile, "project-admin">`
-  instantiated the helper with a row subject. A structured atom in place of the
-  string yielded the same diagnostic.
-  [Policy lowering](../../runtime/core/compiler/src/lower/schema.rs) cannot mint
-  the role endorsement. The registry needs identity-based lookup, no match for
-  an absent subject, an open empty roster unless explicitly false, and explicit
-  true to open a populated roster. The original has no sibling test. The probe
-  specified explicit false and stopped before the assertion ran.
 - **Sub-agent** — `mocks.test.tsx:2:25 [LIFE-78] expected a call` on
   `export const llmMocks = […]`. LIFE-79 and LIFE-83 lack a model fixture step.
   The test must distinguish the appended text task, the serialized content parts
@@ -121,7 +198,7 @@ blocked modules.
   kernel, subject, surface and digest, the recipient integrity floor,
   confidential messages and the opaque body link.
 
-## Loom
+## Wave 69c Loom probes
 
 [The root](../../patterns/system/loom/main.tsx) derives `members` from the
 current access list and live profiles under each reader's authority.
@@ -222,7 +299,7 @@ directly.
 | `unsettled-adder`       |          5 |               1 | blocked |      0 | A · distinguish a bare occurrence from an unstamped profile, require owner cleanup for the latter                                 |
 | `url-view`              |         18 |               0 | blocked |      0 | U, V · sandbox attributes, invalid links absent, linked piece, live document notes, person card and recovery                      |
 
-## Systemic gaps
+## Wave 69c gaps at `6db7d33938`
 
 1. **Policy lowering** blocks all 17 surfaces, the admin library and Loom
    profile attribution. The plan needs to carry every writer, gesture and
@@ -240,7 +317,7 @@ directly.
    style probes show why successful plan verification alone cannot establish
    parity.
 
-## Verification
+## Wave 69c verification at `6db7d33938`
 
 The prebuilt tools came from
 `/Users/berni/labs-worktrees/compiled-row-v2/runtime/core/target/debug/`. The
