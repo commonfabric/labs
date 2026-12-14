@@ -4,8 +4,6 @@ import {
   connectDevice,
   type Deployment,
   type DeviceConnection,
-  DeviceIdentity,
-  readKeyFile,
   type RecordStatement,
   type RowSession,
   spaceDigest,
@@ -18,6 +16,10 @@ import {
   spaceArguments,
 } from "@commonfabric/row-client/protocol";
 
+import {
+  consumeDeviceLinkFragment,
+  looksLikeDeviceLink,
+} from "../lib/device-link.ts";
 import { action, element } from "./controls.ts";
 import { embeddingBuild } from "./embed-bridge.ts";
 import { joinRowSpace } from "./leave.ts";
@@ -26,6 +28,7 @@ import { committed, previewInvitation } from "./members.ts";
 import { membershipTarget } from "./membership.ts";
 import { directoryFor, displayPanels, localSpace } from "./panels.ts";
 import { mountPattern, type PatternAssets } from "./pattern.ts";
+import { deviceLogin, promptRoot } from "./sign-in.ts";
 import {
   bootRowShell,
   type Runtime,
@@ -35,32 +38,7 @@ import {
 // Embedding applications can serve the same verified inventory independently.
 export { embeddingBuild };
 
-/** Asks for a root only while issuing a device or host delegation. */
-function promptRoot() {
-  const result = Promise.withResolvers<File>();
-  const dialog = element("dialog");
-  const file = element("input");
-  file.type = "file";
-  file.setAttribute("aria-label", "Identity key file");
-  const cancel = element("button", "Cancel");
-  dialog.append(
-    element("h2", "Sign in on this device"),
-    element(
-      "p",
-      "Choose your identity key file. Only the new device key stays on this device.",
-    ),
-    file,
-    cancel,
-  );
-  document.body.append(dialog);
-  file.onchange = () => {
-    if (file.files?.[0]) result.resolve(file.files[0]);
-  };
-  dialog.oncancel = cancel.onclick = () =>
-    result.reject(new Error("Sign-in canceled"));
-  dialog.showModal();
-  return result.promise.then(readKeyFile).finally(() => dialog.remove());
-}
+const initialDeviceLink = consumeDeviceLinkFragment();
 
 /** Pins a same-origin deployment before sending a device proof. */
 async function deployment(): Promise<Deployment> {
@@ -94,6 +72,7 @@ function resources({ manifest }: VerifiedBuild): PatternAssets {
 /** Handles terminal messages from every socket through the tab's one journal. */
 async function browserRuntime(
   server: Deployment,
+  login: ReturnType<typeof deviceLogin>,
   route?: ReturnType<typeof readLocation> | "personal",
   assets?: PatternAssets,
 ) {
@@ -121,21 +100,10 @@ async function browserRuntime(
   let restartDelay: number | undefined;
   const connections = new Map<string, Promise<DeviceConnection>>();
   const statementKey = "cf.row.delegation." + server.identity;
-  const remember: RecordStatement = (_verb, bytes) => {
+  const device = await login.authenticate((_verb, bytes) => {
     localStorage.setItem(statementKey, bytes.toBase64());
     return Promise.resolve();
-  };
-  // Start the delegation lifetime after the user has selected the file.
-  async function link() {
-    const root = await promptRoot();
-    return DeviceIdentity.link(
-      localStorage,
-      () => Promise.resolve(root),
-      BigInt(Date.now() + 3_600_000),
-      remember,
-    );
-  }
-  const device = DeviceIdentity.restore(localStorage) ?? await link();
+  });
   const principal = device.principal;
   if (route === "personal") {
     history.replaceState(
@@ -295,7 +263,9 @@ async function browserRuntime(
         if (statement) {
           try {
             await record("record-delegation", Uint8Array.fromBase64(statement));
-            localStorage.removeItem(statementKey);
+            if (localStorage.getItem(statementKey) === statement) {
+              localStorage.removeItem(statementKey);
+            }
           } catch {
             pending = true;
           }
@@ -390,16 +360,20 @@ export async function startRowShell(
   initialUrl = location.href,
   assets?: PatternAssets,
 ) {
+  // The HTML bootstrap captures the URL before importing this module.
+  if (looksLikeDeviceLink(new URL(initialUrl).hash)) initialUrl = location.href;
+  const login = deviceLogin(initialDeviceLink, report);
   let joining: ReturnType<typeof browserRuntime> | undefined;
   async function invitation(address: string, route?: string) {
     const did = localSpace(address);
 
-    joining ??= deployment().then((server) => browserRuntime(server)).then(
-      async (app) => {
-        await startSession(app.runtime);
-        return app;
-      },
-    );
+    joining ??= deployment().then((server) => browserRuntime(server, login))
+      .then(
+        async (app) => {
+          await startSession(app.runtime);
+          return app;
+        },
+      );
     const app = await joining;
     const remote = await app.connect(did);
     return {
@@ -413,6 +387,7 @@ export async function startRowShell(
     if (history.state?.cfUpdate && !location.pathname.startsWith("/row/join")) {
       const build = await verifiedBuild(await deployment());
       history.replaceState({ cfTab: history.state.cfTab }, "");
+      login.dispose();
       const url = URL.createObjectURL(await build.file("main.js").blob());
       try {
         const module = await import(url);
@@ -454,14 +429,18 @@ export async function startRowShell(
       },
     }, async () => {
       const server = await deployment();
-      if (["/", "/index.html", "/row", "/row/"].includes(location.pathname)) {
-        return (await browserRuntime(server, "personal", assets)).runtime;
-      }
-      const state = readLocation(new URL(location.href));
-      if (state.embed) await embeddingBuild(server);
-      return (await browserRuntime(server, state, assets)).runtime;
+      const personal = ["/", "/index.html", "/row", "/row/"].includes(
+        location.pathname,
+      );
+      const state = personal
+        ? "personal"
+        : readLocation(new URL(location.href));
+      if (state !== "personal" && state.embed) await embeddingBuild(server);
+      const app = await browserRuntime(server, login, state, assets);
+      return app.runtime;
     }, initialUrl);
   } catch (error) {
+    login.discardPending();
     report(error);
   }
 }

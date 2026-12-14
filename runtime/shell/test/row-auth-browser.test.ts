@@ -1,0 +1,300 @@
+/** Exercises the packaged sign-in screens against a disposable row deployment. */
+
+import { expect } from "@std/expect";
+import { fromFileUrl, join } from "@std/path";
+
+// deno-lint-ignore no-external-import -- Decode the displayed words independently of the sign-in helper.
+import { mnemonicToEntropy } from "npm:@scure/bip39@^2.2.0";
+// deno-lint-ignore no-external-import -- Use the matching English word list.
+import { wordlist } from "npm:@scure/bip39@^2.2.0/wordlists/english.js";
+
+import {
+  DeviceIdentity,
+  recoveryPhraseFromSeed,
+} from "@commonfabric/lib-shell/row";
+import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
+import { describe, it } from "@commonfabric/test-support/test";
+
+import {
+  chrome,
+  root,
+  run,
+  withServer,
+} from "../../row-client/integration/browser.ts";
+import { SigningKey } from "../../row-client/src/identity/mod.ts";
+import { rowLocation } from "../src/row/location.ts";
+
+/** Chrome page with an empty profile for each sign-in. */
+type Page = Parameters<Parameters<typeof chrome>[0]>[0];
+
+function encoded(seed: Uint8Array) {
+  return seed.toBase64({ alphabet: "base64url", omitPadding: true });
+}
+
+/** Issues a real key file and provisions its personal directory through the CLI. */
+async function withOwner(
+  visit: (
+    page: Page,
+    route: URL,
+    seed: Uint8Array,
+    did: string,
+  ) => Promise<void>,
+) {
+  const dir = await Deno.makeTempDir();
+  try {
+    const assets = join(dir, "assets");
+    const build = await runDenoCommandWithTemporaryLock({
+      root: fromFileUrl(root),
+      args: (
+        lock,
+      ) => [
+        "run",
+        "-A",
+        "--frozen",
+        "--lock",
+        lock,
+        "runtime/shell/scripts/row-assets.ts",
+        "--out",
+        assets,
+      ],
+    });
+    expect(build.success, new TextDecoder().decode(build.stderr)).toBe(true);
+    const target = Deno.env.get("CF_ROW_TARGET") ??
+      fromFileUrl(new URL("runtime/core/target", root));
+    const cli = join(target, "debug/cf-row");
+    const key = join(dir, "owner.key");
+    const { did } = JSON.parse(await run(cli, ["keygen", key]));
+    const port = Deno.env.get("CF_ROW_TEST_PORT") ?? "0";
+    await run(cli, [
+      "init",
+      dir,
+      "--listen",
+      "127.0.0.1:" + port,
+      "--creator-key",
+      key,
+    ]);
+    await withServer(cli, ["serve", dir, "--assets", assets], async (host) => {
+      await run(cli, [
+        "--server",
+        "ws://" + host,
+        "--key",
+        key,
+        "--journal-dir",
+        join(dir, "journal"),
+        "home",
+        "setup",
+        "patterns-row/system/home/main.tsx",
+      ]);
+      const route = rowLocation(new URL("http://" + host), {
+        address: "cf://" + host + "/" + did + "/~root",
+        embed: false,
+      });
+      const seed = await Deno.readFile(key);
+      try {
+        await chrome((page) => visit(page, route, seed, did));
+      } finally {
+        seed.fill(0);
+      }
+    });
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+}
+
+/** Verifies the device signature chain and bounds every persisted value. */
+async function checkDevice(page: Page, did: string, seed: Uint8Array) {
+  const state = await page.evaluate(async () => ({
+    local: { ...localStorage },
+    session: { ...sessionStorage },
+    databases: await indexedDB.databases(),
+    dom: document.documentElement.outerHTML,
+    fields: Array.from(
+      document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+        "input, textarea",
+      ),
+      (field) => field.value,
+    ),
+  }));
+  const snapshot = JSON.stringify(state);
+  for (
+    const secret of [
+      seed.toHex(),
+      seed.toBase64(),
+      encoded(seed),
+      recoveryPhraseFromSeed(seed),
+    ]
+  ) {
+    expect(snapshot.includes(secret)).toBe(false);
+  }
+  expect(state.session).toEqual({});
+  expect(state.databases).toEqual([]);
+  expect(await page.locator("dialog").count()).toBe(0);
+  const device = DeviceIdentity.restore({
+    getItem: (name) => state.local[name],
+    setItem: () => {
+      throw new Error("Unexpected write");
+    },
+  });
+  expect(device?.principal).toBe(did);
+  const { chain, deviceSeed, principal } = JSON.parse(
+    state.local["cf.row.device.v1"],
+  );
+  expect(principal).toBe(did);
+  expect(deviceSeed === seed.toHex()).toBe(false);
+  expect(chain).toHaveLength(1);
+  for (const [name, value] of Object.entries(state.local)) {
+    if (name === "cf.row.device.v1") {
+      expect(JSON.parse(value)).toEqual({ principal, deviceSeed, chain });
+    } else {
+      // The public statement waits for a directory with a recording verb.
+      expect(name.startsWith("cf.row.delegation.")).toBe(true);
+      expect(value).toBe(chain[0]);
+    }
+  }
+}
+
+function button(page: Page, name: string) {
+  return page.getByRole("button", { name, exact: true });
+}
+
+function home(page: Page) {
+  return page.locator("main").getByRole("heading", { name: "My Spaces" })
+    .waitFor();
+}
+
+describe("row-auth-browser", () => {
+  it("registers the saved phrase and switches to a different linked owner only on confirmation", async () => {
+    await withOwner(async (page, route, owner, did) => {
+      await page.context().grantPermissions([
+        "clipboard-read",
+        "clipboard-write",
+      ], { origin: route.origin });
+      await page.goto(route.href);
+      await button(page, "Create New Identity").click();
+      const create = button(page, "Create identity & sign in");
+      expect(await create.isDisabled()).toBe(true);
+      await button(page, "Copy phrase").click();
+      await button(page, "Copied").waitFor();
+      const phrase = await page.evaluate(async () => {
+        const value = await navigator.clipboard.readText();
+        await navigator.clipboard.writeText("");
+        return value;
+      });
+      expect(phrase.split(" ")).toHaveLength(24);
+      expect(await page.getByText(phrase, { exact: true }).count()).toBe(1);
+      const seed = mnemonicToEntropy(phrase, wordlist);
+      try {
+        const generated = new SigningKey(seed).did;
+        expect(await page.locator("dialog code").innerText()).toBe(generated);
+        await page.getByLabel("I've saved my recovery phrase").check();
+        await create.click();
+        await page.getByRole("link", { name: "Personal space" }).waitFor();
+        await checkDevice(page, generated, seed);
+        const paste = async () => {
+          await page.evaluate((key) => {
+            location.hash = "k=" + key;
+          }, encoded(owner));
+          await page.getByText("Sign in with linked key?").waitFor();
+          expect(page.url()).toBe(route.href);
+          expect(await page.locator("dialog code").allTextContents()).toEqual([
+            did,
+            generated,
+          ]);
+        };
+        await paste();
+        await button(page, "Cancel").click();
+        await checkDevice(page, generated, seed);
+        await paste();
+        await button(page, "Sign in").click();
+        await home(page);
+        expect(page.url()).toBe(route.href);
+        await checkDevice(page, did, owner);
+      } finally {
+        seed.fill(0);
+      }
+    });
+  });
+
+  it("reports malformed links and bad checksums, then opens Home with the owner's phrase", async () => {
+    await withOwner(async (page, route, seed, did) => {
+      await page.goto(route.origin + "/#k=malformed");
+      await page.getByRole("alert").filter({
+        hasText: /sign-in link was invalid/,
+      }).waitFor();
+      expect(page.url()).toBe(route.origin + "/");
+      expect(await page.getByLabel("Identity key file").isVisible()).toBe(true);
+      await button(page, "Use Passphrase").click();
+      const input = page.getByLabel("24-word recovery phrase");
+      await input.fill("abandon ".repeat(24));
+      await button(page, "Sign in with passphrase").click();
+      await page.getByText(/Invalid recovery phrase/).waitFor();
+      expect(await page.evaluate(() => localStorage.length)).toBe(0);
+      await input.fill(recoveryPhraseFromSeed(seed));
+      await button(page, "Sign in with passphrase").click();
+      await home(page);
+      expect(page.url()).toBe(route.href);
+      await checkDevice(page, did, seed);
+    });
+  });
+
+  it("scrubs framed keys and preserves the target panel when a link is canceled or replaced", async () => {
+    await withOwner(async (page, route, seed, did) => {
+      route.searchParams.set("panel", "inspector");
+      const url = route.href + "#k=" + encoded(seed);
+      await page.goto(route.origin);
+      await page.evaluate((url) => {
+        const frame = document.createElement("iframe");
+        frame.src = url;
+        document.body.append(frame);
+      }, url);
+      const frame = page.frameLocator("iframe");
+      await frame.getByLabel("Identity key file").waitFor();
+      expect(await frame.locator("body").evaluate(() => location.href)).toBe(
+        route.href,
+      );
+      expect(await frame.getByText("Sign in with linked key?").count()).toBe(0);
+      await page.goto(url);
+      await page.getByText("Sign in with linked key?").waitFor();
+      await button(page, "Cancel").click();
+      await page.getByLabel("Identity key file").waitFor();
+      expect(page.url()).toBe(route.href);
+      expect(await page.evaluate(() => localStorage.length)).toBe(0);
+      await page.evaluate((key) => {
+        location.hash = "k=" + key;
+      }, encoded(seed));
+      await page.getByText("Sign in with linked key?").waitFor();
+      expect(page.url()).toBe(route.href);
+      await button(page, "Sign in").click();
+      await button(page, "Show source history").waitFor();
+      expect(page.url()).toBe(route.href);
+      await checkDevice(page, did, seed);
+    });
+  });
+
+  it("clears a deep link before confirmation and signs in on its exact route", async () => {
+    await withOwner(async (page, route, seed, did) => {
+      let sockets = 0;
+      page.on("websocket", () => sockets++);
+      const beforeDiscovery = Promise.withResolvers<string>();
+      await page.route("**/.well-known/cf-server", async (request) => {
+        beforeDiscovery.resolve(await page.evaluate(() => location.href));
+        await request.continue();
+      });
+      await page.goto(route.href + "#k=" + encoded(seed));
+      await page.getByText("Sign in with linked key?").waitFor();
+      expect(page.url()).toBe(route.href);
+      expect(await beforeDiscovery.promise).toBe(route.href);
+      expect(await page.evaluate(() => location.hash)).toBe("");
+      expect(await page.locator("dialog code").innerText()).toBe(did);
+      expect(await page.evaluate(() => localStorage.length)).toBe(0);
+      expect(sockets).toBe(0);
+      await button(page, "Sign in").click();
+      await home(page);
+      expect(await page.evaluate(() => Object.keys(localStorage))).toEqual([
+        "cf.row.device.v1",
+      ]);
+      expect(page.url()).toBe(route.href);
+      await checkDevice(page, did, seed);
+    });
+  });
+});

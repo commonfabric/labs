@@ -34,6 +34,7 @@ import {
   type Review,
 } from "../../../row-client/src/trusted/review.ts";
 import { confirmInShell } from "./confirmation.ts";
+import { signingKeyFromSeed } from "./recovery-phrase.ts";
 
 /** Converts an authenticated space or principal DID to its wire digest. */
 export function spaceDigest(did: string) {
@@ -61,12 +62,7 @@ export function newSpace(principal: string) {
 /** Imports a raw 32-byte identity key file and clears the temporary bytes. */
 export async function readKeyFile(file: File) {
   if (file.size !== 32) throw new Error("Expected a 32-byte identity file");
-  const seed = new Uint8Array(await file.arrayBuffer());
-  try {
-    return new SigningKey(seed);
-  } finally {
-    seed.fill(0);
-  }
+  return signingKeyFromSeed(new Uint8Array(await file.arrayBuffer()));
 }
 
 const storageKey = "cf.row.device.v1";
