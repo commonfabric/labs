@@ -138,6 +138,15 @@ describe("fabrichat repeated creates across runtimes", () => {
     const room = await ada.link(["requests", "d-first", "entry", "room"]);
     expect(await ada.link(["requests", "d-again", "entry", "room"]))
       .toEqual(room);
+    expect(
+      await ada.read([
+        "requests",
+        "d-first",
+        "entry",
+        "counterpartProfile",
+        "name",
+      ]),
+    ).toBe("cy");
     await harness.settleUntil(async () =>
       (await ada.read(["participants", "length"], { piece: room })) === 2
     );

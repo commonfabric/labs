@@ -124,6 +124,15 @@ describe("fabrichat stamped catalog across runtimes", () => {
       kind: "fabrichat-room",
       state: "saved",
     });
+    expect(
+      await ada.read([
+        "requests",
+        "d-cy",
+        "entry",
+        "counterpartProfile",
+        "name",
+      ]),
+    ).toBe("cy");
     await harness.settleUntil(async () =>
       (await ada.read(["participants", "length"], { piece: room })) === 2
     );

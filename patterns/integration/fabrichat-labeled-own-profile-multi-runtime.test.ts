@@ -117,6 +117,15 @@ describe("fabrichat labeled own profile across runtimes", () => {
 
     const room = await ada.link(["requests", "d-cy", "entry", "room"]);
     expect(await ada.read(["about", "kind"], { piece: room })).toBe("direct");
+    expect(
+      await ada.read([
+        "requests",
+        "d-cy",
+        "entry",
+        "counterpartProfile",
+        "name",
+      ]),
+    ).toBe("cy");
     await harness.settleUntil(async () =>
       (await ada.read(["participants", "length"], { piece: room })) === 2
     );
