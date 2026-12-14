@@ -239,6 +239,7 @@ describe("bench-demos", () => {
       };
       const prior = { ...full, resources: runResources({ home: old }) };
       const table = resourceTable(full, [
+        { ...full, backfill: true },
         { ...full, quick: true },
         { ...full, layers: "server" },
         { ...full, rttMs: [0, 50] },
@@ -660,6 +661,18 @@ describe("bench-demos", () => {
         expect(previous([row], key, false, { ...snapshot, count: 42 }))
           .toBeUndefined();
       }
+    });
+
+    it("skips backfills even when they are the latest or only sample", () => {
+      const key = "server.home.commit";
+      const row = { ...full, server: { "home.commit": timing } };
+      const backfill = {
+        ...full,
+        backfill: true,
+        server: { "home.commit": { medianMs: 70, p95Ms: 85 } },
+      };
+      expect(previous([backfill, row], key, false, snapshot)).toEqual(timing);
+      expect(previous([backfill], key, false, snapshot)).toBeUndefined();
     });
 
     it("keeps quick and full runs separate", () => {
