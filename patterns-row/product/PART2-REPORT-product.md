@@ -355,3 +355,38 @@ sessions.ts:17:8 [Unresolved type] unresolved name encodeURIComponent
   an application boundary.
 - Host boundary, pattern tiers and append-only baselines passed. No browser or
   deployment verification ran.
+
+## Wave 83d addendum
+
+At `83d1c5eea3`, **0 of 9 requested modules rebuilt, 9 blocked**. The ten
+original suites below still require all 222 assertion steps. None of the probes
+count as a passing counterpart. The Wave 73a counts above describe that wave
+alone.
+
+Each row gives the first diagnostic from `cf-row test --json` at seed 0 on a
+reduced source with its own test, except that the die used the full
+implementation. Locations are relative to those temporary files. The
+[apps report](../apps/PART2-REPORT-apps-wave83d.md) identifies the shared
+binary. Requirement IDs refer to the
+[language](../../docs/specs/compiled-row-runtime/02-pattern-language.md) and
+[test contract](../../docs/specs/compiled-row-runtime/13-lifecycle-and-migration.md).
+The IDs identify the affected contract, including features the language
+explicitly excludes.
+
+| Blocked module            |   Steps | Requirement and required behavior                                                                         | First diagnostic                                                                                            |
+| ------------------------- | ------: | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Dice Roller               |      10 | T-LANG-3, LANG-33. Validate the floored face count and draw from the event.                               | `main.tsx:29:10 [PLAN-35] use a constant scalar capture` at `Number.isFinite(faces)`                        |
+| Option Picker             |      11 | LANG-109. Supply the leading None entry and ordered options on a writable `cf-select`.                    | `probe.tsx:5:61 [Type error] invalid attribute items`                                                       |
+| Sortable Table            |      27 | LANG-75, T-LANG-3. Preserve the text comparator when sorting stored rows.                                 | `probe.tsx:4:22 [Unresolved type] unsupported member localeCompare for String`                              |
+| Source Row Count          |      27 | LANG-108, LIFE-78. Aggregate the labeled `source` with its predicate and schema errors.                   | `probe.tsx:1:1 [Unresolved type] no authoring export SqliteDb`                                              |
+| Bills This Month          |      26 | LANG-55, LANG-109. Assertion 5 reads the `message` of `cf-empty-state`.                                   | `probe.tsx:3:22 [Type error] unregistered component`                                                        |
+| Ledger Month Transactions |      30 | LANG-108, LIFE-78. Read the bank database's local month, deletion filter and newest 500.                  | `probe.tsx:1:1 [Unresolved type] no authoring export SqliteDb`                                              |
+| Mailbox Month Headers     | 32 + 12 | LANG-108, LIFE-78. Query the mail database with sender join and exercise the 600-message ceiling fixture. | `probe.tsx:1:1 [Unresolved type] no authoring export SqliteDb`                                              |
+| Collection naming · board |      44 | LANG-100. Keep the externally supplied name map with arbitrary keys and live members.                     | `probe.tsx:3:32 [Unresolved type] unsupported type Record; write a concrete type` at `Record<string, Item>` |
+| Collection naming · item  |       3 | LANG-95, LANG-109. Bind both completion targets to the text editor in `render-shape.test.tsx`.            | `probe.tsx:5:53 [Type error] invalid attribute $mentionable`                                                |
+
+The dice test also needs replayable randomness independently of face validation.
+A handler with just `s.value = ctx.random()` fails at
+`draw.tsx:4:13 [PLAN-4] call a resolved helper`. The same diagnostic occurs at
+`draw.tsx:4:24` for `Math.floor(ctx.random() * 6) + 1`. The authoring
+declaration alone does not establish that this binary lowers the call.
