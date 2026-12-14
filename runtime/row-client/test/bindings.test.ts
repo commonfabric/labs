@@ -144,6 +144,25 @@ describe("bindings", () => {
     expect(edits.events).toEqual(["ab"]);
   });
 
+  it("keeps selections inside a tab panel separate from tab changes", () => {
+    const { document } = testDom();
+    const tabs = document.createElement("cf-tabs");
+    const select = document.createElement("cf-select");
+    tabs.insertBefore(select, null);
+    const changes = record<string>();
+    const selection = bindSelect(tabs, changes);
+    selection.write("first");
+    select.dispatch(
+      new CustomEvent("cf-change", {
+        bubbles: true,
+        detail: { value: "nested" },
+      }),
+    );
+    tabs.dispatch(new CustomEvent("cf-change", { detail: { value: "next" } }));
+    selection.dispose();
+    expect(changes.events).toEqual(["next"]);
+  });
+
   it("binds selection, checks and button activation with one semantic event apiece", () => {
     const { document } = testDom();
     const select = document.createElement("cf-select");

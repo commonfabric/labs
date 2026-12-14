@@ -1,5 +1,64 @@
 # Part 2 integration tracker
 
+## Wave 76c Home
+
+**Chrome can switch Home tabs. All ten browser cases stop before the first
+click.** The seven Home files include four Chrome files and three that create
+legacy runtimes directly. The 16 cases on port 8290 in Wave 73b included six
+FabriChat cases. This run covered only Home.
+
+| Home file                                                   | Driver | Port | Steps passed | Result                         | First finding                                      |
+| ----------------------------------------------------------- | ------ | ---: | -----------: | ------------------------------ | -------------------------------------------------- |
+| [Private inbox](./home-private-inbox.test.ts)               | Chrome | 8286 |          0/1 | needs-step-or-assertion-change | Profile click at line 64                           |
+| [Profile reload](./home-profile-reload-durability.test.ts)  | Chrome | 8287 |          0/2 | needs-step-or-assertion-change | Profile click at line 99                           |
+| [Profile](./home-profile.test.ts)                           | Chrome | 8288 |          0/5 | needs-step-or-assertion-change | Profile clicks at lines 190, 209, 234, 278 and 304 |
+| [Rehydration](./home-rehydration-churn.test.ts)             | Chrome | 8289 |          0/2 | needs-step-or-assertion-change | Profile click at line 117                          |
+| [Interface schemas](./home-interface-schemas.test.ts)       | Legacy | 8280 |          1/1 | passes-unchanged               | Schema projections only                            |
+| [Interface upgrade](./home-interface-upgrade.test.ts)       | Legacy | 8281 |          8/8 | passes-unchanged               | In-place upgrades only                             |
+| [Shared space catalog](./home-shared-space-catalog.test.ts) | Legacy | 8282 |        57/57 | passes-unchanged               | Catalog operations only                            |
+
+Each Chrome case reported
+`Timed out waiting for cf-tab[value="profile"] to be clickable.` after 15,000
+ms. Every last probe showed `visible: true` and `disabled: false`.
+[`settleAndMarkTargets`](./cfc-browser-helpers.ts#L398-L401) returns false
+before it searches for the control when `globalThis.commonfabric?.viewSettled`
+is absent. The row shell exposes no such method. None of the ten cases reached a
+profile write or a later assertion.
+
+An independent Chrome run clicked Profile, Favorites, Self, Agent runs, Chats,
+Social spaces, Spaces and Profile again. Each click showed just the requested
+panel and emitted one `cf-change`. The row harness passed both steps, including
+the two-browser Profile check. All nine native Home tests and all five shell
+steps passed. No integration steps or assertions changed.
+
+The three legacy files ignore `CF_INTEGRATION_ENGINE` and never contact the
+configured port. Their 66 passes contribute no row coverage. Counting these
+separately, the inventory contains three unchanged legacy passes, one setup-only
+row pass, 14 files needing changes, five failures and 123 unrun files.
+
+### Repeating the Home run
+
+Use a target with the prebuilt `debug/cf-row` and this checkout's published
+`row-assets`. With separate targets, point `CF_ROW_SERVER` at a fresh
+`cf-row serve` using the local assets for each Chrome file. The reported run
+used separate targets and waited for each listening event before running Deno.
+
+```sh
+export CF_INTEGRATION_ENGINE=row CF_WAIT_FOR_CONDITION_TIMEOUT_MS=15000
+export CF_ROW_TARGET="$PWD/runtime/core/target"
+unset CF_ROW_SERVER
+port=8280
+for f in patterns/integration/home-{interface-schemas,interface-upgrade,shared-space-catalog}.test.ts; do
+  CF_ROW_TEST_PORT=$port deno test -A --frozen --no-check --shuffle=76 "$f"
+  port=$((port + 1))
+done
+port=8286
+for f in patterns/integration/home-{private-inbox,profile-reload-durability,profile,rehydration-churn}.test.ts; do
+  PIPE_CONSOLE=1 CF_ROW_TEST_PORT=$port deno test -A --frozen --no-check --shuffle=76 "$f"
+  port=$((port + 1))
+done
+```
+
 ## Wave 74a
 
 **One of four rerun pattern files passed in Chrome.** The four files contain
@@ -147,9 +206,9 @@ operation alone earns no pass.
   `#probe-checkbox` and `#toggle-disabled`.
 - **Home** rendered “My Spaces” after key-file sign-in. All 16 cases in seven
   files timed out on `cf-tab[value="profile"]`.
-  [The row Home](../../patterns-row/system/home/main.tsx) has a Profile button.
-  The harness check clicks it successfully. No downstream Home or room assertion
-  ran in these files.
+  [The row Home](../../patterns-row/system/home/main.tsx) had a Profile button.
+  The harness check clicked it successfully. No downstream Home or room
+  assertion ran in these files.
 - **Topics create** instantiated two boards in one space. The visible board
   showed “Topics” and “0 filed”.
   [The view check](./topics-navigation-helpers.ts) waits for
@@ -368,13 +427,13 @@ equivalent behavior.
 | [fabrifile-store-profile-wish-multi-runtime.test.ts](./fabrifile-store-profile-wish-multi-runtime.test.ts)         | FabriFile store                     | Multi   | `not-run`                        | Profile wish in a linked file store.                                                                  |
 | [fabrifile-store.test.ts](./fabrifile-store.test.ts)                                                               | FabriFile store                     | Other   | `not-run`                        | Legacy store operations. No standalone row entry.                                                     |
 | [fetch-json.test.ts](./fetch-json.test.ts)                                                                         | Fetch JSON                          | Shell   | `not-run`                        | No port of the HTTP example.                                                                          |
-| [home-interface-schemas.test.ts](./home-interface-schemas.test.ts)                                                 | Home                                | Other   | `not-run`                        | Loopback storage and authored schema projections.                                                     |
-| [home-interface-upgrade.test.ts](./home-interface-upgrade.test.ts)                                                 | Home                                | Other   | `not-run`                        | Emulated storage, historical source and in-place pattern upgrades.                                    |
-| [home-private-inbox.test.ts](./home-private-inbox.test.ts)                                                         | Home                                | Shell   | `needs-step-or-assertion-change` | Profile tab mismatch at L64 (1 case).                                                                 |
-| [home-profile-reload-durability.test.ts](./home-profile-reload-durability.test.ts)                                 | Home                                | Shell   | `needs-step-or-assertion-change` | Profile tab mismatch at L99 (2 cases).                                                                |
-| [home-profile.test.ts](./home-profile.test.ts)                                                                     | Home                                | Shell   | `needs-step-or-assertion-change` | Profile tab mismatch at L190 and other Profile clicks (5 cases).                                      |
-| [home-rehydration-churn.test.ts](./home-rehydration-churn.test.ts)                                                 | Home                                | Shell   | `needs-step-or-assertion-change` | Profile tab mismatch at L117 (2 cases).                                                               |
-| [home-shared-space-catalog.test.ts](./home-shared-space-catalog.test.ts)                                           | Home catalog                        | Other   | `not-run`                        | Catalog revisions, retitle handlers and memory v2.                                                    |
+| [home-interface-schemas.test.ts](./home-interface-schemas.test.ts)                                                 | Home                                | Other   | `passes-unchanged`               | Legacy runtime only, 1/1 schema step. No row coverage.                                                |
+| [home-interface-upgrade.test.ts](./home-interface-upgrade.test.ts)                                                 | Home                                | Other   | `passes-unchanged`               | Legacy runtime only, 8/8 upgrade steps. No row coverage.                                              |
+| [home-private-inbox.test.ts](./home-private-inbox.test.ts)                                                         | Home                                | Shell   | `needs-step-or-assertion-change` | Profile visible at L64. Missing viewSettled blocks 1 case.                                            |
+| [home-profile-reload-durability.test.ts](./home-profile-reload-durability.test.ts)                                 | Home                                | Shell   | `needs-step-or-assertion-change` | Profile visible at L99. Missing viewSettled blocks 2 cases.                                           |
+| [home-profile.test.ts](./home-profile.test.ts)                                                                     | Home                                | Shell   | `needs-step-or-assertion-change` | Profile visible at L190 and four other clicks. Missing viewSettled blocks 5 cases.                    |
+| [home-rehydration-churn.test.ts](./home-rehydration-churn.test.ts)                                                 | Home                                | Shell   | `needs-step-or-assertion-change` | Profile visible at L117. Missing viewSettled blocks 2 cases.                                          |
+| [home-shared-space-catalog.test.ts](./home-shared-space-catalog.test.ts)                                           | Home catalog                        | Other   | `passes-unchanged`               | Legacy runtime only, 57/57 catalog steps. No row coverage.                                            |
 | [iframe-donut-menu.test.ts](./iframe-donut-menu.test.ts)                                                           | Donut menu                          | Shell   | `not-run`                        | Iframe guest driver and legacy guest UI.                                                              |
 | [iframe-firebreak-commons.test.ts](./iframe-firebreak-commons.test.ts)                                             | Firebreak Commons                   | Shell   | `not-run`                        | Iframe guest actions and local selection.                                                             |
 | [iframe-verb-list.test.ts](./iframe-verb-list.test.ts)                                                             | Verb list                           | Shell   | `not-run`                        | Iframe guest-to-host verb bridge.                                                                     |

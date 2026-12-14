@@ -184,6 +184,7 @@ export class Renderer {
     root: DomContainer,
     options: RendererOptions = {},
   ) {
+    if (document === globalThis.document) options.components?.register?.();
     this.#document = document;
     this.#root = root;
     this.#options = options;
@@ -819,6 +820,11 @@ export class Renderer {
     if (this.#disposed || this.#applying || !this.#root.contains(element)) {
       return;
     }
+    // Controls in a panel also emit cf-change. Only the group selects a tab.
+    if (
+      element.localName === "cf-tabs" && event.type === "cf-change" &&
+      !Object.is(event.target, element)
+    ) return;
     if (event.type === "submit") event.preventDefault();
     if (
       Reflect.get(event, "isComposing") === true ||

@@ -1,6 +1,6 @@
 /** Checks Home's catalog controls against the owner and a second session. */
 
-import { button, test } from "@commonfabric/pattern-language/test";
+import { button, control, test } from "@commonfabric/pattern-language/test";
 
 import { Home } from "./main.tsx";
 
@@ -12,7 +12,7 @@ export const archive =
     const visitor = t.writer("Visitor");
     const home = Home({ owner, directory: [{ label: "Home" }] });
     return [
-      visitor.lacks(button("Social spaces", home)),
+      visitor.lacks(control("tab", "Social spaces", home)),
       visitor.sends(home.registerSharedSpace, {
         did: "did:key:b",
         title: "Bakery",
@@ -20,7 +20,7 @@ export const archive =
         kind: "chat",
         receipt: "",
       }).refused("handler"),
-      owner.presses(button("Social spaces", home)),
+      owner.presses(control("tab", "Social spaces", home)),
       owner.lacks(button("Archive", home)),
       owner.sends(home.registerSharedSpace, {
         did: "did:key:b",
@@ -31,7 +31,7 @@ export const archive =
       }),
       owner.presses(button("Archive", home)),
       owner.lacks(button("Archive", home)),
-      second.presses(button("Social spaces", home)),
+      second.presses(control("tab", "Social spaces", home)),
       second.lacks(button("Archive", home)),
       second.presses(button("Archived", home)),
       owner.lacks(button("Restore", home)),
@@ -58,7 +58,7 @@ export const replay =
         kind: "chat",
         receipt: "invitation",
       }),
-      owner.presses(button("Social spaces", home)),
+      owner.presses(control("tab", "Social spaces", home)),
       owner.presses(button("Archive", home)),
       owner.sends(home.registerSharedSpace, {
         did: "did:key:a",
@@ -97,7 +97,7 @@ export const stale =
         kind: "loom",
         receipt: "",
       }),
-      owner.presses(button("Social spaces", home)),
+      owner.presses(control("tab", "Social spaces", home)),
       owner.presses(button("Archive", home)),
       owner.sends(home.removeSharedSpace, { did: "did:key:a", revision: 1 }),
       owner.presses(button("Archived", home)),
