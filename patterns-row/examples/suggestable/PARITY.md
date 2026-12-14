@@ -9,5 +9,7 @@ for three amounts, a missing amount, and no items. The `access` case
 additionally checks whitespace, credits and reader refusals.
 
 The pattern exposes the two pure helpers through a prompt and a running budget.
-Both use writer actions. All eight TSX siblings remain blocked as listed in the
-[batch report](../PART2-REPORT-examples-b.md).
+Both use writer actions. The
+[model and HTTP report](../PART2-REPORT-llm-fetch.md) tracks the six generators,
+including why an empty prompt still consumes a model reply. The
+[batch report](../PART2-REPORT-examples-b.md) covers the two candidate lists.
