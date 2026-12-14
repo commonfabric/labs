@@ -17,6 +17,8 @@ use crate::{
 mod image;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod member;
+#[cfg(not(target_arch = "wasm32"))]
+mod outcome;
 mod prediction;
 pub mod projected;
 mod slots;

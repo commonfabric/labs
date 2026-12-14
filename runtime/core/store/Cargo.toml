@@ -6,6 +6,7 @@ publish = false
 
 [features]
 default = ["server"]
+client = ["dep:serde"]
 server = [
     "dep:arc-swap",
     "dep:commonfabric-core-identity",

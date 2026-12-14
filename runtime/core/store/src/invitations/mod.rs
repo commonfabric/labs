@@ -22,7 +22,7 @@ use journal::Event;
 use records::Invitation;
 
 /// Random identifier supplied by the issuing client.
-pub type InvitationId = [u8; 16];
+pub use crate::schema::admin::InvitationId;
 
 /// Roles an invitation can confer, independent of the redeemer's own role.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

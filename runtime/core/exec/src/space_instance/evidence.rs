@@ -14,63 +14,9 @@ use commonfabric_core_store::{
 
 use super::{PrincipalId, Session, SpaceInstance};
 
-/// Permanent handler identifiers within the reserved instance.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[repr(u32)]
-pub enum SpaceVerbId {
-    Grant = 1,
-    Revoke = 2,
-    Leave = 3,
-    Delete = 4,
-    Invite = 5,
-    Recover = 6,
-    Withdraw = 7,
-    Redeem = 8,
-    Instantiate = 9,
-    Bind = 10,
-    Remove = 11,
-    Forget = 12,
-    Branch = 13,
-    Merge = 14,
-    Discard = 15,
-    Undo = 16,
-    Name = 17,
-    Unname = 18,
-    RecordDelegation = 19,
-    RevokeDelegation = 20,
-}
-
-pub use commonfabric_core_store::space::Surface as ReviewSurface;
-
-/// Client-supplied fields covered by the session signature.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Review {
-    pub space_id: [u8; 32],
-    pub verb_id: SpaceVerbId,
-    pub args_digest: [u8; 32],
-    pub nonce: [u8; 32],
-    pub gesture_time_ms: i64,
-    pub surface: ReviewSurface,
-}
-
-/// Encodes the fixed-width signing domain with little-endian wire integers.
-pub fn space_review_signing_bytes(review: &Review) -> Vec<u8> {
-    let mut bytes = b"cf-space-review/v1\0".to_vec();
-    bytes.extend(review.space_id);
-    bytes.extend((review.verb_id as u32).to_le_bytes());
-    bytes.extend(review.args_digest);
-    bytes.extend(review.nonce);
-    bytes.extend(review.gesture_time_ms.to_le_bytes());
-    bytes.push(review.surface as u8);
-    bytes
-}
-
-/// Evidence supplied by the client, including the exact signed fields.
-#[derive(Clone, Debug)]
-pub struct ReviewEvidence {
-    pub review: Review,
-    pub signature: Vec<u8>,
-}
+pub use commonfabric_core_store::schema::admin::{
+    Review, ReviewEvidence, ReviewSurface, SpaceVerbId, space_review_signing_bytes,
+};
 
 /// Nonce and inclusive deadline returned by a successful review request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -114,15 +60,6 @@ impl From<VerifiedReview> for commonfabric_core_store::space::VerifiedReview {
 
 /// Exclusive access to the review service of one open space.
 pub struct ReviewNonceStore<'a>(&'a mut SpaceInstance);
-
-impl SpaceVerbId {
-    fn reviewed(self) -> bool {
-        matches!(
-            self,
-            Self::Grant | Self::Revoke | Self::Delete | Self::Invite | Self::Recover
-        )
-    }
-}
 
 impl SpaceInstance {
     /// Borrows this space's review service for the duration of a request.

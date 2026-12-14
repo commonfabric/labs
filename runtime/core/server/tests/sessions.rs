@@ -719,7 +719,10 @@ async fn t_conn_12_description_is_signed_and_independent_of_spaces() {
             )
             .is_err()
         );
-        assert_eq!(description["offers"], json!(["base"]));
+        assert_eq!(
+            description["offers"],
+            json!(["base", "acts-for-write-bound"])
+        );
         let (mut socket, welcome) = server.connect().await;
         let Control::Welcome {
             principal,

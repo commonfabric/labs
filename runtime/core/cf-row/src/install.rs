@@ -3,7 +3,7 @@
 use std::{fs, io::Write, path::Path};
 
 use commonfabric_core_client::{
-    Address, Client, Condition, Entity, Failure, Result, Save, at, bundle, fixed, random, usage,
+    Address, Client, Condition, Entity, Failure, Result, Save, at, fixed, random, usage,
 };
 use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process,
@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use crate::{
     address,
     args::{Cli, Command, Install},
+    bundle::bundle,
     event_id,
 };
 
@@ -99,18 +100,18 @@ pub async fn save(client: &mut Client, cli: &Cli, args: &Install) -> Result<Valu
             if args.watch {
                 previous = Some(bundle.modules.clone());
             }
-            let result = client
-                .save(
-                    &space,
-                    Save {
-                        condition: revision.map_or(Condition::First, Condition::Revision),
-                        update_lock: lock.is_some() && (args.update_lock || args.watch),
-                        bundle,
-                        check,
-                        event_id: event_id(cli)?,
-                    },
-                )
-                .await?;
+            let result = crate::source::save(
+                client,
+                &space,
+                Save {
+                    condition: revision.map_or(Condition::First, Condition::Revision),
+                    update_lock: lock.is_some() && (args.update_lock || args.watch),
+                    bundle,
+                    check,
+                    event_id: event_id(cli)?,
+                },
+            )
+            .await?;
             if result["status"] == "committed" && !check && (path.is_some() || args.watch) {
                 let text = result["lock"].as_str().ok_or("Missing committed lock")?;
                 if let Some(path) = path {
@@ -218,18 +219,18 @@ pub async fn home(client: &mut Client, entry: &Path, path: Option<&Path>) -> Res
     } else {
         source.lock = Some(text.as_bytes().to_vec());
         let saved = committed(
-            client
-                .save(
-                    &base,
-                    Save {
-                        bundle: source,
-                        condition: Condition::First,
-                        check: false,
-                        update_lock: false,
-                        event_id: random()?,
-                    },
-                )
-                .await?,
+            crate::source::save(
+                client,
+                &base,
+                Save {
+                    bundle: source,
+                    condition: Condition::First,
+                    check: false,
+                    update_lock: false,
+                    event_id: random()?,
+                },
+            )
+            .await?,
         )?;
         if saved["plan_hash"] != hex::encode(plan.plan_hash) || saved["lock"] != text {
             return Err("Server and local compiles disagree".into());
@@ -238,7 +239,7 @@ pub async fn home(client: &mut Client, entry: &Path, path: Option<&Path>) -> Res
     if let Some(path) = path {
         write_lock(path, &text)?;
     }
-    let bindings = client.root_bindings(&base, lineage, json!({})).await?;
+    let bindings = crate::source::root_bindings(client, &base, lineage, json!({})).await?;
     let mut args = json!({"lineage":lock.lineage,"bindings":bindings,"root":true});
     if let Some(&relation) = lock
         .relations

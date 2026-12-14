@@ -14,6 +14,7 @@ path = "src/main.rs"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }
 commonfabric-core-client = { path = "../client" }
+commonfabric-core-ir = { path = "../ir" }
 commonfabric-core-compiler = { path = "../compiler" }
 commonfabric-core-identity = { path = "../identity" }
 commonfabric-core-server = { path = "../server" }

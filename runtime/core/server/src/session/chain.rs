@@ -115,6 +115,8 @@ pub struct Event<'a> {
 /// RULING-PENDING(IDENT-12) No serialization or diagnostic dump of the chain.
 #[derive(Clone)]
 pub struct Verified {
+    stated_reads: bool,
+    entries: Arc<std::sync::Mutex<std::collections::BTreeMap<Label, u32>>>,
     authority: Authority,
     read: Option<(ReadDelegation, ReadAuthority)>,
     links: Vec<Delegation>,
@@ -190,6 +192,8 @@ pub(super) fn verify_session(
         })
         .transpose()?;
     Ok(Verified {
+        stated_reads: stated.is_some_and(|s| s.reads.is_some()),
+        entries: Default::default(),
         authority,
         read,
         links,
@@ -198,6 +202,69 @@ pub(super) fn verify_session(
 }
 
 impl Verified {
+    pub(crate) fn bind_observation(
+        &self,
+        receipt: &mut commonfabric_core_store::schema::outcome::Outcome,
+        label: Label,
+    ) {
+        use commonfabric_core_store::schema::outcome::{Disposition, Reason, Shown};
+        receipt.observation = None;
+        match &mut receipt.disposition {
+            Disposition::Committed {
+                result: result @ Shown::Value(_),
+                ..
+            } => {
+                receipt.observation = self.entry(label).map(Box::new);
+                if receipt.observation.is_none() {
+                    *result = Shown::Withheld;
+                }
+            }
+            Disposition::Refused { reason } if reason.detail().is_some() => {
+                receipt.observation = self.entry(label).map(Box::new);
+                if receipt.observation.is_none() {
+                    *reason = Reason::new(reason.class());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Each logical session numbers only labels it has released. Keep these
+    // entries separate from the projection dictionary's store class IDs.
+    pub(crate) fn entry(
+        &self,
+        label: Label,
+    ) -> Option<commonfabric_core_store::schema::outcome::ObservationLabel> {
+        let mut entries = self.entries.lock().ok()?;
+        let id = if let Some(id) = entries.get(&label) {
+            *id
+        } else {
+            if entries.len() >= 65536 {
+                return None;
+            }
+            let id = 0x8000_0000 + entries.len() as u32;
+            entries.insert(label.clone(), id);
+            id
+        };
+        Some(commonfabric_core_store::schema::outcome::ObservationLabel { id, label })
+    }
+
+    // RULING-PENDING(IDENT-26) The verified scope already intersects every
+    // link. An empty conjunction adds no confidentiality to an argument.
+    pub(crate) fn write_bound(&self) -> Option<Label> {
+        let reads = self.authority.scope.reads.as_ref()?;
+        (self.stated_reads && self.acts_for() && !reads.is_empty()).then(|| Label {
+            confidentiality: Self::ceiling(reads),
+            ..Default::default()
+        })
+    }
+    fn ceiling(reads: &[MlDsa65Did]) -> commonfabric_core_kernel::Confidentiality {
+        reads
+            .iter()
+            .map(|id| vec![Atom::User(id.to_string())])
+            .collect()
+    }
+
     /// RULING-PENDING(IDENT-3) RULING-PENDING(IDENT-9) RULING-PENDING(IDENT-13)
     /// Integrity subject. A represented device is only a signing instrument.
     pub fn principal(&self) -> &MlDsa65Did {
@@ -371,10 +438,7 @@ impl Verified {
 
     fn within(scope: &Scope, label: &Label) -> bool {
         scope.reads.as_ref().is_none_or(|bound| {
-            let ceiling: Vec<_> = bound
-                .iter()
-                .map(|id| vec![Atom::User(id.to_string())])
-                .collect();
+            let ceiling = Self::ceiling(bound);
             is_more_restrictive_cnf(&label.confidentiality, &ceiling)
         })
     }

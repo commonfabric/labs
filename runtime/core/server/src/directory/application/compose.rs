@@ -318,6 +318,7 @@ impl Effects {
         writer: &Writer<'_>,
         ingress: u64,
         actor: PrincipalId,
+        delegate: Option<PrincipalId>,
     ) -> binding::Result<()> {
         if self.flags.is_empty() && self.child.is_none() && self.patterns.is_empty() {
             return Ok(());
@@ -349,6 +350,7 @@ impl Effects {
                     id: *child.instance.id.as_bytes(),
                     lineage: child.instance.lineage.0,
                     root: false,
+                    delegate,
                 },
             )?;
         }

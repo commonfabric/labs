@@ -27,6 +27,10 @@ pub struct ActingSession {
 }
 
 pub(crate) struct Session {
+    pub delivery: std::sync::OnceLock<(
+        crate::lifecycle::chain::Verified,
+        crate::exec_core::ReceiptHandle,
+    )>,
     pub acting: ActingSession,
     /// IDENT-4. The challenge authenticates the signing key for this connection.
     signing_key: PrincipalId,
@@ -157,6 +161,7 @@ impl Session {
     ) -> (Arc<Self>, mpsc::Receiver<Outbound>) {
         let (messages, receiver) = mpsc::channel(1);
         let session = Arc::new(Self {
+            delivery: Default::default(),
             acting,
             signing_key,
             finished: CancellationToken::new(),
@@ -290,6 +295,38 @@ impl Session {
     pub(crate) fn editor(&self, message: commonfabric_core_abi::collaborative::Delivery) {
         let mut output = self.output.lock().expect("session output lock");
         self.deliver(&mut output, message.encode(), false, vec![]);
+    }
+
+    // A waiter or retry can have different clearance from the session
+    // that caused the commit. Check its own release before encoding.
+    pub fn checked_outcome(
+        &self,
+        target: commonfabric_core_store::events::EventTarget,
+        mut kind: crate::protocol::Outcome,
+    ) -> crate::protocol::Outcome {
+        if let crate::protocol::Outcome::Receipt(receipt) = &mut kind {
+            if let Some((authority, handle)) = self.delivery.get() {
+                let hash = commonfabric_core_ir::bundle::content_hash(&target.encode());
+                let released =
+                    handle
+                        .lock()
+                        .expect("receipt reader")
+                        .as_mut()
+                        .is_some_and(|reader| {
+                            reader
+                                .deliver(authority, target.instance, hash, receipt)
+                                .is_ok()
+                        });
+                if !released {
+                    receipt.observation = None;
+                    receipt.disposition = crate::protocol::Disposition::Undisclosed;
+                }
+            } else {
+                // Non-directory test adapters have no session dictionary.
+                receipt.observation = None;
+            }
+        }
+        kind
     }
 
     pub fn send(&self, mut message: ServerMessage) {

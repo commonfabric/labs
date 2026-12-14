@@ -321,6 +321,7 @@ impl Invocation<'_> {
         let decision = |disposition, applied| {
             EventOverlay::new(EventOutcome::Invocation {
                 receipt: Box::new(call::Outcome {
+                    observation: None,
                     event: event.retry_key.clone(),
                     request: None,
                     generation: root.positions().generation,

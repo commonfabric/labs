@@ -9,15 +9,8 @@ use std::{
 use commonfabric_core_compiler::{MAX_MODULE_BYTES, collect_modules};
 use commonfabric_core_ir::bundle::SourceManifest;
 
-use crate::{Failure, Result, SourceBundle, json, usage};
-
-pub(crate) fn invalid_bundle(entry: &str, message: impl ToString) -> Failure {
-    Failure(json!({
-        "status":"rejected","class":"invalid",
-        "diagnostics":[{"file":entry,"line":1,"column":1,"severity":"Error",
-            "rule":"bundle","code":"bundle","message":message.to_string()}]
-    }))
-}
+use commonfabric_core_client::{Failure, Result, SourceBundle, invalid_bundle, usage};
+use serde_json::json;
 
 /// Restricts file reads to TS and TSX modules inside the chosen bundle root.
 pub fn bundle(entry: &Path, root: Option<&Path>, lock: Option<Vec<u8>>) -> Result<SourceBundle> {

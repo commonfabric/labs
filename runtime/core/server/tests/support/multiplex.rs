@@ -411,7 +411,7 @@ async fn t_ident_14() {
     ));
 }
 
-async fn install_pattern(
+pub(super) async fn install_pattern(
     owner: &mut Socket,
     target: Space,
     text: &str,

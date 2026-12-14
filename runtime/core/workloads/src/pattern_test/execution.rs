@@ -1049,6 +1049,7 @@ impl Runner<'_> {
             });
         }
         let receipt = Receipt {
+            observation: None,
             event: None,
             request: None,
             generation: sequencer.durable().generation,

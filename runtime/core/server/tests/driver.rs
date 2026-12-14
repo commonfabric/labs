@@ -501,6 +501,7 @@ mod vectors {
                 value
             }
             Control::Welcome {
+                offers,
                 principal,
                 expires,
                 renewal_nonce,
@@ -509,7 +510,11 @@ mod vectors {
                 token,
                 server_signature,
             } => {
-                json!({"kind":"welcome","principal":principal,"expires":expires.to_string(),"renewalNonce":hex(renewal_nonce),"retryWindowMs":retry_window_ms.to_string(),"limits":limits,"token":hex(token),"serverSignature":hex(server_signature)})
+                let mut value = json!({"kind":"welcome","principal":principal,"expires":expires.to_string(),"renewalNonce":hex(renewal_nonce),"retryWindowMs":retry_window_ms.to_string(),"limits":limits,"token":hex(token),"serverSignature":hex(server_signature)});
+                if !offers.is_empty() {
+                    value["offers"] = json!(offers);
+                }
+                value
             }
             Control::Refused {
                 reason,

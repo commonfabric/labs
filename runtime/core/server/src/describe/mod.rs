@@ -422,6 +422,7 @@ pub(crate) fn describe_plan(
         }
     }
     Some(Described {
+        existence: None,
         seq: 1,
         request_id: request.request_id,
         lineage: plan.header.lineage,

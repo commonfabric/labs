@@ -87,6 +87,14 @@ pub enum EventOutcome {
 }
 
 impl EventOutcome {
+    /// Keep the shape across retries. The delivering session assigns the ID.
+    pub fn record_observation(&mut self, label: Option<commonfabric_core_kernel::Label>) {
+        if let Self::Invocation { receipt, .. } = self {
+            receipt.observation = label
+                .map(|label| Box::new(crate::schema::outcome::ObservationLabel { id: 0, label }));
+        }
+    }
+
     pub fn applied(&self) -> bool {
         match self {
             Self::Accepted(_) => true,
@@ -104,6 +112,7 @@ impl EventOutcome {
             *applied = false;
             if !matches!(receipt.disposition, Disposition::Undisclosed) {
                 receipt.disposition = reason.disposition();
+                receipt.observation = None;
             }
         } else {
             *self = Self::Refused(reason);

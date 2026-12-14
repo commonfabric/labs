@@ -1,15 +1,15 @@
 //! Signed genesis and verb submission, including template-free terminal review.
 
-use commonfabric_core_abi::space::{
+use commonfabric_core_identity::{MlDsa65Did, SigningKey};
+use commonfabric_core_ir::{bundle::content_hash, plan::LineageId};
+use commonfabric_core_protocol::admin::{
+    self as space_instance, ReviewSurface, SpaceVerb, SpaceVerbId, space_review_signing_bytes,
+};
+use commonfabric_core_protocol::protocol::{ClientMessage, EventMessage};
+use commonfabric_core_protocol::space::{
     Create, CreateResult, Created, Genesis, Nonce, Review, invitation_arguments, reviewed_verb,
     space_verb,
 };
-use commonfabric_core_exec::space_instance::{
-    self, ReviewSurface, SpaceVerb, SpaceVerbId, space_review_signing_bytes,
-};
-use commonfabric_core_identity::{MlDsa65Did, SigningKey};
-use commonfabric_core_ir::{bundle::content_hash, plan::LineageId};
-use commonfabric_core_server::protocol::{ClientMessage, EventMessage};
 
 use crate::{
     Address, Client, Entity, Failure, Id, Json, Result, at, json, now, read::Target, space, usage,
@@ -234,7 +234,7 @@ impl Client {
 /// Derives the display and signature from the same canonical argument bytes.
 /// Numeric aliases from a generic call receive the same review as named fields.
 fn review_terms(verb: SpaceVerbId, bytes: &[u8]) -> Result<(Id, Json)> {
-    use commonfabric_core_abi::{outcome::Value, space::read_arguments};
+    use commonfabric_core_protocol::{outcome::Value, space::read_arguments};
     use space_instance::Subject;
     if verb == SpaceVerbId::Recover {
         let fields = read_arguments(bytes).ok_or("Invalid position")?;

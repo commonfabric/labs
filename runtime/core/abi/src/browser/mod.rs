@@ -6,13 +6,12 @@ use commonfabric_core_exec::{
     Datum, Refusal, Value,
     client::{
         Allocation, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedDelta,
-        ConfirmedRow, Event, First, Frame, Gesture, MAX_IDENTIFIER_BYTES, Outcome, PlanBytes,
-        RowEdit, Settlement,
+        ConfirmedRow, Event, First, Frame, Gesture, Outcome, PlanBytes, RowEdit, Settlement,
     },
     subs::ViewWindow,
 };
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_store::{image, schema};
+use commonfabric_core_store::image;
 
 use crate::{
     Core, Error, Result, reply,
@@ -21,21 +20,13 @@ use crate::{
 
 mod collaborative;
 mod evidence;
-pub mod outcome;
+pub use commonfabric_core_protocol::payload::outcome;
 mod render;
 pub(super) mod server;
 #[cfg(feature = "tooling")]
-pub mod source;
+pub use commonfabric_core_protocol::payload::source;
 mod views;
-
-const MAX_ITEMS: usize = 65_536;
-
-fn count(write: &mut Writer, n: usize) -> Result<()> {
-    if n > MAX_ITEMS {
-        return Err(Error::Limit);
-    }
-    write.len(n)
-}
+use commonfabric_core_protocol::payload::*;
 
 impl Core {
     /// Applies a server message using the row-client CRAB envelope.
@@ -458,26 +449,6 @@ fn time(read: &mut Reader<'_>) -> Result<f64> {
     Ok(time)
 }
 
-fn boolean(read: &mut Reader<'_>) -> Result<bool> {
-    match read.byte()? {
-        0 => Ok(false),
-        1 => Ok(true),
-        _ => Err(Error::Encoding),
-    }
-}
-
-fn optional<T>(
-    read: &mut Reader<'_>,
-    f: impl FnOnce(&mut Reader<'_>) -> Result<T>,
-) -> Result<Option<T>> {
-    boolean(read)?.then(|| f(read)).transpose()
-}
-
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn optional_blob<'a>(read: &mut Reader<'a>) -> Result<Option<&'a [u8]>> {
-    boolean(read)?.then(|| blob(read)).transpose()
-}
-
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 fn subscription_request(read: &mut Reader) -> Result<(u32, u32)> {
     let subscription = read.u32()?;
@@ -486,96 +457,6 @@ fn subscription_request(read: &mut Reader) -> Result<(u32, u32)> {
         return Err(Error::Arguments);
     }
     Ok((subscription, request))
-}
-
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn positions(read: &mut Reader<'_>) -> Result<(u64, Option<u64>)> {
-    Ok((read.u64()?, optional(read, |read| read.u64())?))
-}
-
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn identifier<'a>(read: &mut Reader<'a>) -> Result<&'a [u8]> {
-    let count = read.count(MAX_IDENTIFIER_BYTES, 1)?;
-    if count == 0 {
-        return Err(Error::Encoding);
-    }
-    read.take(count)
-}
-
-fn id_from_bytes(bytes: &[u8; 32]) -> commonfabric_core_ir::identity::Id {
-    commonfabric_core_ir::identity::Id::from_bytes(*bytes)
-}
-
-fn list<T>(
-    read: &mut Reader<'_>,
-    entry: impl FnMut(&mut Reader<'_>) -> Result<T>,
-) -> Result<Vec<T>> {
-    entries(read, 1, entry)
-}
-
-/// Grows with successfully decoded entries, keeping the input bounds check
-/// ahead of allocation even when the count covers variable-length values.
-fn entries<T>(
-    read: &mut Reader<'_>,
-    min_bytes: usize,
-    mut entry: impl FnMut(&mut Reader<'_>) -> Result<T>,
-) -> Result<Vec<T>> {
-    let count = read.count(MAX_ITEMS, min_bytes)?;
-    let mut values = Vec::new();
-    for _ in 0..count {
-        values.push(entry(read)?);
-    }
-    Ok(values)
-}
-
-commonfabric_core_oplib::select_build! {
-    browser {
-        fn unique<K: Ord, V>(pairs: Vec<(K, V)>) -> Result<PlanTable<K, V>> {
-            PlanMap::from_unique(pairs).ok_or(Error::Encoding)
-        }
-    }
-    full {
-        fn unique<K: Ord, V>(pairs: Vec<(K, V)>) -> Result<PlanTable<K, V>> {
-            let count = pairs.len();
-            let table: PlanTable<_, _> = pairs.into_iter().collect();
-            if table.len() != count {
-                return Err(Error::Encoding);
-            }
-            Ok(table)
-        }
-    }
-}
-
-/// Checks keys without changing the wire order of their associated values.
-fn unique_keys<K: Ord>(keys: impl Iterator<Item = K>) -> Result<()> {
-    let mut keys: Vec<_> = keys.collect();
-    commonfabric_core_oplib::collections::sort_unique_by(&mut keys, Ord::cmp)
-        .then_some(())
-        .ok_or(Error::Encoding)
-}
-
-fn table<K: Ord, V>(
-    read: &mut Reader<'_>,
-    min_bytes: usize,
-    entry: impl FnMut(&mut Reader<'_>) -> Result<(K, V)>,
-) -> Result<PlanTable<K, V>> {
-    unique(entries(read, min_bytes, entry)?)
-}
-
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn blob<'a>(read: &mut Reader<'a>) -> Result<&'a [u8]> {
-    let count = read.u32()?;
-    read.take(count as usize)
-}
-
-fn blob_out(write: &mut Writer, bytes: &[u8]) -> Result<()> {
-    write.len(bytes.len())?;
-    write.bytes(bytes)
-}
-
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn read_text(read: &mut Reader<'_>) -> Result<Text> {
-    Ok(Text::from_utf16(&wire::text(read.text_bytes()?)))
 }
 
 fn plans(bytes: &[u8]) -> Result<Vec<PlanBytes>> {
@@ -634,7 +515,7 @@ fn read_policy(read: &mut Reader) -> Result<BrowserPolicy> {
     };
     let time = read.u64()?;
     let partition = read.u32()?;
-    let access = decode_binary(read)?;
+    let evidence::Policy(access) = decode_binary(read)?;
     let bindings = table(read, 8, |r| Ok((PolicyId(r.u32()?), r.u32()?)))?;
     let floors = table(read, 8, |r| Ok((PolicyId(r.u32()?), decode_binary(r)?)))?;
     let mounts = if read.remaining().starts_with(&u32::MAX.to_le_bytes()) {
@@ -712,46 +593,6 @@ fn row(read: &mut Reader<'_>) -> Result<ConfirmedRow> {
             },
             ..Default::default()
         },
-    })
-}
-
-pub(crate) fn stored(read: &mut Reader<'_>, depth: usize) -> Result<schema::Value> {
-    if depth >= 32 {
-        return Err(Error::Limit);
-    }
-    use schema::Value as S;
-    Ok(match read.byte()? {
-        0 => S::Unit,
-        1 => S::Bool(boolean(read)?),
-        2 => S::Int(i64::from_le_bytes(read.fixed()?)),
-        3 => S::Number(Number::new(f64::from_bits(read.u64()?)).bits()),
-        4 => S::text(&read_text(read)?),
-        5 => S::Bytes(blob(read)?.to_vec()),
-        6 => S::Ref(read.fixed()?),
-        7 => S::Enum(read.u32()?),
-        8 => S::Decimal {
-            coefficient: i64::from_le_bytes(read.fixed()?),
-            scale: read.u32()?,
-        },
-        9 => {
-            let mut fields = BTreeMap::new();
-            for (key, value) in list(read, |read| Ok((read.u32()?, stored(read, depth + 1)?)))? {
-                if fields.insert(key, value).is_some() {
-                    return Err(Error::Encoding);
-                }
-            }
-            S::Record(fields)
-        }
-        10 => S::Array(list(read, |read| {
-            optional(read, |read| stored(read, depth + 1))
-        })?),
-        11 => S::Union(
-            read.u32()?,
-            optional(read, |read| stored(read, depth + 1))?.map(Box::new),
-        ),
-        12 => S::Vector(entries(read, 4, |read| read.u32())?),
-        13 => S::Opaque(blob(read)?.to_vec()),
-        _ => return Err(Error::Encoding),
     })
 }
 
@@ -1108,14 +949,6 @@ pub fn event_arguments(
 type Allocations = BTreeMap<(Vec<u8>, SiteId, u64), [u8; 32]>;
 type SessionValues = BTreeMap<(commonfabric_core_exec::RowKey, FieldId), Datum>;
 
-fn read_cause(read: &mut Reader) -> Result<commonfabric_core_exec::client::AllocationCause> {
-    Ok(commonfabric_core_exec::client::AllocationCause {
-        event: identifier(read)?.to_vec(),
-        site: SiteId(read.fixed()?),
-        ordinal: read.u64()?,
-    })
-}
-
 struct Inputs<'a>(&'a Allocations);
 
 impl Inputs<'_> {
@@ -1222,14 +1055,10 @@ impl Core {
         event_message(event).ok()
     }
 
-    /// Decodes a provisional owning row using the same cause as a row argument.
     pub fn allocation_cause(
         bytes: &[u8],
     ) -> Option<commonfabric_core_exec::client::AllocationCause> {
-        let mut read = Reader::payload(bytes);
-        let cause = read_cause(&mut read).ok()?;
-        read.finish().ok()?;
-        Some(cause)
+        allocation_cause(bytes)
     }
 
     /// Resolves row references only through authenticated predecessor outcomes.
@@ -1274,25 +1103,6 @@ impl Core {
     }
 }
 
-/// Decodes the view edits in a row client's projected first window or delta.
-/// The client projection excludes the browser's prediction rows.
-#[cfg(all(feature = "tooling", not(target_arch = "wasm32")))]
-pub fn decode_projection(
-    bytes: &[u8],
-    delta: bool,
-) -> Option<commonfabric_core_exec::client::views::Changes> {
-    if bytes.is_empty() {
-        return Some(Default::default());
-    }
-    let mut input = Reader::payload(bytes);
-    if input.u32().ok()? != u32::from(delta) || (delta && input.byte().ok()? != 3) {
-        return None;
-    }
-    let changes = views::read(&mut input).ok()?;
-    input.finish().ok()?;
-    Some(changes)
-}
-
 /// Extracts typed identifiers from the child windows on the socket's
 /// selected delivery, after backpressure and subscription cancellation.
 #[cfg(feature = "tooling")]
@@ -1324,7 +1134,9 @@ pub fn released_mounts(bytes: &[u8], delta: bool) -> Option<Vec<[u8; 32]>> {
                     ids.push(*id.as_bytes());
                     for field in fields.values().flatten() {
                         ids.extend(field.references.keys().copied());
-                        if let Some(schema::Value::Ref(target)) = field.value {
+                        if let Some(commonfabric_core_store::schema::Value::Ref(target)) =
+                            field.value
+                        {
                             ids.push(target);
                         }
                     }

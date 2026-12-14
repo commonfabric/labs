@@ -4,13 +4,7 @@ use super::*;
 use crate::{Reference, RowKey, eval::OutputRow, runtime::Observations};
 use commonfabric_core_ir::identity::Id;
 
-/// Identifies a row allocated by an earlier gesture in this session.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AllocationCause {
-    pub event: Vec<u8>,
-    pub site: SiteId,
-    pub ordinal: u64,
-}
+pub use commonfabric_core_store::schema::projection::AllocationCause;
 
 /// A destination resolved by a verified binding at the mounted row.
 #[derive(Clone, Debug, PartialEq, Eq)]

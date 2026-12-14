@@ -62,7 +62,7 @@ fn run(bytes: &[u8]) -> Result<Writer> {
 
 fn collection_error(error: collections::Error) -> Error {
     match error {
-        collections::Error::Fault(fault) => Error::Operation(fault),
+        collections::Error::Fault(fault) => Error::ScalarFault(fault),
         collections::Error::InvalidOperands => Error::Arguments,
         collections::Error::UnknownOperation => Error::UnknownOperation,
     }
@@ -80,12 +80,12 @@ fn string(name: &str, args: &[Data], fuel: &mut Fuel) -> Result<Data> {
             let left = Text::from_utf16(left);
             let right = Text::from_utf16(right);
             if name == "compare" {
-                let ordering = left.compare(&right, fuel).map_err(Error::Operation)?;
+                let ordering = left.compare(&right, fuel).map_err(Error::ScalarFault)?;
                 Value::Int(ordering as i64)
             } else {
                 Value::String(
                     left.concat(&right, fuel)
-                        .map_err(Error::Operation)?
+                        .map_err(Error::ScalarFault)?
                         .to_utf16(),
                 )
             }
@@ -93,7 +93,7 @@ fn string(name: &str, args: &[Data], fuel: &mut Fuel) -> Result<Data> {
         ("length", [Data::Scalar(Value::String(units))]) => {
             let length = Text::from_utf16(units)
                 .length(fuel)
-                .map_err(Error::Operation)?;
+                .map_err(Error::ScalarFault)?;
             Value::Int(length as i64)
         }
         ("compare" | "concat" | "length", _) => return Err(Error::Arguments),
@@ -120,11 +120,11 @@ fn number(name: &str, args: &[Data], fuel: &mut Fuel) -> Result<Data> {
                 ] => {
                     let n = op
                         .number(f64::from_bits(*a), f64::from_bits(*b), fuel)
-                        .map_err(Error::Operation)?;
+                        .map_err(Error::ScalarFault)?;
                     Value::Number(n.to_bits())
                 }
                 [Data::Scalar(Value::Int(a)), Data::Scalar(Value::Int(b))] => {
-                    Value::Int(op.integer(*a, *b, fuel).map_err(Error::Operation)?)
+                    Value::Int(op.integer(*a, *b, fuel).map_err(Error::ScalarFault)?)
                 }
                 _ => return Err(Error::Arguments),
             }
@@ -141,7 +141,7 @@ fn number(name: &str, args: &[Data], fuel: &mut Fuel) -> Result<Data> {
             };
             let n = op
                 .apply(f64::from_bits(*value), fuel)
-                .map_err(Error::Operation)?;
+                .map_err(Error::ScalarFault)?;
             Value::Number(n.to_bits())
         }
         "power" => {
@@ -153,7 +153,7 @@ fn number(name: &str, args: &[Data], fuel: &mut Fuel) -> Result<Data> {
                 return Err(Error::Arguments);
             };
             let n = numeric::power(f64::from_bits(*base), f64::from_bits(*exponent), fuel)
-                .map_err(Error::Operation)?;
+                .map_err(Error::ScalarFault)?;
             Value::Number(n.to_bits())
         }
         _ => return Err(Error::UnknownOperation),

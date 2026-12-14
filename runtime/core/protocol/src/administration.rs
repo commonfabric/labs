@@ -87,9 +87,7 @@ impl Options {
         w.len(fields.len()).ok()?;
         for (tag, bytes) in fields {
             if !valid(kind, tag)
-                || (tag == 9
-                    && !(16..=commonfabric_core_exec::client::MAX_IDENTIFIER_BYTES)
-                        .contains(&bytes.len()))
+                || (tag == 9 && !(16..=crate::MAX_IDENTIFIER_BYTES).contains(&bytes.len()))
             {
                 return None;
             }
@@ -133,9 +131,7 @@ impl Options {
                         _ => return None,
                     }
                 }
-                9 if (16..=commonfabric_core_exec::client::MAX_IDENTIFIER_BYTES)
-                    .contains(&size) =>
-                {
+                9 if (16..=crate::MAX_IDENTIFIER_BYTES).contains(&size) => {
                     out.client_event_id = Some(b.to_vec())
                 }
                 10 => out.revision = Some(u64::from_le_bytes(b.try_into().ok()?)),
@@ -219,7 +215,7 @@ mod tests {
     #[test]
     fn shared_administration_vectors() {
         let corpus: serde_json::Value =
-            serde_json::from_str(include_str!("../vectors/messages.json")).unwrap();
+            serde_json::from_str(include_str!("../../abi/vectors/messages.json")).unwrap();
         let v = &corpus["administration"];
         let mut options = vec![];
         for vector in v["frames"].as_array().unwrap() {
@@ -239,7 +235,7 @@ mod tests {
             assert!(SourceMessage::decode_with(&bytes(vector)).is_none());
         }
         let args = bytes(&v["invite"]);
-        let commonfabric_core_exec::space_instance::SpaceVerb::Invite(invite) =
+        let commonfabric_core_store::schema::admin::SpaceVerb::Invite(invite) =
             space_verb(5, &args).unwrap()
         else {
             panic!("Expected invite")

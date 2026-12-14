@@ -81,23 +81,9 @@ pub struct Mount {
     pub changes: Changes,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Edit {
-    Existence(Label),
-    Remove(Id),
-    Place {
-        id: Id,
-        at: u32,
-    },
-    Update {
-        support: Option<RelationId>,
-        id: Id,
-        label: Option<Label>,
-        fields: PlanTable<u32, Option<Field>>,
-    },
-}
+pub type Edit = commonfabric_core_store::schema::projection::Edit<Field>;
 
-fn portable(labels: &LabelDictionary, label: &TimedLabel) -> Result<Label, Refusal> {
+pub(super) fn portable(labels: &LabelDictionary, label: &TimedLabel) -> Result<Label, Refusal> {
     let shape = labels.resolve(label).map_err(|_| Refusal::Refused)?;
     if !shape.exchange_units().is_empty() {
         return Err(Refusal::Refused);
@@ -1373,6 +1359,17 @@ fn replace(
         _ => {}
     }
     Ok(())
+}
+
+impl From<commonfabric_core_store::schema::projection::Field> for Field {
+    fn from(f: commonfabric_core_store::schema::projection::Field) -> Self {
+        Self {
+            wrapped: f.wrapped,
+            value: f.value,
+            labels: f.labels,
+            references: f.references,
+        }
+    }
 }
 
 #[cfg(test)]

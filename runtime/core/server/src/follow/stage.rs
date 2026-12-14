@@ -276,6 +276,7 @@ impl Prepared<'_> {
         };
         let position = view.event_count as u64 + 1;
         let receipt = Outcome {
+            observation: None,
             event: Some(event.key.to_vec()),
             request: None,
             generation: live.generation,
@@ -690,6 +691,7 @@ pub(super) fn apply(
     }
     if branch.is_some() {
         return Ok(Outcome {
+            observation: None,
             event: Some(event.key.to_vec()),
             request: None,
             generation: live.generation,

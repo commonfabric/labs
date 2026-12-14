@@ -3,32 +3,29 @@
 mod wire;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use commonfabric_core_abi::describe::{Describe, Described};
+pub use crate::describe::{Describe, Described};
 #[cfg(not(target_arch = "wasm32"))]
-pub use commonfabric_core_abi::outcome_query::{OutcomeQuery, Settled, SettledState};
+pub use crate::outcome_query::{OutcomeQuery, Settled, SettledState};
 #[cfg(not(target_arch = "wasm32"))]
-pub use commonfabric_core_abi::resolve::{Resolve, Resolved, ResolvedMessage};
+pub use crate::resolve::{Resolve, Resolved, ResolvedMessage};
 #[cfg(not(target_arch = "wasm32"))]
-pub use commonfabric_core_abi::space::{Create, CreateResult, Created, Genesis, Nonce, Review};
+pub use crate::space::{Create, CreateResult, Created, Genesis, Nonce, Review};
 
 use std::{collections::HashSet, error::Error, fmt, hash::Hash};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use commonfabric_core_abi::outcome::{
-    self as call, Disposition, Minted, Reason, ReasonClass, Shown,
-};
+pub use crate::outcome::{self as call, Disposition, Minted, Reason, ReasonClass, Shown};
 use wire::{Reader, Result, Writer};
 
-pub(crate) const MAX_IDENTIFIER_BYTES: usize = 65_536;
+pub use crate::MAX_IDENTIFIER_BYTES;
 
 #[cfg(not(target_arch = "wasm32"))]
 const _: () = {
-    assert!(MAX_IDENTIFIER_BYTES == commonfabric_core_exec::client::MAX_IDENTIFIER_BYTES);
     assert!(MAX_IDENTIFIER_BYTES >= commonfabric_core_identity::MIN_FOUR_DELEGATION_OPEN_BYTES);
 };
 
 /// Largest CRAB message accepted by either peer.
-pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024 + 64;
+pub use crate::MAX_FRAME_BYTES;
 
 /// Canonical byte identifiers are represented as lowercase hex by the browser.
 pub type Identifier = Vec<u8>;
@@ -295,7 +292,7 @@ impl EventMessage {
             Some(bytes) if bytes.len() == 32 => Some(bytes.try_into().ok()?),
             Some(bytes) => {
                 // Match the queue's pre-allocation identity for a provisional owner.
-                let cause = commonfabric_core_abi::Core::allocation_cause(bytes)?;
+                let cause = crate::payload::allocation_cause(bytes)?;
                 if !self.dependencies.contains(&cause.event) {
                     return None;
                 }
@@ -311,7 +308,7 @@ impl EventMessage {
                 )
             }
         };
-        let target = commonfabric_core_store::events::EventTarget {
+        let target = commonfabric_core_store::schema::admin::EventTarget {
             instance,
             handler: self.handler,
             owning_row,
@@ -746,7 +743,7 @@ impl ServerMessage {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn set_sequence(&mut self, seq: u64) {
+    pub fn set_sequence(&mut self, seq: u64) {
         match self {
             Self::First(m) => m.seq = seq,
             Self::Frame(m) => m.seq = seq,
@@ -1051,6 +1048,7 @@ fn write_outcome(w: &mut Writer, outcome: &EventOutcome) -> Result<()> {
     w.identifier(&outcome.client_event_id)?;
     let settled = |disposition| {
         call::Response::Settled(call::Outcome {
+            observation: None,
             event: Some(outcome.client_event_id.clone()),
             request: None,
             generation: 0,

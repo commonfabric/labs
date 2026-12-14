@@ -6,13 +6,13 @@ use std::{
     path::PathBuf,
 };
 
-use commonfabric_core_abi::{
+use commonfabric_core_ir::bundle::content_hash;
+use commonfabric_core_protocol::protocol::{ClientMessage, EventMessage, FrameMessage};
+use commonfabric_core_protocol::{
     outcome_query::{OutcomeQuery, Settled, SettledState},
     source::SourceMessage,
     space::Create,
 };
-use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_server::protocol::{ClientMessage, EventMessage, FrameMessage};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 

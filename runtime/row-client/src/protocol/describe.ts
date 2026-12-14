@@ -7,6 +7,11 @@ import {
   readEnvelope,
   type Session,
 } from "./binary.ts";
+import {
+  type ObservationLabel,
+  readObservation,
+  writeObservation,
+} from "./outcome.ts";
 import { branchField, readBranch, writeHash } from "./source.ts";
 
 /** Requests the interface of an instance known to the session. */
@@ -71,6 +76,7 @@ export type InterfaceExport =
 /** The interface at a specific executable hash. */
 export interface Described extends Session {
   readonly kind: "described";
+  readonly existence?: ObservationLabel;
   readonly seq: bigint;
   readonly requestId: number;
   readonly lineage: string;
@@ -251,6 +257,7 @@ export function encodeDescription(m: Describe | Described): Bytes {
       body.u32(e.work.firstResultRoundTrips);
     });
     fields.push([4, body.finish()]);
+    if (m.existence) fields.push([5, writeObservation(m.existence)]);
   }
   return w.finishMessage(fields, m.session);
 }
@@ -267,7 +274,7 @@ export function decodeDescription(bytes: Bytes): Describe | Described {
   let branch: bigint | undefined;
   const route = r.endMessage((tag, b) => {
     if (kind === 22 && tag === 6) branch = readBranch(b, branch);
-    if (tag < 1 || tag > (kind === 23 ? 4 : 3)) return;
+    if (tag < 1 || tag > (kind === 23 ? 5 : 3)) return;
     if (fields.has(tag)) throw new TypeError("Duplicate interface field");
     fields.set(tag, b);
   });
@@ -297,6 +304,7 @@ export function decodeDescription(bytes: Bytes): Describe | Described {
   return {
     ...route,
     kind: "described",
+    ...(fields.has(5) && { existence: readObservation(fields.get(5)!) }),
     requestId,
     seq,
     lineage: a.toHex(),

@@ -20,6 +20,7 @@ pub struct Describe {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Described {
+    pub existence: Option<crate::outcome::ObservationLabel>,
     pub seq: u64,
     pub request_id: u32,
     pub lineage: LineageId,
@@ -338,12 +339,14 @@ impl Described {
             }
             export.write(&mut w).ok()?;
         }
-        envelope(
-            DESCRIBED,
-            Some(self.seq),
-            self.request_id,
-            &[&self.lineage.0, &self.plan_hash.0, &w.finish()],
-        )
+        let body = w.finish();
+        let mut fields = vec![self.lineage.0.as_slice(), &self.plan_hash.0, &body];
+        let encoded;
+        if let Some(entry) = &self.existence {
+            encoded = crate::outcome::encode_label(entry).ok()?;
+            fields.push(&encoded);
+        }
+        envelope(DESCRIBED, Some(self.seq), self.request_id, &fields)
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -354,7 +357,14 @@ impl Described {
         if seq == 0 {
             return None;
         }
-        let [id, lineage, hash, body] = r.fields().ok()?;
+        let [Some(id), Some(lineage), Some(hash), Some(body), entry] = r.optional_fields().ok()?
+        else {
+            return None;
+        };
+        let existence = match entry {
+            Some(bytes) => Some(crate::outcome::decode_label(bytes)?),
+            None => None,
+        };
         let mut r = Reader::payload(body);
         let mut seen = BTreeSet::new();
         let exports = list(&mut r, |r| {
@@ -368,6 +378,7 @@ impl Described {
         r.finish().ok()?;
         Some(Self {
             seq,
+            existence,
             request_id: request(id)?,
             lineage: LineageId(lineage.try_into().ok()?),
             plan_hash: PlanHash(hash.try_into().ok()?),
@@ -644,7 +655,8 @@ mod tests {
     use serde_json::Value;
     #[test]
     fn shared_interfaces() {
-        let file: Value = serde_json::from_str(include_str!("../vectors/messages.json")).unwrap();
+        let file: Value =
+            serde_json::from_str(include_str!("../../abi/vectors/messages.json")).unwrap();
         for group in ["accepted", "skipped", "refused"] {
             for v in file["reads"][group].as_array().unwrap() {
                 let bytes = v["hex"]

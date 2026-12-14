@@ -52,29 +52,7 @@ pub const SPACE_VIEWS: [&str; 14] = [
     "delegations",
 ];
 
-/// Built-in verb names and permanent wire identifiers for description.
-pub const SPACE_VERBS: [(&str, SpaceVerbId); 20] = [
-    ("grant", SpaceVerbId::Grant),
-    ("revoke", SpaceVerbId::Revoke),
-    ("leave", SpaceVerbId::Leave),
-    ("delete", SpaceVerbId::Delete),
-    ("invite", SpaceVerbId::Invite),
-    ("withdraw", SpaceVerbId::Withdraw),
-    ("redeem", SpaceVerbId::Redeem),
-    ("instantiate", SpaceVerbId::Instantiate),
-    ("bind", SpaceVerbId::Bind),
-    ("remove", SpaceVerbId::Remove),
-    ("forget", SpaceVerbId::Forget),
-    ("branch", SpaceVerbId::Branch),
-    ("merge", SpaceVerbId::Merge),
-    ("discard", SpaceVerbId::Discard),
-    ("undo", SpaceVerbId::Undo),
-    ("recover", SpaceVerbId::Recover),
-    ("name", SpaceVerbId::Name),
-    ("unname", SpaceVerbId::Unname),
-    ("record-delegation", SpaceVerbId::RecordDelegation),
-    ("revoke-delegation", SpaceVerbId::RevokeDelegation),
-];
+pub use commonfabric_core_store::schema::admin::SPACE_VERBS;
 
 /// Immutable fields from the genesis admitted by the directory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -2,15 +2,15 @@
 
 use std::collections::BTreeSet;
 
-use commonfabric_core_abi::{
+use commonfabric_core_address::parse_strict;
+use commonfabric_core_protocol::payload::Edit;
+use commonfabric_core_protocol::protocol::{
+    Dictionaries, FrameMessage, ReadOptions, ServerMessage, SubscribeMessage, ViewWindow,
+};
+use commonfabric_core_protocol::{
     administration::on_branch,
     describe::{Describe, Described, Export, ExportKind},
     resolve::{Kind, Resolve, Resolved, ResolvedMessage, released_rows},
-};
-use commonfabric_core_address::parse_strict;
-use commonfabric_core_exec::client::views::Edit;
-use commonfabric_core_server::protocol::{
-    Dictionaries, FrameMessage, ReadOptions, ServerMessage, SubscribeMessage, ViewWindow,
 };
 
 use crate::{Address, Client, Entity, Failure, Id, Json, Result, at, json, space, usage, values};
@@ -138,6 +138,7 @@ impl Client {
         Ok(json!({
             "status": "described", "address": address.to_string(),
             "lineage": hex::encode(d.lineage.0), "plan_hash": hex::encode(d.plan_hash.0),
+            "existence":d.existence.as_ref().map(values::observation),
             "exports": exports
         }))
     }
@@ -331,8 +332,8 @@ impl Client {
 
 /// Keeps the order of placements, removals and partial field updates on the wire.
 fn edits(address: &Address, bytes: &[u8], delta: bool) -> Result<Vec<Json>> {
-    let changes =
-        commonfabric_core_abi::decode_projection(bytes, delta).ok_or("Invalid view projection")?;
+    let changes = commonfabric_core_protocol::payload::decode_projection(bytes, delta)
+        .ok_or("Invalid view projection")?;
     let mut edits = Vec::new();
     for ((view, slot), changes) in changes {
         for change in changes {
@@ -375,7 +376,7 @@ fn delivery(
     address: &Address,
     bytes: &[u8],
     delta: bool,
-    positions: commonfabric_core_server::protocol::Positions,
+    positions: commonfabric_core_protocol::protocol::Positions,
     generation: Option<u64>,
     dictionaries: &Dictionaries,
 ) -> Result<Json> {

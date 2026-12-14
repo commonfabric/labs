@@ -472,6 +472,7 @@ fn lifecycle_writes_and_full_receipts_roll_back_together_and_survive_reopen() {
                         id: *id.as_bytes(),
                         lineage: instance.lineage.0,
                         root: false,
+                        delegate: Some(USER),
                     }
                 }
                 10 => {
