@@ -211,11 +211,7 @@ impl Shared {
                 .try_into()
                 .ok()?,
         };
-        self.turn(
-            id,
-            matches!(request, Request::Create(_)) && peer.verified.unrestricted(),
-        )
-        .await
+        Some(self.turn(id).await)
     }
 
     pub(crate) fn dispatch(
@@ -223,7 +219,7 @@ impl Shared {
         turn: Option<Turn>,
         admission: Admission,
         peer: &Arc<Peer>,
-        request: Request,
+        mut request: Request,
         extensions: Options,
         compiler: &CompilePool,
     ) -> HostResult<()> {
@@ -267,6 +263,14 @@ impl Shared {
             return Ok(());
         }
         slot.wake(self, id)?;
+        let admission = if admission.deferred {
+            let Some(admission) = self.admit(peer, &mut request, false) else {
+                return Ok(());
+            };
+            admission
+        } else {
+            admission
+        };
         let home = slot.home(id);
         let write = match &request {
             Request::View(ClientMessage::Event(event), _) => !slot
@@ -287,11 +291,13 @@ impl Shared {
         if let Some(live) = slot.live.as_mut() {
             live.application.homes = self.homes.clone();
         }
-        if let Request::View(ClientMessage::Subscribe(m), options) = &request
-            && !options.once
-            && extensions.branch.is_none()
+        let instance = match &request {
+            Request::View(ClientMessage::Subscribe(m), _) => Some(&m.instance),
+            Request::View(ClientMessage::Event(m), _) => Some(&m.instance),
+            _ => None,
+        };
+        if let Some(instance) = instance.and_then(|v| v.as_slice().try_into().ok())
             && let Some(live) = slot.live.as_ref()
-            && let Ok(instance) = m.instance.as_slice().try_into()
             && instance != live.instance
             && live.instance_plan(peer, instance, None).is_some_and(|p| {
                 p.plan.inputs.values().any(|i| {
@@ -301,15 +307,18 @@ impl Shared {
                 })
             })
         {
-            let mut watchers = self.watchers.lock().unwrap();
             for source in [Some(peer.session.principal), peer.verified.read_home()]
                 .into_iter()
                 .flatten()
             {
                 if source.0 != id {
-                    let targets = watchers.entry(source.0).or_default();
-                    targets.retain(|_, p| p.strong_count() > 0);
-                    targets.insert((id, peer.id), Arc::downgrade(peer));
+                    self.watchers
+                        .lock()
+                        .unwrap()
+                        .entry(source.0)
+                        .or_default()
+                        .insert((id, peer.id), Arc::downgrade(peer));
+                    self.load_home(source.0)?;
                 }
             }
         }
@@ -357,9 +366,7 @@ impl Shared {
         for id in targets {
             let directory = self.clone();
             tokio::spawn(async move {
-                let Some(mut turn) = directory.turn(id, false).await else {
-                    return;
-                };
+                let mut turn = directory.turn(id).await;
                 let permit = tokio::select! {
                     _ = directory.stop.cancelled() => return,
                     permit = directory.deliveries.clone().acquire_owned() => permit.expect("delivery pool"),
@@ -841,10 +848,17 @@ impl Shared {
                 };
                 let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
                 if committed && verb == SpaceVerbId::RevokeDelegation {
-                    for record in live.core.store().revocations(actor)? {
-                        peer.verified.publish(&record)?;
+                    let publish = || {
+                        for record in live.core.store().revocations(actor)? {
+                            peer.verified.publish(&record)?;
+                        }
+                        peer.registry.refresh_authority();
+                        HostResult::Ok(())
+                    };
+                    if let Err(error) = publish() {
+                        slot.fence();
+                        return Err(error);
                     }
-                    peer.registry.refresh_authority();
                 }
                 if invitation && !committed {
                     peer.refuse(&request);
@@ -1203,6 +1217,8 @@ pub(super) struct Ingress {
     instance: SpaceId,
     roles: std::collections::HashMap<Subject, Role>,
     events: SenderQueueQuota,
+    // Parking within a rate window must preserve its charges.
+    pub(super) charged: Option<u64>,
 }
 
 pub(super) fn preview_quota(policy: &super::CreationPolicy) -> SenderQueueQuota {
@@ -1227,6 +1243,7 @@ impl Ingress {
         Self {
             instance,
             roles: Default::default(),
+            charged: None,
             events: SenderQueueQuota::new(limited(policy.sender_rate.unwrap_or(10)), members),
         }
     }
@@ -1238,6 +1255,7 @@ impl Ingress {
 
 #[derive(Default)]
 pub(crate) struct Admission {
+    deferred: bool,
     _slot: Option<QueueSlot>,
     presented: Option<Presentation>,
 }
@@ -1245,7 +1263,12 @@ pub(crate) struct Admission {
 impl Shared {
     /// Removes presented secrets and charges capacity before waiting for the
     /// writer. Only the reserved instance interprets handlers 5 and 8 here.
-    pub(crate) fn admit(&self, peer: &Peer, request: &mut Request) -> Option<Admission> {
+    pub(crate) fn admit(
+        &self,
+        peer: &Peer,
+        request: &mut Request,
+        defer: bool,
+    ) -> Option<Admission> {
         use commonfabric_core_abi::space::{preview, space_verb};
         use commonfabric_core_exec::space_instance::SpaceVerb;
         let actor = peer.session.principal;
@@ -1264,6 +1287,12 @@ impl Shared {
         };
         let mut registry = self.ingress.lock().unwrap();
         let q = registry.get_mut(&space);
+        // A parked space has no queue snapshot. Its first call needs the
+        // instance and membership from the recovered writer before admission.
+        if q.is_none() && defer {
+            result.deferred = true;
+            return Some(result);
+        }
         let reserved = q.as_ref().is_none_or(|q| instance.as_slice() == q.instance);
         let now = crate::lifecycle::now();
         let retry_after_ms = peer.limits.retry_after_ms;
@@ -1322,6 +1351,7 @@ impl Shared {
                     .copied()
                     .unwrap_or(Role::Sender)
                     .min(peer.verified.cap());
+                q.charged = Some(now / 1000);
                 q.events.admit(role, actor, now).map_err(|_| {
                     let mut f = frame();
                     f.outcomes.push(EventOutcome {

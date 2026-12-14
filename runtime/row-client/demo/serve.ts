@@ -19,6 +19,7 @@ import { createSpace, instantiate } from "../integration/directory.ts";
 import { SigningKey } from "../src/identity/mod.ts";
 import { RowDriver } from "../src/driver/mod.ts";
 import { buildFixture } from "../scripts/native-fixture.ts";
+import { spaceDatabase } from "../scripts/space-path.ts";
 import { prepareShell, resolveFirst } from "../src/boot/assets.ts";
 import { firstScreen } from "../src/boot/mod.ts";
 import { encodeMessage, MAX_FRAME_BYTES } from "../src/protocol/mod.ts";
@@ -492,7 +493,7 @@ export async function provision(
     }
     const load = async (seedRows: boolean) => {
       for (const [i, item] of installs.entries()) {
-        const db = join(data, "spaces", "data", ids[i], "space.sqlite");
+        const db = spaceDatabase(data, ids[i]);
         if (!seedRows) await beforeInstall?.(db);
         const job = new Deno.Command(loader.fixture, {
           stdin: "piped",
@@ -583,7 +584,7 @@ export async function provision(
       stdin: "piped",
     }).spawn();
     const writer = job.stdin.getWriter();
-    const path = join(directory, "spaces", "data", space, "space.sqlite");
+    const path = spaceDatabase(directory, space);
     await writer.write(
       new TextEncoder().encode(JSON.stringify([path, actor, String(id)])),
     );

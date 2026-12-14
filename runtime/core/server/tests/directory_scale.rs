@@ -2,6 +2,8 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+#[path = "support/dormant.rs"]
+mod dormant;
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
@@ -19,6 +21,7 @@ use commonfabric_core_exec::space_instance::{
 };
 use commonfabric_core_identity::{DelegationId, MlDsa65Did, Target};
 use commonfabric_core_ir::bundle::content_hash;
+use commonfabric_core_server::directory::sharded_path;
 use commonfabric_core_server::{
     HostResult,
     auth::{Auth, PROTOCOL, did, hex},
@@ -56,7 +59,7 @@ fn fast_parking(root: &Path) {
 }
 
 fn space_dir(root: &Path, target: Space) -> std::path::PathBuf {
-    root.join("data").join(hex(&target.0))
+    sharded_path(&root.join("data"), target.0)
 }
 
 // The store releases its exclusive lock after the readers and writer close.
@@ -255,7 +258,7 @@ async fn a_hundred_concurrent_wakes_restore_every_history_and_receipt_then_park(
     let mut sockets = clients(&server, 100).await;
     let (send, mut opened) = tokio::sync::mpsc::channel(WORKERS);
     for (&target, s) in targets.iter().zip(&mut sockets).take(WORKERS) {
-        let cursor = root.join("restore").join(hex(&target.0));
+        let cursor = sharded_path(&root.join("restore"), target.0);
         let bytes = fs::read(&cursor).unwrap();
         fs::remove_file(&cursor).unwrap();
         assert!(
@@ -365,7 +368,7 @@ async fn delete_after_wake_leaves_a_permanent_tombstone_and_its_neighbor_intact(
 #[test]
 fn explicit_sweep_respects_idle_age_and_keeps_quota_across_parking() {
     let dir = tempfile::tempdir().unwrap();
-    let mut directory = Directory::open(dir.path(), policy()).unwrap();
+    let directory = Directory::open(dir.path(), policy()).unwrap();
     let actor = PrincipalId(id(1));
     let g = genesis(10, 1, 7);
     let created = directory.create(actor, &g.genesis).unwrap();
@@ -374,8 +377,14 @@ fn explicit_sweep_respects_idle_age_and_keeps_quota_across_parking() {
     assert_eq!(directory.park_idle(Duration::MAX).unwrap(), 0);
     assert_eq!(directory.park_idle(Duration::ZERO).unwrap(), 1);
     assert_eq!(directory.open_spaces(), 0);
+    assert_eq!(directory.resident_slots(), 0);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    assert_eq!(handles(dir.path()), (0, 0));
+    drop(directory);
+    let directory = Directory::open(dir.path(), policy()).unwrap();
     assert_eq!(directory.park_idle(Duration::ZERO).unwrap(), 0);
     assert_eq!(directory.create(actor, &g.genesis).unwrap(), created);
+    assert_eq!(directory.resident_slots(), 0);
     directory.create(actor, &genesis(11, 1, 8).genesis).unwrap();
     assert_eq!(
         directory.create(actor, &genesis(12, 1, 9).genesis).unwrap(),
@@ -898,7 +907,7 @@ async fn neighbor_progress_does_not_depend_on_another_spaces_disk_io() {
     parked(&root, &[a]).await;
     let mut hot = server.connect(1).await;
     // Keep the first space blocked in restore while its neighbor commits.
-    let path = root.join("restore").join(hex(&a.0));
+    let path = sharded_path(&root.join("restore"), a.0);
     let bytes = fs::read(&path).unwrap();
     fs::remove_file(&path).unwrap();
     assert!(
@@ -919,8 +928,8 @@ async fn neighbor_progress_does_not_depend_on_another_spaces_disk_io() {
     let change = changes(&mut neighbor, b, 1..2).await.pop().unwrap();
     let latency = write_and_read(&mut neighbor, change).await;
     println!("Neighbor (commit, receipt read) with A stalled {latency:?}");
-    fs::remove_file(root.join("restore").join(hex(&a.0))).unwrap();
-    fs::write(root.join("restore").join(hex(&a.0)), &bytes).unwrap();
+    fs::remove_file(sharded_path(&root.join("restore"), a.0)).unwrap();
+    fs::write(sharded_path(&root.join("restore"), a.0), &bytes).unwrap();
     pipe.write_all(&bytes).unwrap();
     drop(pipe);
     let reply = receive(&mut hot).await;
@@ -938,16 +947,18 @@ async fn failed_publication_releases_the_id_and_concurrent_creates_share_the_las
     let (mut first, mut second) = tokio::join!(server.connect(1), server.connect(1));
     let g = genesis(10, 1, 7);
     let root = dir.path().join("directory");
-    let key = hex(&g.genesis.space_id);
-    let record = root.join("records").join(&key);
-    fs::create_dir(&record).unwrap();
+    let key = g.genesis.space_id;
+    // Discovery sees a missing record. Preparing its shard then fails
+    // after the catalog has reserved a unit of creator quota.
+    let records = root.join("records");
+    fs::remove_dir(&records).unwrap();
     let reply = exchange(&mut first, g.encode().unwrap()).await;
     assert!(matches!(
         Created::decode(&reply).unwrap().result,
         CreateResult::Busy { .. }
     ));
-    assert!(!root.join("data").join(&key).exists());
-    fs::remove_dir(&record).unwrap();
+    assert!(!sharded_path(&root.join("data"), key).exists());
+    fs::create_dir(&records).unwrap();
     create(&mut first, &g).await;
     let (one, two) = tokio::join!(
         exchange(&mut first, genesis(11, 1, 8).encode().unwrap()),
@@ -959,6 +970,239 @@ async fn failed_publication_releases_the_id_and_concurrent_creates_share_the_las
         [CreateResult::Created { .. }, CreateResult::Refused]
             | [CreateResult::Refused, CreateResult::Created { .. }]
     ));
-    assert_eq!(fs::read_dir(root.join("records")).unwrap().count(), 2);
+    assert_eq!(
+        (10..=12)
+            .filter(|n| sharded_path(&root.join("records"), id(*n)).is_file())
+            .count(),
+        2
+    );
     server.stop().await;
+}
+
+/// Measures catalog startup separately from signing, creating and parking
+/// 10,000 distinct SQLite stores. Run explicitly with an optimized build.
+#[test]
+#[ignore = "creates 10,000 durable signed spaces"]
+fn dormant_directory_startup() {
+    use commonfabric_core_identity::SigningKey;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let owner = PrincipalId(id(1));
+    let settings = || CreationPolicy {
+        creators: [(did(&owner.0), 10000)].into(),
+        ..Default::default()
+    };
+    let mut directory = Directory::open(root, settings()).unwrap();
+    for n in (20..=10000u32).step_by(20) {
+        std::thread::scope(|scope| {
+            let directory = &directory;
+            for lane in 0..5 {
+                scope.spawn(move || {
+                    for n in (n - 19 + lane..=n).step_by(5) {
+                        let key = SigningKey::from_seed(&content_hash(&n.to_le_bytes()));
+                        let mut g = Genesis {
+                            space_id: key.did().digest(),
+                            first_owner: owner.0,
+                            created_at_ms: 7,
+                            root: None,
+                            signature: vec![],
+                        };
+                        g.signature = key.try_sign(&g.signing_bytes()).unwrap().to_vec();
+                        assert!(matches!(
+                            directory.create(owner, &g).unwrap(),
+                            CreateResult::Created { .. }
+                        ));
+                    }
+                });
+            }
+        });
+        {
+            directory.park_idle(Duration::ZERO).unwrap();
+            assert_eq!(directory.resident_slots(), 0);
+        }
+        if [100, 1000, 10000].contains(&n) {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            assert_eq!(handles(root), (0, 0));
+            drop(directory);
+            let mut samples = vec![];
+            for _ in 0..5 {
+                let policy = settings();
+                let start = Instant::now();
+                let reopened = Directory::open(root, policy).unwrap();
+                samples.push(start.elapsed());
+                assert_eq!(reopened.resident_slots(), 0);
+                assert_eq!(reopened.open_spaces(), 0);
+            }
+            samples.sort_unstable();
+            println!("dormant={n} startup={samples:?} median={:?}", samples[2]);
+            assert!(samples[2] < Duration::from_millis(50));
+            directory = Directory::open(root, settings()).unwrap();
+        }
+    }
+}
+
+#[test]
+fn catalog_recovers_only_active_writers_and_wakes_only_due_spaces() {
+    use commonfabric_core_ir::plan::LineageId;
+    use commonfabric_core_server::directory::Follow;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let actor = PrincipalId(id(1));
+    let (a, b) = (genesis(10, 1, 7).genesis, genesis(11, 1, 8).genesis);
+    let directory = Directory::open(root, policy()).unwrap();
+    directory.create(actor, &a).unwrap();
+    let due = SystemTime::now() + Duration::from_secs(3600);
+    directory.reschedule(a.space_id, Some(due)).unwrap();
+    let follow = Follow {
+        source_space: id(30),
+        lineage: LineageId([1; 32]),
+        publisher: id(31),
+    };
+    directory.replace_follows(a.space_id, &[follow]).unwrap();
+    assert_eq!(directory.park_idle(Duration::ZERO).unwrap(), 1);
+    directory.create(actor, &b).unwrap();
+    drop(directory);
+    let untouched = dormant::neighbors(root);
+    let catalog = rusqlite::Connection::open(root.join("catalog.sqlite")).unwrap();
+    let active = || {
+        catalog.query_row("SELECT space_id FROM active", [], |r| {
+            r.get::<_, [u8; 32]>(0)
+        })
+    };
+    assert_eq!(active().unwrap(), b.space_id);
+    let directory = Directory::open(root, policy()).unwrap();
+    assert!(matches!(
+        active(),
+        Err(rusqlite::Error::QueryReturnedNoRows)
+    ));
+    assert_eq!(directory.resident_slots(), 0);
+    assert_eq!(directory.follows(a.space_id).unwrap(), [follow]);
+    assert_eq!(
+        directory
+            .followers(follow.source_space, follow.lineage)
+            .unwrap(),
+        [a.space_id]
+    );
+    assert!(
+        directory
+            .followers(b.space_id, follow.lineage)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        directory.wake_due(due - Duration::from_nanos(1)).unwrap(),
+        0
+    );
+    assert_eq!(directory.wake_due(due).unwrap(), 1);
+    assert_eq!(active().unwrap(), a.space_id);
+    assert_eq!(directory.wake_due(due).unwrap(), 0);
+    assert_eq!(directory.open_spaces(), 1);
+    directory.replace_follows(a.space_id, &[]).unwrap();
+    assert!(
+        directory
+            .followers(follow.source_space, follow.lineage)
+            .unwrap()
+            .is_empty()
+    );
+    directory.reschedule(b.space_id, Some(due)).unwrap();
+    directory.reschedule(b.space_id, None).unwrap();
+    assert_eq!(directory.wake_due(due).unwrap(), 0);
+    assert_eq!(directory.park_idle(Duration::ZERO).unwrap(), 1);
+    assert_eq!(directory.resident_slots(), 0);
+    untouched();
+}
+
+#[test]
+fn flat_directory_import_preserves_quota_wakes_and_deleted_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let actor = PrincipalId(id(1));
+    let a = genesis(10, 1, 7).genesis;
+    let directory = Directory::open(root, policy()).unwrap();
+    let created = directory.create(actor, &a).unwrap();
+    directory.park_idle(Duration::ZERO).unwrap();
+    drop(directory);
+    fs::remove_file(root.join("catalog.sqlite")).unwrap();
+    for name in ["records", "data", "restore"] {
+        let tree = root.join(name);
+        fs::rename(sharded_path(&tree, a.space_id), tree.join(hex(&a.space_id))).unwrap();
+    }
+    let deleted = genesis(11, 1, 8).genesis;
+    fs::write(
+        root.join("records").join(hex(&deleted.space_id)),
+        br#""Deleted""#,
+    )
+    .unwrap();
+    let directory = Directory::open(root, policy()).unwrap();
+    assert_eq!(directory.resident_slots(), 0);
+    assert_eq!(directory.create(actor, &a).unwrap(), created);
+    assert_eq!(
+        directory.create(actor, &deleted).unwrap(),
+        CreateResult::Refused
+    );
+    assert_eq!(directory.resident_slots(), 0);
+    let due = SystemTime::now() + Duration::from_secs(3600);
+    directory.reschedule(a.space_id, Some(due)).unwrap();
+    assert_eq!(directory.wake_due(due).unwrap(), 1);
+    assert_eq!(directory.park_idle(Duration::ZERO).unwrap(), 1);
+    drop(directory);
+    let directory = Directory::open(root, policy()).unwrap();
+    assert_eq!(
+        directory.create(actor, &deleted).unwrap(),
+        CreateResult::Refused
+    );
+    assert!(matches!(
+        directory.create(actor, &genesis(12, 1, 9).genesis).unwrap(),
+        CreateResult::Created { .. }
+    ));
+    assert_eq!(
+        directory
+            .create(actor, &genesis(13, 1, 10).genesis)
+            .unwrap(),
+        CreateResult::Refused
+    );
+}
+
+#[test]
+fn tombstone_rename_before_cleanup_releases_one_charge_and_the_wake_indexes() {
+    use commonfabric_core_ir::plan::LineageId;
+    use commonfabric_core_server::directory::Follow;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let actor = PrincipalId(id(1));
+    let a = genesis(10, 1, 7).genesis;
+    let directory = Directory::open(root, policy()).unwrap();
+    directory.create(actor, &a).unwrap();
+    let due = SystemTime::now() + Duration::from_secs(3600);
+    directory.reschedule(a.space_id, Some(due)).unwrap();
+    let follow = Follow {
+        source_space: id(30),
+        lineage: LineageId([1; 32]),
+        publisher: id(31),
+    };
+    directory.replace_follows(a.space_id, &[follow]).unwrap();
+    drop(directory);
+
+    // Stop immediately after publication, with both the data and quota intact.
+    let key = hex(&a.space_id);
+    let leaf = Path::new(&key[..2]).join(&key[2..4]).join(&key);
+    let data = root.join("data").join(&leaf);
+    assert!(data.join("space.sqlite").is_file());
+    fs::write(root.join("records").join(&leaf), br#""Deleted""#).unwrap();
+    for _ in 0..2 {
+        let directory = Directory::open(root, policy()).unwrap();
+        assert!(!data.exists());
+        assert_eq!(directory.create(actor, &a).unwrap(), CreateResult::Refused);
+        assert_eq!(directory.resident_slots(), 0);
+        assert!(directory.follows(a.space_id).unwrap().is_empty());
+        let db = rusqlite::Connection::open(root.join("catalog.sqlite")).unwrap();
+        for table in ["next_due", "active", "creators"] {
+            assert!(
+                !db.prepare(&format!("SELECT 1 FROM {table}"))
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+        }
+    }
 }

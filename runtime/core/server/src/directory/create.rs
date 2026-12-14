@@ -20,13 +20,15 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as SpaceMutex, OwnedMutexGuard};
 
 use super::restore::{Restore, read_restore, record_bound};
-use super::{SpaceId, routing::Subscriber};
+use super::{Follow, SpaceId, catalog::Catalog, layout, routing::Subscriber};
 use crate::{
     HostResult,
     auth::{decode_hex, did, hex},
     connectors::{OutboxDispatcher, Registry as Effects},
     resolve::space_instance,
 };
+use commonfabric_core_ir::plan::LineageId;
+use std::time::SystemTime;
 
 const _: () = assert!(PROOF_BYTES == PRINCIPAL_SIGNATURE_LEN);
 
@@ -55,7 +57,7 @@ pub struct CreationPolicy {
 }
 
 #[derive(Serialize, Deserialize)]
-enum Registration {
+pub(super) enum Registration {
     Active {
         owner: SpaceId,
         genesis: [u8; 32],
@@ -64,7 +66,7 @@ enum Registration {
     },
     Deleted,
     #[serde(skip)]
-    Reserved(Option<SpaceId>),
+    Unknown,
     #[serde(skip)]
     Fenced,
 }
@@ -113,20 +115,23 @@ impl Live {
         }
     }
 
-    fn park(self) -> HostResult<()> {
+    fn park(self) -> HostResult<bool> {
+        // A deployment can reopen a space with its connectors disabled.
+        // Keep the recovery mark until an enabled dispatcher has settled it.
+        let dirty = self.application.pending
+            || commonfabric_core_store::outbox::has_pending(self.core.store())?;
         // Both the projection reader and the receipt reader must close before parking.
         drop(self.engine);
         drop(self.reader);
         drop(self.application);
         self.core.into_store()?.park()?;
-        Ok(())
+        Ok(dirty)
     }
 }
 
 pub(crate) struct SpaceSlot {
     record: Registration,
     pub(super) live: Option<Box<Live>>,
-    queue: Option<super::routing::Ingress>,
     pub(super) last_activity: Instant,
 }
 
@@ -135,7 +140,6 @@ impl SpaceSlot {
         Self {
             record,
             live: None,
-            queue: None,
             last_activity: Instant::now(),
         }
     }
@@ -174,19 +178,27 @@ impl SpaceSlot {
                 generation,
                 space_instance: instance,
             },
-            Registration::Fenced | Registration::Reserved(_) => {
+            Registration::Fenced | Registration::Unknown => {
                 return Err("Space needs recovery".into());
             }
             _ => CreateResult::Refused,
         })
     }
 
-    fn park_idle(&mut self, idle_after: Duration) -> HostResult<bool> {
+    fn park_idle(
+        &mut self,
+        idle_after: Duration,
+        catalog: &Catalog,
+        id: SpaceId,
+    ) -> HostResult<bool> {
         if let Some(live) = &mut self.live
             && self.last_activity.elapsed() >= idle_after
+            && !live.application.pending
             && live.active_subscriptions() == 0
         {
-            self.live.take().unwrap().park()?;
+            if !self.live.take().unwrap().park()? {
+                catalog.parked(id)?;
+            }
             return Ok(true);
         }
         Ok(false)
@@ -195,78 +207,64 @@ impl SpaceSlot {
 
 type Slot = Arc<SpaceMutex<SpaceSlot>>;
 
+#[derive(Default)]
+struct Registry {
+    slots: BTreeMap<SpaceId, Resident>,
+}
+
+struct Resident {
+    slot: Slot,
+    callers: usize,
+    open: bool,
+    fenced: bool,
+}
+
+/// Every queued caller owns a lease, including while waiting for the writer.
+/// The last lease drops after its guard, even on cancellation.
+struct Lease {
+    id: SpaceId,
+    slot: Slot,
+    registry: Arc<Mutex<Registry>>,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut registry = self.registry.lock().expect("directory registry");
+        let resident = registry.slots.get_mut(&self.id).unwrap();
+        resident.callers -= 1;
+        if resident.callers == 0 && !resident.open && !resident.fenced {
+            registry.slots.remove(&self.id);
+        }
+    }
+}
+
 pub(crate) struct Turn {
     pub(super) id: SpaceId,
     pub(super) slot: OwnedMutexGuard<SpaceSlot>,
-    registry: Arc<Mutex<Registry>>,
-    was_open: bool,
+    lease: Lease,
 }
 
-impl Turn {
-    fn new(id: SpaceId, slot: OwnedMutexGuard<SpaceSlot>, registry: Arc<Mutex<Registry>>) -> Self {
-        Self {
-            id,
-            was_open: slot.live.is_some(),
-            slot,
-            registry,
-        }
-    }
-}
-
-// A canceled or refused create frees its ID even if it never reached a
-// blocking worker. A waiter on the discarded slot must retry its lookup.
 impl Drop for Turn {
     fn drop(&mut self) {
-        if let Registration::Reserved(owner) = self.slot.record {
-            let mut registry = self.registry.lock().expect("directory registry");
-            registry.slots.remove(&self.id);
-            if let Some(owner) = owner {
-                registry.release(owner);
-            }
-        } else if self.was_open != self.slot.live.is_some() {
-            let mut registry = self.registry.lock().expect("directory registry");
-            if self.was_open {
-                registry.open.remove(&self.id);
-            } else {
-                registry
-                    .open
-                    .insert(self.id, OwnedMutexGuard::mutex(&self.slot).clone());
-            }
-        }
+        let mut registry = self.lease.registry.lock().expect("directory registry");
+        let resident = registry.slots.get_mut(&self.id).unwrap();
+        resident.open = self.slot.live.is_some();
+        resident.fenced = matches!(self.slot.record, Registration::Fenced);
     }
 }
 
-enum Lookup {
-    Reserved(OwnedMutexGuard<SpaceSlot>),
-    Existing(Slot),
-}
-
-#[derive(Default)]
-struct Registry {
-    slots: BTreeMap<SpaceId, Slot>,
-    // Sweeps visit only open writers, independent of the number of parked spaces.
-    open: BTreeMap<SpaceId, Slot>,
-    // Includes reservations until publication succeeds or rolls back.
-    counts: BTreeMap<SpaceId, usize>,
-}
-
-impl Registry {
-    fn lookup(&mut self, id: SpaceId, create: bool) -> Option<Lookup> {
-        if let Some(slot) = self.slots.get(&id) {
-            return Some(Lookup::Existing(slot.clone()));
+impl Lease {
+    fn turn(self, slot: OwnedMutexGuard<SpaceSlot>) -> Turn {
+        Turn {
+            id: self.id,
+            slot,
+            lease: self,
         }
-        if !create {
-            return None;
-        }
-        let reserved = SpaceSlot::new(Registration::Reserved(None));
-        let slot = Arc::new(SpaceMutex::new(reserved));
-        let guard = slot.clone().try_lock_owned().unwrap();
-        self.slots.insert(id, slot);
-        Some(Lookup::Reserved(guard))
     }
 
-    fn release(&mut self, owner: SpaceId) {
-        *self.counts.get_mut(&owner).expect("reserved quota") -= 1;
+    fn try_turn(self) -> Option<Turn> {
+        let guard = self.slot.clone().try_lock_owned().ok()?;
+        Some(self.turn(guard))
     }
 }
 
@@ -277,51 +275,14 @@ struct Parking {
     sweep_ms: std::num::NonZeroU64,
 }
 
-/// Each pass takes a bounded slice of the index and skips busy writers.
-fn sweep(registry: &Mutex<Registry>, idle_after: Duration) -> HostResult<usize> {
-    use std::ops::Bound::{Excluded, Unbounded};
-    let mut start = Unbounded;
-    let mut parked = 0;
-    let mut failure = None;
-    loop {
-        let batch: Vec<_> = registry
-            .lock()
-            .expect("directory registry")
-            .open
-            .range((start, Unbounded))
-            .take(64)
-            .map(|(&id, slot)| (id, slot.clone()))
-            .collect();
-        let Some(&(last, _)) = batch.last() else {
-            break;
-        };
-        start = Excluded(last);
-        for (id, slot) in batch {
-            if let Ok(mut space) = slot.try_lock() {
-                match space.park_idle(idle_after) {
-                    Ok(false) => continue,
-                    Ok(true) => parked += 1,
-                    Err(error) => failure = Some(error),
-                }
-                registry
-                    .lock()
-                    .expect("directory registry")
-                    .open
-                    .remove(&id);
-            }
-        }
-    }
-    failure.map_or(Ok(parked), Err)
-}
-
 struct Sweeper {
-    stop: mpsc::Sender<()>,
+    signal: mpsc::SyncSender<()>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Sweeper {
-    fn start(root: &Path, registry: Arc<Mutex<Registry>>) -> HostResult<Self> {
-        let settings: Parking = match fs::read(root.join("parking.json")) {
+    fn start(shared: Arc<Shared>) -> HostResult<Self> {
+        let settings: Parking = match fs::read(shared.root.join("parking.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Parking {
                 idle_ms: 30_000,
@@ -331,18 +292,36 @@ impl Sweeper {
         };
         let idle = Duration::from_millis(settings.idle_ms);
         let interval = Duration::from_millis(settings.sweep_ms.get());
-        let (stop, receiver) = mpsc::channel();
+        let (signal, receiver) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("directory-parking".into())
             .spawn(move || {
-                while let Err(mpsc::RecvTimeoutError::Timeout) = receiver.recv_timeout(interval) {
-                    if let Err(error) = sweep(&registry, idle) {
-                        eprintln!("Directory parking failed: {error}");
+                let mut swept = Instant::now();
+                while !shared.stop.is_cancelled() {
+                    if swept.elapsed() >= interval {
+                        if let Err(error) = shared.sweep(idle) {
+                            eprintln!("Directory parking failed: {error}");
+                        }
+                        swept = Instant::now();
                     }
+                    let mut delay = interval.saturating_sub(swept.elapsed());
+                    match shared.catalog.earliest() {
+                        Ok(Some(at)) => match at.duration_since(SystemTime::now()) {
+                            Ok(wait) => delay = delay.min(wait),
+                            Err(_) => match shared.wake_due(SystemTime::now()) {
+                                Ok(n) if n > 0 => continue,
+                                Ok(_) => (),
+                                Err(error) => eprintln!("Directory timer failed: {error}"),
+                            },
+                        },
+                        Ok(None) => (),
+                        Err(error) => eprintln!("Directory schedule failed: {error}"),
+                    }
+                    let _ = receiver.recv_timeout(delay);
                 }
             })?;
         Ok(Self {
-            stop,
+            signal,
             thread: Some(thread),
         })
     }
@@ -350,7 +329,7 @@ impl Sweeper {
 
 impl Drop for Sweeper {
     fn drop(&mut self) {
-        let _ = self.stop.send(());
+        let _ = self.signal.try_send(());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -362,6 +341,7 @@ impl Drop for Sweeper {
 /// positive `sweep_ms` (defaults of 30 seconds and one second).
 pub struct Directory {
     pub(crate) shared: Arc<Shared>,
+    sweeper: Sweeper,
 }
 
 impl Drop for Directory {
@@ -374,7 +354,6 @@ pub(crate) struct Shared {
     pub(super) homes: crate::exec_core::roots::Homes,
     pub(super) watchers: Mutex<super::routing::Watchers>,
     pub(super) authority: std::sync::RwLock<()>,
-    pub(crate) revoked: Vec<commonfabric_core_identity::Revocation>,
     pub(super) effects: Arc<Effects>,
     pub(super) stop: tokio_util::sync::CancellationToken,
     pub(super) deliveries: Arc<tokio::sync::Semaphore>,
@@ -383,8 +362,7 @@ pub(crate) struct Shared {
     pub(super) previews: Mutex<space_instance::SenderQueueQuota>,
     pub(super) ingress: Mutex<BTreeMap<SpaceId, super::routing::Ingress>>,
     registry: Arc<Mutex<Registry>>,
-    // Join the timer and close all stores before releasing the file lock.
-    _sweeper: Sweeper,
+    catalog: Arc<Catalog>,
     _lock: File,
 }
 
@@ -463,6 +441,7 @@ impl Directory {
             .write(true)
             .open(root.join("writer.lock"))?;
         lock.try_lock()?;
+        let import = root.join("records").try_exists()?;
         if root.join("data").try_exists()? && !root.join("records").try_exists()? {
             return Err("Missing directory records".into());
         }
@@ -473,95 +452,78 @@ impl Directory {
                 return Err("Invalid directory layout".into());
             }
         }
-        File::open(&root)?.sync_all()?;
-        let mut registry = Registry::default();
-        let mut records =
-            fs::read_dir(root.join("records"))?.collect::<std::io::Result<Vec<_>>>()?;
-        records.sort_unstable_by_key(|entry| entry.file_name());
-        let mut slots = Vec::with_capacity(records.len());
-        for entry in records {
-            let name = entry.file_name();
-            let name = name.to_str().ok_or("Invalid directory record")?;
-            if name.starts_with(".tmp") {
-                continue;
-            }
-            let id = decode_hex(name).ok_or("Invalid directory key")?;
-            if !entry.file_type()?.is_file() {
-                return Err("Invalid directory entry".into());
-            }
-            let record = serde_json::from_slice(&fs::read(entry.path())?)?;
-            slots.push((id, SpaceSlot::new(record)));
-        }
-
-        let mut ingress = BTreeMap::new();
-        let homes = crate::exec_core::roots::Homes::default();
-        let resume = reconcile(&root, &policy, &effects, &mut slots, &homes)?;
-        let mut revoked = Vec::new();
-        for (id, mut slot) in slots {
-            if let Registration::Active {
-                owner, instance, ..
-            } = slot.record
-            {
-                ingress.insert(
-                    id,
-                    slot.queue
-                        .take()
-                        .unwrap_or_else(|| super::routing::Ingress::new(instance, &policy)),
-                );
-                *registry.counts.entry(owner).or_default() += 1;
-            }
-            let journal = root.join("restore").join(hex(&id));
-            if journal.try_exists()? {
-                for bytes in read_restore(&journal)?.revocations {
-                    let proof = commonfabric_core_identity::Revocation::decode(&bytes)?;
-                    if proof.issuer.digest() != id {
-                        return Err("Invalid revocation issuer".into());
-                    }
-                    revoked.push(proof);
-                }
-            }
-            registry.slots.insert(id, Arc::new(SpaceMutex::new(slot)));
-        }
-        for entry in fs::read_dir(root.join("data"))? {
-            let entry = entry?;
-            if let Some(id) = entry.file_name().to_str().and_then(decode_hex)
-                && !registry.slots.get(&id).is_some_and(|slot| {
-                    matches!(slot.try_lock().unwrap().record, Registration::Active { .. })
-                })
-                && entry.file_type()?.is_dir()
-            {
-                remove_data(&root, id)?;
-            }
-        }
-        let registry = Arc::new(Mutex::new(registry));
-        let sweeper = Sweeper::start(&root, registry.clone())?;
+        let catalog = Catalog::open(&root, import)?;
+        let resume = reconcile(&root, &policy, &effects, &catalog)?;
         let shared = Arc::new(Shared {
-            homes,
+            homes: Default::default(),
             watchers: Default::default(),
             authority: Default::default(),
-            revoked,
             effects,
             stop: Default::default(),
             deliveries: Arc::new(tokio::sync::Semaphore::new(8)),
             previews: Mutex::new(super::routing::preview_quota(&policy)),
             root,
             policy,
-            registry,
-            ingress: Mutex::new(ingress),
-            _sweeper: sweeper,
+            registry: Default::default(),
+            ingress: Default::default(),
+            catalog: Arc::new(catalog),
             _lock: lock,
         });
         for id in resume {
-            let slot = shared.registry.lock().expect("directory registry").slots[&id].clone();
-            let turn = Turn::new(id, slot.try_lock_owned().unwrap(), shared.registry.clone());
+            let turn = shared.lease(id).try_turn().unwrap();
             shared.deliver(turn);
         }
-        Ok(Self { shared })
+        let sweeper = Sweeper::start(shared.clone())?;
+        Ok(Self { shared, sweeper })
+    }
+
+    pub(crate) fn install_revocations(&self, policy: &mut crate::lifecycle::chain::Policy) {
+        policy.revocations = self.shared.catalog.provider(policy.revocations.clone());
     }
 
     /// Parks unsubscribed spaces that have been idle for at least `idle_after`.
     pub fn park_idle(&self, idle_after: Duration) -> HostResult<usize> {
-        sweep(&self.shared.registry, idle_after)
+        self.shared.sweep(idle_after)
+    }
+
+    /// Counts live, queued and fenced slots, including temporary metadata.
+    pub fn resident_slots(&self) -> usize {
+        self.shared
+            .registry
+            .lock()
+            .expect("directory registry")
+            .slots
+            .len()
+    }
+
+    /// Arms or cancels a durable one-shot wake for a published space.
+    pub fn reschedule(&self, id: SpaceId, next: Option<SystemTime>) -> HostResult<()> {
+        let turn = self.shared.published(id)?;
+        self.shared.catalog.schedule(id, next)?;
+        drop(turn);
+        let _ = self.sweeper.signal.try_send(());
+        Ok(())
+    }
+
+    /// Wakes eligible writers at the supplied clock position.
+    pub fn wake_due(&self, now: SystemTime) -> HostResult<usize> {
+        self.shared.wake_due(now)
+    }
+
+    /// Atomically replaces one space's FOLLOW-54 index entries.
+    pub fn replace_follows(&self, id: SpaceId, follows: &[Follow]) -> HostResult<()> {
+        let _turn = self.shared.published(id)?;
+        self.shared.catalog.replace_follows(id, follows)
+    }
+
+    /// Reads a space's indexed follows without opening its database.
+    pub fn follows(&self, id: SpaceId) -> HostResult<Vec<Follow>> {
+        self.shared.catalog.follows(id)
+    }
+
+    /// Returns just the spaces following this source lineage.
+    pub fn followers(&self, source: SpaceId, lineage: LineageId) -> HostResult<Vec<SpaceId>> {
+        self.shared.catalog.followers(source, lineage)
     }
 
     /// Returns the number of published writers that have not parked.
@@ -570,100 +532,78 @@ impl Directory {
             .registry
             .lock()
             .expect("directory registry")
-            .open
-            .len()
+            .slots
+            .values()
+            .filter(|r| r.open)
+            .count()
     }
 
     /// Verifies and publishes a signed genesis, including idempotent retries.
-    pub fn create(&mut self, actor: PrincipalId, g: &Genesis) -> HostResult<CreateResult> {
-        let id = g.space_id;
-        let lookup = self
-            .shared
-            .registry
-            .lock()
-            .expect("directory registry")
-            .lookup(id, true)
-            .unwrap();
-        let slot = match lookup {
-            Lookup::Reserved(slot) => slot,
-            Lookup::Existing(existing) => match existing.try_lock_owned() {
-                Ok(slot) => slot,
-                Err(_) => {
-                    return Ok(CreateResult::Busy {
-                        retry_after_ms: 1000,
-                    });
-                }
-            },
+    pub fn create(&self, actor: PrincipalId, g: &Genesis) -> HostResult<CreateResult> {
+        let Some(turn) = self.shared.lease(g.space_id).try_turn() else {
+            return Ok(CreateResult::Busy {
+                retry_after_ms: 1000,
+            });
         };
-        self.shared
-            .create(actor, g, Turn::new(id, slot, self.shared.registry.clone()))
+        self.shared.create(actor, g, turn)
     }
 }
 
-// Bound simultaneous SQLite writers and their sidecars. Contiguous sorted
-// ranges and ordered joins select the same first failure on every startup.
-// The caller publishes counts and removes orphans only after all workers exit.
 fn reconcile(
     root: &Path,
     policy: &CreationPolicy,
     effects: &Effects,
-    slots: &mut [(SpaceId, SpaceSlot)],
-    homes: &crate::exec_core::roots::Homes,
+    catalog: &Catalog,
 ) -> HostResult<Vec<SpaceId>> {
-    let range = |chunk: &mut [(SpaceId, SpaceSlot)]| -> HostResult<Vec<SpaceId>> {
-        let mut resume = Vec::new();
-        for (id, slot) in chunk {
-            if !matches!(slot.record, Registration::Active { .. }) {
+    let mut resume = vec![];
+    for active in catalog.recovery()? {
+        let id = active.id;
+        let recovered = SpaceSlot::new(read_registration(root, id)?);
+        match recovered.record {
+            Registration::Active { owner, .. } if owner == active.owner => {
+                if let Some(live) = recovered.open(root, policy, id, effects)? {
+                    if !live.core.store().revocations(PrincipalId(id))?.is_empty() {
+                        checkpoint(root, id, live.core.store())?;
+                    }
+                    let journal = layout::locate(&root.join("restore"), id)?;
+                    catalog.recover_revocations(id, &read_restore(&journal)?.revocations)?;
+                    let pending = live.application.pending;
+                    let dirty = live.park()?;
+                    if pending {
+                        resume.push(id);
+                    } else if !dirty {
+                        catalog.parked(id)?;
+                    }
+                    continue;
+                }
+                publish(root, id, &Registration::Deleted)?.sync_all()?;
+            }
+            Registration::Deleted => (),
+            Registration::Unknown if active.creating => {
+                remove_unpublished(root, id)?;
+                catalog.release(id)?;
                 continue;
             }
-            if let Some(live) = slot.open(root, policy, *id, effects)? {
-                if matches!(slot.record,Registration::Active{owner,..} if owner==*id) {
-                    homes.load(live.core.store(), *id)?;
-                }
-                if !live.core.store().revocations(PrincipalId(*id))?.is_empty() {
-                    checkpoint(root, *id, live.core.store())?;
-                }
-                if live.application.pending {
-                    resume.push(*id);
-                }
-                let mut q = super::routing::Ingress::new(live.instance, policy);
-                q.refresh(&live);
-                slot.queue = Some(q);
-                live.park()?;
-            } else {
-                slot.record = Registration::Deleted;
-                publish(root, *id, &slot.record)?.sync_all()?;
-            }
+            _ => return Err("Missing or inconsistent active registration".into()),
         }
-        Ok(resume)
-    };
-    let workers = thread::available_parallelism().map_or(1, |n| n.get().min(8));
-    if slots.len() < 2 || workers == 1 {
-        return range(slots);
+        remove_data(root, id)?;
+        catalog.release(id)?;
     }
-    let width = slots.len().div_ceil(workers);
-    thread::scope(|scope| {
-        let jobs = slots
-            .chunks_mut(width)
-            .map(|chunk| {
-                thread::Builder::new()
-                    .name("directory-reconcile".into())
-                    .spawn_scoped(scope, move || range(chunk))
-            })
-            .collect::<std::io::Result<Vec<_>>>()?;
-        let mut resume = Vec::new();
-        for job in jobs {
-            resume.extend(
-                job.join()
-                    .map_err(|_| "Directory reconciliation failed")??,
-            );
-        }
-        Ok(resume)
-    })
+    Ok(resume)
+}
+
+pub(super) fn read_registration(root: &Path, id: SpaceId) -> HostResult<Registration> {
+    let path = layout::locate(&root.join("records"), id)?;
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => Ok(serde_json::from_slice(&fs::read(path)?)?),
+        Ok(_) => Err("Invalid directory record".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Registration::Unknown),
+        Err(e) => Err(e.into()),
+    }
 }
 
 pub(super) fn checkpoint(root: &Path, id: SpaceId, store: &Store) -> HostResult<()> {
-    let path = root.join("restore").join(hex(&id));
+    let path = layout::locate(&root.join("restore"), id)?;
     let mut state = if path.try_exists()? {
         read_restore(&path)?
     } else {
@@ -680,15 +620,26 @@ pub(super) fn checkpoint(root: &Path, id: SpaceId, store: &Store) -> HostResult<
 }
 
 fn publish(root: &Path, id: SpaceId, record: &Registration) -> HostResult<File> {
-    persist(
-        &root.join("records").join(hex(&id)),
-        &serde_json::to_vec(record)?,
-    )
+    let path = layout::locate(&root.join("records"), id)?;
+    persist(&path, &serde_json::to_vec(record)?)
 }
 
-fn remove_data(root: &Path, id: SpaceId) -> HostResult<()> {
-    fs::remove_dir_all(root.join("data").join(hex(&id)))?;
-    File::open(root.join("data"))?.sync_all()?;
+pub(super) fn remove_unpublished(root: &Path, id: SpaceId) -> HostResult<()> {
+    remove_data(root, id)?;
+    let path = layout::locate(&root.join("restore"), id)?;
+    if path.try_exists()? {
+        fs::remove_file(&path)?;
+        File::open(path.parent().unwrap())?.sync_all()?;
+    }
+    Ok(())
+}
+
+pub(super) fn remove_data(root: &Path, id: SpaceId) -> HostResult<()> {
+    let path = layout::locate(&root.join("data"), id)?;
+    if path.try_exists()? {
+        fs::remove_dir_all(&path)?;
+        File::open(path.parent().unwrap())?.sync_all()?;
+    }
     Ok(())
 }
 
@@ -707,11 +658,11 @@ impl SpaceSlot {
                 ..
             } => (instance, generation),
             Registration::Deleted => return Ok(None),
-            Registration::Fenced | Registration::Reserved(_) => {
+            Registration::Fenced | Registration::Unknown => {
                 return Err("Space needs recovery".into());
             }
         };
-        let path = root.join("data").join(hex(&id));
+        let path = layout::locate(&root.join("data"), id)?;
         let file = path.join("space.sqlite");
         if !path.symlink_metadata()?.is_dir() || !file.symlink_metadata()?.is_file() {
             return Err("Missing published space".into());
@@ -724,7 +675,7 @@ impl SpaceSlot {
             return Err("Space identity or generation mismatch".into());
         }
 
-        let journal = root.join("restore").join(hex(&id));
+        let journal = layout::locate(&root.join("restore"), id)?;
         let Restore {
             authority: records,
             ingress,
@@ -771,55 +722,167 @@ impl SpaceSlot {
         Ok(Some(live))
     }
 
+    fn discover(&mut self, root: &Path, id: SpaceId) -> HostResult<()> {
+        if matches!(self.record, Registration::Unknown) {
+            self.record = read_registration(root, id)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn wake(&mut self, directory: &Shared, id: SpaceId) -> HostResult<()> {
+        self.discover(&directory.root, id)?;
         if self.live.is_none() {
-            self.live = self
-                .open(&directory.root, &directory.policy, id, &directory.effects)?
-                .map(Box::new);
+            match self.record {
+                Registration::Active { owner, .. } => directory.catalog.mark_open(id, owner)?,
+                Registration::Deleted | Registration::Unknown => return Ok(()),
+                Registration::Fenced => return Err("Space needs recovery".into()),
+            }
+            if let Some(live) =
+                self.open(&directory.root, &directory.policy, id, &directory.effects)?
+            {
+                directory.prepare_live(id, &live, self.home(id))?;
+                self.live = Some(Box::new(live));
+                self.last_activity = Instant::now();
+            } else {
+                directory.delete(id, self)?;
+            }
         }
         Ok(())
     }
 }
 
 impl Shared {
-    pub(crate) async fn turn(&self, id: SpaceId, create: bool) -> Option<Turn> {
-        loop {
-            let lookup = self
-                .registry
-                .lock()
-                .expect("directory registry")
-                .lookup(id, create)?;
-            let slot = match lookup {
-                Lookup::Reserved(slot) => slot,
-                Lookup::Existing(slot) => {
-                    let guard = slot.lock_owned().await;
-                    // An unpublished creator released the ID while we queued.
-                    if matches!(guard.record, Registration::Reserved(_)) {
-                        continue;
-                    }
-                    guard
-                }
-            };
-            return Some(Turn::new(id, slot, self.registry.clone()));
+    fn lease(&self, id: SpaceId) -> Lease {
+        let mut registry = self.registry.lock().expect("directory registry");
+        let slot = registry.slots.entry(id).or_insert_with(|| Resident {
+            slot: Arc::new(SpaceMutex::new(SpaceSlot::new(Registration::Unknown))),
+            callers: 0,
+            open: false,
+            fenced: false,
+        });
+        slot.callers += 1;
+        Lease {
+            id,
+            slot: slot.slot.clone(),
+            registry: self.registry.clone(),
         }
     }
 
-    pub(super) fn data(&self, id: SpaceId) -> PathBuf {
-        self.root.join("data").join(hex(&id))
+    pub(crate) async fn turn(&self, id: SpaceId) -> Turn {
+        let lease = self.lease(id);
+        let guard = lease.slot.clone().lock_owned().await;
+        lease.turn(guard)
+    }
+
+    fn published(&self, id: SpaceId) -> HostResult<Turn> {
+        let mut turn = self.lease(id).try_turn().ok_or("Space busy")?;
+        turn.slot.discover(&self.root, id)?;
+        if !matches!(turn.slot.record, Registration::Active { .. }) {
+            return Err("Missing active registration".into());
+        }
+        Ok(turn)
+    }
+
+    fn wake_due(&self, now: SystemTime) -> HostResult<usize> {
+        let mut count = 0;
+        let mut failure = None;
+        for id in self.catalog.due(now)? {
+            let Some(mut turn) = self.lease(id).try_turn() else {
+                continue;
+            };
+            if !self.catalog.is_due(id, now)? {
+                continue;
+            }
+            if let Err(error) = turn.slot.wake(self, id) {
+                failure.get_or_insert(error);
+                continue;
+            }
+            if turn.slot.live.is_some() {
+                turn.slot.last_activity = Instant::now();
+                count += 1;
+            }
+            self.catalog.schedule(id, None)?;
+        }
+        failure.map_or(Ok(count), Err)
+    }
+
+    fn sweep(&self, idle: Duration) -> HostResult<usize> {
+        let ids: Vec<_> = self
+            .registry
+            .lock()
+            .expect("directory registry")
+            .slots
+            .iter()
+            .filter_map(|(&id, r)| (r.open && r.callers == 0).then_some(id))
+            .collect();
+        let mut parked = 0;
+        let mut failure = None;
+        for id in ids {
+            let Some(mut turn) = self.lease(id).try_turn() else {
+                continue;
+            };
+            match turn.slot.park_idle(idle, &self.catalog, id) {
+                Ok(false) => continue,
+                Ok(true) => parked += 1,
+                Err(error) => {
+                    failure = Some(error);
+                    continue;
+                }
+            }
+        }
+        let registry = self.registry.lock().expect("directory registry");
+        let mut watchers = self.watchers.lock().unwrap();
+        watchers.retain(|_, targets| {
+            targets.retain(|(target, _), peer| {
+                peer.strong_count() > 0 && registry.slots.contains_key(target)
+            });
+            !targets.is_empty()
+        });
+        self.homes
+            .retain(|id| registry.slots.contains_key(id) || watchers.contains_key(id));
+        let second = crate::lifecycle::now() / 1000;
+        self.ingress
+            .lock()
+            .unwrap()
+            .retain(|id, q| registry.slots.contains_key(id) || q.charged == Some(second));
+        failure.map_or(Ok(parked), Err)
+    }
+
+    /// A projection can need a parked home before any socket visits it.
+    /// Never wait for another writer while holding the consumer's turn.
+    pub(super) fn load_home(&self, id: SpaceId) -> HostResult<()> {
+        if self.homes.get(id).is_none() {
+            let Some(mut turn) = self.lease(id).try_turn() else {
+                return Err("Home writer busy".into());
+            };
+            turn.slot.discover(&self.root, id)?;
+            if turn.slot.home(id) {
+                turn.slot.wake(self, id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_live(&self, id: SpaceId, live: &Live, home: bool) -> HostResult<()> {
+        if home {
+            self.homes.load(live.core.store(), id)?;
+        }
+        self.ingress
+            .lock()
+            .unwrap()
+            .entry(id)
+            .or_insert_with(|| super::routing::Ingress::new(live.instance, &self.policy))
+            .refresh(live);
+        Ok(())
     }
 
     pub(super) fn delete(&self, id: SpaceId, slot: &mut SpaceSlot) -> HostResult<()> {
-        let Registration::Active { owner, .. } = slot.record else {
-            return Err("Missing active registration".into());
-        };
         slot.fence();
+        self.ingress.lock().unwrap().remove(&id);
         publish(&self.root, id, &Registration::Deleted)?.sync_all()?;
         slot.record = Registration::Deleted;
-        self.registry
-            .lock()
-            .expect("directory registry")
-            .release(owner);
-        remove_data(&self.root, id)
+        remove_data(&self.root, id)?;
+        self.catalog.release(id)
     }
 
     /// Verifies even a retry before comparing the signed statement. ML-DSA
@@ -840,37 +903,39 @@ impl Shared {
         }
         let digest = content_hash(&bytes);
         let slot = &mut turn.slot;
-        if !matches!(slot.record, Registration::Reserved(None)) {
+        slot.discover(&self.root, id)?;
+        if !matches!(slot.record, Registration::Unknown) {
             return slot.retry(id, digest);
         }
         let Some(&limit) = self.policy.creators.get(&did(&actor.0)) else {
             return Ok(Refused);
         };
+        if layout::locate(&self.root.join("data"), id)?.try_exists()?
+            || layout::locate(&self.root.join("restore"), id)?.try_exists()?
         {
-            let mut registry = self.registry.lock().expect("directory registry");
-            let count = registry.counts.entry(actor.0).or_default();
-            if *count >= limit {
-                return Ok(Refused);
-            }
-            *count += 1;
-            slot.record = Registration::Reserved(Some(actor.0));
+            return Err("Unregistered space data".into());
         }
-        let Some((record, live)) = self.initialize(actor, g, digest)? else {
+        if i64::try_from(g.created_at_ms).is_err() || !self.catalog.reserve(id, actor.0, limit)? {
             return Ok(Refused);
+        }
+        slot.fence();
+        let initialize = || {
+            let (record, live) = self.initialize(actor, g, digest)?;
+            let directory = publish(&self.root, id, &record)?;
+            HostResult::Ok((record, live, directory))
         };
-        let directory = match publish(&self.root, id, &record) {
-            Ok(directory) => directory,
+        let (record, live, directory) = match initialize() {
+            Ok(result) => result,
             Err(error) => {
-                drop(live);
-                remove_data(&self.root, id)?;
+                remove_unpublished(&self.root, id)?;
+                self.catalog.release(id)?;
+                slot.record = Registration::Unknown;
                 return Err(error);
             }
         };
-        slot.fence();
         directory.sync_all()?;
-        let mut q = super::routing::Ingress::new(live.instance, &self.policy);
-        q.refresh(&live);
-        self.ingress.lock().unwrap().insert(id, q);
+        self.catalog.mark_open(id, actor.0)?;
+        self.prepare_live(id, &live, actor.0 == id)?;
         slot.record = record;
         slot.live = Some(Box::new(live));
         slot.last_activity = Instant::now();
@@ -882,15 +947,12 @@ impl Shared {
         actor: PrincipalId,
         g: &Genesis,
         digest: [u8; 32],
-    ) -> HostResult<Option<(Registration, Live)>> {
+    ) -> HostResult<(Registration, Live)> {
         let id = g.space_id;
-        let Ok(created_at_ms) = i64::try_from(g.created_at_ms) else {
-            return Ok(None);
-        };
-        let path = self.data(id);
-        if path.try_exists()? {
-            remove_data(&self.root, id)?;
-        }
+        let created_at_ms = i64::try_from(g.created_at_ms)?;
+        layout::prepare(&self.root.join("records"), id)?;
+        layout::prepare(&self.root.join("restore"), id)?;
+        let path = layout::prepare(&self.root.join("data"), id)?;
         fs::create_dir(&path)?;
         let mut store = Store::open(path.join("space.sqlite"))?;
         let instance = *space_instance(&store)?.as_bytes();
@@ -914,8 +976,8 @@ impl Shared {
             .map_err(|_| "Genesis owner unavailable")?
             .generation;
         File::open(&path)?.sync_all()?;
-        File::open(self.root.join("data"))?.sync_all()?;
-        Ok(Some((
+        File::open(path.parent().unwrap())?.sync_all()?;
+        Ok((
             Registration::Active {
                 owner: actor.0,
                 genesis: digest,
@@ -923,7 +985,7 @@ impl Shared {
                 generation,
             },
             Live::new(core, application, reader, instance, generation),
-        )))
+        ))
     }
 }
 

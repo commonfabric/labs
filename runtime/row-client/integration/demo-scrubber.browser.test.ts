@@ -134,16 +134,16 @@ async function exercise(owner: Page, origin: string) {
       await text(page, comment).waitFor();
     }
 
-    // Session changes can occupy positions between the post and the reload.
-    const beforePost = async () => {
+    // Reloads and branch closure can add history positions after a post.
+    const beforePost = async (body: string) => {
       let branch = await rewind();
-      while (await text(owner, comment).count()) {
+      while (await text(owner, body).count()) {
         expect(Number(await slider(owner).inputValue())).toBeGreaterThan(0);
         branch = await rewind();
       }
       return branch;
     };
-    await beforePost();
+    await beforePost(comment);
     await text(peer, comment).waitFor();
     await rewind();
     await slider(owner).press("End");
@@ -151,7 +151,7 @@ async function exercise(owner: Page, origin: string) {
     await text(owner, comment).waitFor();
     expect(await resume.locator("option").count()).toBe(1);
 
-    const branch = await beforePost();
+    const branch = await beforePost(comment);
     const drafts = ["Try the raised bed.", "Leave space for chives."];
     for (const draft of drafts) {
       await area(owner, "Comment").fill(draft);
@@ -169,7 +169,8 @@ async function exercise(owner: Page, origin: string) {
     for (const page of pages) {
       for (const body of [comment, ...drafts]) await text(page, body).waitFor();
     }
-    await rewind();
+    await beforePost(drafts[1]);
+    await text(owner, drafts[0]).waitFor();
     const recover = "Recover space to this point";
     for (const approve of [false, true]) {
       const dialog = owner.waitForEvent("dialog");

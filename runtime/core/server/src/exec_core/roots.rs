@@ -16,6 +16,14 @@ impl Homes {
         self.0.read().expect("home snapshots").get(&id).cloned()
     }
 
+    /// Retains only roots with a resident writer or an active consumer.
+    pub(crate) fn retain(&self, keep: impl Fn(&[u8; 32]) -> bool) {
+        self.0
+            .write()
+            .expect("home snapshots")
+            .retain(|id, _| keep(id));
+    }
+
     pub fn remove(&self, id: [u8; 32]) {
         self.0.write().expect("home snapshots").remove(&id);
     }

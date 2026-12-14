@@ -2,6 +2,7 @@
 use super::*;
 use commonfabric_core_abi::session::{Closing, Further, Routing};
 use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor, Revocation};
+use commonfabric_core_server::directory::sharded_path;
 use commonfabric_core_server::lifecycle::renew_bytes;
 use serde_json::json;
 
@@ -477,12 +478,8 @@ export const Consumer=pattern((s:PatternState<State>)=>({publicValue:"public",al
 fn private_note(path: &Path, text: &str) {
     use commonfabric_core_kernel::{Atom, Label};
     use commonfabric_core_store::{binding::Store, labels::LabelStore, schema::Value as Stored};
-    let mut store = Store::open(
-        path.join("spaces/data")
-            .join(hex::encode(id(1)))
-            .join("space.sqlite"),
-    )
-    .unwrap();
+    let mut store =
+        Store::open(sharded_path(&path.join("spaces/data"), id(1)).join("space.sqlite")).unwrap();
     let (relation, mut row) = store
         .reader()
         .unwrap()

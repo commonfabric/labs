@@ -714,10 +714,8 @@ pub async fn serve(
     if !static_dir.is_dir() {
         return Err("Expected a public directory".into());
     }
-    if let Some(policy) = &auth.deployment.config.delegations {
-        for proof in &directory.shared.revoked {
-            policy.revocations.record(&proof.issuer, &proof.target)?;
-        }
+    if let Some(policy) = &mut auth.deployment.config.delegations {
+        directory.install_revocations(policy);
     }
     let builds = Builds::load(&static_dir, &mut auth)?;
     let compile_frame = compile.max_frame_bytes;
@@ -1114,9 +1112,7 @@ async fn bootstrap(
         return StatusCode::NOT_FOUND.into_response();
     };
     let directory = state.directory.shared.clone();
-    let Some(turn) = directory.turn(id, false).await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    let turn = directory.turn(id).await;
     match state.lookup(move || directory.bootstrap(turn, &peer)).await {
         Ok(Some(body)) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),

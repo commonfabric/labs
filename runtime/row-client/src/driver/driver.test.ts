@@ -6,6 +6,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { withServer } from "../../integration/browser.ts";
 import { createSpace, instantiate } from "../../integration/directory.ts";
 import { buildFixture } from "../../scripts/native-fixture.ts";
+import { spaceDatabase } from "../../scripts/space-path.ts";
 import { SigningKey } from "../identity/mod.ts";
 import {
   decodeClientMessage,
@@ -72,7 +73,7 @@ async function runServer(
   });
   const written = await new Deno.Command(fixture, {
     cwd: dir,
-    args: [join(dir, "spaces", "data", space, "space.sqlite")],
+    args: [spaceDatabase(dir, space)],
   }).output();
   expect(written.success).toBe(true);
   await serve(async (url) => {
@@ -281,7 +282,9 @@ describe("RowDriver", () => {
           `import {pattern, type PatternState, UI} from "@commonfabric/pattern-language";
 export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s.title}</div>}));`;
         const modules = new Map([[entry, new TextEncoder().encode(text)]]);
-        const saved = await retry.save({ entry, modules }, "init");
+        const saved = await retry.save({ entry, modules }, "init", undefined, {
+          condition: { kind: "first" },
+        });
         if (saved.result.kind !== "accepted") {
           throw new Error(saved.result.kind);
         }

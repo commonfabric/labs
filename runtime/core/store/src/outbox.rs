@@ -14,6 +14,29 @@ use crate::{
     schema::install_outbox,
 };
 
+/// Reports unfinished deliveries or responses without installing a dispatcher.
+pub fn has_pending(store: &Store) -> Result<bool> {
+    let db = store.db();
+    if db
+        .query(
+            "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='outbox_ready'",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty()
+    {
+        return Ok(false);
+    }
+    Ok(!db
+        .query(
+            "SELECT 1 FROM outbox WHERE binding IS NOT NULL AND state IN (0,1,2)
+        UNION ALL SELECT 1 FROM events WHERE outcome IS NULL AND retry_key IS NULL LIMIT 1",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty())
+}
+
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS outbox (
     idempotency_key BLOB PRIMARY KEY, batch INTEGER NOT NULL, sink BLOB NOT NULL,

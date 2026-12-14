@@ -5,6 +5,7 @@ import { fromFileUrl, join } from "@std/path";
 import { createSpace, instantiate } from "../integration/directory.ts";
 
 import { buildFixture } from "../scripts/native-fixture.ts";
+import { spaceDatabase, spacePath } from "../scripts/space-path.ts";
 import { RowDriver } from "../src/driver/mod.ts";
 import { SigningKey } from "../src/identity/mod.ts";
 import type { Deployment } from "./matrix.ts";
@@ -103,7 +104,7 @@ export async function withDeployment<T>(
         other.did,
       );
       const privateSpace = await createSpace(process.origin, identity, key);
-      const database = join(dir, "spaces", "data", space, "space.sqlite");
+      const database = spaceDatabase(dir, space);
       await process.stop();
       process = undefined;
       const installed = await new Deno.Command(fixture, {
@@ -140,7 +141,7 @@ export async function withDeployment<T>(
           process = undefined;
           await current.stop();
           if (raiseGeneration) {
-            const path = join(dir, "spaces", "records", space);
+            const path = spacePath(dir, "records", space);
             const record = JSON.parse(await Deno.readTextFile(path));
             record.Active.generation = 1;
             await Deno.writeTextFile(path, JSON.stringify(record));

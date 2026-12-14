@@ -318,7 +318,11 @@ fn compact(schedule: &mut ParkSchedule) {
 }
 
 pub(crate) mod application;
+mod catalog;
 mod create;
+mod layout;
+pub use catalog::Follow;
+pub use layout::sharded_path;
 mod engine;
 mod gesture;
 mod receipts;

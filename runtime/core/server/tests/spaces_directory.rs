@@ -2,6 +2,8 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+#[path = "support/dormant.rs"]
+mod dormant;
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
@@ -23,6 +25,7 @@ use commonfabric_core_exec::space_instance::{
 };
 use commonfabric_core_identity::{Delegation, DelegationId, Kind, MlDsa65Did, Scope, Target};
 use commonfabric_core_ir::bundle::content_hash;
+use commonfabric_core_server::directory::sharded_path;
 use commonfabric_core_server::{
     HostResult,
     auth::{Auth, PROTOCOL, did},
@@ -126,8 +129,20 @@ fn t_space_1_crash_before_publication_removes_the_whole_unpublished_store() {
     let dir = Directory::open(root, policy()).unwrap();
     assert!(Directory::open(root, policy()).is_err());
     drop(dir);
-    let orphan = root.join("data").join(hex(&id(10)));
-    fs::create_dir(&orphan).unwrap();
+    let orphan = sharded_path(&root.join("data"), id(10));
+    fs::create_dir_all(&orphan).unwrap();
+    // The quota reservation and recovery mark precede file creation.
+    let catalog = rusqlite::Connection::open(root.join("catalog.sqlite")).unwrap();
+    catalog
+        .execute("INSERT INTO creators VALUES(?,1)", [id(1)])
+        .unwrap();
+    catalog
+        .execute("INSERT INTO active VALUES(?,?,1)", [id(10), id(1)])
+        .unwrap();
+    drop(catalog);
+    let journal = sharded_path(&root.join("restore"), id(10));
+    fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    fs::write(&journal, b"partial").unwrap();
     let store = Store::open(orphan.join("space.sqlite")).unwrap();
     let founder = PrincipalId(id(1));
     drop(
@@ -145,8 +160,9 @@ fn t_space_1_crash_before_publication_removes_the_whole_unpublished_store() {
     );
     assert!(orphan.join("space.sqlite").exists());
     assert!(!orphan.join("space.sqlite.space").exists());
-    let mut dir = Directory::open(root, policy()).unwrap();
+    let dir = Directory::open(root, policy()).unwrap();
     assert!(!orphan.exists());
+    assert!(!journal.exists());
     assert!(matches!(
         dir.create(founder, &genesis(10, 1, 1).genesis).unwrap(),
         CreateResult::Created { .. }
@@ -404,12 +420,7 @@ async fn t_space_9_tombstone_survives_restart_and_directory_move() {
     assert_eq!(absent, missing(&mut owner, server.addr, target).await);
     assert_eq!(absent, missing(&mut member, server.addr, target).await);
     server.stop().await;
-    assert_eq!(
-        fs::read_dir(dir.path().join("directory/data"))
-            .unwrap()
-            .count(),
-        0
-    );
+    assert!(!sharded_path(&dir.path().join("directory/data"), target.0).exists());
     let moved = tempfile::tempdir().unwrap();
     for (path, server_id) in [(dir.path(), 99), (moved.path(), 98)] {
         if server_id == 98 {
@@ -727,10 +738,7 @@ async fn t_space_12_every_reviewed_verb_rejects_mismatched_evidence_across_resta
     server.stop().await;
     {
         let store = Store::open(
-            dir.path()
-                .join("directory/data")
-                .join(hex(&target.0))
-                .join("space.sqlite"),
+            sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite"),
         )
         .unwrap();
         let mut space = core::SpaceInstance::open(store, true).unwrap();
@@ -953,7 +961,7 @@ async fn t_space_9_startup_finishes_an_interrupted_delete() {
     server.stop().await;
 
     // Stop at the core's durable settlement, before the directory publish.
-    let data = dir.path().join("directory/data").join(hex(&target.0));
+    let data = sharded_path(&dir.path().join("directory/data"), target.0);
     {
         let store = Store::open(data.join("space.sqlite")).unwrap();
         let mut space = core::SpaceInstance::open(store, true).unwrap();
@@ -975,9 +983,12 @@ async fn t_space_9_startup_finishes_an_interrupted_delete() {
             .unwrap();
         assert!(space.deleted());
     }
+    let root = dir.path().join("directory");
+    let untouched = dormant::neighbors(&root);
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
     assert!(!data.exists());
+    untouched();
     missing(&mut owner, server.addr, target).await;
     let reply = exchange(&mut owner, genesis(10, 1, 7).encode().unwrap()).await;
     assert_eq!(
@@ -995,10 +1006,7 @@ async fn t_space_12_restart_recovers_a_reviewed_grant_before_receipt_publication
     let m = signed(&mut owner, target, 1, grant(), 1).await;
     let site = m.outcome_target().unwrap();
     let digest = content_hash(&[id(1), site, [1; 32]].concat());
-    let record = dir
-        .path()
-        .join("directory/data")
-        .join(hex(&target.0))
+    let record = sharded_path(&dir.path().join("directory/data"), target.0)
         .join(format!("receipt-{}", hex(&digest)));
 
     let first = invoke(&mut owner, m.clone()).await;

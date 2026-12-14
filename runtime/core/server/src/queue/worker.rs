@@ -1091,16 +1091,7 @@ pub(crate) fn journal(
 ) -> HostResult<(u64, impl FnMut(u64) -> binding::Result<()> + Send + use<>)> {
     // Directory spaces reserve their ingress bound in SQLite. A restored
     // directory reconciles that bound with its SERVER-48 restore record.
-    let directory = store
-        .path()
-        .file_name()
-        .is_some_and(|f| f == "space.sqlite")
-        && store
-            .path()
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::file_name)
-            .is_some_and(|f| f == "data");
+    let directory = crate::directory::restore::location(store.path())?.is_some();
     let database = store.path().to_owned();
     let journal = sidecar(store.path(), ".ingress");
     let bound = match fs::read(&journal) {

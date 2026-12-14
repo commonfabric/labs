@@ -34,17 +34,12 @@ pub(super) fn read_restore(path: &Path) -> HostResult<Restore> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-fn location(database: &Path) -> Option<PathBuf> {
-    let space = database.parent()?;
-    let data = space.parent()?;
-    if database.file_name()? != "space.sqlite" || data.file_name()? != "data" {
-        return None;
-    }
-    Some(data.parent()?.join("restore").join(space.file_name()?))
-}
+pub(crate) use super::layout::journal as location;
 
 pub(crate) fn record_bound(database: &Path, bound: u64) -> binding::Result<()> {
-    let path = location(database).ok_or(Error::Format("Missing restore directory"))?;
+    let path = location(database)
+        .map_err(|_| Error::Format("Invalid restore path"))?
+        .ok_or(Error::Format("Missing restore directory"))?;
     let mut state = read_restore(&path).map_err(|_| Error::Format("Missing restore journal"))?;
     if bound > state.ingress {
         state.ingress = bound;
@@ -55,18 +50,18 @@ pub(crate) fn record_bound(database: &Path, bound: u64) -> binding::Result<()> {
     Ok(())
 }
 
-fn journal(outbox: &Outbox) -> PathBuf {
+fn journal(outbox: &Outbox) -> HostResult<PathBuf> {
     let database = outbox.store().path();
-    location(database).unwrap_or_else(|| {
+    Ok(location(database)?.unwrap_or_else(|| {
         // Standalone dispatcher tests have no directory or space registration.
         let mut name = database.as_os_str().to_owned();
         name.push(".outbox");
         name.into()
-    })
+    }))
 }
 
 pub(crate) fn first_dispatch(store: &binding::Store) -> HostResult<bool> {
-    if location(store.path()).is_some() {
+    if location(store.path())?.is_some() {
         return Ok(false);
     }
     let mut cursor = store.path().as_os_str().to_owned();
@@ -76,7 +71,7 @@ pub(crate) fn first_dispatch(store: &binding::Store) -> HostResult<bool> {
 
 /// Repair either half of an interrupted mirror before sending or settling.
 pub(crate) fn reconcile(outbox: &mut Outbox, initial: bool) -> HostResult<()> {
-    let path = journal(outbox);
+    let path = journal(outbox)?;
     let ready = outbox.ready()?;
     if !path.try_exists()? {
         // A standalone writer may have queued requests before its first
@@ -84,7 +79,7 @@ pub(crate) fn reconcile(outbox: &mut Outbox, initial: bool) -> HostResult<()> {
         let mut cursor = outbox.store().path().as_os_str().to_owned();
         cursor.push(".ingress");
         let cursor = PathBuf::from(cursor);
-        if location(outbox.store().path()).is_some() || (!ready.is_empty() && !initial) {
+        if location(outbox.store().path())?.is_some() || (!ready.is_empty() && !initial) {
             return Err("Missing outbox restore journal".into());
         }
         if !cursor.try_exists()? {
@@ -117,7 +112,7 @@ pub(crate) fn reconcile(outbox: &mut Outbox, initial: bool) -> HostResult<()> {
 }
 
 pub(crate) fn mirror(outbox: &Outbox, id: RequestId, number: u32) -> HostResult<()> {
-    let path = journal(outbox);
+    let path = journal(outbox)?;
     let mut state = read_restore(&path)?;
     let current = outbox
         .attempt(id, number)?
