@@ -17,12 +17,12 @@ import {
   spaceVerbs,
 } from "@commonfabric/row-client/protocol";
 
-import type { CliRowSession } from "../../cli/lib/row/client.ts";
 import {
   authenticateSocket,
   sessionSocket,
 } from "../../row-client/src/host/transport.ts";
 import { parseDid, SigningKey } from "../../row-client/src/identity/mod.ts";
+import type { Session } from "./session.ts";
 
 const random = () => crypto.getRandomValues(new Uint8Array(32)).toHex();
 
@@ -51,7 +51,7 @@ export interface Member {
 const roles = { READ: 1, WRITE: 2, OWNER: 3 };
 
 /** Opens a dedicated stream for creation and nonce replies. */
-export async function directory(session: CliRowSession, key: SigningKey) {
+export async function directory(session: Session, key: SigningKey) {
   const identity = session.server;
   const socket = await sessionSocket(session.origin, identity);
   const closed = Promise.withResolvers<void>();

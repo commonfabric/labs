@@ -15,14 +15,10 @@ import {
 } from "@commonfabric/row-client/protocol";
 
 import {
-  type CliRowSession,
-  openCliRowSession,
-} from "../../cli/lib/row/client.ts";
-import {
   parseDid,
   type SigningKey,
 } from "../../row-client/src/identity/mod.ts";
-
+import { openSession, type Session } from "./session.ts";
 import type { SourceRow } from "./source.ts";
 
 /** The client uses the same executable bytes as the installed ordinary client. */
@@ -73,7 +69,7 @@ export async function connect(server: Server, key: SigningKey) {
       !(origin.protocol === "http:" &&
         ["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname)))
   ) throw new Error("Expected a pinned HTTPS origin or loopback");
-  const session = await openCliRowSession(server.url, key, server.server);
+  const session = await openSession(server.url, key, server.server);
   if (session.principal !== key.did) {
     await session.close();
     throw new Error("Unexpected session principal");
@@ -127,7 +123,7 @@ export function eventFor(
  * time. Persistent backpressure remains visible in the refusal totals.
  */
 export async function submit(
-  session: Pick<CliRowSession, "invoke">,
+  session: Pick<Session, "invoke">,
   event: EventMessage,
   onBusy?: (ms: number) => void,
 ) {
@@ -155,7 +151,7 @@ function wireType(type: StructuralType): StructuralType {
 
 /** Reads and decodes a bounded window of the pinned projection. */
 export async function readWindow(
-  session: CliRowSession,
+  session: Session,
   space: string,
   target: Destination,
   count: number,
@@ -163,11 +159,7 @@ export async function readWindow(
 ) {
   const { instance, planHash, view } = target;
   if (view === undefined) throw new Error("Missing verification view");
-  const first = await session.subscribe(space, instance, view, {
-    parameters: new Uint8Array(),
-    once: true,
-    window: { cursor, count },
-  });
+  const first = await session.read(space, instance, view, { cursor, count });
   const description = await session.describe(space, instance);
   const wire: Described = {
     ...description,
@@ -185,7 +177,7 @@ export async function readWindow(
 
 /** Decodes a mapped record in permanent column order. */
 export async function readView(
-  session: CliRowSession,
+  session: Session,
   space: string,
   target: Destination,
 ) {

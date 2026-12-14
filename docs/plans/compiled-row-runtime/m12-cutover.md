@@ -100,8 +100,14 @@ something others depend on. Each is confirmed by the owner before it runs.
   switch. The patterns that were not rewritten, the originals of those
   that were, M11.4's transition tool, and the transition checker in
   `base/pattern-compiler/` (PLAN-86) are removed here, which leaves the
-  plain-evaluation harness as that package's content, and the rewrites
-  move into `patterns/`. `deno task check-dependency-direction`,
+  plain-evaluation harness as that package's content.
+- **Names at cutover.** In one change install `cf-row` as `cf`, rename
+  `bin/cf-row` to `bin/cf`, and move the rewrites
+  from `patterns-row/` to `patterns/`. Rename the `CF_ROW_*` settings, the
+  `~/.cf-row/` state directory and the shell's `/row/` routes together.
+  Update the callers, generated links, deployment configuration and live
+  documentation in that change so they all select the same runtime.
+- **Checks.** `deno task check-dependency-direction`,
   `deno task check-package-cycles`, and `deno task check-unused-deps` hold
   after each.
 

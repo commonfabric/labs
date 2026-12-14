@@ -6,6 +6,7 @@ import type { ACL } from "@commonfabric/memory/acl";
 import type { ResultValue } from "@commonfabric/row-client/protocol";
 import { decodedLinkOf, getAtPath } from "@commonfabric/state-inspector";
 
+import { RowUnavailable } from "../../row-client/src/driver/mod.ts";
 import type { SigningKey } from "../../row-client/src/identity/mod.ts";
 import type { Member } from "./directory.ts";
 import type { TransitionIdentity } from "./identity.ts";
@@ -113,12 +114,9 @@ export async function compareViews(
       try {
         rows = await readView(session, space, target);
       } catch (error) {
-        const message = describeFailure(error);
-        if (
-          allowed ||
-          !(error instanceof Error &&
-            error.message === "Row subscription refused")
-        ) failure = message;
+        if (allowed || !(error instanceof RowUnavailable)) {
+          failure = describeFailure(error);
+        }
       }
       for (const item of group) {
         const { file, id } = item;

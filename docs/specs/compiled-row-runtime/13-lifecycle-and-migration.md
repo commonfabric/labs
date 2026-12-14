@@ -441,8 +441,19 @@ and a case that shows it:
   and report each rejected construct; run the census; save a pattern's
   bundle to a space; fetch the bundle of a plan a space holds; rehearse the
   transition on copies and print its report; rehearse a plan upgrade and
-  report its changes; run a pattern's tests (LIFE-78 to LIFE-82). Each is
-  described in a live document.
+  report its changes; run a pattern's tests (LIFE-78 to LIFE-82). A live
+  document describes each command, including the following launch commands.
+
+  - `cf-row init` provisions the deployment seed, configuration and creation
+    policy once, before the server starts.
+  - `cf-row serve` starts that deployment. It refuses to start without its
+    signing key and creates no home (CONN-23, SERVER-56).
+  - `cf-row dev` starts a loopback deployment, sets up the developer's key
+    and home if needed, and prints the address and key path. The checkout
+    wrapper `bin/cf-row dev` builds stale inputs before launch (D43).
+  - `cf-row home setup ENTRY` acts as the person on a session. It compiles
+    the entry to identify the lineage, creates the home with that lineage
+    in its genesis, saves the bundle and instantiates the root.
 
 ### Pattern tests
 
@@ -673,8 +684,10 @@ an outcome, a retry key, and a place in the batch log
   that the operator's backup produced
   ([SERVER-46](11-server-host.md#configuration-deployment-and-backup)).
   The server serves no route that returns a space's file or its tables.
-- **LIFE-75.** Beside the commands of LIFE-53, the command line has one
-  command for each message and each verb of the space instance that a person
+- **LIFE-75.** Of the launch commands in LIFE-53, `init`, `serve` and `dev`
+  manage the host. `home setup` composes ordinary client operations with
+  the person's authority. The command line also has one command for
+  each message and each verb of the space instance that a person
   or an agent uses: resolve, describe, read, follow, call, find an outcome,
   create a space, list and change members, issue, withdraw, and redeem an
   invitation, issue, list, and revoke a delegation, bind and release a name,

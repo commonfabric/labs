@@ -7,6 +7,13 @@ on:
     paths:
       - "runtime/core/**"
       - "runtime/row-client/**"
+      - "runtime/shell/**"
+      - "runtime/lib-shell/**"
+      - "runtime/ui/**"
+      - "runtime/cf-harness/**"
+      - "patterns-row/system/home/**"
+      - "deno.jsonc"
+      - "deno.lock"
       - "base/pattern-language/**"
       - "base/pattern-compiler/**"
       - "docs/specs/compiled-row-runtime/**"
@@ -55,6 +62,10 @@ jobs:
             base/pattern-language base/pattern-compiler docs/specs/compiled-row-runtime \
             docs/plans/compiled-row-runtime .github/workflows/compiled-row-core.yml; then
             echo "unchanged=true" >> "$GITHUB_OUTPUT"
+            if git diff --quiet HEAD^1 HEAD -- runtime/shell runtime/lib-shell runtime/ui \
+              runtime/cf-harness patterns-row/system/home deno.jsonc deno.lock; then
+              echo "skip_browser=true" >> "$GITHUB_OUTPUT"
+            fi
           fi
 
       - name: Install the workspace toolchain
@@ -96,6 +107,57 @@ jobs:
         run: |
           cargo test --locked --package commonfabric-core-abi --no-default-features --target wasm32-unknown-unknown --lib
           cargo test --locked --workspace --target wasm32-unknown-unknown --lib
+
+  browser-and-harness:
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - *core-changes
+
+      - name: 🔧 Set up Deno
+        if: &browser steps.changes.outputs.skip_browser != 'true'
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: "false"
+
+      - name: 🔧 Install the workspace toolchain and browser build tools
+        if: *browser
+        working-directory: runtime/core
+        run: |
+          rustup show
+          npm install --ignore-scripts --no-save --prefix "$RUNNER_TEMP/row-binaryen" binaryen@132.0.0
+          echo "$RUNNER_TEMP/row-binaryen/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: 🔧 Verify Playwright and its stable Chrome channel
+        if: *browser
+        working-directory: runtime/row-client
+        run: |
+          deno run -A --frozen playwright-core --version
+          if ! test -x /opt/google/chrome/chrome; then
+            deno run -A --frozen playwright-core install --with-deps chrome
+          fi
+          test -x /opt/google/chrome/chrome
+
+      - name: 🏗️ Build the signed server, CLI and compiler
+        if: *browser
+        working-directory: runtime/core
+        run: cargo build --locked --bin commonfabric-row-server --bin cf-row --bin commonfabric-compiler
+
+      - name: 🏗️ Build the browser assets
+        if: *browser
+        run: deno task row-assets
+
+      - name: 🧪 Run the shell against the native server and packaged assets
+        if: *browser
+        run: |
+          deno test -A --frozen --shuffle=$(deno task -q test-seed) \
+            runtime/shell/test/row-shell-browser.test.ts \
+            runtime/shell/test/row-assets.test.ts \
+            runtime/shell/test/row-entry.test.ts
+
+      - name: 🧪 Run the harness row adapter
+        if: *browser
+        run: deno test -A --frozen runtime/cf-harness/src/row-adapter/ --shuffle=$(deno task -q test-seed)
 
   wasm-budget:
     runs-on: ubuntu-24.04

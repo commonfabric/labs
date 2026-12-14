@@ -150,9 +150,11 @@ browser (D1). Both builds are held to one result for one input.
   fails a change that exceeds it, and the ceiling is not raised to make a
   change pass.
 - **CORE-18.** Continuous integration builds the WebAssembly build twice,
-  from a pinned toolchain, and fails when the two differ in any byte. No
-  build is committed until the client milestone, which decides between a
-  committed build and a published build with its hash committed.
+  from a pinned toolchain, and fails when the two differ in any byte.
+  A deployment fixes the build it serves in one of three ways. It uses
+  a committed build, a published build whose hash is committed, or a
+  build made in continuous integration and embedded with the browser
+  files in the server binary (D43).
 - **CORE-19.** The two builds make the same observations on one recorded
   sequence of calls ([The four tests](#the-four-tests)).
 
