@@ -287,7 +287,7 @@ async function pendingKey(deps: KeyToolDeps): Promise<PendingKey | undefined> {
   const path = pendingPath(deps);
   const text = await readIfThere(path);
   if (text === undefined) return undefined;
-  const key = parsePersonalKeyFile(deps.broker.names, text);
+  const key = parsePersonalKeyFile(text);
   if (key?.certificate === undefined || key.revoke === undefined) {
     throw new KeyToolError(
       `${path} holds no key made here; remove it and run ` +
@@ -372,7 +372,7 @@ async function keyToRegister(
   if (everywhere) {
     for (const path of [pendingPath(deps), keyPath(deps)]) {
       const text = await readIfThere(path) ?? "";
-      const key = parsePersonalKeyFile(deps.broker.names, text);
+      const key = parsePersonalKeyFile(text);
       if (key !== undefined) requireHolder(path, key, login);
     }
     return await newKey(deps, login, "all");
@@ -649,7 +649,7 @@ async function installedKey(
   const path = keyPath(deps);
   const text = await readIfThere(path);
   if (text === undefined) return undefined;
-  const key = parsePersonalKeyFile(deps.broker.names, text);
+  const key = parsePersonalKeyFile(text);
   if (key === undefined) {
     throw new KeyToolError(
       `${path} holds no reporting key, so there is no telling which key to ` +
@@ -1051,9 +1051,9 @@ async function migrateLegacyInstall(deps: KeyToolDeps): Promise<void> {
 }
 
 /**
- * Takes this workstation back to where it was before `setup`: the key,
- * one still waiting to be accepted, and the export are removed, and the recording
- * every task entry point does turns itself off with them.
+ * Takes this workstation back to where it was before `setup`: the key, one
+ * still waiting to be accepted, and the export are removed, and the
+ * recording every task entry point does turns itself off with them.
  */
 export async function uninstallCommand(deps: KeyToolDeps): Promise<void> {
   await migrateLegacyInstall(deps);

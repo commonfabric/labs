@@ -24,6 +24,7 @@ const NAMES: KeyNames = {
 const KEY = {
   client_email: "bakery-gh-octocat@proj.iam.gserviceaccount.com",
   private_key: "-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----\n",
+  cf_username: "octocat",
   token_uri: "https://oauth2.googleapis.com/token",
 };
 
@@ -137,32 +138,31 @@ describe("personal-key", () => {
   describe("parsePersonalKeyFile()", () => {
     it("returns the key with the username field it carries", () => {
       const parsed = parsePersonalKeyFile(
-        NAMES,
         JSON.stringify({ ...KEY, cf_username: "long-name-with-hash" }),
       );
       expect(parsed).toEqual({ ...KEY, cf_username: "long-name-with-hash" });
     });
 
-    it("returns the username parsed from the account email otherwise", () => {
-      expect(parsePersonalKeyFile(NAMES, JSON.stringify(KEY))?.cf_username)
-        .toBe("octocat");
-      expect(
-        parsePersonalKeyFile(
-          NAMES,
-          JSON.stringify({ ...KEY, cf_username: "" }),
-        )?.cf_username,
-      ).toBe("octocat");
+    it("returns undefined for a key that names no username", () => {
+      for (const named of [{}, { cf_username: "" }, { cf_username: 1 }]) {
+        const text = JSON.stringify({
+          ...KEY,
+          cf_username: undefined,
+          ...named,
+        });
+        expect(parsePersonalKeyFile(text)).toBeUndefined();
+      }
     });
 
     it("returns the key's id when the file carries one", () => {
       const ID = "0123456789abcdef0123456789abcdef01234567";
       const idOf = (private_key_id: unknown) =>
-        parsePersonalKeyFile(NAMES, JSON.stringify({ ...KEY, private_key_id }));
+        parsePersonalKeyFile(JSON.stringify({ ...KEY, private_key_id }));
       expect(idOf(ID)?.private_key_id).toBe(ID);
       // An id that is not one could only make every mint refuse it.
       expect(idOf("ab")).not.toHaveProperty("private_key_id");
       expect(idOf(7)).not.toHaveProperty("private_key_id");
-      expect(parsePersonalKeyFile(NAMES, JSON.stringify(KEY)))
+      expect(parsePersonalKeyFile(JSON.stringify(KEY)))
         .not.toHaveProperty("private_key_id");
     });
 
@@ -173,7 +173,7 @@ describe("personal-key", () => {
         token_uri: "https://oauth2.googleapis.com/token",
       };
       const parse = (extra: Record<string, unknown>) =>
-        parsePersonalKeyFile(NAMES, JSON.stringify({ ...fields, ...extra }));
+        parsePersonalKeyFile(JSON.stringify({ ...fields, ...extra }));
       expect(parse({ certificate: "MII=" })?.certificate).toBe("MII=");
       expect(parse({})?.certificate).toBeUndefined();
       expect(parse({ certificate: 1 })?.certificate).toBeUndefined();
@@ -190,44 +190,38 @@ describe("personal-key", () => {
         ]
       ) {
         expect(
-          parsePersonalKeyFile(NAMES, JSON.stringify({ ...KEY, client_email })),
+          parsePersonalKeyFile(JSON.stringify({ ...KEY, client_email })),
         ).toBeUndefined();
       }
     });
 
     it("returns undefined for malformed JSON", () => {
-      expect(parsePersonalKeyFile(NAMES, "{nope")).toBeUndefined();
+      expect(parsePersonalKeyFile("{nope")).toBeUndefined();
     });
 
     it("returns undefined for JSON that is not an object", () => {
-      expect(parsePersonalKeyFile(NAMES, '"octocat"')).toBeUndefined();
-      expect(parsePersonalKeyFile(NAMES, "null")).toBeUndefined();
+      expect(parsePersonalKeyFile('"octocat"')).toBeUndefined();
+      expect(parsePersonalKeyFile("null")).toBeUndefined();
     });
 
     it("returns undefined for a key missing its email or private key", () => {
       const { client_email: _, ...noEmail } = KEY;
       const { private_key: __, ...noPrivate } = KEY;
-      expect(parsePersonalKeyFile(NAMES, JSON.stringify(noEmail)))
+      expect(parsePersonalKeyFile(JSON.stringify(noEmail)))
         .toBeUndefined();
-      expect(parsePersonalKeyFile(NAMES, JSON.stringify(noPrivate)))
+      expect(parsePersonalKeyFile(JSON.stringify(noPrivate)))
         .toBeUndefined();
     });
 
     it("returns undefined for any token endpoint but Google's", () => {
-      expect(parsePersonalKeyFile(
-        NAMES,
-        JSON.stringify({
-          ...KEY,
-          token_uri: "http://oauth2.googleapis.com/token",
-        }),
-      )).toBeUndefined();
-      expect(parsePersonalKeyFile(
-        NAMES,
-        JSON.stringify({
-          ...KEY,
-          token_uri: "https://oauth2.example/token",
-        }),
-      )).toBeUndefined();
+      expect(parsePersonalKeyFile(JSON.stringify({
+        ...KEY,
+        token_uri: "http://oauth2.googleapis.com/token",
+      }))).toBeUndefined();
+      expect(parsePersonalKeyFile(JSON.stringify({
+        ...KEY,
+        token_uri: "https://oauth2.example/token",
+      }))).toBeUndefined();
     });
   });
 

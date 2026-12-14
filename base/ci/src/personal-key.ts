@@ -219,11 +219,11 @@ export function isRevocation(text: unknown): text is string {
 export const KEY_TOKEN_URI = "https://oauth2.googleapis.com/token";
 
 /**
- * Parses a personal key file whose accounts `names` describes, returning
- * undefined when it is not one.
+ * Parses a personal key file, returning undefined when it is not one. The
+ * username is never read from the account's address, where a long one is
+ * shortened.
  */
 export function parsePersonalKeyFile(
-  names: KeyNames,
   text: string,
 ): PersonalKeyFile | undefined {
   let value: unknown;
@@ -244,22 +244,16 @@ export function parsePersonalKeyFile(
   } = value;
   if (
     typeof client_email !== "string" || typeof private_key !== "string" ||
-    token_uri !== KEY_TOKEN_URI
+    token_uri !== KEY_TOKEN_URI ||
+    typeof cf_username !== "string" || cf_username.length === 0
   ) {
     return undefined;
   }
-  const prefix = names.accountPrefix;
-  const at = client_email.indexOf("@");
-  const username = typeof cf_username === "string" && cf_username.length > 0
-    ? cf_username
-    : client_email.startsWith(prefix) && at > prefix.length
-    ? client_email.slice(prefix.length, at)
-    : undefined;
-  return username === undefined ? undefined : {
+  return {
     client_email,
     private_key,
     token_uri: KEY_TOKEN_URI,
-    cf_username: username,
+    cf_username,
     ...(typeof private_key_id === "string" && isKeyId(private_key_id)
       ? { private_key_id }
       : {}),

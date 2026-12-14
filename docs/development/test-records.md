@@ -305,22 +305,23 @@ for it, which `deno task test-records-key setup --rotate` replaces, and
 none on a machine with no key yet. The keys of the person's other
 machines go on working. After a leak, `deno task test-records-key setup
 --everywhere`, run on the machine the key leaked from, makes that
-machine a new key and revokes every key of that login made before it. It
-can run on any other machine once `uninstall` has taken the key, and any
-request left unfinished, off the one it leaked from. Each other machine
-then runs setup again to get a new key. A request left unfinished spares
-the keys made after it when it is taken up again. A key waiting to be
-accepted is kept with what was to be revoked for it, so any of the
-commands takes up the same request, except a rotation everywhere, which
-always makes a new key. The workflow runs one login's registrations one
-at a time, in the order they were asked for, so a revocation of every
-key is not overtaken by a registration still going. A leaked key that
-nobody knows about lives until its machine rotates, a rotation
-everywhere, or the ten-key limit; a team member can register a key for
-someone without revoking theirs, which only the dispatch log records. A
-key file copied from another machine is that machine's key, so a
-rotation on either one revokes it on both, and setup on the other then
-makes it a key of its own. An account holds at most ten keys, so
+machine a new key and revokes every key of that login made before it. To
+run it on another machine instead, first run `deno task test-records-key
+uninstall` on the one the key leaked from, which also drops a key still
+waiting there. Each other machine then runs setup again to get a new
+key. A request left unfinished spares the keys made after it when it is
+taken up again. A key waiting to be accepted is kept with what was to be
+revoked for it, so any of the commands takes up the same request, except
+a rotation everywhere, which always makes a new key. The workflow runs
+one login's registrations one at a time, so a revocation of every key
+never runs while another registration is going. They start in the order
+they began to wait, though GitHub does not guarantee that order. A
+leaked key that nobody knows about lives until its machine rotates, a
+rotation everywhere, or the ten-key limit; a team member can register a
+key for someone without revoking theirs, which only the dispatch log
+records. A key file copied from another machine is that machine's key,
+so a rotation on either one revokes it on both, and setup on the other
+then makes it a key of its own. An account holds at most ten keys, so
 registering one with a full account also revokes the oldest, by when it
 was made: usually a machine no longer in use, and otherwise one whose
 next setup notices and makes another. A key file that does not say which

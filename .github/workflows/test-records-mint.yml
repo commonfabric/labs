@@ -33,9 +33,9 @@ on:
           with no key yet), or the id of the key the machine is replacing
         required: true
 
-# Mints for one login run one at a time, in the order they were asked
-# for, so a mint that revokes every key cannot be overtaken by one still
-# going that would make a key after it.
+# Mints for one login run one at a time, so one that revokes every key
+# never does so while another is making a key. They start in the order they
+# began to wait, though GitHub does not guarantee it.
 concurrency:
   group: test-records-mint-${{ inputs.username }}
   cancel-in-progress: false

@@ -598,7 +598,10 @@ describe("test-records-mint", () => {
     it("says so when it could not take the upload back", async () => {
       const other = named("f".repeat(40));
       for (
-        const [name, deletion] of [[other, 500], [undefined, 200]] as const
+        const [name, deletion, message] of [
+          [other, 500, "so delete that key by hand"],
+          [undefined, 200, "without naming the key"],
+        ] as const
       ) {
         await expect(registerKey(
           {
@@ -613,7 +616,7 @@ describe("test-records-mint", () => {
           "sa@x",
           CERTIFICATE,
           "none",
-        )).rejects.toThrow("so delete that key by hand");
+        )).rejects.toThrow(message);
       }
     });
 

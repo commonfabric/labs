@@ -71,7 +71,7 @@ describe("test-records-key", () => {
     });
 
     it("finds the workflow running one login's mints one at a time", async () => {
-      // A mint that revokes every key must not be overtaken by one that
+      // A mint that revokes every key must not run beside one that
       // would make a key after it, and the revocation must reach the
       // script that mints.
       const text = await mintWorkflow();

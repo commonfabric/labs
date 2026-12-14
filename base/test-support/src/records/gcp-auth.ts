@@ -132,13 +132,14 @@ export async function saAssertion(
 export async function tokenFromKey(
   key: ServiceAccountKey,
   scope: string,
+  fetchImpl: typeof fetch = fetch,
 ): Promise<string> {
   const assertion = await saAssertion(
     key,
     Math.floor(Date.now() / 1000),
     scope,
   );
-  const res = await fetch(key.token_uri, {
+  const res = await fetchImpl(key.token_uri, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({

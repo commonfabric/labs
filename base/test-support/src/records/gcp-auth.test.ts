@@ -135,21 +135,20 @@ describe("gcp-auth", () => {
       answer: Response,
     ): Promise<{ token: Promise<string>; sent: URLSearchParams }> {
       const { key } = await generateKey();
-      const sent = Promise.withResolvers<URLSearchParams>();
-      await using server = Deno.serve(
-        { hostname: "127.0.0.1", port: 0, onListen: () => {} },
-        async (request) => {
-          sent.resolve(new URLSearchParams(await request.text()));
-          return answer;
+      const sent = new URLSearchParams();
+      const token = tokenFromKey(
+        { ...key, private_key_id: "0123" },
+        "scope",
+        (input, init) => {
+          expect(String(input)).toBe(key.token_uri);
+          for (const [name, value] of new URLSearchParams(String(init?.body))) {
+            sent.set(name, value);
+          }
+          return Promise.resolve(answer);
         },
       );
-      const token = tokenFromKey({
-        ...key,
-        private_key_id: "0123",
-        token_uri: `http://127.0.0.1:${server.addr.port}/token`,
-      }, "scope");
       await token.catch(() => {});
-      return { token, sent: await sent.promise };
+      return { token, sent };
     }
 
     it("returns the token given for an assertion naming the key", async () => {

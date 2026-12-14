@@ -301,16 +301,20 @@ export async function registerKey(
       }),
   ) as { name?: string };
 
+  if (name === undefined) {
+    throw new Error(
+      `IAM took the upload without naming the key; look in the keys of ${email} ` +
+        `for one made ${made.toISOString()}, and delete it by hand`,
+    );
+  }
   // The machine named the key by this id before asking, and revokes it by
   // the same id when it replaces it.
-  if (name === undefined || !name.endsWith(`/keys/${keyId}`)) {
-    const undone = name === undefined
-      ? undefined
-      : await gcp(client, "DELETE", `${IAM}/${name}`);
+  if (!isKey(keyId)({ name })) {
+    const undone = await gcp(client, "DELETE", `${IAM}/${name}`);
     throw new Error(
-      `IAM named the key ${name ?? "nothing"}, not ${keyId}, so the machine ` +
-        "holding it could not revoke it; " +
-        (undone?.status === 200
+      `IAM named the key ${name}, not ${keyId}, so the machine holding it ` +
+        "could not revoke it; " +
+        (undone.status === 200
           ? "the upload was taken back"
           : "taking the upload back failed, so delete that key by hand"),
     );
