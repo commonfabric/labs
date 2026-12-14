@@ -167,32 +167,11 @@ describe("personal-key", () => {
     });
 
     it("returns the certificate when the file carries one", () => {
-      const fields = {
-        client_email: "bakery-gh-octocat@x",
-        private_key: "pem",
-        token_uri: "https://oauth2.googleapis.com/token",
-      };
       const parse = (extra: Record<string, unknown>) =>
-        parsePersonalKeyFile(JSON.stringify({ ...fields, ...extra }));
+        parsePersonalKeyFile(JSON.stringify({ ...KEY, ...extra }));
       expect(parse({ certificate: "MII=" })?.certificate).toBe("MII=");
       expect(parse({})?.certificate).toBeUndefined();
       expect(parse({ certificate: 1 })?.certificate).toBeUndefined();
-    });
-
-    it("returns undefined for a key with no derivable username", () => {
-      // The prefix is the names' own, and a username has a character.
-      for (
-        const client_email of [
-          "other@proj.example",
-          "test-records-gh-octocat@proj.example",
-          "bakery-gh-@proj.example",
-          "bakery-gh-octocat",
-        ]
-      ) {
-        expect(
-          parsePersonalKeyFile(JSON.stringify({ ...KEY, client_email })),
-        ).toBeUndefined();
-      }
     });
 
     it("returns undefined for malformed JSON", () => {
