@@ -310,6 +310,7 @@ pub struct Harness {
     hash: PlanHash,
     root: u32,
     viewers: Vec<Viewer>,
+    providers: BTreeMap<String, ([u8; 32], u32)>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<HostResult<()>>,
     _dir: tempfile::TempDir,
@@ -365,7 +366,166 @@ impl Harness {
                 ..Default::default()
             },
         );
-        let (addr, stop, task) = installed::serve(&path).await;
+        Self::start(dir, plan, signers).await
+    }
+
+    /// Installs two independent roots under the reader's ordered member input.
+    pub async fn members(plan: CompiledPlan, signers: &[u8], note_reader: Option<u8>) -> Self {
+        use commonfabric_core_ir::{
+            identity::{Cause, Id, Partition, mint},
+            plan::*,
+        };
+        use commonfabric_core_server::{
+            exec_core::{Bootstrap, MemberInput, SeedRow},
+            http::PlanAssets,
+        };
+        use commonfabric_core_store::{
+            binding::Store,
+            instances::{InterfaceCell, InterfaceRow, Labeled},
+            schema::{Value as Stored, key::Kind},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let reader = decode_executable(&plan.plan_bytes).unwrap();
+        let (&interface, contract) = reader.interface.requires.first_key_value().unwrap();
+        let title = contract.outputs.first_key_value().unwrap().0.0;
+        let input = plan.updated_lock.exports.active[&format!("input:{}.items", plan.root)];
+        let mut inputs = bundle::singleton_inputs(&plan.updated_lock);
+        let member_relation = inputs.iter().find(|v| v[0] == input).unwrap()[1];
+        inputs.retain(|v| v[1] != member_relation);
+        installed::create(path, SPACE, &key(signers[0]), &reader);
+        let mut paths = vec![path.join("reader.plan")];
+        fs::write(&paths[0], &plan.plan_bytes).unwrap();
+        let collection = [8; 32];
+        let mut store = Store::open(installed::path(path, SPACE)).unwrap();
+        store.prepare_instances().unwrap();
+        let cards = plan.updated_lock.relations.active[&format!("{}.cards", plan.root)];
+        let name_field = plan.updated_lock.fields[&cards].active["name"];
+        let mut site = reader.header.lineage.0;
+        site[..4].copy_from_slice(&cards.to_le_bytes());
+        let mut providers = BTreeMap::new();
+        let mut signers_for_rows = signers.iter();
+        for (i, link) in plan.links.iter().enumerate() {
+            let mut provider = decode_executable(&link.plan_bytes).unwrap();
+            if !provider.interface.provides.contains_key(&interface) {
+                continue;
+            }
+            provider.header.lineage = LineageId([i as u8 + 10; 32]);
+            let hash = executable_hash(&provider).unwrap();
+            let file = path.join(format!("{i}.plan"));
+            fs::write(&file, encode_executable(&provider).unwrap()).unwrap();
+            paths.push(file);
+            let user = key(*signers_for_rows.next().unwrap())
+                .did()
+                .to_string()
+                .encode_utf16()
+                .collect::<Vec<_>>();
+            let instance = *mint(
+                &store.space_identity().unwrap(),
+                &Cause::State {
+                    owner: store.configured_instance(reader.header.lineage).unwrap(),
+                    site: SiteId(site),
+                    partition: Partition::User(&user),
+                },
+            )
+            .as_bytes();
+            let name = link.root.split_once('#').unwrap().1;
+            let owner = store.configured_instance(provider.header.lineage).unwrap();
+            let view = plan.updated_lock.views.active[&format!("{}.[UI]", link.root)];
+            providers.insert(name.to_string(), (*owner.as_bytes(), view));
+            let row = InterfaceRow {
+                instance,
+                plan: hash.0,
+                existence: 0,
+                allow_skip: false,
+                fields: [(
+                    title,
+                    InterfaceCell::Value(Labeled {
+                        label: 0,
+                        value: Stored::text(&Text::from(name)),
+                    }),
+                )]
+                .into(),
+            };
+            store
+                .write(|w| {
+                    w.put_interface(
+                        Id::from_bytes(collection),
+                        Id::from_bytes(instance),
+                        &row,
+                        &[(FieldId(title), Kind::Text)].into(),
+                        &[],
+                    )
+                })
+                .unwrap();
+        }
+        drop(store);
+        installed::seed(
+            path,
+            SPACE,
+            &reader,
+            PlanAssets::load(&paths).unwrap(),
+            signers,
+            Bootstrap {
+                inputs,
+                rows: vec![SeedRow {
+                    relation: cards,
+                    each_principal: true,
+                    subject: None,
+                    fields: [(name_field, json!("Card"))].into(),
+                    attest: Default::default(),
+                }],
+                members: [(
+                    input,
+                    MemberInput {
+                        collection,
+                        order: title,
+                    },
+                )]
+                .into(),
+                ..Default::default()
+            },
+        );
+        if let Some(reader) = note_reader {
+            use commonfabric_core_kernel::{Atom, Label};
+            use commonfabric_core_store::labels::LabelStore;
+            let mut store = Store::open(installed::path(path, SPACE)).unwrap();
+            let mut labels = LabelStore::open(&store).unwrap();
+            let class = labels
+                .write(&mut store, |tx| {
+                    tx.intern_class(Label {
+                        confidentiality: vec![vec![Atom::User(key(reader).did().to_string())]],
+                        ..Default::default()
+                    })
+                })
+                .unwrap();
+            store
+                .write(|w| w.label_instance(Id::from_bytes(providers["Note"].0), class))
+                .unwrap();
+        }
+        let mut app = Self::start(dir, plan, signers).await;
+        app.providers = providers;
+        app
+    }
+
+    /// Subscribe directly to the installed provider, independently of the reader.
+    pub async fn watch_provider(&mut self, name: &str, signer: u8) -> usize {
+        let (instance, view) = self.providers[name];
+        let socket = authenticate_url(format!("ws://{}/ws", self.addr), signer).await;
+        let (socket, first) = subscription(
+            socket,
+            key(SPACE).did().digest().to_vec(),
+            instance.to_vec(),
+            false,
+            view,
+        )
+        .await;
+        self.viewers.push(Viewer::start(socket, first, signer));
+        self.viewers.len() - 1
+    }
+
+    async fn start(dir: tempfile::TempDir, plan: CompiledPlan, signers: &[u8]) -> Self {
+        let (addr, stop, task) = installed::serve(dir.path()).await;
         let root = plan.updated_lock.views.active[&format!("{}.[UI]", plan.root)];
         let hash = PlanHash(plan.plan_hash);
         let mut viewers = Vec::new();
@@ -379,7 +539,7 @@ impl Harness {
             viewers,
             stop,
             task,
-
+            providers: Default::default(),
             _dir: dir,
         }
     }

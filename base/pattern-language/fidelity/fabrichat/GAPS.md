@@ -1,18 +1,18 @@
 # FabriChat on Compiled Row Runtime v2
 
-## Wave 30 polymorphism scorecard
+## Polymorphism scorecard
 
-| Surface                        | Native verdict    | Evidence                                                                                                                                                   |
-| ------------------------------ | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Closed heterogeneous pieces    | Pass              | Five kinds render, including files and invitations. The portable three-case union verifies on both compilers.                                              |
-| Open attachment adapter        | Pass              | Note, Poll and LinkCard satisfy the same structural contract in both adapters.                                                                             |
-| Stored `InstanceRef<I>`        | Pass              | The timeline, thread and quoted post resolve stored attachment handles.                                                                                    |
-| Opaque mount, LANG-84          | Partial           | Dynamic text and title holes render. Embedded badges keep their default pin state.                                                                         |
-| Open heterogeneous collections | Pass with fixture | A seeded `Members<Attachment>` supplies three providers. The stock shell preserves all three bindings across identifier refreshes with the picker mounted. |
-| Dynamic verb dispatch, LANG-85 | Pass              | Chat calls `item.toggle()`. Both subscribers see each provider change live. The peer reloads and unpins.                                                   |
-| Room manager and placement     | Partial           | The open catalog verifies. Chrome exercises fixed group, direct and shared rooms and offer intent.                                                         |
-| UI slots and wrapper patterns  | Partial           | Linked children render. A pattern-valued Editor slot fails.                                                                                                |
-| CFC across kinds               | Partial           | D18 rejects a private count. Certified titles and writer policies verify. The public catalog does not establish general cross-provider confidentiality.    |
+| Surface                        | Native verdict    | Evidence                                                                                                                                                |
+| ------------------------------ | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Closed heterogeneous pieces    | Pass              | Five kinds render, including files and invitations. The portable three-case union verifies on both compilers.                                           |
+| Open attachment adapter        | Pass              | Note, Poll and LinkCard satisfy the same structural contract in both adapters.                                                                          |
+| Stored `InstanceRef<I>`        | Pass              | The timeline, thread and quoted post resolve stored attachment handles.                                                                                 |
+| Opaque mount, LANG-84          | Pass              | Both viewers see the provider badge change in navigation and the timeline, live and after reload.                                                       |
+| Open heterogeneous collections | Pass with fixture | A seeded `Members<Attachment>` supplies three providers. Navigation keeps all three bindings when the picker unmounts or filters to zero rows.          |
+| Dynamic verb dispatch, LANG-85 | Pass              | Chat calls `item.toggle()`. Both chats see the change. The peer reloads and unpins.                                                                     |
+| Room manager and placement     | Partial           | The open catalog verifies. Chrome exercises fixed group, direct and shared rooms and offer intent.                                                      |
+| UI slots and wrapper patterns  | Partial           | Linked children render. A pattern-valued Editor slot fails.                                                                                             |
+| CFC across kinds               | Partial           | D18 rejects a private count. Certified titles and writer policies verify. The public catalog does not establish general cross-provider confidentiality. |
 
 ## Compiler and verifier results
 
@@ -39,7 +39,7 @@ Refused sources emit no plan to verify.
 | open.tsx          | V, five plans                                                                | PLAN-31 title                              |
 | catalog.tsx       | V, one plan with one MemberView and one SendMember                           | V                                          |
 | pieces.tsx        | V, five plans                                                                | PLAN-31 instance.create_ref                |
-| main.tsx          | V, nine plans, 89 flow sites, three MemberViews and one SendMember           | PLAN-31 instance.create_ref                |
+| main.tsx          | V, nine plans, 90 flow sites, three MemberViews and one SendMember           | PLAN-31 instance.create_ref                |
 | portable.tsx      | V, three plans                                                               | V, three plans                             |
 | Unmodified survey | 65:5 unresolved intersection requires records or rows                        | V, three plans                             |
 
@@ -53,11 +53,11 @@ renders its item. The concrete chat calls the verb.
 | Poll     | 1712522102 / 1477138154 | 3536467736 / 3613489308 | 3772420790 / 2015497392 |
 | LinkCard | 1712522102 / 1477138154 | 3536467736 / 3613489308 | 3772420790 / 2015497392 |
 
-## Wave 30 browser fidelity
+## Browser fidelity
 
 Chrome 159.0.8154.58 passes eight scenarios with two development signers, zero
 console, page or socket errors and no unexpected disconnects. The native root is
-`fc25024698ad87aed2e338f8432f597d561b37e3968b32426e10eead8f7f610d`. The browser
+`fc043b9f1c87343438a166343088f27e83734f33061e42a08fb65cc26d2fb234`. The browser
 installs seven plans, comprising chat, three presentation children and three
 independent provider roots.
 
@@ -84,28 +84,30 @@ independent provider roots.
   lineage leaves no independent target for a durable send. A pin then reports
   `Member call refused` and
   `Execution refused phase=event step=evaluate plan=78370232b198 view=3351049640 error=HostError`.
-- **Pin.** Run `bash run.sh browser pin`. Each signer opens chat and a
-  subscription to each provider via the stock instance selector. Click “Toggle
-  pin” in chat. Both provider pages show “Pinned”, the peer reload retains it
-  and the peer's chat click clears it on both pages. Both timelines count
-  committed changes from zero to one to two. Both chats receive six identifier
-  refreshes. The server's `member_delivery` tests separately cover committing
-  both plans and rolling back on missing caller integrity.
-- **Embedded state.** The same test logs the embedded label after the provider
-  reload. It reads “Note”, “Poll” or “Link” while the provider page shows
-  “Pinned”. The dynamic title and text holes use provider defaults in
-  `Library::child` in `runtime/core/exec/src/client/slots.rs`. A chat receipt
-  counts successful sends and does not report the provider's current state.
-- **Identifier lifetime.** Wrap the picker in `s.editing === undefined` and run
-  `bash run.sh browser lifecycle`. Editing drops the three bindings from the
-  next identifier table (1,323 to 879 bytes) despite the navigation mounts. The
-  client reports `Core ABI call failed` and disconnects. Filtering the picker to
-  an empty room also triggers this in `read`. The fixture keeps the rows mounted
-  and disables unavailable choices.
+- **Embedded state passes LANG-84.** In `bash run.sh browser pin`, one signer
+  pins each of Note, Poll and Link through `item.toggle()`. Both signers see “·
+  Pinned” on the matching badge in navigation and the timeline, then reload both
+  chats and see it again. The peer unpins. Both badges return to their original
+  labels live and after another reload. The test checks each title separately
+  from the chat receipt count (0 → 1 → 2) and checks six identifier refreshes
+  per signer.
+- **Identifier lifetime passes.** In `read`, changing rooms filters five choices
+  to zero and back. In `lifecycle`, editing unmounts the picker and saving
+  restores all five choices. Navigation retains three mounted badges through
+  both transitions. Its mapped rows keep the collection occurrence IDs that bind
+  the providers, independently of the picker.
+- **Headless coverage.** The directory bootstrap advertises only the designated
+  chat root. The
+  [gesture tests](../../../../runtime/core/server/tests/gesture_delivery.rs)
+  also subscribe directly to the installed Note provider, compare its state with
+  both reader views, and reopen a reader with the picker hidden. Separate cases
+  check per-user state and a direct edit whose provider instance is visible to
+  only one signer. The `member_delivery` tests cover committing both plans and
+  rolling back on missing caller integrity.
 
 ### Bound actions, writers and styling
 
-All 17 chat handlers are bound and the root exports no verbs. The verifier
+All 16 chat handlers are bound and the root exports no verbs. The verifier
 harness checks authorship and one authorized-writer clause on `bodies.text` with
 two alternatives. `submit` (3353536371) posts and checks the author for edits
 and ordinary deletion. `obliterate` (842718314) checks group ownership or

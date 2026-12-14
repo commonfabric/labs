@@ -299,6 +299,7 @@ pub(super) struct Library<'a> {
     state: &'a [SessionOverlay],
     bases: PlanTable<PlanHash, World>,
     support: crate::runtime::RowTable<Row>,
+    members: crate::runtime::RowTable<Row>,
     minimum: PlanTable<(InterfaceId, Id), (ExportFieldId, Datum)>,
     pages: Vec<Page>,
     count: Cell<usize>,
@@ -399,6 +400,16 @@ impl<'a> Library<'a> {
             crate::cfc::resolve(plan, &evidence, &core.classes, labels, &mut world)?;
             bases.insert(hash, world);
         }
+        let mut members = crate::runtime::RowTable::default();
+        for (key, row) in image.values().flat_map(|o| &o.members) {
+            let hash = policy.members.get(&key.id).ok_or(Refusal::Missing)?;
+            let installed = core.plans.get(hash).ok_or(Refusal::Missing)?;
+            let verified = installed.verified();
+            members.insert(
+                key.clone(),
+                views::restore_row(verified.executable(), key, row, request, labels)?,
+            );
+        }
         let parent = evaluator.plan();
         let mut support = views::restore_support(parent, image, request, labels)?;
         for (key, row) in &evaluator.world.rows {
@@ -466,6 +477,7 @@ impl<'a> Library<'a> {
         }
         Ok(Self {
             support,
+            members,
             plans: &core.plans,
             policy,
             request,
@@ -630,24 +642,35 @@ impl render::Snapshot for Library<'_> {
                     field.relation,
                     self.policy.partition,
                 );
-                let label = world.field_labels[&(field.relation, field.field)].clone();
+                let live =
+                    if matches!(key, ChildKey::Member { .. }) && def.scope != Scope::PerSession {
+                        self.members.get(&crate::RowKey {
+                            relation: field.relation,
+                            id: collection,
+                        })
+                    } else {
+                        None
+                    };
                 if !world.rows.contains_key(&row) {
                     world.rows.insert(
                         row.clone(),
-                        Row {
+                        live.cloned().unwrap_or_else(|| Row {
                             existence: world.existence[&field.relation].clone(),
                             fields: Default::default(),
-                        },
+                        }),
                     );
                 }
                 let current = world.rows.get_mut(&row).ok_or(Refusal::Missing)?;
-                if let Some(c) = column.default {
+                if live.is_none()
+                    && let Some(c) = column.default
+                {
                     let Constant::Value { value, .. } = &plan.constants[c.0 as usize] else {
                         return Err(Refusal::InvalidInput);
                     };
+                    let label = &world.field_labels[&(field.relation, field.field)];
                     current
                         .fields
-                        .insert(field.field, crate::eval::constant_datum(value, &label));
+                        .insert(field.field, crate::eval::constant_datum(value, label));
                 }
                 world
                     .partitions

@@ -15,6 +15,8 @@ use crate::{
 };
 
 mod image;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod member;
 mod prediction;
 mod slots;
 pub use slots::BrowserBatch;

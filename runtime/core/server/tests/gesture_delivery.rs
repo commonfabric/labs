@@ -643,3 +643,124 @@ export const Sheet=pattern((s:PatternState<Input>)=>({[UI]:<p>{isUnavailable(s.f
     assert_eq!(app.view(0).one("p").text, "missing");
     app.shutdown().await;
 }
+
+const MEMBERS: &str = r#"
+import { handler, pattern, UI, type PatternState, type Default, type Members, type PerUser,
+  type InstanceRef, type Verb } from "@commonfabric/pattern-language";
+interface Pin { pinned: Default<boolean, false> }
+const toggle = handler<void, Pin>((_, s) => { s.pinned = !s.pinned; });
+export const Note = pattern((s: PatternState<Pin>) => ({
+  title: "Note", toggle: toggle(s), [UI]: <strong>{s.pinned ? "Pinned" : "Note"}</strong>
+}));
+export const Poll = pattern((s: PatternState<Pin>) => ({
+  title: "Poll", toggle: toggle(s), [UI]: <strong>{s.pinned ? "Pinned" : "Poll"}</strong>
+}));
+interface Card { title: string; toggle: Verb<void> }
+const Adapter = pattern((s: PatternState<{ item: InstanceRef<Card> }>) => ({
+  [UI]: <div>{s.item}</div>
+}));
+export const Gallery = pattern((s: PatternState<Pin>) => {
+  const note = Note({});
+  const poll = Poll({});
+  return { [UI]: <div><Adapter item={note}/><Adapter item={poll}/></div> };
+});
+interface Reader {
+  items: Members<Card>;
+  cards: Default<{name: string}[], []>;
+  picking: PerUser<Default<boolean, true>>;
+}
+const flip = handler<void, Pick<Reader, "picking">>((_, s) => { s.picking = !s.picking; });
+const send = handler<{item: InstanceRef<Card>}, {}>(({item}) => { item.toggle(); });
+export default pattern((s: PatternState<Reader>) => {
+  const pin = send(s);
+  return { [UI]: <div>
+    {s.picking && <section>{s.cards.map(card => <p>{card.name}</p>)}</section>}
+    <nav>{s.items.map(item =>
+      <div>{item}<button type="button" onClick={() => pin({item})}>{item.title}</button></div>
+    )}</nav>
+    <button type="button" onClick={flip(s)}>Picker</button>
+  </div> };
+});
+"#;
+
+async fn mounted_members() -> Harness {
+    let app = Harness::members(compile(MEMBERS), &[1, 2], None).await;
+    assert_eq!(app.view(1).one("nav").text, "NoteNotePollPoll");
+    app
+}
+
+#[tokio::test]
+async fn opaque_member_tracks_provider_commits_across_viewers_and_reload() {
+    let mut app = mounted_members().await;
+    let provider = app.watch_provider("Note", 2).await;
+    assert_eq!(app.view(provider).one("strong").text, "Note");
+    for (actor, expected) in [(0, "Pinned"), (1, "Note")] {
+        let result = app.fire(actor, click("Note")).await;
+        assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+        assert_eq!(app.view(provider).one("strong").text, expected);
+        for i in 0..2 {
+            assert_eq!(
+                app.view(i).one("nav").text,
+                format!("{expected}NotePollPoll")
+            );
+        }
+        app.reload(1).await;
+        assert_eq!(
+            app.view(1).one("nav").text,
+            format!("{expected}NotePollPoll")
+        );
+    }
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn unmounting_the_picker_keeps_the_selected_member_bound() {
+    let mut app = mounted_members().await;
+    assert_eq!(app.view(0).one("section").text, "CardCard");
+    app.fire(0, click("Picker")).await;
+    assert_eq!(app.view(0).all("section").count(), 0);
+    assert_eq!(app.view(1).one("section").text, "CardCard");
+    assert_eq!(app.view(0).one("nav").text, "NoteNotePollPoll");
+    app.reload(0).await;
+    assert_eq!(app.view(0).one("nav").text, "NoteNotePollPoll");
+    app.fire(0, click("Picker")).await;
+    assert_eq!(app.view(0).one("section").text, "CardCard");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn opaque_member_uses_only_the_viewers_own_partition() {
+    let private = MEMBERS.replace(
+        "pinned: Default<boolean, false>",
+        "pinned: PerUser<Default<boolean, false>>",
+    );
+    let mut app = Harness::members(compile(&private), &[1, 2], None).await;
+    let result = app.fire(0, click("Note")).await;
+    assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+    for (viewer, expected) in [(0, "PinnedNotePollPoll"), (1, "NoteNotePollPoll")] {
+        assert_eq!(app.view(viewer).one("nav").text, expected);
+        app.reload(viewer).await;
+        assert_eq!(app.view(viewer).one("nav").text, expected);
+    }
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_provider_edit_reaches_only_the_authorized_member_viewer() {
+    let direct = MEMBERS.replacen(
+        "<strong>{s.pinned ? \"Pinned\" : \"Note\"}</strong>",
+        r#"<button type="button" onClick={toggle(s)}>{s.pinned ? "Pinned" : "Note"}</button>"#,
+        1,
+    );
+    let mut app = Harness::members(compile(&direct), &[1, 2], Some(1)).await;
+    let provider = app.watch_provider("Note", 1).await;
+    let result = app.fire(provider, click("Note")).await;
+    assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(provider).one("button").text, "Pinned");
+    for (viewer, expected) in [(0, "PinnedNotePollPoll"), (1, "NoteNotePollPoll")] {
+        assert_eq!(app.view(viewer).one("nav").text, expected);
+        app.reload(viewer).await;
+        assert_eq!(app.view(viewer).one("nav").text, expected);
+    }
+    app.shutdown().await;
+}
