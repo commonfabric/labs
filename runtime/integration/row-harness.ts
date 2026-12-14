@@ -402,7 +402,13 @@ async function followScalar(
         const lines = (pending + chunk).split("\n");
         pending = lines.pop()!;
         for (const line of lines) {
-          observe(scalar(JSON.parse(line)));
+          const delivery = JSON.parse(line);
+          // Rebinding an unchanged scalar advances the subscription without
+          // delivering a replacement value.
+          if (delivery.status === "delta" && delivery.edits.length === 0) {
+            continue;
+          }
+          observe(scalar(delivery));
           ready.resolve();
         }
       },
@@ -481,15 +487,17 @@ export async function gotoRow(page: Page, view: AppView, identity?: Identity) {
     throw new Error("Row navigation requires a test identity");
   }
   const { key, did } = await user(identity.did());
-  if (!homes.has(did)) {
-    homes.set(
-      did,
-      run(identity, "home", "setup", "patterns-row/system/home/main.tsx"),
-    );
-  }
-  await homes.get(did);
   let address: string;
   if ("builtin" in view && view.builtin === "home") {
+    // Visiting another space must preserve the fresh principal's lack of
+    // a Home. Installing one changes resolution of optional Home wishes.
+    if (!homes.has(did)) {
+      homes.set(
+        did,
+        run(identity, "home", "setup", "patterns-row/system/home/main.tsx"),
+      );
+    }
+    await homes.get(did);
     address = `cf://${server.host}/${did}/~root`;
   } else if (
     "spaceDid" in view &&

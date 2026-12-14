@@ -801,6 +801,19 @@ async fn instantiate_root(
     entry: &str,
     modules: &[(&str, &str)],
 ) -> (FrameMessage, commonfabric_core_compiler::PlanLock) {
+    let (frame, lock, _) =
+        instantiate_bound_root(server, entry, modules, |_| Default::default()).await;
+    (frame, lock)
+}
+
+async fn instantiate_bound_root(
+    server: &Server,
+    entry: &str,
+    modules: &[(&str, &str)],
+    bindings: impl FnOnce(
+        &commonfabric_core_compiler::PlanLock,
+    ) -> std::collections::BTreeMap<u32, Value>,
+) -> (FrameMessage, commonfabric_core_compiler::PlanLock, Space) {
     use commonfabric_core_compiler::PlanLock;
     use commonfabric_core_ir::plan::LineageId;
 
@@ -843,7 +856,7 @@ async fn instantiate_root(
     let args = arguments(
         &[
             (1, Value::Bytes(lineage.0.to_vec())),
-            (2, Value::Record(Default::default())),
+            (2, Value::Record(bindings(&lock))),
             (3, Value::Bool(true)),
         ]
         .into(),
@@ -854,7 +867,7 @@ async fn instantiate_root(
         event(target, 2, SpaceVerbId::Instantiate, args, None),
     )
     .await;
-    (frame, lock)
+    (frame, lock, target)
 }
 
 async fn fresh_ui(entry: &str, modules: &[(&str, &str)]) {
@@ -875,6 +888,70 @@ async fn fresh_ui(entry: &str, modules: &[(&str, &str)]) {
         let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), viewer).await;
         socket::subscription(browser, id(10).to_vec(), instance.clone(), false, *view).await;
     }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn bound_root_counter_releases_the_current_value_after_rebind_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let input = |lock: &commonfabric_core_compiler::PlanLock| {
+        *lock
+            .exports
+            .active
+            .iter()
+            .find(|(name, _)| name.starts_with("input:") && name.ends_with(".value"))
+            .unwrap()
+            .1
+    };
+    let (frame, lock, target) = instantiate_bound_root(
+        &server,
+        "main.tsx",
+        &[(
+            "main.tsx",
+            include_str!("../../../../patterns-row/examples/counter/main.tsx"),
+        )],
+        |lock| [(input(lock), Value::Number(0))].into(),
+    )
+    .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let view = lock.views.active["entry#Counter.[UI]"];
+    let app: Space = (id(10), instance.as_slice().try_into().unwrap());
+    let subscribe_ui = |addr, value| async move {
+        let browser = socket::authenticate_url(format!("ws://{addr}/ws"), 1).await;
+        let (_, first) =
+            socket::subscription(browser, app.0.to_vec(), app.1.to_vec(), true, view).await;
+        assert_value(&first.rows, Value::Number(value));
+    };
+    subscribe_ui(server.addr, 0).await;
+    let mut owner = server.connect(1).await;
+    let next = Value::Number(42f64.to_bits());
+    let args = arguments(
+        &[
+            (1, Value::Bytes(instance.clone())),
+            (2, Value::Int(input(&lock).into())),
+            (3, next.clone()),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let rebound = invoke(&mut owner, event(target, 5, SpaceVerbId::Bind, args, None)).await;
+    result(&rebound);
+    assert_value(
+        &rows(
+            &mut owner,
+            app,
+            lock.views.active["entry#Counter.value"],
+            None,
+        )
+        .await,
+        next,
+    );
+    server.stop().await;
+    let server = Server::start(dir.path(), 99).await;
+    subscribe_ui(server.addr, 42f64.to_bits()).await;
     server.stop().await;
 }
 

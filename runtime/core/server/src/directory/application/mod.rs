@@ -365,7 +365,7 @@ impl Execution<'_> {
         if let Some(ui) = &installed.ui {
             ui.bind(plan, &mut policy, &store, actor)?;
         }
-        if !configured {
+        if !configured || (!bindings.is_empty() && policy.inputs.is_empty()) {
             bind_inputs(
                 plan,
                 installed.lock.as_deref(),

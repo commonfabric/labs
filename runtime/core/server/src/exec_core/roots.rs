@@ -459,8 +459,14 @@ impl BrowserBindings {
         let mut instances = Vec::new();
         for (&hash, asset) in self.assets.installed_plans() {
             let lineage = asset.installed.verified().header.lineage;
+            let state = &self.installations[&lineage];
+            state.apply_bindings(
+                store,
+                lineage,
+                self.identity.as_ref().ok_or("Missing mint")?,
+            )?;
             instances.push(Instance {
-                id: Id::from_bytes(self.installations[&lineage].owner),
+                id: Id::from_bytes(state.owner),
                 plan: hash,
                 lineage,
                 owner: None,

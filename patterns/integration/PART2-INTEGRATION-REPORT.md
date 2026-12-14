@@ -1,6 +1,107 @@
 # Part 2 integration tracker
 
-## Wave 73b
+## Wave 74a
+
+**One of four rerun pattern files passed in Chrome.** The four files contain
+five suites and 33 steps. Wave 73b recorded five failed suites and 33 failed
+steps. The rerun passed one suite and three steps. Four suites and 30 steps
+failed. No rerun reported a sink violation or subscription refusal.
+
+| Pattern file                                           | Steps passed | Steps failed | Last result                                                                                                           |
+| ------------------------------------------------------ | -----------: | -----------: | --------------------------------------------------------------------------------------------------------------------- |
+| [Counter](./counter.test.ts)                           |            3 |            0 | Chrome showed the initial 0th ordinal, the live 42nd and the 42nd after refresh.                                      |
+| [Code editor](./cf-code-editor.test.ts)                |            0 |           28 | All 28 mounted. Both suites wait for CodeMirror's `_editorView`. The row control has a shadow textarea.               |
+| [FabriChat](./fabrichat.test.ts)                       |            0 |            1 | Chrome rendered Conversations, Members and Send. The test timed out waiting for `globalThis.commonfabric?.rt.idle()`. |
+| [Composer drafts](./fabrichat-composer-drafts.test.ts) |            0 |            1 | The same chat view rendered. The test could not fill `#wish-profile-name-input`.                                      |
+
+The inventory combines these four results with the other 16 files attempted in
+Wave 73b. Counter uses the row setup with its original test steps. No editor
+cursor, profile, message or draft behavior passed in this rerun.
+
+| Result                         | Original 145 | All top-level files |
+| ------------------------------ | -----------: | ------------------: |
+| passes-unchanged               |            0 |                   0 |
+| passes-setup-only              |            1 |                   1 |
+| needs-step-or-assertion-change |           14 |                  14 |
+| fails                          |            5 |                   5 |
+| not-run                        |          125 |                 126 |
+| Total                          |          145 |                 146 |
+
+### What changed in the rerun
+
+- The renderer rejected whole constant styles on the mount at change 0. The
+  style sink accepts the Counter's `font-variant-numeric:tabular-nums` and the
+  editor's `background:#f5f5f5` with restricted value checks. A separate Chrome
+  probe confirmed both styles, the default-only Counter's 0th ordinal and the
+  editor's textarea. The sink tests still reject image sources and unsafe
+  declarations.
+- An explicit zero left the root value on the instance without the input columns
+  used by the browser. The server resolves the value and writable slots from the
+  saved lock and materializes the labeled space singleton before the first view.
+  A rebind retires the engine. The shell reconnects after the requested restart
+  delay, and the independent observer skips empty deltas when the same value is
+  bound twice.
+- The harness sets up Home on a Home visit. Eager setup registered a Home
+  without a `profile` export. An optional wish can resolve to absence for a
+  fresh user, while a registered Home with an unavailable export still causes
+  refusal. Both fresh chat views asked the user to set a display name. The
+  sidebar reported “Personal directory not installed” and the shell showed that
+  recording the device delegation was pending.
+
+### Wave 74a reproduction
+
+Run in zsh from the worktree root. These runs used the local debug build based
+on `0d554acecf`, Deno 2.9.8 and Google Chrome 159.0.8154.58 on macOS with
+`--use-mock-keychain --password-store=basic`. The harness stops each server by
+PID and waits for exit. The shell fixtures allocate their own ephemeral loopback
+ports. Run each batch independently.
+
+```sh
+export CF_ROW_TARGET="$PWD/runtime/core/target"
+unset CF_ROW_SERVER
+(cd runtime/core && cargo build --locked -p commonfabric-core-cf-row)
+deno task row-assets
+export CF_INTEGRATION_ENGINE=row CF_WAIT_FOR_CONDITION_TIMEOUT_MS=10000 PIPE_CONSOLE=1
+CF_ROW_TEST_PORT=8267 deno test -A --frozen --no-check --shuffle=74 patterns/integration/{counter,fabrichat,fabrichat-composer-drafts}.test.ts
+CF_ROW_TEST_PORT=8268 CF_WAIT_FOR_CONDITION_TIMEOUT_MS=3000 deno test -A --frozen --no-check --shuffle=74 patterns/integration/cf-code-editor.test.ts
+CF_ROW_TEST_PORT=8269 deno test -A --frozen --shuffle=74 runtime/shell/test/{row-shell-browser,row-entry,row-assets}.test.ts
+CF_ROW_TEST_PORT=8270 deno test -A --frozen --shuffle=74 runtime/integration/test/row-{harness,scalar}.test.ts runtime/row-client/{src/render/css,test/sinks}.test.ts
+```
+
+The first batch passed one suite and failed two in 41s. The editor batch failed
+two suites in 1m36s. Outside the inventory, the three shell suites passed all
+five steps in 1m37s. The four harness, scalar and sink suites passed all 38
+steps in 11s. The browser Wasm matched the worktree baseline byte for byte at
+1,145,028 bytes raw and 409,843 bytes compressed with gzip (0 B change). The
+size check still warns at 250,000 compressed bytes.
+
+### Standalone style probe
+
+```sh
+CF_ROW_TEST_PORT=8271 deno eval --frozen 'import { Identity } from "@commonfabric/identity";
+import { Browser } from "./runtime/integration/browser.ts";
+import { acquireRowServer, createRowSpace, gotoRow, installRowPattern } from "./runtime/integration/row-harness.ts";
+await using cleanup = new AsyncDisposableStack();
+cleanup.defer(await acquireRowServer());
+const browser = await Browser.launch({headless: true});
+cleanup.defer(() => browser.close());
+const page = await browser.newPage();
+const identity = await Identity.generate({implementation: "noble"});
+for (const name of ["counter", "cf-code-editor-cell"]) {
+  const spaceDid = await createRowSpace(identity);
+  const pieceId = await installRowPattern(identity, spaceDid, "examples/" + name + "/main.tsx");
+  await gotoRow(page, {spaceDid, pieceId}, identity);
+  console.log(name, await page.evaluate(() => ({
+    font: document.querySelector("#counter-result")?.previousElementSibling?.getAttribute("style"),
+    ordinal: document.querySelector("#counter-result")?.textContent,
+    editor: !!document.querySelector("cf-code-editor")?.shadowRoot?.querySelector("textarea"),
+    bg: document.querySelector("#content-display")?.getAttribute("style"),
+    error: document.querySelector("body > p")?.textContent
+  })));
+}'
+```
+
+## Wave 73b baseline
 
 **20 of 146 files attempted in Chrome. No whole file passed.** Two cases in
 [cf-checkbox](./cf-checkbox.test.ts) passed on both runs. The third case could
@@ -26,7 +127,7 @@ at a legacy browser contract. A product change could also satisfy that contract.
 failures, including before a test body starts. A successful sign-in or CLI
 operation alone earns no pass.
 
-## What Chrome reached
+### What Chrome reached
 
 - **Lunch Poll** committed the root and both writers saw “Where should we eat?”
   and “Join poll”. [The active-space check](./cfc-browser-helpers.ts) waits for
@@ -54,7 +155,7 @@ operation alone earns no pass.
   [The view check](./topics-navigation-helpers.ts) waits for
   `globalThis.app?.serialize()`. No write or timing sample ran.
 
-## Where setup or rendering failed
+### Where setup or rendering failed
 
 | Target                                         | First observed failure                                                                                                                                                                                                                                                                                      |
 | ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -79,7 +180,7 @@ require its idle and demand APIs. No browser globals, selectors, cells or test
 results are synthesized. All 56 existing `it(...)` calls across the 11 edited
 pattern suites match the base byte for byte.
 
-## Reproduction
+### Reproduction
 
 The test checkout starts at `fc32b89aa3`. Runs use macOS Google Chrome
 159.0.8154.58, Deno 2.9.8 and the shared debug binary directly. The launcher
@@ -126,7 +227,7 @@ same six-file command with `CF_ROW_TEST_PORT=8288` took 1m13s, including 1s and
 682ms for those two steps. Neither run produced a file for `passes-setup-only`
 or `passes-unchanged`.
 
-### Checks outside the inventory
+#### Checks outside the inventory
 
 ```sh
 for port in 8293 8294; do
@@ -145,7 +246,7 @@ With `CF_INTEGRATION_ENGINE` unset,
 1m9s, with both opt-in suites ignored. This covers the integration package. The
 legacy pattern browser suite remains unverified.
 
-### Standalone mounts
+#### Standalone mounts
 
 There is no dedicated top-level browser test for Form Demo, Multi-option
 Selection or Text Swapper. The separate probe below uses the same Chrome and
@@ -198,7 +299,7 @@ equivalent behavior.
 | [cellset-lww.test.ts](./cellset-lww.test.ts)                                                                       | Drafted chat                        | Multi   | `not-run`                        | Concurrent writes to a bound scalar cell.                                                             |
 | [cf-checkbox.test.ts](./cf-checkbox.test.ts)                                                                       | Checkbox cell and disabled fixture  | Shell   | `needs-step-or-assertion-change` | Two cases pass. Click requires viewSettled. Disabled fixture missing.                                 |
 | [cf-code-editor-collaboration.test.ts](./cf-code-editor-collaboration.test.ts)                                     | Collaborative code editor           | Shell   | `not-run`                        | No port of the two-browser editor fixture or cell observer.                                           |
-| [cf-code-editor.test.ts](./cf-code-editor.test.ts)                                                                 | Code editor cell                    | Shell   | `fails`                          | All 28 mounts report sink-violation at change 0.                                                      |
+| [cf-code-editor.test.ts](./cf-code-editor.test.ts)                                                                 | Code editor cell                    | Shell   | `needs-step-or-assertion-change` | All 28 mounts succeeded. The control has no CodeMirror _editorView.                                   |
 | [cf-iframe-bridge-multi-user.test.ts](./cf-iframe-bridge-multi-user.test.ts)                                       | Iframe bridge                       | Shell   | `not-run`                        | Guest bridge and per-user host cells.                                                                 |
 | [cf-render-handler-child.test.ts](./cf-render-handler-child.test.ts)                                               | Handler child render                | Shell   | `not-run`                        | Child computation and mount under cf-render.                                                          |
 | [cf-render.test.ts](./cf-render.test.ts)                                                                           | Nested counter and subpath          | Shell   | `not-run`                        | No corresponding cf-render fixtures.                                                                  |
@@ -218,7 +319,7 @@ equivalent behavior.
 | [collection-naming-concurrency.test.ts](./collection-naming-concurrency.test.ts)                                   | Collection naming                   | Other   | `not-run`                        | Concurrent legacy named member creation.                                                              |
 | [collection-naming-member-name.test.ts](./collection-naming-member-name.test.ts)                                   | Collection naming board             | Other   | `not-run`                        | Reads stored member names in another runner session.                                                  |
 | [convergence-storm.test.ts](./convergence-storm.test.ts)                                                           | Convergence chat and storm fixtures | Multi   | `not-run`                        | Runner session fan-out and observer convergence.                                                      |
-| [counter.test.ts](./counter.test.ts)                                                                               | Counter                             | Shell   | `fails`                          | First views reject the bound counter with InvalidInput in all three cases.                            |
+| [counter.test.ts](./counter.test.ts)                                                                               | Counter                             | Shell   | `passes-setup-only`              | All three steps passed with a bound zero, live rebind and refresh.                                    |
 | [data-file-multi-runtime.test.ts](./data-file-multi-runtime.test.ts)                                               | Data file                           | Multi   | `not-run`                        | Legacy program bundle and attached file access.                                                       |
 | [default-app.test.ts](./default-app.test.ts)                                                                       | Default app and Notebook            | Shell   | `not-run`                        | No rebuilt default app or Notebook. Uses pattern source routes and optional worker profiling.         |
 | [delay-proxy.test.ts](./delay-proxy.test.ts)                                                                       | Delay proxy and space access        | Multi   | `not-run`                        | Transport timing control for runner workers.                                                          |
@@ -227,7 +328,7 @@ equivalent behavior.
 | [drag-drop-demo.test.ts](./drag-drop-demo.test.ts)                                                                 | Drag and drop                       | Shell   | `not-run`                        | No port of the dragged item cell fixture.                                                             |
 | [drag-reorder-list.test.ts](./drag-reorder-list.test.ts)                                                           | Drag reorder list                   | Shell   | `not-run`                        | No port of the reordered drag source fixture.                                                         |
 | [fabrichat-add-offer-multi-runtime.test.ts](./fabrichat-add-offer-multi-runtime.test.ts)                           | FabriChat offers                    | Multi   | `not-run`                        | Room addition by address and offer delivery.                                                          |
-| [fabrichat-composer-drafts.test.ts](./fabrichat-composer-drafts.test.ts)                                           | FabriChat room                      | Shell   | `fails`                          | Root committed. Subscription refused during read_view.                                                |
+| [fabrichat-composer-drafts.test.ts](./fabrichat-composer-drafts.test.ts)                                           | FabriChat room                      | Shell   | `needs-step-or-assertion-change` | Chat mounted. The profile name input was absent.                                                      |
 | [fabrichat-container-index.test.ts](./fabrichat-container-index.test.ts)                                           | FabriChat container                 | Other   | `not-run`                        | Manager and room cells track declared conversations.                                                  |
 | [fabrichat-created-room-multi-runtime.test.ts](./fabrichat-created-room-multi-runtime.test.ts)                     | FabriChat room creation             | Multi   | `not-run`                        | Manager creates a child room under server execution.                                                  |
 | [fabrichat-deleted-room.test.ts](./fabrichat-deleted-room.test.ts)                                                 | Home → FabriChat                    | Shell   | `needs-step-or-assertion-change` | Profile tab mismatch at L75 (1 case).                                                                 |
@@ -263,7 +364,7 @@ equivalent behavior.
 | [fabrichat-stamped-records-multi-runtime.test.ts](./fabrichat-stamped-records-multi-runtime.test.ts)               | FabriChat records                   | Multi   | `not-run`                        | Stamped group and notification records.                                                               |
 | [fabrichat-stamped-title-offers-multi-runtime.test.ts](./fabrichat-stamped-title-offers-multi-runtime.test.ts)     | FabriChat offers                    | Multi   | `not-run`                        | Stamped title in a group offer.                                                                       |
 | [fabrichat-update-rehearsal.test.ts](./fabrichat-update-rehearsal.test.ts)                                         | Home and FabriChat                  | Other   | `not-run`                        | Rehearses legacy source updates against stored v2 data.                                               |
-| [fabrichat.test.ts](./fabrichat.test.ts)                                                                           | FabriChat room                      | Shell   | `fails`                          | Root committed. Subscription refused during read_view.                                                |
+| [fabrichat.test.ts](./fabrichat.test.ts)                                                                           | FabriChat room                      | Shell   | `needs-step-or-assertion-change` | Chat mounted. The legacy runtime idle check timed out.                                                |
 | [fabrifile-store-profile-wish-multi-runtime.test.ts](./fabrifile-store-profile-wish-multi-runtime.test.ts)         | FabriFile store                     | Multi   | `not-run`                        | Profile wish in a linked file store.                                                                  |
 | [fabrifile-store.test.ts](./fabrifile-store.test.ts)                                                               | FabriFile store                     | Other   | `not-run`                        | Legacy store operations. No standalone row entry.                                                     |
 | [fetch-json.test.ts](./fetch-json.test.ts)                                                                         | Fetch JSON                          | Shell   | `not-run`                        | No port of the HTTP example.                                                                          |
