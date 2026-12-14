@@ -798,15 +798,19 @@ impl Machine<'_, '_, '_> {
                 if self.plan.functions[frame.function.0 as usize].kind != FunctionKind::Handler {
                     return Err(Failure::invalid_plan());
                 }
-                let datum = self
-                    .environment
-                    .world
-                    .context
-                    .get(value)
-                    .ok_or_else(Failure::policy_unavailable)?
-                    .clone();
-                self.use_read_label(&datum.label)?;
-                (*datum.value).clone()
+                if *value == ContextValue::Random {
+                    self.random()?
+                } else {
+                    let datum = self
+                        .environment
+                        .world
+                        .context
+                        .get(value)
+                        .ok_or_else(Failure::policy_unavailable)?
+                        .clone();
+                    self.use_read_label(&datum.label)?;
+                    (*datum.value).clone()
+                }
             }
             LocalGet { local } => {
                 let locals = frame.locals.borrow();

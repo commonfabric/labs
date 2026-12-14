@@ -202,7 +202,10 @@ impl<'a> Checker<'a, '_> {
                     props.insert(key.into(), Field::new(T::String.optional()));
                 }
             }
-            if tag == "cf-pattern-install" {
+            if matches!(
+                tag,
+                "cf-pattern-install" | "button" | "cf-button" | "cf-submit-input"
+            ) {
                 props.insert("data-ui-action".into(), Field::new(T::String.optional()));
             }
             if tag == "p" {

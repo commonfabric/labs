@@ -1330,18 +1330,39 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
-    pub(super) fn created_id(&mut self, site: SiteId) -> Step<Id> {
-        let ordinal = self.ordinals.entry(site).or_default();
+    fn next_id(&mut self, site: SiteId) -> Step<(Id, u64)> {
+        let counter = self.ordinals.entry(site).or_default();
+        let ordinal = *counter;
+        *counter = ordinal.checked_add(1).ok_or_else(Failure::limit)?;
         let id = mint(
             self.environment.identity,
             &Cause::Created {
                 ingress: self.ingress,
                 site,
-                ordinal: *ordinal,
+                ordinal,
             },
         );
-        self.overlay.reads.allocations.insert(id, (site, *ordinal));
-        *ordinal = ordinal.checked_add(1).ok_or_else(Failure::limit)?;
+        Ok((id, ordinal))
+    }
+
+    // The space key and ingress seed one counter stream across all handlers
+    // in the event. A retry starts with fresh ordinals. Draws never mint rows.
+    const RANDOM_SITE: SiteId = SiteId(*b"commonfabric/event-randomness/v1");
+
+    pub(super) fn random(&mut self) -> Step<Value> {
+        let (draw, _) = self.next_id(Self::RANDOM_SITE)?;
+        let bits = u64::from_be_bytes(draw.as_bytes()[..8].try_into().unwrap()) >> 11;
+        Ok(Value::Number(Number::new(
+            bits as f64 / (1u64 << 53) as f64,
+        )))
+    }
+
+    pub(super) fn created_id(&mut self, site: SiteId) -> Step<Id> {
+        if site == Self::RANDOM_SITE {
+            return Err(Failure::invalid_plan());
+        }
+        let (id, ordinal) = self.next_id(site)?;
+        self.overlay.reads.allocations.insert(id, (site, ordinal));
         Ok(id)
     }
 

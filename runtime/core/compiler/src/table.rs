@@ -809,6 +809,52 @@ pub fn language() -> Table {
             ],
         ),
         (
+            "cf-empty-state",
+            "CFEmptyState",
+            vec![("message", "?string | CellLike<string>")],
+        ),
+        (
+            "cf-link-preview",
+            "CFLinkPreview",
+            vec![("url", "?string | CellLike<string>")],
+        ),
+        (
+            "cf-message-input",
+            "CFMessageInput",
+            vec![
+                ("name", "?string"),
+                ("placeholder", "?string"),
+                ("buttonText", "?string"),
+                ("disabled", "?boolean | CellLike<boolean>"),
+                ("value", "?string | CellLike<string>"),
+                ("size", CONTROL_SIZE),
+                ("appearance", r#"?"rounded""#),
+                ("oncf-send", "?EventHandler<{ message: string }>"),
+            ],
+        ),
+        (
+            "cf-image-input",
+            "CFImageInput",
+            vec![
+                ("multiple", "?boolean"),
+                ("maxImages", "?number"),
+                ("maxSizeBytes", "?number"),
+                ("buttonText", "?string"),
+                (
+                    "variant",
+                    r#"?"default" | "primary" | "secondary" | "outline" | "ghost" | "link" | "destructive""#,
+                ),
+                ("size", r#"?"default" | "sm" | "lg" | "icon""#),
+                ("showPreview", "?boolean"),
+                ("previewSize", r#"?"sm" | "md" | "lg""#),
+                ("removable", "?boolean"),
+                ("disabled", "?boolean"),
+                ("includeData", "?boolean"),
+                ("oncf-click", "?EventHandler<any>"),
+                ("oncf-change", "?EventHandler<any>"),
+            ],
+        ),
+        (
             "cf-submit-input",
             "CFSubmitInput",
             vec![

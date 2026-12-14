@@ -212,7 +212,7 @@ export function compileTemplate(
               throw new TemplateCompileError("Missing template constant");
             }
             const value = constants.get(attribute.value);
-            if (component) {
+            if (component && name !== "data-ui-action") {
               properties.push({
                 path,
                 name,

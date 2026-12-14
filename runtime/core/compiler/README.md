@@ -41,6 +41,25 @@ same names would share that lineage.
 With no arguments the binary runs one isolated request using framed standard
 input and output. The filesystem mode calls `compile_in_process` directly.
 
+## Handler draws and display properties
+
+A handler can call `ctx.random()` for the next number in `[0, 1)`. Each draw
+uses a separate ordinal in a stream keyed by the space identity and event
+ingress. Replaying the same ingress with the same space key starts the same
+stream. The evaluator receives those two inputs independently of the host's
+recorded `random_seed` field. Views cannot draw. Use `Number.isFinite(n)` to
+check a numeric result, including one computed in a view.
+
+The `data-ui-action` attribute takes a nonempty quoted string on `button`,
+`cf-button`, `cf-submit-input` and `cf-pattern-install`. It identifies the
+control in the DOM. A name by itself supplies no gesture evidence.
+
+The component table accepts `cf-empty-state`, `cf-link-preview`,
+`cf-message-input` and `cf-image-input`. Their property bindings require public
+values. A preview URL must also pass the HTTP or HTTPS destination check.
+Component registration does not add a browser control implementation or extend
+the event payload types the verifier accepts.
+
 ## Linked patterns
 
 Select an entry with a default export or a single top-level pattern in the entry

@@ -1730,6 +1730,19 @@ impl<'a> Lower<'a, '_> {
     }
 
     fn call(&mut self, f: &mut Frame, c: &'a CallExpression<'a>) -> Result<Option<Value>> {
+        if !f.pure
+            && c.arguments.is_empty()
+            && matches!(self.binding(f, &c.callee), Some(Binding::ContextField(name)) if name == "random")
+        {
+            let trace = Trace::from([self.influence(f, "random", c.span, None, true)]);
+            return Ok(Some(f.push(
+                self.ty(TypeDef::Number),
+                Operation::Context {
+                    value: ContextValue::Random,
+                },
+                trace,
+            )));
+        }
         let fail = || {
             self.graph
                 .error(&f.file, c.span, "PLAN-4", "call a resolved helper")

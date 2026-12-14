@@ -513,7 +513,6 @@ const createProfile = handler<{ name: string }, Picker>(
       return;
     }
     state.profiles.push({ name: label, lastUsed: time, retired: false });
-    if (state.defaultProfile === "") state.defaultProfile = label;
   },
 );
 

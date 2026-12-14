@@ -431,75 +431,77 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                 </cf-tab-panel>
                 <cf-tab-panel value="profile">
                   {state.tab === "profile" && (
-                    <section style="padding:20px 24px">
+                    <section id="profile-picker" style="padding:20px 24px">
                       <h2 style="font-size:19px;margin:0 0 16px">Profile</h2>
                       <div id="home-profile-summary">
                         {state.profiles.length === 0 && <p>No profiles yet.</p>}
-                        {state.profiles.toSorted((a, b) =>
-                          b.lastUsed - a.lastUsed
-                        )
-                          .map(
-                            (profile) => (
-                              <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:12px">
-                                <cf-avatar style="background-color:#dff4ea;color:#1b6051;font-weight:700">
-                                  {profile.name.slice(0, 1)}
-                                </cf-avatar>
-                                <strong style="flex-grow:1">
-                                  {profile.name}
-                                </strong>
-                                {!profile.retired &&
-                                  state.profileName.trim() !== "" && (
+                        {state.profiles.map(
+                          (profile) => (
+                            <cf-hstack
+                              wrap
+                              align="center"
+                              gap="2"
+                              style="margin-bottom:12px"
+                            >
+                              <cf-avatar style="background-color:#dff4ea;color:#1b6051;font-weight:700">
+                                {profile.name.slice(0, 1)}
+                              </cf-avatar>
+                              <strong style="flex-grow:1">
+                                {profile.name}
+                              </strong>
+                              {!profile.retired &&
+                                state.profileName.trim() !== "" && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    rename({
+                                      profile,
+                                      name: state.profileName,
+                                    })}
+                                >
+                                  Rename {profile.name}
+                                </button>
+                              )}
+                              {profile.retired
+                                ? (
                                   <button
                                     type="button"
+                                    style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
                                     onClick={() =>
-                                      rename({
-                                        profile,
-                                        name: state.profileName,
-                                      })}
+                                      retire({ profile, retired: false })}
                                   >
-                                    Rename {profile.name}
+                                    Restore
                                   </button>
-                                )}
-                                {profile.retired
-                                  ? (
+                                )
+                                : profile.name === state.defaultProfile
+                                ? (
+                                  <span style="font-size:12px;background-color:#e3f5ed;padding:4px 8px;border-radius:8px">
+                                    default
+                                  </span>
+                                )
+                                : (
+                                  <div>
+                                    <button
+                                      type="button"
+                                      style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
+                                      data-ui-action="SetDefaultProfile"
+                                      onClick={() => selectProfile({ profile })}
+                                    >
+                                      Set default
+                                    </button>
                                     <button
                                       type="button"
                                       style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
                                       onClick={() =>
-                                        retire({ profile, retired: false })}
+                                        retire({ profile, retired: true })}
                                     >
-                                      Restore
+                                      Retire
                                     </button>
-                                  )
-                                  : profile.name === state.defaultProfile
-                                  ? (
-                                    <span style="font-size:12px;background-color:#e3f5ed;padding:4px 8px;border-radius:8px">
-                                      Default
-                                    </span>
-                                  )
-                                  : (
-                                    <div>
-                                      <button
-                                        type="button"
-                                        style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
-                                        onClick={() =>
-                                          selectProfile({ profile })}
-                                      >
-                                        Set default
-                                      </button>
-                                      <button
-                                        type="button"
-                                        style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
-                                        onClick={() =>
-                                          retire({ profile, retired: true })}
-                                      >
-                                        Retire
-                                      </button>
-                                    </div>
-                                  )}
-                              </div>
-                            ),
-                          )}
+                                  </div>
+                                )}
+                            </cf-hstack>
+                          ),
+                        )}
                         <cf-input
                           id="wish-profile-picker-name-input"
                           aria-label="Profile name"
@@ -511,6 +513,7 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                         />
                         <button
                           type="button"
+                          data-ui-action="CreateProfile"
                           style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
                           onClick={() =>
                             newProfile({ name: state.profileName })}
