@@ -384,7 +384,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
   {
     name: "check-key-creation",
     kind: "gate",
-    run: ["task", "check-key-creation"],
+    run: denoTask("check-key-creation"),
     // Reads every tracked production source file, since a key can be made
     // in any of them.
     reachedBy: [],
