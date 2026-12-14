@@ -686,8 +686,8 @@ async fn build_asset(State(state): State<Arc<HttpState>>, request: Request) -> R
 pub(crate) struct HttpState {
     builds: Builds,
     peers: Mutex<BTreeMap<[u8; 32], std::sync::Weak<crate::directory::Peer>>>,
+    lookups: LookupPool,
     directory: crate::directory::Directory,
-    lookups: tokio::sync::mpsc::Sender<Lookup>,
     compiler: Arc<CompilePool>,
     compile_slots: Arc<Semaphore>,
     compile_frame: usize,
@@ -836,25 +836,45 @@ type Lookup = Box<dyn FnOnce() + Send>;
 
 /// Cursor recovery can block on storage. A fixed number of workers bounds
 /// native threads independently of the number of spaces waking together.
-fn lookup_pool() -> HostResult<tokio::sync::mpsc::Sender<Lookup>> {
+struct LookupPool {
+    send: Option<tokio::sync::mpsc::Sender<Lookup>>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for LookupPool {
+    fn drop(&mut self) {
+        self.send.take();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn lookup_pool() -> HostResult<LookupPool> {
     const WORKERS: usize = 8;
     let (send, receive) = tokio::sync::mpsc::channel::<Lookup>(WORKERS);
     let receive = Arc::new(Mutex::new(receive));
+    let mut workers = Vec::with_capacity(WORKERS);
     for _ in 0..WORKERS {
         let queue = receive.clone();
         let runtime = tokio::runtime::Handle::current();
-        std::thread::Builder::new()
-            .name("row-directory".into())
-            .spawn(move || {
-                let _guard = runtime.enter();
-                loop {
-                    let next = queue.lock().expect("lookup queue").blocking_recv();
-                    let Some(run) = next else { break };
-                    run();
-                }
-            })?;
+        workers.push(
+            std::thread::Builder::new()
+                .name("row-directory".into())
+                .spawn(move || {
+                    let _guard = runtime.enter();
+                    loop {
+                        let next = queue.lock().expect("lookup queue").blocking_recv();
+                        let Some(run) = next else { break };
+                        run();
+                    }
+                })?,
+        );
     }
-    Ok(send)
+    Ok(LookupPool {
+        send: Some(send),
+        workers,
+    })
 }
 
 impl HttpState {
@@ -864,6 +884,9 @@ impl HttpState {
     ) -> HostResult<T> {
         let (reply, result) = tokio::sync::oneshot::channel();
         self.lookups
+            .send
+            .as_ref()
+            .ok_or("Directory stopped")?
             .send(Box::new(move || {
                 let _ = reply.send(run());
             }))
@@ -955,6 +978,7 @@ async fn compile_socket(
         .max_frame_size(limit)
         .on_upgrade(move |socket| async move {
             let _tracked = tracked;
+            let state = state;
             tokio::select! {
                 _ = state.stopping.cancelled() => {},
                 _ = compile_once(&state, socket, authority, slot) => {},

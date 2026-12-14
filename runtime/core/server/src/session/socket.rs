@@ -75,8 +75,9 @@ pub(super) fn upgrade(state: Arc<HttpState>, headers: HeaderMap, upgrade: RawUpg
         .max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
-            let mut socket = socket;
             let _tracked = tracked;
+            let state = state;
+            let mut socket = socket;
             let first = tokio::select! {
                 _ = state.stopping.cancelled() => return,
                 result = handshake(&state.auth, &authority, &mut socket) => result,
@@ -741,5 +742,6 @@ async fn multiplex(
     drop(sessions);
     drop(outgoing);
     while packets.recv().await.is_some() {}
+    while workers.join_next().await.is_some() {}
     result
 }
