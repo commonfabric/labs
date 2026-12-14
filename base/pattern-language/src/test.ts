@@ -147,3 +147,9 @@ export declare function control(
 
 /** Requires the stated rows in any order and allows other rows. */
 export declare function including<T>(rows: readonly T[]): Included<T>;
+
+/** Supplies one queued reply, in connector wire order, to a test sink. */
+export declare function mock(
+  sink: string,
+  response: { ok: string } | { error: string },
+): Step;

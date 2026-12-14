@@ -96,6 +96,11 @@ impl Schema<'_> {
             match &rule.trigger {
                 RuleTrigger::Demand { view } => {
                     self.view(*view)?;
+                    let effects = &self.handler(rule.handler)?.effects;
+                    require(effects.sends.is_empty(), InvalidRule)?;
+                    for &id in &effects.effects {
+                        require(self.effect(id)?.repeatable, InvalidRule)?;
+                    }
                 }
                 RuleTrigger::Freshness { seconds } => require(*seconds > 0, InvalidRule)?,
                 RuleTrigger::Schedule { schedule } => {

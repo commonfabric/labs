@@ -590,6 +590,12 @@ impl<'a> Lower<'a, '_> {
             return self.stringify(f, value);
         }
         if let Ty::Author(n) = &target {
+            if matches!(
+                n.as_str(),
+                "fetch" | "fetchText" | "generateText" | "generateObject"
+            ) {
+                return self.request_value(f, c, n);
+            }
             return self.search(f, c, &args, n);
         }
         let Ty::Method(receiver, name) = target else {

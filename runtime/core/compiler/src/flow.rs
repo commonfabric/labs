@@ -388,6 +388,11 @@ pub(crate) fn derive(
                         verb: *verb,
                     });
                 }
+                Operation::Send { handler, .. } => {
+                    effects
+                        .sends
+                        .insert(EventTarget::Handler { handler: *handler });
+                }
                 Operation::Enqueue { effect, .. } => {
                     effects.effects.insert(*effect);
                 }

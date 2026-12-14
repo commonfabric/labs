@@ -195,7 +195,7 @@ impl Ty {
             ("to", T::Number),
         ])
     }
-    fn record<const N: usize>(pairs: [(&str, Self); N]) -> Self {
+    pub(crate) fn record<const N: usize>(pairs: [(&str, Self); N]) -> Self {
         Self::Record(Rc::new(
             pairs
                 .into_iter()

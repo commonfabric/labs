@@ -17,6 +17,7 @@ use std::collections::{BTreeMap as Map, BTreeSet as Set};
 mod composition;
 mod data;
 mod derived;
+mod effects;
 mod function;
 mod interface;
 mod iteration;
@@ -63,6 +64,8 @@ struct Lower<'a, 'b> {
     sites: Map<(String, u32), String>,
     lists: Map<(String, u32), String>,
     projection: Option<(Frame, Vec<Parameter>)>,
+    request_parameters: Vec<Parameter>,
+    tools: Set<HandlerId>,
     regions: Map<(String, u32), Vec<[String; 2]>>,
 }
 
@@ -294,6 +297,8 @@ fn build(
             regions,
             lists,
             projection: None,
+            request_parameters: vec![],
+            tools: Set::new(),
         };
         for (key, name, _, _) in &handlers {
             l.handlers
@@ -309,6 +314,14 @@ fn build(
             }
         }
         l.outputs(&body_file, body, &root, outputs, &output)?;
+        for id in &l.tools {
+            if l.plan.handlers[id].exported_verb.is_none() {
+                return Err(error(
+                    "EFFECT-43",
+                    "export each dialog tool as a verb".into(),
+                ));
+            }
+        }
         for contract in implemented.remove(&root).unwrap_or_default() {
             l.provide(&root, &contract)?;
         }

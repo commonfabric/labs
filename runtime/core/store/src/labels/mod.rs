@@ -325,6 +325,12 @@ impl LabelStore {
         Ok(tx)
     }
 
+    /// Persists a verified single-use claim in the caller's sequencer batch.
+    /// Reopen this snapshot after commit to observe the new grant position.
+    pub fn consume_in_batch(&self, writer: &Writer<'_>, claim: ConsumedClaim) -> Result<()> {
+        self.batch_writer(writer)?.record_consumed_claim(claim)
+    }
+
     /// Returns the durable ID of a local, committed kernel class.
     pub fn class_id(&self, id: LabelId) -> Option<LabelClassId> {
         self.class_ids.get(&id).copied()

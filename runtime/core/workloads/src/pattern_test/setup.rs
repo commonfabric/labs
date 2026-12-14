@@ -314,7 +314,9 @@ pub(super) fn open<'a>(
         Setup::Standalone(space) => space.into_store().map_err(debug)?,
         Setup::Sequenced(store) => *store,
     };
+    let (store, effects) = effects::open(store, &instances, founder.session.principal)?;
     Ok(Runner {
+        effects,
         actors,
         session_principals: sessions,
         instances,

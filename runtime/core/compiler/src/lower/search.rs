@@ -2,7 +2,10 @@
 //! their original rows. Query operators also need the position for identity.
 use super::*;
 
-fn options<'a>(f: &Frame, e: &'a Expression<'a>) -> Result<Map<String, &'a Expression<'a>>> {
+pub(super) fn options<'a>(
+    f: &Frame,
+    e: &'a Expression<'a>,
+) -> Result<Map<String, &'a Expression<'a>>> {
     let Expression::ObjectExpression(o) = e.get_inner_expression() else {
         return Err(f.fail("use literal search options"));
     };
@@ -306,7 +309,7 @@ impl<'a> Lower<'a, '_> {
                     ));
                 }
             };
-            self.derived_request(f, c.span, &sink, &text, interval)?;
+            self.derived_request(f, c.span, &sink, &text, interval, None)?;
             return Ok(f.push(
                 ty,
                 Operation::Embedding {

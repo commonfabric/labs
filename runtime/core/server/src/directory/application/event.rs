@@ -25,7 +25,8 @@ use commonfabric_core_ir::plan::*;
 use commonfabric_core_store::{
     binding::{self, Row, Store},
     events::{Admission, EventTarget, pending_internal},
-    log::{EventOutcome, LoggedArgument, RefusalReason},
+    labels::{ConsumedClaim, LabelStore},
+    log::{EventOutcome, LoggedArgument, PlaneRecord, RefusalReason},
     schema::{Index, RelationKey},
     sequencer::{BatchLimits, BatchOptions, BatchReport, EventOverlay, QueuedEvent, Sequencer},
 };
@@ -35,7 +36,12 @@ type Prepared = (EventOverlay, Vec<OutboxRequest>);
 
 pub(super) enum Input<'a> {
     Demand(&'a Peer, &'a super::demand::Activation),
-    Verb(&'a Peer, &'a EventMessage, Role),
+    Verb(
+        &'a Peer,
+        &'a EventMessage,
+        Role,
+        Option<&'a crate::directory::Surface>,
+    ),
     Response(&'a ResponseEvent),
 }
 
@@ -116,20 +122,60 @@ impl Live {
         if peer.verified.live(now()).is_err() || !peer.active() {
             return Ok((self, rejected(ReasonClass::Policy), false));
         }
-        if branch.is_none()
-            && installed.plan.inputs.values().any(|i| {
-                i.wish
-                    .as_ref()
-                    .is_some_and(|w| w.source == WishSource::Home)
+        // Intern the plan's public certification shapes. The executor alone
+        // attaches witnesses after checking the actual writer and review.
+        let certificates = installed
+            .plan
+            .policies
+            .values()
+            .filter_map(|policy| {
+                let mut names = policy
+                    .condition(atom_kind::UI_ACTION)
+                    .and_then(|atom| atom.ui_contract())
+                    .map(|c| c.required_event_integrity)
+                    .unwrap_or_default();
+                if let Some(add) = policy.condition(atom_kind::ADD_INTEGRITY) {
+                    names.extend(add.parameters.first()?.certifications()?);
+                }
+                names.sort();
+                names.dedup();
+                (!names.is_empty()).then(|| commonfabric_core_kernel::Label {
+                    integrity: names
+                        .into_iter()
+                        .map(
+                            |policy_id| commonfabric_core_kernel::IntegrityAtom::PolicyCertified {
+                                policy_id,
+                                enforcer: None,
+                            },
+                        )
+                        .collect(),
+                    ..Default::default()
+                })
             })
-        {
+            .collect::<Vec<_>>();
+        let home = installed.plan.inputs.values().any(|i| {
+            i.wish
+                .as_ref()
+                .is_some_and(|w| w.source == WishSource::Home)
+        });
+        if branch.is_none() && (home || !certificates.is_empty()) {
             let mut store = self.core.into_store()?;
-            self.application.homes.prepare_labels(
-                actor,
-                &peer.verified,
-                &installed.plan,
-                &mut store,
-            )?;
+            if home {
+                self.application.homes.prepare_labels(
+                    actor,
+                    &peer.verified,
+                    &installed.plan,
+                    &mut store,
+                )?;
+            }
+            if !certificates.is_empty() {
+                LabelStore::open(&store)?.write(&mut store, |tx| {
+                    for label in certificates {
+                        tx.intern_class(label)?;
+                    }
+                    Ok(())
+                })?;
+            }
             self.core = SpaceInstance::open(store, settings.sender_role)?;
             settings.configure(&mut self.core);
         }
@@ -216,13 +262,11 @@ impl Live {
                     .find(|a| a.matches(installed.hash, message.handler));
                 let prepared = if queued.byte_len() > limits.max_bytes {
                     Err(ReasonClass::Budget)
-                } else if (branch.is_some() && (surface.is_some() || message.evidence.is_some()))
-                    || self.verify_gesture(peer, message, surface).is_err()
-                {
+                } else if branch.is_some() && (surface.is_some() || message.evidence.is_some()) {
                     Err(ReasonClass::Evidence)
                 } else {
                     self.execution().run(
-                        Input::Verb(peer, message, required),
+                        Input::Verb(peer, message, required, surface),
                         &installed,
                         instance,
                         handler,
@@ -478,7 +522,7 @@ impl Execution<'_> {
         let actor = PrincipalId(event.principal);
         let declined = |d| {
             let outcome = match input {
-                Input::Verb(_, m, _) => invocation(self.generation, m, d, false),
+                Input::Verb(_, m, ..) => invocation(self.generation, m, d, false),
                 Input::Response(_) | Input::Demand(..) => {
                     EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
                 }
@@ -486,7 +530,7 @@ impl Execution<'_> {
             Ok((EventOverlay::new(outcome), vec![]))
         };
         let (peer, definition, required) = match input {
-            Input::Verb(peer, m, required) => {
+            Input::Verb(peer, m, required, _) => {
                 let definition = verified
                     .session_handler(handler)
                     .ok_or(ReasonClass::NotFound)?;
@@ -538,7 +582,61 @@ impl Execution<'_> {
                 );
             }
         }
-        let (caller, display) = policy.session(&session, 0, &labels)?;
+        let (mut caller, display) = policy.session(&session, 0, &labels)?;
+        if let Some(creator) = self.core.and_then(|core| {
+            core.instance_creator(commonfabric_core_ir::identity::Id::from_bytes(instance))
+        }) {
+            caller.bind_owner(did(&creator.0).as_str().into());
+        }
+        let mut claim = None;
+        if let Input::Verb(peer, message, _, surface) = input {
+            use commonfabric_core_exec::cfc::ReviewTarget;
+            let target = if plan
+                .policies
+                .values()
+                .any(|p| p.condition(atom_kind::UI_ACTION).is_some())
+            {
+                ReviewTarget::resolve(plan, handler, |i| policy.inputs.get(&i).cloned())
+                    .map_err(|_| ReasonClass::Evidence)?
+                    .map(|(relation, contract)| {
+                        let partition = if plan.relations[&relation].scope == Scope::PerSpace {
+                            0
+                        } else {
+                            policy.partition
+                        };
+                        ReviewTarget {
+                            plan: installed.hash,
+                            handler,
+                            instance,
+                            row: client::session_key(instance, relation, partition),
+                            contract,
+                            ingress: event.ingress,
+                        }
+                    })
+            } else {
+                None
+            };
+            if surface.is_some() || target.is_some() || message.evidence.is_some() {
+                let id = crate::directory::gesture::verify_gesture(
+                    &mut self.reader.borrow_mut(),
+                    peer,
+                    message,
+                    surface,
+                    &mut caller,
+                    target,
+                )
+                .map_err(|_| ReasonClass::Evidence)?
+                .ok_or(ReasonClass::Evidence)?;
+                let consumed = ConsumedClaim {
+                    class: self.application.public,
+                    id,
+                };
+                if classes.is_consumed(&consumed) {
+                    return Err(ReasonClass::Evidence);
+                }
+                claim = Some(id);
+            }
+        }
         let query_bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let mut evaluator = Evaluator::new(
@@ -552,7 +650,7 @@ impl Execution<'_> {
         let mut values = BTreeMap::new();
         let allocations = Default::default();
         if installed.ui.is_some()
-            && let Input::Verb(_, m, _) = input
+            && let Input::Verb(_, m, ..) = input
         {
             if m.owning_row
                 .as_deref()
@@ -601,7 +699,7 @@ impl Execution<'_> {
                 fuel = plan.rules[&activation.id].budget.fuel;
                 activation.argument(self, viewer, &mut labels, &mut fuel)?
             }
-            Input::Verb(_, m, _) => {
+            Input::Verb(_, m, ..) => {
                 let argument =
                     commonfabric_core_abi::event_arguments(&m.arguments, &labels.public())
                         .ok_or(ReasonClass::Invalid)?;
@@ -728,6 +826,14 @@ impl Execution<'_> {
                         site: binding.site,
                         ordinal: *ordinal,
                         payload_bytes: match &*payload.value {
+                            Value::Record(_)
+                                if !effect.repeatable && matches!(input, Input::Verb(..)) =>
+                            {
+                                commonfabric_core_exec::outbox::native::Request::public(
+                                    payload, &labels, false,
+                                )
+                                .ok_or(ReasonClass::Policy)?
+                            }
                             Value::Record(_) => {
                                 let Input::Demand(_, activation) = input else {
                                     return Err(ReasonClass::Policy);
@@ -884,7 +990,12 @@ impl Execution<'_> {
             next.space = positions.space + u64::from(space || installed.branch.is_some());
             next.user = user.then(|| positions.user.unwrap_or_default() + 1);
         }
-        if let Input::Verb(_, m, _) = input {
+        if let Input::Verb(_, m, ..) = input {
+            if let Some(claim) = claim {
+                overlay
+                    .plane_records
+                    .push(PlaneRecord::ConsumedClaim { claim });
+            }
             overlay.commit_decision = invocation(self.generation, m, disposition, true);
         }
         if installed.branch.is_some() {
@@ -1226,6 +1337,14 @@ fn commit(
             stored.visibility.insert(index, label);
         }
     }
+    let claims = match overlay.plane_records.as_slice() {
+        [] => None,
+        [PlaneRecord::ConsumedClaim { claim }] => Some((
+            *claim,
+            LabelStore::open(store).map_err(|_| binding::Error::Format("Cannot load claims"))?,
+        )),
+        _ => return Err(binding::Error::Format("Invalid application claims")),
+    };
     let mut sequencer = Sequencer::open(store, limits)?;
     let time = time.max(sequencer.coarse_time_ms());
     let text = ExecSpaceCore::directory_text(
@@ -1252,7 +1371,15 @@ fn commit(
             derive: Some(&mut prepare),
             write_plane: Some(Box::new(|writer, records| {
                 if !records.is_empty() {
-                    return Err(binding::Error::Format("Unsupported plane records"));
+                    let Some((id, labels)) = &claims else {
+                        return Err(binding::Error::Format("Unexpected claim"));
+                    };
+                    if records != [PlaneRecord::ConsumedClaim { claim: *id }] {
+                        return Err(binding::Error::Format("Mismatched claim"));
+                    }
+                    labels
+                        .consume_in_batch(writer, ConsumedClaim { class: 0, id: *id })
+                        .map_err(|_| binding::Error::Format("Cannot consume review nonce"))?;
                 }
                 if let Some(proof) = proof {
                     writer.record_provenance(ingress, &proof)?;
@@ -1281,6 +1408,12 @@ fn commit(
             Ok(prepared.take().expect("single event"))
         },
     );
+    if let (Ok(batch), Some((id, _)), Some((peer, _, _))) = (&report, claims, caller)
+        && batch.accepted == 1
+        && let Ok(mut reviews) = peer.reviews.lock()
+    {
+        reviews.remove(&crate::auth::hex(&id));
+    }
     // Only the WAL guard confirms rollback. Retire the projections so a
     // retried event can commit before the next demand rebuilds them.
     if matches!(report, Err(binding::Error::WalBudgetExceeded)) {
@@ -1409,7 +1542,7 @@ impl super::Worker {
         };
         let prepared = execution
             .run(
-                Input::Verb(peer, &message, required),
+                Input::Verb(peer, &message, required, None),
                 &installed,
                 instance,
                 handler,

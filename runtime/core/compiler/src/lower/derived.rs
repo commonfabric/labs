@@ -11,6 +11,7 @@ impl Lower<'_, '_> {
         sink: &str,
         payload: &Value,
         interval: i64,
+        native: Option<(InputId, u32)>,
     ) -> Result<()> {
         let Some(path) = self.sites.get(&(frame.file.clone(), span.start)) else {
             return Err(self.graph.error(
@@ -32,6 +33,11 @@ impl Lower<'_, '_> {
         let handler = HandlerId(self.lock.handlers.active[path]);
         let receiver = HandlerId(self.lock.handlers.active[&format!("{path}/receive")]);
         let view = ViewId(self.lock.views.active[path]);
+        let dialog = self
+            .lock
+            .handlers
+            .active
+            .contains_key(&format!("{path}/add"));
         let query = QueryId(view.0);
         let bytes = self.ty(TypeDef::Bytes);
         let int = self.ty(TypeDef::Int);
@@ -39,7 +45,11 @@ impl Lower<'_, '_> {
 
         // The rule template computes SHA-256 after resolving the sink binding.
         // Its digest is a caller parameter alongside the evaluated payload.
-        let types = [payload.ty, bytes, int];
+        let types = if native.is_some() {
+            vec![payload.ty, int]
+        } else {
+            vec![payload.ty, bytes, int]
+        };
         let row_type = self.ty(TypeDef::Row {
             fields: types
                 .iter()
@@ -48,7 +58,10 @@ impl Lower<'_, '_> {
                 .collect(),
         });
         let mut request = self.frame(file, true);
-        let values = types.map(|ty| request.param(ty));
+        let values = types
+            .iter()
+            .map(|&ty| request.param(ty))
+            .collect::<Vec<_>>();
         let row = self.value_record(&mut request, row_type, &values);
         request.block.exit = Exit::Return {
             value: Some(row.id),
@@ -56,12 +69,28 @@ impl Lower<'_, '_> {
         let request = self.finish(request, row_type, false)?;
 
         let mut projection = self.frame(file, true);
-        let arguments = types.map(|ty| projection.param(ty).id);
+        let (arguments, parameters, inputs) = if native.is_some() {
+            self.request_projection(frame, payload, &mut projection, int)?
+        } else {
+            (
+                types.iter().map(|&ty| projection.param(ty).id).collect(),
+                types[..2]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &ty)| Parameter {
+                        id: ParameterId(i as u32),
+                        ty,
+                        source: ParameterSource::Caller,
+                    })
+                    .collect(),
+                Set::new(),
+            )
+        };
         let row = projection.push(
             row_type,
             Operation::Call {
                 function: request,
-                arguments: arguments.into(),
+                arguments,
             },
             Trace::new(),
         );
@@ -78,57 +107,60 @@ impl Lower<'_, '_> {
         };
         let function = self.finish(projection, array, false)?;
         let freshness = self.constant(int, Literal::Int { value: interval });
+        let mut args = parameters
+            .iter()
+            .map(|p| QueryArgument::Parameter { id: p.id })
+            .collect::<Vec<_>>();
+        args.push(QueryArgument::Constant { id: freshness });
         let operator = Operator::ApplyWithArguments {
             sources: vec![],
             function,
             site,
-            arguments: vec![
-                QueryArgument::Parameter { id: ParameterId(0) },
-                QueryArgument::Parameter { id: ParameterId(1) },
-                QueryArgument::Constant { id: freshness },
-            ],
+            arguments: args,
         };
         self.plan.queries.insert(
             query,
             QueryDef {
-                parameters: types[..2]
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &ty)| Parameter {
-                        id: ParameterId(i as u32),
-                        ty,
-                        source: ParameterSource::Caller,
-                    })
-                    .collect(),
+                parameters,
                 nodes: vec![QueryNode { row_type, operator }],
                 output: QueryEdge {
                     node: NodeId(0),
                     row_type,
                 },
-                viewer_dependent: false,
-                inputs: Default::default(),
+                viewer_dependent: inputs.contains(&ViewInput::Viewer),
+                inputs: inputs.clone(),
                 identity: ElementIdentity::Untraced,
                 row_set_mode: RowSetMode::Strict,
                 evaluation: Evaluation::Recompute,
                 guards: vec![],
             },
         );
+        let mut inputs = inputs;
+        if let Some((input, _)) = native {
+            inputs.insert(ViewInput::Binding { input });
+        }
+        inputs.insert(ViewInput::Relation {
+            relation: RelationId(id),
+        });
         self.plan.views.insert(
             view,
             ViewDef {
                 query,
                 row_type,
                 demand: Demand::Cold,
-                inputs: [ViewInput::Relation {
-                    relation: RelationId(id),
-                }]
-                .into(),
+                inputs,
                 kept: None,
                 template: None,
                 label: LabelExpr::Dynamic,
             },
         );
-        let response = self.response_relation(RelationId(id), bytes, int);
+        let response = self.response_relation(
+            RelationId(id),
+            bytes,
+            int,
+            native.map(|(input, _)| self.plan.inputs[&input].ty),
+            dialog,
+        );
         let mut receive = self.frame(file, false);
         let settled = receive.param(response);
         self.sinks.push(Sink {
@@ -156,7 +188,7 @@ impl Lower<'_, '_> {
                 sink: Text::from(sink),
                 request,
                 response,
-                repeatable: true,
+                repeatable: !dialog,
                 receiver,
                 request_label: LabelExpr::Dynamic,
             },
@@ -190,13 +222,17 @@ impl Lower<'_, '_> {
             RuleId(id),
             RuleDef {
                 query,
-                trigger: RuleTrigger::Demand { view },
+                trigger: if dialog {
+                    RuleTrigger::Change
+                } else {
+                    RuleTrigger::Demand { view }
+                },
                 handler,
                 principal: RulePrincipal::InstalledBy,
                 mode: RuleMode::LatestState,
                 budget: RuleBudget {
                     fuel: 1_000_000,
-                    effects: 64,
+                    effects: native.map_or(64, |(_, max)| max),
                     interval_seconds: 1,
                 },
             },
@@ -204,7 +240,7 @@ impl Lower<'_, '_> {
         Ok(())
     }
 
-    fn internal_handler(
+    pub(super) fn internal_handler(
         &mut self,
         id: HandlerId,
         frame: Frame,
@@ -229,10 +265,23 @@ impl Lower<'_, '_> {
 
     // Internal slots follow the executor's response layout. The first five
     // columns are the composite key used to mint the row identity.
-    fn response_relation(&mut self, relation: RelationId, bytes: TypeId, int: TypeId) -> TypeId {
-        let fields: PlanTable<_, _> = [
-            bytes, bytes, bytes, int, int, bytes, int, bytes, int, int, bytes,
-        ]
+    pub(super) fn response_relation(
+        &mut self,
+        relation: RelationId,
+        bytes: TypeId,
+        int: TypeId,
+        output: Option<TypeId>,
+        dialog: bool,
+    ) -> TypeId {
+        let mut fields: PlanTable<_, _> = if dialog {
+            vec![
+                int, int, int, bytes, int, bytes, bytes, bytes, bytes, int, int, bytes,
+            ]
+        } else {
+            vec![
+                bytes, bytes, bytes, int, int, bytes, int, bytes, int, int, bytes,
+            ]
+        }
         .into_iter()
         .enumerate()
         .map(|(i, ty)| {
@@ -240,7 +289,7 @@ impl Lower<'_, '_> {
                 FieldId(i as u32),
                 FieldDef {
                     ty: FieldType {
-                        optional: i >= 9,
+                        optional: i >= if dialog { 5 } else { 9 },
                         ..field_type(ty)
                     },
                     nested_path: None,
@@ -252,6 +301,22 @@ impl Lower<'_, '_> {
             )
         })
         .collect();
+        if let Some(ty) = output {
+            fields.insert(
+                FieldId(fields.len() as u32),
+                FieldDef {
+                    ty: FieldType {
+                        optional: true,
+                        ..field_type(ty)
+                    },
+                    nested_path: None,
+                    storage: StorageClass::Column,
+                    default: None,
+                    floor: None,
+                    write_ceiling: None,
+                },
+            );
+        }
         let row_type = self.ty(TypeDef::Row {
             fields: fields.iter().map(|(&k, v)| (k, v.ty.clone())).collect(),
         });

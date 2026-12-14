@@ -3208,3 +3208,64 @@ fn structured_certificates_and_integrity_floors_keep_the_policy_id() {
         "PLAN-50",
     );
 }
+
+#[test]
+fn native_effect_sites_and_repeatability() {
+    use commonfabric_core_ir::plan::{EffectId, RelationId, RuleTrigger};
+    let src = r#"import {pattern,handler,fetchText,fetch,generateText,generateObject,llmDialog,type PatternState} from '@commonfabric/pattern-language';
+type State={path:string};
+const submit=handler<{value:string},State>(({value},s)=>{fetch({method:"POST",url:s.path,body:value});});
+export default pattern((s:PatternState<State>)=>{
+ const text=generateText({prompt:s.path});
+ const object=generateObject<{title:string}>({prompt:s.path});
+ const page=fetchText({url:s.path});
+ const chat=llmDialog({system:"help"});
+ return {add:chat.addMessage,stop:chat.stop,history:chat.messages,submit:submit(s),text:text.pending,title:object.result?.title ?? "",page:page.pending};
+});"#;
+    let (_, plan) = accepted(&request(src));
+    assert_eq!(plan.effects.len(), 5);
+    assert_eq!(plan.rules.len(), 4);
+    let mut demand = 0;
+    for (id, rule) in &plan.rules {
+        let effect = &plan.effects[&EffectId(id.0)];
+        let relation = &plan.relations[&RelationId(id.0)];
+        assert_eq!(relation.row_type, effect.response);
+        if let RuleTrigger::Demand { view } = rule.trigger {
+            demand += 1;
+            assert!(effect.repeatable);
+            assert_eq!(plan.views[&view].query, rule.query);
+            assert_eq!(relation.fields.len(), 12);
+            let mut invalid = plan.clone();
+            invalid.effects.get_mut(&EffectId(id.0)).unwrap().repeatable = false;
+            assert!(verify_plan(&invalid).is_err());
+        } else {
+            assert!(matches!(rule.trigger, RuleTrigger::Change));
+            assert!(!effect.repeatable);
+            assert_eq!(relation.fields.len(), 13);
+        }
+    }
+    assert_eq!(demand, 3);
+}
+
+#[test]
+fn native_rejects_unsafe_derived_requests() {
+    for expression in [
+        "generateText({prompt:s.path,repeatable:false})",
+        "fetchText({url:s.path,allow_demand:false})",
+        "fetch({url:s.path,method:'POST'})",
+        "generateObject<{field:null}>({prompt:s.path})",
+        "generateObject<{field:Writable<string>}>({prompt:s.path})",
+    ] {
+        let src = format!(
+            r#"import {{pattern,fetchText,fetch,generateText,generateObject,type Writable,type PatternState}} from '@commonfabric/pattern-language';
+export default pattern((s:PatternState<{{path:string}}>)=>{{const r={expression};return {{pending:r.pending}};}});"#
+        );
+        assert!(
+            matches!(
+                compile_in_process(&request(&src)),
+                CompileResponse::Rejected(_)
+            ),
+            "{expression}"
+        );
+    }
+}

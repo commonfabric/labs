@@ -132,61 +132,65 @@ impl Live {
         }
         .encode()
     }
+}
 
-    pub(super) fn verify_gesture(
-        &self,
-        peer: &Peer,
-        m: &EventMessage,
-        surface: Option<&Surface>,
-    ) -> Result<(), Refusal> {
-        if m.evidence.is_none() && surface.is_none() {
-            return Ok(());
-        }
-        let surface = surface.ok_or(Refusal::Endorsement)?;
-        if peer.session.acts_for || m.owning_row.is_some() {
-            return Err(Refusal::Session);
-        }
-        let signed: SignedGesture =
-            serde_json::from_slice(m.evidence.as_deref().ok_or(Refusal::Missing)?)
-                .map_err(|_| Refusal::Missing)?;
-        let evidence: trusted::Evidence =
-            serde_json::from_str(&signed.payload).map_err(|_| Refusal::Missing)?;
-        let owning_row = peer
-            .reviews
-            .lock()
-            .map_err(|_| Refusal::Commit)?
-            .get(&evidence.nonce)
-            .ok_or(Refusal::Session)?
-            .owning_row
-            .clone();
-        let reviewer = hex(&peer.id);
-        let instance = hex(&m.instance);
-        let position = self
-            .reader
-            .borrow_mut()
-            .read(|s| Ok(s.image_positions()?.space_position))
-            .map_err(|_| Refusal::Commit)?;
-        let mut tx = Approval {
-            peer,
-            surface,
-            position,
-            arguments: &m.arguments,
-        };
-        trusted::commit(
-            &ReviewCrypto,
-            &mut tx,
-            trusted::Request {
-                session: &reviewer,
-                key: &peer.session.session_signing_key,
-                instance: &instance,
-                owning_row: &owning_row,
-                action_node: &surface.action,
-                now: now(),
-                gesture: Some(&signed),
-                presence: None,
-            },
-        )
+pub(super) fn verify_gesture(
+    reader: &mut commonfabric_core_store::binding::Reader,
+    peer: &Peer,
+    m: &EventMessage,
+    surface: Option<&Surface>,
+    session: &mut commonfabric_core_exec::cfc::Session,
+    target: Option<ReviewTarget>,
+) -> Result<Option<[u8; 32]>, Refusal> {
+    if m.evidence.is_none() && surface.is_none() && target.is_none() {
+        return Ok(None);
     }
+    let surface = surface.ok_or(Refusal::Endorsement)?;
+    if peer.session.acts_for || m.owning_row.is_some() {
+        return Err(Refusal::Session);
+    }
+    let signed: SignedGesture =
+        serde_json::from_slice(m.evidence.as_deref().ok_or(Refusal::Missing)?)
+            .map_err(|_| Refusal::Missing)?;
+    let evidence: trusted::Evidence =
+        serde_json::from_str(&signed.payload).map_err(|_| Refusal::Missing)?;
+    let owning_row = peer
+        .reviews
+        .lock()
+        .map_err(|_| Refusal::Commit)?
+        .get(&evidence.nonce)
+        .ok_or(Refusal::Session)?
+        .owning_row
+        .clone();
+    let reviewer = hex(&peer.id);
+    let instance = hex(&m.instance);
+    let position = reader
+        .read(|s| Ok(s.image_positions()?.space_position))
+        .map_err(|_| Refusal::Commit)?;
+    let mut tx = Approval {
+        peer,
+        surface,
+        position,
+        arguments: &m.arguments,
+    };
+    let request = trusted::Request {
+        session: &reviewer,
+        key: &peer.session.session_signing_key,
+        instance: &instance,
+        owning_row: &owning_row,
+        action_node: &surface.action,
+        now: now(),
+        gesture: Some(&signed),
+        presence: None,
+    };
+    if let Some(target) = target {
+        session.verify_review(&ReviewCrypto, &mut tx, request, target)?;
+    } else {
+        trusted::commit(&ReviewCrypto, &mut tx, request)?;
+    }
+    Ok(Some(
+        crate::auth::decode_hex(&evidence.nonce).ok_or(Refusal::Missing)?,
+    ))
 }
 
 struct Approval<'a> {
@@ -238,14 +242,11 @@ impl Transaction for Approval<'_> {
             && commonfabric_core_abi::space::arguments(&fields).as_deref() == Some(self.arguments)
     }
     fn consume_and_apply(&mut self, action: &Action<'_>) -> Result<(), Refusal> {
-        // The connection dispatches one message at a time. No other session
-        // can present this nonce and a disconnect invalidates the entire set.
-        self.peer
-            .reviews
-            .lock()
-            .map_err(|_| Refusal::Commit)?
-            .remove(action.intent_id)
-            .ok_or(Refusal::Replay)?;
+        // The directory lock reserves the review until the sequencer
+        // persists its claim. A refused overlay leaves it unspent.
+        if self.review(action.intent_id).is_none() {
+            return Err(Refusal::Replay);
+        }
         Ok(())
     }
 }

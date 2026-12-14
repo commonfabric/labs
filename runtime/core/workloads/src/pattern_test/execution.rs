@@ -5,14 +5,14 @@ use commonfabric_core_exec::{
     cfc::Session,
     client::views,
     runtime::{
-        Change, apply_rows,
+        Change, Destination, WritePolicy, apply_rows,
         collaborative::{Address, TextWrite, durable},
     },
 };
 use commonfabric_core_kernel::{Clearance, Label};
 use commonfabric_core_store::{
     binding,
-    events::{Admission, AdmissionConfig, EventTarget, IngressReservations, ReadAdmission},
+    events::{Admission, EventTarget},
     log::{EventOutcome, LoggedArgument},
     schema::{
         RelationKey,
@@ -22,11 +22,11 @@ use commonfabric_core_store::{
 };
 use commonfabric_core_store::{instances::Source, labels::LabelStore};
 
-struct Snapshot {
-    world: World,
-    session: Session,
-    display: Clearance,
-    identity: SpaceIdentity,
+pub(super) struct Snapshot {
+    pub(super) world: World,
+    pub(super) session: Session,
+    pub(super) display: Clearance,
+    pub(super) identity: SpaceIdentity,
     partition: u32,
 }
 
@@ -222,7 +222,7 @@ impl Runner<'_> {
         )
     }
 
-    fn snapshot(&mut self, actor: usize, index: usize) -> Result<Snapshot> {
+    pub(super) fn snapshot(&mut self, actor: usize, index: usize) -> Result<Snapshot> {
         let instance = &self.instances[index];
         let plan = instance.plan.verified();
         let principal = &self.actors[self.session_principals[actor]];
@@ -398,7 +398,8 @@ impl Runner<'_> {
         if !space::admits_message(self.role(actor), space::SpaceMessageKind::Read, true) {
             return Err("read refused: not-found".into());
         }
-        let snap = self.snapshot(actor, index)?;
+        let mut snap = self.snapshot(actor, index)?;
+        self.demand(actor, index, view, &mut snap)?;
         let plan = self.instances[index].plan.verified();
         let query = plan.views[&view].query;
         let mut args = vec![];
@@ -655,6 +656,9 @@ impl Runner<'_> {
             return Ok(refused(ReasonClass::NotFound));
         };
         let mut snap = self.snapshot(actor, index)?;
+        if let Some(result) = self.dialog_command(actor, index, handler, &arg, &mut snap)? {
+            return Ok(result);
+        }
         let instance = &mut self.instances[index];
         let plan = instance.plan.verified();
         let declared = plan
@@ -665,15 +669,15 @@ impl Runner<'_> {
         if !space::admit_sender_verb(role, declared, true) {
             return Ok(refused(ReasonClass::Policy));
         }
-        let config = AdmissionConfig {
-            block_size: 1.try_into().unwrap(),
-            ..Default::default()
-        };
-        let block = IngressReservations::open(&mut self.store, config.block_size, 0, |_| Ok(()))
-            .map_err(debug)?
-            .take_block(&mut self.store)
-            .map_err(debug)?;
-        let mut queue = ReadAdmission::open(&self.store, config, block).map_err(debug)?;
+        for id in plan.effects.keys() {
+            snap.world.destinations.insert(
+                Destination::Effect(*id),
+                WritePolicy {
+                    ceiling: self.labels.public(),
+                    integrity: None,
+                },
+            );
+        }
         let principal = self.actors[self.session_principals[actor]]
             .session
             .principal;
@@ -692,7 +696,10 @@ impl Runner<'_> {
                 &format!("gesture/{actor}/{index}/{}/{}", p.generation, p.batch),
             )
         });
-        let Some(Admission::New(admission)) = queue
+        let Admission::New(admission) = self
+            .store
+            .0
+            .admission_mut()
             .admit(
                 principal,
                 target,
@@ -751,6 +758,7 @@ impl Runner<'_> {
                     field: *field,
                 })
             }) else {
+                self.store.0.admission_mut().release(&admission);
                 return Ok(refused(ReasonClass::Evidence));
             };
             let row = client::session_key(
@@ -759,6 +767,7 @@ impl Runner<'_> {
                 partition(plan.relations[&relation].scope, snap.partition),
             );
             if !snap.world.rows.contains_key(&row) {
+                self.store.0.admission_mut().release(&admission);
                 return Ok(refused(ReasonClass::Evidence));
             }
             let target = ReviewTarget {
@@ -783,6 +792,7 @@ impl Runner<'_> {
                 .verify(signer, &mut snap.session, target, &signed, self.time as u64)
                 .is_err()
             {
+                self.store.0.admission_mut().release(&admission);
                 return Ok(refused(ReasonClass::Evidence));
             }
             Some(
@@ -866,6 +876,7 @@ impl Runner<'_> {
         }
         let mut touched = std::collections::BTreeSet::new();
         let mut initial_text = Map::new();
+        let mut sends = vec![];
         for staged in &changes {
             // The durable edit consumes the preceding string. Seed the row
             // with that value even on the first write to a defaulted field.
@@ -891,6 +902,15 @@ impl Runner<'_> {
                 | Change::Remove(k)
                 | Change::Create(k, _)
                 | Change::MoveAfter(k, _) => k,
+                Change::Enqueue(id, payload) => {
+                    let req = commonfabric_core_exec::outbox::native::Request::encode(
+                        payload,
+                        &mut self.labels,
+                    )
+                    .ok_or("invalid fetch payload")?;
+                    sends.push((*id, req, staged.label.clone()));
+                    continue;
+                }
                 _ => return Err("unsupported non-row handler effect".into()),
             };
             touched.insert(key.clone());
@@ -903,6 +923,9 @@ impl Runner<'_> {
             }
         }
         let mut classes = LabelStore::open(&self.store).map_err(debug)?;
+        // The synchronous driver admits no other step until commit. Durable
+        // retry records take over once the event is queued.
+        self.store.0.admission_mut().release(&admission);
         let mut class = |v: &TimedLabel| -> Result<u32> {
             let label = self.labels.resolve(v).map_err(debug)?;
             if let Some(id) = classes.find_class(label) {
@@ -912,6 +935,26 @@ impl Runner<'_> {
                 .write(&mut self.store, |tx| tx.intern_class_shape(label))
                 .map_err(debug)
         };
+        let mut requests = vec![];
+        for (id, request, branch) in sends {
+            let effect = &plan.effects[&id];
+            let sink_id = content_hash(text(&effect.sink).as_bytes());
+            requests.push(commonfabric_core_exec::outbox::OutboxRequest {
+                sink_id,
+                site: commonfabric_core_ir::identity::SiteId(content_hash(&id.0.to_le_bytes())),
+                ordinal: requests.len() as u64,
+                payload_bytes: request.bytes,
+                request_label: class(&request.label)?,
+                branch_label: class(&branch)?,
+                grant: effects::grant(sink_id, principal),
+                expires_at_ms: i64::MAX,
+                response_target: EventTarget {
+                    instance: instance.id,
+                    handler: effect.receiver.0,
+                    owning_row: None,
+                },
+            });
+        }
         let mut records = vec![];
         let mut deletes = vec![];
         let public = self.public;
@@ -1034,40 +1077,44 @@ impl Runner<'_> {
             ..Default::default()
         };
         let mut pending = Some(overlay);
-        let report = sequencer
-            .submit(
-                vec![event],
-                &mut |_: &QueuedEvent, view: &mut OverlayView<'_>| {
-                    let mut overlay = pending.take().unwrap();
-                    for entry in &changes {
-                        let (Change::Set(key, ..) | Change::Create(key, _)) = &entry.change else {
-                            continue;
-                        };
-                        if entry.text.is_none()
-                            || plan.relations[&key.relation].scope == Scope::PerSession
-                            || !snap.world.rows.contains_key(key)
-                        {
-                            continue;
-                        }
-                        durable::stage(
-                            view,
-                            &mut overlay,
-                            entry,
-                            |address| Ok(text_field(plan.header.lineage, address)),
-                            |label| {
-                                self.labels
-                                    .resolve(label)
-                                    .ok()
-                                    .and_then(|shape| classes.find_class(shape))
-                                    .ok_or(binding::Error::Format("Missing text class"))
-                            },
-                        )?;
+        let report = commonfabric_core_exec::outbox::OutboxCheck {
+            sinks: &self.effects.sinks,
+            subject: effects::did,
+        }
+        .submit(
+            &mut sequencer,
+            vec![event],
+            options,
+            |_: &QueuedEvent, view: &mut OverlayView<'_>| {
+                let mut overlay = pending.take().unwrap();
+                for entry in &changes {
+                    let (Change::Set(key, ..) | Change::Create(key, _)) = &entry.change else {
+                        continue;
+                    };
+                    if entry.text.is_none()
+                        || plan.relations[&key.relation].scope == Scope::PerSession
+                        || !snap.world.rows.contains_key(key)
+                    {
+                        continue;
                     }
-                    Ok(overlay)
-                },
-                options,
-            )
-            .map_err(|e| format!("commit: {e:?}"))?;
+                    durable::stage(
+                        view,
+                        &mut overlay,
+                        entry,
+                        |address| Ok(text_field(plan.header.lineage, address)),
+                        |label| {
+                            self.labels
+                                .resolve(label)
+                                .ok()
+                                .and_then(|shape| classes.find_class(shape))
+                                .ok_or(binding::Error::Format("Missing text class"))
+                        },
+                    )?;
+                }
+                Ok((overlay, std::mem::take(&mut requests)))
+            },
+        )
+        .map_err(|e| format!("commit: {e:?}"))?;
         if report.accepted == 1 {
             let rows = instance.sessions.entry(actor).or_default();
             for (k, edit) in edits {
@@ -1088,7 +1135,7 @@ impl Runner<'_> {
         }
     }
 }
-fn refused(class: ReasonClass) -> Disposition {
+pub(super) fn refused(class: ReasonClass) -> Disposition {
     Disposition::Refused {
         reason: Reason::new(class),
     }

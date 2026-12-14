@@ -359,7 +359,17 @@ pub(super) fn declarations<'a>(
             .calls
             .range((body_file.clone(), span.start, 0)..(body_file.clone(), span.end, 0))
         {
-            if matches!(op, Ty::Author(name) if name == "embed") {
+            if let Ty::Author(name) = op
+                && matches!(
+                    name.as_str(),
+                    "embed"
+                        | "generateText"
+                        | "generateObject"
+                        | "fetchText"
+                        | "fetch"
+                        | "llmDialog"
+                )
+            {
                 let path = format!("{root}/request/{requests}");
                 requests += 1;
                 decl.derived_sites.push(path.clone());
@@ -367,6 +377,17 @@ pub(super) fn declarations<'a>(
                 decl.handlers
                     .extend([path.clone(), format!("{path}/receive")]);
                 decl.views.push(path.clone());
+                if name != "embed" {
+                    decl.exports.push(format!("response:{path}"));
+                }
+                if name == "llmDialog" {
+                    decl.handlers.extend([
+                        format!("{path}/add"),
+                        format!("{path}/stop"),
+                        format!("{path}/append"),
+                        format!("{path}/cancel"),
+                    ]);
+                }
                 sites.insert((module.clone(), *start), path);
             }
             // Signed slices reserve a site so later allocations keep stable paths.
@@ -424,6 +445,21 @@ pub(super) fn declarations<'a>(
                 (module.clone(), callback.body.span.start, 0)
                     ..(module.clone(), callback.body.span.end, 0),
             ) {
+                if matches!(ty,Ty::Author(n) if n=="fetch") {
+                    let path = format!(
+                        "{name}/fetch/{}",
+                        sites
+                            .values()
+                            .filter(|s| s.starts_with(&format!("{name}/fetch/")))
+                            .count()
+                    );
+                    if fresh {
+                        decl.relations.push((path.clone(), vec![]));
+                        decl.handlers.push(format!("{path}/receive"));
+                        decl.derived_sites.push(path.clone());
+                    }
+                    sites.insert((key.0.clone(), key.1), path);
+                }
                 if matches!(ty,Ty::Method(_,n) if n=="push") && graph.writes(module, site) {
                     let target = site
                         .callee

@@ -247,6 +247,9 @@ pub type View = fn(ReadContext<'_>, Option<Id>, &str) -> Result<(String, LabelCl
 /// A field verb stores the exact byte string supplied as its argument.
 pub enum Operation<'a> {
     View(View),
+    /// A declared, unit-returning verb with one string input. Its host must
+    /// stage the evaluated writes in this same dialog commit.
+    Verb,
     Write {
         relation: RelationKey,
         field: u32,
@@ -360,7 +363,14 @@ pub fn prompt(
                             "string"
                         }),
                     ),
-                    ("result", Data::text("string")),
+                    (
+                        "result",
+                        Data::text(if matches!(tool.operation, Operation::Verb) {
+                            "unit"
+                        } else {
+                            "string"
+                        }),
+                    ),
                 ])
             })
             .collect(),
@@ -494,6 +504,11 @@ struct Turn<'a, 'b> {
     next_position: i64,
 }
 
+/// Stages an exported verb under the checked model argument and its branch
+/// label. Refusal returns no writes. The caller cannot commit a partial turn.
+pub type StageVerb<'a> = dyn FnMut(&mut Store, &QueuedEvent, u32, &str, &Label) -> Result<Option<Vec<(RelationKey, Row)>>>
+    + 'a;
+
 impl Dialog<'_> {
     /// Reads trusted relation state for the rule, including pending work.
     pub fn messages(&self, store: &Store) -> Result<Vec<Message>> {
@@ -516,6 +531,17 @@ impl Dialog<'_> {
         check: &OutboxCheck<'_>,
         event: QueuedEvent,
         action: Action,
+    ) -> Result<Option<BatchReport>> {
+        self.run_with_verb(outbox, check, event, action, &mut |_, _, _, _, _| Ok(None))
+    }
+
+    pub fn run_with_verb(
+        &self,
+        outbox: &mut Outbox,
+        check: &OutboxCheck<'_>,
+        event: QueuedEvent,
+        action: Action,
+        stage: &mut StageVerb<'_>,
     ) -> Result<Option<BatchReport>> {
         let store = outbox.store();
         if self.plan != event.plan_hash
@@ -558,8 +584,8 @@ impl Dialog<'_> {
             }
             Action::Fire(handles, class) => turn.fire(handles, class)?,
             Action::Receive => turn.receive()?,
-            Action::Dispatch(id) => turn.dispatch(id, false)?,
-            Action::ApproveProposal(id) => turn.dispatch(id, true)?,
+            Action::Dispatch(id) => turn.dispatch(id, false, stage)?,
+            Action::ApproveProposal(id) => turn.dispatch(id, true, stage)?,
             Action::Stop => {
                 turn.target(self.stop, None)?;
                 if !turn.pending() && !turn.triggered() {
@@ -869,7 +895,7 @@ impl Turn<'_, '_> {
         Ok(())
     }
 
-    fn dispatch(&mut self, id: Id, approve: bool) -> Result<()> {
+    fn dispatch(&mut self, id: Id, approve: bool, stage: &mut StageVerb<'_>) -> Result<()> {
         let Some(mut row) = self
             .rows
             .iter()
@@ -927,6 +953,21 @@ impl Turn<'_, '_> {
         }];
         let viewer = make_principal(self.event.admitted_at_ms as u64, d.facts);
         let result = match &tool.operation {
+            Operation::Verb => {
+                match stage(
+                    self.outbox.store_mut(),
+                    &self.event,
+                    tool.handler,
+                    &row.text,
+                    &value,
+                )? {
+                    Some(writes) if writes.iter().all(|(relation, _)| *relation != d.relation) => {
+                        self.overlay.upserts.extend(writes);
+                        Some(("Committed".into(), class))
+                    }
+                    _ => None,
+                }
+            }
             Operation::View(read) => {
                 let context = ReadContext {
                     store: self.outbox.store(),

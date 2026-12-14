@@ -422,3 +422,108 @@ export type Text = string & {
 
 /** Reads the offsets attached to a stored text field. */
 export declare function anchorsOf(field: Text): FieldAnchors;
+
+/** A demand read at a repeatable destination configured by the host. */
+interface DemandOptions {
+  /** Installed destination name. */
+  sink?: string;
+
+  /** Permission to issue requests from a view. */
+  allow_demand?: true;
+
+  /** Repeatability declaration checked against the installation. */
+  repeatable?: true;
+
+  /** Duration of one cache bucket, in milliseconds. */
+  freshness_interval_ms?: number;
+
+  /** Maximum requests per second at this site and label class. */
+  maxRequests?: number;
+}
+
+/** An inert reply to a demand request. */
+interface DemandResult<T> {
+  /** True until the current request settles. */
+  pending: boolean;
+
+  /** Value decoded against the declared type. */
+  result?: T;
+
+  /** Failure reported instead of a result. */
+  error?: string;
+}
+
+/** A prompt for a model installed by the host. */
+interface Generation extends DemandOptions {
+  /** Text to complete. */
+  prompt: string;
+
+  /** Instructions included in the model request. */
+  system?: string;
+
+  /** Model name allowed by the destination. */
+  model?: string;
+
+  /** Generation limit. */
+  maxTokens?: number;
+}
+
+/** Requests the text field of a model response. */
+export declare function generateText(request: Generation): DemandResult<string>;
+
+/** Decodes a structured model response as plain stored data. */
+export declare function generateObject<T extends object>(
+  request: Generation & StoredTypeCheck<T>,
+): DemandResult<T>;
+
+/** Reads text at a path relative to the installed HTTP destination. */
+export declare function fetchText(
+  request: DemandOptions & { url: string },
+): DemandResult<string>;
+
+/** Reads a repeatable GET or enqueues a mutation from a handler. */
+export declare function fetch(
+  request: DemandOptions & { url: string; method?: "GET" },
+): DemandResult<string>;
+export declare function fetch(
+  request: {
+    sink?: string;
+    url: string;
+    method: "POST" | "PUT" | "DELETE" | "PATCH";
+    body?: string;
+    repeatable?: false;
+  },
+): void;
+
+/** Messages and bound actions of one durable dialog. */
+export declare function llmDialog(options: {
+  /** Installed model destination. */
+  sink?: string;
+
+  /** Text sent with each turn. */
+  system?: string;
+
+  /** Limits per dialog and per person message. */
+  budget?: {
+    turns?: number;
+    stepsPerTurn?: number;
+    hops?: number;
+    chargePerRequest?: number;
+    chargeLimit?: number;
+  };
+
+  /** Tools selected from the pattern's own exports. */
+  tools?: Record<string, Verb<{ input: string }>>;
+}): {
+  /** Conversation in turn order. */
+  messages: { role: string; state: string; text: string }[];
+
+  /** A model turn or tool call is in progress. */
+  pending: boolean;
+
+  /** Starts a turn. */
+  addMessage: Verb<{ text: string }>;
+
+  /** Stops the pending turn. */
+  stop: Verb<Record<never, never>>;
+};

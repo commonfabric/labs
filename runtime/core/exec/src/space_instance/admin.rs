@@ -490,6 +490,12 @@ impl SpaceInstance {
         !self.fenced && !self.deleted() && self.admin.instances.contains_key(&id)
     }
 
+    /// The host binds this principal when it evaluates owner-only writes.
+    pub fn instance_creator(&self, id: Id) -> Option<PrincipalId> {
+        self.live_instance(id)
+            .then(|| self.admin.instances[&id].created_by)
+    }
+
     pub(super) fn admission(&mut self, actor: PrincipalId) -> binding::Result<AdmittedEvent> {
         let target = EventTarget {
             instance: content_hash(super::SPACE_INSTANCE.as_bytes()),

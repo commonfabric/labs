@@ -14,6 +14,7 @@ use commonfabric_core_exec::{
     outbox::{
         DerivedRequestKey, DerivedRequests, OutboxCheck, PayerConfig,
         derived::{Binding, Demand, Site, request_digest},
+        native,
     },
     space_instance::{PrincipalId, SpaceInstance},
 };
@@ -109,21 +110,80 @@ impl Read {
         live: &Live,
         peer: &Peer,
         parameters: &[u8],
-    ) -> Option<Activation> {
+    ) -> Option<Vec<Activation>> {
         let installed = self.current(live, peer, None)?;
         let time = (now() / 1000 * 1000) as i64;
         let parameters = commonfabric_core_abi::view_parameters(parameters)?;
-        let (id, site, installer, binding) = self.sponsor(live, &installed, time)?;
-        Some(Activation {
-            id,
-            site,
-            installed,
-            parameters,
-            installer,
-            binding,
-            time,
-        })
+        let mut calls = vec![];
+        for (&id, rule) in &installed.plan.rules {
+            let RuleTrigger::Demand { view } = rule.trigger else {
+                continue;
+            };
+            let direct = view == self.slot && installed.plan.queries[&rule.query].inputs.is_empty();
+            let dependent = native::input(&installed.plan, id).is_some_and(|input| {
+                installed.plan.views[&self.slot]
+                    .inputs
+                    .contains(&ViewInput::Binding { input })
+            });
+            if !direct && !dependent {
+                continue;
+            }
+            let Some((site, installer, binding)) = resolve(
+                &installed,
+                self.instance(),
+                id,
+                &live.application.effects,
+                time,
+            ) else {
+                continue;
+            };
+            if !live.core.role(installer).is_some_and(|r| r.can_write()) {
+                continue;
+            }
+            calls.push(Activation {
+                id,
+                site,
+                installed: self.current(live, peer, None)?,
+                parameters: if direct { parameters.clone() } else { vec![] },
+                installer,
+                binding,
+                time,
+            });
+        }
+        (!calls.is_empty()).then_some(calls)
     }
+}
+
+// Each live activation opens a fresh dispatcher. Recover the public site's
+// interval count from its durable request headers, including pending rows.
+// A joined hit still takes precedence over a refusal for a new request.
+fn at_limit(
+    world: &commonfabric_core_exec::World,
+    site: &Site,
+    budget: &RuleBudget,
+    public: u32,
+    time: i64,
+) -> bool {
+    let limit = budget.effects as usize;
+    let interval = budget.interval_seconds.saturating_mul(1000).max(1);
+    let current = |row: &commonfabric_core_exec::Row| {
+        let field = |n| row.fields.get(&FieldId(n)).map(|v| &*v.value);
+        let Some(Value::Int(start)) = field(6) else {
+            return false;
+        };
+        *start >= 0
+            && *start as u64 / interval == time as u64 / interval
+            && matches!(field(0), Some(Value::Bytes(id)) if id.0 == site.instance)
+            && matches!(field(1), Some(Value::Bytes(id)) if id.0 == site.call_site.0)
+            && matches!(field(3), Some(Value::Int(c)) if *c == i64::from(public))
+    };
+    world
+        .rows
+        .iter()
+        .filter(|(key, row)| key.relation == site.relation.relation && current(row))
+        .take(limit)
+        .count()
+        == limit
 }
 
 impl Activation {
@@ -159,6 +219,17 @@ impl Activation {
             &authority,
         );
         let rule = &self.installed.plan.rules[&self.id];
+        if native::input(&self.installed.plan, self.id).is_some()
+            && at_limit(
+                &viewer.world,
+                &self.site,
+                &rule.budget,
+                execution.application.public,
+                self.time,
+            )
+        {
+            return Err(ReasonClass::Budget);
+        }
         let params = self
             .parameters
             .iter()
@@ -192,6 +263,21 @@ impl Activation {
                 .map(|d| &*d.value)
                 .ok_or(ReasonClass::Invalid)
         };
+        if fields.len() == 2 && native::input(&self.installed.plan, self.id).is_some() {
+            let interval = self.site.freshness_interval_ms.map_or(0, NonZeroU64::get);
+            if payload.label != labels.public()
+                || fields.get(&1).ok_or(ReasonClass::Invalid)?.label != labels.public()
+                || !matches!(field(1)?,Value::Int(v) if *v>=0 && *v as u64==interval)
+            {
+                return Err(ReasonClass::Policy);
+            }
+            return native::Request::public(
+                fields.get(&0).ok_or(ReasonClass::Invalid)?,
+                labels,
+                true,
+            )
+            .ok_or(ReasonClass::Policy);
+        }
         let bytes = match field(0)? {
             Value::Text(v) => v.index_key().to_vec(),
             Value::Bytes(v) => v.0.clone(),
@@ -223,6 +309,19 @@ pub(super) fn outbox(store: Store) -> HostResult<Outbox> {
 
 impl Live {
     pub(in crate::directory) fn activate(
+        mut self,
+        peer: &Peer,
+        sub: u32,
+        calls: Vec<Activation>,
+        settings: &CreationPolicy,
+    ) -> HostResult<Self> {
+        for call in calls {
+            self = self.activate_one(peer, sub, call, settings)?;
+        }
+        Ok(self)
+    }
+
+    fn activate_one(
         mut self,
         peer: &Peer,
         sub: u32,
@@ -308,5 +407,84 @@ impl Live {
             self.publish_response(target.instance)?;
         }
         Ok(self)
+    }
+}
+
+impl Execution<'_> {
+    /// Read only the response for this viewer's current request key. This
+    /// projection is side-effect free, including on one-shot reads.
+    pub(super) fn join_responses(
+        &self,
+        installed: &InstancePlan,
+        instance: [u8; 32],
+        caller: &commonfabric_core_exec::cfc::Session,
+        world: &mut commonfabric_core_exec::World,
+        labels: &mut LabelDictionary,
+    ) -> Option<()> {
+        let plan = &installed.plan;
+        let time = (now() / 1000 * 1000) as i64;
+        for (&id, rule) in &plan.rules {
+            if !matches!(rule.trigger, RuleTrigger::Demand { .. }) {
+                continue;
+            }
+            let Some(input) = native::input(plan, id) else {
+                continue;
+            };
+            let slot = native::Slot {
+                plan,
+                instance,
+                input,
+                relation: RelationId(id.0),
+            };
+            let Some((site, installer, binding)) =
+                resolve(installed, instance, id, &self.application.effects, time)
+            else {
+                slot.status(world, Some(Err("MissingPayer".into())), labels.public());
+                continue;
+            };
+            let verified = commonfabric_core_verify::verify_plan(plan).ok()?;
+            let result = Evaluator::new(
+                &verified,
+                world,
+                caller,
+                &self.application.identity,
+                &Default::default(),
+                &Default::default(),
+            )
+            .query(
+                rule.query,
+                &[],
+                labels,
+                rule.budget.fuel,
+                &mut Default::default(),
+            )
+            .ok()?;
+            let [row] = result.rows.as_slice() else {
+                return None;
+            };
+            let payload = row.field(FieldId(0)).ok()?;
+            let mut label = labels.join_ids(&result.existence, &row.record.label).ok()?;
+            label = labels.join_ids(&label, &payload.label).ok()?;
+            if let Value::Record(fields) = &*payload.value {
+                for v in fields.values() {
+                    label = labels.join_ids(&label, &v.label).ok()?;
+                }
+            }
+            if label != labels.public()
+                || !self.core?.role(installer).is_some_and(|r| r.can_write())
+            {
+                slot.status(world, Some(Err("Denied".into())), label);
+                continue;
+            }
+            let Some(request) = native::Request::encode(payload, labels) else {
+                slot.status(world, Some(Err("Destination".into())), label);
+                continue;
+            };
+            let key = request.key(&site, binding.sink_id, self.application.public, time as u64);
+            let error = at_limit(world, &site, &rule.budget, self.application.public, time)
+                .then(|| "Budget".to_owned());
+            request.join(world, labels, &self.application.identity, slot, key, error)?;
+        }
+        Some(())
     }
 }
