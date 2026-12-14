@@ -55,3 +55,7 @@ path = "search/tests.rs"
 [[test]]
 name = "effects-workload"
 path = "effects/tests.rs"
+
+[[test]]
+name = "chat-extensions"
+path = "chat-extensions/tests.rs"
