@@ -383,7 +383,16 @@ pub(crate) fn describe_plan(
     if let Some(bytes) = lock {
         let lock =
             commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(bytes).ok()?).ok()?;
+        let verb_fields = lock.verb_fields();
         for export in &mut exports {
+            if export.kind == ExportKind::Verb
+                && let Some(names) = verb_fields.get(&export.id)
+                && let Some(Type::Record(fields)) = &mut export.event
+            {
+                for field in fields {
+                    field.name = names.get(field.id as usize)?.clone();
+                }
+            }
             if export.kind == ExportKind::View
                 && let Some((key, _)) = lock.views.active.iter().find(|(_, id)| **id == export.id)
             {

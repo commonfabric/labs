@@ -47,8 +47,8 @@ fn build_server() -> PathBuf {
         "--locked",
         "-p",
         "commonfabric-core-server",
-        "--bin",
-        "commonfabric-row-server",
+        "-p",
+        "commonfabric-core-compiler",
     ]);
     if dir.ends_with("release") {
         build.arg("--release");
@@ -63,6 +63,10 @@ impl Server {
     }
 
     fn configured(deployment: u8, policy: Value) -> Self {
+        Self::with_mode(deployment, policy, "in-process")
+    }
+
+    fn with_mode(deployment: u8, policy: Value, mode: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         fs::create_dir(root.join("public")).unwrap();
@@ -79,13 +83,17 @@ impl Server {
             "data_dir": root, "server": did(deployment)
         });
         fs::write(root.join("config.json"), config.to_string()).unwrap();
-        Self::launch(dir, deployment)
+        Self::launch_mode(dir, deployment, mode)
     }
     fn launch(dir: TempDir, deployment: u8) -> Self {
+        Self::launch_mode(dir, deployment, "in-process")
+    }
+
+    fn launch_mode(dir: TempDir, deployment: u8, mode: &str) -> Self {
         let root = dir.path();
         let mut process = Process(
             Command::new(binary())
-                .args(["--compile-mode", "in-process"])
+                .args(["--compile-mode", mode])
                 .arg(root.join("config.json"))
                 .env_remove("CF_ROW_AUTHORITY")
                 .env("TOKIO_WORKER_THREADS", "2")
@@ -194,6 +202,143 @@ fn scalar(reply: &Value) -> &Value {
 }
 
 #[test]
+fn home_root_in_process() {
+    install_home("in-process");
+}
+
+#[test]
+fn home_root_isolated() {
+    install_home("isolated");
+}
+
+fn install_home(mode: &str) {
+    let s = Server::with_mode(9, json!({}), mode);
+    let patterns = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns-row");
+    let entry = patterns.join("system/home/main.tsx");
+    let compiler = binary().with_file_name("commonfabric-compiler");
+    assert!(
+        Command::new(compiler)
+            .current_dir(s.dir.path())
+            .arg("--compile")
+            .arg(&entry)
+            .args(["--out-dir", "out"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let lock: Value =
+        serde_json::from_slice(&fs::read(s.dir.path().join("out/root.lock")).unwrap()).unwrap();
+    let lineage = lock["lineage"].as_str().unwrap();
+    let created = s.ok(&["create", "--home", "--root", lineage]);
+    let home = created["address"].as_str().unwrap();
+    for file in [
+        "apps/topics/ui.tsx",
+        "apps/shared-note/main.tsx",
+        "system/home-protocols/main.tsx",
+        "system/fabrichat/main.tsx",
+        "system/home/main.tsx",
+    ] {
+        let path = patterns.join(file);
+        let path = path.to_str().unwrap();
+        assert_eq!(s.ok(&["check", home, path, "--first"])["status"], "checked");
+        if file == "system/fabrichat/main.tsx" {
+            assert_eq!(
+                s.ok(&["save", home, path, "--first"])["status"],
+                "committed"
+            );
+        }
+    }
+    let entry = entry.to_str().unwrap();
+    let saved = s.ok(&["save", home, entry, "--first"]);
+    assert_eq!(saved["lineage"], lineage);
+    assert_eq!(
+        saved["lock"],
+        fs::read_to_string(s.dir.path().join("out/root.lock")).unwrap()
+    );
+    assert_eq!(
+        s.ok(&[
+            "check",
+            home,
+            entry,
+            "--revision",
+            "1",
+            "--lock",
+            "out/root.lock"
+        ])["status"],
+        "checked"
+    );
+    let conflict = s.run(
+        1,
+        &["save", home, entry, "--first", "--lock", "out/root.lock"],
+        26,
+    );
+    assert_eq!(conflict["class"], "guard");
+    assert_eq!(conflict["revision"], 1);
+    let instance = s.ok(&["instantiate", home, lineage, "--root"]);
+    assert_eq!(instance["status"], "committed");
+    let root = s.ok(&["resolve", &format!("{home}/~root")]);
+    assert_eq!(root["status"], "found");
+    assert_eq!(root["target"]["kind"], "instance");
+    assert_eq!(root["target"]["lineage"], lineage);
+    assert_eq!(root["target"]["plan_hash"], saved["plan_hash"]);
+    invalid_source(&s, home);
+
+    // Replaying an upgrade needs the old NoteCard and its replacement.
+    if mode == "in-process" {
+        let directory = patterns.join("system/home");
+        for file in ["main.tsx", "model.ts"] {
+            fs::copy(directory.join(file), s.dir.path().join(file)).unwrap();
+        }
+        let cards = fs::read_to_string(directory.join("cards.tsx")).unwrap();
+        fs::write(
+            s.dir.path().join("cards.tsx"),
+            cards.replace("14px", "15px"),
+        )
+        .unwrap();
+        let branch = s.ok(&["branch", home, &saved["receipt"]["position"].to_string()]);
+        let id = branch["branch"].to_string();
+        let next = s.ok(&[
+            "save",
+            home,
+            "main.tsx",
+            "--branch",
+            &id,
+            "--revision",
+            "1",
+            "--lock",
+            "out/root.lock",
+        ]);
+        assert_ne!(next["sub_plans"], saved["sub_plans"]);
+        s.ok(&["merge", home, &id]);
+        assert_eq!(
+            s.ok(&["resolve", &format!("{home}/~root")])["target"]["plan_hash"],
+            next["plan_hash"]
+        );
+    }
+}
+
+fn invalid_source(s: &Server, space: &str) {
+    fs::write(
+        s.dir.path().join("bad.tsx"),
+        MAIN.replace("./api", "@commonfabric/pattern-language")
+            .replace("s.items.length", "s.missing"),
+    )
+    .unwrap();
+    for command in ["save", "check"] {
+        let result = s.run(1, &[command, space, "bad.tsx", "--first"], 4);
+        assert_eq!(result["class"], "invalid", "{result}");
+        let error = &result["diagnostics"][0];
+        assert_eq!(error["file"], "bad.tsx");
+        assert_eq!(error["line"], 4);
+        assert_eq!(error["code"], "Type error");
+        assert_eq!(error["message"], "unknown field missing");
+        let denied = s.run(2, &[command, space, "bad.tsx", "--first"], 21);
+        assert_eq!(denied["class"], "not-found");
+        assert_eq!(denied["diagnostics"], json!([]));
+    }
+}
+
+#[test]
 fn signed_directory_lifecycle() {
     let s = Server::start();
     let dir = s.dir.path();
@@ -285,7 +430,8 @@ fn signed_directory_lifecycle() {
         .find(|e| e["name"] == "add")
         .unwrap();
     let field = add["event"]["record"][0]["name"].as_str().unwrap();
-    let args = json!({field:"added"}).to_string();
+    assert_eq!(field, "title");
+    let args = json!({"title":"added"}).to_string();
     let view = format!("{app}/count");
     let first = s.ok(&["read", &view]);
     let verb = format!("{app}/add");
@@ -313,6 +459,7 @@ fn signed_directory_lifecycle() {
     assert_eq!(scalar(&first), &json!(0.0));
     assert_eq!(scalar(&baseline), scalar(&first));
     let reply = s.ok(&["call", &verb, &args]);
+    assert_eq!(reply["status"], "committed");
     let delta = next();
     assert_eq!(delta["status"], "delta");
     assert_eq!(scalar(&delta), &json!(1.0));

@@ -3840,6 +3840,18 @@ fn named_imports_resolve_against_verified_hashes_and_compare_type_shapes() {
     let bytes = encode_executable(&plan).unwrap();
     InstalledPlan::install_with_imports(&bytes, verified.hash(), &[&remote]).unwrap();
     assert_rejection(verify_plan(&plan).unwrap_err(), UnknownPlan(hash));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let import = InstalledPlan::from_executable(remote.plan.clone(), hash).unwrap();
+        with_plan_imports(&mut [(hash, import)].into(), || {
+            assert_eq!(verify_plan(&plan).unwrap().hash(), verified.hash());
+            with_plan_imports(&mut Default::default(), || {
+                assert_rejection(verify_plan(&plan).unwrap_err(), UnknownPlan(hash));
+            });
+            assert_eq!(verify_plan(&plan).unwrap().hash(), verified.hash());
+        });
+        assert_rejection(verify_plan(&plan).unwrap_err(), UnknownPlan(hash));
+    }
     plan.sub_plans.get_mut(&site).unwrap().bindings.insert(
         input,
         Binding::Constant {

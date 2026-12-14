@@ -121,12 +121,17 @@ fn fields<'a>(fs: &'a [Field], args: &'a Json) -> Result<Vec<(&'a Field, &'a Jso
     let object = args
         .as_object()
         .ok_or_else(|| usage("Expected JSON object"))?;
+    // A numeric source name takes precedence over another field's ID.
+    let names = fs
+        .iter()
+        .map(|field| field.name.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
     let mut pairs = vec![];
     for f in fs {
-        if let Some(v) = object
-            .get(&f.name)
-            .or_else(|| object.get(&f.id.to_string()))
-        {
+        if let Some(v) = object.get(&f.name).or_else(|| {
+            let id = f.id.to_string();
+            object.get(&id).filter(|_| !names.contains(id.as_str()))
+        }) {
             pairs.push((f, v))
         } else if !f.optional {
             return Err(usage(&format!("Missing argument {}", f.name)).into());
@@ -343,4 +348,26 @@ pub fn preview(id: [u8; 16], secret: Option<Vec<u8>>) -> Result<Vec<u8>> {
     }
     commonfabric_core_abi::space::preview(&bytes).ok_or("Invalid preview")?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numeric_field_name_cannot_supply_two_arguments() {
+        let field = |id, name: &str| Field {
+            id,
+            name: name.into(),
+            optional: false,
+            label: String::new(),
+            ty: Type::Scalar("string".into()),
+        };
+        let schema = [field(0, "1"), field(1, "title")];
+        assert!(fields(&schema, &json!({"1":"a","bogus":"b"})).is_err());
+        let args = json!({"1":"a","title":"b"});
+        let pairs = fields(&schema, &args).unwrap();
+        assert_eq!(pairs[0].1, "a");
+        assert_eq!(pairs[1].1, "b");
+    }
 }

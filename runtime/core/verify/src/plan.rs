@@ -431,8 +431,50 @@ impl InstalledPlan {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type Imports = std::collections::BTreeMap<PlanHash, InstalledPlan>;
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static IMPORTS: std::cell::RefCell<Imports> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+/// Supplies checked imports to synchronous verification during a writer turn.
+/// The previous import set is restored even when the turn unwinds.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn with_plan_imports<T>(imports: &mut Imports, turn: impl FnOnce() -> T) -> T {
+    struct Restore<'a>(&'a mut Imports);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            IMPORTS.with_borrow_mut(|active| std::mem::swap(active, self.0));
+        }
+    }
+    IMPORTS.with_borrow_mut(|active| std::mem::swap(active, imports));
+    let _restore = Restore(imports);
+    turn()
+}
+
 /// Checks canonical bounds, types, references, and declared observations.
 pub fn verify_plan(plan: &ExecutablePlan) -> Admission<VerifiedPlan<'_>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if !plan.sub_plans.is_empty() {
+        return IMPORTS.with_borrow(|installed| {
+            let targets = plan
+                .sub_plans
+                .values()
+                .filter_map(|item| match item.target {
+                    SubPlanTarget::Plan { hash } => Some(hash),
+                    SubPlanTarget::Reference { .. } => None,
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            let imports = targets
+                .iter()
+                .filter_map(|hash| installed.get(hash))
+                .collect::<Vec<_>>();
+            verify_plan_with_imports(plan, &imports)
+        });
+    }
     verify_plan_with_imports(plan, &[])
 }
 

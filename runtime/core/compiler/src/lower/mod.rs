@@ -174,6 +174,36 @@ fn build(
     {
         *key = format!("root-view:{ui}");
     }
+    // Keep the version 1 lock shape and preserve unmarked locks on replay.
+    // Each reservation pairs a declaration path with a source field. Both
+    // strings may contain punctuation, including the path separators.
+    if req.lock_mode != crate::LockMode::Check
+        || req
+            .lock
+            .as_ref()
+            .is_some_and(|lock| lock.exports.active.keys().any(|k| lock::interface_name(k)))
+    {
+        for (root, pattern) in &patterns {
+            for (name, field) in &pattern.output {
+                if let Ty::Verb(event) = &field.ty
+                    && let Some(fields) = event.fields()
+                {
+                    let path = export_path(req.lock.as_ref(), &format!("{root}.{name}"), true);
+                    for field in fields.keys() {
+                        decl.exports
+                            .push(format!("event:{}", serde_json::json!([path, field])));
+                    }
+                }
+            }
+        }
+        for (name, field) in &patterns[&selected].state {
+            if field.ty == Ty::Principal && !field.default && schema::wish(field).is_none() {
+                let path = format!("input:{selected}.{name}");
+                decl.exports
+                    .push(format!("principal:{}", serde_json::json!([path, name])));
+            }
+        }
+    }
     composition::storage(&mut patterns, &sequence, &mut decl, &graph.facts)?;
     let lineage = req.lineage(graph.analysis);
     for name in &mut decl.policies {
