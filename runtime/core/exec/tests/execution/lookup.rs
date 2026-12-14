@@ -741,3 +741,102 @@ fn tied_occurrences_and_missing_order_entries_preserve_refresh_and_fallback() {
     assert_eq!(out.unwrap().1.last().unwrap().0, key(&identity, 7).id);
     assert_eq!(counts.rows_scanned, 66);
 }
+
+#[test]
+fn projected_filter_reuse_matches_recomputation_at_every_fuel_boundary() {
+    let mut plan = fixture();
+    let refs = plan_type(&mut plan, TypeDef::Array { element: REF });
+    let boolean = plan_type(&mut plan, TypeDef::Bool);
+    let mut f = PureBody::new(vec![refs, REF]);
+    let seed = f.add(refs, Operation::ArrayNew { elements: vec![] });
+    f.add(INT, Operation::ArrayLen { array: ValueId(0) });
+    let index = f.constant(INT, ConstantId(0));
+    let mut body = PureBody::new(vec![refs, refs, INT]);
+    let item = body.array_get(REF, ValueId(0), ValueId(2));
+    body.add(
+        INT,
+        Operation::ArrayPush {
+            array: ValueId(1),
+            value: item,
+        },
+    );
+    let filtered = f.add(
+        refs,
+        Operation::Loop {
+            initial: vec![ValueId(0), seed, index],
+            body: Box::new(Block {
+                parameters: body.parameters,
+                instructions: body.instructions,
+                result: Some(refs),
+                exit: Exit::Branch {
+                    target: Branch {
+                        depth: 0,
+                        kind: BranchKind::Leave,
+                        arguments: vec![ValueId(1)],
+                    },
+                },
+            }),
+        },
+    );
+    // Mutating the returned alias must leave the next execution's seed alone.
+    f.add(
+        INT,
+        Operation::ArrayPush {
+            array: filtered,
+            value: ValueId(1),
+        },
+    );
+    let length = f.add(INT, Operation::ArrayLen { array: seed });
+    let two = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 2 },
+    });
+    let expected = f.constant(INT, two);
+    let matches = f.add(
+        boolean,
+        Operation::IntCompare {
+            op: Comparison::Equal,
+            left: length,
+            right: expected,
+        },
+    );
+    let function = f.finish(&mut plan, boolean, matches);
+    let mut query = point_query();
+    query.parameters.clear();
+    query.nodes = vec![
+        QueryNode {
+            row_type: REF,
+            operator: Operator::Scan { relation: REL },
+        },
+        QueryNode {
+            row_type: REF,
+            operator: Operator::Project {
+                from: edge(0, REF),
+                sources: vec![edge(0, REF)],
+                arguments: vec![],
+                function,
+                filter: true,
+                first: false,
+            },
+        },
+    ];
+    query.output = edge(1, REF);
+    plan.queries.insert(DETAIL, query);
+    let mut labels = LabelDictionary::new();
+    let mut w = data(&labels, 8);
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("reader".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    w.existence.insert(REL, private.clone());
+    let (result, counts) = compare(&plan, &w, &mut labels, 100, 10_000);
+    let (label, rows) = result.unwrap();
+    assert_eq!(rows.len(), 8);
+    assert_eq!(label, private);
+    for budget in 0..=counts.fuel_used {
+        let _ = compare(&plan, &w, &mut labels, 100, budget);
+    }
+}

@@ -377,7 +377,8 @@ impl Read<'_, '_> {
             .ok()?;
         self.reserve_rows(&sample, n).ok()?;
         self.charge(n + 1).ok()?;
-        let (args, _) = self.query_arguments(&[], &[], arguments, params).ok()?;
+        let mut args = Vec::new();
+        self.append_arguments(&mut args, arguments, params).ok()?;
         let hits = index.candidates(self.evaluator, site.2, &args, self.labels)?;
         let scan_label = sample.record.label.clone();
         let mut output = vec![];
@@ -491,6 +492,8 @@ impl Read<'_, '_> {
         if !project {
             return self.predicate(function, row);
         }
-        Ok(self.project_row(function, args, &[], true, row)?.is_some())
+        Ok(self
+            .project_row(function, args, &[], true, row, Default::default())?
+            .is_some())
     }
 }

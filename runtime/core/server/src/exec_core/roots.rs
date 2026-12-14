@@ -45,7 +45,7 @@ impl Homes {
 
     /// Reconstruct a parked home from its durable instance and label table.
     pub fn load(&self, store: &Store, id: [u8; 32]) -> HostResult<()> {
-        let Some(root) = store.reader()?.read(|s| s.root_instance())? else {
+        let Some(root) = store.read(|s| s.root_instance())? else {
             self.remove(id);
             return Ok(());
         };
@@ -62,7 +62,7 @@ impl Homes {
                 partition: partition(actor),
                 ..Default::default()
             };
-            let (bindings, lock, mut rows) = store.reader()?.read(|s| {
+            let (bindings, lock, mut rows) = store.read(|s| {
                 let mut rows = Vec::new();
                 for (&relation, def) in &plan.relations {
                     if def.scope == Scope::PerSession {
@@ -496,10 +496,10 @@ impl BrowserBindings {
 
     pub(super) fn resolve_root(&self, store: &Store, bytes: &[u8]) -> HostResult<Instance> {
         let row = if bytes.is_empty() {
-            store.reader()?.read(|s| s.root_instance())?
+            store.read(|s| s.root_instance())?
         } else {
             let id = Id::from_bytes(bytes.try_into()?);
-            store.reader()?.read(|s| s.instance(id))?
+            store.read(|s| s.instance(id))?
         };
         row.filter(|row| {
             row.owner.is_none()
@@ -534,7 +534,7 @@ impl BrowserBindings {
         }
         self.roots.local.clear();
         let home = self.principals.contains(&PrincipalId(self.roots.space));
-        let Some(instance) = store.reader()?.read(|s| s.root_instance())? else {
+        let Some(instance) = store.read(|s| s.root_instance())? else {
             if home {
                 self.roots.homes.remove(self.roots.space);
             }

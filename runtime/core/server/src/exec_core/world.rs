@@ -30,9 +30,7 @@ pub(super) struct Projection {
 }
 
 pub(super) fn load(store: &Store) -> HostResult<MemoryImage> {
-    Ok(MemoryImage::new(
-        store.reader()?.read(|s| s.image_positions())?,
-    ))
+    Ok(MemoryImage::new(store.read(|s| s.image_positions())?))
 }
 
 /// Promotes only relations required by the verified read or write set.

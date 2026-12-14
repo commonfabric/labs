@@ -37,6 +37,14 @@ pub(super) struct Engine {
 }
 
 impl Engine {
+    pub(super) fn plan(
+        &self,
+        hash: commonfabric_core_ir::plan::PlanHash,
+        bytes: &[u8],
+    ) -> Option<&commonfabric_core_ir::plan::ExecutablePlan> {
+        self.core.matching_plan(hash, bytes)
+    }
+
     pub(super) fn retire(self) {
         for client in self.clients.into_values() {
             if let Some(peer) = client.peer.upgrade() {
@@ -88,9 +96,10 @@ impl Live {
     ) -> HostResult<Self> {
         let id = self.core.space_id();
         let root = self.reader.borrow_mut().read(|s| s.root_instance())?;
-        let Some(root) =
-            root.filter(|row| self.instance_plan(peer, *row.id.as_bytes(), None).is_some())
-        else {
+        let Some(root) = root.filter(|row| {
+            self.inspect_plan(peer, *row.id.as_bytes(), |_, _| ())
+                .is_some()
+        }) else {
             peer.refuse(&crate::http::socket::Request::View(
                 message,
                 Default::default(),
@@ -107,7 +116,7 @@ impl Live {
             && bytes
                 .try_into()
                 .ok()
-                .is_none_or(|id| self.instance_plan(peer, id, None).is_none())
+                .is_none_or(|id| self.inspect_plan(peer, id, |_, _| ()).is_none())
         {
             peer.refuse(&crate::http::socket::Request::View(
                 message,

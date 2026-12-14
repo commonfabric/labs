@@ -1473,6 +1473,86 @@ fn key(identity: &SpaceIdentity, ingress: u64) -> RowKey {
 }
 
 #[test]
+fn appends_preserve_stored_positions_and_labels_when_the_tail_has_room() {
+    use commonfabric_core_exec::runtime::{Change, Staged, apply_rows};
+    use commonfabric_core_ir::identity::Id;
+
+    let mut labels = LabelDictionary::new();
+    let prior = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("other".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let keys = [2, 3, 1, 0].map(|byte| RowKey {
+        relation: REL,
+        id: Id::from_bytes([byte; 32]),
+    });
+    let row = Row {
+        existence: labels.public(),
+        fields: Default::default(),
+    };
+    let stage = |change| Staged {
+        bound_verbs: Default::default(),
+        text: None,
+        change,
+        destination: Destination::Membership(REL),
+        site: InstructionSite {
+            function: FunctionId(0),
+            block_path: vec![],
+            instruction: 0,
+        },
+        label: labels.public(),
+    };
+    let append = [2, 3].map(|i| stage(Change::Create(keys[i].clone(), row.clone())));
+    for (initial, expected) in [
+        ([Some(0), Some(1)], [0, 1, 2, 3]),
+        ([Some(24), Some(10)], [24, 10, 25, 26]),
+        ([Some(7), Some(7)], [7, 7, 8, 9]),
+        (
+            [Some(u64::MAX - 2), Some(1)],
+            [u64::MAX - 2, 1, u64::MAX - 1, u64::MAX],
+        ),
+        ([None, Some(7)], [1, 0, 2, 3]),
+        ([Some(u64::MAX), Some(1)], [1, 0, 2, 3]),
+        ([Some(u64::MAX - 1), Some(1)], [1, 0, 2, 3]),
+    ] {
+        let mut data = world(&labels);
+        for (key, position) in keys.iter().zip(initial) {
+            data.rows.insert(key.clone(), row.clone());
+            if let Some(position) = position {
+                data.row_order
+                    .insert(key.clone(), (position, prior.clone()));
+            }
+        }
+        apply_rows(&mut data, &append, &[]);
+        for (i, position) in expected.into_iter().enumerate() {
+            let label = if initial.get(i).is_some_and(Option::is_some) {
+                prior.clone()
+            } else {
+                labels.public()
+            };
+            assert_eq!(data.row_order[&keys[i]], (position, label), "{initial:?}");
+        }
+    }
+
+    let mut data = world(&labels);
+    for (key, position) in keys.iter().zip([24, 10]) {
+        data.rows.insert(key.clone(), row.clone());
+        data.row_order
+            .insert(key.clone(), (position, prior.clone()));
+    }
+    let mut mixed = append.to_vec();
+    mixed.push(stage(Change::MoveAfter(keys[2].clone(), keys[1].clone())));
+    mixed.push(stage(Change::Remove(keys[1].clone())));
+    apply_rows(&mut data, &mixed, &[]);
+    assert!(!data.row_order.contains_key(&keys[1]));
+    for (i, position) in [(2, 1), (0, 2), (3, 3)] {
+        assert_eq!(data.row_order[&keys[i]], (position, labels.public()));
+    }
+}
+
+#[test]
 fn public_rows_in_distinct_user_partitions_and_release_time_clearance() {
     let mut plan = fixture();
     plan.relations.get_mut(&REL).unwrap().scope = Scope::PerUser;
@@ -5334,4 +5414,154 @@ fn a_public_handle_preserves_evidence_only_on_the_certified_member() {
             .unwrap();
         assert_eq!(*result.value, Value::Bool(expected));
     }
+}
+
+fn scan_plan(count: bool) -> ExecutablePlan {
+    let mut plan = fixture();
+    let refs = plan_type(&mut plan, TypeDef::Array { element: REF });
+    let result = if count { INT } else { refs };
+    let mut body = PureBody::new(vec![ROW]);
+    let array = body.add(refs, Operation::RowScan { relation: REL });
+    let output = if count {
+        body.add(INT, Operation::ArrayLen { array })
+    } else {
+        array
+    };
+    let signature = plan_type(
+        &mut plan,
+        TypeDef::Signature {
+            parameters: vec![ROW],
+            result,
+        },
+    );
+    let f = &mut plan.functions[1];
+    f.signature = signature;
+    f.body.instructions = body.instructions;
+    f.body.exit = Exit::Return {
+        value: Some(output),
+    };
+    f.effects = EffectSummary::default();
+    f.effects.reads.relations.insert(REL);
+    let handler = plan.handlers.get_mut(&HANDLER).unwrap();
+    handler.effects = f.effects.clone();
+    handler.result = result;
+    let verb = plan.interface.verbs.get_mut(&VerbId(0)).unwrap();
+    verb.effects = f.effects.clone();
+    verb.result = result;
+    plan
+}
+
+#[test]
+fn large_scan_ignores_foreign_rows_in_the_fuel_budget() {
+    let mut plan = scan_plan(true);
+    plan.relations.get_mut(&REL).unwrap().scope = Scope::PerUser;
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 1);
+    let identity = SpaceIdentity::new(&[1; 32]);
+    let mut w = world(&labels);
+    let event = Datum::new(
+        Value::Record([(KEY.0, Datum::new(Value::Int(7), labels.public()))].into()),
+        labels.public(),
+    );
+    let run = |w: &World, labels: &mut LabelDictionary, budget| {
+        Evaluator::new(
+            &verified,
+            w,
+            &viewer,
+            &identity,
+            &Default::default(),
+            &Default::default(),
+        )
+        .run_handler(HANDLER, vec![event.clone()], 0, labels, budget)
+        .unwrap()
+    };
+    for i in 0..4097 {
+        let k = insert_ordered(&mut w, REL, &identity, &labels, i, [(KEY, Value::Int(1))]);
+        w.partitions.insert(k, vec![1]);
+    }
+    let before = run(&w, &mut labels, 1_000_000);
+    let foreign = RowKey {
+        relation: REL,
+        id: commonfabric_core_ir::identity::Id::from_bytes([0; 32]),
+    };
+    let row = w.rows.values().next().unwrap().clone();
+    w.rows.insert(foreign.clone(), row);
+    w.partitions.insert(foreign, vec![2]);
+    let after = run(&w, &mut labels, before.fuel_used);
+    assert_eq!(before.fuel_used, after.fuel_used);
+    assert_eq!(before.fuel_label, after.fuel_label);
+    assert_eq!(before.result, after.result);
+}
+
+#[test]
+fn large_scan_bounds_values_and_observes_the_last_membership_label() {
+    use commonfabric_core_exec::runtime::RunFault;
+    let count_plan = scan_plan(true);
+    let escape_plan = scan_plan(false);
+    let count = &verify_plan(&count_plan).unwrap();
+    let escape = &verify_plan(&escape_plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[5; 32]);
+    let mut w = world(&labels);
+    let bindings = BTreeMap::new();
+    let authority = BTreeMap::new();
+    let arg = Datum::new(
+        Value::Record([(KEY.0, Datum::new(Value::Int(7), labels.public()))].into()),
+        labels.public(),
+    );
+    let run = |w: &World, labels: &mut LabelDictionary, verified, fuel| {
+        Evaluator::new(verified, w, &viewer, &identity, &bindings, &authority)
+            .trace_handler(HANDLER, vec![arg.clone()], 0, labels, fuel)
+            .unwrap()
+            .result
+    };
+    for i in 0..4096 {
+        insert_ordered(&mut w, REL, &identity, &labels, i, [(KEY, Value::Int(1))]);
+    }
+    let evaluator = Evaluator::new(count, &w, &viewer, &identity, &bindings, &authority);
+    let reference = oracle_run(
+        &evaluator,
+        FunctionId(1),
+        std::slice::from_ref(&arg),
+        &mut labels,
+    );
+    let actual = evaluator
+        .trace_handler(HANDLER, vec![arg.clone()], 0, &mut labels, 1_000_000)
+        .unwrap();
+    assert_eq!(actual.fuel_used, reference.fuel_used);
+    assert_eq!(actual.fuel_label, reference.fuel_label);
+    let returned = run(&w, &mut labels, escape, 1_000_000).unwrap();
+    assert!(matches!(&*returned.value, Value::Array(items) if items.len() == 4096));
+    let last = insert_ordered(
+        &mut w,
+        REL,
+        &identity,
+        &labels,
+        4096,
+        [(KEY, Value::Int(2))],
+    );
+    assert_eq!(
+        *run(&w, &mut labels, count, 1_000_000).unwrap().value,
+        Value::Int(4097)
+    );
+    assert_eq!(
+        run(&w, &mut labels, escape, 1_000_000).unwrap_err().fault,
+        RunFault::ResourceLimit
+    );
+    assert_eq!(
+        run(&w, &mut labels, count, 4096).unwrap_err().fault,
+        RunFault::FuelExhausted
+    );
+    w.rows.get_mut(&last).unwrap().existence = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("someone else".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        run(&w, &mut labels, count, 1_000_000).unwrap_err().fault,
+        RunFault::ReadRefused
+    );
 }

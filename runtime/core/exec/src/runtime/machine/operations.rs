@@ -488,7 +488,7 @@ impl Machine<'_, '_, '_> {
             RecordGet { record, field } => {
                 return self.project(frame, *record, FieldId(*field));
             }
-            RowScan { relation } => self.scan_references(*relation)?,
+            RowScan { relation } => return self.scan_references(*relation).map(Some),
             RowResolve { relation, row } => {
                 let link = self.arg(frame, *row)?;
                 let key = Self::row_key(&link)?;

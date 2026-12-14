@@ -173,7 +173,6 @@ impl Read<'_> {
             // only the text row changed in the ordinary image.
             demand.cache.park();
             self.store
-                .reader()?
                 .read(|snapshot| projection.restore_text(plan, self.labels, snapshot))?;
         }
         self.roots
@@ -221,11 +220,10 @@ impl Read<'_> {
                 .iter()
                 .map(|id| (*id, views::Output::default()))
                 .collect::<views::Image>();
-            let mut reader = self.store.reader()?;
             let mut applied = BTreeMap::new();
             let mut view_id = request.view;
             let mut step = "provider";
-            let walk = reader.read(|snapshot| {
+            let walk = self.store.read(|snapshot| {
                 // SQLite indexes describe the head. Rewound projections read
                 // their materialized relations in the private image.
                 let postings = self
@@ -517,7 +515,7 @@ pub(super) fn indexed(
         &bindings,
         &authority,
     );
-    Ok(store.reader()?.read(|snapshot| {
+    Ok(store.read(|snapshot| {
         Ok(matches!(
             evaluator.indexed_query(
                 query,
@@ -558,7 +556,7 @@ fn retained_image(
         .into_iter()
         .map(|r| key(plan, r))
         .collect::<Vec<_>>();
-    let (base, state) = store.reader()?.read(|snapshot| {
+    let (base, state) = store.read(|snapshot| {
         let head = snapshot.image_positions()?;
         let invalid = binding::Error::Format("Unavailable subscription position");
         let Some(user) = requested.user else {

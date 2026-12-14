@@ -22,7 +22,9 @@ commonfabric_core_oplib::select_build! {
 pub mod collaborative;
 mod value;
 mod world;
-pub(crate) use machine::{ExecutionOrigin, execute};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use machine::Projection;
+pub(crate) use machine::{ExecutionOrigin, QueryInputs, execute};
 pub use value::{Datum, Reference, RowKey, Value};
 pub use world::*;
 

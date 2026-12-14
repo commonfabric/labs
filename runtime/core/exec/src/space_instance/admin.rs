@@ -321,7 +321,6 @@ impl SpaceInstance {
         let mut changes = BTreeMap::new();
         let (head, floor) = self
             .store
-            .reader()?
             .read(|s| Ok((s.image_positions()?, log::history_floor(s)?)))?;
         for (batch, actor, c) in self.store.admin_changes(0)? {
             let change = match c {
@@ -382,7 +381,7 @@ impl SpaceInstance {
                 continue;
             }
             if batch >= floor
-                && !self.store.reader()?.read(|s| {
+                && !self.store.read(|s| {
                     Ok(
                         log::read_batch(s, head.generation, batch)?.is_some_and(|b| {
                             b.events
@@ -455,7 +454,7 @@ impl SpaceInstance {
             .keys()
             .map(|&lineage| self.store.configured_instance(lineage))
             .collect::<binding::Result<Vec<_>>>()?;
-        let (root, mut instances) = self.store.reader()?.read(|s| {
+        let (root, mut instances) = self.store.read(|s| {
             let mut instances = Vec::new();
             for &id in &configured {
                 if let Some(instance) = s.instance(id)? {
@@ -510,7 +509,6 @@ impl SpaceInstance {
 
     fn next_batch(&self) -> binding::Result<u64> {
         self.store
-            .reader()?
             .read(|s| s.image_positions()?.batch.checked_add(1).ok_or(INVALID))
     }
 
@@ -682,7 +680,7 @@ impl SpaceInstance {
 
     pub fn history(&self, actor: PrincipalId) -> Result<Vec<HistoryView>> {
         self.owner(actor)?;
-        Ok(self.store.reader()?.read(|s| {
+        Ok(self.store.read(|s| {
             let head = s.image_positions()?;
             (log::history_floor(s)?.max(1)..=head.batch)
                 .map(|position| {
@@ -1214,7 +1212,7 @@ impl SpaceInstance {
         if is_root
             && (self.metadata.root_lineage != Some(lineage)
                 || self.admin.root_made
-                || self.store.reader()?.read(|s| s.root_instance())?.is_some())
+                || self.store.read(|s| s.root_instance())?.is_some())
         {
             return Err(ReasonClass::Guard.into());
         }
@@ -1338,7 +1336,6 @@ impl SpaceInstance {
         }
         let prior = self
             .store
-            .reader()?
             .read(|s| Ok(s.bindings(id)?.remove(&input)))?
             .ok_or(ReasonClass::Invalid)?;
         let call = self.invocation(actor, SpaceVerbId::Bind, None, [0; 32], now_ms)?;
@@ -1373,7 +1370,7 @@ impl SpaceInstance {
         {
             return Err(ReasonClass::NotFound.into());
         }
-        Ok(self.store.reader()?.read(|snapshot| {
+        Ok(self.store.read(|snapshot| {
             let mut bindings = snapshot.bindings(id)?;
             for (&input, binding) in &mut bindings {
                 let Some(&(batch, _)) = self
@@ -1404,7 +1401,6 @@ impl SpaceInstance {
         let instance = self.admin.instances.get(&id).ok_or(ReasonClass::NotFound)?;
         if !self
             .store
-            .reader()?
             .read(|s| Ok(s.bindings(id)?.contains_key(&input)))?
         {
             return Err(ReasonClass::NotFound.into());
@@ -1523,7 +1519,6 @@ impl SpaceInstance {
         self.owner(actor)?;
         if !self
             .store
-            .reader()?
             .read(|s| Ok((log::history_floor(s)?..=s.image_positions()?.batch).contains(&base)))?
         {
             return Err(ReasonClass::NotFound.into());
@@ -1830,7 +1825,7 @@ impl SpaceInstance {
         if !role.is_owner() && (sender != actor || !role.can_write()) {
             return Err(ReasonClass::Policy.into());
         }
-        let target=self.store.reader()?.read(|s|{
+        let target=self.store.read(|s|{
             let head=s.image_positions()?;
             for position in (log::history_floor(s)?.max(1)..=head.batch).rev() {
                 let record=log::read_batch(s,head.generation,position)?.ok_or(INVALID)?;

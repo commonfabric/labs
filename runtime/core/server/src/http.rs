@@ -72,7 +72,7 @@ pub struct PlanAssets {
 }
 
 pub(crate) struct PlanAsset {
-    bytes: Bytes,
+    pub(crate) bytes: Bytes,
     pub(crate) installed: InstalledPlan,
 }
 
@@ -323,7 +323,6 @@ impl PlanAssets {
         mut stack: Vec<PlanHash>,
         mut pending: BTreeMap<PlanHash, (Vec<u8>, ExecutablePlan)>,
     ) -> HostResult<Arc<Self>> {
-        let mut reader = store.reader()?;
         let mut links = BTreeMap::new();
         while let Some(hash) = stack.pop() {
             if pending.contains_key(&hash) {
@@ -331,7 +330,7 @@ impl PlanAssets {
             }
             let bytes = match self.entries.get(&hash) {
                 Some(asset) => asset.bytes.to_vec(),
-                None => reader
+                None => store
                     .read(|s| s.plan_bytes(hash))?
                     .or_else(|| links.remove(&hash))
                     .or_else(|| {

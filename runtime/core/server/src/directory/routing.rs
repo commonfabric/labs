@@ -311,13 +311,13 @@ impl Shared {
         if let Some(instance) = instance.and_then(|v| v.as_slice().try_into().ok())
             && let Some(live) = slot.live.as_ref()
             && instance != live.instance
-            && live.instance_plan(peer, instance, None).is_some_and(|p| {
-                p.plan.inputs.values().any(|i| {
+            && live.inspect_plan(peer, instance, |_, plan| {
+                plan.inputs.values().any(|i| {
                     i.wish
                         .as_ref()
                         .is_some_and(|w| w.source == commonfabric_core_ir::plan::WishSource::Home)
                 })
-            })
+            }) == Some(true)
         {
             for source in [Some(peer.session.principal), peer.verified.read_home()]
                 .into_iter()
@@ -563,8 +563,8 @@ impl Shared {
                 && !crate::exec_core::is_refresh(event)
                 && let Some(previous) = event.plan
                 && let Ok(instance) = event.instance.as_slice().try_into()
+                && live.inspect_plan(peer, instance, |hash, _| hash.0 != previous) == Some(true)
                 && let Some(current) = live.instance_plan(peer, instance, None)
-                && previous != current.hash.0
                 && let Some(bytes) = live
                     .core
                     .executable_bytes(commonfabric_core_ir::plan::PlanHash(previous))?

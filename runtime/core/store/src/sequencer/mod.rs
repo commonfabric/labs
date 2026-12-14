@@ -529,7 +529,7 @@ impl<'a> Sequencer<'a> {
             });
         }
 
-        let mut prepared = self.store.reader()?.read(|snapshot| {
+        let mut prepared = self.store.read(|snapshot| {
             verify_head(snapshot.db(), self.state.epoch, &self.state.durable)?;
             self.prepare(snapshot, events, handler, &mut options)
         })?;
