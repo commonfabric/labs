@@ -183,6 +183,8 @@ struct Machine<'p, 'e, 'k> {
 /// Selects the inherited control label and host state for a function run.
 pub(crate) enum ExecutionOrigin {
     Event(u64, HandlerId),
+    #[cfg(not(target_arch = "wasm32"))]
+    Editor(InputId),
     Pure,
     Query {
         branch: TimedLabel,
@@ -208,7 +210,14 @@ pub(crate) fn execute(
         ExecutionOrigin::Event(_, id) => Some(id),
         _ => None,
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let editor = match origin {
+        ExecutionOrigin::Editor(input) => Some(input),
+        _ => None,
+    };
     let (ingress, branch, legacy_reasons) = match origin {
+        #[cfg(not(target_arch = "wasm32"))]
+        ExecutionOrigin::Editor(_) => (0, None, false),
         ExecutionOrigin::Event(ingress, _) => (ingress, None, false),
         ExecutionOrigin::Pure => (0, None, false),
         ExecutionOrigin::Query {
@@ -241,6 +250,12 @@ pub(crate) fn execute(
         (vm.ordinals, vm.occurrence_ordinal) = counters.0.take();
     }
     let result = (|| {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(input) = editor {
+            vm.stage_editor(input, args)?;
+            vm.commit()?;
+            return vm.with_branch(Datum::new(Value::Undefined, vm.labels.public()));
+        }
         if let Some(id) = handler {
             vm.check_event(&vm.plan.handlers[&id], args.first())?;
         }

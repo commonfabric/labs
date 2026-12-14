@@ -853,7 +853,7 @@ impl Machine<'_, '_, '_> {
 
     /// Observes the entire frozen payload before checking storage constraints.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    fn prepare_write(&mut self, value: Datum) -> Step<Datum> {
+    pub(super) fn prepare_write(&mut self, value: Datum) -> Step<Datum> {
         let value = self.freeze(value, 0)?;
         self.inspect(&value, true)?;
         self.branch_on()?;

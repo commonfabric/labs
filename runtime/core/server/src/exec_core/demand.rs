@@ -182,6 +182,14 @@ impl Demand {
             })
             .collect();
         remote.extend(text_properties.keys());
+        if mounted
+            .iter()
+            .any(|v| plan.interface.text_editors.contains_key(v))
+        {
+            // All readers of the editor's column evaluate against the full
+            // server image. The browser receives that column as version steps.
+            remote.extend(&mounted);
+        }
         slots.retain(|(id, _)| remote.contains(id));
         Ok(Self {
             children: children_plans,

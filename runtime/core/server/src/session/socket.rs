@@ -171,6 +171,7 @@ fn authenticate(
 }
 
 pub(crate) enum Request {
+    Editor(commonfabric_core_abi::collaborative::Request),
     Create(Create),
     Review(Review),
     PatternReview(Review, [u8; 32]),
@@ -184,6 +185,7 @@ pub(crate) enum Request {
 impl Request {
     pub(crate) fn space(&self, subs: &BTreeMap<u32, Vec<u8>>) -> Option<Vec<u8>> {
         Some(match self {
+            Self::Editor(m) => subs.get(&m.editor.sub_id)?.clone(),
             Self::Review(m) | Self::PatternReview(m, _) => m.space_id.to_vec(),
             Self::Outcome(m) => m.space_id.to_vec(),
             Self::Describe(m) => m.space.to_vec(),
@@ -206,6 +208,7 @@ impl Request {
 
     pub(crate) fn refused(&self) -> Option<Vec<u8>> {
         let view = match self {
+            Self::Editor(m) => return m.refusal().encode(),
             Self::Create(m) => {
                 return Created {
                     seq: 1,
@@ -297,9 +300,16 @@ fn event_reply(id: &[u8], kind: Outcome) -> ServerMessage {
 }
 
 struct Routing {
+    state: Arc<HttpState>,
     peer: Arc<Peer>,
     output: DeliveryQueue,
 }
+impl Drop for Routing {
+    fn drop(&mut self) {
+        self.peer.depart(&self.state.directory.shared, &self.state);
+    }
+}
+
 impl Routing {
     async fn dispatch(
         &self,
@@ -390,6 +400,11 @@ fn request(bytes: &[u8], authority: &str) -> Result<Option<(Request, Options)>, 
             extensions.branch = branch;
             Request::View(m, options)
         }
+        Err(DecodeError::Unknown {
+            kind: commonfabric_core_abi::collaborative::ROOM,
+        }) => Request::Editor(
+            commonfabric_core_abi::collaborative::Request::decode(bytes).ok_or(End::Protocol)?,
+        ),
         Err(DecodeError::Unknown { kind: CREATE }) => {
             Request::Create(Create::decode(bytes).ok_or(End::Protocol)?)
         }
@@ -435,7 +450,7 @@ struct Packet {
 // Publish the authenticated peer before the welcome makes its token
 // usable by the HTTP bootstrap route.
 fn register(
-    state: &HttpState,
+    state: &Arc<HttpState>,
     lease: &Lease,
     session: SpaceSession,
     verified: Verified,
@@ -461,7 +476,11 @@ fn register(
         peers.insert(lease.token, Arc::downgrade(&peer));
     }
 
-    Some(Routing { peer, output })
+    Some(Routing {
+        state: state.clone(),
+        peer,
+        output,
+    })
 }
 
 async fn run(
@@ -675,7 +694,7 @@ async fn multiplex(
             let Some(kind) = session::kind(&bytes) else {
                 return write(socket, 0, None, end_message(End::Protocol)?).await;
             };
-            if kind > session::FURTHER {
+            if kind > session::FURTHER && kind != commonfabric_core_abi::collaborative::ROOM {
                 continue;
             }
             let invalid = || refuse(Refused::Authentication, vec![]);

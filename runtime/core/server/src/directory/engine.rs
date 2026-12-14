@@ -200,6 +200,7 @@ impl Live {
             }
             ClientMessage::Unsubscribe(m) => {
                 peer.subs.lock().unwrap().remove(&m.sub_id);
+                peer.rooms.lock().unwrap().retain(|e| e.sub_id != m.sub_id);
             }
             _ => {}
         }
@@ -266,6 +267,12 @@ impl Live {
                         if matches!(
                             crate::protocol::ServerMessage::decode(&bytes),
                             Ok(crate::protocol::ServerMessage::Refusal(_))
+                        ) || matches!(
+                            bytes.get(5),
+                            Some(
+                                &commonfabric_core_abi::collaborative::TEXT
+                                    | &commonfabric_core_abi::collaborative::PRESENCE
+                            )
                         ) {
                             peer.send(bytes);
                         } else {
@@ -287,5 +294,96 @@ impl Live {
         let mut core = SpaceInstance::open(store, policy.sender_role)?;
         policy.configure(&mut core);
         Ok(core)
+    }
+}
+
+impl Live {
+    pub(super) fn editor_turn(
+        mut self,
+        peer: &Peer,
+        control: commonfabric_core_abi::collaborative::Request,
+        policy: &CreationPolicy,
+    ) -> HostResult<Self> {
+        let Some((engine, session)) = self.engine.as_mut().and_then(|engine| {
+            let session = engine.clients.get(&peer.id)?.session.clone();
+            Some((engine, session))
+        }) else {
+            peer.send(control.refusal().encode().ok_or("Invalid editor denial")?);
+            return Ok(self);
+        };
+        let mut running = engine
+            .paused
+            .take()
+            .unwrap()
+            .resume(self.core.into_store()?);
+        let editor = control.editor;
+        if running.editor(&engine.core, &session, control)? {
+            peer.rooms.lock().unwrap().insert(editor);
+        } else {
+            peer.rooms.lock().unwrap().remove(&editor);
+        }
+        let (store, paused) = running.pause()?;
+        engine.paused = Some(paused);
+        self.core = Self::pump(engine, store, policy, self.generation)?;
+        Ok(self)
+    }
+
+    fn disconnect(mut self, id: SpaceId, policy: &CreationPolicy) -> HostResult<Self> {
+        if let Some(engine) = &mut self.engine
+            && let Some(client) = engine.clients.remove(&id)
+        {
+            engine.core.authorities().remove(&client.session.acting.id);
+            engine.queue.disconnect(&client.session);
+            self.core = Self::pump(engine, self.core.into_store()?, policy, self.generation)?;
+        }
+        Ok(self)
+    }
+}
+
+impl Peer {
+    /// A socket can close without leaving its rooms. Run the departure on
+    /// the same bounded worker pool as a normal request, even when hundreds
+    /// of clients disconnect together.
+    pub(crate) fn depart(
+        &self,
+        shared: &Arc<super::create::Shared>,
+        state: &Arc<crate::http::HttpState>,
+    ) {
+        self.closed.cancel();
+        let id = self.id;
+        let spaces = {
+            let subs = self.subs.lock().unwrap();
+            self.rooms
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|e| SpaceId::try_from(subs.get(&e.sub_id)?.as_slice()).ok())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        for space in spaces {
+            let directory = shared.clone();
+            let state = state.clone();
+            shared.tasks.spawn(async move {
+                let mut turn = directory.turn(space).await;
+                if turn
+                    .slot
+                    .live
+                    .as_ref()
+                    .is_none_or(|live| live.engine.is_none())
+                {
+                    return;
+                }
+                if let Err(error) = state
+                    .lookup(move || {
+                        turn.slot
+                            .update(|live| live.disconnect(id, &directory.policy))
+                    })
+                    .await
+                    .and_then(|result| result)
+                {
+                    eprintln!("Subscription cleanup failed: {error}");
+                }
+            });
+        }
     }
 }

@@ -4,7 +4,9 @@
 /** Shares a Markdown document and keeps each viewer's editor mode local. */
 
 import {
+  anchorsOf,
   type Default,
+  type FieldAnchors,
   handler,
   pattern,
   type PatternState,
@@ -12,6 +14,8 @@ import {
   type PerSpace,
   type PerUser,
   type Principal,
+  type Text,
+  type TextRange,
   UI,
 } from "@commonfabric/pattern-language";
 
@@ -28,6 +32,9 @@ interface Comment {
 
   /** Display label at posting time. */
   authorName: string;
+
+  /** Text selected in the document, when the author selected a passage. */
+  range?: TextRange;
 
   /** Excerpt supplied by the commenter, empty for a general comment. */
   quote: string;
@@ -65,17 +72,20 @@ interface Note {
   /** Heading independent of any Markdown headings. */
   title: PerSpace<Default<string, "Untitled note">>;
 
-  /** Markdown source for both the editor and preview. */
-  content: PerSpace<Default<string, "">>;
+  /** The editor binds the writable input for this stored Text field. */
+  content: PerSpace<Default<Text, "">>;
 
-  /** Value already mounted in the editor at the start of this edit. */
-  editBase: Draft;
+  /** First code unit of a selection for the comment being composed. */
+  selectionFrom: PerSession<Default<number, 0>>;
 
-  /** Last text received from this tab's editor. */
-  localText: Draft;
+  /** Exclusive end of the selection, or zero when there is none. */
+  selectionTo: PerSession<Default<number, 0>>;
 
-  /** Keeps pending echoes away from the local caret while typing. */
-  editing: PerSession<Default<boolean, false>>;
+  /** Committed version against which both offsets were selected. */
+  selectionVersion: PerSession<Default<number, 0>>;
+
+  /** Prevents posting against offsets changed by a pending local edit. */
+  waiting: PerSession<Default<boolean, false>>;
 
   /** Open and resolved threads in posting order. */
   comments: PerSpace<Default<Comment[], []>>;
@@ -115,27 +125,34 @@ const editTitle = handler<Input, Pick<Note, "title">>(({ detail }, state) => {
   state.title = detail.value;
 });
 
-const endEdit = handler<void, Pick<Note, "editing" | "editBase" | "localText">>(
-  (_, state) => {
-    state.editing = false;
-    state.localText = "";
-    state.editBase = "";
-  },
-);
+const selectText = handler<
+  { from: number; to: number; version: number; hasUnconfirmedBefore: boolean },
+  Pick<Note, "selectionFrom" | "selectionTo" | "selectionVersion" | "waiting">
+>((event, state) => {
+  state.selectionFrom = event.from;
+  state.selectionTo = event.to;
+  state.selectionVersion = event.version;
+  state.waiting = event.hasUnconfirmedBefore;
+});
 
-// Hold the editor's binding steady while its own keystrokes are in flight.
-// A different shared value must still reach a focused editor.
-const editContent = handler<
-  Input,
-  Pick<Note, "content" | "editing" | "editBase" | "localText">
->(({ detail }, state) => {
-  if (!state.editing || state.localText !== state.content) {
-    const current: string = state.content;
-    state.editBase = current;
+/** Starts a comment from two existing anchor IDs supplied by another tool. */
+const selectAnchors = handler<
+  { start: string; end: string },
+  Pick<
+    Note,
+    "content" | "selectionFrom" | "selectionTo" | "selectionVersion" | "waiting"
+  >
+>((event, state) => {
+  const positions: FieldAnchors = anchorsOf(state.content);
+  const from = positions.get(event.start);
+  const to = positions.get(event.end);
+  if (from === undefined || to === undefined || from >= to) {
+    throw new Error("The anchored passage is unavailable.");
   }
-  state.editing = true;
-  state.localText = detail.value;
-  state.content = detail.value;
+  state.selectionFrom = from;
+  state.selectionTo = to;
+  state.selectionVersion = state.content.version;
+  state.waiting = false;
 });
 
 const togglePreview = handler<void, Pick<Note, "preview">>((_, state) => {
@@ -150,7 +167,11 @@ const setTitle = handler<{ title: string }, Pick<Note, "title">>(
 
 const setContent = handler<{ content: string }, Pick<Note, "content">>(
   ({ content }, state) => {
-    state.content = content;
+    state.content.applyChanges([{
+      from: 0,
+      to: state.content.length,
+      insert: content,
+    }]);
   },
 );
 
@@ -160,7 +181,11 @@ const appendLine = handler<{ text: string }, Pick<Note, "content">>(
     const separator: string = current === "" || current.endsWith("\n")
       ? ""
       : "\n";
-    state.content = current + separator + text;
+    state.content.applyChanges([{
+      from: current.length,
+      to: current.length,
+      insert: separator + text,
+    }]);
   },
 );
 
@@ -169,7 +194,7 @@ const prependLine = handler<{ text: string }, Pick<Note, "content">>(
     const separator: string = state.content === "" || text.endsWith("\n")
       ? ""
       : "\n";
-    state.content = text + separator + state.content;
+    state.content.applyChanges([{ from: 0, to: 0, insert: text + separator }]);
   },
 );
 
@@ -185,8 +210,11 @@ const replaceText = handler<
   ) {
     throw new Error("Choose a passage that occurs exactly once.");
   }
-  state.content = text.slice(0, start) + event.new +
-    text.slice(start + event.old.length);
+  state.content.applyChanges([{
+    from: start,
+    to: start + event.old.length,
+    insert: event.new,
+  }]);
 });
 
 const editName = handler<Input, Pick<Note, "displayName">>(
@@ -220,24 +248,50 @@ function thread(comments: Comment[], id: number): Comment {
 
 const addComment = handler<
   { body: string; quote: string },
-  Pick<Note, "comments" | "lastId" | "displayName" | "commentDraft" | "quote">
+  Pick<
+    Note,
+    | "comments"
+    | "lastId"
+    | "displayName"
+    | "commentDraft"
+    | "quote"
+    | "content"
+    | "selectionFrom"
+    | "selectionTo"
+    | "selectionVersion"
+    | "waiting"
+  >
 >(({ body, quote }, state, { issuer, time }) => {
   const text = body.trim();
   if (text === "") throw new Error("Enter a comment.");
   const id = state.lastId + 1;
   if (!Number.isSafeInteger(id)) throw new Error("Comment number unavailable.");
   state.lastId = id;
+  if (state.waiting) throw new Error("Wait for edits to finish.");
+  // Read the session version even when local prediction has no text
+  // snapshot. The client sends the session fields observed by the handler.
+  const version = state.selectionVersion;
   state.comments.push({
+    range: state.selectionFrom < state.selectionTo &&
+        (state.content.version > 0 || state.content.length > 0)
+      ? state.content.range(
+        state.selectionFrom,
+        state.selectionTo,
+        version,
+      )
+      : undefined,
     id,
     author: issuer,
     authorName: state.displayName.trim() || "Guest",
-    quote: quote.trim(),
+    quote: state.selectionFrom < state.selectionTo ? "" : quote.trim(),
     body: text,
     status: "open",
     createdAt: time,
   });
   state.commentDraft = "";
   state.quote = "";
+  state.selectionFrom = 0;
+  state.selectionTo = 0;
 });
 
 const selectReply = handler<
@@ -302,6 +356,7 @@ const deleteComment = handler<
 
 /** Shows the shared note and binds its edits to the same Markdown source. */
 export default pattern((state: PatternState<Note>, { viewer }) => {
+  const markdown = state.content.slice(0);
   const post = addComment(state);
   const reply = replyToComment(state);
   const select = selectReply(state);
@@ -314,11 +369,15 @@ export default pattern((state: PatternState<Note>, { viewer }) => {
   ).length;
   return {
     title: state.title,
-    content: state.content,
+    content: markdown,
+    text: state.content,
+    version: state.content.version,
+
     comments: state.comments,
     openCount,
     replies: state.replies,
     replyCount: state.replies.length,
+    selectAnchors: selectAnchors(state),
     addComment: post,
     replyToComment: reply,
     resolveComment: resolve,
@@ -365,23 +424,26 @@ export default pattern((state: PatternState<Note>, { viewer }) => {
                     </cf-button>
                   )}
               </cf-hstack>
-              <cf-textarea
+              <cf-code-editor
                 aria-label="Note content"
+                title={state.displayName.trim() || "Guest"}
                 placeholder="Write in Markdown…"
-                rows={state.preview ? 9 : 18}
-                resize="vertical"
-                style="--textarea-font-size:16px;--textarea-line-height:24px;--textarea-padding-x:16px;--textarea-padding-y:16px"
-                value={state.editing && state.localText === state.content
-                  ? state.editBase
-                  : state.content}
-                oncf-blur={endEdit(state)}
-                oncf-input={editContent(state)}
+                language="text/markdown"
+                wordWrap
+                $value={state.content}
+                highlights={state.comments.filter((comment) =>
+                  comment.range !== undefined
+                ).map((comment) => ({
+                  range: comment.range ?? { from: 0, to: 0 },
+                  active: comment.id === focused,
+                }))}
+                oncf-change={selectText(state)}
               />
               {state.preview && (
                 <div style="padding:16px;min-height:8rem;border:1px solid #dbe5e9;border-radius:12px">
                   <strong style="color:#16675e">Preview</strong>
-                  {state.content === "" && <p>Nothing to preview yet.</p>}
-                  <cf-markdown content={state.content} />
+                  {markdown === "" && <p>Nothing to preview yet.</p>}
+                  <cf-markdown content={markdown} />
                 </div>
               )}
             </cf-vstack>
@@ -392,12 +454,22 @@ export default pattern((state: PatternState<Note>, { viewer }) => {
                 <h2 style="font-size:17px;margin:0">Comments</h2>
                 <cf-badge>{openCount} open</cf-badge>
               </cf-hstack>
-              <cf-input
-                aria-label="Quote"
-                placeholder="Quote from the note (optional)"
-                value={state.quote}
-                oncf-input={editQuote(state)}
-              />
+              {state.selectionFrom < state.selectionTo
+                ? (
+                  <strong>
+                    {state.waiting
+                      ? "Syncing selection…"
+                      : "Comment on selection"}
+                  </strong>
+                )
+                : (
+                  <cf-input
+                    aria-label="Quote"
+                    placeholder="Quote from the note (optional)"
+                    value={state.quote}
+                    oncf-input={editQuote(state)}
+                  />
+                )}
               <cf-textarea
                 aria-label="Comment"
                 placeholder="Add a comment…"
@@ -408,7 +480,7 @@ export default pattern((state: PatternState<Note>, { viewer }) => {
               <cf-hstack justify="end">
                 <cf-button
                   color="primary"
-                  disabled={state.commentDraft.trim() === ""}
+                  disabled={state.waiting || state.commentDraft.trim() === ""}
                   onClick={() =>
                     post({ body: state.commentDraft, quote: state.quote })}
                 >
@@ -424,7 +496,15 @@ export default pattern((state: PatternState<Note>, { viewer }) => {
                         <cf-badge>Resolved</cf-badge>
                       )}
                     </cf-hstack>
-                    {comment.quote !== "" && (
+                    {comment.range !== undefined && (
+                      <blockquote>
+                        {state.content.slice(
+                          comment.range.from,
+                          comment.range.to,
+                        )}
+                      </blockquote>
+                    )}
+                    {comment.range === undefined && comment.quote !== "" && (
                       <blockquote style="margin:0;border-left:3px solid #54a59b;padding:4px 10px;color:#416461">
                         {comment.quote}
                       </blockquote>

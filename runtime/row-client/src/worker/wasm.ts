@@ -84,7 +84,11 @@ export function bindWasmCore(exports: WebAssembly.Exports): CoreBridge {
 
   return {
     deliver: (buffer) => exchange(wasm.deliver, buffer),
-    submit: (buffer, nowMs) => exchange(wasm.submit, timedFrame(nowMs, buffer)),
+    submit: (buffer, nowMs, mode) =>
+      exchange(
+        wasm.submit,
+        mode === "mapping" ? buffer : timedFrame(nowMs, buffer),
+      ),
     tick: (nowMs) => exchange(wasm.tick, timedFrame(nowMs)),
     unsubscribe(target: UnsubscribeTarget) {
       const writer = new FrameWriter();

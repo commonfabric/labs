@@ -1,5 +1,7 @@
 //! Owns the space store and crosses into the core once per turn.
 
+#[path = "editors.rs"]
+mod editors;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
@@ -682,10 +684,12 @@ impl Running {
             Turn::Events(requests, work) => {
                 let (sessions, admitted) = requests.into_iter().unzip();
                 worker.events(queue, sessions, admitted, work)?;
+                return Ok(true);
             }
 
             Turn::View(request) => worker.view(queue, request, false)?,
         }
+        worker.refresh_editors(&[], &[]);
 
         Ok(true)
     }
@@ -837,6 +841,9 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                 if let Some((_, active)) = self.subscribed.sessions.get_mut(&acting.id)
                     && active.remove(&message.sub_id)
                 {
+                    self.subscribed
+                        .editors
+                        .forget(acting.id, Some(message.sub_id));
                     session.unsubscribed(message.sub_id);
                     self.core.unsubscribe(read, acting, message.sub_id);
                 }
@@ -906,6 +913,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
     }
 
     fn release(&mut self, id: SessionId) {
+        self.subscribed.editors.forget(id, None);
         if let Some((acting, active)) = self.subscribed.sessions.remove(&id) {
             for sub_id in active {
                 self.core.unsubscribe(
@@ -941,7 +949,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
             admission_work,
             worlds: self.worlds,
         };
-        let delivery = self.core.batch(resources, &admitted)?;
+        let mut delivery = self.core.batch(resources, &admitted)?;
         // Rejected requests never enter the sequencer or consume a retry key.
         let settled = delivery
             .outcomes
@@ -958,6 +966,14 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
         {
             return Err("The core returned invalid durable outcomes".into());
         }
+        self.refresh_editors(&admitted, &delivery.outcomes);
+        for (event, outcome) in admitted.iter().zip(&mut delivery.outcomes) {
+            if event.message.handler == commonfabric_core_abi::collaborative::EDIT
+                && let Outcome::Receipt(receipt) = outcome
+            {
+                crate::exec_core::hide_version(receipt);
+            }
+        }
         self.subscribed
             .deliver(queue, delivery, sessions, &admitted)
     }
@@ -965,6 +981,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
 
 #[derive(Default)]
 struct Subscriptions {
+    editors: editors::Relay,
     sessions: HashMap<SessionId, (ActingSession, HashSet<u32>)>,
     demand_changed: bool,
 }

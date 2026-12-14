@@ -18,8 +18,8 @@ export interface CoreBridge {
   /** Runs both entries in order in a single worker exchange. */
   deliverAndTick?(buffer: Bytes, nowMs: number): Promise<[Bytes, Bytes]>;
 
-  /** Submits one gesture with the host's current time in milliseconds. */
-  submit(buffer: Bytes, nowMs: number): CoreReply;
+  /** Submits a timed gesture or a stateless edit mapping. */
+  submit(buffer: Bytes, nowMs: number, mode?: "mapping"): CoreReply;
 
   /** Flushes released changes with the host's current time in milliseconds. */
   tick(nowMs: number): CoreReply;

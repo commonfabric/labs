@@ -71,7 +71,7 @@ function execute(core: CoreBridge, call: WorkerCall) {
     case "deliver":
       return core.deliver(call.bytes);
     case "submit":
-      return core.submit(call.bytes, call.nowMs);
+      return core.submit(call.bytes, call.nowMs, call.mode);
     case "tick":
       return core.tick(call.nowMs);
     case "unsubscribe":

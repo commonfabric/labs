@@ -287,6 +287,11 @@ impl Session {
         true
     }
 
+    pub(crate) fn editor(&self, message: commonfabric_core_abi::collaborative::Delivery) {
+        let mut output = self.output.lock().expect("session output lock");
+        self.deliver(&mut output, message.encode(), false, vec![]);
+    }
+
     pub fn send(&self, mut message: ServerMessage) {
         let mut output = self.output.lock().expect("session output lock");
         let replies = match &message {

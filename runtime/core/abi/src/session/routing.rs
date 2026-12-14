@@ -196,6 +196,47 @@ fn skip_payload(kind: u8, r: &mut Reader) -> Result<()> {
             blob(r)?;
             optional(r, blob)?;
         }
+        crate::collaborative::ROOM => {
+            r.take(12)?;
+            match r.byte()? {
+                0 | 2 | 3 => {}
+                1 => {
+                    r.take(16)?;
+                    r.text_bytes()?;
+                }
+                4 => {
+                    r.u64()?;
+                    optional(r, blob)?;
+                }
+                _ => return Err(Error::Encoding),
+            }
+        }
+        crate::collaborative::TEXT => {
+            r.take(20)?;
+            match r.byte()? {
+                0 => {
+                    r.u64()?;
+                    r.text_bytes()?;
+                }
+                1 => {
+                    r.u64()?;
+                    optional(r, blob)?;
+                    for _ in 0..r.count(65536, 12)? {
+                        r.take(8)?;
+                        r.text_bytes()?;
+                    }
+                }
+                2 => {}
+                _ => return Err(Error::Encoding),
+            }
+        }
+        crate::collaborative::PRESENCE => {
+            r.take(21)?;
+            for _ in 0..r.count(65536, 60)? {
+                r.take(56)?;
+                r.text_bytes()?;
+            }
+        }
         21 | 23 | 25 | 27 | 29 => {
             r.u64()?;
         }

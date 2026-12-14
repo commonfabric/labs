@@ -130,7 +130,13 @@ const counts = { deliver: 0, tick: 0, submit: 0, unsubscribe: 0 };
 const mounted = new MutationObserver(() => {
   if (!root.isConnected) closeSession();
 });
-const closeSession = () => host.close();
+const textEvents = new Set<string>();
+
+/** Keeps unconfirmed text invocations retryable across a tab reload. */
+const closeSession = () => {
+  if (textEvents.size) events.persist();
+  return host.close();
+};
 
 /** The host that owns the adopted subscription and its live transport. */
 export const host = new BrowserHost({
@@ -162,7 +168,12 @@ export const host = new BrowserHost({
       return result;
     },
   },
+  onTextEdit(event) {
+    textEvents.add(event.clientEventId);
+    events.track(event, "Edit document");
+  },
   onOutcome(outcome) {
+    if (outcome.kind !== "busy") textEvents.delete(outcome.clientEventId);
     events.settle(outcome);
     if (outcome.kind === "busy") replay();
     if (drained && !events.actions.length) {

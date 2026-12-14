@@ -8,6 +8,7 @@ import {
 } from "@commonfabric/ui-handles";
 
 import type { ComponentBindingRegistry, DomElement } from "../render/mod.ts";
+import { editorProperty } from "./collaborative.ts";
 
 export type {
   ComponentHostServices,
@@ -228,6 +229,8 @@ export function bindSelect(element: DomElement, change?: EventHandle<string>) {
 export const componentBindings: ComponentBindingRegistry = {
   bindProperty(element, property) {
     switch (element.localName) {
+      case "cf-code-editor":
+        return editorProperty(element, property);
       case "cf-input":
       case "cf-textarea":
         if (property === "value") return bindTextField(element);

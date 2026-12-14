@@ -52,6 +52,8 @@ pub(crate) struct Peer {
     output: mpsc::Sender<(Vec<u8>, OwnedSemaphorePermit)>,
     capacity: Arc<Semaphore>,
     pub(super) subs: Mutex<BTreeMap<u32, Vec<u8>>>,
+    pub(super) rooms:
+        Mutex<std::collections::BTreeSet<commonfabric_core_abi::collaborative::Editor>>,
 }
 
 impl Peer {
@@ -83,6 +85,7 @@ impl Peer {
                 capacity: Arc::new(Semaphore::new(Limits::default().max_outbound_bytes)),
                 closed: CancellationToken::new(),
                 subs: Mutex::default(),
+                rooms: Mutex::default(),
             }),
             receiver,
         )
@@ -528,6 +531,18 @@ impl Shared {
                 peer.send(ServerMessage::Frame(f).encode()?);
                 return Ok(());
             }
+        }
+        if let Request::Editor(control) = &request {
+            if peer.engine
+                && branch.is_none()
+                && access.can_read()
+                && peer.verified.unrestricted()
+                && !peer.session.acts_for
+            {
+                return slot.update(|live| live.editor_turn(peer, control.clone(), &self.policy));
+            }
+            peer.refuse(&request);
+            return Ok(());
         }
         if peer.engine
             && branch.is_none()

@@ -9,9 +9,92 @@ use commonfabric_core_exec::{
     across::transfer,
     eval::EventAllocations,
     members::Member,
-    runtime::{Run, Staged},
+    runtime::{
+        Run, Staged,
+        collaborative::{TextWrite, durable},
+    },
 };
+use commonfabric_core_ir::collaborative::{
+    Change as Replacement, Edit as Mapping, Error as Invalid,
+};
+use commonfabric_core_kernel::LabelDictionary;
 use std::collections::VecDeque;
+
+pub(super) struct Edit<'a> {
+    pub input: InputId,
+    pub base: u64,
+    pub changes: Vec<Replacement>,
+    pub history: &'a collaborative::History,
+}
+
+/// Stages the exact mapped text, then admits the replacement through the VM.
+/// A refusal discards the whole overlay, including its text operations.
+pub(super) fn edit_text(
+    evaluator: &Evaluator,
+    dictionary: &mut LabelDictionary,
+    labels: &LabelStore,
+    overlay: &OverlayView,
+    result: &mut EventOverlay,
+    edit: Edit,
+) -> HostResult<Result<u64, Invalid>> {
+    let Edit {
+        input,
+        base,
+        changes,
+        history,
+    } = edit;
+    let plan = evaluator.plan().executable();
+    let Some(address) = evaluator.world.inputs.get(&input) else {
+        return Ok(Err(Invalid::Invalid));
+    };
+    let field = collaborative::field(plan, address);
+    let version = match overlay.edit_text(result, field, Some(base), changes.clone())? {
+        Ok(version) => version,
+        Err(e) => return Ok(Err(e)),
+    };
+    let Some(Stored::Text(bytes)) = result
+        .upserts
+        .last()
+        .and_then(|(_, r)| r.fields.get(&field.field))
+    else {
+        return Err("Missing mapped text".into());
+    };
+    let mapped = Text::from_index_key(bytes).map_err(|_| "Invalid mapped text")?;
+    let Ok(mut entry) = evaluator.admit_text(input, mapped, dictionary) else {
+        return Ok(Err(Invalid::Invalid));
+    };
+    let Change::Set(_, _, value) = &entry.change else {
+        return Err("Expected text field write".into());
+    };
+    let Some(class) = labels.find_class(dictionary.resolve(&value.label)?) else {
+        return Ok(Err(Invalid::Invalid));
+    };
+    result.set_text_label(field, class)?;
+
+    // The sequencer keeps its pending operations private. A later event in
+    // this batch reads the same edit through the execution world's history.
+    let state = evaluator
+        .world
+        .text
+        .get(address)
+        .ok_or("Missing text state")?;
+    if version != state.version() + 1 || base < state.floor {
+        return Err("Text version mismatch".into());
+    }
+    let prior = &state.edits[(base - state.floor) as usize..];
+    let Value::Text(previous) = &*evaluator.world.rows[&address.0].fields[&address.1].value else {
+        return Err("Expected text field".into());
+    };
+    let len = prior
+        .first()
+        .map_or_else(|| previous.to_utf16().len() as u32, Mapping::input_len);
+    let mapped = Mapping::new(len, changes)
+        .and_then(|change| prior.iter().try_fold(change, |c, e| c.map(e, false)))
+        .map_err(|_| "Inconsistent text history")?;
+    entry.text = Some(TextWrite::Edit(mapped));
+    history.stage(plan, entry);
+    Ok(Ok(version))
+}
 
 pub(super) type Routes = BTreeMap<(PlanHash, InterfaceId, Id), Option<PlanHash>>;
 
@@ -19,6 +102,7 @@ pub(super) type Routes = BTreeMap<(PlanHash, InterfaceId, Id), Option<PlanHash>>
 pub(super) struct Edits {
     edited: BTreeSet<commonfabric_core_exec::RowKey>,
     enqueues: Vec<Staged>,
+    text: Vec<Staged>,
 }
 
 impl Edits {
@@ -31,6 +115,9 @@ impl Edits {
     ) -> HostResult<()> {
         let mut reordered = BTreeSet::new();
         for entry in &run.changes {
+            if entry.text.is_some() || matches!(&entry.change, Change::Create(..)) {
+                self.text.push(entry.clone());
+            }
             match &entry.change {
                 Change::Create(row, _) => {
                     reordered.insert(row.relation);
@@ -46,6 +133,7 @@ impl Edits {
                     }
                     self.edited.insert(row.clone());
                 }
+                Change::Set(..) if matches!(entry.text, Some(TextWrite::Edit(_))) => {}
                 Change::Remove(row) | Change::Set(row, ..) => {
                     self.edited.insert(row.clone());
                 }
@@ -119,6 +207,19 @@ impl Edits {
         let partition = partition(actor.principal);
         let dictionary = &projection.dictionary;
         let world = &projection.world;
+        let mut initial = BTreeMap::new();
+        let mut edits = BTreeSet::new();
+        for entry in &self.text {
+            match (&entry.change, &entry.text) {
+                (Change::Create(key, row), _) => {
+                    initial.insert(key, row);
+                }
+                (Change::Set(key, field, _), Some(TextWrite::Edit(_))) => {
+                    edits.insert((key, *field));
+                }
+                _ => {}
+            }
+        }
         for row_key in self.edited {
             let r = row_key.relation;
             let k = key(plan, r);
@@ -160,8 +261,22 @@ impl Edits {
                 .row_order
                 .get(&row_key)
                 .map(|(n, _)| n.to_be_bytes().to_vec());
-            row.fields.clear();
+            let mut prior = std::mem::take(&mut row.fields);
             for (field, value) in &data.fields {
+                // Stage ordinary columns first. Each text edit consumes its
+                // predecessor's string, including a row created in this run.
+                let value = if edits.contains(&(&row_key, *field)) {
+                    if let Some(previous) = prior.remove(&field.0) {
+                        row.fields.insert(field.0, previous);
+                        continue;
+                    }
+                    initial
+                        .get(&row_key)
+                        .and_then(|row| row.fields.get(field))
+                        .ok_or("Missing initial text")?
+                } else {
+                    value
+                };
                 row.field_labels.insert(field.0, resolve(&value.label)?);
                 if !matches!(*value.value, Value::Undefined) {
                     row.fields.insert(
@@ -181,6 +296,31 @@ impl Edits {
                 };
             }
             result.upserts.push((k, row));
+        }
+        for entry in self.text {
+            let (Change::Set(row, ..) | Change::Create(row, _)) = &entry.change else {
+                continue;
+            };
+            if entry.text.is_none()
+                || plan.relations[&row.relation].scope == Scope::PerSession
+                || !world.rows.contains_key(row)
+            {
+                continue;
+            }
+            durable::stage(
+                overlay,
+                result,
+                &entry,
+                |address| Ok(collaborative::field(plan, address)),
+                |label| {
+                    dictionary
+                        .resolve(label)
+                        .ok()
+                        .and_then(|shape| labels.find_class(shape))
+                        .ok_or(binding::Error::Format("Missing text class"))
+                },
+            )?;
+            projection.history.stage(plan, entry);
         }
         Ok(())
     }
@@ -407,5 +547,300 @@ impl Transaction<'_, '_> {
                 .persist(self, plan.executable(), &participant.projection, result)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+    use commonfabric_core_exec::Datum;
+    use commonfabric_core_store::sequencer::text;
+
+    #[test]
+    fn a_handler_and_two_editors_share_one_batch_and_restore_its_range() {
+        let source = r#"
+import {handler,pattern,type PatternState,type Default,type Text,type TextRange,UI} from "@commonfabric/pattern-language";
+interface Note {body:Default<Text,"abc">;mark?:TextRange}
+const stamp=handler<void,Note>((_,s)=>{
+  s.mark=s.body.range(1,2,0);
+  s.body.applyChanges([{from:0,to:0,insert:"!"}]);
+});
+export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-editor $value={s.body}/>,stamp:stamp(s)}));
+"#;
+        let response = compile_in_process(&CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source.into())].into(),
+            lock: None,
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        });
+        let CompileResponse::Analyzed {
+            executable: Some(executable),
+            ..
+        } = response
+        else {
+            panic!("{response:?}")
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.plan");
+        let mut note = decode_executable(&executable.plan_bytes).unwrap();
+        let interface = InterfaceId(42);
+        let export = ExportFieldId(0);
+        let view = note.interface.text_exports.keys().next().unwrap();
+        let body = &note.interface.outputs[view];
+        let column = ContractField {
+            name: body.name.clone(),
+            ty: body.fields.values().next().unwrap().ty.clone(),
+        };
+        note.interface.provides.insert(
+            interface,
+            MinimumInterface {
+                inputs: Default::default(),
+                outputs: [(export, column)].into(),
+                queries: Default::default(),
+                verbs: Default::default(),
+                allow_skip: false,
+            },
+        );
+        note.interface
+            .text_contracts
+            .insert(interface, [(export, false)].into());
+        std::fs::write(&path, encode_executable(&note).unwrap()).unwrap();
+        let assets = Arc::new(PlanAssets::load(&[path]).unwrap());
+        let verified = assets.roots().next().unwrap().1.installed.verified();
+        let plan = verified.executable();
+        let input = *plan
+            .interface
+            .text_editors
+            .values()
+            .next()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
+        let mut boot = Bootstrap::default();
+        for (&id, def) in &plan.inputs {
+            if let TypeDef::Reference {
+                kind: RefKind::Writable { row_type, field } | RefKind::FieldRef { row_type, field },
+            } = plan.types[def.ty.0 as usize]
+            {
+                let (&relation, _) = plan
+                    .relations
+                    .iter()
+                    .find(|(_, r)| r.row_type == row_type)
+                    .unwrap();
+                boot.inputs.push([id.0, relation.0, field.0]);
+            }
+        }
+        let alice = PrincipalId([1; 32]);
+        let bob = PrincipalId([2; 32]);
+        let mut core = ExecSpaceCore::new(assets.clone(), vec![alice, bob], boot);
+        let database = dir.path().join("note.db");
+        let mut store = Store::open(&database).unwrap();
+        core.open(&mut store).unwrap();
+        let host = &core.bindings;
+        let labels = LabelStore::open(&store).unwrap();
+        let image = core.image.as_mut().unwrap();
+        world::promote(
+            image,
+            &store,
+            plan,
+            plan.relations.keys().copied().collect(),
+        )
+        .unwrap();
+        let mut worlds = Worlds::default();
+        worlds.batch.begin(&store).unwrap();
+        let events = [alice, bob, bob]
+            .into_iter()
+            .enumerate()
+            .map(|(i, principal)| QueuedEvent {
+                ingress: i as u64 + 1,
+                principal: principal.0,
+                target: vec![1],
+                retry_key: None,
+                plan_hash: verified.hash().0,
+                arguments: vec![],
+                evidence: None,
+                admitted_at_ms: 0,
+                random_seed: [0; 32],
+            })
+            .collect();
+        let mut target = None;
+        let report = Sequencer::open(&mut store, Default::default())
+            .unwrap()
+            .submit(
+                events,
+                &mut |event: &QueuedEvent, overlay: &mut OverlayView| {
+                    let actor = ActingSession {
+                        id: SessionId(event.ingress),
+                        principal: PrincipalId(event.principal),
+                    };
+                    let policy = host.policy(plan, &labels, actor, 0).unwrap();
+                    let projection = worlds
+                        .project(
+                            &verified,
+                            actor.principal,
+                            &policy,
+                            &labels,
+                            image.sequenced(),
+                            Some(overlay),
+                        )
+                        .unwrap();
+                    let world = &mut projection.world;
+                    let address = &world.inputs[&input];
+                    target = Some(collaborative::field(plan, address));
+                    assert_eq!(world.text[address].version(), event.ingress - 1);
+                    let dictionary = &mut projection.dictionary;
+                    let (session, viewer) = policy
+                        .session(&browser(&host.connections, actor), 0, dictionary)
+                        .unwrap();
+                    let bindings = Default::default();
+                    let authority = Default::default();
+                    let evaluator = Evaluator::new(
+                        &verified,
+                        world,
+                        &session,
+                        host.identity.as_ref().unwrap(),
+                        &bindings,
+                        &authority,
+                    );
+                    let mut result = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                    if event.ingress == 2 {
+                        let (&handler, def) = plan.handlers.iter().next().unwrap();
+                        let mut args = vec![Datum::new(
+                            Value::Record(Default::default()),
+                            dictionary.public(),
+                        )];
+                        for &binding in def.state.values() {
+                            args.push(evaluator.input(binding, dictionary).unwrap());
+                        }
+                        let (run, _) = evaluator
+                            .invoke(handler, args, event.ingress, dictionary, 1_000_000, &viewer)
+                            .unwrap();
+                        let mut edits = Edits::default();
+                        edits.apply(world, policy.partition, &run, None).unwrap();
+                        edits
+                            .persist_rows(
+                                &RowContext {
+                                    host,
+                                    actor,
+                                    labels: &labels,
+                                    overlay,
+                                },
+                                plan,
+                                projection,
+                                &mut result,
+                            )
+                            .unwrap();
+                    } else {
+                        let edit = Edit {
+                            input,
+                            base: 0,
+                            history: &projection.history,
+                            changes: vec![Replacement {
+                                from: 0,
+                                to: 0,
+                                insert: vec![if event.ingress == 1 { 65 } else { 66 }],
+                            }],
+                        };
+                        assert_eq!(
+                            edit_text(&evaluator, dictionary, &labels, overlay, &mut result, edit)
+                                .unwrap(),
+                            Ok(event.ingress)
+                        );
+                    }
+                    worlds.observe(&result);
+                    Ok(result)
+                },
+                Default::default(),
+            )
+            .unwrap();
+        assert_eq!(report.physical_row_writes, 1);
+        worlds.batch.finish();
+        drop(store);
+        let store = Store::open(database).unwrap();
+        let target = target.unwrap();
+        store
+            .reader()
+            .unwrap()
+            .read(|snapshot| {
+                assert_eq!(text::version(snapshot, target)?, 3);
+                let row = snapshot.get(target.relation, &target.row)?.unwrap();
+                assert_eq!(row.fields[&target.field], Stored::Text(b"!ABabc".to_vec()));
+                let positions = text::anchors(snapshot, target)?;
+                assert_eq!(
+                    positions.iter().map(|a| a.offset).collect::<Vec<_>>(),
+                    [4, 5]
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        let actor = ActingSession {
+            id: SessionId(8),
+            principal: bob,
+        };
+        let policy = host.policy(plan, &labels, actor, 0).unwrap();
+        let mut reopened = world::load(&store).unwrap();
+        world::promote(
+            &mut reopened,
+            &store,
+            plan,
+            plan.relations.keys().copied().collect(),
+        )
+        .unwrap();
+        let mut worlds = Worlds::default();
+        let projection = worlds
+            .project(&verified, bob, &policy, &labels, reopened.sequenced(), None)
+            .unwrap();
+        store
+            .reader()
+            .unwrap()
+            .read(|s| projection.restore_text(plan, &labels, s))
+            .unwrap();
+        let text = &projection.world.text[&projection.world.inputs[&input]];
+        assert_eq!(text.version(), 3);
+        assert_eq!(
+            text.anchors
+                .keys()
+                .map(|(offset, ..)| *offset)
+                .collect::<Vec<_>>(),
+            [4, 5]
+        );
+
+        let query = projection::Read {
+            host,
+            roots: &host.roots,
+            sites: &host.sites,
+            assets: &host.assets,
+            root: reopened.sequenced(),
+            actor,
+            session: &browser(&host.connections, actor),
+            labels: &labels,
+            policy: &policy,
+            identity: host.identity.as_ref().unwrap(),
+            revisions: &host.revisions,
+            store: &store,
+        };
+        let mut dictionary = LabelDictionary::default();
+        let mut read = |instance| {
+            query.member_text(
+                &verified,
+                Member {
+                    instance,
+                    plan: verified.hash(),
+                },
+                interface,
+                export,
+                &mut worlds,
+                &mut dictionary,
+            )
+        };
+        assert!(read(Id::from_bytes([99; 32])).is_err());
+        let value = read(Id::from_bytes(policy.instance)).unwrap();
+        assert!(matches!(&*value.value,Value::Text(text) if *text == Text::from("!ABabc")));
     }
 }

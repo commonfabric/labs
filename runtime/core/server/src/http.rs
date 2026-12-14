@@ -878,7 +878,7 @@ fn lookup_pool() -> HostResult<LookupPool> {
 }
 
 impl HttpState {
-    async fn lookup<T: Send + 'static>(
+    pub(crate) async fn lookup<T: Send + 'static>(
         &self,
         run: impl FnOnce() -> T + Send + 'static,
     ) -> HostResult<T> {
