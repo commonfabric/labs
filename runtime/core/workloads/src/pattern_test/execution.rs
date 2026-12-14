@@ -3,9 +3,10 @@
 use super::*;
 use commonfabric_core_exec::{
     cfc::Session,
+    client::views,
     runtime::{Change, apply_rows},
 };
-use commonfabric_core_kernel::Clearance;
+use commonfabric_core_kernel::{Clearance, Label};
 use commonfabric_core_store::{
     binding,
     events::{Admission, AdmissionConfig, EventTarget, IngressReservations, ReadAdmission},
@@ -38,11 +39,70 @@ fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u8; 32] {
     }
 }
 
+// Resolve CurrentPrincipal with the authenticated viewer. The core checks
+// static declarations, handler identities and access to the resulting label.
+fn principal_bindings(
+    plan: &ExecutablePlan,
+    viewer: &str,
+    labels: &mut LabelDictionary,
+    classes: &mut Map<u32, TimedLabel>,
+) -> Result<Map<PolicyId, u32>> {
+    let mut bindings = Map::new();
+    for (&id, policy) in &plan.policies {
+        if policy.authorship.is_some() || policy.represented_principal.is_some() {
+            continue;
+        }
+        let mut label = Label::default();
+        let mut dynamic = false;
+        for clause in &policy.confidentiality.clauses {
+            let mut alternatives = vec![];
+            for mut atom in clause.alternatives.iter().cloned() {
+                for parameter in &mut atom.parameters {
+                    if matches!(
+                        parameter,
+                        AtomParameter::Context {
+                            value: ContextValue::Principal
+                        }
+                    ) {
+                        *parameter = AtomParameter::Principal {
+                            value: viewer.into(),
+                        };
+                        dynamic = true;
+                    }
+                }
+                alternatives.push(
+                    commonfabric_core_exec::cfc::lower_atom(atom)
+                        .map_err(debug)?
+                        .ok_or("unresolved confidentiality atom")?,
+                );
+            }
+            label.confidentiality.push(alternatives);
+        }
+        if dynamic {
+            // Reserve a snapshot-local class above the durable classes in use.
+            let class = classes
+                .keys()
+                .next_back()
+                .copied()
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or("label classes exhausted")?;
+            classes.insert(class, labels.intern(label).map_err(debug)?);
+            bindings.insert(id, class);
+        } else if policy.authorized_writers.is_some() {
+            bindings.insert(id, 0);
+        }
+    }
+    Ok(bindings)
+}
+
 impl Runner<'_> {
     fn role(&self, actor: usize) -> Option<space::Role> {
         space::role(
             self.store.members(),
-            self.actors[actor].session.principal,
+            self.actors[self.session_principals[actor]]
+                .session
+                .principal,
             true,
         )
     }
@@ -50,7 +110,7 @@ impl Runner<'_> {
     fn snapshot(&mut self, actor: usize, index: usize) -> Result<Snapshot> {
         let instance = &self.instances[index];
         let plan = instance.plan.verified();
-        let principal = &self.actors[actor];
+        let principal = &self.actors[self.session_principals[actor]];
         let who = principal.session.principal.0;
         let partition_id = u32::from_le_bytes(who[..4].try_into().unwrap()).max(1);
         let mut rows = vec![];
@@ -94,22 +154,12 @@ impl Runner<'_> {
             }
         }
         let browser = client::BrowserSession {
-            id: principal.session.principal.0.to_vec(),
+            id: (actor as u64).to_le_bytes().to_vec(),
             principal: principal.key.did().to_string(),
         };
-        // The VM checks handler identities at each write. These declarations
-        // have no additional host-supplied confidentiality restriction.
-        let bindings = plan
-            .policies
-            .iter()
-            .filter(|(_, p)| {
-                p.authorized_writers.is_some()
-                    && p.confidentiality.clauses.is_empty()
-                    && p.authorship.is_none()
-                    && p.represented_principal.is_none()
-            })
-            .map(|(&id, _)| (id, 0))
-            .collect();
+        classes.insert(self.public, self.labels.public());
+        let bindings =
+            principal_bindings(&plan, &browser.principal, &mut self.labels, &mut classes)?;
         let mut policy = client::BrowserPolicy {
             bindings,
             instance: instance.id,
@@ -177,7 +227,6 @@ impl Runner<'_> {
                 rows.push(client::ConfirmedRow { relation, row });
             }
         }
-        classes.insert(self.public, self.labels.public());
         let mut world = client::materialize(&policy, &plan, rows, &mut self.labels, &classes)
             .map_err(|e| format!("policy resolution: {e:?}"))?;
         for (key, SessionRow { row, order }) in instance.sessions.get(&actor).into_iter().flatten()
@@ -199,13 +248,27 @@ impl Runner<'_> {
         })
     }
 
-    pub(super) fn query(
+    fn query(
         &mut self,
         actor: usize,
         index: usize,
         view: ViewId,
         params: Option<Json>,
     ) -> Result<QueryOutput> {
+        let mut projection = self.projection(actor, index, view, params)?;
+        let query = self.instances[index].plan.verified().views[&view].query;
+        projection
+            .remove(&(query, 0))
+            .ok_or_else(|| "missing delivered view".into())
+    }
+
+    pub(super) fn projection(
+        &mut self,
+        actor: usize,
+        index: usize,
+        view: ViewId,
+        params: Option<Json>,
+    ) -> Result<views::Delivered> {
         if !space::admits_message(self.role(actor), space::SpaceMessageKind::Read, true) {
             return Err("read refused: not-found".into());
         }
@@ -236,24 +299,32 @@ impl Runner<'_> {
             &bindings,
             &authority,
         );
-        let output = evaluator
-            .query(
-                query,
-                &args,
-                &mut self.labels,
-                FUEL,
-                &mut Default::default(),
-            )
-            .map_err(|e| format!("query refused: {e:?}"))?;
-        let packed =
-            client::views::pack(&evaluator, &snap.display, view, &output, &mut self.labels)
-                .map_err(|e| format!("delivery refused: {e:?}"))?;
-        let image = Map::from([((view, 0), packed)]);
-        if plan
-            .templates
-            .values()
-            .any(|template| template.view == view)
-        {
+        let mut image = views::Image::new();
+        let mut counters = Default::default();
+        let mut read = |id: ViewId, window: Option<&Window>| {
+            let slot = window
+                .map(|w| views::window_id(&plan, w))
+                .transpose()?
+                .unwrap_or_default();
+            let query = plan.views[&id].query;
+            let mut output =
+                evaluator.query(query, &args, &mut self.labels, FUEL, &mut counters)?;
+            if let Some(window) = window {
+                output = evaluator.template_window(
+                    query,
+                    window,
+                    &args,
+                    &output,
+                    &mut self.labels,
+                    FUEL,
+                    &mut counters,
+                )?;
+            }
+            let packed = views::pack(&evaluator, &snap.display, id, &output, &mut self.labels)?;
+            image.insert((id, slot), packed);
+            Ok(output.rows)
+        };
+        if plan.views[&view].template.is_some() {
             let request = client::BrowserSubscription {
                 id: 1,
                 space: vec![],
@@ -263,13 +334,14 @@ impl Runner<'_> {
                 params: vec![],
                 window: Default::default(),
             };
-            client::views::check(evaluator, &request, snap.display, &image, &mut self.labels)
+            // The renderer selects the active arms and list windows at this snapshot.
+            views::walk(&plan, &request, read).map_err(|e| format!("projection refused: {e:?}"))?;
+            views::check(evaluator, &request, snap.display, &image, &mut self.labels)
                 .map_err(|e| format!("display refused: {e:?}"))?;
+        } else {
+            read(view, None).map_err(|e| format!("query refused: {e:?}"))?;
         }
-        client::views::restore(&plan, &image, &mut self.labels)
-            .map_err(debug)?
-            .remove(&(query, 0))
-            .ok_or_else(|| "missing delivered view".into())
+        views::restore(&plan, &image, &mut self.labels).map_err(debug)
     }
 
     pub(super) fn read(
@@ -456,7 +528,9 @@ impl Runner<'_> {
             .take_block(&mut self.store)
             .map_err(debug)?;
         let mut queue = ReadAdmission::open(&self.store, config, block).map_err(debug)?;
-        let principal = self.actors[actor].session.principal;
+        let principal = self.actors[self.session_principals[actor]]
+            .session
+            .principal;
         let target = EventTarget {
             instance: instance.id,
             handler: handler.0,

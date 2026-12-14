@@ -19,20 +19,22 @@ use space::{
 mod memory;
 
 enum Setup {
-    Disk(Box<SpaceInstance>),
-    Memory(Box<Store>),
+    Standalone(Box<SpaceInstance>),
+    Linked(Box<Store>),
 }
 
 pub(super) struct Actor {
+    role: Role,
     pub key: SigningKey,
     pub session: space::Session,
 }
 
 impl Actor {
-    fn new(seed: &[u8; 32], name: &str) -> Self {
+    fn new(seed: &[u8; 32], name: &str, role: Role) -> Self {
         let key = SigningKey::from_seed(&derive_child_seed(seed, name));
         let digest = key.did().digest();
         Self {
+            role,
             key,
             session: space::Session {
                 principal: space::PrincipalId(digest),
@@ -44,38 +46,24 @@ impl Actor {
 
     fn grant(
         &self,
-        space: &mut Setup,
+        space: &mut SpaceInstance,
         target: space::PrincipalId,
         role: space::Role,
     ) -> Result<()> {
         let verb = SpaceVerb::Grant(Subject::Principal(target), role);
-        let (space_id, nonce) = match space {
-            Setup::Disk(space) => {
-                let id = space.space_id();
-                let nonce = space
-                    .reviews()
-                    .issue_nonce(id, verb.id(), self.session.principal, false, START, 60000)
-                    .map_err(debug)?
-                    .nonce;
-                (id, nonce)
-            }
-            Setup::Memory(store) => {
-                let genesis = store
-                    .space_genesis()
-                    .map_err(debug)?
-                    .ok_or("missing genesis")?;
-                if self.session.principal != genesis.first_owner
-                    || space::role(store.members(), self.session.principal, true)
-                        != Some(space::Role::Owner)
-                {
-                    return Err("only the founder can grant test roles".into());
-                }
-                (
-                    genesis.space_id,
-                    content_hash(&[genesis.space_id, target.0].concat()),
-                )
-            }
-        };
+        let space_id = space.space_id();
+        let nonce = space
+            .reviews()
+            .issue_nonce(
+                space_id,
+                verb.id(),
+                self.session.principal,
+                false,
+                START,
+                60000,
+            )
+            .map_err(debug)?
+            .nonce;
         let review = Review {
             space_id,
             verb_id: verb.id(),
@@ -90,21 +78,6 @@ impl Actor {
             .try_sign_deterministic(&bytes)
             .map_err(debug)?
             .to_vec();
-        let space = match space {
-            Setup::Disk(space) => space,
-            Setup::Memory(store) => {
-                if !self.verify_principal(&self.session.session_signing_key, &bytes, &signature) {
-                    return Err("invalid grant signature".into());
-                }
-                store
-                    .set_member(Subject::Principal(target), Some(role))
-                    .map_err(debug)?;
-                if space::role(store.members(), target, true) != Some(role) {
-                    return Err("grant failed".into());
-                }
-                return Ok(());
-            }
-        };
         let receipt = space
             .invoke(
                 self,
@@ -138,21 +111,37 @@ impl SessionCrypto for Actor {
     }
 }
 
+// Creation slots carry the same DID that the evaluator exposes as viewer.
+fn session_identities(actors: &[Actor], sessions: &[usize]) -> Vec<Json> {
+    sessions
+        .iter()
+        .map(|&i| Json::String(actors[i].key.did().to_string()))
+        .collect()
+}
+
 pub(super) fn open<'a>(
     plan: &'a TestPlan,
     test: &Test,
     seed: [u8; 32],
     path: Option<&Path>,
 ) -> Result<Runner<'a>> {
-    let actors: Vec<_> = test
-        .principals
+    // A principal has one signing key and one grant, even across sessions.
+    let mut principals = Map::new();
+    let mut actors = vec![];
+    let mut sessions = vec![];
+    for (name, role) in &test.principals {
+        let index = *principals.entry(name).or_insert_with(|| {
+            actors.push(Actor::new(&seed, name, *role));
+            actors.len() - 1
+        });
+        if actors[index].role != *role {
+            return Err("conflicting roles for one principal".into());
+        }
+        sessions.push(index);
+    }
+    let owner = actors
         .iter()
-        .map(|(name, _)| Actor::new(&seed, name))
-        .collect();
-    let owner = test
-        .principals
-        .iter()
-        .position(|(_, role)| *role == Role::Owner)
+        .position(|a| a.role == Role::Owner)
         .ok_or("missing owner")?;
     let founder = &actors[owner];
     let genesis = Genesis {
@@ -166,24 +155,9 @@ pub(super) fn open<'a>(
         .map_err(debug)?
         .write(&mut store, |tx| tx.intern_class(Default::default()))
         .map_err(debug)?;
-    let mut space = if path.is_some() {
-        Setup::Disk(Box::new(
-            SpaceInstance::create(store, genesis, true).map_err(debug)?,
-        ))
-    } else {
-        store
-            .initialize_space(commonfabric_core_store::space::Genesis {
-                space_id: genesis.space_id,
-                first_owner: genesis.first_owner,
-                root_lineage: None,
-                created_at_ms: START,
-            })
-            .map_err(debug)?;
-        store.prepare_instances().map_err(debug)?;
-        Setup::Memory(Box::new(store))
-    };
-    for (i, (_, role)) in test.principals.iter().enumerate() {
-        let role = match role {
+    let mut space = SpaceInstance::create(store, genesis, true).map_err(debug)?;
+    for (i, actor) in actors.iter().enumerate() {
+        let role = match actor.role {
             Role::Owner if i == owner => continue,
             Role::Owner => space::Role::Owner,
             Role::Writer => space::Role::Writer,
@@ -191,8 +165,20 @@ pub(super) fn open<'a>(
             Role::Sender => space::Role::Sender,
             Role::Stranger => continue,
         };
-        founder.grant(&mut space, actors[i].session.principal, role)?;
+        founder.grant(&mut space, actor.session.principal, role)?;
     }
+    // SpaceInstance::save verifies each plan in isolation. A linked root
+    // needs its imports, so install the whole bundle through the sequencer.
+    let mut space = if test
+        .instances
+        .iter()
+        .any(|(path, _)| plan.patterns[path].plans.len() > 1)
+    {
+        Setup::Linked(Box::new(space.into_store().map_err(debug)?))
+    } else {
+        Setup::Standalone(Box::new(space))
+    };
+    let mut identities = session_identities(&actors, &sessions);
     let mut instances = vec![];
     let mut saved = std::collections::BTreeSet::new();
     let labels = LabelDictionary::new();
@@ -210,16 +196,20 @@ pub(super) fn open<'a>(
         }
         let values = value::evaluate(
             inputs,
-            &mut |_, _| Err("inputs must be constants".into()),
-            &mut vec![],
+            &mut |_, _| Err("inputs cannot read exports".into()),
+            &mut identities,
         )?;
         let root_name = &source.plans.last().unwrap().root;
         let mut bindings = Map::new();
+        let Shape::Record(input_shapes) = &source.inputs else {
+            return Err("expected input record schema".into());
+        };
         for (name, v) in values.as_object().ok_or("expected input record")? {
             let id =
                 InputId(source.names[&ScopeName::Export][&format!("input:{root_name}.{name}")]);
             let slot = &root.inputs[&id];
-            let datum = value::datum(root, slot.ty, v, &labels.public())?;
+            let datum =
+                value::input_datum(root, slot.ty, v, &labels.public(), input_shapes.get(name))?;
             let value = client::encode_field(root, slot.ty, &datum).map_err(debug)?;
             bindings.insert(
                 id,
@@ -236,7 +226,7 @@ pub(super) fn open<'a>(
         let event = derive_child_seed(&seed, &format!("instance/{index}"));
         let position = index as u64 + 1;
         let instance_id = match &mut space {
-            Setup::Memory(store) => memory::instantiate(
+            Setup::Linked(store) => memory::instantiate(
                 store,
                 founder.session.principal,
                 root,
@@ -245,7 +235,7 @@ pub(super) fn open<'a>(
                 position,
             )
             .map_err(debug)?,
-            Setup::Disk(space) => {
+            Setup::Standalone(space) => {
                 let view = space
                     .instantiate_event(
                         founder.session,
@@ -284,11 +274,12 @@ pub(super) fn open<'a>(
         });
     }
     let store = match space {
-        Setup::Disk(space) => space.into_store().map_err(debug)?,
-        Setup::Memory(store) => *store,
+        Setup::Standalone(space) => space.into_store().map_err(debug)?,
+        Setup::Linked(store) => *store,
     };
     Ok(Runner {
         actors,
+        session_principals: sessions,
         instances,
         store,
         labels,
@@ -362,10 +353,10 @@ fn save(
         })
         .collect::<Result<Vec<_>>>()?;
     let space = match space {
-        Setup::Memory(store) => {
+        Setup::Linked(store) => {
             return memory::save(store, session.principal, &plans, &files).map_err(debug);
         }
-        Setup::Disk(space) => space,
+        Setup::Standalone(space) => space,
     };
     let request = SaveRequest {
         client_event_id: &lineage.0,
@@ -392,4 +383,34 @@ fn save(
         return Err(format!("save: {result:?}"));
     }
     Ok(())
+}
+
+#[test]
+fn creation_slots_bind_opaque_principals_in_nested_records() {
+    let actors = [
+        Actor::new(&[1; 32], "Ada", Role::Owner),
+        Actor::new(&[1; 32], "Ben", Role::Writer),
+    ];
+    let mut identities = session_identities(&actors, &[0, 0, 1]);
+    let input = Expr::Record(Map::from([
+        ("owner".into(), Expr::Slot(1)),
+        (
+            "access".into(),
+            Expr::Record(Map::from([("editor".into(), Expr::Slot(2))])),
+        ),
+    ]));
+    let values = value::evaluate(&input, &mut |_, _| unreachable!(), &mut identities).unwrap();
+    let mut builder = crate::PlanBuilder::new(LineageId([1; 32]));
+    let principal = builder.ty(TypeDef::Principal);
+    let plan = builder.finish();
+    for (v, actor) in [
+        (&values["owner"], &actors[0]),
+        (&values["access"]["editor"], &actors[1]),
+    ] {
+        let datum = value::datum(&plan, principal, v, &LabelDictionary::new().public()).unwrap();
+        assert_eq!(
+            *datum.value,
+            Value::Principal(actor.key.did().as_str().into())
+        );
+    }
 }

@@ -1,6 +1,5 @@
-//! Installs test instances through the store without a filesystem journal.
-//! The batch evidence follows the create and bind records of the reserved
-//! space instance so a retained run has the same canonical log.
+//! Installs linked test bundles through the store. The batch evidence follows
+//! the create and bind records of the reserved space instance.
 
 use super::*;
 use commonfabric_core_ir::identity::Id;
