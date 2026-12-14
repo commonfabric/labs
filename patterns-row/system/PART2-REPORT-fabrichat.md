@@ -1,12 +1,13 @@
 # FabriChat room and manager audit
 
-Base `869b27d996` on `compiled-row/v2`. This is a partial port. The original
+Wave 80b control audit at `c858b5e141`. This is a partial port. The original
 `patterns/system/fabrichat/` remains authoritative for the full application.
 
-**39 passes, zero failures in 14 native files.** Thirteen of 69 original test
+**40 passes, zero failures in 15 native files.** Thirteen of 69 original test
 files have partial counterparts (35 passing tests). The other 56 have none. Four
 additional tests exercise six handlers imported from the existing row
-`main.tsx`. Zero whole original suites qualify for sign-off under
+`main.tsx`. One more checks the message badge. Zero whole original suites
+qualify for sign-off under
 [LIFE-39 through LIFE-44](../../docs/specs/compiled-row-runtime/13-lifecycle-and-migration.md).
 No behavior is approved for removal. No original file or baseline changed.
 
@@ -21,11 +22,39 @@ perform the cross-space join.
 
 ## Existing row application
 
-`rows.tsx` and `pieces.tsx` are unchanged. `main.tsx` adds module exports and
-comments only. Its compiled root and all eight linked plans compare equal byte
-for byte to the base. The manifest differs only in its source bundle hash. The
-root SHA-256 is
-`f8847492dbb575d6efaba76ad925362de4a2405e9cba39105d98dadff1729bd9`.
+[MessageRow](fabrichat/rows.tsx) renders the original small circular
+`cf-profile-badge` in the main conversation and thread. The row has a display
+name only. It uses `fallbackName`, an accessible name and `noNavigate`, and
+omits the badge for an empty byline. The
+[control test](fabrichat/controls.test.tsx) checks the active template for the
+viewer, a peer and an absent name. It does not run moderation, inspect pixels or
+prove a live profile binding. The
+[original](../../patterns/system/fabrichat/message-row.tsx) binds `$profile` to
+the author. A name cannot supply that identity (LANG-81, LANG-109, LIFE-81–83).
+
+`main.tsx` and `pieces.tsx` are unchanged. Compiling the base and current
+application with the same shared compiler gives byte-identical plans for seven
+of eight links. Only `rows.tsx#MessageRow` and the root plan change. The new
+root plan hash is
+`5a3fba191672338a18d53d04fb58e65f733b3a915391bcbd7d4261a1a8f2b706`.
+
+### Address and room controls
+
+The [original manager](../../patterns/system/fabrichat/manager.tsx) copies the
+session profile owner's address. Importing `profileOwnerOf` gives
+`[Unresolved type] no authoring export profileOwnerOf`. `String(viewer)` gives
+`[Type error] invalid scalar conversion`. Never copy a display name, local key
+or another participant's DID as the viewer's address. The `cf-copy-button` case
+in `participant-chat` remains open (A below).
+
+The original `cf-cell-link` targets an actual room in a membership or notice.
+The [row directory](fabrichat/manager.tsx) projects local keys from validated
+records. A temporary same-deployment room address on those inputs compiled with
+the confidentiality and viewer checks retained. The owner could read the
+projected rooms but requesting the link named `With did:key:z6MkBob` gave
+`display refused: Refused` at seeds 0 and 42. The experiment was discarded.
+Retain the real catalog join and display authorization for creation, direct
+labels, retitling and notices (G, A and U below).
 
 `main.test.tsx` drives `earlier`, `input`, `keepReply`, `clear`, `choose` and
 `detach` through `RoomEditor` in `editor.tsx`. It checks exact text and
@@ -85,7 +114,7 @@ no native implementation of that contract.
 | `schemas.tsx`          | partial |   11 | Visible messages and window rows. Missing linked room, profile, reaction, file, receipt and labeled write contracts.                                              | X A B W   | `` schemas.tsx:23:32 [PLAN-3] outside bundle `../fabrifile/schemas.tsx` ``     |
 | `room-records.tsx`     | partial |    3 | Session window changes in both window files. Missing shared writes, participants, rights, file store and reviewed changes.                                        | W A S X B | `room-records.tsx:1:1 [D16] source byte limit exceeded`                        |
 | `placement.tsx`        | blocked |    0 | Per-viewer access, deletion, live room link and profile-dependent tallies.                                                                                        | S X A     | `` placement.tsx:20:8 [PLAN-3] external module `commonfabric` ``               |
-| `message-row.tsx`      | partial |   12 | Ten room cases exercise display helpers, two exercise valid tallies. Missing malformed storage, profile links, bylines, controls and mutation policies.           | R A W E B | `` message-row.tsx:20:32 [PLAN-3] outside bundle `../fabrifile/schemas.tsx` `` |
+| `message-row.tsx`      | partial |   13 | Ten room cases, two valid tallies and one badge case. Missing malformed storage, live profiles, byline actions and mutation policies.                             | R A W E B | `` message-row.tsx:20:32 [PLAN-3] outside bundle `../fabrifile/schemas.tsx` `` |
 | `room.tsx`             | partial |   11 | Conversation, thread and window projections plus selection. Missing authenticated writes, full linked views, rights, moderation and file integration.             | W S A X B | `room.tsx:1:1 [D16] source byte limit exceeded`                                |
 | `manager.tsx`          | partial |    5 | Saved and deleted listings, labels and ordering. Missing creation, validation, grants, offers, notices and live catalog updates.                                  | G S X A W | `manager.tsx:1:1 [D16] source byte limit exceeded`                             |
 | `adapter.tsx`          | blocked |    0 | Must mount the actual reviewed room surface and re-export the live placement under viewer access.                                                                 | S X U W   | `` adapter.tsx:19:8 [PLAN-3] external module `commonfabric` ``                 |
@@ -338,10 +367,10 @@ composer cannot establish this.
 ## Verification
 
 The shared debug binaries came from
-`/Users/berni/labs-worktrees/compiled-row-v2/runtime/core/target/debug`. Every
-retained test ran with `cf-row test --json <file>` and seed 0. The gate required
-exit 0, kind Passed, a nonempty test list and every `passed` value true.
-`deno task check-row-patterns` verified 65 entries including editor (10 plans),
+`/Users/berni/labs-worktrees/compiled-row-v2/runtime/core/target/debug`. All 40
+FabriChat tests passed in 15 files at seeds 0 and 42. The second run used
+`--json` and required a nonempty passing list for every file.
+`deno task check-row-patterns` verified 74 entries including editor (10 plans),
 main (9), manager (1) and room (3). The task invokes Cargo directly in this
 checkout. A temporary launcher outside the repository forwarded only its
 compiler invocation to the shared binary, passing through all compile arguments

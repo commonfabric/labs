@@ -206,9 +206,16 @@ export const MessageRow = pattern((
 ) => ({
   [UI]: (
     <article style="display:flex;gap:10px;margin-top:12px">
-      <strong style="border-radius:22px;background-color:#dde5fa;color:#364c89;padding:9px;height:20px;width:20px;text-align:center">
-        {m.name.slice(0, 1)}
-      </strong>
+      {m.name !== "" && (
+        <cf-profile-badge
+          role="img"
+          aria-label={m.name}
+          variant="circle"
+          size="sm"
+          fallbackName={m.name}
+          noNavigate
+        />
+      )}
       <div style="flex-grow:1;min-width:0">
         <strong>{m.own ? "You" : m.name}</strong>{" "}
         <small style="color:#6c788d">
@@ -389,3 +396,6 @@ export const obliterate: (state: Moderation) => Verb<{ confirm: boolean }> =
       s.reactions.remove(r);
     }
   });
+
+/** The message surface used by both conversation lists. */
+export default MessageRow;
