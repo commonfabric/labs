@@ -1,7 +1,7 @@
 //! Executes an installed verb and commits its row changes and invocation
 //! receipt in a single sequencer turn.
 
-use super::{Execution, Live, Peer, Projection, admission, owner};
+use super::{Execution, Live, Peer, Projection, Ui, admission, owner};
 use crate::{
     HostResult,
     auth::did,
@@ -52,17 +52,52 @@ impl Live {
         else {
             return Ok((self, rejected(ReasonClass::NotFound), false));
         };
-        if !matches!(message.session_values.as_slice(), [] | [0, 0, 0, 0])
-            || message.owning_row.is_some()
+        let ui = installed.ui.as_ref();
+        if ui.is_none()
+            && (!matches!(message.session_values.as_slice(), [] | [0, 0, 0, 0])
+                || message.owning_row.is_some())
+            || message.session_values.len() > 65536
+            || message.owning_row.as_ref().is_some_and(|r| r.len() != 32)
             || !message.dependencies.is_empty()
             || message.client_event_id.len() < 16
         {
             return Ok((self, rejected(ReasonClass::Invalid), false));
         }
+        let controls = branch.and_then(|id| {
+            self.application
+                .mounts
+                .borrow()
+                .get(peer, id, instance, installed.hash)
+        });
+        if crate::exec_core::is_refresh(message) && ui.is_some() {
+            let Some(controls) = controls else {
+                return Ok((self, rejected(ReasonClass::NotFound), false));
+            };
+            let Some((edits, position)) =
+                self.refresh_controls(peer, message, instance, &installed)
+            else {
+                return Ok((self, rejected(ReasonClass::Invalid), false));
+            };
+            controls.lock().expect("branch controls").extend(edits);
+            let outcome = Outcome::Receipt(Box::new(call::Outcome {
+                generation: self.generation,
+                event: Some(message.client_event_id.clone()),
+                request: None,
+                disposition: Disposition::Committed {
+                    positions: call::Positions {
+                        space: position,
+                        user: None,
+                    },
+                    result: crate::protocol::Shown::Value(call::Value::Unit),
+                    minted: vec![],
+                },
+            }));
+            return Ok((self, outcome, true));
+        }
         let target = EventTarget {
             instance,
             handler: message.handler,
-            owning_row: None,
+            owning_row: message.owning_row.as_deref().map(|v| v.try_into().unwrap()),
         };
         let lookup = |live: &Self, id| {
             live.core
@@ -150,12 +185,25 @@ impl Live {
                         return Ok((self, rejected(*class), false));
                     }
                 };
+                let mut arguments = vec![LoggedArgument {
+                    value: message.arguments.clone(),
+                    label: self.application.public,
+                }];
+                // A browser invocation retains its session captures for replay.
+                // The last argument in either form holds overlay candidate keys.
+                if let Some(ui) = ui {
+                    let Some(label) = ui.supplied(self.core.store(), actor) else {
+                        self.application.admission.release(&entry);
+                        return Ok((self, rejected(ReasonClass::Policy), false));
+                    };
+                    arguments.push(LoggedArgument {
+                        value: message.session_values.clone(),
+                        label,
+                    });
+                }
                 let queued = entry.queue(
                     installed.hash.0,
-                    vec![LoggedArgument {
-                        value: message.arguments.clone(),
-                        label: self.application.public,
-                    }],
+                    arguments,
                     message.evidence.clone(),
                     time,
                     seed,
@@ -203,9 +251,16 @@ impl Live {
                     (Ok(_), Some(_)) if !peer.active() || peer.verified.live(now()).is_err() => {
                         (self.core.into_store()?, rejected(ReasonClass::Policy))
                     }
-                    (Ok((overlay, _)), Some((view, _))) => {
+                    (Ok((mut overlay, _)), Some((view, _))) => {
                         let id = view.branch_id;
                         let mut queued = queued;
+                        if ui.is_some() {
+                            let edits = super::context::extract(&installed.plan, &mut overlay);
+                            queued.arguments.push(LoggedArgument {
+                                value: serde_json::to_vec(&edits)?,
+                                label: 0,
+                            });
+                        }
                         let candidates = overlay
                             .upserts
                             .iter()
@@ -224,6 +279,12 @@ impl Live {
                             receipt.disposition,
                             Disposition::Committed { .. } | Disposition::Undisclosed
                         );
+                        if changed && let (Some(ui), Some(controls)) = (ui, controls) {
+                            controls
+                                .lock()
+                                .expect("branch controls")
+                                .extend(ui.edits.take());
+                        }
                         (self.core.into_store()?, Outcome::Receipt(receipt))
                     }
                     (Ok(overlay), None) => {
@@ -347,8 +408,29 @@ impl Live {
         branch: Option<u64>,
     ) -> Option<([u8; 32], InstancePlan, HandlerId, Role)> {
         let instance = m.instance.as_slice().try_into().ok()?;
-        let installed = self.instance_plan(peer, instance, branch)?;
-        let (handler, required) = verb_access(peer, m.handler, &installed.plan, Some(&self.core))?;
+        let mut installed = self.instance_plan(peer, instance, branch)?;
+        let (handler, required) = if let Some(id) = branch
+            && peer.engine
+        {
+            if !peer.verified.unrestricted()
+                || peer.session.acts_for
+                || m.plan != Some(installed.hash.0)
+            {
+                return None;
+            }
+            self.application
+                .mounts
+                .borrow()
+                .get(peer, id, instance, installed.hash)?;
+            installed.ui = Some(Ui::load(self.core.store(), &installed.plan, instance)?);
+            let handler = HandlerId(m.handler);
+            if !crate::exec_core::is_refresh(m) && !installed.plan.handlers.get(&handler)?.bound {
+                return None;
+            }
+            (handler, Role::Owner)
+        } else {
+            verb_access(peer, m.handler, &installed.plan, Some(&self.core))?
+        };
         if peer.access(self)? < required
             || !self
                 .core
@@ -425,6 +507,8 @@ impl Execution<'_> {
             mut labels,
             positions,
             mut classes,
+            mut contextual,
+            ..
         } = self
             .project_for(actor, peer, instance, installed, false)
             .ok_or(ReasonClass::NotFound)?;
@@ -455,7 +539,7 @@ impl Execution<'_> {
         let (caller, display) = policy.session(&session, 0, &labels)?;
         let query_bindings = BTreeMap::new();
         let authority = BTreeMap::new();
-        let evaluator = Evaluator::new(
+        let mut evaluator = Evaluator::new(
             &verified,
             &world,
             &caller,
@@ -463,6 +547,52 @@ impl Execution<'_> {
             &query_bindings,
             &authority,
         );
+        let mut values = BTreeMap::new();
+        let allocations = Default::default();
+        if installed.ui.is_some()
+            && let Input::Verb(_, m, _) = input
+        {
+            if m.owning_row
+                .as_deref()
+                .is_some_and(|id| !evaluator.may_name_owner(id, &mut labels))
+            {
+                return Err(ReasonClass::NotFound);
+            }
+            let supplied = labels
+                .intern(authored(actor))
+                .map_err(|_| ReasonClass::Policy)?;
+            values = commonfabric_core_abi::Core::session_inputs(
+                &m.session_values,
+                &supplied,
+                &Default::default(),
+            )
+            .ok_or(ReasonClass::Invalid)?;
+            let reads = client::session_reads(plan, definition, &policy);
+            for ((row, field), value) in &values {
+                if plan
+                    .relations
+                    .get(&row.relation)
+                    .is_none_or(|r| r.scope != Scope::PerSession)
+                    || !reads.contains(&FieldUse {
+                        relation: row.relation,
+                        field: *field,
+                    })
+                    || !world
+                        .inputs
+                        .values()
+                        .any(|(key, f)| key == row && f == field)
+                    || !client::valid_input(
+                        plan,
+                        &plan.relations[&row.relation].fields[field].ty,
+                        value,
+                    )
+                {
+                    return Err(ReasonClass::Invalid);
+                }
+            }
+            evaluator.session_inputs = Some(&values);
+            evaluator.allocations = Some(&allocations);
+        }
         let mut fuel = 1_000_000;
         let argument = match input {
             Input::Demand(viewer, activation) => {
@@ -512,11 +642,40 @@ impl Execution<'_> {
                 None => evaluator.input(input, &mut labels)?,
             })
         }
-        let (run, mut disposition) =
+        let (mut run, mut disposition) =
             match evaluator.invoke(handler, args, event.ingress, &mut labels, fuel, &display) {
                 Ok(run) => run,
                 Err(d) => return declined(d),
             };
+        if let Some(ui) = &installed.ui {
+            if run.observations.fields.keys().any(|key| {
+                plan.relations[&key.0.relation].scope == Scope::PerSession
+                    && !values.contains_key(key)
+            }) {
+                return Err(ReasonClass::Invalid);
+            }
+            for entry in &run.changes {
+                if let Change::Set(key, field, value) = &entry.change
+                    && plan.relations[&key.relation].scope == Scope::PerSession
+                {
+                    let ty = &plan.relations[&key.relation].fields[field].ty;
+                    ui.edits.borrow_mut().insert(
+                        FieldUse {
+                            relation: key.relation,
+                            field: *field,
+                        },
+                        client::views::Field::pack(plan, ty, value, &labels)?,
+                    );
+                }
+            }
+            run.changes.retain(|entry| match &entry.change {
+                Change::Set(k, ..)
+                | Change::Remove(k)
+                | Change::Create(k, _)
+                | Change::MoveAfter(k, _) => plan.relations[&k.relation].scope != Scope::PerSession,
+                _ => true,
+            });
+        }
         let writes = run
             .changes
             .iter()
@@ -624,17 +783,15 @@ impl Execution<'_> {
             let clearance = crate::describe::clearance(actor, &classes);
             let keys = changed
                 .iter()
+                .filter(|k| installed.ui.is_none() || !super::context::contextual(plan, k.relation))
                 .map(|k| (relation_key(k.relation), *k.id.as_bytes()));
             let rows = self
                 .core
                 .ok_or(ReasonClass::Invalid)?
                 .branch_rows(actor, view.branch_id, &clearance, keys)
                 .map_err(|_| ReasonClass::NotFound)?;
-            Some(
-                rows.into_iter()
-                    .map(|(key, row)| ((key, row.id), row))
-                    .collect::<BTreeMap<_, _>>(),
-            )
+            contextual.extend(rows.into_iter().map(|(key, row)| ((key, row.id), row)));
+            Some(contextual)
         } else {
             None
         };
@@ -653,7 +810,12 @@ impl Execution<'_> {
                 Scope::PerSession => return Err(ReasonClass::Policy),
             };
             let id = *k.id.as_bytes();
-            let owner = owner(instance, actor.0, def.scope);
+            let configured = installed.ui.as_ref().is_some_and(Ui::configured);
+            let owner = if configured {
+                actor.0
+            } else {
+                owner(instance, actor.0, def.scope)
+            };
             let previous = if let Some(rows) = &mut branch_rows {
                 rows.remove(&(relation, id))
             } else {
@@ -662,10 +824,10 @@ impl Execution<'_> {
                     .read(|s| s.get(relation, &id))
                     .map_err(|_| ReasonClass::Invalid)?
             };
-            if previous
-                .as_ref()
-                .is_some_and(|r| r.owner != owner || r.partition != partition)
-            {
+            if previous.as_ref().is_some_and(|r| {
+                (r.owner != owner && !(configured && def.scope == Scope::PerSpace))
+                    || r.partition != partition
+            }) {
                 return Err(ReasonClass::NotFound);
             }
             let Some(row) = world.rows.get(&k) else {
@@ -901,6 +1063,7 @@ fn installation(
         .map(|f| f.lock);
     Ok(Some(InstancePlan {
         plan,
+        ui: None,
         hash,
         lock,
         branch: None,
@@ -1127,12 +1290,34 @@ impl super::Worker {
         let hash = PlanHash(event.plan_hash);
         let id = commonfabric_core_ir::identity::Id::from_bytes(instance);
         let reader = std::cell::RefCell::new(store.reader()?);
-        let installed = installation(&mut reader.borrow_mut(), id, actor, hash)
+        let mut installed = installation(&mut reader.borrow_mut(), id, actor, hash)
             .map_err(|_| binding::Error::Format("Cannot read replay installation"))?
             .ok_or(ReasonClass::NotFound)?;
-        let verb = u32::from_le_bytes(verb.try_into().map_err(|_| invalid)?);
-        let (handler, required) =
-            verb_access(peer, verb, &installed.plan, None).ok_or(ReasonClass::Policy)?;
+        let (&number, owner) = verb.split_first_chunk::<4>().ok_or(ReasonClass::Invalid)?;
+        let verb = u32::from_le_bytes(number);
+        let owning_row = match owner {
+            [] => None,
+            bytes => Some(bytes.try_into().map_err(|_| invalid)?),
+        };
+        let (handler, required) = if event.arguments.len() == 4 {
+            let handler = HandlerId(verb);
+            if actor != peer.session.principal
+                || !peer.verified.unrestricted()
+                || peer.session.acts_for
+                || !installed
+                    .plan
+                    .handlers
+                    .get(&handler)
+                    .is_some_and(|h| h.bound)
+            {
+                return Err(ReasonClass::Policy.into());
+            }
+            installed.ui =
+                Some(Ui::load(store, &installed.plan, instance).ok_or(ReasonClass::NotFound)?);
+            (handler, Role::Owner)
+        } else {
+            verb_access(peer, verb, &installed.plan, None).ok_or(ReasonClass::Policy)?
+        };
         if !role(store.members(), actor, false).is_some_and(|r| r.can_write() && r >= required)
             || !peer.active()
             || peer.verified.live(now()).is_err()
@@ -1148,7 +1333,7 @@ impl super::Worker {
         let target = EventTarget {
             instance,
             handler: verb,
-            owning_row: None,
+            owning_row,
         };
         if self.admission.needs_ingress() {
             self.admission = admission(store)
@@ -1171,15 +1356,19 @@ impl super::Worker {
             plan: Some(event.plan_hash),
             handler: verb,
             created_at_ms: time as f64,
-            owning_row: None,
+            owning_row: owning_row.map(|id| id.to_vec()),
             arguments: argument.value.clone(),
             evidence: event.evidence.clone(),
             dependencies: vec![],
-            session_values: vec![],
+            session_values: if installed.ui.is_some() {
+                event.arguments[1].value.clone()
+            } else {
+                vec![]
+            },
         };
         let queued = entry.queue(
             hash.0,
-            vec![argument.clone()],
+            event.arguments[..if installed.ui.is_some() { 2 } else { 1 }].to_vec(),
             event.evidence.clone(),
             time,
             event.random_seed,
@@ -1228,5 +1417,66 @@ impl super::Worker {
             .next()
             .ok_or(binding::Error::Format("Missing replay outcome"))?
             .1)
+    }
+}
+
+pub(super) fn authored(actor: PrincipalId) -> commonfabric_core_kernel::Label {
+    commonfabric_core_kernel::Label {
+        integrity: vec![commonfabric_core_kernel::IntegrityAtom::AuthoredBy {
+            sender: did(&actor.0),
+            message_id: None,
+        }],
+        ..Default::default()
+    }
+}
+
+impl Live {
+    /// Checks a transient editor change against the mounted session fields.
+    fn refresh_controls(
+        &self,
+        peer: &Peer,
+        message: &EventMessage,
+        instance: [u8; 32],
+        installed: &InstancePlan,
+    ) -> Option<(super::ui::Controls, u64)> {
+        if message.evidence.is_some() || message.owning_row.is_some() {
+            return None;
+        }
+        let projection = self.projection(peer, instance, installed, false)?;
+        let plan = &installed.plan;
+        let fields = client::views::session_fields(
+            plan,
+            &projection.policy,
+            std::iter::once(crate::http::root_view(plan)?),
+        );
+        let values = commonfabric_core_abi::Core::session_inputs(
+            &message.session_values,
+            &projection.labels.public(),
+            &Default::default(),
+        )?;
+        if values.is_empty() {
+            return None;
+        }
+        let mut edits = BTreeMap::new();
+        for ((row, field), value) in values {
+            let slot = FieldUse {
+                relation: row.relation,
+                field,
+            };
+            if !fields.contains(&slot)
+                || row != client::session_key(instance, row.relation, projection.policy.partition)
+            {
+                return None;
+            }
+            let ty = &plan.relations[&row.relation].fields[&field].ty;
+            if !client::valid_input(plan, ty, &value) {
+                return None;
+            }
+            edits.insert(
+                slot,
+                client::views::Field::pack(plan, ty, &value, &projection.labels).ok()?,
+            );
+        }
+        Some((edits, projection.positions.space))
     }
 }

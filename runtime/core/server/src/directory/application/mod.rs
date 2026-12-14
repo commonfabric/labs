@@ -1,9 +1,14 @@
 //! Executes directory instances at the space writer's durable prefix. Only
 //! checked projections and durable receipts cross the socket boundary.
 
+mod context;
 mod demand;
+pub(super) use context::Edit;
 mod event;
 mod read;
+mod ui;
+
+pub(super) use ui::Ui;
 
 use super::{CreationPolicy, Peer, create::Live, views::InstancePlan};
 use crate::queue::journal;
@@ -35,6 +40,7 @@ pub(super) use read::Read;
 use std::collections::BTreeMap;
 
 pub(super) struct Worker {
+    mounts: std::cell::RefCell<ui::Mounts>,
     pub homes: crate::exec_core::roots::Homes,
     identity: SpaceIdentity,
     admission: ReadAdmission,
@@ -67,6 +73,7 @@ impl Worker {
         // needs no new ingress, and other writers may advance the bound.
         let (config, _) = reservations(store)?;
         Ok(Self {
+            mounts: Default::default(),
             homes: Default::default(),
             identity: store.space_identity()?,
             receipts,
@@ -79,6 +86,8 @@ impl Worker {
 }
 
 struct Projection {
+    contextual: context::Rows,
+    local: Vec<ConfirmedRow>,
     policy: BrowserPolicy,
     session: BrowserSession,
     world: World,
@@ -171,9 +180,20 @@ impl Execution<'_> {
             .ok()?;
         let store = store.ok()?;
         let mut rows = vec![];
+        let configured = installed.ui.as_ref().is_some_and(Ui::configured);
         let owns = |relation: RelationId, id| {
             let scope = plan.relations[&relation].scope;
-            scope != Scope::PerSession && id == owner(instance, principal, scope)
+            if configured {
+                // A configured root owns its lineage. Its shared collection
+                // rows carry their authors and user rows carry the full DID.
+                match scope {
+                    Scope::PerSpace => true,
+                    Scope::PerUser => id == principal,
+                    Scope::PerSession => false,
+                }
+            } else {
+                scope != Scope::PerSession && id == owner(instance, principal, scope)
+            }
         };
         let mut collect = |key: RelationKey, row: commonfabric_core_store::binding::Row| {
             let scope = plan.relations[&key.relation].scope;
@@ -191,10 +211,11 @@ impl Execution<'_> {
                 });
             }
         };
+        let mut contextual = context::Rows::new();
         let (bindings, positions) = if let Some((view, image)) = &installed.branch {
             // The store offers checked point reads on a branch. Enumerate
             // candidates from the retained base and the staged overlay keys.
-            let mut keys = reader
+            let mut base = reader
                 .read(|s| {
                     let relations = s
                         .relations()
@@ -207,22 +228,34 @@ impl Execution<'_> {
                                     .is_some_and(|d| d.scope != Scope::PerSession)
                         })
                         .collect::<Vec<_>>();
-                    let base = commonfabric_core_store::log::rebuild_at_batch(
+                    commonfabric_core_store::log::rebuild_at_batch(
                         s,
                         head.generation,
                         view.base_batch,
                         &relations,
-                    )?;
-                    Ok(base
-                        .into_iter()
-                        .flat_map(|(key, rows)| {
-                            rows.into_values()
-                                .filter(move |row| owns(key.relation, row.owner))
-                                .map(move |row| (key, row.id))
-                        })
-                        .collect::<std::collections::BTreeSet<_>>())
+                    )
                 })
                 .ok()?;
+            for (key, rows) in &mut base {
+                rows.retain(|_, row| owns(key.relation, row.owner));
+            }
+            let core = self.core?;
+            let branch =
+                commonfabric_core_store::history::Branch::open(core.store(), actor, view.branch_id)
+                    .ok()?;
+            if installed.ui.is_some() {
+                context::public_base(&branch, core.store(), plan, &mut base, &mut collect)?;
+            }
+            let mut keys = base
+                .iter()
+                .flat_map(|(&key, rows)| rows.keys().map(move |&id| (key, id)))
+                .collect::<std::collections::BTreeSet<_>>();
+            if installed.ui.is_some() {
+                contextual = context::resolve(&branch, actor, installed, &store, base)?;
+                for (&(key, _), row) in &contextual {
+                    collect(key, row.clone());
+                }
+            }
             keys.extend(image.candidates.iter().filter_map(|&(owner, number, id)| {
                 let relation = RelationId(number);
                 (plan.relations.contains_key(&relation) && owns(relation, owner)).then_some((
@@ -233,16 +266,16 @@ impl Execution<'_> {
                     id,
                 ))
             }));
-            let clearance = crate::describe::clearance(actor, &store);
-            for (key, row) in self
-                .core?
-                .branch_rows(actor, view.branch_id, &clearance, keys)
-                .ok()?
-            {
-                collect(key, row);
+            if installed.ui.is_some() {
+                keys.retain(|(key, _)| !context::contextual(plan, key.relation));
             }
-            let bindings = self
-                .core?
+            let clearance = crate::describe::clearance(actor, &store);
+            for (key, id) in keys {
+                if let Some(row) = branch.get(core.store(), actor, &clearance, key, &id).ok()? {
+                    collect(key, row.clone());
+                }
+            }
+            let bindings = core
                 .bindings_at(actor, Id::from_bytes(instance), view.base_batch)
                 .ok()?;
             let position = view.event_count as u64;
@@ -327,16 +360,30 @@ impl Execution<'_> {
                 return None;
             }
         }
-        bind_inputs(
-            plan,
-            installed.lock.as_deref(),
-            &mut policy,
-            &bindings,
-            &mut rows,
-            &labels.public(),
-        )?;
+        if let Some(ui) = &installed.ui {
+            ui.bind(plan, &mut policy, &store, actor)?;
+        }
+        if !configured {
+            bind_inputs(
+                plan,
+                installed.lock.as_deref(),
+                &mut policy,
+                &bindings,
+                &mut rows,
+                &labels.public(),
+            )?;
+        }
+        let local = if installed.ui.is_some() && skip {
+            ui::local_rows(plan, &policy, &rows)
+        } else {
+            vec![]
+        };
         labels.advance_positions(store.position()).ok()?;
         let mut classes = BTreeMap::new();
+        for &id in policy.bindings.values() {
+            let shape = store.class_shape(id)?;
+            classes.insert(id, labels.intern(ui::portable(shape)?).ok()?);
+        }
         for row in &rows {
             let row = &row.row;
             for &id in row
@@ -409,6 +456,8 @@ impl Execution<'_> {
             policy.access.display.push(fact);
         }
         Some(Projection {
+            contextual,
+            local,
             policy,
             world,
             labels,

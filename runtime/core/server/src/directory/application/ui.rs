@@ -1,0 +1,568 @@
+//! Browser projections over the checked branch image. Only singleton inputs
+//! and their references travel as local rows. Collection windows are evaluated
+//! at the branch position and released through the browser's sink checks.
+
+use super::*;
+use crate::{
+    directory::views::Demand,
+    exec_core::install,
+    protocol::{Dictionaries, ServerMessage, SubscribeMessage},
+};
+use commonfabric_core_exec::{
+    client::{
+        BrowserSubscription, RowEdit,
+        release::{CheckedFrame, Recipient, Release},
+        views,
+    },
+    eval::{Evaluator, constant_datum},
+    space_instance::PrincipalId,
+};
+use commonfabric_core_kernel::{FactoredLabel, IntegrityPattern, Label};
+use commonfabric_core_store::schema::Value;
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex, Weak},
+};
+
+pub(in crate::directory) struct Ui {
+    inputs: Option<Vec<[u32; 3]>>,
+    pub(super) edits: std::cell::RefCell<Controls>,
+}
+
+impl Ui {
+    pub(super) fn load(store: &Store, plan: &ExecutablePlan, instance: [u8; 32]) -> Option<Self> {
+        let lineage = plan.header.lineage;
+        let configured = install::configured(store, lineage)
+            .ok()?
+            .is_some_and(|root| root.id.as_bytes() == &instance);
+        let inputs = if configured {
+            Some(install::bindings(store, lineage).ok()?.inputs)
+        } else {
+            None
+        };
+        Some(Self {
+            inputs,
+            edits: Default::default(),
+        })
+    }
+
+    pub(super) fn supplied(&self, store: &Store, actor: PrincipalId) -> Option<u32> {
+        let label = FactoredLabel::try_from(event::authored(actor)).ok()?;
+        LabelStore::open(store).ok()?.find_class(&label)
+    }
+
+    pub(super) fn configured(&self) -> bool {
+        self.inputs.is_some()
+    }
+
+    /// Resolves principal-dependent classes from the live catalog. A branch
+    /// cannot install new authority to satisfy a missing binding.
+    pub(super) fn bind(
+        &self,
+        plan: &ExecutablePlan,
+        policy: &mut BrowserPolicy,
+        store: &LabelStore,
+        actor: PrincipalId,
+    ) -> Option<()> {
+        if let Some(inputs) = &self.inputs {
+            for &[input, relation, field] in inputs {
+                if plan.inputs.contains_key(&InputId(input)) {
+                    let field = FieldUse {
+                        relation: RelationId(relation),
+                        field: FieldId(field),
+                    };
+                    if policy
+                        .inputs
+                        .insert(InputId(input), field.clone())
+                        .is_some_and(|old| old != field)
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+        let name = did(&actor.0);
+        for (&id, definition) in &plan.policies {
+            let mut label = Label::default();
+            for clause in &definition.confidentiality.clauses {
+                let mut alternatives = vec![];
+                for mut atom in clause.alternatives.iter().cloned() {
+                    for parameter in &mut atom.parameters {
+                        if matches!(
+                            parameter,
+                            AtomParameter::Context {
+                                value: ContextValue::Principal
+                            }
+                        ) {
+                            *parameter = AtomParameter::Principal {
+                                value: Text::from(name.as_str()),
+                            };
+                        }
+                    }
+                    alternatives.push(commonfabric_core_exec::cfc::lower_atom(atom).ok()??);
+                }
+                label.confidentiality.push(alternatives);
+            }
+            let class = store.find_class(&FactoredLabel::try_from(label).ok()?)?;
+            policy.bindings.insert(id, class);
+            if definition.integrity != IntegrityExpr::None {
+                let mut floor = vec![];
+                integrity(&definition.integrity, &name, &mut floor)?;
+                policy.floors.insert(id, floor);
+            }
+        }
+        Some(())
+    }
+}
+
+pub(super) fn integrity(
+    expr: &IntegrityExpr,
+    principal: &str,
+    floor: &mut Vec<IntegrityPattern>,
+) -> Option<()> {
+    match expr {
+        IntegrityExpr::All { terms } if !terms.is_empty() => {
+            for term in terms {
+                integrity(term, principal, floor)?;
+            }
+        }
+        IntegrityExpr::Any { terms } if terms.len() == 1 => integrity(&terms[0], principal, floor)?,
+        IntegrityExpr::Atom { atom } if atom.guards.is_empty() && atom.evidence.is_empty() => {
+            let [parameter] = atom.parameters.as_slice() else {
+                return None;
+            };
+            if let AtomParameter::Text { value } = parameter
+                && atom.kind == commonfabric_core_compiler::POLICY_CERTIFIED
+            {
+                let id = String::from_utf16(&value.to_utf16()).ok()?;
+                if id.is_empty() {
+                    return None;
+                }
+                floor.push(IntegrityPattern::PolicyCertified {
+                    policy_id: Some(id),
+                    enforcer: None,
+                });
+                return Some(());
+            }
+            let subject = match parameter {
+                AtomParameter::Context {
+                    value: ContextValue::Principal,
+                } => principal.to_owned(),
+                AtomParameter::Principal { value } => String::from_utf16(&value.to_utf16()).ok()?,
+                _ => return None,
+            };
+            floor.push(match atom.kind {
+                atom_kind::REPRESENTS_PRINCIPAL => {
+                    IntegrityPattern::RepresentsPrincipal { subject }
+                }
+                atom_kind::AUTHORED_BY => IntegrityPattern::AuthoredBy {
+                    sender: Some(subject),
+                    message_id: None,
+                },
+                _ => return None,
+            });
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+pub(super) fn portable(shape: &FactoredLabel) -> Option<Label> {
+    shape.exchange_units().is_empty().then(|| Label {
+        confidentiality: shape.confidentiality().to_vec(),
+        integrity: shape.integrity().to_vec(),
+    })
+}
+
+pub(super) fn local_rows(
+    plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
+    rows: &[ConfirmedRow],
+) -> Vec<ConfirmedRow> {
+    fn references(value: &Value, ids: &mut BTreeSet<[u8; 32]>) {
+        match value {
+            Value::Ref(id) => {
+                ids.insert(*id);
+            }
+            Value::Record(fields) => fields.values().for_each(|v| references(v, ids)),
+            Value::Array(items) => items.iter().flatten().for_each(|v| references(v, ids)),
+            Value::Union(_, Some(v)) => references(v, ids),
+            _ => {}
+        }
+    }
+    let relations = policy
+        .inputs
+        .values()
+        .map(|f| f.relation)
+        .collect::<BTreeSet<_>>();
+    let mut pending = BTreeSet::new();
+    let mut available = BTreeMap::new();
+    for row in rows {
+        if plan.relations[&row.relation].scope == Scope::PerSession {
+            continue;
+        }
+        if relations.contains(&row.relation) {
+            pending.insert(row.row.id);
+        }
+        available.insert(row.row.id, row);
+    }
+    let mut local = vec![];
+    while let Some(id) = pending.pop_first() {
+        if let Some(row) = available.remove(&id) {
+            for value in row.row.fields.values() {
+                references(value, &mut pending);
+            }
+            let mut row = row.clone();
+            row.row.visibility.clear();
+            local.push(row);
+        }
+    }
+    local
+}
+
+type Key = ([u8; 32], u64, [u8; 32], PlanHash);
+pub(super) type Controls = BTreeMap<FieldUse, views::Field>;
+type State = Arc<Mutex<Controls>>;
+
+/// A live subscription owns the only strong reference to its controls.
+#[derive(Default)]
+pub(super) struct Mounts(BTreeMap<Key, Weak<Mutex<Controls>>>);
+
+impl Mounts {
+    pub(super) fn get(
+        &self,
+        peer: &Peer,
+        branch: u64,
+        instance: [u8; 32],
+        hash: PlanHash,
+    ) -> Option<State> {
+        self.0.get(&(peer.id, branch, instance, hash))?.upgrade()
+    }
+}
+
+pub(super) struct Browser {
+    held: Vec<[u8; 32]>,
+    controls: State,
+    rows: BTreeMap<[u8; 32], RelationId>,
+    window: Option<commonfabric_core_exec::subs::ViewWindow>,
+}
+
+impl Browser {
+    pub(super) fn new(request: &SubscribeMessage) -> Self {
+        Self {
+            held: request.held_plan_hashes.clone(),
+            controls: Default::default(),
+            rows: Default::default(),
+            window: None,
+        }
+    }
+
+    pub(super) fn attach(
+        &mut self,
+        live: &Live,
+        peer: &Peer,
+        branch: u64,
+        instance: [u8; 32],
+        hash: PlanHash,
+    ) {
+        let mut mounts = live.application.mounts.borrow_mut();
+        if let Some(controls) = mounts.get(peer, branch, instance, hash) {
+            self.controls = controls;
+        } else {
+            mounts.0.retain(|_, state| state.strong_count() != 0);
+            mounts.0.insert(
+                (peer.id, branch, instance, hash),
+                Arc::downgrade(&self.controls),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn release(
+        &mut self,
+        live: &Live,
+        demand: &Demand,
+        sub: u32,
+        tables: &mut Dictionaries,
+        recipient: &mut Recipient,
+        installed: &InstancePlan,
+        mut projection: Projection,
+        delta: bool,
+    ) -> Option<Vec<u8>> {
+        let plan = &installed.plan;
+        let verified = commonfabric_core_verify::verify_plan(plan).ok()?;
+        let policy = &projection.policy;
+        let session = &projection.session;
+        let positions = projection.positions;
+        let window = commonfabric_core_exec::subs::ViewWindow {
+            after: if demand.window.cursor.is_empty() {
+                None
+            } else {
+                Some(Id::from_bytes(
+                    demand.window.cursor.as_slice().try_into().ok()?,
+                ))
+            },
+            count: Some(demand.window.count),
+        };
+        if demand.window.count > 65536 {
+            return None;
+        }
+        let request = BrowserSubscription {
+            id: sub,
+            space: live.core.space_id().to_vec(),
+            instance: policy.instance.to_vec(),
+            plan: installed.hash,
+            view: ViewId(demand.view),
+            params: commonfabric_core_abi::view_parameters(&demand.parameters)?,
+            window: window.clone(),
+        };
+        let labels = &mut projection.labels;
+        let world = &mut projection.world;
+        for (field, packed) in self.controls.lock().ok()?.iter() {
+            let key = client::session_key(policy.instance, field.relation, policy.partition);
+            let ty = &plan.relations[&field.relation].fields[&field.field].ty;
+            let value = packed.restore(plan, ty, labels).ok()?;
+            world.rows.get_mut(&key)?.fields.insert(field.field, value);
+        }
+        let (caller, display) = policy.session(session, 0, labels).ok()?;
+        let bindings = BTreeMap::new();
+        let authority = BTreeMap::new();
+        let eval = Evaluator::new(
+            &verified,
+            world,
+            &caller,
+            &live.application.identity,
+            &bindings,
+            &authority,
+        );
+        let params = request
+            .params
+            .iter()
+            .map(|p| constant_datum(p, &labels.public()))
+            .collect::<Vec<_>>();
+        let mut counters = Default::default();
+        let mut image = views::Image::new();
+        views::walk(plan, &request, |id, nested| {
+            let query = plan.views[&id].query;
+            let args = if nested.is_none()
+                || plan.queries[&query]
+                    .parameters
+                    .iter()
+                    .any(|p| p.source == ParameterSource::Caller)
+            {
+                params.as_slice()
+            } else {
+                &[]
+            };
+            let mut output = eval.read_view(id, args, None, labels, 16_777_216, &mut counters)?;
+            let slot = if let Some(w) = nested {
+                output = eval.template_window(
+                    query,
+                    w,
+                    args,
+                    &output,
+                    labels,
+                    16_777_216,
+                    &mut counters,
+                )?;
+                views::window_id(plan, w)?
+            } else {
+                if let Some(after) = window.after {
+                    let at = output
+                        .rows
+                        .iter()
+                        .position(|r| r.id == after)
+                        .ok_or(commonfabric_core_exec::Refusal::Missing)?;
+                    output.rows.drain(..=at);
+                }
+                output.rows.truncate(demand.window.count as usize);
+                0
+            };
+            image.insert(
+                (id, slot),
+                views::pack(&eval, &display, id, &output, labels)?,
+            );
+            Ok(output.rows)
+        })
+        .ok()?;
+        views::check(eval, &request, display, &image, labels).ok()?;
+        let rows = projection.local;
+        let mut used = policy.bindings.values().copied().collect::<BTreeSet<_>>();
+        for r in &rows {
+            used.insert(r.row.labels.existence);
+            used.extend(r.row.field_labels.values());
+            for f in r.row.fields.keys() {
+                used.insert(*r.row.field_labels.get(f).unwrap_or(&r.row.labels.derived));
+            }
+        }
+        used.remove(&0);
+        let classes = used
+            .into_iter()
+            .map(|id| Some((id, portable(projection.classes.class_shape(id)?)?)))
+            .collect::<Option<Vec<_>>>()?;
+        let release = Release {
+            plan: &verified,
+            session,
+            policy,
+        };
+        let current = rows
+            .iter()
+            .map(|r| (r.row.id, r.relation))
+            .collect::<BTreeMap<_, _>>();
+        let bytes = if delta {
+            let mut edits = vec![];
+            for row in rows {
+                if recipient
+                    .confirmed(sub, &row.row.id)
+                    .is_none_or(|old| old.row != row.row)
+                {
+                    edits.push(RowEdit::Put(Box::new(row)));
+                }
+            }
+            for (&id, &relation) in &self.rows {
+                if !current.contains_key(&id) {
+                    edits.push(RowEdit::Remove { relation, id });
+                }
+            }
+            let changed = self.window.as_ref() != Some(&window);
+            let frame = client::Frame {
+                sequence: 1,
+                plans: vec![],
+                settlements: vec![],
+                deltas: vec![client::ConfirmedDelta {
+                    subscription: sub,
+                    request_id: changed.then_some(demand.request),
+                    window: changed.then(|| window.clone()),
+                    policy: Some(policy.clone()),
+                    space_position: positions.space,
+                    user_position: positions.user,
+                    edits,
+                }],
+            };
+            let changes = views::diff(recipient.views(sub)?, &image);
+            let checked = CheckedFrame::check_views(
+                &frame,
+                &classes,
+                recipient,
+                &[(sub, release)].into(),
+                [(sub, changes)].into(),
+            )
+            .ok()?;
+            let ServerMessage::Frame(mut frame) =
+                ServerMessage::decode(&commonfabric_core_abi::encode_frame(&checked)?).ok()?
+            else {
+                return None;
+            };
+            append_delta(tables, frame.dictionaries)?;
+            *recipient = checked.into_recipient();
+            frame.deltas.pop()?.delta
+        } else {
+            let plans = if self.held.contains(&installed.hash.0) {
+                vec![]
+            } else {
+                vec![client::PlanBytes {
+                    hash: installed.hash,
+                    bytes: encode_executable(plan).ok()?,
+                }]
+            };
+            let first = client::First {
+                sequence: 1,
+                request_id: demand.request,
+                policy: policy.clone(),
+                session: session.clone(),
+                subscription: request,
+                space_position: positions.space,
+                user_position: positions.user,
+                rows,
+                plans,
+            };
+            let checked = release
+                .first_views(&first, &[], &classes, false, image)
+                .ok()?;
+            let ServerMessage::First(first) =
+                ServerMessage::decode(&commonfabric_core_abi::encode_first(&checked)?).ok()?
+            else {
+                return None;
+            };
+            recipient.admit(&checked).ok()?;
+            *tables = first.dictionaries;
+            first.rows
+        };
+        self.rows = current;
+        self.window = Some(window);
+        Some(bytes)
+    }
+}
+
+/// The directory publishes every changed subscription in one frame. Each
+/// checked root contributes one policy and may reuse the same label classes.
+/// Root deltas carry no plans or child binding tables.
+fn append_delta(tables: &mut Dictionaries, next: Dictionaries) -> Option<()> {
+    if tables.identifiers.is_empty() {
+        *tables = next;
+        return Some(());
+    }
+    fn count(bytes: &[u8]) -> Option<u32> {
+        Some(u32::from_le_bytes(*bytes.first_chunk()?))
+    }
+    let policies = count(&tables.identifiers)?.checked_add(count(&next.identifiers)?)?;
+    if tables.labels != next.labels {
+        let mut classes = BTreeMap::new();
+        for table in [&tables.labels, &next.labels] {
+            let mut rest = table.get(4..)?;
+            for _ in 0..count(table)? {
+                let id = count(rest)?;
+                let size = count(rest.get(4..)?)? as usize;
+                let (entry, tail) = rest.split_at_checked(8 + size)?;
+                if classes
+                    .insert(id, entry)
+                    .is_some_and(|prior| prior != entry)
+                {
+                    return None;
+                }
+                rest = tail;
+            }
+            if !rest.is_empty() {
+                return None;
+            }
+        }
+        let mut labels = u32::try_from(classes.len()).ok()?.to_le_bytes().to_vec();
+        for entry in classes.into_values() {
+            labels.extend(entry);
+        }
+        tables.labels = labels;
+    }
+    tables.identifiers[..4].copy_from_slice(&policies.to_le_bytes());
+    tables.identifiers.extend(&next.identifiers[4..]);
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn branch_frame_keeps_both_policies_and_deduplicates_shared_labels() {
+        fn tables(sub: u32, labels: &[u32]) -> Dictionaries {
+            Dictionaries {
+                plans: vec![0; 4],
+                identifiers: [1, sub].into_iter().flat_map(u32::to_le_bytes).collect(),
+                labels: std::iter::once(labels.len() as u32)
+                    .chain(labels.iter().flat_map(|&id| [id, 4, id]))
+                    .flat_map(u32::to_le_bytes)
+                    .collect(),
+            }
+        }
+        let mut frame = Dictionaries::default();
+        append_delta(&mut frame, tables(7, &[1, 3])).unwrap();
+        append_delta(&mut frame, tables(8, &[1, 2])).unwrap();
+        assert_eq!(frame.labels, tables(7, &[1, 2, 3]).labels);
+        assert_eq!(
+            frame.identifiers,
+            [2, 7, 8]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
+    }
+}

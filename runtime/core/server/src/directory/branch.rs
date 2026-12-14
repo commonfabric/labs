@@ -28,11 +28,24 @@ pub(super) struct Image {
     position: usize,
     pub versions: Vec<Version>,
     pub removed: Vec<[u8; 32]>,
+    #[serde(skip)]
+    pub edits: Vec<super::application::Edit>,
     #[serde(default)]
     pub candidates: BTreeSet<Candidate>,
 }
 
 const INVALID: Error = Error::Format("Inconsistent directory branch projection");
+
+impl Live {
+    /// Rechecks the creator's live authority on every projection and input.
+    pub(super) fn private_branch(&self, peer: &super::Peer, id: u64) -> Option<BranchView> {
+        let view = self.branch(peer, id)?;
+        (view.created_by == peer.session.principal
+            && peer.verified.owner_metadata()
+            && peer.verified.live(crate::lifecycle::now()).is_ok())
+        .then_some(view)
+    }
+}
 
 impl Image {
     pub fn fork(live: &Live, actor: PrincipalId) -> Result<Self, AdminError> {
@@ -61,7 +74,7 @@ impl Image {
         }
         Ok(Self {
             candidates: BTreeSet::new(),
-
+            edits: vec![],
             position: 0,
             versions,
             removed: vec![],
@@ -139,7 +152,17 @@ impl Image {
                     );
                 }
                 _ => {
-                    if let Some(arg) = event.arguments.get(1) {
+                    if event.outcome.applied()
+                        && let [_, .., arg] = event.arguments.as_slice()
+                    {
+                        if let [_, _, edits, _] = event.arguments.as_slice() {
+                            image.edits.extend(
+                                serde_json::from_slice::<Vec<super::application::Edit>>(
+                                    &edits.value,
+                                )
+                                .map_err(|_| INVALID)?,
+                            );
+                        }
                         let keys: Vec<Candidate> =
                             serde_json::from_slice(&arg.value).map_err(|_| INVALID)?;
                         image.candidates.extend(keys);

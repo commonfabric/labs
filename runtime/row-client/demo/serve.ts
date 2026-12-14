@@ -38,7 +38,7 @@ function relay(
   upstream: WebSocket,
   remove: () => void,
   history?: HistorySession,
-  reopen?: (origin?: string) => Promise<WebSocket>,
+  reopen?: () => Promise<WebSocket>,
 ) {
   const queued: Uint8Array[] = [];
   let waiting = 0;
@@ -53,7 +53,7 @@ function relay(
 
   /** Reestablishes the engine after a directory operation retires its clients. */
   async function reconnect() {
-    const next = await reopen!(history?.origin);
+    const next = await reopen!();
     if (closed) {
       next.close();
       return;
@@ -66,7 +66,6 @@ function relay(
   function attach() {
     upstream.onmessage = (event) => {
       const bytes = new Uint8Array(event.data);
-      history?.received(bytes);
       if (peer) peer.send(bytes);
       else if (
         queued.length < 256 && waiting + bytes.length <= MAX_FRAME_BYTES
@@ -87,7 +86,7 @@ function relay(
   }
   attach();
 
-  /** A new engine starts its own sequence at the requested baseline. */
+  /** A new subscription starts its own sequence at the requested baseline. */
   async function command(message: string) {
     const switchView = message !== "refresh";
     if (switchView) {
@@ -316,8 +315,7 @@ async function handler(
       () => sessions.delete(live),
       history,
       space
-        ? async (url = origin) =>
-          (await connectDirectory(url, viewer, signers)).socket
+        ? async () => (await connectDirectory(origin, viewer, signers)).socket
         : undefined,
     );
     sessions.set(live, session);
@@ -571,36 +569,7 @@ export async function provision(
     await Deno.writeTextFile(spaces, JSON.stringify(ids));
   }
   const child = await startNative(resources, nativeConfig, seed, command);
-  /** Opens a private browser engine after the snapshot has been rewound. */
-  const start = async (
-    stack: AsyncDisposableStack,
-    directory: string,
-    space: string,
-    actor: string,
-    id: bigint,
-  ) => {
-    const job = new Deno.Command(loader.fixture, {
-      args: ["--preview"],
-      stdin: "piped",
-    }).spawn();
-    const writer = job.stdin.getWriter();
-    const path = spaceDatabase(directory, space);
-    await writer.write(
-      new TextEncoder().encode(JSON.stringify([path, actor, String(id)])),
-    );
-    await writer.close();
-    if (!(await job.status).success) {
-      throw new Error("Cannot materialize the branch");
-    }
-    return (await startNative(
-      stack,
-      { ...nativeConfig, data_dir: directory },
-      seed,
-      command,
-    )).native;
-  };
-
-  return { child, ids, signers, data, start };
+  return { child, ids, signers };
 }
 
 /** Reserves the configured port for the shell and keeps the native port private. */
@@ -653,7 +622,7 @@ export async function serve(argv = Deno.args) {
     Deno.addSignalListener(signal, stop);
     resources.defer(() => Deno.removeSignalListener(signal, stop));
   }
-  const { child, ids, signers, data, start } = await provision(
+  const { child, ids, signers } = await provision(
     resources,
     // Home is the principal's own space. Each viewer signs an independent
     // genesis and grants no other viewer access.
@@ -674,7 +643,7 @@ export async function serve(argv = Deno.args) {
       native: personal ? urls : urls[0],
       history: multi
         ? spaces.map((id, owner) =>
-          spaceHistory(resources, start, data, urls[owner], id, signers, owner)
+          spaceHistory(urls[owner], id, signers, owner)
         )
         : undefined,
     };
