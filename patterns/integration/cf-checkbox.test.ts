@@ -1,4 +1,8 @@
-import { createTestSpace, env } from "@commonfabric/integration";
+import {
+  createTestSpace,
+  env,
+  installRowPattern,
+} from "@commonfabric/integration";
 import { ShellIntegration } from "@commonfabric/integration/shell-utils";
 import { join } from "@std/path";
 import { type DID, Identity } from "@commonfabric/identity";
@@ -61,6 +65,10 @@ testComponents.forEach(({ name, file }) => {
     beforeAll(async () => {
       identity = await Identity.generate({ implementation: "noble" });
       spaceDid = await createTestSpace(identity);
+      if (env.ROW_ENGINE) {
+        pieceId = await installRowPattern(identity, spaceDid, file);
+        return;
+      }
       cc = await initializePiecesController({
         space: spaceDid,
         apiUrl: new URL(API_URL),
@@ -146,6 +154,9 @@ describe("cf-checkbox waitForDisabled fallback integration test", () => {
   let cc: PiecesController;
 
   beforeAll(async () => {
+    if (env.ROW_ENGINE) {
+      throw new Error("Row fixture missing for `cf-checkbox-disabled.tsx`");
+    }
     identity = await Identity.generate({ implementation: "noble" });
     spaceDid = await createTestSpace(identity);
     cc = await initializePiecesController({

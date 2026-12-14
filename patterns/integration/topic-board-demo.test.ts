@@ -56,7 +56,11 @@
  */
 
 import { Identity } from "@commonfabric/identity";
-import { env } from "@commonfabric/integration";
+import {
+  createTestSpace,
+  env,
+  seedRowTopicChildren,
+} from "@commonfabric/integration";
 import { ShellIntegration } from "@commonfabric/integration/shell-utils";
 import { waitForCellValue } from "@commonfabric/integration/wait-for-cell-value";
 import {
@@ -174,6 +178,18 @@ describe("Topics board demo", () => {
     identity = await seedIdentity(`topic board demo ${crypto.randomUUID()}`);
     // The seed creates a space of the demo's own, so the board it opens is the
     // board it seeded.
+    if (env.ROW_ENGINE) {
+      await seedRowTopicChildren(
+        shell.page(),
+        identity,
+        await createTestSpace(identity),
+        Array.from({ length: SIZE }, (_, index) => topicTitle(index)),
+        "Topic board benchmark",
+      );
+      throw new Error(
+        "The backlink fixture requires a second reader of the citing piece's comments",
+      );
+    }
     fixture = await seedTopicBoard({
       apiUrl: new URL(API_URL),
       identity,

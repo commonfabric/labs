@@ -8,7 +8,13 @@
 import { expect } from "@std/expect";
 
 import type { DID, Identity } from "@commonfabric/identity";
-import { env, type Page } from "@commonfabric/integration";
+import {
+  createTestSpace,
+  env,
+  installRowPattern,
+  type Page,
+} from "@commonfabric/integration";
+import { ShellIntegration } from "@commonfabric/integration/shell-utils";
 import type { RuntimeClient } from "@commonfabric/runtime-client";
 import {
   afterAll,
@@ -55,6 +61,9 @@ type ReplacementGlobal = typeof globalThis & {
 };
 
 describe("topics-browser-measurement", () => {
+  const rowShell = env.ROW_ENGINE ? new ShellIntegration() : undefined;
+  rowShell?.bindLifecycle();
+
   let fixture: TopicBoardFixture;
   let identity: Identity;
   let posture: TopicsBrowserPosture;
@@ -73,6 +82,22 @@ describe("topics-browser-measurement", () => {
   // The smallest board on which every named lift runs: the newest of two topics
   // cites the other, so the pivot has a row to build and a backlink to find.
   beforeAll(async () => {
+    if (rowShell) {
+      identity = await seedIdentity(
+        `topics browser measurement ${crypto.randomUUID()}`,
+      );
+      const spaceDid = await createTestSpace(identity);
+      const pieceId = await installRowPattern(
+        identity,
+        spaceDid,
+        "apps/topics/ui.tsx",
+      );
+      await rowShell.goto({
+        frontendUrl: env.FRONTEND_URL,
+        view: { spaceDid, pieceId },
+        identity,
+      });
+    }
     posture = await readTopicsBrowserPosture(env.API_URL, env.FRONTEND_URL);
     servedViews = posture.servedViews;
     program = await prepareTopicsProgram();

@@ -12,6 +12,7 @@ import { type DID, Identity } from "@commonfabric/identity";
 import {
   createTestSpace,
   env,
+  installRowPattern,
   type Page,
   waitForCondition,
 } from "@commonfabric/integration";
@@ -68,6 +69,14 @@ describe("fabrichat-composer-drafts", () => {
   beforeAll(async () => {
     identity = await Identity.generate({ implementation: "noble" });
     spaceDid = await createTestSpace(identity);
+    if (env.ROW_ENGINE) {
+      pieceId = await installRowPattern(
+        identity,
+        spaceDid,
+        "system/fabrichat/main.tsx",
+      );
+      return;
+    }
     cc = await initializePiecesController({
       space: spaceDid,
       apiUrl: new URL(API_URL),

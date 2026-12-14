@@ -30,6 +30,7 @@ import {
   env,
   type Page,
   type ProbeApi,
+  seedRowTopicChildren,
   waitForCondition,
 } from "@commonfabric/integration";
 import { waitForCellValue } from "@commonfabric/integration/wait-for-cell-value";
@@ -177,6 +178,18 @@ describe("Topics retraction controls", () => {
   beforeAll(async () => {
     identity = await Identity.generate({ implementation: "noble" });
     spaceDid = await createTestSpace(identity);
+    if (env.ROW_ENGINE) {
+      await seedRowTopicChildren(
+        shell.page(),
+        identity,
+        spaceDid,
+        [TOPIC_TITLE],
+        AGENT,
+      );
+      throw new Error(
+        "Retraction checks require independent comment and link cells",
+      );
+    }
     cc = await initializePiecesController({
       space: spaceDid,
       apiUrl: new URL(API_URL),

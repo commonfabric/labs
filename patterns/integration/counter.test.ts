@@ -1,4 +1,9 @@
-import { createTestSpace, env, type Page } from "@commonfabric/integration";
+import {
+  createTestSpace,
+  env,
+  openRowScalar,
+  type Page,
+} from "@commonfabric/integration";
 import { ShellIntegration } from "@commonfabric/integration/shell-utils";
 import { join } from "@std/path";
 import { assertEquals } from "@std/assert";
@@ -53,8 +58,8 @@ describe("counter direct operations test", () => {
   shell.bindLifecycle();
 
   let identity: Identity;
-  let cc: PiecesController;
-  let piece: PieceController;
+  let cc: PiecesController | Awaited<ReturnType<typeof openRowScalar>>;
+  let piece: PieceController | Awaited<ReturnType<typeof openRowScalar>>;
   let pieceSinkCancel: (() => void) | undefined;
   // The piece's committed result value, tracked by the result-cell sink below,
   // and a one-shot waiter the sink resolves when the value reaches a target.
@@ -75,6 +80,24 @@ describe("counter direct operations test", () => {
 
   beforeAll(async () => {
     identity = await Identity.generate({ implementation: "noble" });
+    if (env.ROW_ENGINE) {
+      cc = piece = await openRowScalar(
+        identity,
+        "examples/counter/main.tsx",
+        "value",
+        (value) => {
+          if (typeof value !== "number") {
+            throw new Error("Unexpected row value");
+          }
+          latestResultValue = value;
+          if (resultWaiter && latestResultValue === resultWaiter.target) {
+            resultWaiter.deferred.resolve();
+            resultWaiter = undefined;
+          }
+        },
+      );
+      return;
+    }
     cc = await initializePiecesController({
       space: await createTestSpace(identity),
       apiUrl: new URL(API_URL),
@@ -87,8 +110,9 @@ describe("counter direct operations test", () => {
       "counter",
       "main.tsx",
     );
+    const { runtime } = cc;
     const program = await resolveLocalProgram(
-      (resolver) => cc.runtime.harness.resolve(resolver),
+      (resolver) => runtime.harness.resolve(resolver),
       { main: sourcePath },
     );
     piece = await cc.create(
@@ -112,7 +136,7 @@ describe("counter direct operations test", () => {
 
   afterAll(async () => {
     pieceSinkCancel?.();
-    if (cc) await cc.dispose();
+    if (cc && "dispose" in cc) await cc.dispose();
   });
 
   it("should load the counter piece and verify initial state", async () => {

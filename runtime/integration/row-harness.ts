@@ -32,7 +32,11 @@ function target() {
 }
 
 /** Runs only the prebuilt CLI. Each invocation returns one JSON receipt. */
-async function command(args: string[], confirm = false) {
+async function command(
+  args: string[],
+  confirm = false,
+  expected = "committed",
+) {
   const child = new Deno.Command(join(target(), "debug/cf-row"), {
     args,
     cwd: root,
@@ -56,7 +60,7 @@ async function command(args: string[], confirm = false) {
     );
   }
   const receipt = JSON.parse(output);
-  if (receipt.status !== (args[0] === "keygen" ? "identity" : "committed")) {
+  if (receipt.status !== (args[0] === "keygen" ? "identity" : expected)) {
     throw new Error(`Unexpected row receipt: ${output}`);
   }
   return receipt;
@@ -145,18 +149,26 @@ function user(id: string) {
 
 /** Sends a signed operation using the test identity's own journal. */
 async function run(identity: Identity, ...args: string[]) {
+  return await command(
+    await signedArgs(identity, args),
+    args[0] === "grant",
+    args[0] === "read" ? "first" : "committed",
+  );
+}
+
+/** Selects the same principal for one-shot commands and subscriptions. */
+async function signedArgs(identity: Identity, args: string[]) {
   const { key } = await user(identity.did());
-  const confirm = args[0] === "grant";
-  return await command([
+  return [
     "--server",
     "ws://" + server.host,
     "--key",
     key,
     "--journal-dir",
     key + ".journal",
-    ...(confirm ? ["--confirm-stdin"] : []),
+    ...(args[0] === "grant" ? ["--confirm-stdin"] : []),
     ...args,
-  ], confirm);
+  ];
 }
 
 /** Creates an owned space and grants the requested test principals access. */
@@ -201,6 +213,16 @@ export async function installRowPattern(
   space: DID,
   entry: string,
 ): Promise<string> {
+  return (await installRoot(identity, space, entry)).id;
+}
+
+/** Installs a root with an optional initial binding for direct writes. */
+async function installRoot(
+  identity: Identity,
+  space: DID,
+  entry: string,
+  initial?: { field: string; value: number },
+) {
   const base = `cf://${server.host}/${space}`;
   const lock = locks.get(space);
   if (!lock) throw new Error("Expected a fresh row test space");
@@ -214,18 +236,243 @@ export async function installRowPattern(
     lock,
     "--update-lock",
   );
+  // A default alone leaves no binding for the admin bind operation to replace.
+  let input: number | undefined;
+  const bindings: string[] = [];
+  if (initial) {
+    // deno-lint-ignore cf-imports/no-inline-module-import
+    const { parsePlanLock } = await import("@commonfabric/pattern-compiler");
+    const plan = parsePlanLock(await Deno.readTextFile(lock));
+    const matches = Object.entries(plan.exports.active).filter(([key]) =>
+      key.startsWith("input:") && key.endsWith("." + initial.field)
+    );
+    if (matches.length !== 1) throw new Error("Expected one row input");
+    input = matches[0][1];
+    bindings.push("--bindings", JSON.stringify({ [input]: initial.value }));
+  }
   const { instance } = await run(
     identity,
     "instantiate",
     base,
     lineage,
     "--root",
+    ...bindings,
   );
   locks.delete(space);
-  if (!instance?.startsWith(base + "/")) {
+  if (typeof instance !== "string" || !instance.startsWith(base + "/")) {
     throw new Error("Missing row instance");
   }
-  return instance.slice(base.length + 1);
+  return {
+    base,
+    instance,
+    lineage,
+    id: instance.slice(base.length + 1),
+    input,
+  };
+}
+
+/** Invokes an installed pattern's setup verb and returns its minted rows. */
+export async function callRowVerb(
+  identity: Identity,
+  space: DID,
+  id: string,
+  verb: string,
+  args: Record<string, unknown>,
+): Promise<string[]> {
+  const receipt = await run(
+    identity,
+    "call",
+    `cf://${server.host}/${space}/${id}/${verb}`,
+    JSON.stringify(args),
+  );
+  const minted: unknown = receipt.minted;
+  if (
+    !Array.isArray(minted) || !minted.every((row) => typeof row === "string")
+  ) {
+    throw new Error("Missing minted row addresses");
+  }
+  return minted;
+}
+
+/** Instantiates two boards from a single save in the same space. */
+export async function installRowPair(
+  identity: Identity,
+  space: DID,
+  entry: string,
+) {
+  const { base, id, lineage } = await installRoot(identity, space, entry);
+  const { instance } = await run(identity, "instantiate", base, lineage);
+  if (
+    typeof instance !== "string" || !instance.startsWith(base + "/") ||
+    instance === base + "/" + id
+  ) {
+    throw new Error("Expected a distinct second row instance");
+  }
+  return [id, instance.slice(base.length + 1)] as const;
+}
+
+/** Files discussion rows through the Topics UI's public verb. */
+export async function fileRowTopics(
+  identity: Identity,
+  space: DID,
+  board: string,
+  titles: readonly string[],
+  author: string,
+) {
+  // The nested record in `cf-row describe` names its fields by ordinal.
+  const rows = titles.map((title) => ({ 0: author, 1: "", 2: [], 3: title }));
+  const addresses = await callRowVerb(identity, space, board, "file", { rows });
+  if (addresses.length !== titles.length) {
+    throw new Error("Expected a minted address for each filed topic");
+  }
+  return addresses.map((address) => {
+    const parsed = parseAddressStrict(address);
+    if (parsed.space !== space || parsed.entity?.kind !== "row") {
+      throw new Error("Expected a topic in the board's space");
+    }
+    return "cfrow1:" + parsed.entity.id.toHex();
+  });
+}
+
+/**
+ * Seeds a board and reads each child independently. These fixtures require
+ * addressable topics and the stored activity order, even on a fresh board.
+ */
+export async function seedRowTopicChildren(
+  page: Page,
+  identity: Identity,
+  spaceDid: DID,
+  titles: string[],
+  author: string,
+) {
+  const boardId = await installRowPattern(
+    identity,
+    spaceDid,
+    "apps/topics/ui.tsx",
+  );
+  await gotoRow(page, { spaceDid, pieceId: boardId }, identity);
+  const ids = await fileRowTopics(identity, spaceDid, boardId, titles, author);
+  const topics = [];
+  for (const [index, fid] of ids.entries()) {
+    const child = `cf://${server.host}/${spaceDid}/${fid}`;
+    const title = scalar(await run(identity, "read", child + "/title"));
+    const lastActivityAt = scalar(
+      await run(identity, "read", child + "/lastActivityAt"),
+    );
+    if (
+      typeof title !== "string" || title !== titles[index] ||
+      typeof lastActivityAt !== "number" || lastActivityAt <= 0
+    ) {
+      throw new Error("Missing topic title or activity in the seeded board");
+    }
+    topics.push({ fid, title, name: String(index + 1), lastActivityAt });
+  }
+  return { spaceDid, boardId, topics, seedDemand: "index" as const };
+}
+
+/** Extracts the only updated field from a scalar CLI view. */
+function scalar(
+  delivery: { edits: { op: string; fields?: Record<string, unknown> }[] },
+) {
+  const fields = delivery.edits.flatMap((edit) =>
+    edit.op === "update" ? Object.values(edit.fields ?? {}) : []
+  );
+  if (fields.length !== 1) throw new Error("Expected one scalar row update");
+  return fields[0];
+}
+
+/** Subscribes independently of Chrome until the suite releases its server. */
+async function followScalar(
+  identity: Identity,
+  address: string,
+  observe: (value: unknown) => void,
+) {
+  if (!deployment) throw new Error("Missing row deployment");
+  const child = new Deno.Command(join(target(), "debug/cf-row"), {
+    args: await signedArgs(identity, ["follow", address]),
+    clearEnv: true,
+    stdout: "piped",
+  }).spawn();
+  const ready = Promise.withResolvers<void>();
+  let pending = "";
+  let closing = false;
+  const drain = child.stdout.pipeThrough(new TextDecoderStream()).pipeTo(
+    new WritableStream({
+      write(chunk) {
+        const lines = (pending + chunk).split("\n");
+        pending = lines.pop()!;
+        for (const line of lines) {
+          observe(scalar(JSON.parse(line)));
+          ready.resolve();
+        }
+      },
+      close() {
+        if (!closing) throw new Error("Row subscription ended unexpectedly");
+      },
+    }),
+  );
+  drain.catch(ready.reject);
+  deployment.defer(async () => {
+    closing = true;
+    try {
+      child.kill("SIGTERM");
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    } finally {
+      await Promise.all([child.status, drain]);
+    }
+  });
+  await ready.promise;
+}
+
+/** Opens a browser fixture with a direct writer and an independent result sink. */
+export async function openRowScalar(
+  identity: Identity,
+  entry: string,
+  field: "value" | "content",
+  observe: (value: unknown) => void,
+) {
+  const space = await createRowSpace(identity);
+  const { base, id, instance, input } = await installRoot(
+    identity,
+    space,
+    entry,
+    field === "value" ? { field, value: 0 } : undefined,
+  );
+  const address = instance + "/" + field;
+  await followScalar(identity, address, observe);
+  function check(path: string[]) {
+    if (path.length !== 1 || path[0] !== field) {
+      throw new Error("Unexpected row result path");
+    }
+  }
+  return {
+    getSpace: () => space,
+    id,
+    result: {
+      async get(path: string[]) {
+        check(path);
+        return scalar(await run(identity, "read", address));
+      },
+      async set(value: string | number, path: string[]) {
+        check(path);
+        if (input === undefined) {
+          await callRowVerb(identity, space, id, "setContent", {
+            content: value,
+          });
+        } else {
+          await run(
+            identity,
+            "bind",
+            base,
+            instance,
+            String(input),
+            JSON.stringify(value),
+          );
+        }
+      },
+    },
+  };
 }
 
 /** Navigates to an installed instance and links a device through the shell dialog. */

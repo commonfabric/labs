@@ -1,5 +1,10 @@
 import { type DID, Identity } from "@commonfabric/identity";
-import { createTestSpace, env } from "@commonfabric/integration";
+import {
+  createTestSpace,
+  env,
+  fileRowTopics,
+  installRowPattern,
+} from "@commonfabric/integration";
 import { waitForCellValue } from "@commonfabric/integration/wait-for-cell-value";
 import { ShellIntegration } from "@commonfabric/integration/shell-utils";
 import { resolveLocalProgram } from "@commonfabric/runner/local-program.deno";
@@ -34,13 +39,26 @@ describe("Topics durable navigation", () => {
   let identity: Identity;
   let spaceDid: DID;
   let cc: PiecesController;
-  let board: PieceController;
+  let board: Pick<PieceController, "id">;
   let boardSinkCancel: (() => void) | undefined;
   let topicFids: string[];
 
   beforeAll(async () => {
     identity = await Identity.generate({ implementation: "noble" });
     spaceDid = await createTestSpace(identity);
+    if (env.ROW_ENGINE) {
+      const id = await installRowPattern(
+        identity,
+        spaceDid,
+        "apps/topics/ui.tsx",
+      );
+      board = { id };
+      topicFids = await fileRowTopics(identity, spaceDid, id, [
+        FIRST_TITLE,
+        SECOND_TITLE,
+      ], "Topics navigation test");
+      return;
+    }
     cc = await initializePiecesController({
       space: spaceDid,
       apiUrl: new URL(API_URL),
@@ -60,16 +78,17 @@ describe("Topics durable navigation", () => {
       (resolver) => cc.runtime.harness.resolve(resolver),
       { main: sourcePath, root: rootPath },
     );
-    board = await cc.create(program, { start: true });
+    const created = await cc.create(program, { start: true });
+    board = created;
 
-    const resultCell = cc.getResult(board.getCell());
+    const resultCell = cc.getResult(created.getCell());
     boardSinkCancel = resultCell.sink(() => {});
 
-    await board.result.set(
+    await created.result.set(
       { title: FIRST_TITLE, agentName: "Topics navigation test" },
       ["addTopic"],
     );
-    await board.result.set(
+    await created.result.set(
       { title: SECOND_TITLE, agentName: "Topics navigation test" },
       ["addTopic"],
     );
@@ -94,8 +113,8 @@ describe("Topics durable navigation", () => {
       },
     );
     topicFids = [
-      (await topicAt(board, 0)).id,
-      (await topicAt(board, 1)).id,
+      (await topicAt(created, 0)).id,
+      (await topicAt(created, 1)).id,
     ];
   });
 

@@ -22,6 +22,7 @@ import {
   awaitViewSettled,
   createTestSpace,
   env,
+  openRowScalar,
   Page,
   type ProbeApi,
   waitForCondition,
@@ -178,8 +179,8 @@ describe("cf-code-editor cursor stability", () => {
   shell.bindLifecycle();
 
   let identity: Identity;
-  let cc: PiecesController;
-  let piece: PieceController;
+  let cc: PiecesController | Awaited<ReturnType<typeof openRowScalar>>;
+  let piece: PieceController | Awaited<ReturnType<typeof openRowScalar>>;
   let pieceSinkCancel: (() => void) | undefined;
   // The piece's committed content value, tracked by the result-cell sink
   // below, and a one-shot waiter the sink resolves when the value reaches a
@@ -200,6 +201,24 @@ describe("cf-code-editor cursor stability", () => {
 
   beforeAll(async () => {
     identity = await Identity.generate({ implementation: "noble" });
+    if (env.ROW_ENGINE) {
+      cc = piece = await openRowScalar(
+        identity,
+        "examples/cf-code-editor-cell/main.tsx",
+        "content",
+        (value) => {
+          if (typeof value !== "string") {
+            throw new Error("Unexpected row content");
+          }
+          latestContent = value;
+          if (contentWaiter && latestContent === contentWaiter.target) {
+            contentWaiter.deferred.resolve();
+            contentWaiter = undefined;
+          }
+        },
+      );
+      return;
+    }
     cc = await initializePiecesController({
       space: await createTestSpace(identity),
       apiUrl: new URL(API_URL),
@@ -233,7 +252,7 @@ describe("cf-code-editor cursor stability", () => {
 
   afterAll(async () => {
     pieceSinkCancel?.();
-    if (cc) await cc.dispose();
+    if (cc && "dispose" in cc) await cc.dispose();
   });
 
   /**
@@ -1355,8 +1374,8 @@ describe("cf-code-editor backlink title sync", () => {
   shell.bindLifecycle();
 
   let identity: Identity;
-  let cc: PiecesController;
-  let piece: PieceController;
+  let cc: PiecesController | Awaited<ReturnType<typeof openRowScalar>>;
+  let piece: PieceController | Awaited<ReturnType<typeof openRowScalar>>;
   let sinkCancel: (() => void) | undefined;
   // The piece's committed content value, tracked by the result-cell sink below,
   // and a one-shot waiter the sink resolves when the value reaches a target.
@@ -1376,6 +1395,24 @@ describe("cf-code-editor backlink title sync", () => {
 
   beforeAll(async () => {
     identity = await Identity.generate({ implementation: "noble" });
+    if (env.ROW_ENGINE) {
+      cc = piece = await openRowScalar(
+        identity,
+        "examples/cf-code-editor-cell/main.tsx",
+        "content",
+        (value) => {
+          if (typeof value !== "string") {
+            throw new Error("Unexpected row content");
+          }
+          latestContent = value;
+          if (contentWaiter && latestContent === contentWaiter.target) {
+            contentWaiter.deferred.resolve();
+            contentWaiter = undefined;
+          }
+        },
+      );
+      return;
+    }
     cc = await initializePiecesController({
       space: await createTestSpace(identity),
       apiUrl: new URL(API_URL),
@@ -1408,7 +1445,7 @@ describe("cf-code-editor backlink title sync", () => {
 
   afterAll(async () => {
     sinkCancel?.();
-    if (cc) await cc.dispose();
+    if (cc && "dispose" in cc) await cc.dispose();
   });
 
   //
