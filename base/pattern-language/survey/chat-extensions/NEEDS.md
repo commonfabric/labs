@@ -91,6 +91,31 @@ done
 
 ## Server and workload checklist for M5.14 and M7.9
 
+The
+[installation test](../../../../runtime/core/workloads/chat-extensions/tests.rs)
+compiles Chat first and Sticker last, installs each entry through the server
+catalog in one file-backed store, and verifies each root and its imports after
+reopening the store. Its counts cover plan installation. T-VERIFY-5 also needs
+the event and view checks below.
+
+### Open decision on S2
+
+[S2](../../../../docs/specs/compiled-row-runtime/16-chat-extensions-workload.md#s2-a-comment-stays-on-its-words)
+selects “bring a blanket”, deletes “a blanket”, and requires an empty range at
+the start of that deletion.
+[DATA-84](../../../../docs/specs/compiled-row-runtime/05-data-model.md#shared-text)
+moves an anchor inside a deletion to the start of the deletion. The first anchor
+precedes the deleted suffix. Even without intervening insertions, the selection
+`[0, 15)` maps to `[0, 6)` after deleting `[6, 15)`. It still covers “bring ”.
+Insertions at the start or inside the surviving prefix also remain covered. S5
+repeats this condition for the private Note.
+
+The owner needs to decide whether S2 should check the surviving prefix and then
+delete it to check collapse, or delete the entire highlighted span in one edit.
+Both the deletion and the empty-range condition remain open.
+
+### Server checks
+
 M5.14 supplies the authenticated bindings, admission decisions, and durable
 state in the server. M7.9 runs the same scenarios against these compiled plans.
 Run with `release_by_gesture` and `skip_for_integrity` both disabled and both
