@@ -9,7 +9,7 @@ pub use codec::{
     Bytes, CodecError, Component, DecodeError, FlowCheckLimits, Number, decode_executable,
     decode_executable_located, decode_flow_check, decode_flow_check_with_limits,
     decode_hashed_executable, decode_plan, encode_executable, encode_flow_check, encode_plan,
-    executable_hash, plan_hash,
+    executable_hash, plan_hash, transformation_binding,
 };
 
 // A field can specify a reader that applies a tighter limit to its wire type.
@@ -141,12 +141,14 @@ macro_rules! identifiers {
 }
 
 mod codec;
+mod exchange;
 mod function;
 mod map;
 mod policy;
 mod query;
 mod template;
 
+pub use exchange::*;
 pub use function::*;
 pub use map::{PlanKeys, PlanMap, PlanSet, PlanTable, first_duplicate, stable_sort_by};
 pub use policy::*;
@@ -585,6 +587,8 @@ tagged! {
 /// Portable exports and work by relation, handler input, and expression site.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct InterfaceDef {
+    pub module_policies: PlanMap<[u8; 32], ModulePolicy>,
+    pub transformations: PlanMap<FunctionId, Transformation>,
     pub outputs: PlanTable<ViewId, ExportOutput>,
     pub queries: PlanMap<ExportQueryId, ExportQuery>,
     pub verbs: PlanTable<VerbId, ExportVerb>,
@@ -677,6 +681,13 @@ impl Wire for InterfaceDef {
             self.region_editors.write(writer)?;
             self.field_scopes.write(writer)?;
         }
+        if !self.module_policies.is_empty() {
+            writer.tag(0xfa)?;
+            self.module_policies.write(writer)?;
+            self.transformations.write(writer)?;
+        } else if !self.transformations.is_empty() {
+            return Err(CodecError::InvalidInteger);
+        }
         Ok(())
     }
 
@@ -746,6 +757,14 @@ impl Wire for InterfaceDef {
                 && interface.region_editors.is_empty()
                 && interface.field_scopes.is_empty()
             {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xfa) {
+            reader.tag()?;
+            interface.module_policies = Wire::read(reader)?;
+            interface.transformations = Wire::read(reader)?;
+            if interface.module_policies.is_empty() {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
         }

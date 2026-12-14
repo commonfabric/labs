@@ -5565,3 +5565,187 @@ fn large_scan_bounds_values_and_observes_the_last_membership_label() {
         RunFault::ReadRefused
     );
 }
+
+#[test]
+fn exchange_read_and_sink_require_the_same_authenticated_space_and_principal() {
+    use commonfabric_core_kernel::{ExchangeRule, ModulePolicy, PolicyRef};
+    let reference = PolicyRef {
+        module: [4; 32],
+        digest: [5; 32],
+        symbol: "rules".into(),
+        space: [6; 32],
+    };
+    let mut labels = LabelDictionary::new();
+    let label = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::ModulePolicy(Box::new(reference.clone()))]],
+            ..Default::default()
+        })
+        .unwrap();
+    let datum = Datum::new(Value::Text("private".into()), label.clone());
+    let clearance = |space, principal: &str| {
+        Clearance::new(
+            &make_principal(
+                0,
+                &[
+                    Atom::User("alice".into()),
+                    Atom::SpaceReader {
+                        space,
+                        principal: principal.into(),
+                    },
+                ],
+            ),
+            &[],
+            MemoPosition::default(),
+        )
+    };
+    let alice = clearance(reference.space, "alice");
+    assert_eq!(labels.can_access_id(&alice, &label), Ok(false));
+    labels.install_exchange(vec![ModulePolicy {
+        reference,
+        rules: vec![ExchangeRule::Reader],
+    }]);
+    for (viewer, expected) in [
+        (&alice, true),
+        (&clearance([7; 32], "alice"), false),
+        (&clearance([6; 32], "bob"), false),
+    ] {
+        assert_eq!(
+            commonfabric_core_exec::cfc::readable(&datum, viewer, &mut labels),
+            Ok(expected)
+        );
+        assert_eq!(
+            commonfabric_core_exec::cfc::sink_allowed(
+                &SinkClass::Text,
+                false,
+                &datum,
+                &World::default(),
+                viewer,
+                &mut labels
+            ),
+            Ok(expected)
+        );
+    }
+    assert_eq!(labels.can_write_ids(&label, &labels.public()), Ok(false));
+    labels.install_exchange(vec![]);
+    assert_eq!(labels.can_access_id(&alice, &label), Ok(false));
+}
+
+#[test]
+fn an_export_needs_an_independent_endorsement_for_this_exact_plan_and_slot() {
+    use commonfabric_core_kernel as kernel;
+    use commonfabric_core_verify::InstalledPlan;
+    let mut plan = fixture();
+    let signature = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Signature {
+        parameters: vec![INT],
+        result: INT,
+    });
+    let id = FunctionId(plan.functions.len() as u32);
+    plan.functions.push(Function {
+        signature,
+        kind: FunctionKind::Pure,
+        locals: vec![],
+        calls: Default::default(),
+        effects: Default::default(),
+        result_label: LabelExpr::Dynamic,
+        body: Block {
+            parameters: vec![INT],
+            result: None,
+            instructions: vec![],
+            exit: Exit::Return {
+                value: Some(ValueId(0)),
+            },
+        },
+    });
+    let module = [6; 32];
+    let symbol = Text::from("tally");
+    let policy = ModulePolicy {
+        module,
+        symbol: "rules".into(),
+        rules: vec![ExchangeRule {
+            name: "release".into(),
+            guard: ExchangeGuard::Transformation {
+                chain: vec![WitnessStep::Export {
+                    symbol: symbol.clone(),
+                }],
+                to_seal: false,
+            },
+        }],
+    };
+    let digest = policy.digest().unwrap();
+    plan.interface.module_policies.insert(digest, policy);
+    let binding = transformation_binding(&plan, id, &module, &symbol).unwrap();
+    plan.interface.transformations.insert(
+        id,
+        Transformation {
+            module,
+            symbol,
+            binding,
+        },
+    );
+    let hash = executable_hash(&plan).unwrap();
+    let mut installed = InstalledPlan::from_executable(plan, hash).unwrap();
+    let reference = kernel::PolicyRef {
+        module,
+        symbol: "rules".into(),
+        digest,
+        space: [7; 32],
+    };
+    let mut labels = LabelDictionary::new();
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::ModulePolicy(Box::new(reference.clone()))]],
+            ..Default::default()
+        })
+        .unwrap();
+    labels.install_exchange(vec![kernel::ModulePolicy {
+        reference,
+        rules: vec![kernel::ExchangeRule::Transform {
+            required: vec![kernel::Operation::Verified {
+                code_hash: module,
+                operation: "tally".into(),
+            }],
+            to_seal: false,
+        }],
+    }]);
+    let viewer = session(&labels, "reader", 0);
+    let world = world(&labels);
+    let identity = SpaceIdentity::new(&[42; 32]);
+    let mut check = |installed: &InstalledPlan, allowed| {
+        let verified = installed.verified();
+        let run = Evaluator::new(
+            &verified,
+            &world,
+            &viewer,
+            &identity,
+            &Default::default(),
+            &Default::default(),
+        )
+        .function(
+            id,
+            vec![Datum::new(Value::Int(3), private.clone())],
+            &mut labels,
+            1000,
+        )
+        .unwrap();
+        let result = run.result.unwrap();
+        assert_eq!(*result.value, Value::Int(3));
+        assert_eq!(
+            labels.can_write_ids(&result.label, &labels.public()),
+            Ok(allowed)
+        );
+        assert_eq!(labels.can_write_ids(&private, &labels.public()), Ok(false));
+    };
+    check(&installed, false);
+    installed.endorse_operations(hash, &[[0; 32]]).unwrap();
+    check(&installed, false);
+    installed.endorse_operations(hash, &[binding]).unwrap();
+    check(&installed, true);
+    assert!(
+        installed
+            .endorse_operations(PlanHash([0; 32]), &[binding])
+            .is_err()
+    );
+    check(&installed, false);
+}

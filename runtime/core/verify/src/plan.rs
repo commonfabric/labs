@@ -263,6 +263,7 @@ struct CompiledRegex {
 type CompiledRegexes = PlanTable<ConstantId, CompiledRegex>;
 
 struct Artifacts {
+    endorsed: PlanKeys<FunctionId>,
     regexes: CompiledRegexes,
     labels: VerifiedLabels,
     editors: editors::Editors,
@@ -316,6 +317,14 @@ impl<'a> VerifiedPlan<'a> {
     /// Returns the hash of the canonical executable sections.
     pub fn hash(&self) -> PlanHash {
         self.hash
+    }
+
+    /// Resolves a verified operation only after independent installation endorsement.
+    pub fn endorsed_operation(&self, id: FunctionId) -> Option<&Transformation> {
+        if !self.checks.get().endorsed.contains(&id) {
+            return None;
+        }
+        self.plan.interface.transformations.get(&id)
     }
 
     /// Returns the compiled search for a regexp constant, yielding a UTF-16 match offset.
@@ -421,6 +430,36 @@ impl InstalledPlan {
         Ok(Self { plan, hash, checks })
     }
 
+    /// Applies trusted host measurements for this exact executable. Each measurement
+    /// covers one slot, its body, defining module and export. The host supplies these
+    /// independently of the compiler and of the declarations in the plan.
+    pub fn endorse_operations(
+        &mut self,
+        expected: PlanHash,
+        measurements: &[[u8; 32]],
+    ) -> Admission<()> {
+        let Checks::Owned(checks) = &mut self.checks else {
+            unreachable!()
+        };
+        checks.endorsed = PlanKeys::new();
+        if expected != self.hash {
+            return Err(PlanRejection::HashMismatch);
+        }
+        let mut endorsed = PlanKeys::new();
+        for (&id, op) in &self.plan.interface.transformations {
+            let measured = transformation_binding(&self.plan, id, &op.module, &op.symbol)?;
+            if commonfabric_core_kernel::decisions::exchange::verify_endorsed_transformation(
+                measurements,
+                &measured,
+                &op.binding,
+            ) {
+                endorsed.insert(id);
+            }
+        }
+        checks.endorsed = endorsed;
+        Ok(())
+    }
+
     /// Borrows the checked executable and its verified classifications.
     pub fn verified(&self) -> VerifiedPlan<'_> {
         VerifiedPlan {
@@ -513,6 +552,7 @@ fn check_sections(
     schema.policies_and_labels()?;
     let labels = schema.static_flows()?;
     Ok(Artifacts {
+        endorsed: Default::default(),
         regexes,
         labels,
         editors,

@@ -57,6 +57,10 @@ fn principal_bindings(
         for clause in &policy.confidentiality.clauses {
             let mut alternatives = vec![];
             for mut atom in clause.alternatives.iter().cloned() {
+                if atom.kind == atom_kind::MODULE_POLICY {
+                    // Resolved by the executor against the authenticated space.
+                    continue;
+                }
                 for parameter in &mut atom.parameters {
                     if matches!(
                         parameter,
@@ -76,7 +80,9 @@ fn principal_bindings(
                         .ok_or("unresolved confidentiality atom")?,
                 );
             }
-            label.confidentiality.push(alternatives);
+            if !alternatives.is_empty() || clause.alternatives.is_empty() {
+                label.confidentiality.push(alternatives);
+            }
         }
         if dynamic {
             // Reserve a snapshot-local class above the durable classes in use.
@@ -275,13 +281,23 @@ impl Runner<'_> {
         classes.insert(self.public, self.labels.public());
         let bindings =
             principal_bindings(&plan, &browser.principal, &mut self.labels, &mut classes)?;
+        let space = commonfabric_core_identity::derive_child_seed(&self.seed, "space");
         let mut policy = client::BrowserPolicy {
+            policy_space: Some(space),
             bindings,
             instance: instance.id,
             time: (self.time / 1000) as u64,
             partition: partition_id,
             ..Default::default()
         };
+        if self.role(actor).is_some_and(space::Role::can_read) {
+            let reader = commonfabric_core_kernel::Atom::SpaceReader {
+                space,
+                principal: browser.principal.clone(),
+            };
+            policy.access.facts.push(reader.clone());
+            policy.access.display.push(reader);
+        }
         for (&id, declaration) in &plan.policies {
             if declaration.integrity != IntegrityExpr::None {
                 policy.floors.insert(

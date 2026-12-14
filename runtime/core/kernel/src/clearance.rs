@@ -22,7 +22,7 @@ pub struct Clearance {
     derive(Ord, PartialOrd)
 )]
 pub(crate) struct AccessRequirements {
-    facts: Vec<Atom>,
+    pub(crate) facts: Vec<Atom>,
     required_integrity: Vec<IntegrityPattern>,
 }
 

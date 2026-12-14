@@ -4924,3 +4924,76 @@ fn only_registered_reader_parameters_can_select_a_policy() {
         };
     });
 }
+
+#[test]
+fn exchange_verifies_the_policy_reference_and_bound_code_after_round_trip() {
+    let mut plan = fixture();
+    let module = [6; 32];
+    let symbol = Text::from("count");
+    let table = ModulePolicy {
+        module,
+        symbol: "rules".into(),
+        rules: vec![ExchangeRule {
+            name: "release".into(),
+            guard: ExchangeGuard::Transformation {
+                chain: vec![WitnessStep::Export {
+                    symbol: symbol.clone(),
+                }],
+                to_seal: false,
+            },
+        }],
+    };
+    let digest = table.digest().unwrap();
+    plan.policies
+        .get_mut(&POLICY)
+        .unwrap()
+        .confidentiality
+        .clauses
+        .insert(PolicyClause {
+            alternatives: [PolicyAtom {
+                kind: atom_kind::MODULE_POLICY,
+                parameters: vec![
+                    AtomParameter::Digest { bytes: module },
+                    AtomParameter::Text {
+                        value: table.symbol.clone(),
+                    },
+                    AtomParameter::Digest { bytes: digest },
+                ],
+                guards: Default::default(),
+                evidence: Default::default(),
+            }]
+            .into(),
+        });
+    plan.interface.module_policies.insert(digest, table);
+    let id = FunctionId(2);
+    let binding = transformation_binding(&plan, id, &module, &symbol).unwrap();
+    plan.interface.transformations.insert(
+        id,
+        Transformation {
+            module,
+            symbol,
+            binding,
+        },
+    );
+    let bytes = encode_executable(&plan).unwrap();
+    assert_eq!(decode_executable(&bytes).unwrap(), plan);
+    mutation(&plan, InvalidPolicy, |p| {
+        p.interface.transformations.clear();
+        p.interface.module_policies.clear()
+    });
+    mutation(&plan, InvalidPolicy, |p| {
+        p.interface.module_policies.get_mut(&digest).unwrap().rules[0].guard =
+            ExchangeGuard::Reader {
+                variable: "who".into(),
+            }
+    });
+    mutation(&plan, InvalidPolicy, |p| {
+        p.interface.transformations.get_mut(&id).unwrap().binding[0] ^= 1
+    });
+    mutation(&plan, InvalidPolicy, |p| {
+        p.interface.transformations.get_mut(&id).unwrap().module[0] ^= 1
+    });
+    mutation(&plan, InvalidPolicy, |p| {
+        p.interface.transformations.get_mut(&id).unwrap().symbol = "relay".into()
+    });
+}

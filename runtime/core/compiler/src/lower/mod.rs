@@ -48,6 +48,7 @@ struct Lower<'a, 'b> {
     providers: schema::Providers,
     plan: ExecutablePlan,
     lock: PlanLock,
+    operations: Map<FunctionId, (String, String)>,
     policy_inputs: Map<String, InputId>,
     state: Map<String, Slot>,
     names: Map<TypeId, Vec<String>>,
@@ -159,34 +160,6 @@ fn build(
     }
     if patterns.is_empty() {
         return Ok(None);
-    }
-    // LABEL-13 requires a portable module reference and its manifest at installation.
-    for (module, info) in graph.analysis {
-        if let Some((&offset, policy)) = info.exchange.references.first_key_value() {
-            return Err(Error::at(
-                module,
-                &req.modules[module],
-                offset as usize,
-                "PLAN-50",
-                format!(
-                    "cannot install module policy `{}#{}`: kernel lacks module-policy exchange",
-                    policy.module, policy.symbol
-                ),
-            ));
-        }
-    }
-    if let Some((owner, name)) = graph.analysis.iter().find_map(|(owner, info)| {
-        info.exchange
-            .policies
-            .keys()
-            .next()
-            .map(|name| (owner, name))
-    }) {
-        return Err(Error::error(
-            owner,
-            "PLAN-50",
-            format!("cannot install exchange rules `{name}`: kernel lacks module-policy exchange"),
-        ));
     }
     let selected = entry(&graph, &patterns)?;
     if let Some(types) = types {
@@ -320,6 +293,7 @@ fn build(
             providers,
             plan: emit::new_plan(LineageId(bytes)),
             lock,
+            operations: Map::new(),
             policy_inputs: Map::new(),
             state: Map::new(),
             names: Map::new(),
@@ -375,6 +349,19 @@ fn build(
             l.graph.budget.charge(&key.0, 128 * (1 + l.state.len()))?;
             let id = HandlerId(l.lock.handlers.active[&name]);
             l.handler(&key.0, id, callback, &ts)?;
+            for (&symbol, names) in &l.graph.sources[key.0.as_str()].value_exports {
+                if let [export] = names.as_slice()
+                    && l.graph
+                        .initializer(&(key.0.clone(), symbol))
+                        .is_some_and(|expr| expr.span().start == key.1)
+                {
+                    l.operations.insert(
+                        l.plan.handlers[&id].function,
+                        (key.0.clone(), export.clone()),
+                    );
+                    break;
+                }
+            }
             if l.graph.facts.sender_handlers.contains(&key) {
                 l.plan.interface.sender_handlers.insert(id);
             }
@@ -445,6 +432,7 @@ fn build(
                 "mount the child view at its application site",
             ));
         }
+        l.bind_operations()?;
         policies.extend(l.plan.policies.clone());
         let flows = flow::check(&policies, l.sinks, &inputs, l.graph.budget)?;
         for (id, mut trace) in l.arguments {

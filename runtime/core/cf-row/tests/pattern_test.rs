@@ -860,8 +860,14 @@ fn exchange_requires_the_imported_manifest_before_running_a_pattern() {
         });
         export const rules = exchangeRules([release]);
     "#;
+    fs::write(dir.path().join("policy.ts"), policy).unwrap();
+    run(dir.path(), &["main.test.ts"], 0);
     for (source, rule, detail) in [
-        (policy.to_owned(), "PLAN-50", "policy.ts#rules"),
+        (
+            policy.replace("[release]", "[]"),
+            "LANG-27",
+            "empty exchange rule set",
+        ),
         (
             policy.replace("[release]", "[release,release]"),
             "LANG-27",
@@ -886,4 +892,96 @@ fn exchange_requires_the_imported_manifest_before_running_a_pattern() {
         assert!(report["tests"].as_array().unwrap().is_empty());
         assert!(!dir.path().join("kept").exists());
     }
+}
+
+#[test]
+fn module_reader_can_display_but_cannot_publish_a_private_message() {
+    let dir = scenario(
+        r#"import {cfcPattern, Confidential, Default, exchangeRule, exchangeRules, handler,
+        MaxConfidentiality, pattern, PatternState, PolicyOf, THIS_POLICY, v} from "@commonfabric/pattern-language";
+        export const read=exchangeRule({appliesTo:THIS_POLICY,
+            pre:{integrity:[cfcPattern.hasRole(v("who"),THIS_POLICY.subject,"reader")]},
+            post:{addAlternatives:[cfcPattern.user(v("who"))]}});
+        export const rules=exchangeRules([read]);
+        type State={ message: Confidential<Default<string,"secret">,readonly [PolicyOf<typeof rules>]>,
+            output: MaxConfidentiality<Default<string,"">,readonly []> };
+        const publish=handler<void,State>((_,s)=>{ s.output=s.message; });
+        export default pattern((s:PatternState<State>)=>({message:s.message,output:s.output,publish:publish(s)}));"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+        import App from "./main.tsx";
+        export const read=test("reader",(t)=>{
+            const alice=t.owner("Alice"); const bob=t.reader("Bob"); const page=App({});
+            return [bob.sees(page.message,"secret"),alice.sends(page.publish,undefined).refused("policy"),bob.sees(page.output,"")];
+        });"#,
+    );
+    assert!(run(dir.path(), &["main.test.ts"], 0).contains("PASS reader"));
+}
+
+#[test]
+fn a_principal_binding_cannot_replace_a_transformation_clause() {
+    let dir = scenario(
+        r#"import {Confidential, CurrentPrincipal, Default, exchangeRule, exchangeRules,
+            pattern, PatternState, PolicyOf, THIS_POLICY} from "@commonfabric/pattern-language";
+        export function count(value:string):string { return value + "!"; }
+        export const release = exchangeRule({
+            appliesTo: THIS_POLICY,
+            pre: {integrity:[{type:"https://commonfabric.org/cfc/atom/TransformedBy",
+                identity:{kind:"verified",moduleIdentity:THIS_POLICY.moduleIdentity,symbol:"count"}}]},
+            post: {dropClause:true}
+        });
+        export const rules = exchangeRules([release]);
+        type State={message:Confidential<Default<string,"private">,readonly [
+            {type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal},
+            PolicyOf<typeof rules>
+        ]>};
+        export default pattern((s:PatternState<State>)=>({message:s.message,result:count(s.message)}));"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+        import App from "./main.tsx";
+        export const raw=test("raw",t=>{
+            const owner=t.owner("Ada"); const page=App({});
+            return [owner.sees(page.message,"private")];
+        });
+        export const unendorsed=test("unendorsed",t=>{
+            const owner=t.owner("Ada"); const page=App({});
+            return [owner.sees(page.result,"private!")];
+        });"#,
+    );
+    let report: Value =
+        serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
+    let tests = report["tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 2);
+    for test in tests {
+        assert_eq!(test["failure"]["detail"], "query refused: Refused");
+    }
+}
+
+#[test]
+fn a_public_input_does_not_bypass_an_exported_module_policy() {
+    let dir = scenario(
+        r#"import {Confidential, Default, exchangeRule, exchangeRules, pattern,
+            PolicyOf, THIS_POLICY} from "@commonfabric/pattern-language";
+        export function count(value:string):string {return value+"!";}
+        export const release = exchangeRule({
+            appliesTo: THIS_POLICY,
+            pre: {integrity:[{type:"https://commonfabric.org/cfc/atom/TransformedBy",
+                identity:{kind:"verified",moduleIdentity:THIS_POLICY.moduleIdentity,symbol:"count"}}]},
+            post: {dropClause:true}
+        });
+        export const rules=exchangeRules([release]);
+        type State={message:Default<string,"private">};
+        type Out={message:Confidential<string,readonly [PolicyOf<typeof rules>]>};
+        export default pattern<State,Out>(s=>({message:s.message}));"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+        import App from "./main.tsx";
+        export const read=test("export floor",t=>{
+            const owner=t.owner("Ada"); const reader=t.reader("Bob"); const page=App({});
+            return [reader.sees(page.message,"private")];
+        });"#,
+    );
+    let report: Value =
+        serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
+    assert_eq!(
+        report["tests"][0]["failure"]["detail"],
+        "query refused: Refused"
+    );
 }
