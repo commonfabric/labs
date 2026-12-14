@@ -22,11 +22,13 @@ import { wire } from "./bench-wire.ts";
 import { buildRelease, type Metrics, workloads } from "./bench-workloads.ts";
 
 const usage = `deno task bench-row-demos [--only server|browser] [--port 8360]
-  [--suite core|stress|all] [--skip-rust-workloads]
+  [--suite core|stress|topics|all] [--skip-rust-workloads]
   [--iterations 7] [--rtt-ms 0 | --with-rtt] [--topics-snapshot FILE]
   [--history FILE] [--no-record] [--fail-on-regression] [--rebuild]
   [--quick | --refresh-figures]
-Default mode runs core and stress. --suite stress omits the Rust workloads.
+Default mode runs core and stress. The stress and topics suites omit Rust workloads.
+The topics suite runs the snapshot and generated boards. Oversized boards
+report refused mentions separately from successful commit timings.
 CF_ROW_RELEASE_DIR reuses release binaries, ../browser/commonfabric_core_wasm.wasm
 and the demo fixture loader (CF_ROW_FIXTURE or RELEASE_DIR/fixture) without builds.
 Use --skip-rust-workloads when only demo executables are available.
@@ -70,9 +72,10 @@ function options() {
     rtt = Number(flags["rtt-ms"] ?? 0);
   if (
     !Number.isSafeInteger(port) || port < 8360 || port > 65535 ||
-    !["core", "stress", "all"].includes(flags.suite ?? "all") ||
+    !["core", "stress", "topics", "all"].includes(flags.suite ?? "all") ||
     (flags["refresh-figures"] &&
-      (flags["skip-rust-workloads"] || flags.suite === "stress")) ||
+      (flags["skip-rust-workloads"] || flags.suite === "stress" ||
+        flags.suite === "topics")) ||
     !Number.isSafeInteger(iterations) || iterations < 1 ||
     !Number.isSafeInteger(rtt) || rtt < 0 ||
     (flags.only !== undefined && !["server", "browser"].includes(flags.only)) ||
@@ -185,11 +188,17 @@ async function demos(config: ReturnType<typeof options>, release: string) {
       config.suite,
       config.rebuild,
     );
+    const referenceRefusals: Record<
+      string,
+      { reason: "budget"; samples: number }
+    > = {};
     const sample = async (
+      layer: string,
       visit: (
         demo: typeof demos[number],
         url: string,
         index: number,
+        refused: () => void,
       ) => Promise<Samples>,
     ) => {
       const runs: Samples[] = [];
@@ -198,7 +207,16 @@ async function demos(config: ReturnType<typeof options>, release: string) {
         for (const demo of demos) {
           console.error("Sampling", demo.key);
           await demo.serve(async (url) => {
-            Object.assign(samples, await visit(demo, url, i));
+            const refused = () => {
+              if (!i) return;
+              const key = layer + "." + demo.key + ".reference";
+              const row = referenceRefusals[key] ??= {
+                reason: "budget",
+                samples: 0,
+              };
+              row.samples++;
+            };
+            Object.assign(samples, await visit(demo, url, i, refused));
           });
         }
         if (i) runs.push(samples);
@@ -206,7 +224,9 @@ async function demos(config: ReturnType<typeof options>, release: string) {
       }
       return aggregate(runs);
     };
-    const direct = config.only === "browser" ? {} : await sample(wire);
+    const direct = config.only === "browser"
+      ? {}
+      : await sample("server", wire);
     const browser: Metrics = {};
     const network: Network[] = [];
     let chromeVersion;
@@ -218,8 +238,10 @@ async function demos(config: ReturnType<typeof options>, release: string) {
           const net = await calibrate(driver, config.port, rtt);
           network.push(net);
           console.error("Chrome", chromeVersion, "RTT", net);
-          const metrics = await sample((demo, url, i) =>
-            browserSample(driver, demo, url, net, i)
+          const metrics = await sample(
+            "browser." + rtt + "ms",
+            (demo, url, i, refused) =>
+              browserSample(driver, demo, url, net, i, refused),
           );
           for (const [name, metric] of Object.entries(metrics)) {
             browser[rtt + "ms." + name] = metric;
@@ -229,6 +251,7 @@ async function demos(config: ReturnType<typeof options>, release: string) {
     }
     return {
       direct,
+      referenceRefusals,
       browser,
       network,
       chromeVersion,
@@ -269,6 +292,7 @@ async function main() {
   };
   const refresh = config["refresh-figures"];
   const skip = config.only === "browser" || config.suite === "stress" ||
+    config.suite === "topics" ||
     config["skip-rust-workloads"];
   const { release, binaries } = await buildRelease(
     refresh,
@@ -287,6 +311,7 @@ async function main() {
   if (native.status === "rejected") throw native.reason;
   const {
     direct,
+    referenceRefusals,
     browser,
     network,
     chromeVersion,
@@ -295,7 +320,8 @@ async function main() {
     wasmBytes,
   } = measurements.value;
   const server: Metrics = { ...direct, ...native.value };
-  const partitioned = config.suite !== "core" && !config.quick;
+  const partitioned = config.suite !== "core" && config.suite !== "topics" &&
+    !config.quick;
   if (partitioned) {
     console.log(
       "FabriChat 10k uses 3 × 3,000 history rows plus a 1,000-message live timeline. All four partitions contribute to the room count.",
@@ -324,6 +350,7 @@ async function main() {
     suite: config.suite,
     chatScale10000: partitioned ? chatLayout : undefined,
     rustWorkloads: !skip,
+    referenceRefusals,
     layers: config.only ?? "both",
     burstOutcomes: Object.fromEntries(
       Object.entries(server).filter(([name]) =>
