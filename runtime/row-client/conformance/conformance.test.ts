@@ -1,25 +1,16 @@
 import { expect } from "@std/expect";
+import { join } from "@std/path";
 
+import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
   connectRowAdapter,
   deriveToolCallEventId,
 } from "../../cf-harness/src/row-adapter/mod.ts";
-import { rowAddress } from "../../cli/lib/row/address.ts";
-import { openCliRowSession } from "../../cli/lib/row/client.ts";
-import {
-  argumentsFor,
-  describeInstance,
-  read,
-} from "../../cli/lib/row/operations.ts";
 import { RowDriver } from "../src/driver/mod.ts";
-import { didFromDigest } from "../src/identity/mod.ts";
-import {
-  decodeRows,
-  encodeMessage,
-  type EventMessage,
-} from "../src/protocol/mod.ts";
+import { didFromDigest, SigningKey } from "../src/identity/mod.ts";
+import { decodeClientMessage, decodeRows } from "../src/protocol/mod.ts";
 import {
   addArguments,
   check,
@@ -33,8 +24,7 @@ import {
   withDeployment,
 } from "./mod.ts";
 
-/** Test adapters for the three public APIs that consume the row protocol. */
-export const surfaces: Surface[] = [
+const surfaces: Surface[] = [
   {
     name: "RowDriver",
     mode: "live",
@@ -130,61 +120,181 @@ export const surfaces: Surface[] = [
       };
     },
   },
-  {
+];
+
+/** Runs the shipped CLI with a private journal for this fixture only. */
+function commandLine(dir: string, key: string): Surface {
+  return {
     name: "cf",
     mode: "once",
     projection: [0],
     async open(d, instance, description) {
       const canonical = target(d.origin, d.space, instance);
-      const address = rowAddress(canonical.replace("cf:", "CF:") + "/");
-      const session = await openCliRowSession(d.origin, d.key, d.identity);
+      const server = "ws://" + new URL(d.origin).host;
+
+      /** Invokes the checkout's pinned binary and requires a JSON response. */
+      async function cli(...args: string[]) {
+        const result = await new Deno.Command("cargo", {
+          cwd: new URL("../../core/", import.meta.url),
+          args: [
+            "run",
+            "--locked",
+            "--quiet",
+            "--bin",
+            "cf-row",
+            "--",
+            "--server",
+            server,
+            "--key",
+            key,
+            "--deployment",
+            d.identity,
+            "--journal-dir",
+            join(dir, "journal"),
+            ...args,
+          ],
+        }).output();
+        const output = new TextDecoder().decode(result.stdout);
+        if (!result.success) {
+          throw new Error(
+            args[0] + " failed " + output +
+              new TextDecoder().decode(result.stderr),
+          );
+        }
+        const reply: unknown = JSON.parse(output);
+        if (!isObjectNotArray(reply)) {
+          throw new Error("Expected a command result");
+        }
+        return reply;
+      }
+
+      const current = await cli(
+        "describe",
+        canonical.replace("cf:", "CF:") + "/",
+      );
+      expect(current.address).toBe(canonical);
+      expect(current.plan_hash).toBe(description.planHash);
+      const view = description.exports.find((e) => e.kind !== "verb");
+      if (!view) throw new Error("Missing fixture view");
+      const address = canonical + "/" + encodeURIComponent(view.name);
+      const replay = await RowDriver.connectDirectory(
+        d.origin,
+        d.key,
+        d.identity,
+        d.space,
+      );
+      let previous: string | undefined;
       return {
-        close: session.close,
+        close: () => replay.close(),
         async read() {
-          expect(session.principal).toBe(d.key.did);
-          const result = await read(session, address, {}, 1, "0");
-          const fields = result.rows.map((row) =>
-            row.fields instanceof Map ? [...row.fields.keys()].map(Number) : []
+          const result = await cli(
+            "read",
+            address,
+            "--count",
+            "1",
+            "--projection",
+            "0",
           );
-          return {
-            positions: result.positions,
-            fields,
-            hasMore: result.hasMore,
+          if (
+            result.status !== "first" || typeof result.position !== "number" ||
+            typeof result.generation !== "number" ||
+            typeof result.identifiers !== "string" ||
+            typeof result.projection !== "string" ||
+            typeof result.labels !== "string"
+          ) {
+            throw new Error("Missing CLI baseline");
+          }
+          expect(result.user_position).toBeNull();
+          const positions = {
+            space: BigInt(result.position),
+            generation: BigInt(result.generation),
           };
+          // The CLI exposes the dictionaries and projection of its one subscription.
+          const rows = decodeRows(
+            {
+              kind: "first",
+              seq: 1n,
+              requestId: 1,
+              subId: 1,
+              positions,
+              identifiers: Uint8Array.fromHex(result.identifiers),
+              labels: Uint8Array.fromHex(result.labels),
+              rows: Uint8Array.fromHex(result.projection),
+              plans: new Uint8Array(),
+              supportRows: new Uint8Array(),
+            },
+            1,
+            description,
+          );
+          expect(rows.instance).toBe(instance);
+          return { positions, fields: columns(rows), hasMore: rows.hasMore };
         },
-        async add(clientEventId, createdAtMs, value) {
-          const current = await describeInstance(session, address);
-          expect(current.address).toBe(canonical);
-          expect(current.description.planHash).toBe(description.planHash);
-          const verb = current.description.exports.find((e) =>
-            e.name === "add"
+        async add(id, _createdAtMs, value) {
+          if (previous === id) {
+            // The server requires the root to be resolved on the sending
+            // session. Redeliver the CLI's journaled event on that session.
+            const found = await cli("outcome", id);
+            expect(found.status).toBe("committed");
+            const resolved = await replay.resolve(canonical);
+            expect(resolved.kind).toBe("found");
+            expect((await replay.describe(instance)).planHash).toBe(
+              description.planHash,
+            );
+            const entry: unknown = JSON.parse(
+              await Deno.readTextFile(join(dir, "journal", id + ".json")),
+            );
+            if (!isObjectNotArray(entry) || typeof entry.request !== "string") {
+              throw new Error("Missing journaled request");
+            }
+            const event = decodeClientMessage(
+              Uint8Array.fromHex(entry.request),
+            );
+            if (event.kind !== "event") {
+              throw new Error("Expected a verb event");
+            }
+            expect(event.clientEventId).toBe(id);
+            expect(event.arguments).toEqual(addArguments(value));
+            const receipt = committed(event, await replay.invoke(event));
+            const reference = target(d.origin, d.space, receipt.minted[0].id);
+            expect(found.result).toBe(reference);
+            return { eventId: id, reference };
+          }
+          const reply = await cli(
+            "call",
+            canonical + "/add",
+            JSON.stringify({ "0": value }),
+            "--event-id",
+            id,
           );
-          if (verb?.kind !== "verb") throw new Error("Missing add verb");
-          const event: EventMessage = {
-            kind: "event",
-            space: d.space,
-            instance,
-            planHash: current.description.planHash,
-            handler: verb.id,
-            clientEventId,
-            createdAtMs,
-            arguments: argumentsFor(verb, { "0": value }, address).bytes,
-            sessionValues: new Uint8Array(),
-            dependencies: [],
-          };
-          const reply = await session.invoke(
-            encodeMessage(event),
-            clientEventId,
-          );
-          return {
-            eventId: clientEventId,
-            reference: committed(event, reply).minted[0].id,
-          };
+          previous = id;
+          expect(reply.client_event_id).toBe(id);
+          expect(reply.status).toBe("committed");
+          if (typeof reply.result !== "string") {
+            throw new Error("Missing created reference");
+          }
+          expect(reply.minted).toEqual([reply.result]);
+          return { eventId: id, reference: reply.result };
         },
       };
     },
-  },
-];
+  };
+}
+
+/** Gives the native client and both TypeScript adapters the same test principal. */
+export async function runLive() {
+  const dir = await Deno.makeTempDir({ prefix: "row-cli-" });
+  try {
+    const seed = crypto.getRandomValues(new Uint8Array(32));
+    const key = join(dir, "writer.key");
+    await Deno.writeFile(key, seed, { mode: 0o600 });
+    return await withDeployment(
+      (d) => runMatrix(d, [...surfaces, commandLine(dir, key)]),
+      new SigningKey(seed),
+    );
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+}
 
 describe("conformance", () => {
   it("verifies every shared vector and both row deliveries", () => {
@@ -215,7 +325,7 @@ describe("conformance", () => {
   it("reports every live contract and surface against the signed server", {
     ignore,
   }, async () => {
-    const rows = await withDeployment((d) => runMatrix(d, surfaces));
+    const rows = await runLive();
     expect(rows.filter((r) => r.status === "fail")).toEqual([]);
     expect(rows.filter((r) => r.status === "pass").map((r) => r.row)).toEqual([
       "connect",

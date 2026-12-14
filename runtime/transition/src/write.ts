@@ -2,7 +2,6 @@
 
 import { isFabricPlainObject } from "@commonfabric/data-model";
 
-import type { CliRowSession } from "../../cli/lib/row/client.ts";
 import type { TransitionIdentity } from "./identity.ts";
 import {
   type Argument,
@@ -12,6 +11,7 @@ import {
   project,
   type Reference,
 } from "./maps.ts";
+import type { Session } from "./session.ts";
 import type { SourceRow } from "./source.ts";
 import { destination, eventFor, type Installation, submit } from "./target.ts";
 import type { Item, Options } from "./transition.ts";
@@ -21,7 +21,7 @@ type Pending = { item: Item; args: readonly Argument[] };
 /** Resolves parents exclusively from the server's allocation receipts. */
 export async function write(
   options: Options,
-  session: CliRowSession,
+  session: Session,
   rows: SourceRow[],
   identities: Map<string, TransitionIdentity>,
   space: string,

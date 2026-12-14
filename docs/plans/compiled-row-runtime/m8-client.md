@@ -210,9 +210,10 @@ M8.9 needs M8.3 and M8.4. M8.10 needs M8.2 to M8.6 and M8.9. M8.11 needs
   because their member plans are generated and the language lane writes
   no source for them.
 - The ceiling on the WebAssembly build's size is set with the owner
-  (CORE-17) and enforced. The build is pinned one of two ways, and which
-  is decided here: committed, or published with its hash committed
-  (CORE-18).
+  (CORE-17) and enforced. The deployment pins the build by committing it,
+  committing the hash of a published build, or building it in continuous
+  integration and embedding it with the browser files in the server binary
+  (CORE-18). The served files match the listed manifest (CONN-25).
 - The WebAssembly build is within its size and start budget, and the
   JavaScript loaded before the first screen is under its ceiling
   (T-CLIENT-15).

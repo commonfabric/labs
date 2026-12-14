@@ -3,14 +3,18 @@
 import { dirname, join, resolve } from "@std/path";
 
 import { aclOwner } from "@commonfabric/memory/acl";
+import {
+  formatAddress,
+  parseAddressLenient,
+} from "@commonfabric/row-client/address";
 
-import { rowAddress, rowName } from "../../cli/lib/row/address.ts";
 import { SigningKey } from "../../row-client/src/identity/mod.ts";
 import { boards } from "./boards.ts";
 import { type Created, directory, type Member } from "./directory.ts";
 import { transitionIdentities, type TransitionIdentity } from "./identity.ts";
 import { carryMaps, encodeArguments } from "./maps.ts";
 import { buildServer, serveDirectory } from "./native.ts";
+import type { Session } from "./session.ts";
 import {
   type Declaration,
   guarded,
@@ -208,7 +212,16 @@ function members(
 }
 
 type Build = Awaited<ReturnType<typeof buildServer>>;
-type Session = Awaited<ReturnType<typeof connect>>;
+
+/** Formats a permanent address on the deployment named in the inventory. */
+function instanceAddress(authority: string, space: string, instance: string) {
+  return formatAddress({
+    authority: parseAddressLenient("cf://" + authority).authority,
+    space,
+    entity: { kind: "row", id: Uint8Array.fromHex(instance) },
+    tokens: [],
+  });
+}
 
 interface Job {
   file: string;
@@ -236,8 +249,9 @@ async function install(admin: Admin, job: Job, build: Build, options: Options) {
       build.patterns[map.pattern],
     );
   }
-  result.address = rowName(
-    rowAddress("cf://" + authority + "/" + created.did),
+  result.address = instanceAddress(
+    authority,
+    created.did,
     Object.values(result.installations)[0].instance,
   );
   return {
@@ -262,8 +276,9 @@ async function publishDirectory(
   const created = index.created = await admin.create();
   const installation = index.installations.directory = await admin
     .install(created, build.patterns.directory);
-  index.address = rowName(
-    rowAddress("cf://" + authority + "/" + created.did),
+  index.address = instanceAddress(
+    authority,
+    created.did,
     installation.instance,
   );
   const target = destination(installation, {
@@ -428,8 +443,9 @@ async function populate(
               result.created,
               installations.topics,
             );
-            const address = rowName(
-              rowAddress("cf://" + authority + "/" + result.created.did),
+            const address = instanceAddress(
+              authority,
+              result.created.did,
               installation.instance,
             );
             result.additionalBoards.push({ address, installation });
@@ -495,7 +511,9 @@ export async function runTransition(options: Options): Promise<Report> {
   if (
     !carry.length || carry.some((k) => !carryMaps.some((m) => m.kind === k)) ||
     !authority ||
-    rowAddress("cf://" + authority + "/" + key.did).space !== key.did ||
+    authority.includes("/") ||
+    parseAddressLenient("cf://" + authority + "/" + key.did).space !==
+      key.did ||
     (options.topicLimit !== undefined &&
       (!options.rehearsal || !Number.isSafeInteger(options.topicLimit) ||
         options.topicLimit < 1))

@@ -345,16 +345,19 @@ same time.
 
 ### C.16 The agent harness
 
-- [ ] **Goal.** The harness is a row client with a principal of its own.
-      It acts for a person under a delegation, states its bound on reads
-      when it opens a session, builds its tools from `described`, and
-      derives each call's identifier.
+- [ ] **Goal.** The harness's ordinary run opens a row session when
+      `--fabric-space` names a row address. It verifies the required
+      deployment DID, signs with its own key, acts for the person under
+      a delegation and states its bound on reads. The model loop builds
+      its tools from `described` and derives each call's identifier.
 - **Read first.** Surfaces: "The agent harness". Effects and agents:
   "The agent harness", "Tools". Identity and delegation: "Acting for a
   principal".
 - **Files owned.** `runtime/cf-harness/`.
-- **Tests.** The harness cases of T-IDENT-4, T-IDENT-5, and T-CALL-4,
-  run through the harness.
+- **Tests.** The package's `deno task test` runs `src/row-adapter/`,
+  including the ordinary run on a signed deployment. Exercise the harness
+  cases of T-IDENT-4, T-IDENT-5 and T-CALL-4 through the harness. Check
+  that an absent or mismatched deployment fails before any model call.
 
 ### C.17 The home pattern and the shipped protocols
 

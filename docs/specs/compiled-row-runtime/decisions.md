@@ -18,8 +18,7 @@ differ, they are right and this is to be corrected.
 
 ## Rulings relied on
 
-These were ruled before these modules were written. Nothing here reopens
-one.
+These decisions govern the modules listed here.
 
 | Ruling | Where it is stated | What these modules take from it |
 | --- | --- | --- |
@@ -50,6 +49,8 @@ one.
 | A pattern test is compiled from the pattern language and run with no browser, and tests in a browser are the framework's own | The owner. D34 | LIFE-78 to LIFE-82, and LIFE-40 asks for no browser |
 | A person's key may delegate the person's reads to a profile, and it holds in every deployment with no setting | The owner. D37 | IDENT-24. A scope finer than IDENT-6 states stays open |
 | Data written with no label is governed by its space: whoever may read the space reads it, and whoever may write the space writes it | The owner. D38 | LIFE-34 carries a source document of the class "no label", and the tool gives it no label |
+| The server host and compile worker are entry points of the Rust command line. The agent harness stays a Deno program. | The owner, 2026-12-13. D35 | `cf-row serve` starts the host. For an isolated compile it runs its own executable with `compile-worker` (SERVER-51), keeping the host and compiler on the same build. The harness uses the TypeScript row client ([module 24](24-surfaces.md#the-agent-harness)). |
+| Deno is used at most to bundle browser files at build time | The owner, 2026-12-13. D43 | A deployment needs no Deno installation to run the server, any `cf-row` command or the files loaded in a browser (CORE-18, CONN-25). The harness and mount are separate programs. |
 | A row with no ruling is built as proposed, marked, and behind a setting where it relaxes a rule | Module 08, rule 7 of the plan | Every rule of modules 21 to 23 on principals and members is built this way |
 
 ## Proposed decisions
@@ -68,6 +69,8 @@ alternative is what was considered and not taken.
 | D28 | Sharing is built from a role, a grant, a delegation, an invitation, and the `sender` role, and products hold the rest | Offers, inboxes, and room allocation as services of the server | Each of those is state with an owner and a label, which is what a space is for. The engine then names no product | SHARE-1 to SHARE-19 |
 | D29 | A save's condition on the lineage's revision, separate from the claim about the plan's hash | One check, on the hash of the plan the space runs | Two editors who change only comments produce equal plans, so a hash does not see the second one overwrite the first | LIFE-63 to LIFE-66 |
 | D31 | The transition carries a principal as the identifier of its bound ML-DSA-65 key, gives a carried profile a new key, and makes carried spaces as an ordinary client | The engine holds bindings and accepts the bound form. Or a host operation writes carried spaces and their members | D30 rules out the first, and D19 the second. A principal with no binding, and a home space, are left behind | LIFE-76, LIFE-77 |
+| D35 | The mount stays a Deno program using the TypeScript row client | Port the mount to the Rust client | The mount can use the same client as the harness and shell. The owner's ruling on the harness leaves the mount open. | [Module 24](24-surfaces.md), [launch path](../../plans/compiled-row-runtime/launch-path.md#deno-when-the-harness-runs) |
+| D36 | One connection carries several sessions, each with its own proof and one principal | Open a separate connection for every principal | A person and their profiles can share a connection while each keeps its own authority, subscriptions and lifetime. | CONN-24, IDENT-12 |
 | D41 | A grant carries by the identifier it names or by a succession statement. A release statement is one, and a follow names the publisher for its owners' own statements only | Every statement by hash carries to any plan the space installs for the lineage. Or none carries, and each is issued again | The first lets a follow speak for a third principal who endorsed one plan. The second strands every endorsement at each release, which the owner ruled out | FOLLOW-36 to FOLLOW-38, LABEL-97 |
 
 ## New primitives

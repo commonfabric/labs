@@ -37,10 +37,12 @@ nothing from a server and has no row.
 
 ## The command line
 
-The `cf` command is a row client with an authenticated session (CONN-1,
-LIFE-49). It holds no core and runs no pattern code. It has one command for
-each message and each verb of the space instance that a person or an agent
-uses (LIFE-75), and the commands of LIFE-53 for a pattern's source.
+The client commands of `cf-row` (`cf` at cutover) use an authenticated row
+session (CONN-1, LIFE-49) and require no local core. Each message and each
+verb of the space instance that a person or an agent uses has a command
+(LIFE-75). The same binary hosts the server, runs isolated compiles
+(SERVER-51) and runs pattern tests locally (LIFE-78). LIFE-53 covers the
+source commands and `init`, `serve`, `dev` and `home setup`.
 
 | Need | Served by | How |
 | --- | --- | --- |
@@ -186,6 +188,21 @@ works for, and its session's principal is that person (IDENT-13). The
 server treats its events as it treats any session's (EFFECT-49). A
 background worker that runs a person's agent requests is the same kind of
 client.
+
+The ordinary harness run selects its client from the target address.
+A row address selects the row client without a backend flag. The harness
+reads the signed description at the address's authority (CONN-3). If the
+description is missing, invalid or names another deployment, the run
+fails without falling back to another client. The model loop gets its
+tools from the target's `described` interface.
+
+| Run setting | Environment default | Meaning on a row session |
+| --- | --- | --- |
+| `--fabric-space ADDRESS` | `CF_HARNESS_FABRIC_SPACE` | Target instance, bound name, `~root` or `~space`. Its authority rules out a separate `--fabric-api-url`. |
+| `--fabric-identity FILE` | `CF_HARNESS_FABRIC_IDENTITY` | The agent's own signing key in the form written by `cf-row keygen`. |
+| `--fabric-delegation FILE` | `CF_HARNESS_FABRIC_DELEGATION` | Required `acts-for` chain from the person to the agent. Repeat the flag in issuer order for multiple links. |
+| `--fabric-deployment DID` | `CF_HARNESS_FABRIC_DEPLOYMENT` | Required deployment identifier. A run without a person present must verify which deployment it reached. |
+| `--max-confidentiality JSON` | None | Read ceiling stated at session open (IDENT-17), a JSON array of user DIDs or user atoms. It defaults to public reads. |
 
 | Need | Served by | How |
 | --- | --- | --- |

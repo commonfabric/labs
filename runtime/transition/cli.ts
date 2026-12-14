@@ -4,7 +4,7 @@ import { parseArgs } from "@std/cli/parse-args";
 
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 
-import { readKey } from "../cli/lib/row/client.ts";
+import { SigningKey } from "../row-client/src/identity/mod.ts";
 import {
   formatReport,
   type Inventory,
@@ -23,6 +23,22 @@ export function confirmMembers(review: readonly Review[]) {
   const input = new Uint8Array(16);
   const n = Deno.stdin.readSync(input);
   return !!n && new TextDecoder().decode(input.subarray(0, n)).trim() === "yes";
+}
+
+/** Accepts a raw seed or its hexadecimal representation from a local file. */
+async function readKey(file = Deno.env.get("CF_ROW_IDENTITY")) {
+  if (!file) {
+    throw new Error(
+      "Select a seed file with `--identity` or `CF_ROW_IDENTITY`",
+    );
+  }
+  const bytes = await Deno.readFile(file);
+  if (bytes.length === 32) return new SigningKey(bytes);
+  const hex = new TextDecoder().decode(bytes).trim();
+  if (!/^[a-fA-F0-9]{64}$/.test(hex)) {
+    throw new TypeError("Expected a 32-byte row identity seed");
+  }
+  return new SigningKey(Uint8Array.fromHex(hex));
 }
 
 /** Reads only the transition principal's signing seed. */

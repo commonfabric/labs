@@ -1,13 +1,7 @@
 /** Command-line entry point for the offline corpus and native loopback matrix. */
 
-import { surfaces } from "./conformance.test.ts";
-import {
-  check,
-  runMatrix,
-  vectorChecks,
-  type Verdict,
-  withDeployment,
-} from "./mod.ts";
+import { runLive } from "./conformance.test.ts";
+import { check, vectorChecks, type Verdict } from "./mod.ts";
 
 /** Keeps diagnostics with their row in both machine and terminal output. */
 export function report(rows: readonly Verdict[], json: boolean) {
@@ -32,7 +26,7 @@ if (import.meta.main) {
   }
   if (!Deno.args.includes("--offline")) {
     const deployment = await check("deployment", async () => {
-      const live = await withDeployment((d) => runMatrix(d, surfaces));
+      const live = await runLive();
       for (const result of live) rows.push(result);
     });
     if (deployment.status === "fail") rows.push(deployment);

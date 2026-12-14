@@ -8,8 +8,9 @@ counted. Review it with knowledge of the server and its deployment.
 
 ## Scope
 
-The server host is its own Rust process (D15), the `server` crate of
-`runtime/core/`. It carries bytes and decides scheduling. It holds no
+The server host runs in its own Rust process (D15). The `serve` entry
+point of `cf-row` starts the host in `runtime/core/server/` (D35).
+It carries bytes and decides scheduling. It holds no
 meaning: it parses no row, evaluates no function, and makes no label
 decision. The compiler it runs is a function of bytes (PLAN-90), and the
 host reads nothing of a compile's result beyond its envelope (SERVER-54).
@@ -174,8 +175,10 @@ what the server's own process relies on.
   in-process mode is for a server whose one operator writes every bundle
   it compiles, and for tests.
 - **SERVER-51.** Both modes run the same compiler on the same bytes and
-  return the same bytes (PLAN-3). The child process is the `compiler`
-  crate's program. It reads the bundle and the options from its standard
+  return the same bytes (PLAN-3). For an isolated compile, the server
+  starts the executable returned by `std::env::current_exe()` at its hidden
+  `compile-worker` entry point. This keeps both entry points on one build
+  of `cf-row`. The child reads the bundle and options from its standard
   input and writes the result to its standard output, each in the encoding
   the `abi` crate defines. It is started with an empty environment and
   with no open file or socket apart from those two, and on the platforms
@@ -309,8 +312,26 @@ relies on are taken outside the code they measure:
   budget, the idle time before parking, the batch caps, the queue bounds,
   the rates per principal, the tick period, the lease lengths, the compile
   mode, the number of compile workers, the bound of the compile queue, and
-  the limits and the deadline of a compile. An
-  experimental setting is registered in
+  the limits and the deadline of a compile. The launch settings include
+  the following. An environment value replaces the file value for that
+  setting. A field override applies after the override of its containing
+  object, including on a feature reload.
+
+  | Setting | Environment override | Meaning |
+  | --- | --- | --- |
+  | `listen`, `data_dir` | `CF_ROW_LISTEN`, `CF_ROW_DATA_DIR` | Listener (default `127.0.0.1:8090`) and private deployment directory |
+  | `signing_seed_file`, `server` | `CF_ROW_SIGNING_SEED_FILE`, `CF_ROW_SERVER_DID` | Path to the required signing seed and optional check on its DID |
+  | `static_dir` | `CF_ROW_STATIC_DIR` | Browser files, by default the deployment's `public` directory |
+  | `dev_origins`, `dev_reload` | `CF_ROW_DEV_ORIGINS`, `CF_ROW_DEV_RELOAD` | Additional origins for a loopback listener (default empty) and manifest reload (default off) |
+  | `authority` | `CF_ROW_AUTHORITY` | Public authority when a proxy terminates TLS, otherwise the authority clients reach directly |
+  | `features`, `features.offers`, `features.requires` | `CF_ROW_FEATURES`, `CF_ROW_OFFERS`, `CF_ROW_REQUIRES` | Feature policy and the two lists in the signed description |
+  | `creation`, `creation_file` | `CF_ROW_CREATION`, `CF_ROW_CREATION_FILE` | Inline creation policy or, if absent, its file (default `creation.json` under the data directory). It bounds creation without granting membership. |
+
+  Lists and objects use JSON. Session limits, lifetimes, rates and compile
+  settings use `CF_ROW_` followed by the uppercase setting path with dots
+  replaced by underscores, such as `CF_ROW_MAX_SESSIONS`,
+  `CF_ROW_COMPILE_MODE` and `CF_ROW_COMPILE_LIMITS_MAX_MODULES`.
+  An experimental setting is registered in
   [the registry of experimental options](../../development/EXPERIMENTAL_OPTIONS.md).
 - **SERVER-43.** On disk the server keeps the directory and one database
   file per space. A space is served by one server process at a time.
@@ -481,10 +502,9 @@ relies on are taken outside the code they measure:
 
 ## Open questions
 
-- **The server as a new process.** D15 is proposed. It gives up the existing
-  server's transport, connectors, and test harness, which have to be rebuilt
-  or reached another way. Which existing endpoints the new process must
-  serve at its first release is not listed.
+- **Endpoints at first release.** D15 is ruled. The server runs in its own
+  process and reaches services outside spaces through connectors. Which
+  existing endpoints must that process serve at first release?
 - **Pipelining batches.** SERVER-3 lets one batch of a space sync at a time.
   Running the next batch on the sequenced state while the previous one syncs
   would raise throughput. Nothing may read that sequenced state before it
