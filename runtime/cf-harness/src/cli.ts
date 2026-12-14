@@ -4,6 +4,7 @@ import {
   validateLoomCommandsConfig,
 } from "./loom-commands.ts";
 import { readLoomRetrievalConfig } from "./loom-retrieval.ts";
+import { equal } from "@std/assert/equal";
 import { parseArgs } from "@std/cli/parse-args";
 import { dirname, isAbsolute, join, relative, resolve } from "@std/path";
 import { normalize as normalizeSandboxPath } from "@std/path/posix";
@@ -98,6 +99,11 @@ import {
   resolveHostPathThroughNearestRealParent,
   validateContinuationArtifacts,
 } from "./run-continuation.ts";
+import {
+  openRowRun,
+  resolveRowRun,
+  type RowRun,
+} from "./row-adapter/launch.ts";
 import { resolveHarnessFabricSessionConfig } from "./fabric-session-options.ts";
 import type { HarnessFabricSessionFactory } from "./fabric-session.ts";
 import {
@@ -283,6 +289,8 @@ const CLI_STRING_FLAGS = [
   "commands-relevant",
   "fabric-api-url",
   "fabric-identity",
+  "fabric-deployment",
+  "fabric-delegation",
   "fabric-space",
   "fabric-foreign-spaces",
   "fabric-cfc-enforcement-mode",
@@ -312,6 +320,7 @@ const CLI_BOOLEAN_FLAGS = [
   "allow-skill-scripts",
 ] as const;
 const CLI_COLLECT_FLAGS = [
+  "fabric-delegation",
   "allow-tool",
   "docs-corpus-root",
   "allow-skill-script",
@@ -332,6 +341,9 @@ export type CfHarnessCliOutputMode = (typeof CLI_OUTPUT_MODES)[number];
  * result is printed, which run is being resumed.
  */
 export interface CfHarnessCliConfig extends HarnessSessionConfig {
+  /** Delegated target selected by a compiled row address. */
+  rowRun?: RowRun;
+
   focusRoot?: string;
   outputMode: CfHarnessCliOutputMode;
   streamEvents: boolean;
@@ -696,7 +708,8 @@ Options:
   --cwd <path>                  Initial working directory inside the workspace
   --focus-root <path>           Narrow exploration to a workspace subpath when possible
   --allow-tool <tool>           Restrict available tools (repeatable: bash | read_file | view_image | pattern_preview | web_fetch | read_skill_resource | run_skill_script | edit_file | write_file | delegate_task | describe_handle | finish_task | submit_result | run_pattern | assign_slug | resolve_piece | call_verb | read_value | search_patterns | record_feedback | search_skills | acquire_skill | research | loom_compose | loom_inspect | loom_authoring_context | loom_search | loom_page_discover | loom_page_inspect | loom_page_read | loom_people | loom_calendar_list | loom_context | loom_profile | list_commands | run_command);
-                                run_pattern, assign_slug, resolve_piece, call_verb, read_value, and acquire_skill additionally require the three --fabric-* session flags,
+                                for row addresses, restrict the described exports by name.
+                                run_pattern, assign_slug, resolve_piece, call_verb, read_value, and acquire_skill require a Fabric API session,
                                 search_patterns and record_feedback require --pattern-index-url,
                                 search_skills and acquire_skill require --skills-registry-url,
                                 research requires a documentation corpus or pattern index (query_docs is a deprecated input alias),
@@ -805,9 +818,13 @@ Options:
   --commands-relevant <id>      A command relevant to this run, which list_commands shows first
                                 and marks (repeatable; needs --commands-url)
   --fabric-api-url <url>        Deployed Fabric API URL for the fabric-session tools (run_pattern, assign_slug, resolve_piece, call_verb, read_value)
-  --fabric-identity <path>      PKCS#8 identity keyfile for the fabric session
-  --fabric-space <space>        Target space (name or did:key) for the fabric-session tools;
-                                all three --fabric-* session flags go together
+  --fabric-space <space>        Name or did:key with --fabric-api-url, or a row address
+                                whose authority supplies the server (omit --fabric-api-url)
+  --fabric-identity <path>      PKCS#8 key for a name or did:key, ML-DSA-65 key from
+                                cf-row keygen for a row address
+  --fabric-delegation <file>    Row acts-for link from cf-row delegation issue --out
+                                (required for rows, repeat in issuer order)
+  --fabric-deployment <did>     Required deployment DID for a row address
   --fabric-foreign-spaces <json> Operator-admitted foreign space DID-to-host map
   --fabric-cfc-enforcement-mode <mode> enforce-explicit | enforce-strict for the fabric
                                 session's runtime (enforcing rungs only; distinct
@@ -819,7 +836,8 @@ Options:
                                 into the named CFC posture bundle (every staged
                                 enforcement dial on); the two dials above still
                                 apply over the bundle
-  --max-confidentiality <json>  Read ceiling for the fabric session's runtime: a
+  --max-confidentiality <json>  Row read bound (JSON user DID array, default public).
+                                For a name or did:key, the fabric session's read ceiling is a
                                 JSON array of confidentiality clauses every
                                 db.query the run issues is bounded by, met with
                                 any the run manifest declares (never widened)
@@ -876,6 +894,8 @@ Environment:
   CF_HARNESS_LOOM_RETRIEVAL_CONFIG Default host retrieval configuration file
   CF_HARNESS_FABRIC_API_URL     Default value for --fabric-api-url
   CF_HARNESS_FABRIC_IDENTITY    Default value for --fabric-identity
+  CF_HARNESS_FABRIC_DEPLOYMENT  Default value for --fabric-deployment
+  CF_HARNESS_FABRIC_DELEGATION  Default value for --fabric-delegation
   CF_HARNESS_FABRIC_SPACE       Default value for --fabric-space
   CF_HARNESS_FABRIC_CFC_ENFORCEMENT_MODE Default value for --fabric-cfc-enforcement-mode
   CF_HARNESS_FABRIC_CFC_FLOW_LABELS Default value for --fabric-cfc-flow-labels
@@ -1604,6 +1624,8 @@ export const processCfHarnessCliEnv = (): Record<
   CF_CFC_MODE: Deno.env.get("CF_CFC_MODE"),
   CF_HARNESS_FABRIC_API_URL: Deno.env.get("CF_HARNESS_FABRIC_API_URL"),
   CF_HARNESS_FABRIC_IDENTITY: Deno.env.get("CF_HARNESS_FABRIC_IDENTITY"),
+  CF_HARNESS_FABRIC_DEPLOYMENT: Deno.env.get("CF_HARNESS_FABRIC_DEPLOYMENT"),
+  CF_HARNESS_FABRIC_DELEGATION: Deno.env.get("CF_HARNESS_FABRIC_DELEGATION"),
   CF_HARNESS_FABRIC_SPACE: Deno.env.get("CF_HARNESS_FABRIC_SPACE"),
   CF_HARNESS_LOOM_AUTHORING_CONFIG: Deno.env.get(
     "CF_HARNESS_LOOM_AUTHORING_CONFIG",
@@ -1807,7 +1829,9 @@ export const parseCfHarnessCliArgs = async (
       ? args["skill-script-execution-target"]
       : undefined,
   );
-  const allowedToolIds = parseBuiltinToolIds(
+  const env = deps.env ?? processCfHarnessCliEnv();
+  const rowRun = resolveRowRun(args, env, cwd);
+  const allowedToolIds = rowRun ? [] : parseBuiltinToolIds(
     args["allow-tool"],
     deps.browsing === undefined ? new Set() : BROWSING_MAIN_TOOL_IDS,
   );
@@ -1887,7 +1911,6 @@ export const parseCfHarnessCliArgs = async (
   const runManifestPath = typeof args["run-manifest"] === "string"
     ? resolve(cwd, args["run-manifest"])
     : undefined;
-  const env = deps.env ?? processCfHarnessCliEnv();
   const gatewayBaseUrl = typeof args["gateway-base-url"] === "string"
     ? args["gateway-base-url"]
     : nonEmptyEnvValue(env.CF_HARNESS_GATEWAY_BASE_URL) ??
@@ -2137,7 +2160,9 @@ export const parseCfHarnessCliArgs = async (
   const webFetchRecordPath = typeof args["web-fetch-record"] === "string"
     ? resolve(cwd, args["web-fetch-record"])
     : undefined;
-  const fabricSession = resolveHarnessFabricSessionConfig(args, env, cwd);
+  const fabricSession = rowRun
+    ? undefined
+    : resolveHarnessFabricSessionConfig(args, env, cwd);
   const rawSpaceDb = typeof args["space-db"] === "string"
     ? args["space-db"].trim()
     : nonEmptyEnvValue(env.CF_HARNESS_SPACE_DB);
@@ -2375,6 +2400,7 @@ export const parseCfHarnessCliArgs = async (
     // The selection leaves out what it does not set.
     ...selection,
     ...(fabricMount !== undefined ? { fabricMount } : {}),
+    ...(rowRun ? { rowRun } : {}),
     ...(fabricSession !== undefined ? { fabricSession } : {}),
     ...(spaceDbPath !== undefined ? { spaceDbPath } : {}),
     ...(loomAuthoring !== undefined ? { loomAuthoring } : {}),
@@ -3912,8 +3938,11 @@ export const runCfHarnessCli = async (
         }
         : {}),
     };
+    await using row = parsed.rowRun &&
+      await openRowRun(parsed.rowRun, parsed.harnessHome);
     const sessionOptions = {
       ...harnessSessionEngineOptions(parsed),
+      ...(row ? { rowTools: row } : {}),
       patternPreview:
         parsed.allowedToolIds?.includes("pattern_preview") === true,
       ...(browsing !== undefined
@@ -3957,6 +3986,16 @@ export const runCfHarnessCli = async (
         rethrowArtifactFailure,
       );
       assertHarnessRootSource(artifacts.runState, mode);
+      if (
+        !equal(
+          artifacts.runState.cfcPolicySnapshot?.parentTools.row,
+          row?.binding,
+        )
+      ) {
+        throw refuse(
+          "The recorded row session and the requested target, identity, read bound or tools differ",
+        );
+      }
       // A run that browses goes on only as another that does, and is not
       // resumed.
       const browsed = artifacts.runState.browses !== undefined;

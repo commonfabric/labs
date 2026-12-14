@@ -1040,18 +1040,6 @@ async function agentRunCandidates(
   })));
 }
 
-/** Pending IDs and prior targets require no network access. */
-async function rowPending(line: CompletionLine) {
-  const { pendingValues } = await import("../row/completion.ts");
-  return values(await pendingValues(line, line.slot?.kind === "option-value"));
-}
-
-/** Reads only the selected instance's structural interface. */
-async function rowInterface(line: CompletionLine) {
-  const { interfaceValues } = await import("../row/completion.ts");
-  return values(await interfaceValues(line));
-}
-
 /** API URLs worth offering: the environment's, plus the local dev server. */
 function apiUrlCandidates(): ProviderResult {
   const candidates: Candidate[] = [];
@@ -1077,9 +1065,6 @@ const OPTION_VALUE_PROVIDERS: Readonly<Record<string, OptionProvider>> = {
   // `--piece` is a deprecated name for the same option, and Cliffy keys it by
   // the leading one, so this entry serves both spellings.
   cell: pieceCandidates,
-  "journal-dir": () => Promise.resolve(directive({ kind: "dirs" })),
-  retry: rowPending,
-  fields: rowInterface,
   select: onlyOn(
     PROJECTION_SOURCE_COMMANDS,
     projectionFieldCandidates("select"),
@@ -1264,17 +1249,6 @@ const INSPECT_ENTITY_COMMANDS: readonly string[] = [
  * a cell path under `cf cell get` but a filesystem path elsewhere.
  */
 const ARGUMENT_PROVIDERS: Readonly<Record<string, Provider>> = {
-  "row resolve:address": rowPending,
-  "row describe:address": rowPending,
-  "row read:address": rowPending,
-  "row call:address": rowPending,
-  "row save:address": rowPending,
-  "row source:address": rowPending,
-  "row call:arguments": rowInterface,
-  "row read:parameters": rowInterface,
-  "row source:hash": rowInterface,
-  "row save:bundle": () =>
-    Promise.resolve(directive({ kind: "files", glob: "*.json" })),
   "agent show:run": agentRunCandidates,
   "agent cancel:run": agentRunCandidates,
   "agent remove:run": agentRunCandidates,

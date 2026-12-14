@@ -1,9 +1,9 @@
 /** Runs a trusted batch of model tool calls on one delegated row session. */
 
-import { parseAddressStrict } from "@commonfabric/row-client/address";
 import type { LockMode } from "@commonfabric/row-client/protocol";
 
 import { loadAgent } from "./delegation.ts";
+import { rowTarget } from "./launch.ts";
 import { connectRowAdapter } from "./mod.ts";
 
 /** Run configuration is supplied by the host, outside the model's arguments. */
@@ -45,22 +45,15 @@ type Operation =
 /** Prints one result per line. A following read runs until the session ends. */
 export async function runRowHarness(path: string) {
   const run: Run = JSON.parse(await Deno.readTextFile(path));
-  const { space, entity, authority, tokens } = parseAddressStrict(run.address);
+  const { base, directory } = rowTarget(run.address);
   if (
-    !space || !entity || tokens.length || !Array.isArray(run.readBound) ||
+    !Array.isArray(run.readBound) ||
     !Array.isArray(run.chain) || !run.chain.length || !run.proposalDirectory
   ) {
     throw new Error(
       "Expected a delegated row target, review directory and read bound",
     );
   }
-  const host = authority.host;
-  const protocol =
-    ["localhost", "127.0.0.1", "[::1]"].includes(host) && authority.port
-      ? "http"
-      : "https";
-  const base = protocol + "://" + host +
-    (authority.port ? ":" + authority.port : "");
   const agent = await loadAgent(run.seedFile, run.chain);
   // The host conservatively labels the whole output at the stated ceiling.
   const client = await connectRowAdapter(
@@ -68,8 +61,7 @@ export async function runRowHarness(path: string) {
     {
       ...agent,
       directory: {
-        space,
-        entity: run.address.split("/").at(-1)!,
+        ...directory,
         rootViewId: run.rootViewId,
       },
       readBound: run.readBound,
@@ -160,4 +152,9 @@ export async function runRowHarness(path: string) {
   } finally {
     await client.close();
   }
+}
+
+if (import.meta.main) {
+  if (Deno.args.length !== 1) throw new Error("Expected a run file");
+  await runRowHarness(Deno.args[0]);
 }

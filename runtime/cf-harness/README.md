@@ -542,18 +542,49 @@ From [runtime/cf-harness](.):
 
 ## Delegated row runs
 
-A row run needs an explicit target. When calling `connectRowAdapter` against a
-configured single-space deployment, provide the space DID, the permanent
-`cfrow1:` instance ID and its `rootViewId` in `directory`. The adapter holds
-demand for that view while requesting the interface.
+Give the batch CLI a row address in `--fabric-space` to run the model against
+one instance. For example, with the agent's key, a delegation, and the
+deployment DID already in hand, run this from the package directory.
 
-From this package, run `deno task run --backend row run.json`. The trusted host
-supplies the configuration. Give it a canonical `address` ending in a bound
-name, a permanent instance ID, `~root`, or `~space`. Include the deployment DID
-as `server`, the agent's binary `seedFile`, the signed acts-for `chain` in
-issuer order as hex strings, an ordered `readBound` array of DIDs (empty for
-public reads), a private `proposalDirectory`, and an array of `operations`. The
-host must protect the JSON lines on standard output at the run's ceiling.
+```sh
+deno task run -- --model-provider openai-codex --prompt "List the available views" \
+  --fabric-space "$ADDRESS" --fabric-deployment "$DEPLOYMENT_DID" \
+  --fabric-identity "$HOME/.cf-row/agent.key" \
+  --fabric-delegation "$HOME/.cf-row/agent.link"
+```
+
+- `--fabric-space` (`CF_HARNESS_FABRIC_SPACE`) takes
+  `cf://AUTHORITY/SPACE_DID/TARGET`, where the target is a permanent instance
+  ID, a bound name, `~root`, or `~space`. The authority supplies the server.
+  Omit `--fabric-api-url` and unset `CF_HARNESS_FABRIC_API_URL`. The transport
+  uses HTTPS, or HTTP on loopback with an explicit development port.
+- `--fabric-deployment` (`CF_HARNESS_FABRIC_DEPLOYMENT`) pins the DID that signs
+  the server description at `/.well-known/cf-server`. Failure to verify that
+  description ends the run before the model starts.
+- `--fabric-identity` (`CF_HARNESS_FABRIC_IDENTITY`) names the agent's 32-byte
+  ML-DSA-65 seed file from `cf-row keygen`.
+- Repeat `--fabric-delegation` for each binary `acts-for` link written by
+  `cf-row delegation issue --out`, in issuer order. The flags replace the single
+  default file in `CF_HARNESS_FABRIC_DELEGATION`.
+- `--max-confidentiality` sets the read bound when the session opens. Pass a
+  JSON array of user DIDs or user atoms. Omitting it or passing `[]` limits the
+  run to public reads.
+
+The model sees only exports the target describes and the delegation permits.
+Repeat `--allow-tool` to narrow these by name. A reviewed action leaves an
+unsigned proposal under `$CF_HARNESS_HOME/row-proposals` for the trusted review
+surface. An operator must protect the run artifacts and output at the run's
+ceiling.
+
+### Adapter test driver
+
+To exercise the adapter without a model, run
+`deno run -A src/row-adapter/operation-driver.ts run.json`. The test file
+supplies `address`, the deployment DID as `server`, the binary `seedFile`, the
+signed `chain` in issuer order as hex strings, a `readBound` array of DIDs, a
+private `proposalDirectory`, and an array of `operations`. A configured
+single-space deployment also takes the permanent instance ID and its
+`rootViewId` to hold demand during description.
 
 - Use `{"kind":"discover"}` for the available tools. A `read` or `follow` takes
   the tool's `name` and optional `args`. Put `follow` last to stream changes. A
@@ -2622,7 +2653,8 @@ tool is absent and runs behave exactly as before; a partial set is a
 configuration error naming the missing flags. The same holds under an explicit
 allowlist: `--allow-tool run_pattern` without the three session flags is a
 configuration error, and the tool is never offered to the model without a
-session. `--fabric-space` accepts a space name or a `did:key`, and
+session. For this API, `--fabric-space` accepts a space name or a `did:key`. For
+a row address see [Delegated row runs](#delegated-row-runs). The flag
 `--describe-capabilities` reports `runPattern` among its features. The `default`
 and `pattern-author` profiles are offered the tool under the same gate and work
 through the parent's session; the `browser`, `web_fetch`, and `web_search`

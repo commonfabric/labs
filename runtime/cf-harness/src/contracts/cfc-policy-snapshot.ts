@@ -7,6 +7,7 @@ import type {
   HarnessCfcAbsenceBehavior,
   HarnessCfcSubstrateStatus,
 } from "../diagnostics.ts";
+import type { RowModelTools } from "../row-adapter/model-tools.ts";
 import type { SandboxRuntimeDescription } from "../sandbox/types.ts";
 import type { PromptSlotBinding } from "./prompt-slot.ts";
 import type { HarnessRunManifest } from "./run-manifest.ts";
@@ -73,6 +74,9 @@ export interface HarnessCfcPolicySnapshot {
     binding?: PromptSlotBinding;
   };
   parentTools: {
+    /** Row authority and its exported functions, separate from builtin IDs. */
+    row?: RowModelTools["binding"];
+
     allowance: HarnessParentToolAllowance;
     allowedToolIds: readonly BuiltinToolId[];
   };
@@ -102,6 +106,9 @@ export interface CreateHarnessCfcPolicySnapshotOptions {
   runManifestPath?: string;
   promptSlotBinding?: PromptSlotBinding;
   promptSlotBindingSource: HarnessPromptSlotBindingSource;
+  /** Bound row target and authenticated identities for a delegated run. */
+  row?: RowModelTools["binding"];
+
   parentToolAllowance: HarnessParentToolAllowance;
   allowedToolIds: readonly BuiltinToolId[];
   allowSkillScripts?: boolean;
@@ -182,6 +189,7 @@ export const createHarnessCfcPolicySnapshot = (
       : {}),
   },
   parentTools: {
+    ...(options.row ? { row: structuredClone(options.row) } : {}),
     allowance: options.parentToolAllowance,
     allowedToolIds: [...options.allowedToolIds],
   },

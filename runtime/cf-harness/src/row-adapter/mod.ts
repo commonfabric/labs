@@ -344,6 +344,9 @@ export async function connectRowAdapter(
     };
 
     return {
+      /** Permanent coordinates selected before description, even for a bound name. */
+      target: { ...target },
+
       /** Acting principal confirmed by the deployment signature. */
       principal: agent.key.did,
 

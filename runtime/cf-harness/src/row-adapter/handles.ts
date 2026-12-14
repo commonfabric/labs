@@ -92,11 +92,29 @@ function integer(value: unknown) {
   return BigInt.asUintN(64, n);
 }
 
+/** Only the argument encoder can report a correctable error before dispatch. */
+export class RowArgumentError extends TypeError {}
+
 /**
  * Encodes the ABI's event field table or ordered query literals. The reserved
  * row query takes a binary identifier. Event references use the handle tag.
  */
 export function encodeToolArguments(
+  schema: Pick<RowTool, "input" | "kind">,
+  rawArgs: unknown,
+  handles: TurnHandleTable,
+) {
+  try {
+    return encodeArguments(schema, rawArgs, handles);
+  } catch (cause) {
+    if (cause instanceof TypeError || cause instanceof RangeError) {
+      throw new RowArgumentError(cause.message, { cause });
+    }
+    throw cause;
+  }
+}
+
+function encodeArguments(
   schema: Pick<RowTool, "input" | "kind">,
   rawArgs: unknown,
   handles: TurnHandleTable,

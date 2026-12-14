@@ -2933,29 +2933,30 @@ export class CfHarnessEngine {
     }
   }
 
+  /** Records an adapter result after its observation checks have passed. */
+  async recordRowToolOutput(
+    toolId: string,
+    output: unknown,
+  ): Promise<ToolResultRef> {
+    const { resultRef } = await this.#storeToolOutput(
+      toolId,
+      this.nextToolOutputId(toolId),
+      output,
+    );
+    await this.persistRunState();
+    return resultRef;
+  }
+
   async recordBuiltinToolOutput<TToolId extends BuiltinToolId>(
     toolId: TToolId,
     input: BuiltinToolInputMap[TToolId],
     output: BuiltinToolOutputMap[TToolId],
     options: { signal?: AbortSignal } = {},
   ): Promise<BuiltinToolInvocationResult<TToolId>> {
-    const artifactPath = await this.artifactStore?.persistToolOutput(
+    const { resultRef, completionTime } = await this.#storeToolOutput(
       toolId,
       output.outputId as ToolOutputId,
       output,
-    );
-    const resultRef = createToolResultRef(
-      output.outputId as ToolOutputId,
-      toolId,
-      this.#runState.runId,
-      artifactPath,
-    );
-    const completionTime = this.#now();
-    this.#runState = appendToHarnessRunState(
-      this.#runState,
-      "toolOutputs",
-      resultRef,
-      completionTime,
     );
     const failure = options.signal?.aborted
       ? undefined
@@ -2979,6 +2980,33 @@ export class CfHarnessEngine {
       resultRef,
       runState: this.getRunState(),
     };
+  }
+
+  /** Links the artifact and the run's output history under one identifier. */
+  async #storeToolOutput(
+    toolId: string,
+    outputId: ToolOutputId,
+    output: unknown,
+  ) {
+    const artifactPath = await this.artifactStore?.persistToolOutput(
+      toolId,
+      outputId,
+      output,
+    );
+    const resultRef = createToolResultRef(
+      outputId,
+      toolId,
+      this.#runState.runId,
+      artifactPath,
+    );
+    const completionTime = this.#now();
+    this.#runState = appendToHarnessRunState(
+      this.#runState,
+      "toolOutputs",
+      resultRef,
+      completionTime,
+    );
+    return { resultRef, completionTime };
   }
 
   #resolveHostMount(path: string): {
