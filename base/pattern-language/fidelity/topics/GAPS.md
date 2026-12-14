@@ -26,14 +26,12 @@ show synthetic data in Chrome.
 
 ## Evidence
 
-The CLI plan and browser `instance.plan` matched byte for byte. The plan hash is
-`fd81ecd6956fe5362f4f16d97f4ba1dc395c6ccc0f021ffc43e331b39c13c1a3`. The
-54,476-byte executable contains 23 handlers, 13 queries and 13 views. A
-disposable Rust check compared `compile_in_process` with the CLI bytes, decoded
-them with `decode_hashed_executable` and checked `verify_plan` and its hash. All
-62 D18 decisions were `DecidedAtRunTime` (49 writes, 11 lists and two outputs).
-Zero were statically refused or statically approved. The browser adapter
-independently installs the executable with the native verifier.
+The native CLI and browser build produce the same 54,930-byte executable with
+SHA-256 `9f046058cdfc8e2c37f4eeb09362b69dbb2dd6a1b38f956dcc931de2d7841d32`. The
+browser adapter installs the executable with the native verifier. Reply numbers
+advance once per posting, including retracted replies. Selecting a continuation
+stores the number and section in the reader's private session. The board uses a
+counter so posting does not scan all replies.
 
 [exercise.ts](exercise.ts) runs headless Google Chrome 159.0.8154.58 with two
 development principals. It checks seeded drafts, discard and save, title and
@@ -47,9 +45,10 @@ Deno. Chrome checks the compiled caption on a live timestamp.
 server's plan hash and root view. The repository's survey importer selects
 `survey/topics/ui.tsx` internally. This driver targets the fidelity board with
 the row protocol, using native lock IDs and the committed allocations for
-references. It rejects missing numbers, private topics, invalid links, blank
-replies and invalid edges. It checks every receipt and allocation count. The
-December 9 public snapshot has SHA-256
+references. The importer opens the empty board once so each batch updates the
+search indexes within the store's write budget. It rejects missing numbers,
+private topics, invalid links, blank replies and invalid edges. It checks every
+receipt and allocation count. The December 9 public snapshot has SHA-256
 `0a15000fdc9926f8547a98ea1037cdf7b1ffae83e75e0b1df16789db5421de70`.
 
 After restarting on the imported store, two Chrome viewers opened 50 cards each.
@@ -89,6 +88,14 @@ writer stamps. This changes the experimental verb API and assumes a fresh store.
   single fields produced `phase=delivery step=refresh … error=HostError`. Search
   for its title and open it to exercise the bounded reader. Oversized bodies are
   read-only in sections. Reply continuations display as plain text.
+- **Interrupted search indexing.** An existing store with an incomplete search
+  index can fail on reopen. On a disposable copy, importing without first
+  opening the empty board and interrupting the first full rebuild between the
+  two indexes leaves one published site and one partial site. Reopening then
+  closes the first subscription and a second bootstrap returns 404. The server
+  calls `prepare_text_site` in `runtime/core/server/src/exec_core/text.rs`.
+  Clearing the partial index in one transaction can exceed the store's 512-frame
+  WAL budget. Use a fresh build directory for the snapshot exercise.
 - **Batch sizes.** On this snapshot, using 32 references per event with
   duplicate checks failed at offset 416. With the current URL validation, 32
   links per event failed at offset 128. The test uses four for both. A server
@@ -122,28 +129,31 @@ deno check --frozen "$P"/*.ts* "$P"/test/snapshot.ts
 runtime/core/target/debug/commonfabric-compiler --compile "$P/main.tsx" --out-dir "$T/cli"
 deno run -A runtime/row-client/scripts/build-browser.ts "$P/main.tsx" "$T" --compiler=rust
 cmp "$T/cli/root.plan" "$T/instance.plan"
-sed 's/space.db/snapshot.db/' "$T/server.json" > "$T/snapshot.json"
-deno run -A runtime/row-client/demo/serve.ts --dev-principals 2 "$T/server.json"
+deno run -A runtime/row-client/demo/serve.ts "$T/server.json"
 ```
 
 In another terminal at the repository root run
 `deno run -A base/pattern-language/fidelity/topics/exercise.ts http://127.0.0.1:8090`.
 An optional second argument names an existing screenshot directory. Stop the
-shell before starting the native server for the separate snapshot store.
+shell and build a fresh directory for the snapshot. The importer provisions the
+signed directory and stops the native server after seeding it.
 
 ```sh
-runtime/core/target/release/commonfabric-row-server --dev-principals 2 "$T/snapshot.json"
+T=$(mktemp -d)
+snapshot="$HOME/cf-snapshots/topics-board-snapshot.json"
+deno run -A runtime/row-client/scripts/build-browser.ts "$P/main.tsx" "$T" --compiler=rust
+ROW_FIXTURE_RELEASE=1 deno run -A "$P/test/snapshot.ts" "$T" "$snapshot"
+ROW_FIXTURE_RELEASE=1 deno run -A runtime/row-client/demo/serve.ts "$T/server.json"
 ```
 
-Use the same `T` and `P` in a second terminal. Send the import directly to the
-development server, then stop that server and restart the shell with
-`"$T/snapshot.json"` in place of `"$T/server.json"` before the Chrome command.
+In the second terminal, run the snapshot checks or the self-contained Chrome
+regression for expanding a reply across two continuation sections.
 
 ```sh
+P=base/pattern-language/fidelity/topics
 snapshot="$HOME/cf-snapshots/topics-board-snapshot.json"
-deno run -A "$P/test/snapshot.ts" http://127.0.0.1:8090 "$T" "$snapshot"
-# Switch to the shell on snapshot.json here.
 deno run -A "$P/exercise.ts" http://127.0.0.1:8090 --snapshot "$snapshot"
+deno test -A --frozen "$P/test/continuation.browser.test.ts"
 ```
 
 Keep the snapshot and database outside the repository. Stop the shell and remove

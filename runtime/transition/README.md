@@ -18,7 +18,7 @@ tree to reuse builds.
 
 ```sh
 umask 077
-deno run -A --frozen runtime/transition/cli.ts \
+deno run -A --frozen --config deno.jsonc runtime/transition/cli.ts \
   --source "$copies" --config "$inventory" --target "$new_directory" \
   --identity "$transition_seed" --carry topics,comments,lunch-poll,fabrichat \
   --json > "$report"
@@ -33,21 +33,20 @@ deno run -A --frozen runtime/transition/cli.ts \
    report omissions. Keep the old deployment stopped if the new one opens.
    Otherwise discard the new deployment and resume the old one.
 
-The tool starts an empty `commonfabric-row-server` on loopback. Only the
-transition and generated verification keys are on the initial sign-in list. The
-server receives signed genesis requests, pattern saves, instantiations,
-application calls and membership changes over CRAB. Each grant and revoke has
-its own server nonce and signed terminal evidence. The tool revokes each
-temporary member after checking and leaves each carried space. A wildcard role
-still applies to anyone eligible to sign in.
+Keep the loopback host isolated from other clients during the run. The tool
+starts an empty `commonfabric-row-server` and authorizes only the transition
+principal to create spaces. The server receives signed genesis requests,
+conditional pattern saves, instantiations, application calls and membership
+changes over CRAB. Each grant and revoke has its own server nonce and signed
+terminal evidence. The tool revokes each temporary member after checking and
+leaves each carried space. A wildcard role still applies to any signed user.
 
-The server stops before the final integrity check. The tool then writes
-`open.json` for a separate, owner-controlled start. It lists the transition key
-and the carried directory readers, excluding temporary keys. Keep the server
-seed, directory data and client plans together. The operator supplies routing
-for the inventory's authority and determines sign-in policy for additional users
-of wildcard spaces. The tool never opens the deployment for users. Keep the
-transition key while the directory exists.
+The server stops before the final integrity check. The tool then publishes
+`open.json` for a separate, owner-controlled start. The directory stores each
+space's membership. Keep the server seed, directory data and client plans
+together. The operator supplies routing for the inventory's authority and sets
+creation quotas for users who will create Homes. The tool never opens the
+deployment for users. Keep the transition key while the directory exists.
 
 ## Inventory
 

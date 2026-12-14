@@ -329,9 +329,14 @@ describe("HistoryScrubberController", () => {
         expect(await visible()).toEqual(merged);
         expect(await main()).toEqual(merged);
         expect(await reader.branches()).toEqual([]);
-        await back();
+        // Branch administration also advances history. Choose the last
+        // application position before the merge for a distinct ballot.
+        await slider.fill(String(ticks.length - 1));
+        await panel.getByText(`Preview #${ticks.at(-1)!.position}`, {
+          exact: false,
+        }).waitFor();
         const base = await visible();
-        expect(base).not.toEqual(merged);
+        expect(base).toEqual(original);
         const [branch] = await reader.branches();
         const recover = button("Recover to This Point");
         page.once("dialog", (dialog) => dialog.dismiss());

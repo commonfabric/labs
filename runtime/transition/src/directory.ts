@@ -37,6 +37,8 @@ export interface Pattern {
 export interface Created {
   space: string;
   did: string;
+  /** Digest of the signed genesis statement persisted by the directory. */
+  genesisHash: string;
   instance: string;
 }
 
@@ -155,12 +157,13 @@ export async function directory(session: CliRowSession, key: SigningKey) {
         firstOwner: parseDid(key.did)!.toHex(),
         createdAtMs: BigInt(Date.now()),
       };
+      const statement = genesisSigningBytes(genesis);
       const reply = await exchange({
         kind: "create",
         requestId: ++requestId,
         genesis: {
           ...genesis,
-          signature: signer.sign(genesisSigningBytes(genesis)).toHex(),
+          signature: signer.sign(statement).toHex(),
         },
       });
       if (
@@ -171,6 +174,7 @@ export async function directory(session: CliRowSession, key: SigningKey) {
         space: genesis.space,
         instance: reply.result.spaceInstance,
         did: signer.did,
+        genesisHash: sha256(statement).toHex(),
       };
     },
     async install(created: Created, pattern: Pattern) {
@@ -185,6 +189,7 @@ export async function directory(session: CliRowSession, key: SigningKey) {
           lock: Deno.readFileSync(pattern.lock),
         },
         lockMode: "check",
+        condition: { kind: "first" },
         expectedPlanHash: planHash,
       });
       if (

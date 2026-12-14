@@ -66,7 +66,8 @@ function runtime() {
         ({ socket, token } = await authenticate(device));
       },
       async subscribeFresh() {
-        const response = await fetch("/api/bootstrap", {
+        const id = parseDid(spaceOf(address))!.toHex();
+        const response = await fetch("/spaces/" + id + "/api/bootstrap", {
           headers: { Authorization: "Bearer " + token.toHex() },
         });
         if (!response.ok) {
@@ -74,7 +75,7 @@ function runtime() {
         }
         const { spaceId: space, instances } = await response.json();
         if (
-          space !== parseDid(spaceOf(address))!.toHex() ||
+          space !== id ||
           instances.length !== 1
         ) throw new Error("Unexpected root");
         const { instanceId: instance, rootViewId: view } = instances[0];

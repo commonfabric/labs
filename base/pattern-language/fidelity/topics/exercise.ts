@@ -37,6 +37,8 @@ async function open(viewer: number) {
   const page = await browser.newPage({ viewport: { width: 960, height: 980 } });
   pages.push(page);
   page.setDefaultTimeout(15000);
+  // Opening the checkpoint also loads the imported board on a cold server.
+  if (mode === "--snapshot") page.setDefaultNavigationTimeout(120000);
   page.on("pageerror", (err) => errors.push(err.message));
   page.on("console", (m) => {
     if (m.type() === "error" || m.text() === "Action refused") {

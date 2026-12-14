@@ -63,16 +63,11 @@ export async function open(
     new URL(socket.url),
     identity,
     challenge,
-    core ?? browserSupport,
+    core ?? undefined,
   );
   assert(proof.message.signingKey !== device.principal);
   assert(proof.message.chain.length === 1);
-  // A row client receives projected fields. An engine receives dictionaries.
-  socket.send(
-    encodeControl(
-      core ? proof.message : { ...proof.message, clientKind: "row" },
-    ),
-  );
+  socket.send(encodeControl(proof.message));
   const reply = decodeControl(await receive(socket));
   if (reply.kind === "welcome") proof.accept(reply);
   return reply;

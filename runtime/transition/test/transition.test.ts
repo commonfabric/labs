@@ -1,7 +1,7 @@
 /** Exercises signed creation, membership, and delivery after a directory restart. */
 
 import { expect } from "@std/expect";
-import { join } from "@std/path";
+import { dirname, fromFileUrl, join, toFileUrl } from "@std/path";
 // deno-lint-ignore no-import-prefix no-external-import -- Same SQLite pin as state-inspector.
 import { Database } from "jsr:@db/sqlite@0.13.0";
 
@@ -13,8 +13,12 @@ import {
   isCanonicalEd25519DID,
   issueDelegation,
 } from "@commonfabric/identity";
-
-import type { ResultValue } from "@commonfabric/row-client/protocol";
+import { applyCommit, close, open, read } from "@commonfabric/memory/v2/engine";
+import {
+  decodeControl,
+  FrameWriter,
+  type ResultValue,
+} from "@commonfabric/row-client/protocol";
 import {
   afterAll,
   beforeAll,
@@ -28,9 +32,19 @@ import vectors from "../../core/identity/tests/vectors/hybrid-identity.json" wit
 
 import {
   decodeDelegation,
+  parseDid,
   SigningKey,
   verifyControl,
 } from "../../row-client/src/identity/mod.ts";
+import { createSpace } from "../../row-client/integration/directory.ts";
+import { RowDriver } from "../../row-client/src/driver/mod.ts";
+import { sessionSocket } from "../../row-client/src/host/transport.ts";
+import {
+  spaceDatabase,
+  spacePath,
+} from "../../row-client/scripts/space-path.ts";
+import { inspectCompiledRowSpace } from "../../state-inspector/row/reader.ts";
+import { buildDecoder } from "../../state-inspector/row/native.ts";
 import { directory } from "../src/directory.ts";
 import { encodeArguments } from "../src/maps.ts";
 import { buildServer, serveDirectory, serveNative } from "../src/native.ts";
@@ -45,6 +59,7 @@ import {
 } from "../src/target.ts";
 import {
   type Declaration,
+  type Installation,
   type Options,
   type Report,
   runTransition,
@@ -346,22 +361,20 @@ function visible(rows: Map<string, ReadonlyMap<number, ResultValue>>) {
   );
 }
 
-/** Starts the offline result with a separate test client's authentication list. */
+/** Starts the completed deployment with its persisted membership. */
 async function reopen(
   options: Options,
   report: Report,
   run: (url: string) => Promise<void>,
 ) {
   expect(report.server).toBeTruthy();
-  const config = join(options.target, "server.json");
-  const data = JSON.parse(Deno.readTextFileSync(config));
-  expect(data.principals).not.toContain(owner.did);
-  expect(data.principals).not.toContain(member.did);
   const ready = join(options.target, "open.json");
-  const allowed = JSON.parse(Deno.readTextFileSync(ready)).principals;
-  expect(allowed).toContain(owner.did);
-  expect(allowed).toContain(member.did);
-  expect(report.viewers.every((v) => !allowed.includes(v.viewer))).toBe(true);
+  expect(JSON.parse(Deno.readTextFileSync(ready))).toEqual({
+    listen: "127.0.0.1:0",
+    server: report.server,
+    static_dir: join(options.target, "public"),
+    data_dir: options.target,
+  });
   await serveNative(
     options.compiled!.binary,
     ready,
@@ -370,16 +383,88 @@ async function reopen(
   );
 }
 
+/** Exercises both names of a bound person with only their earlier signing key. */
+async function refuseEarlierKey(url: string, server: string) {
+  const person = await Identity.fromRaw(
+    Uint8Array.fromHex(vectors.seeds[1].ed25519Seed),
+  );
+  for (const signingKey of [person.did(), member.did]) {
+    const socket = await sessionSocket(url, server);
+    socket.binaryType = "arraybuffer";
+    const closed = Promise.withResolvers<void>();
+    socket.onclose = () => closed.resolve();
+    const receive = () =>
+      new Promise<ArrayBuffer>((resolve) => {
+        socket.onmessage = (e) => resolve(e.data);
+      });
+    try {
+      const hello = decodeControl(new Uint8Array(await receive()));
+      if (hello.kind !== "challenge") throw new Error("Missing challenge");
+      const utf8 = new TextEncoder();
+      const proof = await person.sign(
+        Uint8Array.of(
+          ...utf8.encode("cf-row/open\0"),
+          ...hello.nonce,
+          ...utf8.encode(server + new URL(url).host),
+        ),
+      );
+      if (proof.error) throw proof.error;
+      const response = receive();
+      // The normal session encoder rejects Ed25519 proofs locally.
+      const request = new FrameWriter();
+      request.messageKind(14);
+      const features = new FrameWriter("payload");
+      features.list(["base"], (name) => features.text(name));
+      const base = features.finish();
+      const chain = new FrameWriter("payload");
+      chain.u32(0);
+      socket.send(request.finishMessage([
+        [1, Uint8Array.of(0)],
+        [2, base],
+        [3, base],
+        [4, crypto.getRandomValues(new Uint8Array(16))],
+        [5, utf8.encode(signingKey)],
+        [6, Uint8Array.from(proof.ok)],
+        [7, chain.finish()],
+      ]));
+      const result = await Promise.race([response, closed.promise]);
+      if (result) {
+        expect(decodeControl(new Uint8Array(result)).kind).toBe("refused");
+      }
+    } finally {
+      socket.close();
+      await closed.promise;
+    }
+  }
+}
+
+/** Checkpoints only the disposable output, after the child has exited. */
+function inspect(target: string, space: string, decoder: string) {
+  const path = spaceDatabase(target, space);
+  for (const { name } of Deno.readDirSync(dirname(path))) {
+    if (!name.endsWith("-wal")) continue;
+    const db = new Database(join(dirname(path), name.slice(0, -4)));
+    try {
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } finally {
+      db.close();
+    }
+  }
+  return inspectCompiledRowSpace(path, undefined, decoder);
+}
+
 describe("runTransition()", () => {
+  let decoder: string;
   let dir: string;
   let build: Awaited<ReturnType<typeof buildServer>>;
   beforeAll(async () => {
     dir = Deno.makeTempDirSync();
     build = await buildServer(dir, true);
+    decoder = buildDecoder(dir);
   });
   afterAll(() => Deno.removeSync(dir, { recursive: true }));
 
-  it("carries bound members, omits Homes and ownerless spaces and exits after checking", async () => {
+  it("T-LIFE-23 reopens with only the reviewed members and lets the controller act as the profile", async () => {
     await setup(build, async (options, profile, absent) => {
       const report = await runTransition({
         ...options,
@@ -395,6 +480,41 @@ describe("runTransition()", () => {
         },
       });
       const board = report.spaces[0];
+      const by = parseDid(report.issuer)!.toHex();
+      for (const result of [...report.spaces, report.directory!]) {
+        if (!result.created) continue;
+        const space = result.created.space;
+        const check = inspect(options.target, space, decoder);
+        const { Active } = JSON.parse(
+          Deno.readTextFileSync(spacePath(options.target, "records", space)),
+        );
+        expect(Uint8Array.from(Active.genesis).toHex()).toBe(
+          result.created.genesisHash,
+        );
+        expect(Uint8Array.from(Active.owner).toHex()).toBe(by);
+        expect(check.memberChanges[0]).toMatchObject({
+          cause: "Genesis",
+          by,
+          subject: by,
+        });
+        const grants = check.memberChanges.filter((change) =>
+          change.cause === "Grant"
+        );
+        expect(grants).toHaveLength(result.grants.length);
+        const remaining = result === report.directory ? [by] : [];
+        for (const grant of result.grants) {
+          const subject = parseDid(grant.did)!.toHex();
+          expect(grants).toContainEqual(expect.objectContaining({
+            by,
+            subject,
+            role: { READ: 1, WRITE: 2, OWNER: 3 }[grant.role],
+          }));
+          if (!result.revoked.includes(grant.did)) remaining.push(subject);
+        }
+        expect(check.members.map((m) => m.subject).sort()).toEqual(
+          remaining.sort(),
+        );
+      }
       expect(board.left).toBe(true);
       expect(board.omitted).toEqual([{ legacy: absent, reason: "unbound" }]);
       expect(board.revoked).toHaveLength(3);
@@ -425,6 +545,386 @@ describe("runTransition()", () => {
           g.did === statement.issuer && g.role === "WRITE"
         ),
       ).toBe(true);
+      const controls = Array.from(Deno.readDirSync(options.controls!)).filter(
+        (e) => e.isFile,
+      );
+      expect(controls).toHaveLength(1);
+      expect(
+        Deno.readFileSync(join(options.controls!, controls[0].name)).toHex(),
+      ).toBe(control.control);
+      Deno.writeTextFileSync(
+        join(options.target, "creation.json"),
+        JSON.stringify({ creators: { [owner.did]: 1 } }),
+      );
+      expect(report.viewers.flatMap((v) => v.differences)).toEqual([]);
+      expect(
+        report.viewers.slice(0, 4).map((v) => [v.matches, v.unchecked.length]),
+      ).toEqual([[19, 2], [19, 2], [19, 2], [6, 2]]);
+      expect(report.viewers.every((v) => v.viewer !== v.represents)).toBe(true);
+      await reopen(options, report, async (url) => {
+        const server = { url, server: report.server };
+        const home = await createSpace(
+          url,
+          report.server,
+          owner,
+          undefined,
+          undefined,
+          owner,
+        );
+        expect(home.space).toBe(parseDid(owner.did)!.toHex());
+        await refuseEarlierKey(url, report.server);
+        const driver = await RowDriver.connectDirectory(
+          url,
+          owner,
+          report.server,
+          board.created!.space,
+        );
+        const target = destination(board.installations["lunch-poll"], {
+          verb: "addOption",
+          view: "options",
+        });
+        try {
+          const profileSession = await driver.openFurtherSession(owner, {
+            chain: [statement],
+          });
+          expect(profileSession.principal).toBe(statement.issuer);
+          const read = await profileSession.read(target.view!, {
+            instance: target.instance,
+          });
+          expect(read.edits.filter((e) => e.kind === "place").map((e) => e.id))
+            .toEqual([report.items.find((i) => i.id === "meal")!.targetId]);
+          const added = await profileSession.call(
+            target.verbId!,
+            encodeArguments(
+              [{ record: ["Salad"] }],
+              target.plan,
+              target.verb!.argumentRowType,
+            ),
+            { instance: target.instance, planHash: target.planHash },
+          );
+          expect(added.kind).toBe("committed");
+        } finally {
+          await driver.close();
+        }
+        const index = report.directory!;
+        const privateSpace = report.spaces.find((s) =>
+          s.file === "private.sqlite"
+        )!;
+        const listing = destination(index.installations.directory, {
+          verb: "record",
+          view: "spaces",
+        });
+        const notes = destination(board.installations.notes, {
+          verb: "deliver",
+          view: "notes",
+        });
+        for (const person of [owner, member, options.key]) {
+          const client = await connect(server, person);
+          try {
+            if (person === member) {
+              expect(
+                (await readView(client, board.created!.space, target)).size,
+              ).toBe(2);
+            }
+            const addresses = visible(
+              await readView(client, index.created!.space, listing),
+            ).flat().sort();
+            expect(addresses).toEqual(
+              person === owner
+                ? [board.address, privateSpace.address].sort()
+                : person === member
+                ? [board.address]
+                : [],
+            );
+            if (person === options.key) {
+              await expect(readView(client, board.created!.space, notes))
+                .rejects.toThrow("refused");
+            } else {
+              const messages = visible(
+                await readView(client, board.created!.space, notes),
+              );
+              expect(messages.flat().sort()).toEqual(
+                person === owner ? ["A draft", "Only Pat", "Pat", "Pat"] : [],
+              );
+            }
+          } finally {
+            await client.close();
+          }
+        }
+      });
+    });
+  });
+
+  it("T-LIFE-12 and T-LIFE-5 drain a live memory v2 space, resume on no and open only on yes", async () => {
+    await setup(build, async (options) => {
+      const root = dirname(options.target);
+      const file = join(root, "original.sqlite");
+      const source = join(root, "checkpoint");
+      Deno.mkdirSync(source);
+      for (const name of ["first.sqlite", "second.sqlite"]) {
+        Deno.copyFileSync(join(options.source, name), join(source, name));
+      }
+      const documents: [string, string, FabricValue][] = [
+        ["of:thread", "topics", topic],
+        ["of:reply", "comments", {
+          topic: "of:thread",
+          body: "Hi",
+          author: { name: "Pat" },
+        }],
+        ["of:vote", "lunch-poll", { title: "Soup" }],
+        ["of:chat", "fabrichat", { name: "Pat", text: "Hello" }],
+      ];
+      const url = toFileUrl(file);
+      let engine = await open({ url });
+      const commit = (id: string, value: Record<string, FabricValue>) =>
+        applyCommit(engine, {
+          sessionId: "session:" + id,
+          commit: {
+            localSeq: 1,
+            reads: { confirmed: [], pending: [] },
+            operations: [{ op: "set", id, value }],
+          },
+        });
+      commit("of:" + legacy, {
+        value: {
+          [binding.legacy]: "OWNER",
+          [vectors.seeds[1].ed25519Did]: "READ",
+        },
+      });
+      const admitted = Promise.withResolvers<void>();
+      const drain = Promise.withResolvers<void>();
+      let count = 0;
+      let accepting = true;
+      await using old = Deno.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        onListen() {},
+      }, async (req) => {
+        if (!accepting) return new Response("stopped", { status: 503 });
+        const [id, kind, value] =
+          documents[Number(new URL(req.url).pathname.slice(1))];
+        if (req.method === "GET") {
+          return Response.json(read(engine, { id })?.value);
+        }
+        if (++count === documents.length) admitted.resolve();
+        await drain.promise;
+        commit(id, {
+          patternIdentity: { identity: "pattern-" + kind },
+          schema: {
+            type: "object",
+            title: kind,
+            properties: { title: { type: "string" } },
+          },
+          value,
+        });
+        return new Response("committed");
+      });
+      const origin = "http://127.0.0.1:" + old.addr.port;
+      const send = async (i: number) =>
+        (await fetch(origin + "/" + i, { method: "POST" })).text();
+      const pending = documents.map((_, i) => send(i));
+      await admitted.promise;
+      accepting = false;
+      drain.resolve();
+      expect(await Promise.all(pending)).toEqual(
+        documents.map(() => "committed"),
+      );
+      close(engine);
+      for (const decision of ["no", "yes"]) {
+        const digest = sha256(Deno.readFileSync(file));
+        Deno.copyFileSync(file, join(source, "board.sqlite"));
+        const spaces = Object.fromEntries(
+          ["board.sqlite", "first.sqlite", "second.sqlite"].map(
+            (file) => [file, options.spaces[file]],
+          ),
+        );
+        const run = {
+          ...options,
+          spaces,
+          source,
+          target: join(root, decision),
+        };
+        const report = await runTransition({
+          ...run,
+          confirm: async () => {
+            expect(await send(0)).toBe("stopped");
+            expect(() => Deno.statSync(join(run.target, "open.json"))).toThrow(
+              Deno.errors.NotFound,
+            );
+            return true;
+          },
+        });
+        expect(sha256(Deno.readFileSync(file))).toEqual(digest);
+        expect(
+          report.items.filter((i) => i.status === "carried").map((i) => i.id)
+            .sort(),
+        ).toEqual(documents.map(([id]) => id).sort());
+        expect(report.viewers.map((v) => v.role).sort()).toEqual([
+          "OWNER",
+          "READ",
+          "outsider",
+        ]);
+        for (const viewer of report.viewers) {
+          expect(viewer.differences).toEqual([]);
+          expect(viewer.unchecked).toEqual([]);
+          expect(Object.values(report.principalMap)).not.toContain(
+            viewer.viewer,
+          );
+        }
+        if (decision === "no") {
+          engine = await open({ url });
+          accepting = true;
+          try {
+            for (const [i, [, , value]] of documents.entries()) {
+              expect(await (await fetch(origin + "/" + i)).json()).toEqual(
+                value,
+              );
+            }
+          } finally {
+            accepting = false;
+            close(engine);
+          }
+          continue;
+        }
+        const board = report.spaces[0];
+        const space = board.created!.space;
+        const stored: Record<string, unknown>[] = inspect(
+          run.target,
+          space,
+          decoder,
+        ).relations.flatMap((r) => r.rows);
+        for (const item of report.items.filter((i) => i.status === "carried")) {
+          expect(item.targetId).not.toBe(item.id);
+          expect(stored.some((r) => r.id === item.targetId)).toBe(true);
+        }
+        await reopen(run, report, async (url) => {
+          const client = await connect({ url, server: report.server }, member);
+          try {
+            const target = destination(board.installations.topics, {
+              verb: "file",
+              view: "topics",
+            });
+            expect((await readView(client, space, target)).size).toBe(1);
+          } finally {
+            await client.close();
+          }
+        });
+      }
+    });
+  });
+
+  it("T-LIFE-7 matches stored handler fields and labels and continues numbering for another writer", async () => {
+    await setup(build, async (options) => {
+      const report = await runTransition(options);
+      const board = report.spaces[0];
+      const space = board.created!.space;
+      const rows = (target: string, id: string): Record<string, unknown>[] =>
+        inspect(target, id, decoder).relations.flatMap((r) => r.rows);
+      const carried = rows(options.target, space);
+      const first = carried.find((r) =>
+        r.id === report.items.find((i) => i.id === "nolabel")!.targetId
+      )!;
+      const file = async (
+        client: Awaited<ReturnType<typeof connect>>,
+        id: string,
+        installation: Installation,
+      ) => {
+        const target = destination(installation, {
+          verb: "file",
+          view: "topics",
+        });
+        const args = encodeArguments(
+          [[{ record: ["Pat", topic.body, [], title] }]],
+          target.plan,
+          target.verb!.argumentRowType,
+        );
+        const receipt = await submit(
+          client,
+          eventFor(
+            {
+              file: "client",
+              scope: "space",
+              id: "filing",
+              kind: "topics",
+              history: 0,
+            },
+            id,
+            target,
+            args,
+            Date.now(),
+          ),
+        );
+        if (receipt.kind !== "committed") throw new Error("Filing failed");
+        return receipt.minted[0].id;
+      };
+      const baseline = join(dirname(options.target), "baseline");
+      const control = await serveDirectory(
+        baseline,
+        build.binary,
+        options.key.did,
+        1,
+        async (server) => {
+          const client = await connect(server, options.key);
+          try {
+            const admin = await directory(client, options.key);
+            try {
+              const created = await admin.create();
+              const installation = await admin.install(
+                created,
+                build.patterns.topics,
+              );
+              const id = await file(client, created.space, installation);
+              return { id, space: created.space };
+            } finally {
+              await admin.close();
+            }
+          } finally {
+            await client.close();
+          }
+        },
+      );
+      const ordinary = rows(baseline, control.space).find((r) =>
+        r.id === control.id
+      )!;
+      for (
+        const field of [
+          "fields",
+          "labels",
+          "fieldLabels",
+          "referenceLabels",
+          "issuer",
+          "expiry",
+          "partition",
+        ]
+      ) {
+        expect(first[field]).toEqual(ordinary[field]);
+      }
+      const values = (row: Record<string, unknown>) =>
+        Object.values(row.fields as Record<string, unknown>);
+      const issuer = (did: string) => ({
+        Opaque: [...new TextEncoder().encode(did)],
+      });
+      expect(values(first)).toContainEqual(issuer(options.key.did));
+      let next: string | undefined;
+      await reopen(options, report, async (url) => {
+        const client = await connect({ url, server: report.server }, owner);
+        try {
+          next = await file(client, space, board.installations.topics);
+        } finally {
+          await client.close();
+        }
+      });
+      const written = rows(options.target, space).find((r) => r.id === next)!;
+      expect(values(written)).toContainEqual(issuer(owner.did));
+      expect(values(written)).toContain(report.counts.topics.carried + 1);
+      expect(written.labels).toEqual(first.labels);
+      expect(written.fieldLabels).toEqual(first.fieldLabels);
+    });
+  });
+
+  it("T-LIFE-6 preserves text and reports incompatible types and unmapped labels separately", async () => {
+    await setup(build, async (options) => {
+      const report = await runTransition(options);
       expect(report.counts.topics).toMatchObject({
         carried: 3,
         explicit: 2,
@@ -460,53 +960,28 @@ describe("runTransition()", () => {
         spaceGoverned: 1,
         reasons: { unbound: 1, "unmapped-label": 1 },
       });
-      expect(report.viewers.flatMap((v) => v.differences)).toEqual([]);
-      expect(
-        report.viewers.slice(0, 4).map((v) => [v.matches, v.unchecked.length]),
-      ).toEqual([[19, 2], [19, 2], [19, 2], [6, 2]]);
-      expect(report.viewers.every((v) => v.viewer !== v.represents)).toBe(true);
-      await reopen(options, report, async (url) => {
-        const server = { url, server: report.server };
-        const index = report.directory!;
-        const privateSpace = report.spaces.find((s) =>
-          s.file === "private.sqlite"
-        )!;
-        const listing = destination(index.installations.directory, {
-          verb: "record",
-          view: "spaces",
-        });
-        const notes = destination(board.installations.notes, {
-          verb: "deliver",
-          view: "notes",
-        });
-        for (const person of [owner, member, options.key]) {
-          const client = await connect(server, person);
-          try {
-            const addresses = visible(
-              await readView(client, index.created!.space, listing),
-            ).flat().sort();
-            expect(addresses).toEqual(
-              person === owner
-                ? [board.address, privateSpace.address].sort()
-                : person === member
-                ? [board.address]
-                : [],
-            );
-            if (person === options.key) {
-              await expect(readView(client, board.created!.space, notes))
-                .rejects.toThrow("refused");
-            } else {
-              const messages = visible(
-                await readView(client, board.created!.space, notes),
-              );
-              expect(messages.flat().sort()).toEqual(
-                person === owner ? ["A draft", "Only Pat", "Pat", "Pat"] : [],
-              );
-            }
-          } finally {
-            await client.close();
-          }
-        }
+      const item = (id: string) =>
+        report.items.find((i) => i.id === id && i.reason !== "history")!;
+      expect(item("lookalike").reason).toBe("incompatible");
+      expect(item("integer").reason).toBe("incompatible");
+      expect(item("secret").reason).toBe("unmapped-label");
+      expect(item("nolabel").status).toBe("carried");
+      const rows: Record<string, unknown>[] = inspect(
+        options.target,
+        report.spaces[0].created!.space,
+        decoder,
+      ).relations.flatMap((r) => r.rows);
+      const values = (id: string) =>
+        Object.values(
+          rows.find((r) => r.id === item(id).targetId)!.fields as Record<
+            string,
+            unknown
+          >,
+        );
+      expect(values("z-board")).toContain(title);
+      expect(values("text")).toContain("9223372036854775807");
+      expect(values("a-post")).toContainEqual({
+        ref: item("z-board").targetId,
       });
     });
   });
@@ -594,6 +1069,56 @@ describe("runTransition()", () => {
     });
   });
 
+  it("T-LIFE-23 leaves only genesis memberships when the CLI has closed input", async () => {
+    await setup(build, async (options) => {
+      const { source, target, spaces, authority, controls } = options;
+      const config = join(dirname(target), "inventory.json");
+      const key = join(dirname(target), "transition.seed");
+      Deno.writeTextFileSync(
+        config,
+        JSON.stringify({ spaces, authority, controls }),
+      );
+      Deno.writeFileSync(key, crypto.getRandomValues(new Uint8Array(32)), {
+        mode: 0o600,
+      });
+      const result = await new Deno.Command(Deno.execPath(), {
+        args: [
+          "run",
+          "-A",
+          "--frozen",
+          "--config",
+          fromFileUrl(new URL("../../../deno.jsonc", import.meta.url)),
+          new URL("../cli.ts", import.meta.url).href,
+          "--source",
+          source,
+          "--target",
+          target,
+          "--config",
+          config,
+          "--identity",
+          key,
+          "--carry",
+          "topics",
+        ],
+        stdin: "null",
+      }).output();
+      const log = new TextDecoder().decode(result.stderr);
+      expect(result.code, log).toBe(1);
+      expect(log).toContain("Membership review canceled");
+      const reviewed = JSON.parse(
+        log.slice(log.indexOf("[\n  {"), log.indexOf("Grant these roles")),
+      );
+      expect(reviewed).toHaveLength(3);
+      for (const { space } of reviewed) {
+        const stored = inspect(target, parseDid(space)!.toHex(), decoder);
+        expect(stored.memberChanges.map((c) => c.cause)).toEqual(["Genesis"]);
+      }
+      expect(() => Deno.statSync(join(target, "open.json"))).toThrow(
+        Deno.errors.NotFound,
+      );
+    });
+  });
+
   it("does not treat a pipe or closed input as terminal confirmation", async () => {
     const cli = new URL("../cli.ts", import.meta.url).href;
     const config = new URL("../../../deno.jsonc", import.meta.url);
@@ -603,7 +1128,7 @@ describe("runTransition()", () => {
           "eval",
           "--frozen",
           "--config",
-          config.pathname,
+          fromFileUrl(config),
           'import {confirmMembers} from "' + cli +
           '"; console.log(confirmMembers([]));',
         ],
@@ -628,7 +1153,6 @@ describe("runTransition()", () => {
       join(dir, "window"),
       build.binary,
       key.did,
-      [],
       1,
       async (server) => {
         const session = await connect(server, key);

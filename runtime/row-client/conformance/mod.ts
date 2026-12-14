@@ -59,6 +59,7 @@ async function start(server: string, seed: string, config: string) {
 /** Owns the server, principals, database and the private home used for ADDR-15. */
 export async function withDeployment<T>(
   run: (deployment: Deployment) => Promise<T>,
+  key = new SigningKey(),
 ): Promise<T> {
   const dir = await Deno.makeTempDir({ prefix: "row-conformance-" });
   try {
@@ -68,7 +69,7 @@ export async function withDeployment<T>(
         new URL("../../core/server/tests/driver.rs", import.meta.url),
       ),
     );
-    const key = new SigningKey(), other = new SigningKey();
+    const other = new SigningKey();
     const seed = crypto.getRandomValues(new Uint8Array(32));
     const identity = new SigningKey(seed).did;
     const file = join(dir, "deployment.seed");

@@ -581,7 +581,7 @@ export const Topics = pattern((state: PatternState<Board>, { viewer }) => {
                         </div>
                       )
                       : <cf-markdown content={item.text} />}
-                    {item.continuation.length > 0 && (reading === item
+                    {item.continuation.length > 0 && (reading === item.serial
                       ? (
                         <div>
                           <div style="white-space:pre-wrap;overflow-wrap:anywhere">
@@ -592,7 +592,10 @@ export const Topics = pattern((state: PatternState<Board>, { viewer }) => {
                               type="button"
                               style="cursor:pointer"
                               onClick={() =>
-                                showReply({ reply: item, part: part - 1 })}
+                                showReply({
+                                  reply: item.serial,
+                                  part: part - 1,
+                                })}
                             >
                               Previous part
                             </button>
@@ -602,7 +605,10 @@ export const Topics = pattern((state: PatternState<Board>, { viewer }) => {
                               type="button"
                               style="cursor:pointer"
                               onClick={() =>
-                                showReply({ reply: item, part: part + 1 })}
+                                showReply({
+                                  reply: item.serial,
+                                  part: part + 1,
+                                })}
                             >
                               Next part
                             </button>
@@ -613,7 +619,8 @@ export const Topics = pattern((state: PatternState<Board>, { viewer }) => {
                         <button
                           type="button"
                           style="cursor:pointer"
-                          onClick={() => showReply({ reply: item, part: 0 })}
+                          onClick={() =>
+                            showReply({ reply: item.serial, part: 0 })}
                         >
                           Continue reading
                         </button>
