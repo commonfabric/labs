@@ -430,6 +430,11 @@ impl<'a> Lower<'a, '_> {
                             continue;
                         };
                         if slot.writable.is_none()
+                            && self
+                                .applications
+                                .range(body.body.span.start..body.body.span.end)
+                                .next()
+                                .is_some()
                             && matches!(
                                 self.plan.types[self.plan.inputs[&slot.input].ty.0 as usize],
                                 TypeDef::Reference {

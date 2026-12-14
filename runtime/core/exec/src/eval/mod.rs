@@ -647,6 +647,20 @@ impl<'a> Evaluator<'a> {
             }
             return self.constant(def.default.ok_or(Refusal::Missing)?, labels);
         };
+        if matches!(
+            self.plan.types.get(def.ty.0 as usize),
+            Some(TypeDef::Reference {
+                kind: RefKind::Collection { .. }
+            })
+        ) {
+            if !self.plan.relations.contains_key(&row.relation) {
+                return Err(Refusal::Refused);
+            }
+            return Ok(Datum::new(
+                Value::Reference(crate::Reference::Handle(row.id)),
+                labels.public(),
+            ));
+        }
         if !self.in_scope(row) {
             return Err(Refusal::Refused);
         }
