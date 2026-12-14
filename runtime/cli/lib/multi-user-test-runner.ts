@@ -761,9 +761,15 @@ export async function runMultiUserTestPattern(
       });
     }
 
+    // Every participant got through its steps, so each ran or was skipped.
+    const steps = participants.flatMap((participant) => participant.steps)
+      .filter((step) => step.kind !== "label" && step.kind !== "await");
+    const skipped = steps.filter((step) => step.skip).length;
+
     return runResult = {
       path: testPath,
       results,
+      steps: { ran: steps.length - skipped, skipped },
       totalDurationMs: performance.now() - startTime,
       navigations: [],
       runtimeErrors,
