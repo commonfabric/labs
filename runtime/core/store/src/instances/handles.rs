@@ -1,0 +1,117 @@
+//! Stable input addresses and one-shot statement captures in the instance transaction.
+
+use super::*;
+
+/// The required contract belongs to the consumer's exact plan and input.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InstanceSource {
+    pub instance: [u8; 32],
+    pub provider: [u8; 32],
+    pub consumer: [u8; 32],
+    pub input: u32,
+    pub interface: u32,
+    pub label: LabelClassId,
+}
+
+/// A bound handler and the row, issuer and authenticated session that authorized it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VerbSource {
+    pub target: InstanceSource,
+    pub handle: [u8; 32],
+    pub handler: u32,
+    pub captured_input: u32,
+    pub relation: u32,
+    pub statement: [u8; 32],
+    pub principal: String,
+    pub session: Vec<u8>,
+}
+
+fn validate(db: &Database, child: Instance, input: InputId, target: &InstanceSource) -> Result<()> {
+    if target.consumer != child.plan.0
+        || target.input != input.0
+        || target.instance == *child.id.as_bytes()
+        || db
+            .query(
+                "SELECT 1 FROM instances WHERE id=? AND plan=?",
+                params![target.instance, target.provider],
+                |_| Ok(()),
+            )?
+            .is_empty()
+    {
+        return Err(Error::Format("Invalid instance binding"));
+    }
+    Ok(())
+}
+
+pub(super) fn admit(db: &Database, child: Instance, input: InputId, source: &Source) -> Result<()> {
+    match source {
+        Source::Instance(target) => validate(db, child, input, target),
+        Source::Verb(v) => {
+            validate(db, child, input, &v.target)?;
+            if child.owner.map(|id| *id.as_bytes()) != Some(v.statement)
+                || v.session.is_empty()
+                || v.principal.is_empty()
+            {
+                return Err(Error::Format("Invalid verb owner"));
+            }
+            db.execute(
+                "INSERT INTO captured_verbs(handle,child,payload,published) VALUES(?,?,?,0)",
+                params![v.handle, child.id.as_bytes(), encode(v)?],
+            )?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+impl Snapshot<'_> {
+    /// Resolves the stored edge and both installed endpoints in one snapshot.
+    pub fn authenticated_bindings(&self, child: Instance) -> Result<BTreeMap<InputId, Binding>> {
+        if self.instance(child.id)? != Some(child) {
+            return Err(Error::Format("Stale consumer"));
+        }
+        let bindings = self.bindings(child.id)?;
+        for (&input, b) in &bindings {
+            match &b.source {
+                Source::Instance(t) => validate(self.db(), child, input, t)?,
+                Source::Verb(v) => {
+                    validate(self.db(), child, input, &v.target)?;
+                    if self
+                        .db()
+                        .query(
+                            "SELECT 1 FROM captured_verbs WHERE handle=? AND child=? AND payload=?",
+                            params![v.handle, child.id.as_bytes(), encode(v)?],
+                            |_| Ok(()),
+                        )?
+                        .is_empty()
+                    {
+                        return Err(Error::Format("Unknown verb capture"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(bindings)
+    }
+}
+
+impl Writer<'_> {
+    /// Claims a live capture in the transaction that publishes the statement.
+    pub fn claim_verb(
+        &self,
+        child: Id,
+        verb: &VerbSource,
+        principal: &str,
+        session: &[u8],
+    ) -> Result<()> {
+        self.write_op(|db|{
+            if principal!=verb.principal || session!=verb.session{return Err(Error::Format("Wrong publishing session"))}
+            let changed=db.execute("UPDATE captured_verbs SET published=1 WHERE handle=? AND child=? AND payload=? AND published=0
+                AND EXISTS (SELECT 1 FROM instances WHERE id=child AND plan=? AND owner=?)
+                AND EXISTS (SELECT 1 FROM instances WHERE id=? AND plan=?)",
+                params![verb.handle,child.as_bytes(),encode(verb)?,verb.target.consumer,verb.statement,verb.target.instance,verb.target.provider])?;
+            if changed!=1{return Err(Error::Format("Stale or consumed capture"))}
+            Ok(())
+        })
+    }
+}

@@ -148,6 +148,29 @@ impl World {
         Ok(value)
     }
 
+    /// Reattaches a partition-local selection to the current text, including
+    /// edits made while another session held the writer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn restore_position(
+        &mut self,
+        holder: Address,
+        source: &Address,
+        version: u64,
+    ) -> Result<(), crate::Refusal> {
+        let value = self
+            .rows
+            .get(&holder.0)
+            .and_then(|r| r.fields.get(&holder.1))
+            .ok_or(crate::Refusal::Missing)?
+            .clone();
+        let text = self.text.get(source).ok_or(crate::Refusal::Missing)?;
+        if !(text.floor..=text.version()).contains(&version) {
+            return Err(crate::Refusal::Refused);
+        }
+        self.bind(holder, source, version, &value);
+        Ok(())
+    }
+
     fn unbind(&mut self, holder: &Address) {
         if let Some(source) = self.positions.remove(holder)
             && let Some(state) = self.text.get_mut(&source)

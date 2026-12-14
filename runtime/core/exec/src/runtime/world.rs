@@ -186,6 +186,13 @@ impl ListingOmission {
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
+    /// Exact deferred leaves in a strict, query-local member projection.
+    /// Projecting such a leaf refuses the read. Nothing is stored at this address.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub deferred: Vec<(TypeId, Datum)>,
+    /// Imported configured values admitted by the host for this exact invocation.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub configured: PlanTable<(InterfaceId, SubPlanUseId), Datum>,
     /// Audited provider omissions. Missing evidence leaves the read strict.
     pub listing_omissions: PlanTable<(QueryId, RowKey), ListingOmission>,
     /// Field partitions materialized by the host for this authenticated snapshot.
@@ -200,6 +207,11 @@ pub struct World {
     pub member_values: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
     /// The read-only source behind a projected collaborative string.
     pub member_text: PlanTable<(Id, InterfaceId, ExportFieldId), Datum>,
+    /// Read-only text from a separately installed provider. Its fields are
+    /// never addressable as local rows or editor destinations.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub borrowed_text:
+        PlanTable<super::collaborative::Address, (Datum, super::collaborative::TextState)>,
     pub positions: PlanTable<super::collaborative::Address, super::collaborative::Address>,
     pub text: PlanTable<super::collaborative::Address, super::collaborative::TextState>,
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]

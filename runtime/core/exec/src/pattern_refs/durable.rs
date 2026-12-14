@@ -22,6 +22,7 @@ fn invalid() -> Error {
 
 fn kind(plan: &ExecutablePlan, ty: TypeId) -> Result<Kind> {
     Ok(match plan.types.get(ty.0 as usize).ok_or_else(invalid)? {
+        TypeDef::Optional { value } => return kind(plan, *value),
         TypeDef::Unit => Kind::Unit,
         TypeDef::Bool => Kind::Bool,
         TypeDef::Number => Kind::Number,
@@ -166,13 +167,17 @@ fn bind(
     {
         return Err(invalid());
     }
+    let mut ty = input.ty;
+    while let TypeDef::Optional { value } = verified.types[ty.0 as usize] {
+        ty = value;
+    }
     if let (
         TypeDef::Enum { cases },
         Source::Value(Labeled {
             value: commonfabric_core_store::schema::Value::Enum(v),
             ..
         }),
-    ) = (&verified.executable().types[input.ty.0 as usize], &source)
+    ) = (&verified.types[ty.0 as usize], &source)
         && !cases.contains_key(v)
     {
         return Err(invalid());
@@ -284,6 +289,8 @@ impl Access<'_> {
                 Ok::<_, Error>(())
             };
             match &binding.source {
+                Source::Instance(v) => join(v.label)?,
+                Source::Verb(v) => join(v.target.label)?,
                 Source::Value(v) => join(v.label)?,
                 Source::Reference(link) => {
                     join(link.label)?;
@@ -304,6 +311,8 @@ impl Access<'_> {
             if let Some(policy) = input.requires_integrity {
                 let floor = self.requirements.get(&policy).ok_or_else(invalid)?;
                 let class = match &reference.inputs.get(&id.0).ok_or_else(invalid)?.source {
+                    Source::Instance(v) => v.label,
+                    Source::Verb(v) => v.target.label,
                     Source::Value(v) => v.label,
                     Source::Reference(link) => link.label,
                     Source::Query { .. } => return Err(invalid()),
@@ -577,4 +586,47 @@ impl PerRowRef<'_> {
             invalid,
         )
     }
+}
+
+/// Restores a host-created instance's closed handle bindings. Portable references
+/// cannot mint handles by encoding an address in a value or field link.
+pub fn restore_handles(
+    snapshot: &Snapshot<'_>,
+    instance: Instance,
+    verified: &VerifiedPlan<'_>,
+    mut class: impl FnMut(u32) -> Result<TimedLabel>,
+) -> Result<PlanTable<InputId, crate::Datum>> {
+    if instance.plan != verified.hash() || instance.lineage != verified.header.lineage {
+        return Err(invalid());
+    }
+    let mut inputs = PlanTable::new();
+    for (input, binding) in snapshot.authenticated_bindings(instance)? {
+        let def = verified.inputs.get(&input).ok_or_else(invalid)?;
+        let ty = &verified.types[def.ty.0 as usize];
+        if !binding.fields.is_empty() || binding.allow_skip {
+            return Err(invalid());
+        }
+        let (address, label) = match (&binding.source, ty) {
+            (
+                Source::Instance(target),
+                TypeDef::Reference {
+                    kind: RefKind::Instance { interface },
+                },
+            ) if target.interface == interface.0 => (target.instance, target.label),
+            (
+                Source::Verb(v),
+                TypeDef::Reference {
+                    kind: RefKind::Verb { signature },
+                },
+            ) if v.target.interface == signature.0
+                && instance.owner == Some(Id::from_bytes(v.statement)) =>
+            {
+                (v.handle, v.target.label)
+            }
+            _ => return Err(invalid()),
+        };
+        let value = crate::Value::Reference(crate::Reference::Handle(Id::from_bytes(address)));
+        inputs.insert(input, crate::Datum::new(value, class(label)?));
+    }
+    Ok(inputs)
 }

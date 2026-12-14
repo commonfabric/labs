@@ -185,6 +185,8 @@ pub(crate) enum ExecutionOrigin {
     Event(u64, HandlerId),
     #[cfg(not(target_arch = "wasm32"))]
     Editor(InputId),
+    #[cfg(not(target_arch = "wasm32"))]
+    Setter(InputId),
     Pure,
     Query {
         branch: TimedLabel,
@@ -212,12 +214,13 @@ pub(crate) fn execute(
     };
     #[cfg(not(target_arch = "wasm32"))]
     let editor = match origin {
-        ExecutionOrigin::Editor(input) => Some(input),
+        ExecutionOrigin::Editor(input) => Some((input, false)),
+        ExecutionOrigin::Setter(input) => Some((input, true)),
         _ => None,
     };
     let (ingress, branch, legacy_reasons) = match origin {
         #[cfg(not(target_arch = "wasm32"))]
-        ExecutionOrigin::Editor(_) => (0, None, false),
+        ExecutionOrigin::Editor(_) | ExecutionOrigin::Setter(_) => (0, None, false),
         ExecutionOrigin::Event(ingress, _) => (ingress, None, false),
         ExecutionOrigin::Pure => (0, None, false),
         ExecutionOrigin::Query {
@@ -251,8 +254,8 @@ pub(crate) fn execute(
     }
     let result = (|| {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(input) = editor {
-            vm.stage_editor(input, args)?;
+        if let Some((input, setter)) = editor {
+            vm.stage_editor(input, args, setter)?;
             vm.commit()?;
             return vm.with_branch(Datum::new(Value::Undefined, vm.labels.public()));
         }

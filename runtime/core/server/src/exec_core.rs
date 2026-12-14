@@ -1,6 +1,7 @@
 //! Installs verified instances and sequences their authenticated events.
 
 mod collaborative;
+pub mod composition;
 mod demand;
 mod editor;
 use commonfabric_core_abi::collaborative::{EDIT, Submission};
@@ -233,33 +234,20 @@ fn integrity_floor(expr: &IntegrityExpr, name: &str) -> HostResult<Vec<Integrity
 }
 
 fn confidentiality(def: &PolicyDef, name: &str) -> HostResult<Label> {
-    let mut clauses = Vec::new();
-    for clause in &def.confidentiality.clauses {
-        let mut alternatives = Vec::new();
-        for atom in &clause.alternatives {
-            let mut a = atom.clone();
-            for param in &mut a.parameters {
-                if matches!(
-                    param,
-                    AtomParameter::Context {
-                        value: ContextValue::Principal
-                    }
-                ) {
-                    *param = AtomParameter::Principal {
-                        value: Text::from(name),
-                    };
-                }
-            }
-            alternatives.push(
-                commonfabric_core_exec::cfc::lower_atom(a)
-                    .map_err(|_| "Invalid atom")?
-                    .ok_or("Unbound policy atom")?,
-            );
-        }
-        clauses.push(alternatives);
-    }
+    audience(def, name, &BTreeMap::new())
+}
+
+fn audience(
+    def: &PolicyDef,
+    name: &str,
+    roles: &PlanTable<InputId, Vec<String>>,
+) -> HostResult<Label> {
     Ok(Label {
-        confidentiality: clauses,
+        confidentiality: checked(commonfabric_core_exec::cfc::resolve_readers(
+            &def.confidentiality,
+            name,
+            roles,
+        ))?,
         integrity: vec![],
     })
 }
