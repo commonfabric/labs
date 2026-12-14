@@ -53,7 +53,8 @@ export class LatestEvent {
   /**
    * The newest event's data, or `undefined` while the stream cannot be read.
    * Once a connection ends, this stays until the next one carries an event or
-   * fails.
+   * fails, or until `follow()` finds that nothing has renewed it for
+   * `QUIET_MS`.
    */
   get data(): string | undefined {
     return this.#data;

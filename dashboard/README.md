@@ -205,13 +205,13 @@ sweep of its own, described below, which runs in the background so that no
 snapshot's tiles wait for it. A problem with either snapshot turns only that
 main build's row unreadable, rather than graying the whole tile.
 
-A tile can ask, through `ctx.collectAgain()`, to be collected again ahead of its
-interval, for when it has data of its own that arrived after its last
+A tile can ask, through `ctx.collectAgain?.()`, to be collected again ahead of
+its interval, for when it has data of its own that arrived after its last
 collection. The scheduler collects a tile that reads snapshots from those it was
 last published from beside its neighbours, without fetching them again, so the
-tile still describes the same runs as they do. A tile that asks while it is being
-collected is collected again once that collection's views are published, so it
-never gets ahead of the tiles sharing its snapshot.
+tile still describes the same runs as they do. A tile that asks while it is
+being collected is collected again once that collection's views are published,
+so it never gets ahead of the tiles sharing its snapshot.
 
 A tile still being collected when one of its sources falls due is left out of
 that source's collection, and counts as collected with it. Once its own

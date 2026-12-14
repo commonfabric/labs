@@ -47,7 +47,7 @@ const summarySchema = z.object({
   steps: z.record(z.string(), z.record(z.string(), count)),
   failing: z.array(z.string()),
   notSetUp: z.array(z.string()),
-  live: z.record(z.string(), z.string()),
+  live: z.record(z.string(), z.enum(["up", "down"])),
 }).refine(
   ({ testers, waitingSince }) =>
     TURNS.every((turn) => testers[turn] === 0 || waitingSince[turn] !== null),

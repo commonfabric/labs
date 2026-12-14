@@ -12,12 +12,12 @@ export type ProxyFetchInit = RequestInit & { client?: Deno.HttpClient };
  * or HTTP proxy, or when it contains credentials.
  */
 export function proxyUrl(proxy: string): URL {
+  // No error quotes the value, nor has a cause that does, since it may hold a
+  // user name and a password.
   let url: URL;
   try {
     url = new URL(proxy);
   } catch {
-    // The value is left out, and so is the cause, which quotes it, since it may
-    // hold a password.
     throw new TypeError("invalid PROD_PROXY URL");
   }
 
@@ -25,7 +25,7 @@ export function proxyUrl(proxy: string): URL {
     throw new TypeError("PROD_PROXY URL must not contain credentials");
   }
   if (!isSocks5(url) && url.protocol !== "http:" && url.protocol !== "https:") {
-    throw new TypeError(`unsupported PROD_PROXY URL scheme: ${url.protocol}`);
+    throw new TypeError("unsupported PROD_PROXY URL scheme");
   }
   return url;
 }

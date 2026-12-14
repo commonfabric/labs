@@ -168,6 +168,12 @@ describe("onboarding", () => {
             waitingSince: { employee: null, tester: null, app: null },
           }),
         ],
+        [
+          "has a connection neither up nor down",
+          summary({
+            live: { github: "reconnecting" },
+          }),
+        ],
         ["lacks the failing providers", summary({ failing: undefined })],
       ] as const
     ) {
