@@ -1,5 +1,7 @@
 /** Runs signed requests inside each Chrome context using its own session key. */
 
+import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
+import { Renderer } from "../../src/render/mod.ts";
 import { browserSupport } from "../../src/boot/manifest.ts";
 import { RowDriver } from "../../src/driver/mod.ts";
 import { authenticateSocket, sessionSocket } from "../../src/host/transport.ts";
@@ -11,13 +13,40 @@ import {
 } from "../../src/protocol/mod.ts";
 import { confirmAction, type Review } from "../../src/trusted/mod.ts";
 
+import { type Argument, coldPaint, invoke, visible } from "./actions.ts";
 import { instantiatePlan } from "./instantiate.ts";
 
 let driver: RowDriver;
 let engine: RowDriver;
 let key: SigningKey;
 let sub = 0;
+let observed: Promise<ResultValue[] | undefined> | undefined;
 let token: string;
+
+let screen: Renderer | undefined;
+let wasm: Promise<WebAssembly.Module> | undefined;
+
+/** Apply only server-supplied template registrations and checked render commands. */
+function paint(bytes?: Uint8Array<ArrayBuffer>) {
+  screen?.dispose();
+  screen = undefined;
+  const root = document.querySelector("main")!;
+  root.replaceChildren();
+  if (!bytes?.length) return;
+  const batch = browserCoreCodec.decodeChanges(bytes);
+  screen = new Renderer(document, root);
+  for (const { key, definition, constants } of batch.templates ?? []) {
+    screen.registerTemplate(key, definition, constants);
+  }
+  const issues = screen.apply(batch.changes);
+  if (issues.length) {
+    throw new Error("Rejected browser render " + JSON.stringify(issues));
+  }
+  return {
+    text: root.innerText,
+    buttons: [...root.querySelectorAll("button")].map((b) => b.innerText),
+  };
+}
 
 const probe = {
   async connect(seed: string, identity: string, space: string) {
@@ -55,8 +84,32 @@ const probe = {
     lineage: string,
     fields: [number, ResultValue][],
     root: boolean,
+    choices?: { slot: number; field: number; names: string[] },
+    destination?: { slot: number; name: number; chat: number; id: string },
   ) {
-    return await instantiatePlan(driver, lineage, new Map(fields), root);
+    const input = new Map(fields);
+    if (destination) {
+      input.set(destination.slot, {
+        kind: "array",
+        items: [{
+          kind: "record",
+          fields: new Map<number, ResultValue>([[destination.name, {
+            kind: "text",
+            value: "Garden",
+          }], [destination.chat, { kind: "ref", value: destination.id }]]),
+        }],
+      });
+    }
+    if (choices) {
+      input.set(choices.slot, {
+        kind: "array",
+        items: choices.names.map((value) => ({
+          kind: "record",
+          fields: new Map([[choices.field, { kind: "text", value }]]),
+        })),
+      });
+    }
+    return await instantiatePlan(driver, lineage, input, root);
   },
   async catalog(view: number) {
     const instance = await driver.spaceInstance();
@@ -85,8 +138,22 @@ const probe = {
       : await session.subscribe(++sub, undefined, {
         instance,
         view: declaration.id,
+        includeChanges: name === "[UI]",
       });
     if (result.kind === "first") {
+      if (name === "[UI]") {
+        wasm ??= WebAssembly.compileStreaming(fetch("/probe.wasm"));
+        const recomputed = await coldPaint(result, await wasm);
+        return {
+          hash: desc.planHash,
+          kind: result.kind,
+          ui: visible(result.rows),
+          paintBytes: result.changes?.length ?? 0,
+          dom: paint(result.changes ?? recomputed.bytes),
+          wasmEdits: recomputed.edits,
+          wasmFailure: recomputed.failure,
+        };
+      }
       const rows = decodeRows(result, sub, desc);
       return {
         hash: desc.planHash,
@@ -105,6 +172,47 @@ const probe = {
         ? result.reason
         : undefined,
     };
+  },
+  invoke(instance: string, name: string, arg: Argument) {
+    return invoke(
+      typeof arg === "object" && "row" in arg ? engine : driver,
+      instance,
+      name,
+      arg,
+    );
+  },
+  async watch(instance: string, name: string) {
+    const desc = await driver.describe(instance);
+    const view = desc.exports.find((e) => e.name === name);
+    if (!view || view.kind === "verb") throw new Error("Missing view");
+    const id = ++sub;
+    const baseline = await driver.subscribe(id, undefined, {
+      instance,
+      view: view.id,
+    });
+    if (baseline.kind !== "first") throw new Error("Missing baseline");
+    observed = new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        stop();
+        resolve(undefined);
+      }, 12000);
+      const stop = driver.onFrame((frame) => {
+        if (!frame.deltas.some((d) => d.subId === id)) return;
+        clearTimeout(timer);
+        stop();
+        const rows = decodeRows(frame, id, desc);
+        resolve(
+          rows.edits.flatMap((e) =>
+            e.kind === "update"
+              ? [...e.fields.values()].flatMap((v) => v?.value ? [v.value] : [])
+              : []
+          ),
+        );
+      });
+    });
+  },
+  changed() {
+    return observed;
   },
   async rename(instance: string, title: string) {
     const desc = await driver.describe(instance);
@@ -128,6 +236,7 @@ const probe = {
     });
   },
   close() {
+    screen?.dispose();
     return Promise.all([driver.close(), engine.close()]);
   },
 };

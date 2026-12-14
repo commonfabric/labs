@@ -2,12 +2,17 @@
 
 import { parseArgs } from "@std/cli/parse-args";
 
+import { browserSupport } from "../../src/boot/manifest.ts";
+import { authenticateSocket, sessionSocket } from "../../src/host/transport.ts";
+import { type ResultValue, spaceArguments } from "../../src/protocol/mod.ts";
+import { coldPaint, invoke, visible } from "./actions.ts";
 import { RowDriver } from "../../src/driver/mod.ts";
 import { parseDid, SigningKey } from "../../src/identity/mod.ts";
 import {
   bindings,
   extensions,
   install,
+  type Plan,
   provision,
   spaceAddress,
 } from "./catalog.ts";
@@ -40,13 +45,24 @@ async function deploy(server: string, path: string) {
   if (!parseDid(identity) || (pin && pin !== identity)) {
     throw new Error("Unexpected deployment identity");
   }
+  const assets = Deno.env.get("ROW_ASSETS");
+  const module = await WebAssembly.compile(
+    await Deno.readFile(
+      assets ? assets + "/commonfabric_core_wasm.wasm" : new URL(
+        "../../../core/target/row-assets/commonfabric_core_wasm.wasm",
+        import.meta.url,
+      ),
+    ),
+  );
   const key = await owner(path);
   const { space, driver, plan } = await provision(url.origin, identity, key);
   try {
     const address = spaceAddress(url, space);
     console.log(JSON.stringify({ address, identity, owner: key.did }));
     const plans = [plan];
-    for (const entry of extensions) plans.push(await install(driver, entry));
+    for (const entry of [...extensions, "helpers", "publisher"]) {
+      plans.push(await install(driver, entry));
+    }
     const catalog = plans.map(({ name, hash, lock }) => ({
       name,
       hash,
@@ -61,41 +77,166 @@ async function deploy(server: string, path: string) {
       }),
       true,
     );
-    if (room.status !== "committed") {
-      console.log(JSON.stringify({ address, catalog, room, playable: false }));
-      console.error(
-        "Chat creation " + room.status + " (" + room.reason +
-          "). The catalog remains installed. Check the destinations collection binding before retrying.",
-      );
-      Deno.exitCode = 1;
-      return;
+    if (!room.instance) {
+      throw new Error("Chat creation " + JSON.stringify(room));
     }
-    const root = await RowDriver.connect(
-      url.origin + "/spaces/" + space,
-      key,
-      identity,
-      plan.hash,
-    );
+    const socket = await sessionSocket(url.origin, identity);
+    await authenticateSocket(socket, { key, identity, core: browserSupport });
+    const engine = RowDriver.directory(socket, space, key);
     try {
-      if (root.root.instanceId !== room.instance) {
-        throw new Error("Unexpected Chat root");
+      let sub = 0;
+      const view = async (instance: string) => {
+        const desc = await engine.describe(instance);
+        const ui = desc.exports.find((e) => e.name === "[UI]");
+        if (!ui) throw new Error("Missing UI");
+        const result = await engine.subscribe(++sub, undefined, {
+          instance,
+          view: ui.id,
+          includeChanges: true,
+        });
+        if (result.kind !== "first") {
+          throw new Error("UI subscription " + result.kind);
+        }
+        const rendered = await coldPaint(result, module);
+        return {
+          wasmEdits: rendered.edits,
+          wasmFailure: rendered.failure,
+          paintBytes: result.changes?.length ?? 0,
+          ...visible(result.rows),
+        };
+      };
+      const create = async (
+        name: string,
+        values: Parameters<typeof bindings>[2],
+        refs: Record<string, string>,
+        choices?: string[],
+      ) => {
+        const entry = plans.find((p) => p.name === name.toLowerCase())!;
+        const fields = bindings(entry, name, values);
+        const slot = (k: string) =>
+          entry.lock.exports.active["input:entry#" + name + "." + k];
+        for (const [k, value] of Object.entries(refs)) {
+          fields.set(slot(k), { kind: "ref", value });
+        }
+        if (choices) {
+          const field =
+            entry.lock.fields[relation(entry, "choices")].active.name;
+          fields.set(slot("choices"), {
+            kind: "array",
+            items: choices.map((value) => ({
+              kind: "record",
+              fields: new Map<number, ResultValue>([[field, {
+                kind: "text",
+                value,
+              }]]),
+            })),
+          });
+        }
+        const result = await instantiatePlan(
+          driver,
+          entry.lock.lineage,
+          fields,
+          false,
+        );
+        if (!result.instance) {
+          throw new Error(name + " " + JSON.stringify(result));
+        }
+        return result.instance;
+      };
+      const relation = (entry: Plan, name: string) => {
+        return entry.lock.relations.active["entry#Planner." + name];
+      };
+      const empty = await view(room.instance);
+      const helpers = await create("Helpers", {
+        name: "Helpers",
+        members: [key.did],
+      }, {});
+      const installer = await create("Installer", {}, {
+        chat: room.instance,
+        team: helpers,
+      });
+      const target = await driver.describe(installer);
+      const installed = await driver.call(
+        target.exports.find((e) => e.name === "install")!.id,
+        spaceArguments(new Map()),
+        { instance: installer, planHash: target.planHash },
+      );
+      if (installed.kind !== "committed") {
+        throw new Error("Offer help " + installed.kind);
       }
-      const view = await root.subscribe(1);
-      console.log(
-        JSON.stringify({
-          address,
-          catalog,
-          room,
-          view: view.kind,
-          playable: false,
-        }),
+      const publisher = await create("Publisher", {}, { chat: room.instance });
+      const source = await driver.describe(publisher);
+      const reactions = ["Offer help"];
+      for (const [verb, name] of [["petition", "Co-sign"], ["cite", "Quote"]]) {
+        const result = await driver.call(
+          source.exports.find((e) => e.name === verb)!.id,
+          spaceArguments(new Map()),
+          { instance: publisher, planHash: source.planHash },
+        );
+        if (result.kind !== "committed") {
+          throw new Error(name + " " + result.kind);
+        }
+        reactions.push(name);
+      }
+      const planner = await create(
+        "Planner",
+        { readers: [key.did], voters: [key.did] },
+        { chat: room.instance },
+        ["Soup", "Salad"],
       );
-      console.error(
-        "The Chat root exists. Provider and reaction bindings are still missing.",
-      );
-      Deno.exitCode = 1;
+      const start = await view(planner);
+      const spawn = await invoke(driver, planner, "create", false);
+      const occurrence = spawn.minted?.[0]?.id;
+      if (!occurrence) {
+        throw new Error("Planner.create " + JSON.stringify(spawn));
+      }
+      const list = await view(planner);
+      const poll = list.refs.find((r) => r !== occurrence);
+      if (!poll) throw new Error("No live Poll");
+      const ballot = await view(poll);
+      const entry = plans.find((p) => p.name === "planner")!;
+      const vote = await invoke(engine, poll, "vote", {
+        row: ballot.refs[0],
+        relation: relation(entry, "choices"),
+      });
+      const post = await invoke(engine, planner, "post", {
+        row: occurrence,
+        relation: relation(entry, "polls"),
+      });
+      const chat = await view(room.instance);
+      const playable = vote.kind === "committed" && post.kind === "committed" &&
+        chat.text.includes("Soup leads, 1 to 0") &&
+        [empty, start, list, ballot, chat].every((v) => (v.wasmEdits ?? 0) > 0);
+      console.log(JSON.stringify({
+        address,
+        catalog,
+        room,
+        helpers,
+        installer,
+        installed: installed.kind,
+        publisher,
+        reactions,
+        planner,
+        poll,
+        vote: vote.kind,
+        post: post.kind,
+        wasm: Object.fromEntries(
+          Object.entries({ empty, start, planner: list, poll: ballot, chat })
+            .map(([name, v]) => [name, v.wasmFailure ?? v.wasmEdits]),
+        ),
+        paintBytes: {
+          empty: empty.paintBytes,
+          start: start.paintBytes,
+          planner: list.paintBytes,
+          poll: ballot.paintBytes,
+          chat: chat.paintBytes,
+        },
+        chat,
+        playable,
+      }));
+      if (!playable) Deno.exitCode = 1;
     } finally {
-      await root.close();
+      await engine.close();
     }
   } finally {
     await driver.close();

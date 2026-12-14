@@ -45,6 +45,10 @@ struct Config {
     creation_file: Option<PathBuf>,
     creation: Option<CreationPolicy>,
     #[serde(default)]
+    release_by_gesture: bool,
+    #[serde(default)]
+    skip_for_integrity: bool,
+    #[serde(default)]
     dev_reload: bool,
     valid_for_ms: Option<u64>,
     events_per_second: Option<u32>,
@@ -217,13 +221,17 @@ pub async fn serve(
     if data.starts_with(&public) || spaces.is_symlink() || public.starts_with(&spaces) {
         return Err("Space files must be private".into());
     }
-    let policy = match config.creation {
+    let mut policy = match config.creation {
         Some(policy) => policy,
         None => {
             let file = location(base, "CREATION_FILE", config.creation_file)
                 .unwrap_or_else(|| data.join("creation.json"));
             serde_json::from_slice(&fs::read(file)?)?
         }
+    };
+    policy.composition = crate::directory::CompositionPolicy {
+        release_by_gesture: config.release_by_gesture,
+        skip_for_integrity: config.skip_for_integrity,
     };
     let shutdown = shutdown_signal()?;
     let reload = reload_features(path, auth.sessions())?;

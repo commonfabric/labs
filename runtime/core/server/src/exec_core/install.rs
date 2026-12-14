@@ -417,7 +417,7 @@ fn resolve_inputs(
 }
 
 /// Mints the shared state site for a singleton or member collection.
-fn space_state(
+pub(crate) fn space_state(
     identity: &SpaceIdentity,
     owner: Id,
     lineage: LineageId,
@@ -436,8 +436,8 @@ fn space_state(
 }
 
 impl State {
-    /// A rebind retires the engine. Bring its singleton fields to the
-    /// committed binding values before loading the next browser image.
+    /// Populate missing singleton columns. Explicit rebinds update the
+    /// existing row atomically in the directory writer.
     pub(super) fn apply_bindings(
         &self,
         store: &mut Store,
@@ -467,6 +467,11 @@ impl State {
             // Only explicitly supplied fields have a binding label, including
             // public values. Defaults must not reset neighboring fields.
             for (&field, &label) in &bound.row.field_labels {
+                if prior.as_ref().is_some_and(|r| {
+                    r.fields.contains_key(&field) || r.field_labels.contains_key(&field)
+                }) {
+                    continue;
+                }
                 row.fields.insert(field, bound.row.fields[&field].clone());
                 row.field_labels.insert(field, label);
             }
@@ -604,7 +609,7 @@ pub(crate) fn initial_state(
     let rows = host.initial_rows(plan, &state, &labels)?;
     Ok(commonfabric_core_exec::space_instance::InitialState {
         members: descriptor.members.keys().copied().map(InputId).collect(),
-        descriptor: serde_json::to_vec(&descriptor)?,
+        descriptor: Some(serde_json::to_vec(&descriptor)?),
         rows: rows.into_iter().map(|((key, _), row)| (key, row)).collect(),
     })
 }

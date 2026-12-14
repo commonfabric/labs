@@ -199,7 +199,7 @@ pub(super) type Watchers = BTreeMap<SpaceId, BTreeMap<(SpaceId, SpaceId), Weak<P
 
 pub(super) struct Subscriber {
     peer: Weak<Peer>,
-    demands: BTreeMap<u32, Demand>,
+    pub(super) demands: BTreeMap<u32, Demand>,
 }
 
 fn frame() -> FrameMessage {
@@ -760,7 +760,7 @@ impl Shared {
                         dictionaries,
                         rows,
                         support_rows: vec![],
-                        changes: None,
+                        changes: demand.application.as_mut().and_then(|app| app.paint()),
                     });
                     peer.ids.lock().unwrap().delivery(id, &first);
                     let bytes = with_generation(first.encode()?, live.generation)?;
@@ -1215,12 +1215,17 @@ impl Live {
                                 }) => {}
                         (_, Publication::Home(_)) => return true,
                         (Some(read), Publication::Application(instance)) => {
-                            if read.instance() != *instance || branch != demand.branch {
+                            if read.instance() != *instance && !read.dependencies.contains(instance)
+                                || branch != demand.branch
+                            {
                                 return true;
                             }
                         }
                         (Some(read), Publication::Rebind(instance)) => {
-                            if demand.branch.is_some() || read.instance() != *instance {
+                            if demand.branch.is_some()
+                                || read.instance() != *instance
+                                    && !read.dependencies.contains(instance)
+                            {
                                 return true;
                             }
                         }

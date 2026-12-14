@@ -967,26 +967,54 @@ async fn fresh_root_lunch_poll() {
     .await;
 }
 
+fn fabrichat_modules() -> &'static [(&'static str, &'static str)] {
+    &[
+        (
+            "main.tsx",
+            include_str!("../../../../patterns-row/system/fabrichat/main.tsx"),
+        ),
+        (
+            "rows.tsx",
+            include_str!("../../../../patterns-row/system/fabrichat/rows.tsx"),
+        ),
+        (
+            "pieces.tsx",
+            include_str!("../../../../patterns-row/system/fabrichat/pieces.tsx"),
+        ),
+    ]
+}
+
 #[tokio::test]
 async fn fresh_root_fabrichat() {
-    fresh_ui(
-        "main.tsx",
-        &[
-            (
-                "main.tsx",
-                include_str!("../../../../patterns-row/system/fabrichat/main.tsx"),
-            ),
-            (
-                "rows.tsx",
-                include_str!("../../../../patterns-row/system/fabrichat/rows.tsx"),
-            ),
-            (
-                "pieces.tsx",
-                include_str!("../../../../patterns-row/system/fabrichat/pieces.tsx"),
-            ),
-        ],
+    fresh_ui("main.tsx", fabrichat_modules()).await;
+}
+
+#[tokio::test]
+async fn explicit_empty_attachments_allocate_a_private_member_collection() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (frame, lock, _) =
+        instantiate_bound_root(&server, "main.tsx", fabrichat_modules(), |lock| {
+            [(
+                lock.exports.active["input:entry#FabriChat.attachments"],
+                Value::Array(vec![]),
+            )]
+            .into()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+    socket::subscription(
+        browser,
+        id(10).to_vec(),
+        instance.clone(),
+        false,
+        lock.views.active["entry#FabriChat.[UI]"],
     )
     .await;
+    server.stop().await;
 }
 
 #[tokio::test]

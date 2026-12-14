@@ -1077,6 +1077,28 @@ pub struct Writer<'a> {
 }
 
 impl Writer<'_> {
+    /// Adds storage for a verified linked plan on first instantiation. A linked
+    /// declaration cannot migrate an existing relation or become the lineage root.
+    pub fn install_child(&self, plan: &ExecutablePlan) -> Result<()> {
+        self.write_op(|db| {
+            let mut catalog = self.catalog.clone();
+            catalog.install(db, plan, false, &mut |_, _, _| {
+                Err(Error::Format("Child layout migration"))
+            })?;
+            if self
+                .catalog
+                .schemas
+                .iter()
+                .any(|(k, s)| catalog.schemas.get(k) != Some(s))
+            {
+                return Err(Error::Format("Incompatible child layout"));
+            }
+            self.installed
+                .set(catalog)
+                .map_err(|_| Error::Format("Multiple schema changes in one batch"))
+        })
+    }
+
     /// Couples a fresh installation descriptor to the creating transaction.
     pub fn insert_installation(&self, lineage: LineageId, descriptor: &[u8]) -> Result<()> {
         self.write_op(|db| {

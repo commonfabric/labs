@@ -1,7 +1,7 @@
 //! Decodes reserved administration records before entering the space writer.
 //! Only the writer supplies labels, authority and history positions.
 
-use super::{Peer, create::Live};
+use super::{Peer, application::inputs as arguments, create::Live};
 use crate::{
     lifecycle::now,
     plans::ReviewCrypto,
@@ -241,10 +241,22 @@ impl Live {
                 if *root && !peer.access(self).is_some_and(|r| r.is_owner()) {
                     return Err(ReasonClass::Policy.into());
                 }
-                let bindings = inputs
-                    .iter()
-                    .map(|(id, v)| Ok((InputId(*id), self.binding(peer, v)?)))
-                    .collect::<Result<_>>()?;
+                let lineage = LineageId(fixed(first)?);
+                let (hash, plan) = self.core.creation_plan(actor, lineage)?;
+                let lock = self.core.lineage_lock(lineage)?;
+                let mut resolved = arguments::Inputs::new(&plan, lock.as_deref())?;
+                for (&id, value) in inputs {
+                    let input = InputId(id);
+                    if !resolved.resolve(self, peer, &plan, hash, input, value)? {
+                        let binding = self.binding(peer, value)?;
+                        if matches!(&binding.source,Source::Value(v) if arguments::has_reference(&v.value))
+                        {
+                            return Err(invalid());
+                        }
+                        resolved.bindings.insert(input, binding);
+                    }
+                }
+                let bindings = &resolved.bindings;
                 let initial = if args.len() == 4 {
                     if !*root
                         || actor.0 != self.core.space_id()
@@ -259,43 +271,66 @@ impl Live {
                 };
                 let request = commonfabric_core_exec::space_instance::Creation {
                     session,
-                    lineage: LineageId(fixed(first)?),
-                    bindings: &bindings,
+                    lineage,
+                    bindings,
                     is_root: *root,
                     now_ms: time,
                     operation: Some((&m.client_event_id, self.position + 1)),
                 };
-                let instance = self.core.instantiate_with(request, |store, instance| {
-                    if !*root || initial.is_none() && !inputs.is_empty() {
-                        return Ok(None);
-                    }
-                    if initial.is_none()
-                        && store
-                            .source_bundle(instance.plan)
-                            .map_err(|_| invalid())?
-                            .and_then(|source| source.files)
-                            .is_none()
-                    {
-                        return Ok(None);
-                    }
-                    crate::exec_core::install::initial_state(
-                        store, instance, actor, &bindings, initial,
-                    )
-                    .map(Some)
-                    .map_err(|_| invalid())
-                })?;
+                let instance = self.core.instantiate_resolved(
+                    request,
+                    &resolved.derived,
+                    |store, instance| {
+                        if initial.is_none()
+                            && (!resolved.derived.is_empty() || arguments::uses_roles(&plan))
+                        {
+                            return resolved.prepare(store, instance, &plan, actor).map(Some);
+                        }
+                        if !*root || initial.is_none() && !bindings.is_empty() {
+                            return Ok(None);
+                        }
+                        if initial.is_none()
+                            && store
+                                .source_bundle(instance.plan)
+                                .map_err(|_| invalid())?
+                                .and_then(|source| source.files)
+                                .is_none()
+                        {
+                            return Ok(None);
+                        }
+                        crate::exec_core::install::initial_state(
+                            store, instance, actor, bindings, initial,
+                        )
+                        .map(Some)
+                        .map_err(|_| invalid())
+                    },
+                )?;
                 return Ok(Value::Bytes(instance.instance_id.as_bytes().to_vec()));
             }
             (10, 3) => {
                 let Value::Int(input) = arg(2)? else {
                     return Err(invalid());
                 };
-                self.core.bind(
+                let instance = fixed(first)?;
+                let input = InputId((*input).try_into().map_err(|_| invalid())?);
+                let binding = self.binding(peer, arg(3)?)?;
+                if matches!(&binding.source,Source::Value(v) if arguments::has_reference(&v.value))
+                {
+                    return Err(invalid());
+                }
+                let updates = arguments::rebind(self, peer, instance, input, &binding)?;
+                self.core.bind_with(
                     session,
-                    Id::from_bytes(fixed(first)?),
-                    InputId((*input).try_into().map_err(|_| invalid())?),
-                    &self.binding(peer, arg(3)?)?,
+                    Id::from_bytes(instance),
+                    input,
+                    &binding,
                     time,
+                    |writer| {
+                        for (key, row) in updates {
+                            writer.upsert(key, &row)?;
+                        }
+                        Ok(())
+                    },
                 )?;
             }
             (11, 1) => self

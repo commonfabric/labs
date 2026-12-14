@@ -241,6 +241,8 @@ impl Mounts {
 }
 
 pub(super) struct Browser {
+    pub(super) paint: Option<Vec<u8>>,
+    include_changes: bool,
     held: Vec<[u8; 32]>,
     controls: State,
     rows: BTreeMap<[u8; 32], RelationId>,
@@ -250,6 +252,8 @@ pub(super) struct Browser {
 impl Browser {
     pub(super) fn new(request: &SubscribeMessage) -> Self {
         Self {
+            paint: None,
+            include_changes: request.include_changes,
             held: request.held_plan_hashes.clone(),
             controls: Default::default(),
             rows: Default::default(),
@@ -290,7 +294,16 @@ impl Browser {
         delta: bool,
     ) -> Option<Vec<u8>> {
         let plan = &installed.plan;
-        let verified = commonfabric_core_verify::verify_plan(plan).ok()?;
+        let assets = if installed.branch.is_none() && !plan.sub_plans.is_empty() {
+            Some(crate::http::PlanAssets::from_store(live.core.store(), installed.hash).ok()?)
+        } else {
+            None
+        };
+        let verified = if let Some(assets) = &assets {
+            assets.root(installed.hash)?.installed.verified()
+        } else {
+            commonfabric_core_verify::verify_plan(plan).ok()?
+        };
         let policy = &projection.policy;
         let session = &projection.session;
         let positions = projection.positions;
@@ -386,7 +399,18 @@ impl Browser {
         })
         .ok()?;
         views::check(eval, &request, display, &image, labels).ok()?;
-        let rows = projection.local;
+        let mut policy = policy.clone();
+        let rows = if installed.branch.is_some() {
+            projection.local
+        } else {
+            // The checked view already contains the selected fields. Shipping
+            // entire singleton rows would require access to unrelated columns.
+            policy
+                .inputs
+                .retain(|_, field| plan.relations[&field.relation].scope == Scope::PerSession);
+            vec![]
+        };
+        let policy = &policy;
         let mut used = policy.bindings.values().copied().collect::<BTreeSet<_>>();
         for r in &rows {
             used.insert(r.row.labels.existence);
@@ -457,14 +481,36 @@ impl Browser {
             *recipient = checked.into_recipient();
             frame.deltas.pop()?.delta
         } else {
-            let plans = if self.held.contains(&installed.hash.0) {
-                vec![]
-            } else {
-                vec![client::PlanBytes {
-                    hash: installed.hash,
-                    bytes: encode_executable(plan).ok()?,
-                }]
-            };
+            let mut plans = vec![];
+            let mut seen = BTreeSet::new();
+            let mut pending = vec![(installed.hash, plan)];
+            while let Some((hash, code)) = pending.pop() {
+                if !seen.insert(hash) {
+                    continue;
+                }
+                if !self.held.contains(&hash.0) {
+                    plans.push(client::PlanBytes {
+                        hash,
+                        bytes: encode_executable(code).ok()?,
+                    });
+                }
+                if installed.branch.is_none() && !plan.sub_plans.is_empty() {
+                    for link in code.sub_plans.values() {
+                        if let SubPlanTarget::Plan { hash } = link.target {
+                            pending.push((
+                                hash,
+                                assets
+                                    .as_ref()?
+                                    .entries
+                                    .get(&hash)?
+                                    .installed
+                                    .verified()
+                                    .executable(),
+                            ));
+                        }
+                    }
+                }
+            }
             let first = client::First {
                 sequence: 1,
                 request_id: demand.request,
@@ -476,8 +522,17 @@ impl Browser {
                 rows,
                 plans,
             };
-            let checked = release
-                .first_views(&first, &[], &classes, false, image)
+            // First paint is an optional cache of the client's render. The
+            // checked baseline is still required if composition needs a mount
+            // that has not yet been delivered on this connection.
+            let checked =
+                if self.include_changes && installed.branch.is_none() && self.held.is_empty() {
+                    release
+                        .first_views(&first, &[], &classes, true, image.clone())
+                        .or_else(|_| release.first_views(&first, &[], &classes, false, image))
+                } else {
+                    release.first_views(&first, &[], &classes, false, image)
+                }
                 .ok()?;
             let ServerMessage::First(first) =
                 ServerMessage::decode(&commonfabric_core_abi::encode_first(&checked)?).ok()?
@@ -485,6 +540,7 @@ impl Browser {
                 return None;
             };
             recipient.admit(&checked).ok()?;
+            self.paint = first.changes;
             *tables = first.dictionaries;
             first.rows
         };

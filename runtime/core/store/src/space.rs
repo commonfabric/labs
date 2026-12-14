@@ -477,12 +477,35 @@ pub enum AdminChange {
 impl SpaceTransaction<'_, '_> {
     /// Records an admitted transition alongside any instance writes in this batch.
     pub fn record_admin(&self, change: AdminChange) -> Result<()> {
-        self.writer.write_op(|db| {
+        self.writer
+            .record_admin(self.positions.batch, self.actor(), change)
+    }
+}
+
+impl Writer<'_> {
+    /// The sequencer writes the final verdict before applying dependent instance changes.
+    pub fn applied_batch(&self, ingress: u64, actor: PrincipalId) -> Result<Option<u64>> {
+        self.write_op(|db| {
+            let (batch, outcome) = db
+                .query(
+                    "SELECT batch,outcome FROM events WHERE ingress=? AND principal=?",
+                    params![i64::from_le_bytes(ingress.to_le_bytes()), actor.0],
+                    |r| Ok((r.get::<_, u64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+                )?
+                .pop()
+                .ok_or(Error::Format("Missing application event"))?;
+            Ok(EventOutcome::decode(&outcome)?.applied().then_some(batch))
+        })
+    }
+
+    /// Records the child in the same directory journal as signed creations.
+    pub fn record_admin(&self, batch: u64, actor: PrincipalId, change: AdminChange) -> Result<()> {
+        self.write_op(|db| {
             let bytes = rmp_serde::to_vec(&change)
                 .map_err(|_| Error::Format("Invalid administration record"))?;
             db.execute(
                 "INSERT INTO space_admin VALUES(?,?,?)",
-                params![self.positions.batch, self.actor().0, bytes],
+                params![batch, actor.0, bytes],
             )?;
             Ok(())
         })

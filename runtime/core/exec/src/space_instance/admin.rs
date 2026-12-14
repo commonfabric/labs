@@ -1121,7 +1121,7 @@ fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Binding) -> bool
 
 /// Initial browser state checked against the installed plan by the host.
 pub struct InitialState {
-    pub descriptor: Vec<u8>,
+    pub descriptor: Option<Vec<u8>>,
     pub members: Vec<InputId>,
     pub rows: Vec<(RelationKey, Row)>,
 }
@@ -1184,11 +1184,39 @@ impl SpaceInstance {
         )
     }
 
+    /// Returns the current installation for checking typed creation arguments.
+    pub fn creation_plan(
+        &self,
+        actor: PrincipalId,
+        lineage: LineageId,
+    ) -> Result<(PlanHash, ExecutablePlan)> {
+        if !self.require_role(actor)?.can_write() {
+            return Err(ReasonClass::Policy.into());
+        }
+        let hash = self
+            .admin
+            .current(lineage)
+            .ok_or(ReasonClass::NotFound)?
+            .plan_hash;
+        Ok((hash, self.plan(hash)?))
+    }
+
     /// Validates authority and inputs before preparing state for the minted ID.
     /// Rows and their descriptor commit with the root and its receipt.
     pub fn instantiate_with(
         &mut self,
         creation: Creation<'_>,
+        prepare: impl FnOnce(&mut Store, Instance) -> Result<Option<InitialState>>,
+    ) -> Result<InstanceView> {
+        self.instantiate_resolved(creation, &Default::default(), prepare)
+    }
+
+    /// The source compiler identifies derived inputs that the host resolves at
+    /// execution. A caller cannot replace one with a creation argument.
+    pub fn instantiate_resolved(
+        &mut self,
+        creation: Creation<'_>,
+        derived: &std::collections::BTreeSet<InputId>,
         prepare: impl FnOnce(&mut Store, Instance) -> Result<Option<InitialState>>,
     ) -> Result<InstanceView> {
         let Creation {
@@ -1218,7 +1246,10 @@ impl SpaceInstance {
         }
         let saved = self.admin.current(lineage).ok_or(ReasonClass::NotFound)?;
         let plan = self.plan(saved.plan_hash)?;
-        if bindings.keys().any(|key| !plan.inputs.contains_key(key)) {
+        if bindings
+            .keys()
+            .any(|key| !plan.inputs.contains_key(key) || derived.contains(key))
+        {
             return Err(ReasonClass::Invalid.into());
         }
         let mut members = Vec::new();
@@ -1226,6 +1257,20 @@ impl SpaceInstance {
             let ty = &plan.types[slot.ty.0 as usize];
             match bindings.get(&id) {
                 Some(value) if compatible(&plan, slot, value) => {}
+                Some(Binding {
+                    source: Source::Instance(edge),
+                    ..
+                }) if matches!(ty, TypeDef::Reference { kind: RefKind::Instance { interface } }
+                        if edge.interface == interface.0 && edge.consumer == saved.plan_hash.0 && edge.input == id.0) =>
+                    {}
+                Some(Binding {
+                    source: Source::Instance(edge),
+                    ..
+                }) if matches!(ty,
+                    TypeDef::Reference{kind:RefKind::Collection{row_type}}
+                    if edge.interface==row_type.0 && edge.consumer==saved.plan_hash.0 && edge.provider==edge.consumer && edge.input==id.0 && edge.label==0) =>
+                    {}
+                None if derived.contains(&id) => {}
                 None if slot.wish.is_some()
                     || slot.default.is_some()
                     || matches!(ty, TypeDef::Optional { .. })
@@ -1283,7 +1328,9 @@ impl SpaceInstance {
             |writer| {
                 writer.create_instance(instance, bindings)?;
                 if let Some(state) = initial {
-                    writer.insert_installation(lineage, &state.descriptor)?;
+                    if let Some(descriptor) = state.descriptor {
+                        writer.insert_installation(lineage, &descriptor)?;
+                    }
                     for (key, row) in state.rows {
                         if key.lineage != lineage || writer.get(key, &row.id)?.is_some() {
                             return Err(INVALID);
@@ -1319,14 +1366,23 @@ impl SpaceInstance {
         binding: &Binding,
         now_ms: i64,
     ) -> Result<()> {
+        self.bind_with(session, id, input, binding, now_ms, |_| Ok(()))
+    }
+
+    /// Explicit rebinding updates a materialized scalar in the same writer turn.
+    pub fn bind_with(
+        &mut self,
+        session: Session,
+        id: Id,
+        input: InputId,
+        binding: &Binding,
+        now_ms: i64,
+        update: impl FnOnce(&Writer<'_>) -> binding::Result<()>,
+    ) -> Result<()> {
         let actor = session.principal;
-        let instance = self.editable(actor, id)?;
-        let plan = self.plan(
-            self.admin
-                .current(instance.lineage)
-                .ok_or(INVALID)?
-                .plan_hash,
-        )?;
+        self.editable(actor, id)?;
+        let current = self.store.read(|s| s.instance(id))?.ok_or(INVALID)?;
+        let plan = self.plan(current.plan)?;
         if !plan
             .inputs
             .get(&input)
@@ -1349,6 +1405,7 @@ impl SpaceInstance {
         }
         self.write_admin(call, Change::Bind(id, input), |writer| {
             writer.rebind(id, input, binding)?;
+            update(writer)?;
             projection::publish(writer, projection::BINDINGS, rows)
         })
     }

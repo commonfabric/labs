@@ -142,3 +142,56 @@ pub fn complete(output: &QueryOutput) -> bool {
     }
     true
 }
+
+/// Resolve a listing's single mapped instance export. Ambiguous columns or
+/// multiple member reads cannot be attributed to one omission decision.
+pub fn listing_export(
+    plan: &VerifiedPlan,
+    query: QueryId,
+) -> Option<(FieldId, InterfaceId, ExportFieldId)> {
+    let window = plan.interface.listing_reads.get(&query)?;
+    let nodes = &plan.queries[&query].nodes;
+    let Operator::Window { ref from, .. } = nodes[window.0 as usize].operator else {
+        return None;
+    };
+    let Operator::Scan { relation } = nodes[from.node.0 as usize].operator else {
+        return None;
+    };
+    let mut reads = nodes
+        .iter()
+        .filter_map(|n| {
+            let Operator::Map { function, .. } = n.operator else {
+                return None;
+            };
+            Some(&plan.functions[function.0 as usize].body.instructions)
+        })
+        .flatten()
+        .filter_map(|i| {
+            let Operation::Library { op, .. } = i.operation else {
+                return None;
+            };
+            let (LibraryOpId::MEMBER_VALUE, ty, field) = op.member_parts()? else {
+                return None;
+            };
+            Some((ty, field))
+        });
+    let (ty, field) = reads.next()?;
+    if reads.next().is_some() {
+        return None;
+    }
+    let TypeDef::Reference {
+        kind: RefKind::Instance { interface },
+    } = plan.types[ty.0 as usize]
+    else {
+        return None;
+    };
+    let mut columns = plan.relations[&relation]
+        .fields
+        .iter()
+        .filter(|(_, def)| def.ty.ty == ty);
+    let (&via, _) = columns.next()?;
+    if columns.next().is_some() {
+        return None;
+    }
+    Some((via, interface, field))
+}

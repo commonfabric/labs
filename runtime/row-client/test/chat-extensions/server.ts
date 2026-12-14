@@ -126,7 +126,7 @@ async function grant(
   expect(JSON.parse(reply).status).toBe("committed");
 }
 
-/** Runs a prebuilt server with no build fallback and fails on new setting support. */
+/** Runs a prebuilt server with no build fallback with the requested deployment settings. */
 export async function deployment(
   enabled: boolean,
   visit: (
@@ -141,7 +141,7 @@ export async function deployment(
     Deno.env.get("CF_ROW_RELEASE_DIR") ??
       resolve(
         import.meta.dirname!,
-        "../../../../../compiled-row-v2/runtime/core/target/debug",
+        "../../../core/target/debug",
       ),
   );
   const cli = join(release, "cf-row");
@@ -167,26 +167,10 @@ export async function deployment(
   );
   const config = JSON.parse(await Deno.readTextFile(join(dir, "server.json")));
   const settings = { release_by_gesture: enabled, skip_for_integrity: enabled };
-  for (
-    const fields of [settings, { release_by_gesture: enabled }, {
-      skip_for_integrity: enabled,
-    }]
-  ) {
-    const setting = Object.keys(fields)[0];
-    const path = join(dir, "profile.json");
-    await Deno.writeTextFile(
-      path,
-      JSON.stringify({ ...config, ...fields }),
-    );
-    const response = await new Deno.Command(cli, {
-      args: ["serve", "--config", path, "--assets", assets],
-      signal: AbortSignal.timeout(5000),
-    }).output();
-    expect(response.success).toBe(false);
-    const reason = new TextDecoder().decode(response.stdout) +
-      new TextDecoder().decode(response.stderr);
-    expect(reason).toContain("unknown field `" + setting + "`");
-  }
+  await Deno.writeTextFile(
+    join(dir, "server.json"),
+    JSON.stringify({ ...config, ...settings }),
+  );
   const args = [
     "serve",
     dir,
@@ -199,6 +183,8 @@ export async function deployment(
   await withServer(cli, args, async (address) => {
     expect(address).toBe(host + ":" + port);
     const url = "http://" + address;
+    const profile = await fetch(url + "/api/composition-policy");
+    expect(await profile.json()).toEqual(settings);
     await visit(
       url,
       identity,

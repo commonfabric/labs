@@ -27,6 +27,7 @@ pub(crate) struct Read {
     pub(super) slot: ViewId,
     recipient: Recipient,
     pub positions: Positions,
+    pub(in crate::directory) dependencies: std::collections::BTreeSet<[u8; 32]>,
 }
 
 impl Read {
@@ -37,7 +38,6 @@ impl Read {
         options: &ReadOptions,
     ) -> Option<Self> {
         let browser = if peer.engine
-            && plan.branch.is_some()
             && crate::http::root_view(&plan.plan) == Some(ViewId(request.view))
             && plan
                 .plan
@@ -87,7 +87,12 @@ impl Read {
                 id: peer.id.to_vec(),
             }),
             positions: Positions::default(),
+            dependencies: Default::default(),
         })
+    }
+
+    pub(in crate::directory) fn paint(&mut self) -> Option<Vec<u8>> {
+        self.browser.as_mut()?.paint.take()
     }
 
     pub fn instance(&self) -> [u8; 32] {
@@ -123,9 +128,16 @@ impl Read {
                 &installed.plan,
                 self.instance,
             )?);
-            browser.attach(live, peer, demand.branch?, self.instance, self.hash);
+            browser.attach(
+                live,
+                peer,
+                demand.branch.unwrap_or(0),
+                self.instance,
+                self.hash,
+            );
             let projection = live.projection(peer, self.instance, &installed, true)?;
             self.positions = projection.positions;
+            self.dependencies.clone_from(&projection.dependencies);
             let bytes = browser.release(
                 live,
                 demand,
@@ -169,6 +181,7 @@ impl Read {
             world,
             mut labels,
             mut positions,
+            dependencies,
             classes,
             ..
         } = live.projection(
@@ -333,6 +346,7 @@ impl Read {
             tables.identifiers.extend(view.0.to_le_bytes());
             tables.identifiers.push(more.into());
         }
+        self.dependencies = dependencies;
         self.positions = positions;
         self.recipient = next;
         Some(bytes)

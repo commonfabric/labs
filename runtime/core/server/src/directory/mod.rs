@@ -334,7 +334,7 @@ mod routing;
 mod views;
 
 pub(crate) mod restore;
-pub use create::{CreationPolicy, Directory};
+pub use create::{CompositionPolicy, CreationPolicy, Directory};
 pub(crate) use routing::{DeliveryQueue, Peer};
 mod admin;
 mod branch;

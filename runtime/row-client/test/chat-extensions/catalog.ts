@@ -42,6 +42,31 @@ const survey = fromFileUrl(
   new URL("base/pattern-language/survey/chat-extensions/", root),
 );
 
+// An independent caller supplies both uncurried reaction kinds. Compile it
+// against the survey modules in the same signed source bundle as its imports.
+const publisher =
+  `import { handler, type InstanceRef, pattern, type PatternState } from "@commonfabric/pattern-language";
+import type { InstallTarget } from "./interfaces.ts";
+import { CoSign } from "./co-sign.tsx";
+import { Quote } from "./quote.tsx";
+
+interface Input {
+  chat: InstanceRef<InstallTarget>;
+}
+
+const petition = handler<void, Input>((_, { chat }) => {
+  chat.install({name:"Co-sign",kind:CoSign.bind({})});
+});
+const cite = handler<void, Input>((_, { chat }) => {
+  chat.install({name:"Quote",kind:Quote.bind({})});
+});
+
+export const Publisher = pattern((state: PatternState<Input>) => ({
+  petition: petition(state),
+  cite: cite(state),
+}));
+`;
+
 /** Requests a separate compiler invocation and checks its committed receipt. */
 export async function install(
   driver: RowDriver,
@@ -49,14 +74,18 @@ export async function install(
   lineage?: string,
 ) {
   const control = name === "shared-note";
-  const dir = control
+  const dir = name === "helpers"
+    ? import.meta.dirname!
+    : control
     ? fromFileUrl(new URL("patterns-row/apps/shared-note/", root))
     : survey;
   const entry = control ? "main.tsx" : name + ".tsx";
   const modules = new Map<string, Uint8Array<ArrayBuffer>>();
   const files = [entry];
   for (const file of files) {
-    const bytes = await Deno.readFile(join(dir, file));
+    const bytes = file === "publisher.tsx"
+      ? new TextEncoder().encode(publisher)
+      : await Deno.readFile(join(dir, file));
     modules.set(file, bytes);
     const source = new TextDecoder().decode(bytes);
     if (file === "chat.tsx") {

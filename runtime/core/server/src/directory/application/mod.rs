@@ -1,8 +1,11 @@
 //! Executes directory instances at the space writer's durable prefix. Only
 //! checked projections and durable receipts cross the socket boundary.
 
+mod compose;
 mod context;
 mod demand;
+pub(super) mod inputs;
+mod pattern;
 pub(super) use context::Edit;
 mod event;
 mod member;
@@ -50,6 +53,7 @@ pub(super) struct Worker {
     pub effects: std::sync::Arc<crate::connectors::Registry>,
     pub receipts: Receipts,
     pub pending: bool,
+    composition: super::CompositionPolicy,
 }
 
 impl Worker {
@@ -80,6 +84,7 @@ impl Worker {
             identity: store.space_identity()?,
             receipts,
             pending: false,
+            composition: policy.composition,
             effects: Default::default(),
             admission: ReadAdmission::open(store, config, Default::default())?,
             public,
@@ -88,6 +93,8 @@ impl Worker {
 }
 
 struct Projection {
+    borrowed: std::collections::BTreeSet<RelationId>,
+    external_fields: std::collections::BTreeSet<FieldUse>,
     contextual: context::Rows,
     local: Vec<ConfirmedRow>,
     policy: BrowserPolicy,
@@ -97,6 +104,8 @@ struct Projection {
     labels: LabelDictionary,
     classes: LabelStore,
     positions: Positions,
+    dependencies: std::collections::BTreeSet<[u8; 32]>,
+    omissions: BTreeMap<(QueryId, commonfabric_core_exec::RowKey), (PlanHash, ViewId)>,
 }
 
 // The short partition selects a user clock. Check the full principal and
@@ -112,6 +121,7 @@ pub(crate) fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u
 /// During merge the sequencer owns the main writer. Only branch reads
 /// need the space journal in addition to the current committed snapshot.
 struct Execution<'a> {
+    live: Option<&'a Live>,
     core: Option<&'a commonfabric_core_exec::space_instance::SpaceInstance>,
     reader: &'a std::cell::RefCell<commonfabric_core_store::binding::Reader>,
     application: &'a Worker,
@@ -135,6 +145,7 @@ impl Live {
 
     fn execution(&self) -> Execution<'_> {
         Execution {
+            live: Some(self),
             core: Some(&self.core),
             reader: &self.reader,
             application: &self.application,
@@ -149,13 +160,7 @@ impl Live {
         installed: &InstancePlan,
         skip: bool,
     ) -> Option<Projection> {
-        self.execution().project_for(
-            peer.session.principal,
-            Some(peer),
-            instance,
-            installed,
-            skip,
-        )
+        self.composed(peer, instance, installed, skip, LabelDictionary::new(), 0)
     }
 }
 
@@ -167,6 +172,25 @@ impl Execution<'_> {
         instance: [u8; 32],
         installed: &InstancePlan,
         skip: bool,
+    ) -> Option<Projection> {
+        self.project_with(
+            actor,
+            peer,
+            instance,
+            installed,
+            skip,
+            LabelDictionary::new(),
+        )
+    }
+
+    fn project_with(
+        &self,
+        actor: commonfabric_core_store::events::PrincipalId,
+        peer: Option<&Peer>,
+        instance: [u8; 32],
+        installed: &InstancePlan,
+        skip: bool,
+        mut labels: LabelDictionary,
     ) -> Option<Projection> {
         let plan = &installed.plan;
         let delegated = peer.filter(|_| installed.branch.is_none()).and_then(|p| {
@@ -180,7 +204,7 @@ impl Execution<'_> {
         let (store, head) = reader
             .read(|s| Ok((LabelStore::load(s), s.image_positions()?)))
             .ok()?;
-        let store = store.ok()?;
+        let mut store = store.ok()?;
         let mut rows = vec![];
         let configured = installed.ui.as_ref().is_some_and(Ui::configured);
         let owns = |relation: RelationId, id| {
@@ -213,8 +237,10 @@ impl Execution<'_> {
                 });
             }
         };
+        let mut dependencies = std::collections::BTreeSet::new();
+        let mut borrowed = std::collections::BTreeSet::new();
         let mut contextual = context::Rows::new();
-        let (bindings, positions) = if let Some((view, image)) = &installed.branch {
+        let (mut bindings, positions) = if let Some((view, image)) = &installed.branch {
             // The store offers checked point reads on a branch. Enumerate
             // candidates from the retained base and the staged overlay keys.
             let mut base = reader
@@ -289,35 +315,93 @@ impl Execution<'_> {
                 },
             )
         } else {
-            let bindings =
-                reader
-                    .read(|snapshot| {
-                        let relations = snapshot.relations();
-                        for (&relation, def) in &plan.relations {
-                            if def.scope == Scope::PerSession {
-                                continue;
-                            }
-                            let key = RelationKey {
-                                lineage: plan.header.lineage,
-                                relation,
-                            };
-                            // A release can introduce a relation before it has any rows.
-                            if !relations.contains(&key) && self.core.is_some_and(|core| {
+            let bindings = reader
+                .read(|snapshot| {
+                    let id = Id::from_bytes(instance);
+                    let mut bindings = if let Some(child) = snapshot.instance(id)? {
+                        snapshot.authenticated_bindings(child)?
+                    } else {
+                        snapshot.bindings(id)?
+                    };
+                    let relations = snapshot.relations();
+                    for (&relation, def) in &plan.relations {
+                        if def.scope == Scope::PerSession {
+                            continue;
+                        }
+                        let key = RelationKey {
+                            lineage: plan.header.lineage,
+                            relation,
+                        };
+                        // A release can introduce a relation before it has any rows.
+                        if !relations.contains(&key)
+                            && self.core.is_some_and(|core| {
                                 commonfabric_core_exec::space_instance::following::release_bytes(
                                     core.store(),
                                     installed.hash,
                                 )
                                 .is_ok_and(|r| r.is_some())
-                            }) {
-                                continue;
-                            }
-                            for row in snapshot.scan_relation(key)? {
-                                collect(key, row);
+                            })
+                        {
+                            continue;
+                        }
+                        let mut collection = None;
+                        for (&input, slot) in &plan.inputs {
+                            if let TypeDef::Reference {
+                                kind: RefKind::Collection { row_type },
+                            } = plan.types[slot.ty.0 as usize]
+                                && row_type == def.row_type
+                                && let Some(binding) = bindings.remove(&input)
+                            {
+                                let Source::Instance(edge) = binding.source else {
+                                    return Err(commonfabric_core_store::binding::Error::Format(
+                                        "Invalid collection",
+                                    ));
+                                };
+                                let source = Id::from_bytes(edge.instance);
+                                if edge.consumer == edge.provider {
+                                    let owner = snapshot.bindings(source)?;
+                                    if snapshot.instance_label(source)?.unwrap_or(0) != 0
+                                        || owner.contains_key(&input)
+                                        || inputs::roles(plan, &owner).is_none_or(|roles| {
+                                            Some(roles) != inputs::roles(plan, &bindings)
+                                        })
+                                    {
+                                        return Err(
+                                            commonfabric_core_store::binding::Error::Format(
+                                                "Changed collection authority",
+                                            ),
+                                        );
+                                    }
+                                }
+                                if edge.interface != row_type.0
+                                    || edge.label != 0
+                                    || def.scope != Scope::PerSpace
+                                    || !self.core.is_some_and(|c| {
+                                        c.live_instance(Id::from_bytes(edge.instance))
+                                    })
+                                {
+                                    return Err(commonfabric_core_store::binding::Error::Format(
+                                        "Unavailable collection",
+                                    ));
+                                }
+                                dependencies.insert(edge.instance);
+                                borrowed.insert(relation);
+                                collection = Some(edge.instance);
                             }
                         }
-                        snapshot.bindings(Id::from_bytes(instance))
-                    })
-                    .ok()?;
+                        for mut row in snapshot.scan_relation(key)? {
+                            if let Some(source) = collection {
+                                if row.owner != source {
+                                    continue;
+                                }
+                                row.owner = instance;
+                            }
+                            collect(key, row);
+                        }
+                    }
+                    Ok(bindings)
+                })
+                .ok()?;
             (
                 bindings,
                 Positions {
@@ -326,6 +410,11 @@ impl Execution<'_> {
                 },
             )
         };
+        if !configured && installed.branch.is_none() && !plan.interface.field_scopes.is_empty() {
+            reader
+                .read(|s| compose::flags(s, plan, &principal, &mut rows))
+                .ok()?;
+        }
         let mut policy = BrowserPolicy {
             instance,
             partition,
@@ -333,7 +422,6 @@ impl Execution<'_> {
             position: store.position(),
             ..Default::default()
         };
-        let mut labels = LabelDictionary::new();
         let clearance = crate::describe::clearance(actor, &store);
         // Skip queries operate on the visible set before windowing. Keep
         // exact queries and invocation inputs intact for their release check.
@@ -354,15 +442,87 @@ impl Execution<'_> {
             }
             rows = visible;
         }
-        for binding in bindings.values() {
-            let Source::Value(value) = &binding.source else {
-                return None;
+        let mut external = std::collections::BTreeSet::new();
+        for (&input, binding) in &mut bindings {
+            if let Source::Reference(edge) = &binding.source {
+                let live = self.live?;
+                let peer = peer?;
+                if installed.branch.is_some()
+                    || edge.writable
+                    || peer.session.acts_for
+                    || !peer.verified.unrestricted()
+                {
+                    return None;
+                }
+                let src = live
+                    .core
+                    .store()
+                    .read(|s| s.instance(Id::from_bytes(edge.instance)))
+                    .ok()??;
+                if !live.core.live_instance(src.id) {
+                    return None;
+                }
+                let key = RelationKey {
+                    lineage: src.lineage,
+                    relation: RelationId(edge.relation),
+                };
+                let stored = reader.read(|s| s.get(key, &edge.row)).ok()??;
+                if stored.owner != edge.instance
+                    || stored.partition != 0
+                    || stored.expiry.is_some_and(|t| t <= policy.time as i64)
+                {
+                    return None;
+                }
+                let mut label = store.label(edge.label)?.clone();
+                use commonfabric_core_store::labels::LabelPosition;
+                let labels = &mut store;
+                for position in [
+                    LabelPosition::RowExistence,
+                    LabelPosition::RowLink,
+                    if stored.field_labels.contains_key(&edge.field) {
+                        LabelPosition::Field(edge.field)
+                    } else {
+                        LabelPosition::RowDerived
+                    },
+                ] {
+                    let next = reader
+                        .read(|s| Ok(labels.row_label(s, key, &stored, position)))
+                        .ok()?
+                        .ok()?;
+                    label = labels.join(&label, &next).ok()?;
+                }
+                if !clearance.allows(labels.dictionary().resolve(&label).ok()?)
+                    || stored.reference_labels.contains_key(&edge.field)
+                {
+                    return None;
+                }
+                let class = labels.class_id(label.class_id())?;
+                let value = stored.fields.get(&edge.field)?.clone();
+                if inputs::has_reference(&value)
+                    || binding.fields.values().any(|f| *f != edge.field)
+                {
+                    return None;
+                }
+                dependencies.insert(edge.instance);
+                external.insert(input);
+                binding.source = Source::Value(commonfabric_core_store::instances::Labeled {
+                    value,
+                    label: class,
+                });
+            }
+            let class = match &binding.source {
+                Source::Value(value) => value.label,
+                Source::Instance(edge) => edge.label,
+                Source::Verb(edge) => edge.target.label,
+                _ => return None,
             };
-            if !clearance.allows(store.dictionary().resolve(store.label(value.label)?).ok()?) {
+            if !clearance.allows(store.dictionary().resolve(store.label(class)?).ok()?) {
                 return None;
             }
         }
-        if let Some(ui) = &installed.ui {
+        if !configured && inputs::uses_roles(plan) {
+            inputs::bind_roles(plan, &bindings, &mut policy, &store, actor)?;
+        } else if let Some(ui) = &installed.ui {
             ui.bind(plan, &mut policy, &store, actor)?;
         } else if plan
             .policies
@@ -384,6 +544,17 @@ impl Execution<'_> {
                 &mut rows,
                 &labels.public(),
             )?;
+        }
+        let mut external_fields = std::collections::BTreeSet::new();
+        for input in external {
+            let address = policy.inputs.get(&input)?;
+            let Source::Value(v) = &bindings[&input].source else {
+                return None;
+            };
+            external_fields.insert(address.clone());
+            let target = rows.iter_mut().find(|r| r.relation == address.relation)?;
+            target.row.fields.insert(address.field.0, v.value.clone());
+            target.row.field_labels.insert(address.field.0, v.label);
         }
         let local = if installed.ui.is_some() && skip {
             ui::local_rows(plan, &policy, &rows)
@@ -421,7 +592,40 @@ impl Execution<'_> {
                 }
             }
         }
+        let patterns = if let Some(live) = self.live
+            && installed.branch.is_none()
+        {
+            pattern::extract(live.core.store(), plan, &mut rows)?
+        } else {
+            vec![]
+        };
         let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
+        for item in patterns {
+            item.restore(self.live?, &mut world, &store, &mut labels)?;
+        }
+        inputs::attach(plan, &policy, &mut world)?;
+        if installed.branch.is_none() {
+            use commonfabric_core_store::sequencer::text;
+            for ((row, column), history) in &mut world.text {
+                let field = text::Field {
+                    relation: RelationKey {
+                        lineage: plan.header.lineage,
+                        relation: row.relation,
+                    },
+                    row: *row.id.as_bytes(),
+                    field: column.0,
+                };
+                history.floor = reader.read(|s| text::floor(s, field)).ok()?;
+                history.edits = reader
+                    .read(|s| text::since(s, field, history.floor))
+                    .ok()?
+                    .ok()?
+                    .into_iter()
+                    .map(|e| e.edit)
+                    .collect();
+            }
+        }
+        crate::exec_core::composition::Frame::prepare(plan, &mut world, &mut labels).ok()?;
         if let Some(id) = self.core.map(|c| c.space_id()) {
             world.wishes.reset(id);
         }
@@ -472,6 +676,8 @@ impl Execution<'_> {
             policy.access.display.push(fact);
         }
         Some(Projection {
+            borrowed,
+            external_fields,
             contextual,
             local,
             policy,
@@ -480,6 +686,8 @@ impl Execution<'_> {
             classes: store,
             session,
             home_inputs,
+            dependencies,
+            omissions: Default::default(),
             positions,
         })
     }
@@ -539,27 +747,43 @@ pub(crate) fn bind_inputs(
                     .map(InputId)
             };
             let input = slot("input")?;
-            let writable = slot("state")?;
-            let state = plan.inputs.get(&writable)?;
-            if !matches!(plan.types[state.ty.0 as usize], TypeDef::Reference {
-                kind: RefKind::Writable { row_type, field: f }
-            } if row_type == def.row_type && f == field)
-            {
-                return None;
+            if let Some(writable) = slot("state") {
+                let state = plan.inputs.get(&writable)?;
+                if !matches!(plan.types[state.ty.0 as usize], TypeDef::Reference {
+                    kind: RefKind::Writable { row_type, field: f }
+                } if row_type == def.row_type && f == field)
+                {
+                    return None;
+                }
+                policy.inputs.insert(writable, FieldUse { relation, field });
             }
             // An unbound wish reads the designated root. A synthetic
             // singleton containing undefined would shadow that lookup.
             if plan.inputs.get(&input)?.wish.is_none() || bindings.contains_key(&input) {
                 policy.inputs.insert(input, FieldUse { relation, field });
             }
-            policy.inputs.insert(writable, FieldUse { relation, field });
             if let Some(binding) = bindings.get(&input) {
-                let Source::Value(value) = &binding.source else {
-                    return None;
+                let (value, label) = match &binding.source {
+                    Source::Value(value) => (value.value.clone(), value.label),
+                    Source::Instance(edge) => (
+                        commonfabric_core_store::schema::Value::Ref(edge.instance),
+                        edge.label,
+                    ),
+                    Source::Verb(edge) => (
+                        commonfabric_core_store::schema::Value::Ref(edge.handle),
+                        edge.target.label,
+                    ),
+                    _ => return None,
                 };
-                seed.fields.insert(field.0, value.value.clone());
-                seed.field_labels.insert(field.0, value.label);
+                seed.fields.insert(field.0, value);
+                seed.field_labels.insert(field.0, label);
                 resolved += 1;
+            } else if column.storage == StorageClass::CollaborativeText && column.default.is_none()
+            {
+                seed.fields.insert(
+                    field.0,
+                    commonfabric_core_store::schema::Value::text(&Text::from("")),
+                );
             } else if let Some(id) = column.default {
                 let Constant::Value { value, .. } = &plan.constants[id.0 as usize] else {
                     return None;
@@ -572,9 +796,18 @@ pub(crate) fn bind_inputs(
             }
         }
         if let Some(existing) = rows.iter_mut().find(|r| r.relation == relation) {
-            for (&id, &label) in &seed.field_labels {
-                existing.row.fields.insert(id, seed.fields[&id].clone());
-                existing.row.field_labels.insert(id, label);
+            // A labeled absence is a committed write too. Only a missing
+            // column takes its initial value and provenance from the seed.
+            for (id, value) in seed.fields {
+                if !existing.row.field_labels.contains_key(&id)
+                    && let std::collections::btree_map::Entry::Vacant(slot) =
+                        existing.row.fields.entry(id)
+                {
+                    slot.insert(value);
+                    if let Some(label) = seed.field_labels.get(&id) {
+                        existing.row.field_labels.insert(id, *label);
+                    }
+                }
             }
         } else {
             seed.partition = if def.scope == Scope::PerSpace {
