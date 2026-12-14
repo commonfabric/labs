@@ -1,128 +1,62 @@
-# Wave 70c · Apps batch A
+# Apps batch A · Wave 71c
 
-At `dd40a1f5d8`, **0 of 15 whole apps pass, 15 are blocked**. The independent
-[Calendar event editor](calendar/event-detail.tsx) passes all three native cases
-in [its sibling test](calendar/event-detail.test.tsx). It covers one of 32
-original test files and 11 of 400 original assertion steps. The other 31 files
-and 389 steps remain open. Counts include repeated `{ assertion: … }` steps and
-exclude actions, presses, and renders. No test is dropped.
+**One of eight interactive apps passes. Seven remain blocked.**
+[Project List](project-list/main.tsx) passes three native cases. The independent
+[Calendar editor](calendar/event-detail.tsx) passes three more. Calendar's main
+entry remains blocked.
+
+Across the full batch, **1 of 15 whole apps passes and 14 remain blocked**.
+[Project List](project-list/PARITY.md) covers 12 original assertion steps and
+[Event Detail](calendar/PARITY.md) covers 11. Together these cover 2 of 32
+original test files and 23 of 400 assertion steps. The other 30 files and 377
+steps remain open. Counts include repeated `{ assertion: … }` steps and exclude
+actions, presses and renders. No original test is dropped.
+
+## Interactive apps
+
+All eight reduced tests pass at seed 0 with the supplied `cf-row test` on base
+`7ce9ba6705`. Each adds a row through a verb, checks the projected text, presses
+the named button and checks the resulting selection or removal. The
+[runner](../../runtime/core/workloads/src/pattern_test/controls.rs) traverses
+the mapped rows (LANG-53, LANG-56, LANG-93, LIFE-81). The table counts original
+files and assertion steps covered by retained tests only.
+
+| App                               | Passing control probe          | Files |  Steps | Whole app or remaining blocker       |
+| --------------------------------- | ------------------------------ | ----: | -----: | ------------------------------------ |
+| [Activity Log](#activity-log)     | `bob`                          |   0/1 |    0/7 | PLAN-61 · mentioned piece reference  |
+| [Bookmarks](#bookmarks)           | `Remove https://gamma.example` |   0/1 |    0/9 | LANG-55 · unregistered link preview  |
+| [Budget Tracker](#budget-tracker) | `Remove Tea`                   |   0/3 |   0/28 | PLAN-50 · confidential notes         |
+| [Calendar](#calendar)             | `Remove Standup`               |   1/2 |  11/40 | PLAN-61 · event instance creation    |
+| [Contacts](#contacts)             | `Delete Ada`                   |   0/2 |   0/23 | LANG-10 · contact reference at setup |
+| [Cozy Poll](#cozy-poll)           | `Remove Pho`                   |   0/5 |   0/51 | LIFE-78 · rendered vote chip styles  |
+| [Habit Tracker](#habit-tracker)   | `Delete Read`                  |   0/1 |   0/36 | LANG-116 · streak helper             |
+| [Project List](#project-list)     | `Remove Second`                |   1/1 |  12/12 | Pass                                 |
+| Total                             | 8/8                            |  2/16 | 23/206 | 1/8                                  |
 
 The
 [readiness rules](../../docs/specs/compiled-row-runtime/13-lifecycle-and-migration.md#rewritten-patterns)
-require both verb sends and rendered gestures. The
+require verb sends and rendered gestures. The
 [language contract](../../docs/specs/compiled-row-runtime/02-pattern-language.md#the-language-survey)
-requires access and visibility parity. An earlier successful send cannot replace
-a failed press. All failing probes were removed.
+requires access and visibility parity. The seven other apps in the full batch
+retain their Wave 70c findings. Locations refer to isolated probes run with
+`cf-row test --json main.test.tsx`. Exit 2 means compilation stopped and exit 1
+means setup or execution failed. All temporary probes are removed. Original test
+names omit the `.test.tsx` suffix. Numbers in parentheses count original
+assertion steps.
 
-## How to reproduce the shared failures
-
-Locations below refer to reduced, independent inputs to the Wave 69b prebuilt
-`cf-row test --json main.test.tsx` at seed 0. Exit 2 means compilation stopped
-before the test ran. Exit 1 means the plan compiled and a test step failed.
-These probes isolate mandatory operations. They are not complete test ports.
-Original test names below omit the `.test.tsx` suffix. Numbers in parentheses
-count original assertion steps.
-
-### Controls in lists
-
-Eight probes failed with exit 1 and the exact message
-`nested view needs a separate projection`. Each test first added a row and
-checked the projected text. The failing step was `owner.presses(button(...))`.
-The [runner](../../runtime/core/workloads/src/pattern_test/controls.rs#L59)
-walks the entire active template before matching controls. A separate press of a
-top-level `+ Label` beside an empty list failed the same way. See LANG-53,
-LANG-56, LANG-93, LIFE-40 and LIFE-81.
-
-| App            | Button in probe                | Location in main.test.tsx |
-| -------------- | ------------------------------ | ------------------------- |
-| activity-log   | `bob`                          | 7:80                      |
-| bookmarks      | `Remove https://gamma.example` | 7:114                     |
-| budget-tracker | `Remove Tea`                   | 7:86                      |
-| calendar       | `Remove Standup`               | 7:88                      |
-| contacts       | `Delete Ada`                   | 7:79                      |
-| cozy-poll      | `Remove Pho`                   | 7:80                      |
-| habit-tracker  | `Delete Read`                  | 7:81                      |
-| project-list   | `Remove Second`                | 7:86                      |
-
-The following pair reproduces the Project List failure. The other probes vary
-the row field and action. The list is populated through a handler, so the test
-reaches the control without supplying a row reference at setup.
-
-`main.tsx`
-
-```tsx
-/** @jsxImportSource @commonfabric/pattern-language */
-/** @jsxImportSourceTypes @commonfabric/pattern-language */
-
-import {
-  type Default,
-  handler,
-  pattern,
-  type PatternState,
-  UI,
-} from "@commonfabric/pattern-language";
-
-interface Row {
-  title: string;
-}
-type State = { items: Default<Row[], []> };
-const add = handler<{ title: string }, State>((e, s) => {
-  s.items.push({ title: e.title });
-});
-const remove = handler<{ item: Row }, State>(({ item }, s) => {
-  s.items.remove(item);
-});
-
-export default pattern((s: PatternState<State>) => {
-  const drop = remove(s);
-  return {
-    add: add(s),
-    labels: s.items.map((r) => r.title),
-    [UI]: (
-      <section>
-        {s.items.map((item) => (
-          <button
-            type="button"
-            onClick={() => drop({ item })}
-          >
-            Remove {item.title}
-          </button>
-        ))}
-      </section>
-    ),
-  };
-});
-```
-
-`main.test.tsx`
-
-```ts
-import { button, test } from "@commonfabric/pattern-language/test";
-import App from "./main.tsx";
-
-export const removal = test("removes the addressed project", (t) => {
-  const owner = t.owner("Ada");
-  const app = App({});
-  return [
-    owner.sends(app.add, { title: "Second" }),
-    owner.sees(app.labels, ["Second"]),
-    owner.presses(button("Remove Second")),
-    owner.sees(app.labels, []),
-  ];
-});
-```
+## Shared requirements
 
 ### Handler randomness and dates
 
-- **Randomness.** Activity Log, Cozy Poll, Project List and Reward Spinner each
-  failed on `s.roll = ctx.random()` in a handler with
+- **Randomness.** Activity Log, Cozy Poll and Reward Spinner each failed on
+  `s.roll = ctx.random()` in a handler with
   `main.tsx:7:12 [PLAN-4] call a resolved helper` (exit 2). LANG-33 requires
-  runtime-supplied, replayable draws. The first three use randomness for IDs.
+  runtime-supplied, replayable draws. The first two use randomness for IDs.
   Reward Spinner needs it for both prize selection and the reel.
-- **Dates.** Each date expression listed below failed with
-  `main.tsx:7:10 [Unresolved type] unsupported constructor Date` (exit 2) for a
-  numeric `s.ms`. These diagnostics concern specific methods. UTC ISO conversion
-  is a separate operation. LANG-47, the
+- **Dates.** The date probes give
+  `[Unresolved type] unsupported constructor Date` (exit 2) for a numeric
+  `s.ms`. These diagnostics concern specific methods. UTC ISO conversion is a
+  separate operation. LANG-47, the
   [Dates row](../../docs/specs/compiled-row-runtime/02-pattern-language.md#the-standard-library)
   and
   [VIEW-33](../../docs/specs/compiled-row-runtime/07-queries-views-and-rules.md)
@@ -146,9 +80,10 @@ require the actual request and result path.
 ### Activity Log
 
 [activity-log](../../patterns/apps/activity-log/activity-log.test.tsx) (7). The
-agent filter needs the list control above. The last 20 events use
-`new Date(s.ms).toLocaleString()`. Logging a referenced piece with
-`s.mentioned.push(e.pieceRef)` after checking for absence also fails with
+last 20 events use `new Date(s.ms).toLocaleString()`, which gives
+`main.tsx:6:10 [Unresolved type] unsupported constructor Date` (LANG-47,
+VIEW-33). Logging a referenced piece with `s.mentioned.push(e.pieceRef)` after
+checking for absence also fails with
 `main.tsx:1:1 [PLAN-61] append a row literal` (LANG-10, LANG-37). Copying the
 piece would break its identity. The favorite, wish, two distinct events, mention
 chip, filter and clear sequence remains open.
@@ -156,11 +91,10 @@ chip, filter and clear sequence remains open.
 ### Bookmarks
 
 [bookmarks](../../patterns/apps/bookmarks/bookmarks.test.tsx) (9).
-`<cf-link-preview url={b.url} />` gives
-`main.tsx:9:36 [Type error] unregistered component` (LANG-52, LANG-55). The test
-counts those previews and checks their URLs after blank and trimmed adds and
-each search. It also removes a filtered card by identity, which requires list
-activation.
+`<cf-link-preview url={item.url} />` gives
+`main.tsx:19:12 [Type error] unregistered component` (LANG-52, LANG-55). The
+test counts those previews and checks their URLs after blank and trimmed adds
+and each search. The removal must address the filtered card by identity.
 
 ### Budget Tracker
 
@@ -184,15 +118,20 @@ independently. See the [parity map](calendar/PARITY.md).
 - Creating a member with
   `s.events.push(EventDetail({title,date:e.date,time:e.time}))` on
   `Members<EventPiece>` gives `main.tsx:1:1 [PLAN-61] append a row literal`.
-  LANG-37, LANG-41 and LANG-62 require retaining an editable instance.
+  Binding the editor to a local variable before pushing it gives
+  `main.tsx:1:1 [PLAN-61] apply the pattern in a derived value`. Using
+  `Default<EventPiece[], []>` gives
+  `main.tsx:10:17 [Type error] InstanceRef is not assignable to Row`. LANG-37,
+  LANG-41 and LANG-62 require retaining an editable instance.
 - With membership supplied as input instead, the original notes update
-  `owner.sends(cal.events[0].setNotes, {notes:"Discuss Q2 roadmap"})` gives
-  `calendar.test.tsx:7:17 [LIFE-78] expected an instance export` (LANG-111,
+  `owner.sends(app.events[0].setNotes, {notes:"Discuss Q2 roadmap"})` gives
+  `main.test.tsx:7:13 [LIFE-78] expected an instance export` (LANG-111,
   LIFE-79). Sending to an independent editor does not test this path.
 - Grouping needs the dated headers, shading and middle-row removal. The UTC
   weekday probe uses
   `new Date(s.ms).toLocaleDateString("en-US", {timeZone:"UTC",weekday:"short",month:"short",day:"numeric"})`.
-  Even with equivalent UTC formatting the member and list failures remain.
+  Even with equivalent UTC formatting the member creation and verb failures
+  remain.
 
 ### Cheeseboard
 
@@ -224,7 +163,7 @@ invalid value {"company":"Widgets Inc","createdAt":0.0,"email":"conrad@testmail.
 ```
 
 The separate `owner.sees(field("Phone").value, "555-0100")` probe gives
-`main.test.tsx:7:22 [LIFE-78] expected an instance export`. The original checks
+`main.test.tsx:7:12 [LIFE-78] expected an instance export`. The original checks
 the rendered phone binding itself. Reading only the exported contact would miss
 a broken binding (LIFE-79, LIFE-81, LIFE-83).
 
@@ -234,34 +173,41 @@ a broken binding (LIFE-79, LIFE-81, LIFE-83).
 [host-controls](../../patterns/apps/cozy-poll/host-controls.test.tsx) (9),
 [main](../../patterns/apps/cozy-poll/main.test.tsx) (14),
 [multi-user](../../patterns/apps/cozy-poll/multi-user.test.tsx) (10),
-[view](../../patterns/apps/cozy-poll/view.test.tsx) (11). The vote and remove
-controls require list traversal. Reading `button("Okay with it").style` gives
-`main.test.tsx:7:22 [LIFE-78] expected an instance export`. LIFE-81 explicitly
-excludes styles. The test distinguishes Pho's dimmed chips from Ramen's
+[view](../../patterns/apps/cozy-poll/view.test.tsx) (11). The expression
+`owner.sees(button("Love it").style,"opacity: 0.4;")` gives
+`main.test.tsx:9:16 [LIFE-78] expected an instance export`. LIFE-81 explicitly
+excludes styles. The original test distinguishes Pho's dimmed chips from Ramen's
 unchanged chips. Preserve the profile picker, first joiner's host role, per-user
 membership, guest control absence, host checks in handlers, joined-only
 takeover, confirmations and vote visibility across users (LANG-12, LANG-30,
-LANG-113–115, LIFE-41).
+LANG-113–115, LIFE-41). Reading `s.profile[UI]` from a
+`Wish<{name:string},"home","profile">` gives
+`main.tsx:6:31 [Type error] Binding is not assignable to Number`. A wished name
+alone cannot provide the original create and pick controls.
 
 ### Habit Tracker
 
 [habit-tracker](../../patterns/apps/habit-tracker/habit-tracker.test.tsx) (36).
-Deleting and toggling inside a card require list activation. The test also
-checks colors in the seven-day strip and that an existing log reference survives
-a toggle and drives removal (LANG-36–37, LIFE-81). A module helper counting
-consecutive completions with a local counter and a bounded 365-day loop over UTC
-dates gives `main.tsx:17:16 [Type error] write in a derived value` when called
-from the output, including with readonly logs (LANG-45–46, LANG-116). The loop
-allows an incomplete today and stops at the first earlier gap.
+Reading `control("cell","14").style.backgroundColor` gives
+`main.test.tsx:9:16 [LIFE-78] expected an instance export`. The authoring type
+also gives `TS2339 [ERROR]: Property 'style' does not exist on type 'Control'.`
+The test checks colors in the seven-day strip and that an existing log reference
+survives a toggle and drives removal (LANG-36–37, LIFE-81). A module helper
+counting consecutive completions with a local counter and a bounded 365-day loop
+over UTC dates gives `main.tsx:15:16 [Type error] write in a derived value` when
+called from the output, including with readonly logs (LANG-45–46, LANG-116). The
+loop allows an incomplete today and stops at the first earlier gap.
 
 ### Project List
 
-[main](../../patterns/apps/project-list/main.test.tsx) (12). Both the row
-removal and top-level add failed in list probes. See also the handler randomness
-failure. Preserve the out-of-range no-op and a reference stashed before toggling
-that still matches, reads the update and locates the row for removal (LANG-10,
-LANG-36–37). Reading the first item again after toggling cannot prove that
-property.
+[main](../../patterns/apps/project-list/main.test.tsx) (12) passes through the
+[holder](project-list/holder.test.tsx) and
+[checklist](project-list/main.test.tsx) cases. The
+[parity map](project-list/PARITY.md) covers all 12 steps. A reference saved
+before either toggle still matches the row, reads its current completion and
+removes that row. All three add buttons and removal through a mapped control
+pass. Runtime row identity replaces the random text key (LANG-3, LANG-10,
+LANG-36–37, LANG-93).
 
 ### Reward Spinner
 
@@ -339,11 +285,11 @@ plain text (LANG-40, LIFE-79, LIFE-83).
 
 ## Verification scope
 
-The native editor suite contains 25 `sees` steps plus a policy refusal. The row
-check covers 11 entries across the checkout, including this editor. The initial
-`CARGO_TARGET_DIR` invocation started compiling Rust in the shared target and
-was stopped. For verification a temporary command adapter accepted only the
-checker's exact `cargo run` prefix and forwarded all compiler arguments to the
-supplied `debug/commonfabric-compiler`. The task still checks types, imports,
-plans, manifests and existing locks. The adapter is removed after each run. The
-test runner is the supplied `debug/cf-row` invoked directly.
+All six cases in the three retained test files pass with the prebuilt
+`debug/cf-row` at seeds 0 and 42. The 13 entries in
+`deno task check-row-patterns` include the calendar editor, the checklist and
+its reference holder. A temporary adapter forwards the task's exact `cargo run`
+compiler invocation to the prebuilt
+`$CARGO_TARGET_DIR/debug/commonfabric-compiler` with all compiler arguments
+intact. The task checks types, imports, plans, manifests and existing locks
+without rebuilding Rust.
