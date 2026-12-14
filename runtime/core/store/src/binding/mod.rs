@@ -1432,6 +1432,51 @@ impl Writer<'_> {
         })
     }
 
+    /// Retires a published site for bounded member drainage without dropping
+    /// its FTS table in a single transaction.
+    pub fn unpublish_text_site(&self, index: crate::search::Index) -> Result<()> {
+        self.write_op(|db| {
+            if !db
+                .query(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='text_sites'",
+                    [],
+                    |_| Ok(()),
+                )?
+                .is_empty()
+            {
+                db.execute("DELETE FROM text_sites WHERE idx=?", [index.id])?;
+            }
+            if !db
+                .query(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='search_formats'",
+                    [],
+                    |_| Ok(()),
+                )?
+                .is_empty()
+            {
+                db.execute("UPDATE search_formats SET ready=0 WHERE idx=?", [index.id])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Clears stale class mappings once every member of a site has been removed.
+    pub fn clear_text_classes(&self, index: crate::search::Index) -> Result<()> {
+        self.write_op(|db| {
+            if !db
+                .query(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='text_classes'",
+                    [],
+                    |_| Ok(()),
+                )?
+                .is_empty()
+            {
+                db.execute("DELETE FROM text_classes WHERE idx=?", [index.id])?;
+            }
+            Ok(())
+        })
+    }
+
     /// Reserves a posting index for one installed call site. Its definition
     /// includes the verified executable, so incompatible keys need a rebuild.
     pub fn prepare_text_site(

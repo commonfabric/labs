@@ -208,30 +208,78 @@ fn prepare(
     site: &Site,
     definition: &[u8],
 ) -> binding::Result<bool> {
-    // Only file-backed stores can have work left by an interrupted process.
+    // Only file-backed stores can have work left by an interrupted process or a
+    // retired/pre-lineage publication that would exceed the WAL budget to drop.
     if store.path().is_absolute() {
-        let db = rusqlite::Connection::open_with_flags(
-            store.path(),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        if db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='search_formats')",
-            [],
-            |r| r.get::<_, bool>(0),
-        )? && db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM search_formats
-             WHERE idx=? AND ready=0 AND fields=? AND sqlite=?)",
-            rusqlite::params![
-                site.index.id,
-                site.index.fields,
-                commonfabric_core_store::search::sqlite_version()
-            ],
-            |r| r.get::<_, bool>(0),
-        )? {
+        let mut drain = false;
+        {
+            let db = rusqlite::Connection::open_with_flags(
+                store.path(),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            if db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='search_formats')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )? {
+                let mut stmt = db.prepare(
+                    "SELECT ready FROM search_formats
+                     WHERE idx=? AND fields=? AND sqlite=?",
+                )?;
+                let ready = stmt
+                    .query_map(
+                        rusqlite::params![
+                            site.index.id,
+                            site.index.fields,
+                            commonfabric_core_store::search::sqlite_version()
+                        ],
+                        |r| r.get::<_, bool>(0),
+                    )?
+                    .next()
+                    .transpose()?;
+                match ready {
+                    Some(false) => drain = true,
+                    Some(true) => {
+                        let existing = if db.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='text_sites')",
+                            [],
+                            |r| r.get::<_, bool>(0),
+                        )? {
+                            db.prepare("SELECT definition FROM text_sites WHERE idx=?")?
+                                .query_map([site.index.id], |r| r.get::<_, Vec<u8>>(0))?
+                                .next()
+                                .transpose()?
+                        } else {
+                            None
+                        };
+                        if existing.as_deref() == Some(definition) {
+                            return Ok(false);
+                        }
+                        // A pre-lineage definition of the exact same plan and
+                        // query carries identical tokens that can be drained in
+                        // bounded batches without dropping the FTS table.
+                        if definition.len() > 32 && existing.as_deref() == Some(&definition[32..]) {
+                            drop(stmt);
+                            drop(db);
+                            store.write(|w| w.unpublish_text_site(site.index))?;
+                            drain = true;
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        if drain {
+            let db = rusqlite::Connection::open_with_flags(
+                store.path(),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
             let mut pending = db.prepare(
                 "SELECT r.relation, r.id FROM search_members m JOIN search_rows r ON r.n=m.n
                  WHERE m.idx=? LIMIT 8",
             )?;
+            let mut compact = true;
+            let mut drained = 0_usize;
             loop {
                 // Release the read snapshot before the writer may checkpoint.
                 let ids = pending
@@ -240,6 +288,9 @@ fn prepare(
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 if ids.is_empty() {
+                    drop(pending);
+                    drop(db);
+                    store.write(|w| w.clear_text_classes(site.index))?;
                     return Ok(true);
                 }
                 // An ordinal can be reassigned by a plan change. A missing
@@ -253,6 +304,14 @@ fn prepare(
                         .ok_or(Error::Format("Missing text backfill row"))?;
                     change(w, site, Some(&row), None)
                 })?;
+                drained += ids.len();
+                if compact && drained >= 64 {
+                    drained = 0;
+                    match store.write(|w| w.merge_text_index(site.index)) {
+                        Err(Error::WalBudgetExceeded) => compact = false,
+                        result => result?,
+                    }
+                }
             }
         }
     }
@@ -530,6 +589,35 @@ mod tests {
             assert_eq!(published, 0);
             assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
         }
+    }
+
+    #[test]
+    fn pre_lineage_large_published_text_site_rebuilds_within_wal_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let plan = search_plan();
+        let hash = executable_hash(&plan).unwrap();
+        let file = dir.path().join("search.plan");
+        std::fs::write(&file, encode_executable(&plan).unwrap()).unwrap();
+        let assets = PlanAssets::load(&[file]).unwrap();
+        let mut store = Store::open(&path).unwrap();
+        let site = large_backfill(&mut store, &plan, 960);
+        let full = definition(plan.header.lineage, hash, QUERY);
+        store
+            .write(|w| w.publish_text_site(site.index, &full[32..]))
+            .unwrap();
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        let mut sites = Sites::new();
+        let queries = [QUERY].into();
+        install(&mut store, &assets, &mut sites, None).unwrap();
+        assert!(sites.is_empty());
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        install(&mut store, &assets, &mut sites, Some((hash, &queries))).unwrap();
+        assert!(sites[&plan.header.lineage].contains_key(&QUERY));
+        assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
+        assert_matches_scan(&store, &plan, &sites[&plan.header.lineage], Some(1024));
     }
 
     #[test]
