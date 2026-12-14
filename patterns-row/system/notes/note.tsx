@@ -244,6 +244,8 @@ export default pattern((s: PatternState<Note>, { viewer }) => {
     title: s.title,
     content,
     summary: summary(content),
+    grep: (q: { query: string }) =>
+      content.split("\n").filter((line) => line.includes(q.query)),
     version: s.content.version,
     comments: s.comments.map((row) => ({
       id: row.id,

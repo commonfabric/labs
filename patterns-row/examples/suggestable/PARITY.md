@@ -11,5 +11,5 @@ additionally checks whitespace, credits and reader refusals.
 The pattern exposes the two pure helpers through a prompt and a running budget.
 Both use writer actions. The
 [model and HTTP report](../PART2-REPORT-llm-fetch.md) tracks the six generators,
-including why an empty prompt still consumes a model reply. The
+including the open context and control requirements. The
 [batch report](../PART2-REPORT-examples-b.md) covers the two candidate lists.
