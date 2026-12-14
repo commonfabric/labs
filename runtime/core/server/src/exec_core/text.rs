@@ -21,7 +21,7 @@ pub(super) fn install(
     for (hash, asset) in assets.roots() {
         let verified = asset.installed.verified();
         let plan = verified.executable();
-        for (&id, query) in &plan.queries {
+        'queries: for (&id, query) in &plan.queries {
             let Some(site) = Site::new(plan, query, ordinal) else {
                 continue;
             };
@@ -36,11 +36,18 @@ pub(super) fn install(
             let mut definition = hash.0.to_vec();
             definition.extend(id.0.to_le_bytes());
             definition.extend(commonfabric_core_store::search::sqlite_version().as_bytes());
-            if store.write(|w| w.prepare_text_site(site.index, &definition))? {
+            let relation = key(plan, site.relation);
+            // A single oversized projection can exceed even an indivisible
+            // batch. Keep the scan evaluator until the index can be published.
+            let rebuild = match prepare(store, relation, &site, &definition) {
+                Err(Error::WalBudgetExceeded) => continue,
+                result => result?,
+            };
+            if rebuild {
                 if demand.is_none() {
                     continue;
                 }
-                let relation = key(plan, site.relation);
+                let mut compact = true;
                 let mut reader = store.reader()?;
                 for class in reader.read(|s| s.live_classes(relation, Index::Owner, i64::MIN))? {
                     let mut cursor = None;
@@ -63,17 +70,24 @@ pub(super) fn install(
                         };
                         cursor = Some(last.clone());
                         for chunk in rows.chunks(8) {
-                            store.write(|w| {
-                                for (_, _, row) in chunk {
-                                    change(w, &site, None, Some(row))?;
-                                }
-                                Ok(())
-                            })?;
+                            match bounded_write(store, chunk, &|w, (_, _, row)| {
+                                change(w, &site, None, Some(row))
+                            }) {
+                                Err(Error::WalBudgetExceeded) => continue 'queries,
+                                result => result?,
+                            }
                         }
                         if rows.len() < 64 {
                             break;
                         }
-                        store.write(|w| w.merge_text_index(site.index))?;
+                        // An FTS merge target counts output pages only. If the
+                        // guard rolls it back, keep the searchable segments.
+                        if compact {
+                            match store.write(|w| w.merge_text_index(site.index)) {
+                                Err(Error::WalBudgetExceeded) => compact = false,
+                                result => result?,
+                            }
+                        }
                     }
                 }
                 store.write(|w| w.publish_text_site(site.index, &definition))?;
@@ -88,6 +102,84 @@ pub(super) fn install(
         store.write(|w| w.retire_text_sites(ordinal))?;
     }
     Ok(())
+}
+
+/// Reuses an unpublished FTS table after removing its partial projection.
+/// Dropping it with secure deletion can dirty every page in a single commit.
+/// Membership is the durable work list. A crash during removal leaves the
+/// remaining members, and only publication makes the site readable.
+fn prepare(
+    store: &mut Store,
+    relation: RelationKey,
+    site: &Site,
+    definition: &[u8],
+) -> binding::Result<bool> {
+    // Only file-backed stores can have work left by an interrupted process.
+    if store.path().is_absolute() {
+        let db = rusqlite::Connection::open_with_flags(
+            store.path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        if db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='search_formats')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM search_formats
+             WHERE idx=? AND ready=0 AND fields=? AND sqlite=?)",
+            rusqlite::params![
+                site.index.id,
+                site.index.fields,
+                commonfabric_core_store::search::sqlite_version()
+            ],
+            |r| r.get::<_, bool>(0),
+        )? {
+            let mut pending = db.prepare(
+                "SELECT r.relation, r.id FROM search_members m JOIN search_rows r ON r.n=m.n
+                 WHERE m.idx=? LIMIT 8",
+            )?;
+            loop {
+                // Release the read snapshot before the writer may checkpoint.
+                let ids = pending
+                    .query_map([site.index.id], |r| {
+                        Ok((r.get::<_, u32>(0)?, r.get::<_, [u8; 32]>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                if ids.is_empty() {
+                    return Ok(true);
+                }
+                // An ordinal can be reassigned by a plan change. A missing
+                // source projection requires the store's full reset.
+                if ids.iter().any(|(source, _)| *source != site.relation.0) {
+                    break;
+                }
+                bounded_write(store, &ids, &|w, &(_, id)| {
+                    let row = w
+                        .get(relation, &id)?
+                        .ok_or(Error::Format("Missing text backfill row"))?;
+                    change(w, site, Some(&row), None)
+                })?;
+            }
+        }
+    }
+    store.write(|w| w.prepare_text_site(site.index, definition))
+}
+
+/// Splits only a batch whose rollback the WAL guard confirmed. Variable
+/// term lengths mean that even a few rows can span hundreds of pages.
+fn bounded_write<T>(
+    store: &mut Store,
+    rows: &[T],
+    apply: &impl Fn(&Writer, &T) -> binding::Result<()>,
+) -> binding::Result<()> {
+    match store.write(|w| rows.iter().try_for_each(|row| apply(w, row))) {
+        Err(Error::WalBudgetExceeded) if rows.len() > 1 => {
+            let (a, b) = rows.split_at(rows.len() / 2);
+            bounded_write(store, a, apply)?;
+            bounded_write(store, b, apply)
+        }
+        result => result,
+    }
 }
 
 fn change(
@@ -245,9 +337,70 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_large_text_backfill_recovers_within_the_wal_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let plan = search_plan();
+        let hash = executable_hash(&plan).unwrap();
+        let file = dir.path().join("search.plan");
+        std::fs::write(&file, encode_executable(&plan).unwrap()).unwrap();
+        let assets = PlanAssets::load(&[file]).unwrap();
+        let site = Site::new(&plan, &plan.queries[&QUERY], 0).unwrap();
+        let relation = key(&plan, REL);
+        let mut store = Store::open(&path).unwrap();
+        store.install_plan(&plan).unwrap();
+        let indexes = store.indexes(relation).unwrap();
+        store
+            .write(|w| w.prepare_text_site(site.index, b"unfinished"))
+            .unwrap();
+        // Distinct long tokens keep the partial posting list larger than one WAL batch.
+        for start in (0..1024_u32).step_by(8) {
+            store
+                .write(|w| {
+                    for n in start..start + 8 {
+                        let mut id = [0; 32];
+                        id[..4].copy_from_slice(&n.to_be_bytes());
+                        let mut row = empty(id, [0; 32], 0, &indexes);
+                        let value = format!("alpha {n:04}{}", "x".repeat(3000));
+                        row.fields.insert(
+                            KEY.0,
+                            Stored::Text(Text::from(value.as_str()).index_key().to_vec()),
+                        );
+                        w.upsert(relation, &row)?;
+                        if n < 960 {
+                            change(w, &site, None, Some(&row))?;
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        drop(store);
+        for restart in 0..2 {
+            let mut store = Store::open(&path).unwrap();
+            let mut sites = Sites::new();
+            install(&mut store, &assets, &mut sites, None).unwrap();
+            assert_eq!(sites.is_empty(), restart == 0);
+            if restart == 0 {
+                drop(store);
+                store = Store::open(&path).unwrap();
+            }
+            install(
+                &mut store,
+                &assets,
+                &mut sites,
+                Some((hash, &[QUERY].into())),
+            )
+            .unwrap();
+            assert!(sites[&plan.header.lineage].contains_key(&QUERY));
+            assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
+            assert_matches_scan(&store, &plan, &sites[&plan.header.lineage], Some(1024));
+        }
+    }
+
+    #[test]
     fn indexed_text_matches_recomputation_after_edits_and_reopen() {
         let plan = search_plan();
-        let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
         let site = Site::new(&plan, &plan.queries[&QUERY], 0).unwrap();
         let sites = BTreeMap::from([(QUERY, site.clone())]);
         let dir = tempfile::tempdir().unwrap();
@@ -262,12 +415,12 @@ mod tests {
                 w.publish_text_site(site.index, b"test")
             })
             .unwrap();
-        for (id, value, class) in [
-            (1, "alphabet", 0),
-            (2, "alpha alpha", 0),
-            (3, "none", 0),
-            (1, "new", 0),
-            (3, "other", 1),
+        for (id, value, class, hits) in [
+            (1, "alphabet", 0, Some(1)),
+            (2, "alpha alpha", 0, Some(2)),
+            (3, "none", 0, Some(2)),
+            (1, "new", 0, Some(1)),
+            (3, "other", 1, None),
         ] {
             let mut row = empty([id; 32], [0; 32], 0, &indexes);
             row.fields
@@ -282,57 +435,74 @@ mod tests {
                 .unwrap();
             drop(store);
             store = Store::open(&path).unwrap();
-            store
-                .reader()
-                .unwrap()
-                .read(|snapshot| {
-                    let rows =
-                        snapshot
-                            .scan_relation(relation)?
-                            .into_iter()
-                            .map(|row| ConfirmedRow {
-                                relation: REL,
-                                row: row.into(),
-                            });
-                    let mut dictionary = LabelDictionary::new();
-                    let classes =
-                        BTreeMap::from([(1, dictionary.intern(private("other")).unwrap())]);
-                    let first = baseline(&plan);
-                    let world =
-                        client::materialize(&first.policy, &plan, rows, &mut dictionary, &classes)
-                            .unwrap();
-                    let (session, display) = first
-                        .policy
-                        .session(&first.session, 0, &dictionary)
-                        .unwrap();
-                    let identity = SpaceIdentity::new(&[9; 32]);
-                    let bindings = BTreeMap::new();
-                    let authority = BTreeMap::new();
-                    let postings = Postings {
-                        snapshot,
-                        sites: &sites,
-                        classes: &classes,
-                        expired: &Default::default(),
-                    };
-                    let mut read = |indexed: bool| {
-                        let mut evaluator = Evaluator::new(
-                            &verified, &world, &session, &identity, &bindings, &authority,
-                        );
-                        evaluator.postings = indexed.then_some(&postings);
-                        let mut counters = EvalCounters::default();
-                        let output =
-                            evaluator.query(QUERY, &[], &mut dictionary, 100000, &mut counters);
-                        if indexed {
-                            assert_eq!(counters.rows_scanned, 0);
-                        }
-                        views::pack(&evaluator, &display, VIEW, &output?, &mut dictionary)
-                    };
-                    let expected = read(false);
-                    assert_eq!(expected.is_ok(), class == 0);
-                    assert_eq!(read(true), expected);
-                    Ok(())
-                })
-                .unwrap();
+            assert_matches_scan(&store, &plan, &sites, hits);
         }
+    }
+
+    fn assert_matches_scan(
+        store: &Store,
+        plan: &ExecutablePlan,
+        sites: &BTreeMap<QueryId, Site>,
+        count: Option<usize>,
+    ) {
+        let verified = commonfabric_core_verify::verify_plan(plan).unwrap();
+        let relation = key(plan, REL);
+        store
+            .reader()
+            .unwrap()
+            .read(|snapshot| {
+                let rows = snapshot
+                    .scan_relation(relation)?
+                    .into_iter()
+                    .map(|row| ConfirmedRow {
+                        relation: REL,
+                        row: row.into(),
+                    });
+                let mut dictionary = LabelDictionary::new();
+                let classes = BTreeMap::from([(1, dictionary.intern(private("other")).unwrap())]);
+                let first = baseline(plan);
+                let world =
+                    client::materialize(&first.policy, plan, rows, &mut dictionary, &classes)
+                        .unwrap();
+                let (session, display) = first
+                    .policy
+                    .session(&first.session, 0, &dictionary)
+                    .unwrap();
+                let identity = SpaceIdentity::new(&[9; 32]);
+                let bindings = BTreeMap::new();
+                let authority = BTreeMap::new();
+                let postings = Postings {
+                    snapshot,
+                    sites,
+                    classes: &classes,
+                    expired: &Default::default(),
+                };
+                let mut read = |indexed: bool| {
+                    let mut evaluator = Evaluator::new(
+                        &verified, &world, &session, &identity, &bindings, &authority,
+                    );
+                    evaluator.postings = indexed.then_some(&postings);
+                    let mut counters = EvalCounters::default();
+                    let output = evaluator.query(
+                        QUERY,
+                        &[],
+                        &mut dictionary,
+                        100_000 * count.unwrap_or(1) as u64,
+                        &mut counters,
+                    );
+                    if indexed {
+                        assert_eq!(counters.rows_scanned, 0);
+                    }
+                    if let Some(n) = count {
+                        assert_eq!(output.as_ref().unwrap().rows.len(), n);
+                    }
+                    views::pack(&evaluator, &display, VIEW, &output?, &mut dictionary)
+                };
+                let expected = read(false);
+                assert_eq!(expected.is_ok(), count.is_some());
+                assert_eq!(read(true), expected);
+                Ok(())
+            })
+            .unwrap();
     }
 }
