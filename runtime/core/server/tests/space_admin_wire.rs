@@ -21,6 +21,7 @@ use commonfabric_core_exec::space_instance::{
 };
 use commonfabric_core_identity::{Delegation, DelegationId, Kind, MlDsa65Did, Scope, Target};
 use commonfabric_core_ir::bundle::content_hash;
+use commonfabric_core_server::directory::sharded_path;
 use commonfabric_core_server::{
     HostResult,
     auth::{Auth, PROTOCOL, did},
@@ -571,10 +572,7 @@ async fn authority_is_rechecked_for_every_directory_request() {
                 Outcome::Refused { .. }
             ));
             install(&mut device, target).await;
-            let data = dir
-                .path()
-                .join("directory/data")
-                .join(hex::encode(target.0));
+            let data = sharded_path(&dir.path().join("directory/data"), target.0);
             assert!(
                 !fs::read_dir(data)
                     .unwrap()
@@ -805,10 +803,7 @@ async fn instantiate_recovers_one_instance_after_interrupted_publication() {
     let m = instantiate(target, &lock, Default::default());
     let site = m.outcome_target().unwrap();
     let digest = content_hash(&[id(1), site, [2; 32]].concat());
-    let data = dir
-        .path()
-        .join("directory/data")
-        .join(hex::encode(target.0));
+    let data = sharded_path(&dir.path().join("directory/data"), target.0);
     let record = data.join(format!("receipt-{}", hex::encode(digest)));
     let start = now() / 1000 * 1000;
     let link = Delegation::issue(
@@ -1119,10 +1114,7 @@ async fn merge_reports_a_removal_already_committed_on_main_and_continues() {
     assert_eq!(reply.revision, Some(2));
     assert_eq!(result(&invoke(&mut owner, remove).await), &Value::Unit);
     let merge = event(target, 6, SpaceVerbId::Merge, one(bytes), None);
-    let data = dir
-        .path()
-        .join("directory/data")
-        .join(hex::encode(target.0));
+    let data = sharded_path(&dir.path().join("directory/data"), target.0);
     assert!(!data.join("cursor").exists());
     let merged = invoke(&mut owner, merge.clone()).await;
     assert_merge(result(&merged), &[Some(ReasonClass::NotFound), None]);
@@ -1215,10 +1207,7 @@ async fn mixed_merge(interrupt_replay: bool) {
         None,
     );
     let site = merge.outcome_target().unwrap();
-    let data = dir
-        .path()
-        .join("directory/data")
-        .join(hex::encode(target.0));
+    let data = sharded_path(&dir.path().join("directory/data"), target.0);
     let actor = PrincipalId(id(1));
     let database = data.join("space.sqlite");
     server.stop().await;
@@ -1640,10 +1629,7 @@ async fn sender_annotated_home_releases_offline_offers_and_spaces_only_to_the_bo
 
     // Both collection exports carry row references. Match each released
     // identity to its persisted record, including the authenticated issuer.
-    let data = dir
-        .path()
-        .join("directory/data")
-        .join(hex::encode(target.0));
+    let data = sharded_path(&dir.path().join("directory/data"), target.0);
     let store = Store::open(data.join("space.sqlite")).unwrap();
     let check = |name: &str, released: &[u8], expected: &[(&str, Value)]| {
         let number = lock.relations.active[name];
@@ -2198,7 +2184,7 @@ async fn binary_names_rows_sender_admission_and_delivery() {
         SettledState::Found(_)
     ));
     drop(server);
-    let data = dir.path().join("spaces/data").join(hex::encode(target.0));
+    let data = sharded_path(&dir.path().join("spaces/data"), target.0);
     for file in fs::read_dir(&data).unwrap() {
         let name = file.unwrap().file_name();
         assert!(
@@ -2362,11 +2348,7 @@ async fn binary_t_share_5_preview_and_redeem_retain_only_the_digest() {
     let committed = invoke(&mut guest, original.clone()).await;
     assert!(matches!(result(&committed), Value::Record(_)));
     drop(server);
-    let database = dir
-        .path()
-        .join("spaces/data")
-        .join(hex::encode(target.0))
-        .join("space.sqlite");
+    let database = sharded_path(&dir.path().join("spaces/data"), target.0).join("space.sqlite");
     let store = Store::open(&database).unwrap();
     let logged = digest(target.0, invitation, &secret);
     store
@@ -2528,11 +2510,7 @@ async fn binary_outcome_lookup_reclaims_expired_retries_and_preserves_recent_one
     drop(server);
     // Seed both sides of the production retention horizon without sleeping
     // for the full retry window or replacing the binary's clock.
-    let database = dir
-        .path()
-        .join("spaces/data")
-        .join(hex::encode(target.0))
-        .join("space.sqlite");
+    let database = sharded_path(&dir.path().join("spaces/data"), target.0).join("space.sqlite");
     let actor = PrincipalId(id(1));
     let verb = SpaceVerbId::Unname;
     let site = EventTarget {

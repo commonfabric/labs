@@ -23,6 +23,7 @@ import {
 } from "../../row-client/integration/directory.ts";
 import { RowDriver } from "../../row-client/src/driver/mod.ts";
 import { buildFixture } from "../../row-client/scripts/native-fixture.ts";
+import { spaceDatabase } from "../../row-client/scripts/space-path.ts";
 import {
   assetPath,
   buildManifest,
@@ -121,7 +122,7 @@ export async function withDirectory(
       target = await createSpace(url, identity, owner, lineage);
     });
     if (!target) throw new Error("Missing test space");
-    const db = dir + "/spaces/data/" + target.space + "/space.sqlite";
+    const db = spaceDatabase(dir, target.space);
     const installed = await new Deno.Command(fixture, {
       cwd: dir,
       args: [db],

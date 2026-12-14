@@ -1,7 +1,8 @@
 /** Runs private browser engines for the signed directory's history branches. */
 
-import { join } from "@std/path";
+import { dirname, join } from "@std/path";
 
+import { spacePath } from "../scripts/space-path.ts";
 import { RowDriver } from "../src/driver/mod.ts";
 import {
   decodeClientMessage,
@@ -59,22 +60,18 @@ async function forkEngine(
 ) {
   const temp = await Deno.makeTempDir();
   resources.defer(() => Deno.remove(temp, { recursive: true }));
-  const folder = join("spaces", "data", space);
-  const target = join(temp, folder);
+  const folder = spacePath(data, "data", space);
+  const target = spacePath(temp, "data", space);
   await Deno.mkdir(target, { recursive: true });
-  await Deno.mkdir(join(temp, "spaces", "records"));
-  for (const file of ["creation.json", join("spaces", "records", space)]) {
-    await Deno.copyFile(join(data, file), join(temp, file));
+  await Deno.copyFile(join(data, "creation.json"), join(temp, "creation.json"));
+  for (const tree of ["records", "restore"] as const) {
+    const copy = spacePath(temp, tree, space);
+    await Deno.mkdir(dirname(copy), { recursive: true });
+    await Deno.copyFile(spacePath(data, tree, space), copy);
   }
-  // Legacy sidecars only exist on pre-SPACE-20 spaces; ignore when absent.
-  for (
-    const file of [
-      join(folder, "space.sqlite.space"),
-      join(folder, "space.sqlite.ingress"),
-    ]
-  ) {
+  for (const file of ["space.sqlite.space", "space.sqlite.ingress"]) {
     try {
-      await Deno.copyFile(join(data, file), join(temp, file));
+      await Deno.copyFile(join(folder, file), join(target, file));
     } catch (error) {
       if (!(error instanceof Deno.errors.NotFound)) throw error;
     }
@@ -84,7 +81,7 @@ async function forkEngine(
     cwd: target,
     args: [
       "-readonly",
-      join(data, folder, "space.sqlite"),
+      join(folder, "space.sqlite"),
       ".backup space.sqlite",
     ],
   }).output();

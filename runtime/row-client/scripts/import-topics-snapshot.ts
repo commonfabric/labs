@@ -20,6 +20,7 @@ import {
 } from "../src/protocol/mod.ts";
 import { provision } from "../demo/serve.ts";
 import { connectDirectory, type SessionSigners } from "../demo/session.ts";
+import { spaceDatabase } from "./space-path.ts";
 import { build } from "./build-browser.ts";
 
 const root = fromFileUrl(new URL("../../../", import.meta.url));
@@ -331,7 +332,7 @@ export async function importTopics(
     await Deno.readTextFile(resolve(dir, "demo-spaces.json")),
   );
   const file = await Deno.stat(
-    resolve(dir, "spaces", "data", space, "space.sqlite"),
+    spaceDatabase(dir, space),
   );
   console.log({ sqliteBytes: file.size });
   if (!exercise) console.log(args.join(" "));

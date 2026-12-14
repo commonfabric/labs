@@ -6,6 +6,7 @@ use commonfabric_core_abi::space::{CreateResult, Genesis};
 use commonfabric_core_exec::space_instance::{PrincipalId, Session, SpaceInstance};
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::plan::ExecutablePlan;
+use commonfabric_core_server::directory::sharded_path;
 use commonfabric_core_server::{
     auth::hex,
     directory::{CreationPolicy, Directory},
@@ -17,9 +18,7 @@ pub fn id(n: u8) -> [u8; 32] {
     SigningKey::from_seed(&[n; 32]).did().digest()
 }
 pub fn path(dir: &Path, n: u8) -> PathBuf {
-    dir.join("spaces/data")
-        .join(hex(&id(n)))
-        .join("space.sqlite")
+    sharded_path(&dir.join("spaces/data"), id(n)).join("space.sqlite")
 }
 pub fn prefix(n: u8) -> String {
     format!("/spaces/{}", hex(&id(n)))
@@ -42,7 +41,7 @@ pub fn create(dir: &Path, n: u8, owner: &SigningKey, p: &ExecutablePlan) {
             creators: [(owner.did().to_string(), 256)].into(),
             ..Default::default()
         };
-        let mut directory = Directory::open(&dir.join("spaces"), settings).unwrap();
+        let directory = Directory::open(&dir.join("spaces"), settings).unwrap();
         assert!(matches!(
             directory.create(principal, &genesis).unwrap(),
             CreateResult::Created { .. }

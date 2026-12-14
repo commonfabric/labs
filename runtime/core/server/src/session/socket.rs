@@ -310,7 +310,7 @@ impl Routing {
         let directory = state.directory.shared.clone();
         let peer = self.peer.clone();
         let mut request = request;
-        let Some(admission) = directory.admit(&peer, &mut request) else {
+        let Some(admission) = directory.admit(&peer, &mut request, true) else {
             return Ok(());
         };
         let turn = directory.route(&peer, &request).await;

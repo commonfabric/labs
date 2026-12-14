@@ -6,6 +6,8 @@
 
 #[path = "support/connectors.rs"]
 mod connectors;
+#[path = "support/dormant.rs"]
+mod dormant;
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
@@ -16,6 +18,7 @@ mod installed;
 #[path = "support/socket.rs"]
 mod socket;
 
+use commonfabric_core_server::directory::sharded_path;
 use std::{
     collections::BTreeSet,
     fs,
@@ -673,7 +676,7 @@ async fn signed_directory_recovers_one_logical_delivery_and_releases_the_receive
 
         // A connector names an existing grant. Provision it under the
         // exclusive writer lock, independently of the signed genesis.
-        let data = root.join("spaces/data").join(hex(&space));
+        let data = sharded_path(&root.join("spaces/data"), space);
         let mut store = Store::open(data.join("space.sqlite")).unwrap();
         install_grant(&mut store, true);
         store.park().unwrap();
@@ -684,6 +687,13 @@ async fn signed_directory_recovers_one_logical_delivery_and_releases_the_receive
         let held = sink.accept().await;
         drop(child);
         drop((owner, refused, held));
+        let spaces = root.join("spaces");
+        let untouched = dormant::neighbors(&spaces);
+        // A restart without the connector must leave delivery recoverable.
+        drop(
+            commonfabric_core_server::directory::Directory::open(&spaces, Default::default())
+                .unwrap(),
+        );
 
         let (child, addr) = binary(root).await;
         let retry = sink.accept().await;
@@ -702,8 +712,9 @@ async fn signed_directory_recovers_one_logical_delivery_and_releases_the_receive
         drop((owner, child));
         let row = verify(&data, &sink, 0, false);
         assert!(first.rows.windows(32).any(|v| v == row));
-        let denied = root.join("spaces/data").join(hex(&neighbor));
+        let denied = sharded_path(&root.join("spaces/data"), neighbor);
         verify_refused(&denied, false);
+        untouched();
     })
     .await
     .unwrap();
@@ -719,7 +730,7 @@ async fn directory_publishes_a_live_reply_and_parks_before_the_next_read() {
         let (child, addr) = binary(root).await;
         let (space, entity) = create_root(addr, 10).await;
         drop(child);
-        let data = root.join("spaces/data").join(hex(&space));
+        let data = sharded_path(&root.join("spaces/data"), space);
         let mut store = Store::open(data.join("space.sqlite")).unwrap();
         install_grant(&mut store, true);
         store.park().unwrap();
@@ -790,9 +801,7 @@ async fn directory_demand(restart: bool) {
         let (child, addr) = binary(root).await;
         let (space, instance) = create_plan_root(addr, 10, plan.header.lineage).await;
         drop(child);
-        let path = root
-            .join("spaces/data")
-            .join(hex(&space))
+        let path = sharded_path(&root.join("spaces/data"),space)
             .join("space.sqlite");
         let mut store = Store::open(&path).unwrap();
         store
@@ -886,7 +895,7 @@ async fn branch_effect(granted: bool) {
     let (child, addr) = binary(root).await;
     let (space, instance) = create_root(addr, 10).await;
     drop(child);
-    let data = root.join("spaces/data").join(hex(&space));
+    let data = sharded_path(&root.join("spaces/data"), space);
     let path = data.join("space.sqlite");
     let mut store = Store::open(&path).unwrap();
     let admin = commonfabric_core_server::resolve::space_instance(&store).unwrap();

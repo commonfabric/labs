@@ -46,6 +46,28 @@ The server resolves relative paths from its working directory. Keep the seed,
 configuration and data outside the public asset tree. Keep the entire
 `data/spaces` subtree together when moving a stopped deployment.
 
+## Signed space storage
+
+Under `data/spaces`, the first two bytes of a space ID select two levels of
+directories. For an ID starting with `abcd`, the registration lives at
+`records/ab/cd/<id>`, the database at `data/ab/cd/<id>/space.sqlite`, and the
+restore journal at `restore/ab/cd/<id>`. Each leaf uses the full 64-character
+lowercase hexadecimal ID. Readers also accept flat entries directly under each
+tree. A deleted space keeps its registration tombstone.
+
+Include `catalog.sqlite` and its SQLite sidecars in the stopped deployment
+backup. A directory without a catalog requires a one-time scan to import
+registrations and recover writers. Subsequent starts reconcile only marked
+writers, interrupted creations and deletions, and pending effects. Disabling
+connectors leaves pending effects marked for recovery. The catalog also holds
+creator counts, revocations, one-shot wake deadlines and follow subscriptions.
+Deleting the catalog loses schedules and subscriptions.
+
+`Directory::reschedule` sets or cancels a wake. The parking thread waits for the
+earliest deadline and opens the due writer. `Directory::replace_follows` updates
+the subscriptions of one space together. `follows` and `followers` query them in
+either direction without opening space databases.
+
 ## Server settings
 
 The configuration rejects unknown fields.

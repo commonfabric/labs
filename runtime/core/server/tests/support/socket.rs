@@ -355,9 +355,11 @@ pub(super) fn open_files(root: &Path) -> Vec<String> {
         .flatten()
         .filter_map(|e| e.path().read_link().ok())
         .collect::<Vec<_>>();
+    // The directory catalog stays open independently of space writers.
+    let data = root.join("spaces/data");
     let mut files = paths
         .iter()
-        .filter(|p| p.starts_with(root) && p.extension().is_some_and(|s| s == "sqlite"))
+        .filter(|p| p.starts_with(&data) && p.extension().is_some_and(|s| s == "sqlite"))
         .map(|p| p.display().to_string())
         .collect::<Vec<_>>();
     files.sort();

@@ -34,6 +34,7 @@ export const App = pattern((s:PatternState<{title:string}>)=>({title:s.title}));
               space,
               requestId: 5,
               lockMode: "init",
+              condition: { kind: "first" },
               bundle: {
                 entry,
                 modules: new Map([[entry, new TextEncoder().encode(source)]]),

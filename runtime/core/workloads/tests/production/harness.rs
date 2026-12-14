@@ -388,15 +388,20 @@ impl Socket {
 }
 
 impl Socket {
-    /// Sends every event before consuming any reply, checking settlement order
-    /// independently of how the directory groups its deliveries.
+    /// Pipelines events up to the session mailbox capacity and checks their
+    /// settlement order across deliveries of any size.
     pub async fn pipeline(&mut self, events: Vec<Event>) -> Vec<EventOutcome> {
+        // The multiplexed socket closes a session whose 32-entry mailbox
+        // overflows. Keep the pipeline full as earlier outcomes arrive.
         let mut ids = Vec::new();
+        let mut outcomes = Vec::new();
         for event in events {
+            while ids.len() == outcomes.len() + 32 {
+                outcomes.extend(self.frame().await.outcomes);
+            }
             ids.push(event.id.clone());
             self.submit(event).await;
         }
-        let mut outcomes = Vec::new();
         while outcomes.len() < ids.len() {
             outcomes.extend(self.frame().await.outcomes);
         }

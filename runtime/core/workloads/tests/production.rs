@@ -199,12 +199,14 @@ async fn compiled_ballot_converges_recomputes_and_upgrades() {
         Stored::Ref(_)
     ));
     let serial_dir = module.dir.path().join("serial");
-    let space = commonfabric_core_server::auth::hex(&support::installed::id(support::SPACE));
+    let space = support::installed::id(support::SPACE);
+    let path = |tree: &str| {
+        commonfabric_core_server::directory::sharded_path(std::path::Path::new(tree), space)
+    };
     for file in [
-        format!("records/{space}"),
-        format!("data/{space}/space.sqlite"),
-        format!("data/{space}/space.sqlite.ingress"),
-        format!("data/{space}/space.sqlite.space"),
+        path("records"),
+        path("restore"),
+        path("data").join("space.sqlite"),
     ] {
         let copy = serial_dir.join("spaces").join(&file);
         std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
