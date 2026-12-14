@@ -1,10 +1,15 @@
-# Wave 69d — Product patterns
+# Wave 73a — Product patterns
 
-Base `compiled-row/v2` at `00c94d74d0`. Of 22 source modules, **1 is
-rebuilt-passing, 21 are blocked and 0 are rebuilt-failing**. One of 22 test
-modules has a complete native counterpart. **3 native tests passed, 0 failed.**
-All other original behaviors and tests remain required under LANG-78 and LIFE-39
-through LIFE-44. No partial port or diagnostic probe ships.
+Base `compiled-row/v2` at `fc32b89aa3`. Of 22 source modules, **5 are
+rebuilt-passing, 17 are blocked and 0 are rebuilt-failing**. Five of 22 test
+modules have native counterparts. **18 native tests passed, 0 failed.**
+
+Four of the eight primitives in this wave pass 15 native cases covering 102
+original assertions. Counter contributes the other three cases and 15 original
+assertions. The four blocked primitives account for 68 original assertions.
+Their prototypes are excluded. Other categories retain the Wave 69d assessment.
+All outstanding behavior remains required under LANG-78 and LIFE-39 through
+LIFE-44.
 
 ## Source and test map
 
@@ -19,22 +24,22 @@ diagnostics.
 
 ### Primitives
 
-| Source                          | Original test                                 | Status          | Pass/fail | Evidence and required behavior                                                                                                                                                                  |
-| ------------------------------- | --------------------------------------------- | --------------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `counter.tsx`                   | `counter.test.tsx` (15)                       | rebuilt-passing | 3/0       | [LANG-59](#counter). Defaults, separate instances, stepping, clamping, reset, flags and names.                                                                                                  |
-| `check-list.tsx`                | `check-list.test.tsx` (27)                    | blocked         | 0/0       | [LIFE-81](#row-controls). Held references survive toggles. Removing a seeded row must change the parent list. Keep quantity defaults, summary, counts, clear and blank Add.                     |
-| `option-picker.tsx`             | `option-picker.test.tsx` (11)                 | blocked         | 0/0       | [LANG-109](#selection). Keep the actual dropdown, leading None option, ordered items, write-through, rejected choice, clear and name.                                                           |
-| `dice-roller.tsx`               | `dice-roller.test.tsx` (10)                   | blocked         | 0/0       | [LANG-33](#randomness). Integer rolls, coin and d6 bounds, one-shot d20 override, original side count, caption and name.                                                                        |
-| `amount-ledger.tsx`             | `amount-ledger.test.tsx` (39)                 | blocked         | 0/0       | [LIFE-81](#row-controls) and [LIFE-78](#creation-and-rendering). Cent rounding, rendered totals and budget branches, blank inputs, parent writes and second identical Milk removal by identity. |
-| `bills-this-month.tsx`          | `bills-this-month.test.tsx` (26)              | blocked         | 0/0       | [LIFE-78](#creation-and-rendering). Gas, category and name matches, unrelated and ordinary rows, shared brands, short and tokenless names, amounts and empty message.                           |
-| `budget-vs-actual.tsx`          | `budget-vs-actual.test.tsx` (18)              | blocked         | 0/0       | [LIFE-78](#creation-and-rendering). Exact, normalized and alias matches, combined budgets, unmatched prototype names and displayed order after replacing spend.                                 |
-| `spend-by-category.tsx`         | `spend-by-category.test.tsx` (18)             | blocked         | 0/0       | [PLAN-61](#grouping) and [LIFE-78](#creation-and-rendering). Filter income before currency validation, change inclusion live, reorder after replacement and show mixed-currency errors.         |
-| `sortable-table.tsx`            | `sortable-table.test.tsx` (27)                | blocked         | 0/0       | [LANG-75](#sorting) and [LIFE-78](#creation-and-rendering). Numeric and text order, reversing, unknown column, added row, real header clicks, empty state and stored order.                     |
-| `source-row-count.tsx`          | `source-row-count.test.tsx` (27)              | blocked         | 0/0       | [LANG-108](#sqlite). One aggregate over all rows with all contributing labels. Preserve predicates, empty tables, forwarded inputs, rendering and table/column errors.                          |
-| `ledger-month-transactions.tsx` | `ledger-month-transactions.test.tsx` (30)     | blocked         | 0/0       | [LANG-108](#sqlite). Preserve the database's local month, `deleted = 0`, newest 500, status, pending, empty state and wrong-schema failure.                                                     |
-| `mailbox-month-headers.tsx`     | `mailbox-month-headers.test.tsx` (32)         | blocked         | 0/0       | [LANG-108](#sqlite). Header-only projection, sender join, timestamp fallback, `deleted_at IS NULL`, local month, negative limit, rendering and missing subject error.                           |
-| ↳ same source                   | `mailbox-month-headers-ceiling.test.tsx` (12) | blocked         | 0/0       | [LANG-108](#sqlite). Seed 600 messages. Requests for 100000, 500 and 3 must return 500, 500 and 3 newest rows with the exact boundary subjects.                                                 |
-| `demo/atoms-demo.tsx`           | `demo/atoms-demo.test.tsx` (4)                | blocked         | 0/0       | [PLAN-12](#composition). Requires all six real children, two independent scores (3 and 10) and both totals of 2 read through the embedded dice.                                                 |
+| Source                          | Original test                                 | Status          | Pass/fail | Evidence and required behavior                                                                                                                                         |
+| ------------------------------- | --------------------------------------------- | --------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `counter.tsx`                   | `counter.test.tsx` (15)                       | rebuilt-passing | 3/0       | [LANG-59](#counter). Defaults, separate instances, stepping, clamping, reset, flags and names.                                                                         |
+| `check-list.tsx`                | `check-list.test.tsx` (27)                    | rebuilt-passing | 3/0       | [Checklist](#checklist). Held references, seeded and external rows, quantities, counts, summary, clearing, drafts and reader refusals.                                 |
+| `option-picker.tsx`             | `option-picker.test.tsx` (11)                 | blocked         | 0/0       | [LANG-109](#selection). Keep the actual dropdown, leading None option, ordered items, write-through, rejected choice, clear and name.                                  |
+| `dice-roller.tsx`               | `dice-roller.test.tsx` (10)                   | blocked         | 0/0       | [LANG-33](#randomness). Integer rolls, coin and d6 bounds, one-shot d20 override, original side count, caption and name.                                               |
+| `amount-ledger.tsx`             | `amount-ledger.test.tsx` (39)                 | rebuilt-passing | 5/0       | [Amount ledger](#amount-ledger). Rounded rows, totals, budget branches, seeded and external writes, duplicate identity and reader refusals.                            |
+| `bills-this-month.tsx`          | `bills-this-month.test.tsx` (26)              | blocked         | 0/0       | [LANG-109](#bills-this-month). The empty-state message prop is required alongside payment matching, amounts and counts.                                                |
+| `budget-vs-actual.tsx`          | `budget-vs-actual.test.tsx` (18)              | rebuilt-passing | 4/0       | [Budget vs actual](#financial-reports). Exact, normalized and alias matches, grouped budgets, unmatched names and displayed order after replacing spending.            |
+| `spend-by-category.tsx`         | `spend-by-category.test.tsx` (18)             | rebuilt-passing | 3/0       | [Spend by category](#financial-reports). Income filtering, currency validation, live replacement, displayed order, mixed-currency alert and group totals.              |
+| `sortable-table.tsx`            | `sortable-table.test.tsx` (27)                | blocked         | 0/0       | [LANG-75](#sorting). Numeric and text order, reversal, unknown column, added row, real header clicks, empty state and stored order.                                    |
+| `source-row-count.tsx`          | `source-row-count.test.tsx` (27)              | blocked         | 0/0       | [LANG-108](#sqlite). One aggregate over all rows with all contributing labels. Preserve predicates, empty tables, forwarded inputs, rendering and table/column errors. |
+| `ledger-month-transactions.tsx` | `ledger-month-transactions.test.tsx` (30)     | blocked         | 0/0       | [LANG-108](#sqlite). Preserve the database's local month, `deleted = 0`, newest 500, status, pending, empty state and wrong-schema failure.                            |
+| `mailbox-month-headers.tsx`     | `mailbox-month-headers.test.tsx` (32)         | blocked         | 0/0       | [LANG-108](#sqlite). Header-only projection, sender join, timestamp fallback, `deleted_at IS NULL`, local month, negative limit, rendering and missing subject error.  |
+| ↳ same source                   | `mailbox-month-headers-ceiling.test.tsx` (12) | blocked         | 0/0       | [LANG-108](#sqlite). Seed 600 messages. Requests for 100000, 500 and 3 must return 500, 500 and 3 newest rows with the exact boundary subjects.                        |
+| `demo/atoms-demo.tsx`           | `demo/atoms-demo.test.tsx` (4)                | blocked         | 0/0       | [PLAN-4](#composition). Six real children, independent scores of 3 and 10 and both totals of 2 from the embedded dice.                                                 |
 
 ### Collection naming
 
@@ -74,51 +79,107 @@ by reference (LANG-59). The label is read only by the view and name. The
 - `oneSided` checks each missing bound independently and resets against a
   negative maximum.
 
+## Collection inputs and native tests
+
+Each new primitive has one implementation and two entry points. Use `main.tsx`
+for an independent instance with empty defaults. Import `bound.tsx` when the
+caller supplies a live collection (LANG-59). A defaulted collection takes
+initial values. Passing a parent collection to that slot in JSX produces
+`parent.tsx:1:1 [PLAN-7] invalid executable: Invalid(InvalidBinding)`. The
+required collection in the bound form accepts the reference.
+
+The native tests exercise the bound form with caller-supplied collection
+handles. They read the input collection through its projections after each
+write. The runner visits list rows within the selected instance. It skips child
+applications when matching controls, so selecting a child button from the parent
+gives `control not found; received []`. Separate parent checks are described
+under [Verification](#verification).
+
+An empty `fills(control(role, text), "")` on a node without an input binding
+requires a unique visible match in the active template. The runner derives the
+name from the rendered children and normalizes whitespace. The list assertions
+match the entire text in order. These steps issue no write. Shared writes
+require writer access. Drafts and selected references are session-scoped. Absent
+state uses `undefined` (LANG-96–98).
+
+### Checklist
+
+[Tests](primitives/check-list/main.test.tsx) for
+[CheckList](primitives/check-list/main.tsx) and its
+[bound form](primitives/check-list/bound.tsx) cover 27 original assertions.
+
+- `held` covers assertions 1–21. The edit selection stores the live row. Toggle
+  reads the held reference three times. Clear removes completed rows. The test
+  then removes the remaining selection, checks rendered counts and name, presses
+  Remove and submits an empty draft.
+- `seeded` covers 22–27. Removing Set table leaves Buy bread in the supplied
+  collection. Removing Passport by reference leaves Tickets in a second one.
+- `edits` also checks isolated drafts, duplicate titles, editing after another
+  writer removes a row, checkbox and clear controls and reader refusals. Edit
+  selects the row before its title and optional quantity accept changes.
+
+### Amount ledger
+
+[Tests](primitives/amount-ledger/main.test.tsx) for
+[AmountLedger](primitives/amount-ledger/main.tsx) and its
+[bound form](primitives/amount-ledger/bound.tsx) cover 39 original assertions.
+
+- `budget` covers 1–17 and 21–26, including both rendered budget branches, blank
+  additions, verb and button removal, and the sum of 0.1 and 0.2.
+- `rounding` covers 18–20. The compiler reports
+  `main.tsx:1:1 unsupported method toFixed on Number`. Formatting uses rounded
+  cents. A seeded 0.015 displays as $0.02 in both the row and total.
+- `seeded` covers 27–35, checking the supplied rows and totals after removing
+  Bread by button and by reference.
+- `duplicate` covers 36–39. Each session retains its latest addition as a row
+  reference. After pressing the second Milk row's Remove button the first
+  reference is at position zero and the second is absent.
+- `drafts` also checks currency, rounding on entry, form clearing, independent
+  inputs and reader refusals.
+
+### Financial reports
+
+A caller may designate a `source` principal to refresh inputs on the same
+instance. The source must also have writer access. With no source the reports
+refuse refreshes even from the owner. The views have no write controls. The
+reports group rows by selecting the first row of each group by identity, then
+aggregate matching rows. This can scan the input once per group.
+
+- [Budget vs actual](primitives/budget-vs-actual/main.tsx)
+  ([bound](primitives/budget-vs-actual/bound.tsx),
+  [tests](primitives/budget-vs-actual/main.test.tsx)). Of 18 original
+  assertions, `aliases` covers 1–9 including rendered order before and after
+  replacement, `unmatched` covers 10–11 and 18 including both prototype names,
+  and `kinds` covers 12–17 including the combined alias caption. `access` checks
+  disabled aliases and refused updates.
+- [Spend by category](primitives/spend-by-category/main.tsx)
+  ([bound](primitives/spend-by-category/bound.tsx),
+  [tests](primitives/spend-by-category/main.test.tsx)). Of 18 original
+  assertions, `included` covers 1–10 including live income inclusion and the
+  rendered order after replacement. `currencies` covers 11–18 including the
+  visible alert and excluded foreign income. `groups` checks repeated
+  categories, empty names, missing currencies, ties and refused writes.
+
 ## Native diagnostics and systemic gaps
 
-These are reduced probe locations, separate from original source locations.
-Bracketed rules come from compiler diagnostics. Requirement IDs in prose
-identify the relevant contract, including exclusions and gaps without a
-dedicated requirement. Runner setup and step failures have no compiler rule.
-Probes stop at the indicated gap and do not establish parity for later steps.
+Locations refer to reduced probes. The rule and message come from the native
+compiler. Each blocked item still requires all of its original assertions.
 
-### Row controls
+### Bills this month
 
-LANG-53, LANG-59, LANG-93 and LIFE-81/83 require the identity of the rendered
-row. After a successful add, both actual button activations failed.
-
-```text
-check-list/main.test.tsx:8:5 a.presses(button("Remove"))
-nested view needs a separate projection
-amount-ledger/main.test.tsx:6:95 owner.presses(button("Remove"))
-nested view needs a separate projection
-```
-
-An exported remove verb would miss the row binding and duplicate-row checks.
-
-### Creation and rendering
-
-LANG-8/9/59 and LIFE-78–81. The compiler accepted typed projections. Native test
-setup rejected these creation values at `main.test.tsx:1:1`, including value
-records declared with type aliases. Each fixture's name precedes its diagnostic.
+The runner accepts the original ordinary and gas header and transaction
+fixtures, including omitted optional fields. Assertion 5 reads the `message`
+property of `cf-empty-state` for the ordinary transaction. A paragraph with the
+same text cannot satisfy that component assertion.
 
 ```text
-amount-ledger
-invalid value {"amount":4.0,"label":"Bread"} for TypeId(3)
-bills-this-month
-invalid value {"sender":"billing@example.com","subject":"Gas bill"} for TypeId(2)
-budget-vs-actual
-invalid value {"budget":100.0,"category":"foodanddrink"} for TypeId(3)
-spend-by-category
-invalid value {"amount":20.0,"category_primary":"FOOD","iso_currency_code":"USD"} for TypeId(3)
-sortable-table
-invalid value [{"label":"Category","numeric":false},{"label":"Cost","numeric":true}] for TypeId(3)
+main.tsx:15:10 [Type error] unregistered component
+<cf-empty-state message="Nothing this month reads as a bill."/>
 ```
 
-Reading `gas[UI]` or `normalized[UI]` with `sees` also failed with
-`main.test.tsx:6:22 [LIFE-78] expected an instance export`. LANG-52 and
-LIFE-79/81/83 distinguish exported data from rendered output. Checking only
-numbers would miss missing text, wrong ordering and incorrect component props.
+The vendor and email classification probe passed with a paragraph. Scored
+pairing, shared brands, short and tokenless names, and all rendered amounts
+still require the complete suite.
 
 ### Selection
 
@@ -127,7 +188,7 @@ required `cf-select` items containing the placeholder and mapped options. A
 native select with mapped options also failed verification.
 
 ```text
-main.tsx:38:40 [Type error] invalid attribute items
+main.tsx:11:63 [Type error] invalid attribute items
 main.tsx:1:1 [PLAN-7] invalid executable: Invalid(QueryOperatorType)
 ```
 
@@ -144,24 +205,22 @@ isolated random draw, main.tsx:10:13 [PLAN-4] call a resolved helper
 workbench/start.ts:9:24 [PLAN-4] call a resolved helper
 ```
 
-### Grouping
-
-LANG-45/116, T-LANG-3 and PLAN-61. Returning `[...totals.values()]` from the
-spending helper failed with `main.tsx:1:1 [PLAN-61] expected an array element`.
-A separate filter and sum reached the creation failure above.
-
 ### Sorting
 
-LANG-75 and the standard library exclude `localeCompare`. Code point order can
-change the resulting order. LANG-55/109 also require registered components.
+The original text comparator and both components fail independently. The
+diagnostic positions below refer to `left.localeCompare(right)`,
+`cf-empty-state` and `cf-table`, respectively.
 
 ```text
-main.tsx:4:10 [Unresolved type] unsupported member localeCompare for String
-main.tsx:4:25 [Type error] unregistered component
+main.tsx:15:55 [Unresolved type] unsupported member localeCompare for String
+main.tsx:23:79 [Type error] unregistered component
+main.tsx:23:103 [Type error] unregistered component
 ```
 
-Both `cf-table` and `cf-empty-state` gave the second diagnostic independently. A
-native header projection reached the column creation failure above.
+Code point comparison can change text order. Native table markup would drop
+assertions that inspect the two component types. The row order must also change
+in storage. Assigning a sorted array directly to the collection gave
+`main.tsx:17:9 [Type error] Array is not assignable to Collection`.
 
 ### SQLite
 
@@ -181,18 +240,17 @@ projection boundaries and the labels on aggregate reads.
 
 ### Composition
 
-LANG-54/59 and PLAN-12. A host applying two dice at separate JSX sites and the
-counter with literal configuration hit these independent diagnostics.
+The demo depends on SortableTable, OptionPicker and DiceRoller in addition to
+the three passing children. A reduced die for the demo fails at the replayable
+event draw, even with a valid side count.
 
 ```text
-demo-probe.tsx:21:7 [PLAN-12] indistinguishable applications, use separate declarations
-demo-probe.tsx:1:1 [PLAN-61] pass a field for child handler state
+main.tsx:7:21 [PLAN-4] call a resolved helper
+s.value=Math.floor(ctx.random()*(faces>0?faces:6))+1;
 ```
 
-The second occurs for `step={5} min={0}`. A reduced counter-only host with a
-bound score, a step field and optional minimum compiled and read the two initial
-scores successfully. This does not cover the demo's other children or prove
-nested button delivery.
+A host with constant dice or omitted children cannot establish the four original
+assertions about the two complete host instances.
 
 ### Allocation and membership
 
@@ -283,14 +341,17 @@ sessions.ts:17:8 [Unresolved type] unresolved name encodeURIComponent
 
 ## Verification
 
-- `deno task check-row-patterns` verified 10 entries and 22 plans, including
-  Counter's single plan. The task calls `cargo run`. A temporary launcher
-  forwarded its compiler arguments directly to the supplied
-  `compiled-row-v2/runtime/core/target/debug/commonfabric-compiler` to avoid a
-  Rust rebuild. The checks and their input files were unchanged.
-- From the same debug directory, `cf-row test --json` on
-  `patterns-row/product/primitives/counter/main.test.tsx` passed 3/3 with
-  seed 0. The plain evaluator exercised five button presses on the same source
-  and checked the parent value, name and disabled states each time.
-- Host boundary, pattern tiers and append-only baselines passed against the
-  checkout. No browser or deployment verification ran.
+- `deno task check-row-patterns` verified 35 entries and 52 plans, including
+  nine product entries and 13 product plans. A temporary launcher forwarded the
+  task's Cargo invocation to the prebuilt `commonfabric-compiler` in
+  `compiled-row-v2/runtime/core/target/debug`. No Rust build ran.
+- The same directory's `cf-row test` passed all 18 cases in five product test
+  modules with seed 0, including the unchanged Counter suite.
+- Separate temporary native hosts compiled and instantiated all four collection
+  bindings. The plain evaluator mounted the actual checklist and ledger in
+  parents, clicked Remove in each view and checked the surviving parent row by
+  object identity for Buy bread, Cheese and the first Milk. The plain evaluator
+  uses a fixture collection. It does not establish native event delivery across
+  an application boundary.
+- Host boundary, pattern tiers and append-only baselines passed. No browser or
+  deployment verification ran.
