@@ -68,8 +68,7 @@ export async function pairWithService(options: PairOptions): Promise<Paired> {
   }
   const held = await existingIdentity(options.keyfile);
   if (held === undefined) await preparePlace(options.keyfile);
-  let pkcs8: Uint8Array;
-  let did: PrincipalDID;
+  let identity: Identity;
   try {
     const request = { code, loomUrl };
     const key = await redeemPairingCode(
@@ -77,14 +76,14 @@ export async function pairWithService(options: PairOptions): Promise<Paired> {
       { name: "cf", platform: Deno.build.os },
       options.fetch,
     );
-    pkcs8 = key.pkcs8;
-    did = (await identityOfRedeemedKey(request, key)).did();
+    identity = await identityOfRedeemedKey(request, key);
   } catch (error) {
     if (error instanceof LoomPairingError) {
       throw new PairingError(error.message);
     }
     throw error;
   }
+  const did = identity.did();
   if (held !== undefined) {
     if (held === did) return { did, wrote: false };
     throw new PairingError(
@@ -95,7 +94,8 @@ export async function pairWithService(options: PairOptions): Promise<Paired> {
     );
   }
   try {
-    await Deno.writeFile(options.keyfile, pkcs8, {
+    // The key as `cf` read it, without anything the service sent around it.
+    await Deno.writeFile(options.keyfile, identity.toKeyFile(), {
       createNew: true,
       mode: 0o600,
     });
@@ -152,9 +152,10 @@ async function existingIdentity(
   }
   try {
     return (await Identity.fromKeyFile(bytes)).did();
-  } catch {
+  } catch (error) {
     throw new PairingError(
-      `${keyfile} exists and holds no key; cf will not write over it.`,
+      `${keyfile} exists and holds no key cf can read ` +
+        `(${(error as Error).message}); cf will not write over it.`,
     );
   }
 }
