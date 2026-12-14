@@ -13,6 +13,7 @@ struct Projection {
     holes: Map<HoleId, Hole>,
     affected: Map<InputId, Set<HoleId>>,
     nodes: u32,
+    editors: PlanMap<HoleId, InputId>,
     deferred: Map<FieldId, TypeId>,
 }
 
@@ -25,6 +26,7 @@ impl Projection {
             holes: Map::new(),
             affected: Map::new(),
             nodes: 0,
+            editors: PlanMap::new(),
             deferred: Map::new(),
         }
     }
@@ -243,6 +245,70 @@ impl<'a> Lower<'a, '_> {
             };
         if handler.is_none() {
             let callee = invocation.map_or(e, |c| &c.callee);
+            if let Some(Binding::Field(name)) = self.binding(f, callee)
+                && let Some(slot) = self.state.get(&name)
+                && let TypeDef::Reference {
+                    kind: RefKind::Verb { signature },
+                } = self.plan.types[self.plan.inputs[&slot.input].ty.0 as usize]
+            {
+                let input = slot.input;
+                let TypeDef::Signature { parameters, .. } = &self.plan.types[signature.0 as usize]
+                else {
+                    return Err(f.fail("invalid verb"));
+                };
+                let argument_row_type = parameters[0];
+                let TypeDef::Row { fields } = self.plan.types[argument_row_type.0 as usize].clone()
+                else {
+                    return Err(f.fail("expected an event row"));
+                };
+                let mut arguments = Map::new();
+                let call = invocation.ok_or_else(|| f.fail("supply the verb arguments"))?;
+                let Ty::Verb(event) = self.graph.operation(&f.file, call)? else {
+                    return Err(f.fail("expected a verb"));
+                };
+                let names = event
+                    .fields()
+                    .ok_or_else(|| f.fail("expected a record event"))?
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let [Argument::ObjectExpression(record)] = call.arguments.as_slice() else {
+                    return Err(f.fail("pass a record event"));
+                };
+                for prop in &record.properties {
+                    let ObjectPropertyKind::ObjectProperty(prop) = prop else {
+                        return Err(f.fail("name each event field"));
+                    };
+                    let key = prop
+                        .key
+                        .static_name()
+                        .ok_or_else(|| f.fail("expected a named event argument"))?;
+                    let id = FieldId(
+                        names
+                            .iter()
+                            .position(|n| n == &key)
+                            .ok_or_else(|| f.fail("unknown event field"))?
+                            as u32,
+                    );
+                    let value = self.expected(f, &prop.value, fields[&id].ty)?;
+                    arguments.insert(
+                        id,
+                        EventArgument::Column {
+                            field: p.column(value),
+                        },
+                    );
+                }
+                return Ok(EventBinding {
+                    target: EventBindingTarget::VerbRef {
+                        reference: commonfabric_core_ir::plan::Binding::Input { input },
+                    },
+                    argument_row_type,
+                    arguments,
+                    lookups: vec![],
+                    session_reads: Set::new(),
+                    prediction: Prediction::ConfirmedOnly,
+                });
+            }
             if let Expression::StaticMemberExpression(m) = callee.get_inner_expression()
                 && matches!(
                     self.graph.checked(&f.file, m.object.span())?,
@@ -393,6 +459,12 @@ impl<'a> Lower<'a, '_> {
             }
         }
         self.prediction_holes(&mut root, &p.affected);
+        if !p.editors.is_empty() {
+            self.plan
+                .interface
+                .region_editors
+                .insert(id, std::mem::take(&mut p.editors));
+        }
         self.plan.templates.insert(
             id,
             TemplateDef {
@@ -909,16 +981,11 @@ impl<'a> Lower<'a, '_> {
                                 return Err(f.fail("bind the editor to a stored Text field"));
                             };
                             let slot = &self.state[&name];
-                            self.plan
-                                .interface
-                                .text_editors
-                                .entry(p.view)
-                                .or_default()
-                                .insert(
-                                    hole,
-                                    slot.writable
-                                        .ok_or_else(|| f.fail("editor needs a writable field"))?,
-                                );
+                            p.editors.insert(
+                                hole,
+                                slot.writable
+                                    .ok_or_else(|| f.fail("editor needs a writable field"))?,
+                            );
                         }
                         Attribute::Hole { hole }
                     }
@@ -1023,6 +1090,60 @@ impl<'a> Lower<'a, '_> {
         Ok((argument, parameter, value.trace))
     }
 
+    pub(super) fn member_inputs(&mut self, root: &str) -> Result<()> {
+        for (name, slot) in &self.state {
+            let ty = self.plan.inputs[&slot.input].ty;
+            if let TypeDef::Reference {
+                kind: RefKind::Instance { interface },
+            } = self.plan.types[ty.0 as usize]
+            {
+                for field in self.plan.interface.requires[&interface].outputs.values() {
+                    let label = String::from_utf16(&field.name.current.to_utf16())
+                        .map_err(|_| Error::error("", "PLAN-14", "invalid output name"))?;
+                    let input =
+                        InputId(self.lock.exports.active[&format!("member:{root}.{name}.{label}")]);
+                    let ty = if field.ty.optional {
+                        let ty = TypeDef::Optional { value: field.ty.ty };
+                        TypeId(
+                            self.plan
+                                .types
+                                .iter()
+                                .position(|t| *t == ty)
+                                .unwrap_or_else(|| {
+                                    self.plan.types.push(ty);
+                                    self.plan.types.len() - 1
+                                }) as u32,
+                        )
+                    } else {
+                        field.ty.ty
+                    };
+                    self.plan.inputs.insert(
+                        input,
+                        InputDef {
+                            wish: None,
+                            scope: None,
+                            ty,
+                            kind: if matches!(
+                                self.plan.types[ty.0 as usize],
+                                TypeDef::Reference { .. }
+                            ) {
+                                InputKind::Reference {
+                                    reads: Set::new(),
+                                    writes: Set::new(),
+                                }
+                            } else {
+                                InputKind::Value
+                            },
+                            default: None,
+                            requires_integrity: field.ty.requires_integrity,
+                        },
+                    );
+                    self.projections.insert((name.clone(), label), input);
+                }
+            }
+        }
+        Ok(())
+    }
     pub(super) fn outputs(
         &mut self,
         file: &str,
@@ -1137,23 +1258,10 @@ impl<'a> Lower<'a, '_> {
                 for field in self.plan.interface.requires[&interface].outputs.values() {
                     let label = String::from_utf16(&field.name.current.to_utf16())
                         .map_err(|_| f.fail("invalid output name"))?;
-                    let input =
-                        InputId(self.lock.exports.active[&format!("member:{root}.{name}.{label}")]);
-                    let ty = field.ty.ty;
-                    self.plan.inputs.insert(
-                        input,
-                        InputDef {
-                            wish: None,
-                            scope: None,
-                            ty,
-                            kind: InputKind::Value,
-                            default: None,
-                            requires_integrity: field.ty.requires_integrity,
-                        },
-                    );
+                    let input = self.projections[&(name.clone(), label.clone())];
+                    let ty = self.plan.inputs[&input].ty;
                     let value = f.param(ty);
                     f.slots.insert(format!("{name}.{label}"), value.clone());
-                    self.projections.insert((name.clone(), label), input);
                     parameters.push(Parameter {
                         id: ParameterId(value.id.0),
                         source: ParameterSource::Input { input },
@@ -1978,7 +2086,11 @@ fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<(
             }
         }
         Loop { initial, .. } => initial.iter_mut().for_each(visit),
-        NumberArithmetic { left, right, .. }
+        RequireIntegrity {
+            value: left,
+            meets: right,
+        }
+        | NumberArithmetic { left, right, .. }
         | NumberCompare { left, right, .. }
         | IntCompare { left, right, .. }
         | IntArithmetic { left, right, .. }
@@ -2014,7 +2126,8 @@ fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<(
             visit(left);
             visit(right)
         }
-        FieldGet { reference: value }
+        LabelMeets { value, .. }
+        | FieldGet { reference: value }
         | ToVector { numbers: value }
         | ContextNumber { value }
         | ReasonIs { value, .. }

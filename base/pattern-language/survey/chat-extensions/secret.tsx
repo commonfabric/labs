@@ -5,6 +5,7 @@
 
 // deno-lint-ignore cf-package/no-self-import -- This survey exercises the public authoring entry point.
 import {
+  type AllowListingSkip,
   type AnyOf,
   type Confidential,
   pattern,
@@ -16,8 +17,14 @@ import {
 type Audience = readonly [
   AnyOf<
     readonly [
-      { type: "https://commonfabric.org/cfc/survey/Sender" },
-      { type: "https://commonfabric.org/cfc/survey/Recipient" },
+      {
+        type: "https://commonfabric.org/cfc/atom/User";
+        subject: { input: "sender" };
+      },
+      {
+        type: "https://commonfabric.org/cfc/atom/User";
+        subject: { input: "recipient" };
+      },
     ]
   >,
 ];
@@ -38,8 +45,10 @@ interface Input {
 }
 
 /** Private preview derived from the sender's text. */
-export const Secret = pattern((state: PatternState<Input>) => {
-  const summary: Confidential<string, Audience> =
-    state.content.split("\n", 1)[0];
-  return { summary, activity: state.activity };
-});
+export const Secret = pattern(
+  (state: PatternState<AllowListingSkip<Input>>) => {
+    const summary: Confidential<string, Audience> =
+      state.content.split("\n", 1)[0];
+    return { summary, activity: state.activity };
+  },
+);

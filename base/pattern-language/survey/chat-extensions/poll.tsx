@@ -5,6 +5,7 @@
 
 // deno-lint-ignore cf-package/no-self-import -- This survey exercises the public authoring entry point.
 import {
+  type AllowListingSkip,
   type Confidential,
   type Default,
   handler,
@@ -19,7 +20,10 @@ import {
 
 /** Audience named by this instance's reader roster. */
 type Readers = readonly [
-  { type: "https://commonfabric.org/cfc/survey/PollReader" },
+  {
+    type: "https://commonfabric.org/cfc/atom/User";
+    subject: { input: "readers" };
+  },
 ];
 
 /** Option whose identity is independent of its display name. */
@@ -78,47 +82,49 @@ const vote = handler<{ choice: Choice }, Input>(
 );
 
 /** Shared poll with a reader-independent ranking and voter-specific controls. */
-export const Poll = pattern((state: PatternState<Input>, { viewer }) => {
-  const tallies = state.choices.map((choice) => ({
-    choice,
-    count: state.ballots.filter((row) => row.choice === choice).length,
-  }));
-  const ranked = tallies.toSorted((a, b) => b.count - a.count);
-  const first = ranked.at(0);
-  const next = ranked.at(1)?.count ?? 0;
-  const summary: Confidential<string, Readers> = first === undefined
-    ? "No choices"
-    : first.count === next
-    ? `Tied at ${next}`
-    : `${first.choice.name} leads, ${first.count} to ${next}`;
-  const cast = vote(state);
-  return {
-    summary,
-    activity: state.activity,
-    pinned: state.pinned,
-    vote: cast,
-    [UI]: (
-      <section>
-        {state.readers.includes(viewer)
-          ? (
-            <div>
-              {tallies.map(({ choice, count }) => (
-                <p>
-                  {choice.name} {count}{" "}
-                  {state.voters.includes(viewer) && (
-                    <button
-                      type="button"
-                      onClick={() => cast({ choice })}
-                    >
-                      Vote for {choice.name}
-                    </button>
-                  )}
-                </p>
-              ))}
-            </div>
-          )
-          : <p>Unavailable</p>}
-      </section>
-    ),
-  };
-});
+export const Poll = pattern(
+  (state: PatternState<AllowListingSkip<Input>>, { viewer }) => {
+    const tallies = state.choices.map((choice) => ({
+      choice,
+      count: state.ballots.filter((row) => row.choice === choice).length,
+    }));
+    const ranked = tallies.toSorted((a, b) => b.count - a.count);
+    const first = ranked.at(0);
+    const next = ranked.at(1)?.count ?? 0;
+    const summary: Confidential<string, Readers> = first === undefined
+      ? "No choices"
+      : first.count === next
+      ? `Tied at ${next}`
+      : `${first.choice.name} leads, ${first.count} to ${next}`;
+    const cast = vote(state);
+    return {
+      summary,
+      activity: state.activity,
+      pinned: state.pinned,
+      vote: cast,
+      [UI]: (
+        <section>
+          {state.readers.includes(viewer)
+            ? (
+              <div>
+                {tallies.map(({ choice, count }) => (
+                  <p>
+                    {choice.name} {count}{" "}
+                    {state.voters.includes(viewer) && (
+                      <button
+                        type="button"
+                        onClick={() => cast({ choice })}
+                      >
+                        Vote for {choice.name}
+                      </button>
+                    )}
+                  </p>
+                ))}
+              </div>
+            )
+            : <p>Unavailable</p>}
+        </section>
+      ),
+    };
+  },
+);

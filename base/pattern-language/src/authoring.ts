@@ -95,6 +95,8 @@ type StoredTypeCheck<T> = IsStoredType<T> extends true ? unknown : never;
 type OptionalCreationFields<Row> = {
   [Key in keyof Row]-?: undefined extends Row[Key] ? Key
     : [Row[Key]] extends [never] ? never
+    : Row[Key] extends Writable<infer T>
+      ? typeof defaultValue extends keyof T ? Key : never
     : typeof wish extends keyof Row[Key] ? Key
     : typeof defaultValue extends keyof Row[Key] ? Key
     : never;
@@ -568,3 +570,35 @@ export declare function llmDialog(options: {
   /** Cancels pending work and empties the conversation. */
   clear: Verb<Record<never, never>>;
 };
+
+/** Requires evidence on an instance export reached from the event row. */
+export type RequiresMemberIntegrity<
+  Row,
+  Member extends keyof Row,
+  Export extends string,
+  Evidence,
+> = Row;
+
+/** A User atom bound to a principal or roster input of this instance. */
+export type UserRole<Input extends string> = {
+  type: "https://commonfabric.org/cfc/atom/User";
+  subject: { input: Input };
+};
+
+/** Lets a listing omit a withheld row. Aggregates still require every row. */
+export type AllowListingSkip<T> = T;
+
+/** Requests omission on this listing, subject to each source's permission. */
+export function listWithSkip<T>(rows: readonly T[]): readonly T[] {
+  return rows;
+}
+
+/** Withholds a projected value when its source lacks the required evidence. */
+export function requireIntegrity<Requirement extends readonly unknown[]>(
+  value: string,
+): string {
+  if (!hasIntegrity<Requirement>(value)) {
+    throw new Error("Missing integrity evidence.");
+  }
+  return value;
+}

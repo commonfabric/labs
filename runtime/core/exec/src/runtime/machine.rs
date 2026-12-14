@@ -257,7 +257,7 @@ pub(crate) fn execute(
             return vm.with_branch(Datum::new(Value::Undefined, vm.labels.public()));
         }
         if let Some(id) = handler {
-            vm.check_event(&vm.plan.handlers[&id], args.first())?;
+            vm.check_event(id, args.first())?;
         }
         let value = vm.evaluate(
             function,

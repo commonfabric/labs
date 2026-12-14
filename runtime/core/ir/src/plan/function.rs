@@ -345,6 +345,34 @@ tagged! {
 /// LANG-94 intrinsics take an authenticated field reference. Reads return
 /// ordinary plan values. Apply returns the replacement for a checked FieldSet.
 impl LibraryOpId {
+    pub const MEMBER_VALUE: u8 = 0xf0;
+    pub const MEMBER_VERSION: u8 = 0xf1;
+    pub const MEMBER_RANGE: u8 = 0xf2;
+    pub const MEMBER_VIEW: u8 = 0xf3;
+    pub const MEMBER_UNAVAILABLE: u8 = 0xf4;
+    pub const VIEW_UNAVAILABLE: u8 = 0xf5;
+    pub const UNAVAILABLE: Self = Self(0xffff_0105);
+
+    /// Read a named export through the authenticated member snapshot. The
+    /// high byte selects the operation. The remaining bits identify the
+    /// contract and field, so a handle cannot select its own contract.
+    pub fn member(kind: u8, interface: TypeId, field: ExportFieldId) -> Option<Self> {
+        ((Self::MEMBER_VALUE..=Self::VIEW_UNAVAILABLE).contains(&kind)
+            && interface.0 < 4096
+            && field.0 < 4096)
+            .then_some(Self(((kind as u32) << 24) | (interface.0 << 12) | field.0))
+    }
+    pub fn member_parts(self) -> Option<(u8, TypeId, ExportFieldId)> {
+        let kind = (self.0 >> 24) as u8;
+        (Self::MEMBER_VALUE..=Self::VIEW_UNAVAILABLE)
+            .contains(&kind)
+            .then_some((
+                kind,
+                TypeId((self.0 >> 12) & 4095),
+                ExportFieldId(self.0 & 4095),
+            ))
+    }
+
     pub const TEXT_VERSION: Self = Self(0xffff_0100);
     pub const TEXT_ANCHORS: Self = Self(0xffff_0101);
     pub const TEXT_ANCHOR: Self = Self(0xffff_0102);

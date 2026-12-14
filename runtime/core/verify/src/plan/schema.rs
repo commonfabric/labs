@@ -390,6 +390,14 @@ impl<'a> Schema<'a> {
         self.interface(interface)?
             .verbs
             .get(&verb)
+            .or_else(|| {
+                self.plan
+                    .interface
+                    .member_setters
+                    .get(&interface)?
+                    .get(&verb)
+                    .map(|s| &s.verb)
+            })
             .ok_or(UnknownVerb(verb))
     }
 

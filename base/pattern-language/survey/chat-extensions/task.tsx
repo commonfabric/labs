@@ -5,6 +5,7 @@
 
 // deno-lint-ignore cf-package/no-self-import -- This survey exercises the public authoring entry point.
 import {
+  type AllowListingSkip,
   type Confidential,
   type Default,
   handler,
@@ -19,7 +20,10 @@ import type { Participants } from "./interfaces.ts";
 
 /** Reader assigned to this task. */
 type Assignee = readonly [
-  { type: "https://commonfabric.org/cfc/survey/TaskAssignee" },
+  {
+    type: "https://commonfabric.org/cfc/atom/User";
+    subject: { input: "assignee" };
+  },
 ];
 
 /** Shared work and a separately labeled note. */
@@ -42,14 +46,11 @@ interface Input {
   /** Pin available to any participant. */
   pinned: Writable<Confidential<Default<boolean, false>, Participants>>;
 
-  /** Nested fields retain their own labels across partial updates. */
-  details: {
-    /** Missing dates sort last. */
-    due?: Confidential<number, Participants>;
+  /** Missing dates sort last. */
+  due?: Confidential<number, Participants>;
 
-    /** Instructions for the assignee. */
-    note: Confidential<string, Assignee>;
-  };
+  /** Instructions for the assignee. */
+  note: Confidential<string, Assignee>;
 }
 
 const finish = handler<void, Input>((_, state, { issuer, time }) => {
@@ -67,17 +68,20 @@ const reschedule = handler<{ due?: number }, Input>(
     if (!state.participants.includes(issuer)) {
       throw new Error("Rescheduling refused.");
     }
-    state.details.due = due;
+    state.due = due;
     state.activity = Math.max(time, state.activity + 1);
   },
 );
 
 /** Work item with a participant-writable pin and assignee-only instructions. */
-export const Task = pattern((state: PatternState<Input>, { viewer }) => ({
+export const Task = pattern((
+  state: PatternState<AllowListingSkip<Input>>,
+  { viewer },
+) => ({
   summary: state.title,
   activity: state.activity,
   pinned: state.pinned,
-  details: state.details,
+  details: { due: state.due, note: state.note },
   done: state.done,
   finish: finish(state),
   reschedule: reschedule(state),
@@ -85,8 +89,8 @@ export const Task = pattern((state: PatternState<Input>, { viewer }) => ({
     <section>
       {state.participants.includes(viewer) && (
         <div>
-          {state.title} {state.details.due}
-          {state.assignee === viewer && <p>{state.details.note}</p>}
+          {state.title} {state.due}
+          {state.assignee === viewer && <p>{state.note}</p>}
           {state.done
             ? <span>Done</span>
             : <button type="button" onClick={finish(state)}>Mark done</button>}

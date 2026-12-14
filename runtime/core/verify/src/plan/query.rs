@@ -123,8 +123,28 @@ pub(super) struct Correspondence {
 impl Schema<'_> {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn queries_and_views(&self) -> Check {
+        for &id in &self.plan.interface.listing_relations {
+            require(self.relation(id)?.allow_skip, QueryRowSetMode)?;
+        }
         let mut trace = Correspondence::default();
         for (&id, query) in &self.plan.queries {
+            if query.row_set_mode == RowSetMode::Skip
+                && !self.plan.interface.listing_reads.contains_key(&id)
+            {
+                for input in &query.inputs {
+                    if let ViewInput::Relation { relation }
+                    | ViewInput::ThroughField {
+                        target: relation, ..
+                    }
+                    | ViewInput::BindingRelation { relation, .. } = input
+                    {
+                        require(
+                            !self.plan.interface.listing_relations.contains(relation),
+                            QueryRowSetMode,
+                        )?;
+                    }
+                }
+            }
             self.parameters(&query.parameters)?;
             let check = QueryCheck {
                 schema: self,

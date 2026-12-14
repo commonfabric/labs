@@ -70,17 +70,17 @@ impl<'a> Checker<'a, '_> {
     }
     // An event choice selects a binding, so its leaves need not take
     // the same payload. Each leaf is checked in its own narrowed scope.
-    fn event_choices(&mut self, expr: &'a Expression<'a>) -> Result<usize> {
+    fn event_choices(&mut self, expr: &'a Expression<'a>, selection: bool) -> Result<usize> {
         self.step(|c| {
             let expr = expr.get_inner_expression();
             if let Expression::ConditionalExpression(branch) = expr {
                 c.expr(&branch.test, None)?;
                 let saved = c.flow.facts.clone();
                 c.narrow(&branch.test, true)?;
-                let yes = c.event_choices(&branch.consequent)?;
+                let yes = c.event_choices(&branch.consequent, selection)?;
                 let facts = std::mem::replace(&mut c.flow.facts, saved);
                 c.narrow(&branch.test, false)?;
-                let no = c.event_choices(&branch.alternate)?;
+                let no = c.event_choices(&branch.alternate, selection)?;
                 c.flow.facts.retain(|k, v| facts.get(k) == Some(v));
                 return Ok(yes + no);
             }
@@ -89,6 +89,20 @@ impl<'a> Checker<'a, '_> {
             } else {
                 c.expr(expr, None)?
             };
+            if selection && !matches!(ty.present(), T::Undefined) {
+                let detail = T::record([
+                    ("from", T::Number),
+                    ("to", T::Number),
+                    ("version", T::Number),
+                    ("hasUnconfirmedBefore", T::Bool),
+                ]);
+                let expected = T::record([("detail", detail)]);
+                let T::Verb(event) = ty.present() else {
+                    return Err(c.error(expr.span(), "bind an editor selection handler"));
+                };
+                c.require(&expected, &event, expr.span())?;
+                c.require(&event, &expected, expr.span())?;
+            }
             if !matches!(
                 ty.present(),
                 T::Function(..) | T::Verb(_) | T::Writable(_) | T::Undefined
@@ -183,6 +197,19 @@ impl<'a> Checker<'a, '_> {
                     props.insert(n.into(), Field::new(T::String.optional()));
                 }
             }
+            if tag == "div" {
+                for key in ["data-ui-pattern", "data-ui-event-integrity"] {
+                    props.insert(key.into(), Field::new(T::String.optional()));
+                }
+            }
+            if tag == "cf-pattern-install" {
+                props.insert("data-ui-action".into(), Field::new(T::String.optional()));
+            }
+            if tag == "p" {
+                for key in ["data-from", "data-to"] {
+                    props.insert(key.into(), Field::new(T::Number.optional()));
+                }
+            }
             if tag == "cf-code-editor" {
                 props.insert("$value".into(), Field::new(T::Text.optional()));
                 let range = T::record([("from", T::Number), ("to", T::Number)]);
@@ -269,6 +296,11 @@ impl<'a> Checker<'a, '_> {
                         return Err(c.bad(a.span, "unsupported attribute"));
                     };
                     let k = id.name.as_str();
+                    if k.starts_with("data-ui-")
+                        && !matches!(&a.value,Some(JSXAttributeValue::StringLiteral(l)) if !l.value.is_empty())
+                    {
+                        return Err(c.error(a.span, "use literal trusted surface metadata"));
+                    }
                     let want = props.get(k).map(|f| &f.ty);
                     let actual = match &a.value {
                         None => T::Bool,
@@ -278,7 +310,7 @@ impl<'a> Checker<'a, '_> {
                                 .as_expression()
                                 .ok_or_else(|| c.bad(a.span, "expected a value"))?;
                             if special.contains_key(k) && k.starts_with("on") {
-                                let leaves = c.event_choices(expr)?;
+                                let leaves = c.event_choices(expr, k == "oncf-selection-change")?;
                                 choices = choices.saturating_mul(leaves);
                                 if !supplied.insert(k.into()) {
                                     return Err(c.error(a.span, "duplicate event"));

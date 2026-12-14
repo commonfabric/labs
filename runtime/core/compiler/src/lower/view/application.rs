@@ -376,6 +376,25 @@ impl<'a> Lower<'a, '_> {
                     .ok_or_else(|| f.fail("unknown child input"))?,
             );
             let field = &app.inputs[&name];
+            if matches!(field.ty, Ty::Verb(_))
+                && let ArgumentValue::Expression(e) = arg
+                && let Some(handler) = self.verb(f, e)?
+            {
+                self.scalar(&field.ty)?;
+                let h = self
+                    .plan
+                    .handlers
+                    .get_mut(&handler)
+                    .ok_or_else(|| f.fail("missing child handler"))?;
+                h.bound = true;
+                let state = h
+                    .state
+                    .iter()
+                    .map(|(&id, &input)| (id, Capture::Input { input }))
+                    .collect();
+                bindings.insert(input, Capture::Verb { handler, state });
+                continue;
+            }
             if let Ty::Array(element, _) = &field.ty
                 && element.fields().is_some()
             {

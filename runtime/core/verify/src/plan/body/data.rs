@@ -120,6 +120,81 @@ impl InstructionCheck<'_, '_, '_> {
                 arguments,
                 regex,
             } => {
+                if *op == LibraryOpId::UNAVAILABLE {
+                    let [arg] = arguments.as_slice() else {
+                        return Err(OperandType);
+                    };
+                    self.value(*arg)?;
+                    require(regex.is_none(), OperandType)?;
+                    self.result(&TypeDef::Bool)?;
+                    return Ok(0);
+                }
+                if let Some((kind, receiver, field)) = op.member_parts() {
+                    require(regex.is_none(), OperandType)?;
+                    let (first, rest) = arguments.split_first().ok_or(OperandType)?;
+                    self.typed(*first, receiver)?;
+                    let RefKind::Instance { interface } = *s.reference(receiver)? else {
+                        return Err(InvalidReferenceKind);
+                    };
+                    let contract = s.interface(interface)?;
+                    if matches!(
+                        kind,
+                        LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::VIEW_UNAVAILABLE
+                    ) {
+                        require(
+                            rest.is_empty()
+                                && if kind == LibraryOpId::MEMBER_UNAVAILABLE {
+                                    contract.outputs.contains_key(&field)
+                                } else {
+                                    field.0 == 0
+                                        && contract
+                                            .queries
+                                            .values()
+                                            .any(|q| q.name.current.index_key() == b"[UI]")
+                                },
+                            InvalidBinding,
+                        )?;
+                        self.result(&TypeDef::Bool)?;
+                        return Ok(0);
+                    }
+                    if kind == LibraryOpId::MEMBER_VIEW {
+                        require(
+                            rest.is_empty()
+                                && field.0 == 0
+                                && contract
+                                    .queries
+                                    .values()
+                                    .any(|q| q.name.current.index_key() == b"[UI]"),
+                            InvalidBinding,
+                        )?;
+                        let TypeDef::Optional { value } = self.outcome()? else {
+                            return Err(ResultType);
+                        };
+                        require(s.ty(*value)? == &TypeDef::Bool, ResultType)?;
+                    } else {
+                        let export = contract.outputs.get(&field).ok_or(InvalidBinding)?;
+                        if kind == LibraryOpId::MEMBER_VALUE {
+                            require(rest.is_empty(), OperandType)?;
+                            self.field_result(&export.ty)?;
+                        } else {
+                            require(
+                                s.plan
+                                    .interface
+                                    .text_contracts
+                                    .get(&interface)
+                                    .is_some_and(|m| m.contains_key(&field)),
+                                InvalidBinding,
+                            )?;
+                            if kind == LibraryOpId::MEMBER_VERSION {
+                                require(rest.is_empty(), OperandType)?;
+                                self.result(&TypeDef::Number)?;
+                            } else {
+                                self.member_range(rest)?;
+                            }
+                        }
+                    }
+                    return Ok(UNBOUND);
+                }
                 if op.is_text_field() {
                     require(regex.is_none(), OperandType)?;
                     return self.text_field(*op, arguments);

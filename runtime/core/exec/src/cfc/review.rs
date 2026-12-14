@@ -34,6 +34,32 @@ impl ReviewTarget {
         mut binding: impl FnMut(ir::InputId) -> Option<ir::FieldUse>,
     ) -> Result<Option<(ir::RelationId, ir::UiContract)>, Refusal> {
         let definition = plan.handlers.get(&handler).ok_or(Refusal::Target)?;
+        if let Some(policy) = plan.interface.trusted_actions.get(&handler) {
+            let contract = plan.policies[policy]
+                .condition(ir::atom_kind::UI_ACTION)
+                .and_then(|atom| atom.ui_contract())
+                .ok_or(Refusal::Binding)?;
+            let ir::TypeDef::Row { fields } = &plan.types[definition.argument_row_type.0 as usize]
+            else {
+                return Err(Refusal::Binding);
+            };
+            let mut targets =
+                fields
+                    .values()
+                    .filter_map(|field| match plan.types[field.ty.0 as usize] {
+                        ir::TypeDef::Reference {
+                            kind: ir::RefKind::RowRef { row_type },
+                        } => Some(row_type),
+                        _ => None,
+                    });
+            let row = targets.next().ok_or(Refusal::Target)?;
+            let mut owners = plan.relations.iter().filter(|(_, rel)| rel.row_type == row);
+            let (&relation, _) = owners.next().ok_or(Refusal::Target)?;
+            if owners.next().is_some() || targets.next().is_some() {
+                return Err(Refusal::Target);
+            }
+            return Ok(Some((relation, contract)));
+        }
         let mut writes = definition.effects.writes.clone();
         for (parameter, fields) in &definition.effects.writes_through_parameters {
             let field = definition

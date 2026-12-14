@@ -5,6 +5,7 @@
 
 // deno-lint-ignore cf-package/no-self-import -- This survey exercises the public authoring entry point.
 import {
+  type AllowListingSkip,
   type InstanceRef,
   pattern,
   type PatternState,
@@ -21,7 +22,7 @@ interface Source {
 
 /** Message whose fields come directly from another instance. */
 export const Link = pattern((
-  state: PatternState<{ document: InstanceRef<Source> }>,
+  state: PatternState<AllowListingSkip<{ document: InstanceRef<Source> }>>,
 ) => ({
   summary: state.document.title,
   activity: state.document.activity,

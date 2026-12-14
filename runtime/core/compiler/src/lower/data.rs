@@ -240,14 +240,41 @@ impl<'a> Lower<'a, '_> {
             TypeDef::Reference {
                 kind: RefKind::Instance { interface },
             } => {
-                let (source, input) = self
+                let projection = self
                     .projections
                     .iter()
                     .find_map(|((source, field), input)| {
                         (field == name && f.slots.get(source).is_some_and(|slot| slot.id == v.id))
                             .then_some((source, *input))
-                    })
-                    .ok_or_else(|| f.fail("project the member from its instance input"))?;
+                    });
+                let Some((source, input)) = projection else {
+                    let interface = *interface;
+                    let (&field, def) = self.plan.interface.requires[&interface]
+                        .outputs
+                        .iter()
+                        .find(|(_, e)| e.name.current.index_key() == name.as_bytes())
+                        .ok_or_else(|| f.fail("unknown member export"))?;
+                    let ty = self.read_type(&def.ty.clone());
+                    let op = LibraryOpId::member(LibraryOpId::MEMBER_VALUE, v.ty, field)
+                        .ok_or_else(|| f.fail("member exceeds plan limits"))?;
+                    let mut trace = v.trace;
+                    trace.insert(self.influence(
+                        f,
+                        name,
+                        span,
+                        self.member_floors.get(&(interface, name.into())).copied(),
+                        true,
+                    ));
+                    return Ok(f.push(
+                        ty,
+                        Operation::Library {
+                            op,
+                            arguments: vec![v.id],
+                            regex: None,
+                        },
+                        trace,
+                    ));
+                };
                 let mut value = f.slots[&format!("{source}.{name}")].clone();
                 value.trace = v.trace;
                 let floor = self.member_floors.get(&(*interface, name.into())).copied();
@@ -435,6 +462,11 @@ impl<'a> Lower<'a, '_> {
         ty: TypeId,
     ) -> Result<Value> {
         let e = e.get_inner_expression();
+        if let Expression::CallExpression(call) = e
+            && matches!(self.graph.operation(&f.file,call)?, Ty::Method(t,n) if n=="bind" && matches!(**t,Ty::Pattern(..)))
+        {
+            return self.instantiate(f, call, Some(ty));
+        }
         if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
             if self.undefined(f, e) {
                 return Ok(f.push(ty, Operation::OptionalNone, Trace::new()));
@@ -530,7 +562,26 @@ impl<'a> Lower<'a, '_> {
         {
             let mut elements = vec![];
             let mut trace = Trace::new();
+            let mut arrays = vec![];
             for el in &a.elements {
+                if let ArrayExpressionElement::SpreadElement(spread) = el {
+                    if !elements.is_empty() {
+                        arrays.push(
+                            f.push(
+                                ty,
+                                Operation::ArrayNew {
+                                    elements: std::mem::take(&mut elements),
+                                },
+                                trace.clone(),
+                            )
+                            .id,
+                        );
+                    }
+                    let v = self.expected(f, &spread.argument, ty)?;
+                    trace.extend(v.trace);
+                    arrays.push(v.id);
+                    continue;
+                }
                 let v = self.expected(
                     f,
                     el.as_expression()
@@ -539,6 +590,13 @@ impl<'a> Lower<'a, '_> {
                 )?;
                 elements.push(v.id);
                 trace.extend(v.trace);
+            }
+            if !arrays.is_empty() {
+                arrays.push(
+                    f.push(ty, Operation::ArrayNew { elements }, trace.clone())
+                        .id,
+                );
+                return Ok(f.push(ty, Operation::ArrayConcat { arrays }, trace));
             }
             return Ok(f.push(ty, Operation::ArrayNew { elements }, trace));
         }

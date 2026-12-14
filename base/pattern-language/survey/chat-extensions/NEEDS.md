@@ -24,13 +24,13 @@ inventory gives the additional constructs per module.
 | chat            | Ordered space collections of occurrences, installations, statements and owned instances. Session offset, private needle and draft visibility, per-user private hide, per-session expand, shared feature. Typed integrity on the event and listing          | Viewer and issuer checks, throws, reference equality, includes, some, push, at, remove, dynamic call with bound handler, verb send, optional set. Slice, min/max, stable sort, filter, map, substring search, UTC day arithmetic and count. Per-row sub-pattern, availability guards, member mount or fallback, disclosure, input, buttons and trusted install control. |
 | text            | Participant-confidential stored summary and activity                                                                                                                                                                                                       | Direct projection without a view.                                                                                                                                                                                                                                                                                                                                       |
 | poll            | Choice rows, confidential ballots extending Statement, readers, voters, creator-certified writable pin with default                                                                                                                                        | Issuer lookup, membership, refusal, push or change a choice, monotonic event time. Per-choice filter/count, stable descending sort, optional runner-up, tie and empty cases, template string, viewer-gated buttons in option order.                                                                                                                                     |
-| planner         | Two independent writable pin bindings, choices and rosters, defaulted collection of plans with live body references, post-only destination                                                                                                                 | Membership and duplicate checks, conditional issuer-only rosters, event time, direct creation of Poll, retained instance mounts and repeated post sends.                                                                                                                                                                                                                |
+| planner         | Two instance-owned writable pins, choices and rosters, defaulted collection of plans with live body references, post-only destination                                                                                                                      | Membership and duplicate checks, conditional issuer-only rosters, event time, direct creation of Poll, retained instance mounts and repeated post sends.                                                                                                                                                                                                                |
 | task            | Participant title, completion, activity and writable pin. Nested record with optional due date and confidential assignee note                                                                                                                              | Participant checks, field assignment, max with event time, completion and rescheduling verbs, viewer-gated instructions and completion button.                                                                                                                                                                                                                          |
 | task-list       | Instance references over the open-work minimum, session enum with a default                                                                                                                                                                                | Filter by completion, strict conditional stable sorts, explicit missing-last comparator in either direction, string comparison, order buttons and date-only detail.                                                                                                                                                                                                     |
 | offer-help      | Reaction inputs plus live team, optional session-private draft, published author and words, optional acceptor, space wish for names                                                                                                                        | Trim and guard, publish send, team membership at display and acceptance, first acceptance only. Principal lookup, fallback names, input, Offer and Accept controls.                                                                                                                                                                                                     |
-| co-sign         | Reaction inputs, optional readonly principal array, space wish for names                                                                                                                                                                                   | Empty fallback, includes, array spread, issuer append and publish on first signature. Name lookup and Sign control.                                                                                                                                                                                                                                                     |
+| co-sign         | Reaction inputs, defaulted principal array, space wish for names                                                                                                                                                                                           | Empty fallback, includes, array spread, issuer append and publish on first signature. Name lookup and Sign control.                                                                                                                                                                                                                                                     |
 | installer       | Team and install-only destination references                                                                                                                                                                                                               | Imported pattern value, partial input binding, installation send and button.                                                                                                                                                                                                                                                                                            |
-| note            | Reader-confidential Text and comment rows, principal, TextRange, session-private selection and draft                                                                                                                                                       | Split first line, version, versioned range, snapshot comparison, comment push, issuer checks, UTC date from event time, applyChanges insertion. Editor binding, mapped highlights, selection input, comment and stamp controls.                                                                                                                                         |
+| note            | Reader-confidential Text and comment rows, principal, TextRange, session-private selection and draft                                                                                                                                                       | Split first line, version, versioned range, pending-edit check, comment push, issuer checks, UTC date from event time, applyChanges insertion. Editor binding, mapped highlights, selection input, comment and stamp controls.                                                                                                                                          |
 | quote           | Reaction inputs, optional private session words and persistent TextRange                                                                                                                                                                                   | Guard missing or unavailable text, indexOf, length, range against the read version, publish, clear draft, slice current text between moving endpoints.                                                                                                                                                                                                                  |
 | document        | Stored title, activity and editor principals                                                                                                                                                                                                               | Live projection, issuer membership check, refusal, rename and monotonic timestamp.                                                                                                                                                                                                                                                                                      |
 | link            | Structural instance reference to title and activity                                                                                                                                                                                                        | Direct read of both source fields through a binding.                                                                                                                                                                                                                                                                                                                    |
@@ -44,163 +44,113 @@ inventory gives the additional constructs per module.
 
 ## Verification
 
-Deno 2.9.8 with TypeScript 6.0.3 checks the entire directory with exit 0 and
-zero diagnostics. Each entry also passes alone. Run from the repository root
-with a fresh output directory for each entry.
+All 20 entries pass Deno checking alone and together. Each native compilation
+emits a nonempty `root.plan` and `manifest.json` in a fresh directory.
+`interfaces.ts` supplies shared types. The
+[compiler tests](../../../../runtime/core/compiler/tests/chat_extensions.rs)
+install linked plans in dependency order and verify each decoded root and hash
+with its imports. The sizes below include only the root plans.
 
 ```sh
-deno check base/pattern-language/survey/chat-extensions/*.ts base/pattern-language/survey/chat-extensions/*.tsx
-for file in base/pattern-language/survey/chat-extensions/*.ts*; do
+set -eu
+(cd runtime/core && cargo build -p commonfabric-core-compiler)
+src=base/pattern-language/survey/chat-extensions
+out=$(mktemp -d)
+deno check "$src"/*.ts "$src"/*.tsx
+for file in "$src"/*.tsx; do
   deno check "$file"
-  name=$(basename "$file")
-  commonfabric-compiler --compile "$file" --out-dir "/tmp/w79b-probe/${name%.*}"
+  dir="$out/$(basename "$file" .tsx)"
+  runtime/core/target/debug/commonfabric-compiler --compile "$file" --out-dir "$dir"
+  test -s "$dir/root.plan" && test -s "$dir/manifest.json"
+  wc -c "$dir/root.plan"
 done
 ```
 
-The native results below use the prebuilt debug compiler with SHA-256
-`f6205cc8b48c7a1221282ba2971a84ebde1e549ef21a1c4c68a895a735335f20`. Document
-emits a 1,372-byte `root.plan` and Link emits a 705-byte `root.plan`. Both
-manifests identify the expected root. The remaining 18 patterns emit no plan.
-The type module has no executable entry and its diagnostic gives no position.
-Locations of `1:1` are the compiler's own. The last column maps the observation
-to the specification. A first diagnostic gives no evidence about later stages.
+| Entry                 | Deno exit | Native exit | Verified root bytes |
+| --------------------- | --------: | ----------: | ------------------: |
+| `announcement.tsx`    |         0 |           0 |                 874 |
+| `chat.tsx`            |         0 |           0 |               16255 |
+| `checklist.tsx`       |         0 |           0 |                2782 |
+| `co-sign.tsx`         |         0 |           0 |                2011 |
+| `document.tsx`        |         0 |           0 |                1372 |
+| `image.tsx`           |         0 |           0 |                1290 |
+| `installer.tsx`       |         0 |           0 |                1194 |
+| `link.tsx`            |         0 |           0 |                 726 |
+| `note.tsx`            |         0 |           0 |                8741 |
+| `offer-help.tsx`      |         0 |           0 |                5300 |
+| `planner.tsx`         |         0 |           0 |                4026 |
+| `poll.tsx`            |         0 |           0 |                6192 |
+| `quote.tsx`           |         0 |           0 |                3188 |
+| `restricted-poll.tsx` |         0 |           0 |                5771 |
+| `secret.tsx`          |         0 |           0 |                 945 |
+| `sticker.tsx`         |         0 |           0 |                1250 |
+| `task-list.tsx`       |         0 |           0 |                6551 |
+| `task.tsx`            |         0 |           0 |                4673 |
+| `text.tsx`            |         0 |           0 |                 822 |
+| `whisper.tsx`         |         0 |           0 |                 867 |
 
-| Entry                 | Deno exit | Native exit | Full diagnostic or manifest path                                                                                          | Related requirements        |
-| --------------------- | --------- | ----------- | ------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
-| `announcement.tsx`    | 0         | 1           | `commonfabric-compiler: announcement.tsx:1:1 [PLAN-50] unresolved Confidential policy on entry#Announcement.activity`     | LANG-23, LANG-27, LABEL-89  |
-| `chat.tsx`            | 0         | 1           | `commonfabric-compiler: chat.tsx:315:25 [Type error] invalid attribute data-ui-pattern`                                   | LANG-52, LANG-109, LABEL-94 |
-| `checklist.tsx`       | 0         | 1           | `commonfabric-compiler: checklist.tsx:1:1 [PLAN-50] unresolved Confidential policy on entry#Checklist.items`              | LANG-23, LANG-27            |
-| `co-sign.tsx`         | 0         | 1           | `commonfabric-compiler: co-sign.tsx:1:1 [PLAN-14] unsupported value type Writable(Bool)`                                  | LANG-16, LANG-85, LANG-111  |
-| `document.tsx`        | 0         | 0           | `/private/tmp/w79b-probe/document/manifest.json`                                                                          | LANG-36, LANG-64            |
-| `image.tsx`           | 0         | 1           | `commonfabric-compiler: image.tsx:1:1 [PLAN-50] unresolved Confidential policy on entry#Image.activity`                   | LANG-23, LANG-27            |
-| `installer.tsx`       | 0         | 1           | `commonfabric-compiler: installer.tsx:29:44 [Type error] PatternRef is not assignable to PatternRef`                      | LANG-86, LANG-87, T-LANG-19 |
-| `interfaces.ts`       | 0         | 1           | `commonfabric-compiler: entry has no executable pattern`                                                                  | LANG-108                    |
-| `link.tsx`            | 0         | 0           | `/private/tmp/w79b-probe/link/manifest.json`                                                                              | LANG-62, LANG-64            |
-| `note.tsx`            | 0         | 1           | `commonfabric-compiler: note.tsx:110:15 [Type error] invalid attribute oncf-selection-change`                             | LANG-94, LANG-95, CLIENT-84 |
-| `offer-help.tsx`      | 0         | 1           | `commonfabric-compiler: offer-help.tsx:1:1 [PLAN-14] unsupported value type Writable(Bool)`                               | LANG-16, LANG-85, LANG-111  |
-| `planner.tsx`         | 0         | 1           | `commonfabric-compiler: planner.tsx:1:1 [PLAN-50] unresolved Confidential policy on poll.tsx#Poll.ballots`                | LANG-27, LANG-88            |
-| `poll.tsx`            | 0         | 1           | `commonfabric-compiler: poll.tsx:1:1 [PLAN-50] unresolved Confidential policy on entry#Poll.ballots`                      | LANG-23, LANG-27, LABEL-46  |
-| `quote.tsx`           | 0         | 1           | `commonfabric-compiler: quote.tsx:1:1 [PLAN-14] unsupported value type Writable(Bool)`                                    | LANG-16, LANG-85, LANG-111  |
-| `restricted-poll.tsx` | 0         | 1           | `commonfabric-compiler: restricted-poll.tsx:1:1 [PLAN-50] unresolved Confidential policy on entry#RestrictedPoll.ballots` | LANG-23, LANG-27, LABEL-40  |
-| `secret.tsx`          | 0         | 1           | `commonfabric-compiler: secret.tsx:17:3 [Unresolved type] write a supported AnyOf type with its arguments`                | LANG-24, LANG-27            |
-| `sticker.tsx`         | 0         | 1           | `commonfabric-compiler: sticker.tsx:1:1 [PLAN-50] unresolved Confidential policy on entry#Sticker.activity`               | LANG-23, LANG-27            |
-| `task-list.tsx`       | 0         | 1           | `commonfabric-compiler: task-list.tsx:1:1 [PLAN-61] expected a list pipeline`                                             | LANG-48, LANG-50, VIEW-82   |
-| `task.tsx`            | 0         | 1           | `commonfabric-compiler: task.tsx:1:1 [PLAN-50] unresolved Confidential policy on entry#Task.activity`                     | LANG-23, LANG-27, LABEL-90  |
-| `text.tsx`            | 0         | 1           | `commonfabric-compiler: text.tsx:1:1 [PLAN-50] unresolved Confidential policy on entry#Text.activity`                     | LANG-23, LANG-27            |
-| `whisper.tsx`         | 0         | 1           | `commonfabric-compiler: whisper.tsx:21:3 [Unresolved type] write a supported AnyOf type with its arguments`               | LANG-24, LANG-27, LABEL-38  |
+## Server and workload checklist for M5.14 and M7.9
 
-## Findings against the pattern language
+M5.14 supplies the authenticated bindings, admission decisions, and durable
+state in the server. M7.9 runs the same scenarios against these compiled plans.
+Run with `release_by_gesture` and `skip_for_integrity` both disabled and both
+enabled. Keep the following checks independent of compilation.
 
-The following separate
-[Module 02](../../../../docs/specs/compiled-row-runtime/02-pattern-language.md)
-authoring questions from the first native rejection. The sources exercise the
-intended contracts. Successful type checking establishes neither admission nor
-noninterference.
-
-### Open interfaces and ownership
-
-- LANG-11 describes implicit instance references and says there is no separate
-  type. The package exports `InstanceRef` and accepts an instance as a JSX
-  child. LANG-52, LANG-58 and T-LANG-21 exclude a written `[UI]`. Module 16
-  needs a required reaction view, an optional body view and a distinction
-  between absent and refused. The survey uses `JSX.Element` for both slots and
-  guards the body, view and summary before mounting. Specify how to test view
-  availability without reading a written view field (LANG-84, LANG-92, VIEW-79).
-  CoSign, Quote and OfferHelp all encounter the optional writable pin through
-  the common input even though none writes it. PLAN-14 must support that shape.
-- LANG-86 to LANG-88 and LANG-111 to LANG-112 need a compatible remaining input
-  type after binding. Deno accepts the configured offer and both unconfigured
-  reactions as `PatternRef<ReactionInput, Reaction>`. The native diagnostic on
-  the bind gives no mismatching field. Even in Deno, required state fields with
-  defaults or wishes can prevent the structural assignment despite being
-  omittable on a direct call. The reaction inputs therefore use optional state
-  and optional name wishes. A recursive adopt destination also encounters the
-  author's recursive stored-type check. `InstallTarget` narrows it to the one
-  operation needed.
-- LANG-16 promises instance-owned unbound writable fields. Deno requires the
-  argument even with a default inside `Writable`. Planner supplies a dedicated
-  field per poll. The poll exports the protected reference. Exercise unbound
-  creation and commit-time evidence separately (LABEL-45, LABEL-46). LANG-59 and
-  LANG-94 also need a read-only text interface that allows anchoring but
-  excludes `applyChanges`.
-- LANG-37 returns a length from push. Chat appends a statement, reads the last
-  row in the same event and binds publication to that row. It fills the optional
-  instance field before commit. The statement keeps the occurrence distinct from
-  the shared body. The session and issuer checks restrict publication and
-  cancellation. There is no direct destroy verb in the package. Cancellation
-  removes the statement and the instance's last owned occurrence. Verify
-  collection and binding cleanup, including the bound reference back to the
-  removed statement (DATA-29, DATA-80).
-- LANG-64 and DATA-46 to DATA-49 leave redirection outside these patterns. W3
-  needs a harness operation to override one stored Text summary with a Document
-  title and measure the first rebuild. Link uses a live input binding. Neither
-  path should add a case to Chat.
-
-### Who may see or act
-
-- LANG-23 to LANG-28 require structured, resolvable policy. The `/cfc/survey/`
-  atoms name the intended roles. They are **unresolved policy requirements**.
-  They cannot bind a participant roster, a named reader list, an assignee or the
-  two parties to a particular instance with the exported declarations alone.
-  Secret and Whisper use one alternatives clause. Whisper also places it on the
-  whole input and creates and posts in one handler. A field label alone cannot
-  encode existence. Specify the relation and same-event occurrence label
-  (LABEL-36, LABEL-38) and preserve distinct due and note labels (LABEL-90). The
-  sender must bind `sendWhisper` as a verb.
-- The `PolicyCertified` requirements need trusted evidence tied to the actual
-  chat moderator and poll creator. A policy name alone cannot supply it. LANG-91
-  needs a projection of one row interface that requires evidence for one read
-  without redeclaring the stored relation. Chat specializes the summary type for
-  Feature and requires it on the announcement projection. Verify refusal before
-  Feature runs and before taking the last announcement (LABEL-92, LABEL-93).
-  TypeScript accepts ordinary strings at these sites. No handler trusts a client
-  assertion.
-- LANG-29 gives neither a declaration syntax in Module 02 nor a package export
-  for the two owner permissions and the reader's request. Every W body except
-  RestrictedPoll needs listing-only permission. RestrictedPoll permits neither
-  listing nor aggregate omission. Chat requests listing skip in the design for
-  search and announcements. Both expressions use the available strict default. A
-  filter on availability would bypass the provider's decision. Active, weekly
-  count and both task sorts are strict. W5 needs independent refusal for each
-  read, auditing of permitted omissions and the integrity setting (LABEL-40,
-  LABEL-91, VIEW-82). An invisible Whisper must be absent even from counts.
-- LANG-13, LANG-30 and LANG-80 require separate scope, visibility and write
-  checks. Filtering drafts in the view cannot itself hide the existence of a
-  statement or grant its release. Confirm the scoped user clause binds the
-  flag's user, the draft is private to its opening session, and labels on
-  unpublished words, selection and publication decisions permit the intended
-  writes only on a valid gesture. This affects Chat, OfferHelp, Note and Quote.
-  The roster checks assume trusted setup.
-- LANG-56, LANG-85 and LANG-109 need a reviewed adoption surface. Chat binds the
-  same destination and reaction as the displayed install choice and supplies the
-  trusted UI contract. The compiler rejects its metadata. The runtime must
-  verify the person, exact configured reference and destination, propagate the
-  acting principal on all sends and retain bound values' labels. An unconfirmed
-  call cannot release anything. With `release_by_gesture` off, origin
-  confidentiality remains even after confirmation (CORE-102, DATA-76, LABEL-94).
-
-### Text and windows
-
-- LANG-94 and LANG-95 need a typed editor selection event with offsets, version
-  and unconfirmed-edit information (CLIENT-84). The editor's
-  [selection report](../../../../runtime/ui/src/v2/components/cf-code-editor/docs/highlights.md)
-  supplies a document snapshot. Note uses the version when present and discards
-  a mismatching unversioned selection. This fallback cannot reconstruct an
-  intervening edit. The temporary session range also needs an ephemeral presence
-  lifetime. Confirm caret routing, highlights and range placement, cleanup on
-  close and the confidentiality of version, offsets and presence (DATA-85,
-  LABEL-95, CLIENT-81 to CLIENT-85). Quote takes its range against the text
-  version it reads. It never writes the message. Stamp uses a UTC ISO date from
-  the event timestamp. The standard library table needs to specify that
-  conversion.
-- LANG-48 and LANG-50 need the conditional strict task order to lower without
-  evaluating the note sort when the reader chose due dates. Missing dates follow
-  all present dates in either direction. The message list pages by 50 in stored
-  order from the latest window. LANG-52 needs a scroll-window binding for
-  continuous scrolling. The active projection uses only summary and activity.
-  Verify work at both W0 sizes, stable ties and isolated row operations
-  (LANG-93, CORE-103, CORE-104). Source-level slicing cannot establish any of
-  these counts.
+- [ ] Resolve each `UserRole` or structured User subject against the exact
+      instance and current policy epoch in `server/src/exec_core.rs`. Pass
+      trusted principal and roster inputs to `exec::cfc::resolve_readers`.
+      Preserve each disjunction and refuse missing roles. Supply policy and
+      integrity labels, including poll creator and moderator evidence. On
+      Whisper creation label the event field before admission, bind its sender
+      to the acting issuer, and enforce the same audience on existence and
+      payload. Check that hidden occurrences never enter windows or counts.
+- [ ] In the provider and dispatch paths under `server/src/exec_core/`, resolve
+      contract input IDs by exported name against the installed plan's lock.
+      Persist bound values with their labels, exact instance and verb contracts,
+      and ownership. Restore them after restart. Materialize
+      `Staged.bound_verbs` in the same commit as the reaction instance, with the
+      captured statement and the handler's remaining state. Reject stale,
+      cross-session and repeated publication. Collect the instance and back
+      references on cancellation of its last owned occurrence. The store's
+      `instances::Source` currently represents values, field links, and queries.
+      Add authenticated instance and verb sources to the store and server before
+      enabling these in `exec/src/pattern_refs/durable.rs`. Its binding checks
+      reject these handles and optional value kinds. Preserve rejection of
+      unauthenticated handles and check omitted optional fields on restoration.
+      Run redirection, sparse overrides and repeated post checks independently
+      (DATA-46 to DATA-49, DATA-80).
+- [ ] Populate `World.member_values`, `member_unavailable` and `member_text`
+      from the same authenticated snapshot. Keep absence, refusal, availability
+      labels, and actual payloads separate. Map writable exports to
+      `World.member_writers` only after validating the provider's writable
+      binding. Supply its `Destination::Verb` policy, preserve the acting
+      principal, and recheck both the writer and the destination at commit
+      (LABEL-45 and LABEL-46). Verify public and personal Poll pins are
+      distinct. Check Feature admission against the referenced summary before
+      any effect.
+- [ ] Materialize `field_scopes` into per-user and per-session partitions before
+      setting `World.scoped_fields`. Route writeback to those partitions. Check
+      hide, expansion, draft visibility and cleanup across two sessions for one
+      principal and another principal in the same space.
+- [ ] Resolve adoption through `ReviewTarget::resolve` and
+      `Session::verify_review`. Bind the exact displayed reaction, configured
+      reference, destination and reviewed event to the session, ingress and
+      nonce. Populate `World.reviewed_events` from this transaction only. Check
+      refusal on substitution and replay, and preserve origin confidentiality
+      with release disabled (CORE-102 and LABEL-94).
+- [ ] For the two `listing_reads`, compute visibility on the requested latest-20
+      window. Supply `World.listing_omissions` only after checking the exact
+      provider export with `ListingOmission::authorized` and recording the
+      private audit. Require the integrity ruling for omission due to missing
+      evidence. RestrictedPoll allows neither omission. Compare each listing,
+      active order, weekly count and three task orders independently, including
+      stable ties, missing dates last, and no note read on date sorts. Measure
+      work at both W0 sizes.
+- [ ] Route `region_editors` to their collaborative text bindings. Verify
+      pending selection rejection, moving highlights, presence lifetime,
+      versioned anchors, and Quote after concurrent changes. Apply source labels
+      to offsets, versions, and edits. M8 checks actual selection events,
+      scrolling, trusted controls and rendered results.
 
 ## Choices the scenario leaves open
 

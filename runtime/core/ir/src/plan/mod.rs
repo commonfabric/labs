@@ -593,7 +593,27 @@ pub struct InterfaceDef {
     /// A stored field behind a scalar output. Writable exports bind the
     /// checked writable input, read-only exports bind the read reference.
     pub text_exports: PlanMap<ViewId, InputId>,
-    /// Bound editor value holes and their input references.
+    /// Instance arguments that bind a verb to the captured occurrence.
+    pub verb_captures: PlanMap<SubPlanUseId, PlanMap<InputId, VerbCapture>>,
+    /// Integrity checks on referenced event data, before dispatch.
+    pub member_requirements: PlanMap<HandlerId, PlanMap<FieldId, MemberRequirement>>,
+    /// Trusted gestures required for the exact event at handler admission.
+    pub trusted_actions: PlanMap<HandlerId, PolicyId>,
+    /// Write-through dispatch is distinct from a provider's named verbs.
+    pub member_setters: PlanMap<InterfaceId, PlanMap<VerbId, MemberSetter>>,
+    /// Local rows with listing-only omission permission.
+    pub listing_relations: PlanKeys<RelationId>,
+    /// Exports whose provider permits omission in a listing only.
+    pub listing_exports: PlanKeys<ViewId>,
+    /// The source edge after which a listing requests omission.
+    pub listing_reads: PlanMap<QueryId, NodeId>,
+    /// Required confidentiality on incoming event fields.
+    pub event_floors: PlanMap<HandlerId, PlanMap<FieldId, PolicyId>>,
+    /// Bound editors within conditional templates.
+    pub region_editors: PlanMap<TemplateId, PlanMap<HoleId, InputId>>,
+    /// Scope overrides keyed by the owning row and column.
+    pub field_scopes: PlanMap<FieldUse, Scope>,
+    /// Bound editor holes on the main template.
     pub text_editors: PlanMap<ViewId, PlanMap<HoleId, InputId>>,
     /// Text members of each minimum interface, with their write requirement.
     pub text_contracts: PlanMap<InterfaceId, PlanMap<ExportFieldId, bool>>,
@@ -633,6 +653,29 @@ impl Wire for InterfaceDef {
             self.text_exports.write(writer)?;
             self.text_editors.write(writer)?;
             self.text_contracts.write(writer)?;
+        }
+        if !self.listing_relations.is_empty()
+            || !self.listing_exports.is_empty()
+            || !self.listing_reads.is_empty()
+            || !self.member_setters.is_empty()
+            || !self.trusted_actions.is_empty()
+            || !self.member_requirements.is_empty()
+            || !self.verb_captures.is_empty()
+            || !self.event_floors.is_empty()
+            || !self.region_editors.is_empty()
+            || !self.field_scopes.is_empty()
+        {
+            writer.tag(0xfb)?;
+            self.listing_relations.write(writer)?;
+            self.listing_exports.write(writer)?;
+            self.listing_reads.write(writer)?;
+            self.member_setters.write(writer)?;
+            self.trusted_actions.write(writer)?;
+            self.member_requirements.write(writer)?;
+            self.verb_captures.write(writer)?;
+            self.event_floors.write(writer)?;
+            self.region_editors.write(writer)?;
+            self.field_scopes.write(writer)?;
         }
         Ok(())
     }
@@ -680,7 +723,56 @@ impl Wire for InterfaceDef {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
         }
+        if reader.peek_tag() == Some(0xfb) {
+            reader.tag()?;
+            interface.listing_relations = Wire::read(reader)?;
+            interface.listing_exports = Wire::read(reader)?;
+            interface.listing_reads = Wire::read(reader)?;
+            interface.member_setters = Wire::read(reader)?;
+            interface.trusted_actions = Wire::read(reader)?;
+            interface.member_requirements = Wire::read(reader)?;
+            interface.verb_captures = Wire::read(reader)?;
+            interface.event_floors = Wire::read(reader)?;
+            interface.region_editors = Wire::read(reader)?;
+            interface.field_scopes = Wire::read(reader)?;
+            if interface.listing_relations.is_empty()
+                && interface.listing_exports.is_empty()
+                && interface.listing_reads.is_empty()
+                && interface.member_setters.is_empty()
+                && interface.trusted_actions.is_empty()
+                && interface.member_requirements.is_empty()
+                && interface.verb_captures.is_empty()
+                && interface.event_floors.is_empty()
+                && interface.region_editors.is_empty()
+                && interface.field_scopes.is_empty()
+            {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
         Ok(interface)
+    }
+}
+
+record! {
+    MemberSetter {
+        field: ExportFieldId,
+        verb: ContractVerb,
+    }
+}
+
+record! {
+    MemberRequirement {
+        via: FieldId,
+        interface: InterfaceId,
+        export: ExportFieldId,
+        policy: PolicyId,
+    }
+}
+
+record! {
+    VerbCapture {
+        handler: HandlerId,
+        input: InputId,
     }
 }
 

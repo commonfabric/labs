@@ -259,6 +259,63 @@ impl<'a> Lower<'a, '_> {
         name: &str,
     ) -> Result<Value> {
         if matches!(name, "isReady" | "isUnavailable" | "isRefused") {
+            if name == "isUnavailable"
+                && !matches!(self.binding(f,args[0]),Some(Binding::Field(ref n)) if f.slots.contains_key(&format!("?{n}")))
+            {
+                let source = match args[0].get_inner_expression() {
+                    Expression::Identifier(id) => self
+                        .graph
+                        .symbol(&f.file, id)
+                        .and_then(|key| self.graph.initializer(&key))
+                        .unwrap_or(args[0]),
+                    e => e,
+                };
+                if let Some(m) = source.as_member_expression()
+                    && matches!(
+                        self.graph.checked(&f.file, m.object().span()),
+                        Ok(Ty::Instance(_))
+                    )
+                {
+                    let instance = self.expr(f, m.object())?;
+                    let (member, interface) = self.instance(f, instance)?;
+                    let (kind, field) = if let Some((_, name)) = m.static_property_info() {
+                        let (&id, _) = self.plan.interface.requires[&interface]
+                            .outputs
+                            .iter()
+                            .find(|(_, f)| f.name.current.index_key() == name.as_bytes())
+                            .ok_or_else(|| f.fail("unknown export"))?;
+                        (LibraryOpId::MEMBER_UNAVAILABLE, id)
+                    } else if matches!(source,Expression::ComputedMemberExpression(m) if matches!(&m.expression,Expression::Identifier(id) if self.graph.author(&f.file,id.span,"UI")))
+                    {
+                        (LibraryOpId::VIEW_UNAVAILABLE, ExportFieldId(0))
+                    } else {
+                        return Err(f.fail("check a named export"));
+                    };
+                    let op = LibraryOpId::member(kind, member.ty, field)
+                        .ok_or_else(|| f.fail("member exceeds plan limits"))?;
+                    let mut trace = member.trace;
+                    trace.insert(self.influence(f, "availability", source.span(), None, true));
+                    return Ok(f.push(
+                        self.ty(TypeDef::Bool),
+                        Operation::Library {
+                            op,
+                            arguments: vec![member.id],
+                            regex: None,
+                        },
+                        trace,
+                    ));
+                }
+                let arg = self.expr(f, args[0])?;
+                return Ok(f.push(
+                    self.ty(TypeDef::Bool),
+                    Operation::Library {
+                        op: LibraryOpId::UNAVAILABLE,
+                        arguments: vec![arg.id],
+                        regex: None,
+                    },
+                    arg.trace,
+                ));
+            }
             let Some(Binding::Field(field)) = self.binding(f, args[0]) else {
                 return Err(f.fail("guard a wished input"));
             };
@@ -268,6 +325,40 @@ impl<'a> Lower<'a, '_> {
                 .ok_or_else(|| f.fail("guard a wished input"))?
                 .id;
             return self.wish_guard(f, value, name);
+        }
+        // RULING-PENDING(LABEL-92) Check evidence before the listing takes a value.
+        if name == "requireIntegrity" {
+            let value = self.expr(f, args[0])?;
+            let path = self
+                .sites
+                .get(&(f.file.clone(), c.span.start))
+                .ok_or_else(|| f.fail("require integrity in a view"))?
+                .clone();
+            let (_, _, types) =
+                &self.graph.facts.calls[&(f.file.clone(), c.span.start, c.span.end)];
+            let mut claim = Field::new(Ty::Void);
+            claim
+                .attributes
+                .push(("RequiresIntegrity".into(), types.first().cloned()));
+            let requirement = self
+                .requirement(&path, &claim)?
+                .ok_or_else(|| f.fail("expected an integrity policy"))?;
+            let meets = f.push(
+                self.ty(TypeDef::Bool),
+                Operation::LabelMeets {
+                    value: value.id,
+                    requirement,
+                },
+                value.trace.clone(),
+            );
+            return Ok(f.push(
+                value.ty,
+                Operation::RequireIntegrity {
+                    value: value.id,
+                    meets: meets.id,
+                },
+                value.trace,
+            ));
         }
         if name == "toVector" {
             let numbers = self.expr(f, args[0])?;

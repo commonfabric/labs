@@ -125,6 +125,17 @@ impl<'a> Checker<'a, '_> {
             (None, Some(t)) => t,
             (Some(e), Some(t)) => {
                 let actual = self.checked(e, &t)?;
+                if let T::Instance(output) = &t
+                    && let Expression::CallExpression(call) = e.get_inner_expression()
+                    && self
+                        .facts
+                        .applications
+                        .contains_key(&(self.file.clone(), call.span.start))
+                {
+                    self.facts
+                        .instance_args
+                        .insert((self.file.clone(), call.span.start), (**output).clone());
+                }
                 if matches!(actual, T::Handler(..)) {
                     actual
                 } else {

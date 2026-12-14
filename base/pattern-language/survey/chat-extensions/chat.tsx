@@ -5,17 +5,20 @@
 
 // deno-lint-ignore cf-package/no-self-import -- This survey exercises the public authoring entry point.
 import {
+  type AllowListingSkip,
   type Confidential,
   type Default,
   handler,
   type InstanceRef,
   isUnavailable,
+  listWithSkip,
   pattern,
   type PatternState,
   type PerSession,
   type PerSpace,
   type Principal,
-  type RequiresIntegrity,
+  requireIntegrity,
+  type RequiresMemberIntegrity,
   UI,
   type Verb,
 } from "@commonfabric/pattern-language";
@@ -51,6 +54,12 @@ type Access = {
   participants: Principal[];
 };
 
+/** Ownership retained independently of the publication state. */
+interface Owned {
+  /** Live instance retained by the conversation. */
+  instance: InstanceRef<Reaction>;
+}
+
 /** State shared across the two lists and the bounded queries. */
 interface Room extends Access {
   /** Principals allowed to extend the picker. */
@@ -61,7 +70,7 @@ interface Room extends Access {
 
   /** Ordered occurrences with participant-readable membership. */
   messages: PerSpace<
-    Confidential<Default<Message<string>[], []>, Participants>
+    AllowListingSkip<Confidential<Default<Message<string>[], []>, Participants>>
   >;
 
   /** Configured choices in installation order. */
@@ -72,7 +81,7 @@ interface Room extends Access {
 
   /** Instance ownership for removal with the last occurrence (DATA-80). */
   instances: PerSpace<
-    Confidential<Default<InstanceRef<Reaction>[], []>, Participants>
+    Confidential<Default<Owned[], []>, Participants>
   >;
 
   /** Search string in this session. */
@@ -151,7 +160,7 @@ const open = handler<Choice, Room>(({ message, entry }, room, { issuer }) => {
     publish: publishOnce({ row, participants: room.participants }),
   });
   row.reaction = instance;
-  room.instances.push(instance);
+  room.instances.push({ instance });
 });
 
 const cancel = handler<
@@ -165,7 +174,9 @@ const cancel = handler<
     throw new Error("Draft unavailable.");
   }
   room.reactions.remove(reaction);
-  room.instances.remove(instance);
+  const owner = room.instances.find((row) => row.instance === instance);
+  if (owner === undefined) throw new Error("Missing instance.");
+  room.instances.remove(owner);
 });
 
 const adopt = handler<Adoption, Pick<Room, "participants" | "reactions">>(
@@ -194,11 +205,18 @@ const expand = handler<Target, Access>(({ item }, room, { issuer }) => {
 
 const pin = handler<Target, Access>(({ item }, room, { issuer }) => {
   requireParticipant(room, issuer);
-  item.body.pinned?.set(true);
+  if (item.body.pinned !== undefined) item.body.pinned.set(true);
 });
 
 /** Admission requires evidence on the referenced field before execution. */
-type Feature = { item: Message<RequiresIntegrity<string, ModeratorAuthored>> };
+type Feature = {
+  item: RequiresMemberIntegrity<
+    Message<string>,
+    "body",
+    "summary",
+    ModeratorAuthored
+  >;
+};
 
 // RULING-PENDING(LABEL-93) The event type checks evidence before any write.
 const feature = handler<Feature, Access>(({ item }, room, { issuer }) => {
@@ -221,7 +239,7 @@ const search = handler<{ detail: { value: string } }, Pick<Room, "needle">>(
 );
 
 /** Occurrence frame with the host's bound controls. */
-interface Frame {
+interface Frame extends Access {
   /** Shared source of row identity and local display flags. */
   item: Message<string>;
 
@@ -256,19 +274,73 @@ interface Frame {
   feature: Verb<Feature>;
 }
 
-const MessageItem = pattern((state: PatternState<Frame>, { viewer }) => {
+/** Keeps the occurrence bound while projecting its adoption destinations. */
+interface ReactionFrame extends Access {
+  reaction: ReactionRow;
+  destinations: Destination[];
+  cancel: Verb<{ reaction: ReactionRow }>;
+  adopt: Verb<Adoption>;
+}
+
+const ReactionItem = pattern(
+  (state: PatternState<ReactionFrame>, { viewer }) => {
+    const { reaction, destinations } = state;
+    return {
+      [UI]: (
+        <div>
+          {reaction.published
+            ? (
+              <div>
+                {reaction.reaction !== undefined && (
+                  <div>{reaction.reaction}</div>
+                )}
+                <details>
+                  <summary>ⓘ {reaction.name}</summary>
+                  <div
+                    data-ui-pattern="ChatAdoption"
+                    data-ui-event-integrity="ChatAdoption"
+                  >
+                    {destinations.map((destination) => (
+                      <cf-pattern-install
+                        patternTitle={reaction.name}
+                        destinationName={destination.name}
+                        data-ui-action="Adopt"
+                        onClick={() =>
+                          state.adopt({
+                            reaction,
+                            destination: destination.chat,
+                          })}
+                      />
+                    ))}
+                  </div>
+                </details>
+              </div>
+            )
+            : reaction.issuer === viewer && reaction.openHere && (
+              <div>
+                {reaction.reaction !== undefined && (
+                  <div>{reaction.reaction}</div>
+                )}
+                <button
+                  type="button"
+                  onClick={() => state.cancel({ reaction })}
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+        </div>
+      ),
+    };
+  },
+);
+
+const MessageItem = pattern((state: PatternState<Frame>) => {
   const {
     item,
     installed,
     reactions,
     destinations,
-    open,
-    cancel,
-    adopt,
-    hide,
-    expand,
-    pin,
-    feature,
   } = state;
   const body = item.body;
   const unavailable = isUnavailable(body) || isUnavailable(body[UI]) ||
@@ -280,66 +352,41 @@ const MessageItem = pattern((state: PatternState<Frame>, { viewer }) => {
           <section>
             {body[UI] === undefined ? <p>{body.summary}</p> : <div>{body}</div>}
             {item.featured && <strong>Featured</strong>}
-            <button type="button" onClick={() => expand({ item })}>
+            <button type="button" onClick={() => state.expand({ item })}>
               {item.expanded ? "Collapse" : "Expand"}
             </button>
             {item.expanded && <p>{body.summary}</p>}
-            <button type="button" onClick={() => hide({ item })}>Hide</button>
+            <button type="button" onClick={() => state.hide({ item })}>
+              Hide
+            </button>
             {body.pinned !== undefined && (
               <button
                 type="button"
-                onClick={() => pin({ item })}
+                onClick={() => state.pin({ item })}
               >
                 Pin
               </button>
             )}
-            <button type="button" onClick={() => feature({ item })}>
+            <button type="button" onClick={() => state.feature({ item })}>
               Feature
             </button>
             {installed.map((entry) => (
               <button
                 type="button"
-                onClick={() => open({ message: item, entry })}
+                onClick={() => state.open({ message: item, entry })}
               >
                 {entry.name}
               </button>
             ))}
-            {reactions.map((reaction) =>
-              reaction.published
-                ? (
-                  <div>
-                    {reaction.reaction}
-                    <details>
-                      <summary>ⓘ {reaction.name}</summary>
-                      <div
-                        data-ui-pattern="ChatAdoption"
-                        data-ui-event-integrity="ChatAdoption"
-                      >
-                        {destinations.map((destination) => (
-                          <cf-pattern-install
-                            patternTitle={reaction.name}
-                            destinationName={destination.name}
-                            data-ui-action="Adopt"
-                            onClick={() =>
-                              adopt({
-                                reaction,
-                                destination: destination.chat,
-                              })}
-                          />
-                        ))}
-                      </div>
-                    </details>
-                  </div>
-                )
-                : reaction.issuer === viewer && reaction.openHere && (
-                  <div>
-                    {reaction.reaction}
-                    <button type="button" onClick={() => cancel({ reaction })}>
-                      Cancel
-                    </button>
-                  </div>
-                )
-            )}
+            {reactions.filter((row) => row.message === item).map((reaction) => (
+              <ReactionItem
+                reaction={reaction}
+                participants={state.participants}
+                destinations={destinations}
+                cancel={state.cancel}
+                adopt={state.adopt}
+              />
+            ))}
           </section>
         ))}
       </article>
@@ -351,24 +398,14 @@ const MessageItem = pattern((state: PatternState<Frame>, { viewer }) => {
 export const Chat = pattern((state: PatternState<Room>, { viewer, utcDay }) => {
   const { messages, installed, reactions, offset, destinations } = state;
   const end = Math.max(0, messages.length - offset);
-  const window = messages.slice(Math.max(0, end - 50), end);
+  const window = messages.toReversed().slice(offset, offset + 50).toReversed();
   const active = messages.toSorted((a, b) => b.body.activity - a.body.activity)
     .slice(0, 50);
   const latest = messages.slice(-20);
-  // LANG-29 requests listing skip here. The available read is strict.
-  const matches = latest.filter((item) =>
-    item.body.summary.includes(state.needle)
-  );
   const weekly = latest.filter((item) =>
     item.body.activity >= (utcDay - 6) * 86400 &&
     item.body.activity < (utcDay + 1) * 86400
   ).length;
-  // RULING-PENDING(LABEL-92) This listing also needs the LANG-29 skip request.
-  const announcements: RequiresIntegrity<string, ModeratorAuthored>[] = latest
-    .map((item) =>
-      item.body.summary
-    );
-  const announcement = announcements.at(-1);
   const earlier = page(state);
   return {
     post: post(state),
@@ -387,16 +424,18 @@ export const Chat = pattern((state: PatternState<Room>, { viewer, utcDay }) => {
             {end > 50 && (
               <button
                 type="button"
-                onClick={() => earlier({ older: true })}
+                onClick={() =>
+                  earlier({ older: true })}
               >
                 Earlier
               </button>
             )}
             {window.map((item) => (
               <MessageItem
+                participants={state.participants}
                 item={item}
                 installed={installed}
-                reactions={reactions.filter((row) => row.message === item)}
+                reactions={reactions}
                 destinations={destinations}
                 open={open(state)}
                 cancel={cancel(state)}
@@ -419,9 +458,17 @@ export const Chat = pattern((state: PatternState<Room>, { viewer, utcDay }) => {
             {active.map((item) => <p>{item.body.summary}</p>)}
             <h2>Search</h2>
             <cf-input value={state.needle} oncf-input={search(state)} />
-            {matches.map((item) => <p>{item.body.summary}</p>)}
+            {listWithSkip(latest).filter((item) =>
+              item.body.summary.includes(state.needle)
+            ).map((item) => <p>{item.body.summary}</p>)}
             <p>Weekly count {weekly}</p>
-            <p>From moderators {announcement}</p>
+            <div>
+              {/* RULING-PENDING(LABEL-92) Integrity omission needs the host ruling. */}
+              From moderators{" "}
+              {listWithSkip(latest).map((item) =>
+                requireIntegrity<ModeratorAuthored>(item.body.summary)
+              ).slice(-1).map((summary) => <p>{summary}</p>)}
+            </div>
           </div>
         )}
       </section>

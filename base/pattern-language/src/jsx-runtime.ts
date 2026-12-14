@@ -63,9 +63,20 @@ export declare namespace JSX {
       | "line"
     > {
     "cf-code-editor":
-      & Omit<NativeIntrinsic["cf-code-editor"], "$value" | "highlights">
+      & Omit<
+        NativeIntrinsic["cf-code-editor"],
+        "$value" | "highlights" | "oncf-selection-change"
+      >
       & {
         $value?: Text;
+        "oncf-selection-change"?: (event: {
+          detail: {
+            from: number;
+            to: number;
+            version: number;
+            hasUnconfirmedBefore: boolean;
+          };
+        }) => void;
         highlights?: readonly { range: TextRange; active: boolean }[];
       };
     a: Omit<NativeIntrinsic["a"], "rel" | "target"> & {

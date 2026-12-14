@@ -21,7 +21,10 @@ import type { Private } from "./interfaces.ts";
 
 /** Readers of this note, including its presence and anchors. */
 type Readers = readonly [
-  { type: "https://commonfabric.org/cfc/survey/NoteReader" },
+  {
+    type: "https://commonfabric.org/cfc/atom/User";
+    subject: { input: "readers" };
+  },
 ];
 
 /** Comment attached to a span, even when that span becomes empty. */
@@ -54,19 +57,23 @@ interface Input {
   draft: PerSession<Private<Default<string, "">>>;
 }
 
-/** Selection report with an optional editor snapshot version. */
+/** Selection against the editor’s confirmed version. */
 type Selection = {
-  detail: { from: number; to: number; version?: number; value: string };
+  detail: {
+    from: number;
+    to: number;
+    version: number;
+    hasUnconfirmedBefore: boolean;
+  };
 };
 
 const select = handler<Selection, Input>(({ detail }, state, { issuer }) => {
   if (!state.readers.includes(issuer)) throw new Error("Selection refused.");
-  const { from, to, version, value } = detail;
+  const { from, to, version, hasUnconfirmedBefore } = detail;
   // RULING-PENDING(LABEL-95) Selection offsets depend on the source text.
-  state.selection =
-    from >= to || (version === undefined && value !== state.text)
-      ? undefined
-      : state.text.range(from, to, version ?? state.text.version);
+  state.selection = from >= to || hasUnconfirmedBefore
+    ? undefined
+    : state.text.range(from, to, version);
 });
 
 const edit = handler<{ detail: { value: string } }, Input>(

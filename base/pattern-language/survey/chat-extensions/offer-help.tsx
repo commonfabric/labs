@@ -65,6 +65,7 @@ const accept = handler<void, Input>((_, state, { issuer }) => {
 /** Team offer with a single acceptance checked against current membership. */
 export const OfferHelp = pattern((state: PatternState<Input>, { viewer }) => {
   const { team, people, offer: published, accepted } = state;
+  const names: { principal: Principal; name: string }[] = people ?? [];
   return {
     [UI]: published === undefined
       ? (
@@ -80,7 +81,7 @@ export const OfferHelp = pattern((state: PatternState<Input>, { viewer }) => {
       : (
         <section>
           <p>
-            {people?.find((person) => person.principal === published.issuer)
+            {names.find((person) => person.principal === published.issuer)
               ?.name ?? "Participant"} offers to {published.text}
           </p>
           <p>{team.name}</p>
@@ -91,7 +92,7 @@ export const OfferHelp = pattern((state: PatternState<Input>, { viewer }) => {
             : (
               <p>
                 Accepted by{" "}
-                {people?.find((person) => person.principal === accepted)
+                {names.find((person) => person.principal === accepted)
                   ?.name ??
                   "Participant"}
               </p>

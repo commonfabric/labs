@@ -216,6 +216,15 @@ impl Machine<'_, '_, '_> {
     }
 
     pub(super) fn read_field(&mut self, key: &RowKey, field: FieldId, link: &Datum) -> Step<Datum> {
+        let column = FieldUse {
+            relation: key.relation,
+            field,
+        };
+        if self.plan.interface.field_scopes.contains_key(&column)
+            && !self.environment.world.scoped_fields.contains(&column)
+        {
+            return Err(Failure::policy_unavailable());
+        }
         let declared = self
             .environment
             .world
@@ -263,7 +272,47 @@ impl Machine<'_, '_, '_> {
 
     /// Checks the event before any user code can ignore or project away a requirement.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    pub(super) fn check_event(&mut self, handler: &HandlerDef, event: Option<&Datum>) -> Step<()> {
+    pub(super) fn check_event(&mut self, id: HandlerId, event: Option<&Datum>) -> Step<()> {
+        let handler = &self.plan.handlers[&id];
+        // RULING-PENDING(LABEL-94) A gesture identifies this exact invocation.
+        if let Some(&policy) = self.plan.interface.trusted_actions.get(&id) {
+            let reviewed = self
+                .environment
+                .world
+                .reviewed_events
+                .get(&(id, policy))
+                .ok_or_else(Failure::read_refused)?;
+            if Some(reviewed) != event {
+                return Err(Failure::read_refused());
+            }
+            #[cfg(target_arch = "wasm32")]
+            return Err(Failure::policy_unavailable());
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let contract = self.plan.policies[&policy]
+                    .condition(atom_kind::UI_ACTION)
+                    .and_then(|atom| atom.ui_contract())
+                    .ok_or_else(Failure::invalid_plan)?;
+                let Value::Record(values) = &*reviewed.value else {
+                    return Err(Failure::invalid_value());
+                };
+                let mut rows = values
+                    .values()
+                    .filter_map(|value| Self::row_key(value).ok());
+                let row = rows.next().ok_or_else(Failure::invalid_value)?;
+                if rows.next().is_some()
+                    || !self.environment.session.reviewed(
+                        self.environment.plan.hash(),
+                        Some(id),
+                        self.ingress,
+                        row,
+                        &contract,
+                    )
+                {
+                    return Err(Failure::policy_unavailable());
+                }
+            }
+        }
         let requirement = handler
             .exported_verb
             .map(|id| {
@@ -286,6 +335,40 @@ impl Machine<'_, '_, '_> {
         let Some(Value::Record(values)) = event.map(|v| &*v.value) else {
             return Err(Failure::invalid_value());
         };
+        if let Some(floors) = self.plan.interface.event_floors.get(&id) {
+            for (field, policy) in floors {
+                let floor = self
+                    .environment
+                    .world
+                    .policies
+                    .get(policy)
+                    .ok_or_else(Failure::policy_unavailable)?;
+                let actual = values.get(&field.0).ok_or_else(Failure::invalid_value)?;
+                if !self.labels.can_write_ids(floor, &actual.label)? {
+                    return Err(Failure::read_refused());
+                }
+                self.use_read_label(floor)?;
+            }
+        }
+        // RULING-PENDING(LABEL-93) Read the referenced evidence before dispatch.
+        if let Some(checks) = self.plan.interface.member_requirements.get(&id) {
+            for (field, check) in checks {
+                let row = values.get(&field.0).ok_or_else(Failure::invalid_value)?;
+                let instance = self.read_field(Self::row_key(row)?, check.via, row)?;
+                let member = self
+                    .environment
+                    .world
+                    .member_values
+                    .get(&(
+                        Self::handle(&instance)?,
+                        check.interface,
+                        Some(check.export),
+                    ))
+                    .ok_or_else(Failure::read_refused)?;
+                self.use_read_label(&member.label)?;
+                self.check_integrity(Some(check.policy), &member.label)?;
+            }
+        }
         for (id, field) in fields {
             self.check_event_field(field, values.get(&id.0))?;
         }
@@ -688,6 +771,19 @@ impl Machine<'_, '_, '_> {
         if self.plan.functions[frame.function.0 as usize].kind != FunctionKind::Handler {
             return Err(Failure::invalid_plan());
         }
+        if let Change::Create(key, _) | Change::Set(key, ..) | Change::Remove(key) = &change {
+            for column in self
+                .plan
+                .interface
+                .field_scopes
+                .keys()
+                .filter(|c| c.relation == key.relation)
+            {
+                if !self.environment.world.scoped_fields.contains(column) {
+                    return Err(Failure::policy_unavailable());
+                }
+            }
+        }
         if let Change::MoveAfter(key, _) = &change {
             // A moved interval depends on the snapshot order, including its hidden contributors.
             let world = self.environment.world;
@@ -732,6 +828,7 @@ impl Machine<'_, '_, '_> {
         }
         let label = self.operation_label()?;
         self.overlay.staged.push(Staged {
+            bound_verbs: PlanTable::new(),
             text: None,
             change,
             destination,
@@ -979,7 +1076,7 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Combines admission confidentiality with attempted integrity (§8.12.4.1).
-    fn overwrite_label(
+    pub(super) fn overwrite_label(
         &mut self,
         admission: &TimedLabel,
         attempted: &TimedLabel,

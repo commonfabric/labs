@@ -51,7 +51,7 @@ pub(super) fn declare_policies(path: &str, f: &Field, d: &mut Declarations) -> R
             "uiContract" | "ownerPrincipal" | "AddIntegrity" => {
                 d.policies.push(format!("{path}:{n}"))
             }
-            "Wish" | "Default" | "PerSpace" | "PerUser" | "PerSession" => {}
+            "AllowListingSkip" | "Wish" | "Default" | "PerSpace" | "PerUser" | "PerSession" => {}
             _ => {
                 return Err(policy_error(&format!(
                     "unsupported policy or wrapper {n} on {path}"
@@ -220,9 +220,15 @@ pub(super) fn inventory(
                     return Err("expected a collection provider".into());
                 };
                 if provider.fields != *fields
-                    || f.attributes.iter().any(|a| !source.attributes.contains(a))
+                    || f.attributes.iter().any(|a| {
+                        !(source.attributes.contains(a)
+                            || a.0 == "Confidential" && source.attributes.is_empty())
+                    })
                 {
                     return Err("incompatible collection policy or shape".into());
+                }
+                if source.attributes.is_empty() && !f.attributes.is_empty() {
+                    provider.collection = Some(f.clone());
                 }
                 provider.input = Some(name.clone());
                 borrowed.insert(provider.path.clone());
@@ -243,7 +249,9 @@ pub(super) fn inventory(
                 return Err(format!("apply integrity to the fields of {path}"));
             }
             for (key, field) in fields {
-                if field.attributes.iter().any(|(n, _)| n.starts_with("Per")) {
+                if field.attributes.iter().any(|(n, _)| n.starts_with("Per"))
+                    && scope != Scope::PerSpace
+                {
                     return Err(format!("unsupported nested scope on {key}"));
                 }
                 declare_policies(&format!("{path}.{key}"), field, d).map_err(|e| e.message)?;
@@ -394,7 +402,7 @@ pub(super) fn inventory(
     Ok(rows.into_values().collect())
 }
 
-fn atom(t: &Ty) -> Option<PolicyAtom> {
+fn atom(t: &Ty, inputs: &Map<String, InputId>) -> Option<PolicyAtom> {
     let fields = t.policy_fields()?;
     if fields.len() != 2 {
         return None;
@@ -414,6 +422,19 @@ fn atom(t: &Ty) -> Option<PolicyAtom> {
     let arg = match &fields.get("subject")?.ty {
         Ty::Literal(s) if !s.index_key().is_empty() => {
             AtomParameter::Principal { value: s.clone() }
+        }
+        subject if kind == atom_kind::USER && subject.policy_fields().is_some() => {
+            let fields = subject.policy_fields()?;
+            if fields.len() != 1 {
+                return None;
+            }
+            let Ty::Literal(name) = &fields.get("input")?.ty else {
+                return None;
+            };
+            let name = String::from_utf16(&name.to_utf16()).ok()?;
+            AtomParameter::Input {
+                input: *inputs.get(&name)?,
+            }
         }
         Ty::CurrentPrincipal => AtomParameter::Context {
             value: ContextValue::Principal,
@@ -555,7 +576,13 @@ impl Lower<'_, '_> {
         let mut clauses = PlanKeys::new();
         for t in items.iter() {
             clauses.insert(PolicyClause {
-                alternatives: [atom(t).ok_or_else(fail)?].into(),
+                alternatives: match t {
+                    Ty::AnyOf(items) => items.as_slice(),
+                    t => std::slice::from_ref(t),
+                }
+                .iter()
+                .map(|item| atom(item, &self.policy_inputs).ok_or_else(fail))
+                .collect::<Result<_>>()?,
             });
         }
         if role == "MaxConfidentiality"
@@ -587,7 +614,7 @@ impl Lower<'_, '_> {
 
     /// Keeps each write condition independently addressable in the lock.
     /// The final ceiling conjoins them with the handler alternatives.
-    fn write_conditions(
+    pub(super) fn write_conditions(
         &mut self,
         path: &str,
         f: &Field,
@@ -760,6 +787,43 @@ impl Lower<'_, '_> {
 
     pub(super) fn scalar(&mut self, t: &Ty) -> Result<TypeId> {
         let definition = match t {
+            Ty::Writable(inner) => {
+                let ty = self.scalar(inner)?;
+                let field = FieldId(0);
+                let row_type = self.ty(TypeDef::Row {
+                    fields: [(field, field_type(ty))].into(),
+                });
+                TypeDef::Reference {
+                    kind: RefKind::Writable { row_type, field },
+                }
+            }
+            Ty::Verb(event) => {
+                let mut fields = Map::new();
+                if !matches!(**event, Ty::Void | Ty::Undefined) {
+                    if let Some(fs) = event.fields() {
+                        for (i, f) in fs.values().enumerate() {
+                            if f.attributes
+                                .iter()
+                                .any(|(n, _)| n != "RequiresMemberIntegrity")
+                            {
+                                return Err(policy_error("unsupported verb argument policy"));
+                            }
+                            fields.insert(FieldId(i as u32), field_type(self.scalar(&f.ty)?));
+                        }
+                    } else {
+                        fields.insert(FieldId(0), field_type(self.scalar(event)?));
+                    }
+                }
+                let row = self.ty(TypeDef::Row { fields });
+                let result = self.ty(TypeDef::Unit);
+                let signature = self.ty(TypeDef::Signature {
+                    parameters: vec![row],
+                    result,
+                });
+                TypeDef::Reference {
+                    kind: RefKind::Verb { signature },
+                }
+            }
             Ty::Optional(inner) => TypeDef::Optional {
                 value: self.scalar(inner)?,
             },
@@ -941,6 +1005,19 @@ impl Lower<'_, '_> {
     }
 
     pub(super) fn schema(&mut self, root: &str, rows: Vec<Row>, entry: bool) -> Result<()> {
+        for row in &rows {
+            if row.key.is_none() && row.collection.is_none() && row.scope == Scope::PerSpace {
+                for (name, f) in &row.fields {
+                    if (f.ty == Ty::Principal
+                        || matches!(&f.ty, Ty::Array(t,_) if **t==Ty::Principal))
+                        && wish(f).is_none()
+                    {
+                        let id = InputId(self.lock.exports.active[&format!("input:{root}.{name}")]);
+                        self.policy_inputs.insert(name.clone(), id);
+                    }
+                }
+            }
+        }
         // Reserve row indices first so recursive edges terminate at a reference.
         for row in &rows {
             if let Some(key) = &row.key {
@@ -987,6 +1064,15 @@ impl Lower<'_, '_> {
                 };
                 let path = format!("{parent}.{name}");
                 let field = FieldId(self.lock.fields[&relation.0].active[name]);
+                if row.collection.is_some() {
+                    let local = scope(f).map_err(|msg| policy_error(&msg))?;
+                    if local != Scope::PerSpace {
+                        self.plan
+                            .interface
+                            .field_scopes
+                            .insert(FieldUse { relation, field }, local);
+                    }
+                }
                 let optional = matches!(f.ty, Ty::Optional(_));
                 let storage = if matches!(&f.ty, Ty::Text)
                     || matches!(&f.ty,Ty::Writable(t) if **t==Ty::Text)
@@ -1066,8 +1152,24 @@ impl Lower<'_, '_> {
             } else {
                 self.ty(definition)
             };
+            let allow_skip = row
+                .collection
+                .as_ref()
+                .is_some_and(|f| f.attributes.iter().any(|(n, _)| n == "AllowListingSkip"));
             if let Some(f) = row.collection {
-                policies.declared_floor = self.policy(&row.path, &f, "Confidential")?;
+                let path = row
+                    .input
+                    .as_ref()
+                    .filter(|name| {
+                        self.lock.policies.active.contains_key(&policy_path(
+                            Some(&self.lock),
+                            &format!("{root}.{name}"),
+                            "Confidential",
+                        ))
+                    })
+                    .map(|name| format!("{root}.{name}"))
+                    .unwrap_or_else(|| row.path.clone());
+                policies.declared_floor = self.policy(&path, &f, "Confidential")?;
                 policies.existence = policies.declared_floor;
                 policies.authorized_writers = self.write_conditions(&row.path, &f, None)?;
                 policies.write_ceiling = self
@@ -1201,6 +1303,7 @@ impl Lower<'_, '_> {
                         TypeDef::Reference {
                             kind:
                                 RefKind::Instance { .. }
+                                | RefKind::Verb { .. }
                                 | RefKind::PatternRef { .. }
                                 | RefKind::Members { .. },
                         } => (
@@ -1292,6 +1395,9 @@ impl Lower<'_, '_> {
             } else {
                 RowKind::Record
             };
+            if allow_skip {
+                self.plan.interface.listing_relations.insert(relation);
+            }
             self.plan.relations.insert(
                 relation,
                 RelationDef {
@@ -1301,7 +1407,7 @@ impl Lower<'_, '_> {
                     fields,
                     owner_column,
                     policies,
-                    allow_skip: false,
+                    allow_skip,
                     indexes: Map::new(),
                     source: RelationSource::Stored,
                 },

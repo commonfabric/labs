@@ -254,10 +254,35 @@ impl<'a> Lower<'a, '_> {
         };
         let mut fields = Map::new();
         for (i, (name, field)) in event.iter().enumerate() {
+            if schema::attribute(field, "Confidential").is_some() {
+                let owner = self
+                    .lock
+                    .handlers
+                    .active
+                    .iter()
+                    .find(|(_, v)| **v == id.0)
+                    .unwrap()
+                    .0
+                    .clone();
+                let floor = self
+                    .policy(&format!("{owner}.{name}"), field, "Confidential")?
+                    .unwrap();
+                self.plan
+                    .interface
+                    .event_floors
+                    .entry(id)
+                    .or_default()
+                    .insert(FieldId(i as u32), floor);
+            }
             if field.attributes.iter().any(|(n, _)| {
                 !matches!(
                     n.as_str(),
-                    "Default" | "PerSpace" | "PerSession" | "PerUser"
+                    "Default"
+                        | "PerSpace"
+                        | "PerSession"
+                        | "PerUser"
+                        | "Confidential"
+                        | "RequiresMemberIntegrity"
                 )
             }) {
                 return Err(self.graph.error(
@@ -268,6 +293,62 @@ impl<'a> Lower<'a, '_> {
                 ));
             }
             let ty = self.scalar(&field.ty)?;
+            if let Some(Ty::Tuple(path)) = schema::attribute(field, "RequiresMemberIntegrity") {
+                let [Ty::Literal(member), Ty::Literal(label), evidence] = path.as_slice() else {
+                    return Err(f.fail("expected a member path and evidence"));
+                };
+                let rel = self.relation(ty)?;
+                let name_str = std::str::from_utf8(member.index_key())
+                    .map_err(|_| f.fail("invalid field name"))?;
+                let via = FieldId(
+                    *self.lock.fields[&rel.0]
+                        .active
+                        .get(name_str)
+                        .ok_or_else(|| f.fail("unknown member"))?,
+                );
+                let slot = &self.plan.relations[&rel].fields[&via].ty;
+                let TypeDef::Reference {
+                    kind: RefKind::Instance { interface },
+                } = self.plan.types[slot.ty.0 as usize]
+                else {
+                    return Err(f.fail("expected instance field"));
+                };
+                let (&export, _) = self.plan.interface.requires[&interface]
+                    .outputs
+                    .iter()
+                    .find(|(_, e)| e.name.current == *label)
+                    .ok_or_else(|| f.fail("unknown instance export"))?;
+                let owner = self
+                    .lock
+                    .handlers
+                    .active
+                    .iter()
+                    .find(|(_, v)| **v == id.0)
+                    .ok_or_else(|| f.fail("unknown handler"))?
+                    .0
+                    .clone();
+                let mut claim = Field::new(Ty::Void);
+                claim
+                    .attributes
+                    .push(("RequiresIntegrity".into(), Some(evidence.clone())));
+                let policy = self
+                    .requirement(&format!("{owner}.{name}"), &claim)?
+                    .ok_or_else(|| f.fail("missing requirement"))?;
+                self.plan
+                    .interface
+                    .member_requirements
+                    .entry(id)
+                    .or_default()
+                    .insert(
+                        FieldId(i as u32),
+                        MemberRequirement {
+                            via,
+                            interface,
+                            export,
+                            policy,
+                        },
+                    );
+            }
             let field = if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
                 FieldType {
                     optional: true,
@@ -304,16 +385,68 @@ impl<'a> Lower<'a, '_> {
                         .ok_or_else(|| f.fail("expected handler state"))?
                         .keys()
                     {
-                        let slot = self
-                            .state
-                            .get(name)
-                            .ok_or_else(|| f.fail("unknown handler state field"))?;
+                        let Some(slot) = self.state.get(name) else {
+                            let owner = self
+                                .lock
+                                .handlers
+                                .active
+                                .iter()
+                                .find(|(_, v)| **v == id.0)
+                                .ok_or_else(|| f.fail("unknown handler"))?
+                                .0
+                                .clone();
+                            let input = InputId(
+                                *self
+                                    .lock
+                                    .exports
+                                    .active
+                                    .get(&format!("capture:{owner}.{name}"))
+                                    .ok_or_else(|| f.fail("unknown handler state field"))?,
+                            );
+                            let ty = self.scalar(&args[1].fields().unwrap()[name].ty)?;
+                            let relation = self.relation(ty)?;
+                            let fields: Set<_> = self.plan.relations[&relation]
+                                .fields
+                                .keys()
+                                .copied()
+                                .collect();
+                            self.plan.inputs.insert(
+                                input,
+                                InputDef {
+                                    ty,
+                                    kind: InputKind::Reference {
+                                        reads: fields.clone(),
+                                        writes: fields,
+                                    },
+                                    default: None,
+                                    wish: None,
+                                    scope: None,
+                                    requires_integrity: None,
+                                },
+                            );
+                            let v = f.param(ty);
+                            state.insert(ParameterId(v.id.0), input);
+                            f.snapshots.insert(name.clone(), v);
+                            continue;
+                        };
+                        if slot.writable.is_none()
+                            && matches!(
+                                self.plan.types[self.plan.inputs[&slot.input].ty.0 as usize],
+                                TypeDef::Reference {
+                                    kind: RefKind::Collection { .. }
+                                }
+                            )
+                        {
+                            let value = f.param(self.plan.inputs[&slot.input].ty);
+                            state.insert(ParameterId(value.id.0), slot.input);
+                            f.slots.insert(name.clone(), value);
+                        }
                         if let Some(input) = slot.writable {
                             let input = if self.plan.inputs[&slot.input].wish.is_some()
                                 || matches!(
                                     self.plan.types[self.plan.inputs[&slot.input].ty.0 as usize],
                                     TypeDef::Reference {
-                                        kind: RefKind::Instance { .. }
+                                        kind: RefKind::Instance { .. } | RefKind::Verb { .. }
                                     }
                                 ) {
                                 slot.input
@@ -323,6 +456,13 @@ impl<'a> Lower<'a, '_> {
                             let v = f.param(self.plan.inputs[&input].ty);
                             state.insert(ParameterId(v.id.0), input);
                             f.slots.insert(name.clone(), v);
+                            for ((source, label), &member) in &self.projections {
+                                if name == source {
+                                    let value = f.param(self.plan.inputs[&member].ty);
+                                    state.insert(ParameterId(value.id.0), member);
+                                    f.slots.insert(format!("{source}.{label}"), value);
+                                }
+                            }
                         }
                     }
                     f.bind(&p.pattern, Binding::State)?;
@@ -478,7 +618,7 @@ impl<'a> Lower<'a, '_> {
             || matches!(
                 self.plan.types[v.ty.0 as usize],
                 TypeDef::Reference {
-                    kind: RefKind::Instance { .. }
+                    kind: RefKind::Instance { .. } | RefKind::Verb { .. }
                 }
             )
         {
@@ -848,6 +988,25 @@ impl<'a> Lower<'a, '_> {
                 };
                 self.binary(f, left, b.operator.as_str(), right)
             }
+            Expression::ComputedMemberExpression(m) if matches!(m.expression.get_inner_expression(),Expression::Identifier(id) if self.graph.author(&f.file,id.span,"UI")) =>
+            {
+                let instance = self.expr(f, &m.object)?;
+                let (member, _) = self.instance(f, instance)?;
+                let op = LibraryOpId::member(LibraryOpId::MEMBER_VIEW, member.ty, ExportFieldId(0))
+                    .ok_or_else(|| f.fail("member exceeds plan limits"))?;
+                let boolean = self.ty(TypeDef::Bool);
+                let mut trace = member.trace;
+                trace.insert(self.influence(f, "[UI]", s, None, true));
+                Ok(f.push(
+                    self.optional(boolean),
+                    Operation::Library {
+                        op,
+                        arguments: vec![member.id],
+                        regex: None,
+                    },
+                    trace,
+                ))
+            }
             Expression::ComputedMemberExpression(m)
                 if matches!(
                     self.graph
@@ -860,6 +1019,45 @@ impl<'a> Lower<'a, '_> {
                 };
                 let v = self.expr(f, &m.object)?;
                 self.tuple_field(f, &v, index.value as u32)
+            }
+            Expression::ComputedMemberExpression(m)
+                if matches!(
+                    m.expression.get_inner_expression(),
+                    Expression::NumericLiteral(_)
+                ) =>
+            {
+                let Expression::NumericLiteral(index) = m.expression.get_inner_expression() else {
+                    unreachable!()
+                };
+                let v = self.expr(f, &m.object)?;
+                let TypeDef::Array { element } = self.plan.types[v.ty.0 as usize] else {
+                    return Err(f.fail("expected an indexed array"));
+                };
+                // A nonempty separator always produces a first segment when
+                // the limit is one, even for an empty source string.
+                if index.value != 0.
+                    || !matches!(m.object.get_inner_expression(),Expression::CallExpression(call)
+                    if matches!(self.graph.operation(&f.file,call)?,Ty::Method(_,method) if method=="split")
+                    && matches!(call.arguments.as_slice(),[Argument::StringLiteral(sep),Argument::NumericLiteral(limit)] if !sep.value.is_empty() && limit.value==1.))
+                {
+                    return Err(f.fail("use at() for a possibly absent array element"));
+                }
+                let i = self.literal(
+                    f,
+                    TypeDef::Int,
+                    Literal::Int {
+                        value: index.value as i64,
+                    },
+                );
+                Ok(f.push(
+                    element,
+                    Operation::ArrayGet {
+                        array: v.id,
+                        index: i.id,
+                        out_of_range: OutOfRange::Fault,
+                    },
+                    v.trace,
+                ))
             }
             Expression::StaticMemberExpression(m)
                 if m.property.name == "version"
@@ -1015,13 +1213,12 @@ impl<'a> Lower<'a, '_> {
                         return Ok(self.library_regex(f, Op::RegExpReplace, ty, args, Some(regex)));
                     }
                     for arg in &c.arguments {
-                        args.push(
-                            self.expr(
-                                f,
-                                arg.as_expression()
-                                    .ok_or_else(|| f.fail("use positional arguments"))?,
-                            )?,
-                        );
+                        let value = self.expr(
+                            f,
+                            arg.as_expression()
+                                .ok_or_else(|| f.fail("use positional arguments"))?,
+                        )?;
+                        args.push(self.present(f, value)?);
                     }
                     return Ok(self.library(f, op, ty, args));
                 }
@@ -1448,22 +1645,54 @@ impl<'a> Lower<'a, '_> {
         args: &'a [Argument<'a>],
         span: Span,
     ) -> Result<Value> {
-        let Some(Binding::Field(name)) = self.binding(f, object) else {
-            return Err(f.fail("expected a stored Text field"));
-        };
-        let slot = &self.state[&name];
-        let field = slot.field.ok_or_else(|| f.fail("expected a text field"))?;
-        if self.plan.relations[&slot.relation].fields[&field].storage
-            != StorageClass::CollaborativeText
+        let (op, reference, mut trace) = if let Some(Binding::Field(name)) = self.binding(f, object)
         {
-            return Err(f.fail("expected a stored Text field"));
-        }
-        let reference = f
-            .slots
-            .get(&name)
-            .ok_or_else(|| f.fail("missing text binding"))?
-            .id;
-        let mut trace = self.read(f, &name, span)?.trace;
+            let slot = &self.state[&name];
+            let field = slot.field.ok_or_else(|| f.fail("expected a text field"))?;
+            if self.plan.relations[&slot.relation].fields[&field].storage
+                != StorageClass::CollaborativeText
+            {
+                return Err(f.fail("expected a stored Text field"));
+            }
+            let reference = f
+                .slots
+                .get(&name)
+                .ok_or_else(|| f.fail("missing text binding"))?
+                .id;
+            (op, reference, self.read(f, &name, span)?.trace)
+        } else {
+            let source = match object.get_inner_expression() {
+                Expression::Identifier(id) => self
+                    .graph
+                    .symbol(&f.file, id)
+                    .and_then(|key| self.graph.initializer(&key))
+                    .ok_or_else(|| f.fail("expected a text source"))?,
+                e => e,
+            };
+            let Expression::StaticMemberExpression(m) = source else {
+                return Err(f.fail("expected a stored Text field"));
+            };
+            let instance = self.expr(f, &m.object)?;
+            let TypeDef::Reference {
+                kind: RefKind::Instance { interface },
+            } = self.plan.types[instance.ty.0 as usize]
+            else {
+                return Err(f.fail("expected an instance"));
+            };
+            let (&field, _) = self.plan.interface.requires[&interface]
+                .outputs
+                .iter()
+                .find(|(_, e)| e.name.current.index_key() == m.property.name.as_bytes())
+                .ok_or_else(|| f.fail("expected a Text export"))?;
+            let kind = match op {
+                LibraryOpId::TEXT_VERSION => LibraryOpId::MEMBER_VERSION,
+                LibraryOpId::TEXT_RANGE => LibraryOpId::MEMBER_RANGE,
+                _ => return Err(f.fail("read-only text export")),
+            };
+            let op = LibraryOpId::member(kind, instance.ty, field)
+                .ok_or_else(|| f.fail("member exceeds plan limits"))?;
+            (op, instance.id, self.expr(f, object)?.trace)
+        };
         let mut arguments = vec![reference];
         for arg in args {
             let e = arg
@@ -1523,7 +1752,18 @@ impl<'a> Lower<'a, '_> {
                 Some(Binding::Field(n)) if matches!(self.graph.operation(&f.file,c)?,Ty::Function(ps,_,_) if matches!(ps.get(values.len()),Some(Ty::Writable(_)))) => {
                     values.push(Binding::Field(n))
                 }
-                _ => values.push(Binding::Local(self.expr(f, arg)?)),
+                _ => {
+                    let mut v = self.expr(f, arg)?;
+                    if matches!(
+                        self.plan.types[v.ty.0 as usize],
+                        TypeDef::Reference {
+                            kind: RefKind::RowRef { .. }
+                        }
+                    ) {
+                        v = self.resolve_row(f, v)?.1;
+                    }
+                    values.push(Binding::Local(v))
+                }
             }
         }
         let ret = self.graph.operation(&f.file, c)?.clone();
@@ -1720,7 +1960,8 @@ impl<'a> Lower<'a, '_> {
                     if matches!(e, Expression::ArrowFunctionExpression(_)) {
                         continue;
                     }
-                    if v.kind == VariableDeclarationKind::Const
+                    if f.pure
+                        && v.kind == VariableDeclarationKind::Const
                         && let Expression::CallExpression(c) = e
                         && let Ty::Pattern(_, output) = self.graph.operation(&f.file, c)?
                         && output
@@ -1779,6 +2020,10 @@ impl<'a> Lower<'a, '_> {
                     } else {
                         Binding::Local(self.expr(f, e)?)
                     };
+                    if let Binding::Local(value) = binding {
+                        self.bind_value(f, &decl.id, value)?;
+                        continue;
+                    }
                     f.bind(&decl.id, binding)?;
                     if matches!(decl.id, BindingPattern::ObjectPattern(_)) {
                         self.snapshot(f, decl.span)?
@@ -2041,6 +2286,40 @@ impl<'a> Lower<'a, '_> {
             Expression::CallExpression(c)
                 if matches!(self.graph.operation(&f.file, c)?, Ty::Verb(_)) =>
             {
+                if let Some(Binding::Field(name)) = self.binding(f, &c.callee) {
+                    let target = self.read(f, &name, c.span)?;
+                    let TypeDef::Reference {
+                        kind: RefKind::Verb { signature },
+                    } = self.plan.types[target.ty.0 as usize]
+                    else {
+                        return Err(f.fail("expected verb reference"));
+                    };
+                    let TypeDef::Signature { parameters, .. } =
+                        &self.plan.types[signature.0 as usize]
+                    else {
+                        unreachable!()
+                    };
+                    let ty = parameters[0];
+                    if !c.arguments.is_empty() {
+                        return Err(f.fail("expected a void verb"));
+                    }
+                    let event = self.event_record(f, ty, Map::new());
+                    let sink = self.sink(
+                        f,
+                        c.span,
+                        "bound verb",
+                        event.trace,
+                        &RelationPolicies::default(),
+                        None,
+                    );
+                    sink.dynamic = true;
+                    sink.destination = target.trace;
+                    f.effect(Operation::SendVerb {
+                        reference: target.id,
+                        event: event.id,
+                    });
+                    return Ok(());
+                }
                 let Expression::StaticMemberExpression(m) = c.callee.get_inner_expression() else {
                     return Err(f.fail("call an instance verb"));
                 };
@@ -2068,6 +2347,59 @@ impl<'a> Lower<'a, '_> {
                         && let [arg] = c.arguments.as_slice()
                         && let Some(rhs) = arg.as_expression()
                     {
+                        let member = self.expr(f, &column.object)?;
+                        if self.is_instance(member.ty) {
+                            let (member, interface) = self.instance(f, member)?;
+                            let contract = &self.plan.interface.requires[&interface];
+                            let (&id, output) = contract
+                                .outputs
+                                .iter()
+                                .find(|(_, e)| {
+                                    e.name.current.index_key() == column.property.name.as_bytes()
+                                })
+                                .ok_or_else(|| f.fail("unknown writable export"))?;
+                            let mut ty = output.ty.ty;
+                            if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
+                                ty = value
+                            }
+                            let TypeDef::Reference {
+                                kind: RefKind::Writable { row_type, field },
+                            } = self.plan.types[ty.0 as usize]
+                            else {
+                                return Err(f.fail("expected writable export"));
+                            };
+                            let TypeDef::Row { fields } = &self.plan.types[row_type.0 as usize]
+                            else {
+                                return Err(f.fail("invalid writable signature"));
+                            };
+                            let value = self.expected(f, rhs, fields[&field].ty)?;
+                            let event = self.event_record(f, row_type, [(field, value)].into());
+                            let verb = VerbId(u32::MAX - id.0);
+                            let result = self.ty(TypeDef::Unit);
+                            let setter = ContractVerb {
+                                name: export(&format!("$set:{}", column.property.name)),
+                                argument_row_type: row_type,
+                                result,
+                                caller_requirements: None,
+                            };
+                            let setter = MemberSetter {
+                                field: id,
+                                verb: setter,
+                            };
+                            if self
+                                .plan
+                                .interface
+                                .member_setters
+                                .entry(interface)
+                                .or_default()
+                                .insert(verb, setter.clone())
+                                .is_some_and(|old| old != setter)
+                            {
+                                return Err(f.fail("ambiguous writable export"));
+                            }
+                            self.send_member(f, c.span, member, interface, verb, event);
+                            return Ok(());
+                        }
                         return self.write_column(
                             f,
                             &column.object,

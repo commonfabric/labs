@@ -11,13 +11,11 @@ import {
   pattern,
   type PatternState,
   type Principal,
-  type RequiresIntegrity,
   UI,
-  type Writable,
 } from "@commonfabric/pattern-language";
 
 import type { ChatHost, MessageBody } from "./interfaces.ts";
-import { type Choice, type Creator, Poll } from "./poll.tsx";
+import { type Choice, Poll } from "./poll.tsx";
 
 /** One poll retained for repeated posting. */
 interface Plan {
@@ -42,12 +40,6 @@ interface Input {
   /** People who may cast ballots. */
   voters: Principal[];
 
-  /** Creator-protected field dedicated to this poll. */
-  pinned: Writable<RequiresIntegrity<Default<boolean, false>, Creator>>;
-
-  /** Independent field for the creator-only poll. */
-  personalPin: Writable<RequiresIntegrity<Default<boolean, false>, Creator>>;
-
   /** Live bodies in creation order. */
   polls: Default<Plan[], []>;
 }
@@ -60,11 +52,10 @@ const create = handler<{ personal: boolean }, Input>(
     ) {
       throw new Error("Cannot create poll.");
     }
-    const poll = Poll({
+    const poll: InstanceRef<MessageBody<string>> = Poll({
       choices: state.choices,
       readers: personal ? [issuer] : state.readers,
       voters: personal ? [issuer] : state.voters,
-      pinned: personal ? state.personalPin : state.pinned,
       activity: time,
     });
     state.polls.push({ body: poll, personal });

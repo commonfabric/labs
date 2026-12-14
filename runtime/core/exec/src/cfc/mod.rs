@@ -377,6 +377,47 @@ pub fn lower_atom(atom: ir::PolicyAtom) -> Result<Option<Atom>, Refusal> {
     Ok(Some(atom))
 }
 
+/// Instantiates role atoms from the authenticated inputs of a single instance.
+/// An empty or missing roster cannot turn a private clause into a public one.
+pub fn resolve_readers(
+    policy: &ir::Confidentiality,
+    principal: &str,
+    roles: &ir::PlanTable<ir::InputId, Vec<String>>,
+) -> Result<Vec<Vec<Atom>>, Refusal> {
+    let mut result = Vec::new();
+    for clause in &policy.clauses {
+        let mut alternatives = Vec::new();
+        for atom in &clause.alternatives {
+            if !atom.guards.is_empty() || !atom.evidence.is_empty() {
+                return Err(Refusal::Refused);
+            }
+            match (atom.kind, atom.parameters.as_slice()) {
+                (atom_kind::USER, [AtomParameter::Input { input }]) => {
+                    let readers = roles.get(input).ok_or(Refusal::Refused)?;
+                    if readers.is_empty() || readers.iter().any(String::is_empty) {
+                        return Err(Refusal::Refused);
+                    }
+                    alternatives.extend(readers.iter().cloned().map(Atom::User));
+                }
+                (
+                    atom_kind::USER,
+                    [
+                        AtomParameter::Context {
+                            value: ir::ContextValue::Principal,
+                        },
+                    ],
+                ) if !principal.is_empty() => alternatives.push(Atom::User(principal.to_owned())),
+                _ => alternatives.push(lower_atom(atom.clone())?.ok_or(Refusal::Refused)?),
+            }
+        }
+        if alternatives.is_empty() {
+            return Err(Refusal::Refused);
+        }
+        result.push(alternatives);
+    }
+    Ok(result)
+}
+
 /// Checks each declared role against its own policy and authenticated evidence.
 pub(crate) fn check_roles(
     plan: &ir::ExecutablePlan,
