@@ -27,8 +27,9 @@ changing at the cutover and nothing kept compatible across it.
 
 Most of this lane needs little of the engine. The records, the kit, the
 loop, the gateway, the store, the control protocol, the sandbox provider,
-and the web provider need the Cargo workspace (M0.4) and the kernel crate
-(M1.7), and nothing else the core lane builds. The Fabric provider, the
+and the web provider need the Cargo workspace (M0.4), the kernel crate
+(M1.7), and the kernel's row of H.16, and nothing else the core lane
+builds. The Fabric provider, the
 knowledge provider, and the worker wait on the engine.
 
 Two things are built before any code of the harness. The controls and
@@ -44,19 +45,19 @@ states that behavior as tests before the code that has to keep it exists.
 | H.1 Records | M0.4 | `harness-records` and the committed schemas |
 | H.2 The kit and the scenarios for behavior that is kept | H.1 | The kit, the scripted gateway, the kit's tool endpoint, the scenarios, an adapter for today's harness |
 | H.3 The store and the loop | H.1, M1.7, and the kernel's row of H.16 | `harness-store`, `harness-loop` |
-| H.4 The model gateway | H.1, and the gateway's trait, which is the first thing H.3 lands | `harness-model` |
+| H.4 The model gateway | H.1, and the gateway's trait, which is the first thing H.3 merges | `harness-model` |
 | H.5 Commands, the control protocol, and external tools | H.2, H.3, H.4 | `cf-harness`, `harness-external-tools`, profiles |
 | H.6 The sandbox provider | H.5 | `harness-sandbox` |
-| H.7 The Fabric provider | H.5, C.2, C.6, C.7, and C.9 of the contracts lane, and four rows of H.16 | `harness-fabric` |
+| H.7 The Fabric provider | H.5, C.2, C.6, C.7, and C.9 of the contracts lane, and seven rows of H.16 | `harness-fabric` |
 | H.8 Labels end to end, and the audit | H.6, H.7 | The paired-worlds scenarios, the audit, the correspondence gate's paths |
-| H.9 The web and skills providers | H.6 | `harness-web`, `harness-skills` |
+| H.9 The web and skills providers | H.6, and the kernel's row of H.16 | `harness-web`, `harness-skills` |
 | H.10 The knowledge provider | H.7, and the pattern index on this engine | `harness-knowledge` |
 | H.11 The browsing provider | H.8 | `harness-browsing`, the kit's browser host |
 | H.12 What CFS builds against | H.5 | `reference-endpoint`, the schemas' release, the scenarios CFS runs |
 | H.13 The worker | H.7, M9, and the sink's row of H.16 | The worker in `cf-harness`, the request pattern's fixture |
 | H.14 The console | H.5 | `runtime/harness-console/` |
 | H.15 Targets, the statement, and removal | Every package above, M12 | The figures, the conformance statement, the removal |
-| H.16 What the engine adds | The lanes that own the modules named | Six changes to the engine's specification and crates |
+| H.16 What the engine adds | The lanes that own the modules named | Nine changes to the engine's specification and crates |
 
 H.0, H.1, and H.16 start together. H.3 starts when H.2's scenarios for
 behavior that is kept pass against today's harness. H.6, H.12, and H.14
@@ -145,8 +146,8 @@ has parts that need different providers, each package names its part.
   "What a provider is".
 - **Files owned.** `runtime/core/harness/store/`,
   `runtime/core/harness/loop/`.
-- **Rules.** The gateway's trait and the provider's trait land first, so
-  that H.4 can start. The loop crate's manifest lists the records crate,
+- **Rules.** The gateway's trait and the provider's trait are merged
+  first, so that H.4 can start. The loop crate's manifest lists the records crate,
   the store crate, and the kernel (AGENT-2). A label operation is a call
   of the kernel (AGENT-3). The loop holds no text for a named tool. The
   crates are tested here by unit tests with a provider and a gateway
@@ -187,7 +188,8 @@ has parts that need different providers, each package names its part.
   The harnesses with a defect built in, which T-HTEST-2 and T-HTEST-8
   need, are builds of this binary with a feature of the build that is off
   in every release.
-- **Tests.** T-AGENT-3 to T-AGENT-10, T-AGENT-12 to T-AGENT-14, the part
+- **Tests.** The parts of T-AGENT-1 and T-AGENT-2 that run through the
+  kit, T-AGENT-3 to T-AGENT-14, the part
   of T-AGENT-15 that needs no sandbox, T-AGENT-16 to T-AGENT-20, T-TOOL-1
   to T-TOOL-3, T-TOOL-9, T-TOOL-10, T-TOOL-13, the first two paths of
   T-RUN-1, T-RUN-2 to T-RUN-5, T-RUN-7, T-RUN-8, T-RUN-11, T-RUN-13 to
@@ -227,7 +229,7 @@ has parts that need different providers, each package names its part.
   agent harness module are built as proposed and marked. Where the server
   sends no label with a result, the provider uses the engine session's
   bound on reads (TOOL-18), and that fallback is removed when H.16's row
-  on labels lands.
+  on labels is built.
 - **Tests.** T-TOOL-4 to T-TOOL-6, T-TOOL-14, T-TOOL-16.
 - **Done when.** A run with a delegation places an order in the fixture
   bakery, and a run whose delegation is revoked fails with `authority`.
@@ -274,7 +276,7 @@ has parts that need different providers, each package names its part.
 - **Needs.** The pattern index on this engine, which no package of the
   plan owns yet.
 - **Files owned.** `runtime/core/harness/knowledge/`.
-- **Tests.** T-AGENT-11, T-TOOL-17.
+- **Tests.** T-TOOL-17.
 
 ### H.11 The browsing provider
 
@@ -339,7 +341,7 @@ has parts that need different providers, each package names its part.
 
 ### H.16 What the engine adds
 
-- [ ] **Goal.** The six rows of
+- [ ] **Goal.** The nine rows of
       [What this asks of the engine](../../specs/compiled-row-runtime/26-agent-harness.md#what-this-asks-of-the-engine)
       are stated by the modules they belong to and built by the lanes that
       own those modules.
@@ -353,11 +355,16 @@ has parts that need different providers, each package names its part.
   | Row | Owner | Needed by |
   | --- | --- | --- |
   | A bound on what an agent's session writes, as a feature the server lists | The core lane, module 22 | H.7, H.8 |
-  | A label with a verb's result and with a description | The contracts lane, modules 19 and 20 | H.7 |
-  | Where a proposal is kept | The contracts lane, module 10 | H.7 |
-  | What the harness's sink does with a request | The core lane at M9, module 10 | H.13 |
-  | Checking a `PromptSlotBound` record, the `PromptSlotInfluence` atom, and a test that one bound is within another | The core lane, the kernel crate | H.3 |
+  | A label with a verb's result | The contracts lane, module 20 | H.7 |
+  | A label for a description | The ruling of module 08's row | H.7 |
+  | Labels a client can compute with | The contracts lane, module 09 and the client library | H.7 |
+  | Where a proposal is kept, and how a description says a verb needs a person | The contracts lane, modules 10 and 19 | H.7 |
+  | What the harness's sink does with a request, and the pattern that holds requests | The core lane at M9, module 10 | H.13 |
+  | Which instances an agent made | The core lane, module 13 | H.7 |
+  | Checking a `PromptSlotBound` record, the `PromptSlotInfluence` atom, and the label of an external ingest | The core lane, the kernel crate | H.3, H.9 |
   | A client library that links no server | The contracts lane | H.7 |
+
+  No package of those lanes holds these rows yet.
 
 - **Done when.** Each row has a requirement with a number in its module
   and a test in that module's list.
@@ -394,7 +401,8 @@ module table and to its catalog of tests, adds D43 as proposed, names
 ledger G beside the other ledgers, and lists this lane in the plan. It makes
 no other change. These remain to be made:
 
-- **The six rows of H.16.** Each adds a requirement to a module of the
+- **The nine rows of H.16.** Each needs a package in the lane that owns
+  its module, and eight of them add a requirement to a module of the
   engine.
 - **The decision register.** Give D43 a row, with what it replaces.
 - **D35.** Its last sentence keeps the agent harness on the TypeScript row
@@ -415,7 +423,7 @@ no other change. These remain to be made:
   principal and integrity", and IDENT-13 says the person's. Make it agree
   with IDENT-13, and point "as its specification states" at AGENT-26 to
   AGENT-34.
-- **Module 08, "Rulings needed".** Add the four rows of the agent harness
+- **Module 08, "Rulings needed".** Add the five rows of the agent harness
   module.
 - **C.16.** Replace its goal with a pointer to H.7, or keep it as the
   adapter that H.7 reads and M12 deletes.

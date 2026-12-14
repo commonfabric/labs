@@ -55,9 +55,12 @@ trait Provider {
 }
 ```
 
-- **TOOL-1.** A provider is opened once for a session, with its entry of
-  the session's configuration, and is closed when the session closes. It
-  holds its own state. It reads no other provider's state, no transcript,
+- **TOOL-1.** A provider is opened for a session, with its entry of the
+  session's configuration, and is closed when the session closes. A
+  session with no run in flight for the profile's idle time has its
+  providers closed, and they are opened again for its next turn from the
+  same snapshot. A provider that then describes other tools than the
+  snapshot holds refuses the turn. A provider holds its own state. It reads no other provider's state, no transcript,
   and nothing of the store, and it calls no other provider.
 - **TOOL-2.** A tool's _descriptor_ holds: a name; a title; a description
   for the model; a schema of the input; the _effect class_, one of `read`,
@@ -65,8 +68,10 @@ trait Provider {
   whether a call may run beside other reads; whether a call is
   _repeatable_, which means that sending it again with the same identifier
   causes its effect once, and for how long that holds; where the tool runs
-  (TOOL-11); who bounds what it changes (AGENT-29); and what a run that
-  uses the tool comes to owe (AGENT-15).
+  (TOOL-11); and what a run that uses the tool comes to owe (AGENT-15).
+  Who bounds what a tool changes, and where its input goes, are in the
+  provider's entry of the profile and never in what the provider returns
+  (AGENT-29, AGENT-56).
 - **TOOL-3.** A tool's name matches `[a-z][a-z0-9_]*` and is unique in a
   session. Two providers that describe one name, or a provider that
   describes a name of the loop's own tools, refuse the session before a
@@ -79,7 +84,7 @@ trait Provider {
 - **TOOL-5.** A call's _context_ holds: the call's identifier (AGENT-12);
   the session's and the run's identifiers; the session's ceiling; the
   conversation's label and the evidence of the turn's direct commands
-  (AGENT-29); a deadline; and a signal that the call is cancelled. Nothing
+  (AGENT-29); a deadline; and a signal that the call is canceled. Nothing
   else of the session is given to a provider.
 - **TOOL-6.** A _tool outcome_ holds:
 
@@ -87,7 +92,7 @@ trait Provider {
   | --- | --- |
   | Disposition | `ok`; `failed`, with a class and whether the model can correct it; `refused`, with a class; `withheld`; or `pending`, on a person or on the provider |
   | Model view | What the model may be shown: text, typed fields, and attachments, within the tool's bound on size |
-  | Record | The whole output, for the run's records and not for the model |
+  | Raw output | The whole output, for the run's records and not for the model |
   | Label | The label of the model view |
   | Referents | The things the view names: an identity, a kind, a label, and a summary of shape for each |
   | Usage | What a model call inside the provider consumed, if there was one |
@@ -96,7 +101,7 @@ trait Provider {
   The terminal report lists every resource a run's outcomes named.
 - **TOOL-7.** A model view names a referent by its position in the list of
   referents and holds no address and no identifier. The loop puts a handle
-  at each position (AGENT-35). The record holds the addresses.
+  at each position (AGENT-35). The raw output holds the addresses.
 - **TOOL-8.** Each provider has a _trust kind_, set in the session's
   configuration and recorded in the snapshot:
 
@@ -117,7 +122,9 @@ trait Provider {
   the harness's process on the machine outside the sandbox, or in a
   service. A tool that does not run in the sandbox is described apart from
   those that do, and the snapshot states the authority it uses
-  (AH-TOOL-7, AH-CONT-3). The credentials a provider holds enter no model
+  (AH-TOOL-7, AH-CONT-3). A tool that starts a process outside the sandbox
+  starts a separate process and runs nothing inside the harness's own
+  (AGENT-5). The credentials a provider holds enter no model
   view and no sandbox.
 - **TOOL-12.** A provider returns the outcome of a call by its identifier,
   or that it holds none, for every repeatable tool while the tool's stated
@@ -143,27 +150,30 @@ engine's protocol, and a _server outcome_ is the outcome of
   ceiling as the engine session's bound on reads (IDENT-17). It refuses a
   server whose description names another deployment than the configuration
   does. Under an enforcing mode it requires, by name, the feature under
-  which the server bounds what the session writes (AGENT-29). A session
-  the server closes for want of authority fails the run with the class
-  `authority`.
+  which the server bounds what the session writes (AGENT-29), and it opens
+  no engine session for a ceiling that states no bound. An engine session
+  the server closes for want of authority fails the run in flight with the
+  class `authority`. One that has expired with no run in flight is opened
+  again for the next turn, and where it cannot be, the turn is refused
+  with that class.
 - **TOOL-14.** A session has a _target_: an instance its configuration
   names. The provider describes one tool for each query, and for each verb
   that the server's description of the target says the principal meets the
   requirements of or whose requirements are decided at commit
   ([READ-4 to READ-6, READ-9](19-interface-and-reads.md)). A verb whose
   requirements the principal does not meet gives no tool. A verb's effect
-  class comes from its declared effects. A result the run owes to a
-  pattern that asked for the run is written by calling a verb of the
-  target.
+  class comes from its declared effects. A result that a run owes to a
+  pattern that asked for it is supplied with `submit_result` and written
+  by the worker (RUN-15), and is no tool call of the model's.
 - **TOOL-15.** Three more tools reach instances other than the target, by
   handle: one returns an instance's description, one reads a query or a
   row, and one calls a verb. The class of a call of the third is the
   verb's.
 - **TOOL-16.** A description's text that a pattern's author wrote reaches a
   model as quoted material (AGENT-8). Types reach a model as structure
-  ([READ-8](19-interface-and-reads.md)). A description's label is the one
-  the server sends with it, and where the server sends none it is the
-  engine session's bound on reads.
+  ([READ-8](19-interface-and-reads.md)). A description's label is the
+  label of its instance's existence, until the row of module 08 on who may
+  read an instance's interface is ruled.
 - **TOOL-17.** A read's outcome carries the label of the rows it returned,
   from the label identifiers the server sent with them
   ([READ-10](19-interface-and-reads.md),
@@ -182,10 +192,11 @@ engine's protocol, and a _server outcome_ is the outcome of
   | `Undisclosed` (CALL-16) | `ok`, with a fixed view that says the action was received and nothing more |
   | Refused, with a class (CALL-14) | `refused`, with the server's class and the detail the server sent |
   | `fault` (CALL-8) | `failed`, with the class `fault`, which the model cannot correct |
-  | `plan-changed` (CALL-8) | `failed`, with the class `plan-changed`. The provider describes the instance again before the next step, and the tools of the session do not change (TOOL-4) |
+  | `plan-changed` (CALL-8) | `failed`, with the class `plan-changed`. The provider describes the instance again before the next step. A tool whose verb is still exported keeps its name and takes the new plan's schema, which is an event. A tool whose verb is gone fails with this class for the rest of the session. No tool is added (TOOL-4) |
   | `rejected`, with a class (CALL-7) | `failed`, which the model can correct where the class is `invalid` or `not-found` |
   | `busy` (CALL-7) | The provider sends again when the response says, within the call's deadline |
   | No response | The provider sends `outcome` with the space, the target, and the identifier ([CALL-18](20-invocation-and-outcomes.md#finding-an-outcome-again)), and where the server holds no record it sends the event again |
+  | Admitted, with no outcome yet (CALL-18) | The provider asks again until the call's deadline, and then returns `pending` on the provider |
   | No record, and the retry window has passed | `failed`, with the class `unknown-effect`, and the call is not sent again |
 
   The provider never sends an event again after a committed, an
@@ -195,20 +206,26 @@ engine's protocol, and a _server outcome_ is the outcome of
   everything it sends such a session within (IDENT-17). The two fixed
   views carry the same label, because the disposition has a label of its
   own (CALL-15).
-- **TOOL-19.** Where a verb needs a person's confirmation
+- **TOOL-19.** Where the description says a verb needs a person's
+  confirmation
   ([EFFECT-45](10-effects-and-agents.md#tools)), the provider records the
   call as a proposal and returns `pending` on a person. It follows the
   proposal, and the call's outcome is what the person's event did, or
-  `refused` with the class `declined`. Where a proposal is kept is not
-  stated by the engine's modules, and this provider is built on the
-  proposal of [module 26](26-agent-harness.md#what-this-asks-of-the-engine):
-  a row in the person's home space.
+  `refused` with the class `declined`. A refusal with the class `evidence`
+  for a verb not so described is `refused`. How a description says this,
+  and where a proposal is kept, are not stated by the engine's modules.
+  This provider is built on the proposal of
+  [module 26](26-agent-harness.md#what-this-asks-of-the-engine): a row in
+  the person's home space, which the delegation has to cover.
 - **TOOL-20.** Tools that save a pattern's source, make an instance, name
   one, list the instances the agent made, and remove one are offered when
   the engine session's scope holds the role each needs
   ([LIFE-54, LIFE-59, LIFE-68, LIFE-69](13-lifecycle-and-migration.md)).
   The server compiles the source, and its diagnostics are the outcome of a
-  refused save. The provider compiles nothing (AGENT-4).
+  refused save. The provider compiles nothing (AGENT-4). The listing shows
+  the instances this agent made only once the server states the delegate
+  with each, which is a row of
+  [What this asks of the engine](26-agent-harness.md#what-this-asks-of-the-engine).
 
 ### The sandbox provider
 
@@ -216,14 +233,16 @@ The sandbox provider runs commands in a container and supplies the file
 tools. It is a mediator for what a process in the container read.
 
 - **TOOL-21.** The tools are a shell command, with an optional named
-  _shell_; reading a file; writing a file; replacing text in a file; and
+  _terminal_; reading a file; writing a file; replacing text in a file; and
   attaching an image. Each resolves its paths against the session's table
   of mounts and refuses a path or a symbolic link that leaves it
   (AH-CONT-1). A mount is read-only or writable, and the difference is
-  applied and is in the snapshot (AH-CONT-2).
+  applied and is in the snapshot (AH-CONT-2). A session's working
+  directory is inside its mounts (AH-CONT-6).
 - **TOOL-22.** A command runs under `runsc` as today's harness runs it: one
-  container for a call, or one attached container for a named shell with
-  one `exec` for each call. A session has at most eight shells. The call's
+  container for a call, or one attached container for a named terminal with
+  one `exec` for each call. A session has at most eight terminals. The
+  call's
   context is passed on file descriptor 3 and the result is read from file
   descriptor 4, opened by the provider itself, so the record of a call is
   bound to that call and to nothing a process wrote on its standard output
@@ -239,7 +258,7 @@ tools. It is a mediator for what a process in the container read.
   not see are masked under every form of a name the file system would
   match.
 - **TOOL-25.** Canceling a call ends every process of its container before
-  the cancel returns (AH-LIFE-3). A named shell lasts until its session
+  the cancel returns (AH-LIFE-3). A named terminal lasts until its session
   closes or the profile's idle time passes. The provider's `close` leaves
   no container of the session.
 - **TOOL-26.** The provider builds on Linux and on macOS. On macOS the
@@ -252,13 +271,12 @@ tools. It is a mediator for what a process in the container read.
   resolved to, refuses an address that is not on the open internet, and
   connects to an address it classified. A redirect is checked the same
   way. The response's type and size are bounded before any of it is shown
-  (AH-OBS-2). The address a fetch names leaves the session, so the
-  provider sends the request only when the kernel finds that the
-  conversation's label flows to a label with no confidentiality.
+  (AH-OBS-2). The address a fetch names leaves the deployment for the open
+  internet, so the call is under AGENT-56.
 - **TOOL-28.** The provider is labeled by origin (TOOL-8).
 - **TOOL-29.** A search that a model service runs itself is not a tool of
-  this provider. It is a feature of the gateway adapter (AGENT-20), and a
-  profile turns it on.
+  this provider. It is a feature of the gateway adapter (AGENT-20), a
+  profile turns it on, and its requests are under AGENT-56.
 
 ### The skills provider
 
@@ -267,9 +285,10 @@ tools. It is a mediator for what a process in the container read.
   (AH-TOOL-2).
 - **TOOL-31.** A skill's files are a read-only mount of the sandbox, and a
   model runs a skill's script with the sandbox provider's shell tool, with
-  the interpreter the sandbox's file system holds. Running a script in the
-  harness's process is a separate tool of this provider that a profile has
-  to allow by name (AH-CONT-3).
+  the interpreter the sandbox's file system holds. Running a script
+  outside the sandbox, as a process the provider starts, is a separate
+  tool of this provider that a profile has to allow by name
+  (AH-CONT-3).
 - **TOOL-32.** A skill acquired from a registry is fetched at a commit the
   provider pins, is identified by the digest of its content, and is kept in
   the harness's home. Acquiring one does not allow its scripts.
@@ -363,7 +382,7 @@ holds no name of either.
 | A sandboxed process's output is shown with no record of what the process read | TOOL-23 | T-TOOL-7 | G-051 |
 | The address a fetch checked is not the address it connected to | TOOL-27 | T-TOOL-8 | G-027 |
 | A value behind a handle is typed into a site its label does not flow to | TOOL-37 | T-TOOL-11 | G-057 |
-| A skill a model found adds a tool or runs on the host | TOOL-30 to TOOL-32 | T-TOOL-12 | G-024 |
+| A skill a model found adds a tool or runs outside the sandbox | TOOL-30 to TOOL-32 | T-TOOL-12 | G-024 |
 
 ## Tests
 
@@ -436,7 +455,10 @@ supplies a tool endpoint, whose tools are called "the kit's tools".
 - **T-TOOL-10. An endpoint's secret.** A session configured with a wrong
   secret is refused when it is opened. An endpoint on an address that is
   neither a Unix socket nor loopback is refused when the session is
-  opened.
+  opened. The endpoint's secret is in no request the scripted gateway
+  received, no event, no file of the sandbox, and no file of the export
+  other than as a digest. The snapshot names the endpoint and the spaces
+  it admits.
 - **T-TOOL-11. A value and a site.** A handle whose value's label does not
   flow to a site's label is refused as input to that site, and nothing is
   sent to the browser host. A value whose label flows is sent. The browser
@@ -447,8 +469,8 @@ supplies a tool endpoint, whose tools are called "the kit's tools".
   (TOOL-29).
 - **T-TOOL-12. Skills.** A skill whose text asks for a tool the profile
   does not allow gains none. A script of an acquired skill runs in the
-  sandbox through the shell tool. The tool that runs a script in the
-  harness's process is absent from a profile that does not name it, is
+  sandbox through the shell tool. The tool that runs a script outside the
+  sandbox is absent from a profile that does not name it, is
   absent from a parent whose child's profile names it, and is listed apart
   from the sandbox's tools where it is present.
 - **T-TOOL-13. A handle to an endpoint.** A handle whose referent is in a
@@ -464,7 +486,7 @@ supplies a tool endpoint, whose tools are called "the kit's tools".
   declines, the outcome is `refused` with the class `declined`.
 - **T-TOOL-15. Containment.** A read through a symbolic link that leaves
   the mounts is refused. A write to a read-only mount is refused. A ninth
-  named shell is refused. A profile with no network reaches no address,
+  named terminal is refused. A profile with no network reaches no address,
   and one constrained to a destination reaches that one alone. A name the
   profile masks cannot be listed or opened under any form the file system
   would match. The work root cannot be listed or opened by a file tool or
@@ -475,13 +497,18 @@ supplies a tool endpoint, whose tools are called "the kit's tools".
   event of each class, a busy server, a lost response, and a lost response
   whose record has been trimmed. The tool outcome is the row's in each
   case, and an order is placed at most once. A server that does not list
-  the feature of TOOL-13 refuses a session in an enforcing mode. A value
+  the feature of TOOL-13 refuses a session in an enforcing mode. A call
+  of a tool whose entry says its input goes to a destination the
+  conversation's label does not flow to is refused, and the endpoint
+  receives nothing. A value
   the model composed after it was shown the staff price list, written by
   a verb, is not readable by a session that may not read the price list.
 - **T-TOOL-17. Knowledge.** A search of a fixture corpus returns passages
   as quoted material. A search of the pattern index is one signed request
   to the kit's stand-in for the index. During both, the scripted gateway
-  receives no request other than the session's own (TOOL-33, TOOL-34).
+  receives no request other than the session's own (TOOL-33, TOOL-34). A
+  profile that does research runs as a child, with records and limits of
+  its own (AGENT-44).
 
 ## Interfaces to other modules
 

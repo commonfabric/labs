@@ -35,9 +35,10 @@ and the next request, around each tool call, and before the first request.
   outside the harness: the scripted gateway, the row server, and the kit's
   tool endpoint each record when a request arrived and when its response
   left, and the kit installs a wrapper as the configured `runsc` command
-  that records when it started and when it exited
-  ([TGT-5](01-targets-and-measurement.md#how-a-figure-is-taken)). The
-  harness does not report its own time.
+  that records when it started and when it exited. The harness does not
+  report its own time, as
+  [TGT-5](01-targets-and-measurement.md#how-a-figure-is-taken) requires of
+  counts.
 
 ### Targets
 
@@ -56,11 +57,11 @@ is written.
   | --- | --- | --- |
   | `describe` with no profile, from the start of the process to its exit, elapsed | 10 ms | 25 ms |
   | `run`, from the start of the process to the first model request leaving, through the sync of AGENT-7, with a profile whose providers connect to nothing | 10 ms | 25 ms |
-  | The same with the Fabric provider: an engine session opened and the target described | 12 ms | 30 ms |
-  | One step, with the time of the store's syncs taken out | 1 ms | 3 ms |
+  | The same with the Fabric provider: an engine session opened and the session's instance described | 12 ms | 30 ms |
+  | One step, with the store on a file system whose sync returns at once | 1 ms | 3 ms |
   | One step, with its two syncs | 5 ms | 12 ms |
   | A tool call's share of a step: resolving handles, the gate, the request to the endpoint, the check of the label, substitution, and the event | 0.3 ms | 1.5 ms |
-  | A command in a shell that is already running | 1 ms | 4 ms |
+  | A command in a terminal that is already running | 1 ms | 4 ms |
   | A call of a verb through the Fabric provider | 0.3 ms | 1 ms |
   | Encoding and writing a model request's body, for each MiB of it | 2 ms | 5 ms |
   | A stored event, from durable to written to a caller that follows | 0.2 ms | 1 ms |
@@ -74,7 +75,7 @@ is written.
   | --- | --- |
   | `describe` at its exit | 10 MiB |
   | `serve` with no session | 20 MiB |
-  | Each open session with no run in flight, added to the above | 64 KiB |
+  | Each open session with no run in flight and its providers closed (TOOL-1), added to the above | 64 KiB |
   | Each run in flight, added to the above | 4 MiB and twice the size of its largest model request |
 
   A session with no run in flight holds none of its context in memory.
@@ -132,7 +133,8 @@ is written.
 Two figures were taken before this module was written (G-081): starting
 today's harness and printing its capabilities took 0.43 to 0.49 s and 190
 to 196 MiB on four runs after the first, on a developer's machine. They
-are not controls under HTEST-6, and they show only the order of size.
+are not controls under HTEST-6, and they show only roughly how large the
+controls will be.
 
 ### The conformance kit
 
@@ -220,10 +222,10 @@ checks it. The script of HTEST-11 checks this table against the scenarios.
 | AH-TOOL-1 | TOOL-4 | T-TOOL-2, T-TOOL-4 |
 | AH-TOOL-2 | TOOL-4, TOOL-30 | T-TOOL-2, T-TOOL-12 |
 | AH-TOOL-3 | AGENT-51 | T-AGENT-17 |
-| AH-TOOL-4 | AGENT-30 | T-AGENT-7 |
+| AH-TOOL-4 | AGENT-30, AGENT-55 | T-AGENT-7, T-AGENT-10 |
 | AH-TOOL-5 | AGENT-14 | T-AGENT-17 |
 | AH-TOOL-6 | AGENT-14 | T-AGENT-17, T-RUN-13 |
-| AH-TOOL-7 | TOOL-11 | T-TOOL-12, T-RUN-15 |
+| AH-TOOL-7 | TOOL-11 | T-TOOL-12, T-TOOL-10, T-RUN-15 |
 | AH-TOOL-8 | TOOL-43 | T-TOOL-13 |
 | AH-TOOL-9 | TOOL-6 | T-TOOL-9 |
 | AH-TOOL-10 | AGENT-32 | T-AGENT-8, T-AGENT-5 |
@@ -232,9 +234,9 @@ checks it. The script of HTEST-11 checks this table against the scenarios.
 | AH-CONT-3 | TOOL-11, TOOL-31 | T-TOOL-12 |
 | AH-CONT-4 | TOOL-24 | T-TOOL-15 |
 | AH-CONT-5 | AGENT-52 | T-TOOL-15 |
-| AH-CONT-6 | AGENT-39 | T-AGENT-10 |
+| AH-CONT-6 | AGENT-39, TOOL-21, RUN-14 | T-AGENT-10, T-RUN-14 |
 | AH-DEL-1 | AGENT-39 | T-AGENT-10 |
-| AH-DEL-2 | AGENT-39, AGENT-44, RUN-13 | T-RUN-15 |
+| AH-DEL-2 | AGENT-39, AGENT-44, RUN-13, RUN-2 | T-RUN-15 |
 | AH-DEL-3 | AGENT-42 | T-AGENT-10 |
 | AH-DEL-4 | AGENT-42 | T-AGENT-10 |
 | AH-DEL-5 | AGENT-43 | T-AGENT-11 |
@@ -250,7 +252,7 @@ checks it. The script of HTEST-11 checks this table against the scenarios.
 | AH-OBS-1 | AGENT-48 | T-HTEST-5 |
 | AH-OBS-2 | AGENT-48, TOOL-27 | T-HTEST-5, T-TOOL-8 |
 | AH-ART-1 | RUN-18 | T-RUN-9 |
-| AH-ART-2 | AGENT-46, RUN-18 | T-AGENT-12 |
+| AH-ART-2 | AGENT-46, RUN-18 | T-AGENT-12, T-RUN-9 |
 | AH-ART-3 | AGENT-52, RUN-18 | T-RUN-9 |
 | AH-ART-4 | RUN-5, AGENT-47 | T-RUN-5 |
 | AH-ART-5 | AGENT-47, RUN-25 | T-RUN-5 |
@@ -272,11 +274,11 @@ checks it. The script of HTEST-11 checks this table against the scenarios.
 | AH-CFC-6 | AGENT-27, TOOL-8 | T-AGENT-5 |
 | AH-CFC-7 | AGENT-28 | T-AGENT-5, T-AGENT-6 |
 | AH-CFC-8 | AGENT-54 | T-AGENT-19 |
-| AH-CFC-9 | AGENT-29 | T-AGENT-6, T-TOOL-16 |
+| AH-CFC-9 | AGENT-29, AGENT-56 | T-AGENT-6, T-TOOL-16 |
 | AH-CFC-10 | TOOL-9, TOOL-23 | T-TOOL-7 |
 | AH-CFC-11 | AGENT-34 | T-AGENT-7 |
-| AH-CFC-12 | AGENT-39 | T-AGENT-10 |
-| AH-CFC-12a | AGENT-40, AGENT-41 | T-AGENT-10 |
+| AH-CFC-12 | AGENT-39, AGENT-55 | T-AGENT-10 |
+| AH-CFC-12a | AGENT-40, AGENT-41, AGENT-55 | T-AGENT-10 |
 | AH-CFC-13 | AGENT-42 | T-AGENT-10 |
 | AH-CFC-14 | AGENT-33 | T-RUN-13 |
 | AH-CFC-15 | AGENT-33, RUN-24 | T-AGENT-5, T-RUN-13 |

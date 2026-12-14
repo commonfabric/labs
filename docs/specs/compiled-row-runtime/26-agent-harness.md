@@ -119,13 +119,14 @@ of a session of its own (AGENT-39).
   failure's text. No text gains a stronger role by what it says.
 - **AGENT-50.** A prompt part holds its role, its bytes, a label, and, for
   a direct command, _evidence_: a `PromptSlotBound` record that binds the
-  subject who gave the command, the surface that captured it, the role, and
-  a digest of the part's bytes (AH-CFC-3). The loop accepts evidence only
-  from a surface the session's configuration names (RUN-26), and only when
-  the digest is of the part it arrived with. A part with no accepted
-  evidence is context, whatever role its sender stated. A part's label is
-  tested against the ceiling before the run starts, and a part above the
-  ceiling refuses the turn.
+  kernel's name, the subject who gave the command, the surface that
+  captured it, the role, and a digest of the part's bytes (AH-CFC-3). The
+  loop accepts evidence only from a surface the session's configuration
+  names (RUN-26), and only when the digest is of the part it arrived with.
+  A part with no accepted evidence is context, whatever role its sender
+  stated. A part's label is tested against the ceiling before the part
+  enters the context, and a part above the ceiling refuses the turn or the
+  message that carried it.
 - **AGENT-49.** A session keeps, from one turn to the next, its model
   context, the conversation's label, its handle table, and its providers.
   It does not keep authority: the evidence of a turn's direct commands
@@ -136,7 +137,7 @@ of a session of its own (AGENT-39).
   person or on a tool provider that has not returned, it is running with
   the status `awaiting`, and the status names what it waits on.
 - **AGENT-10.** A run has limits on model requests, tool calls, elapsed
-  time, bytes of output, and cost. Each is in the snapshot. The model is
+  time, bytes of output, the size of its context, and cost. Each is in the snapshot. The model is
   told when two requests remain. A run that ends at a limit fails with the
   limit's name (AH-LIFE-4).
 
@@ -206,7 +207,7 @@ of a session of its own (AGENT-39).
   (AH-CFC-5). A replacement that fails is tried again at a later step or
   fails the run. It is never turned off for the rest of the session.
 - **AGENT-53.** A model view larger than its tool's bound is cut, the cut
-  is stated in the view, and the whole output is kept in the record.
+  is stated in the view, and the whole output is kept in the raw output.
 
 ### The model gateway
 
@@ -241,7 +242,9 @@ word _provider_ alone always means a tool provider.
 - **AGENT-24.** The attribution a request carries to a gateway is passed
   with the request. No process-wide variable holds it. Its fields are
   listed in the records crate, are bounded, and hold no prompt text, no
-  tool content, no identifier of a person, and no secret (AH-DIAG-4).
+  tool content, no identifier of a person, and no secret. Each field says
+  whether the caller supplied it or the harness inferred it
+  (AH-DIAG-4).
 - **AGENT-25.** The parts of a response in progress are sent to the
   callers that follow the run as they arrive. The store receives the
   complete message once.
@@ -250,15 +253,18 @@ word _provider_ alone always means a tool provider.
 
 - **AGENT-26.** A session has a _ceiling_: a bound on the label of anything
   its model may be shown. It is in the snapshot. A child's ceiling is
-  within its parent's (AGENT-39).
+  within its parent's (AGENT-39). A session whose ceiling is not within
+  the label its gateway's entry gives the model service is refused when it
+  is opened (AGENT-56).
 - **AGENT-27.** An outcome's model view enters a model request only if the
   outcome's label is within the ceiling, tested by the kernel. Otherwise
   the model is shown a _withheld_ outcome: a fixed text and a class, with
   nothing of the content (AH-CFC-6). The check is the loop's and runs for
   every tool provider.
 - **AGENT-28.** The _conversation's label_ is the join of the labels of
-  everything that has entered the session's model context: prompt parts
-  and the model views of outcomes. It only grows, through every turn of
+  everything that has entered the session's model context: prompt parts,
+  the descriptions of the session's tools, and the model views of
+  outcomes. A tool whose description is above the ceiling is not offered. It only grows, through every turn of
   the session and through a replacement of context. A withheld outcome
   adds nothing to it (AH-CFC-7). Its value after each event is recorded.
 - **AGENT-54.** Which inputs a bound prompt shaped is recorded as the
@@ -268,15 +274,23 @@ word _provider_ alone always means a tool provider.
 - **AGENT-29.** Every tool call's context carries the conversation's label
   as it stood at the response that made the call, and the evidence of the
   turn's direct commands (AH-CFC-9). A tool that changes something
-  attaches the label to what it changes, or its descriptor names the
-  mediator that bounds the change in its place. Under an enforcing mode, a
-  changing tool that does neither is not offered. The Fabric provider
-  cannot attach either: an event has no part for them
-  ([CALL-2](20-invocation-and-outcomes.md#one-invocation)), and the server
-  refuses evidence from a session that acts for a person
-  ([IDENT-15](22-identity-and-delegation.md)). Its mediator is the
-  server, under the rule the first row of
+  attaches the label to what it changes, or its provider's entry in the
+  profile names the mediator that bounds the change in its place. Under an
+  enforcing mode, a changing tool with neither is not offered. The Fabric
+  provider cannot attach either: an event has no part for a label or for
+  a prompt's evidence
+  ([CALL-2](20-invocation-and-outcomes.md#one-invocation)). Its mediator
+  is the server, under the rule the first row of
   [What this asks of the engine](#what-this-asks-of-the-engine) proposes.
+- **AGENT-56.** A provider's entry in the profile says whether a tool's
+  input leaves the deployment, and to which destination: the open
+  internet, a tool endpoint, a site. Such a call is sent only when the
+  kernel finds that the conversation's label flows to the label the
+  configuration gives that destination. The model service is such a
+  destination for every model request, and a search the model service
+  runs itself is one for the requests of a profile that turns it on. What
+  label each kind of destination has is a row of
+  [Rulings needed](#rulings-needed).
 - **AGENT-30.** A call whose effect class is not `read` passes the gate
   only when the turn holds accepted evidence of a direct command
   (AGENT-50, AH-TOOL-4, AH-CFC-3). Context, quoted material, a skill, a
@@ -330,7 +344,8 @@ model never sees an address.
 - **AGENT-39.** A child run is the one turn of a session of its own, with
   an empty model context and a named profile (AH-DEL-1, AH-DEL-2). Its
   tool providers are opened for it from its own snapshot, and it shares no
-  provider instance, no engine session, and no shell with its parent. Its
+  provider instance, no engine session, and no terminal with its parent.
+  Its
   tools, limits, and mounts are the profile's and never wider than its
   parent's. Its working directory is a root its profile names inside its
   own mounts (AH-CONT-6). Its ceiling is its profile's, and the kernel
@@ -340,6 +355,15 @@ model never sees an address.
   starts it, and no other (AH-REF-3). Each is tested against the child's
   ceiling before the child's first model request, and a handle whose
   referent is above it is refused (AH-CFC-12a).
+- **AGENT-55.** A child's prompt is its parent model's output. It is
+  context, it carries the parent's conversation label, and a child whose
+  prompt's label is above its ceiling is not started (AH-CFC-12a). A child
+  makes a call that is not a read only where its profile grants that
+  effect class, and only when the `delegate` call that started it passed
+  the gate as a call of that class: the class of a `delegate` call is the
+  widest class its profile grants. The child's calls then carry the
+  evidence of the parent's turn and the identifier of the `delegate` call
+  (AH-TOOL-4, AH-CFC-12).
 - **AGENT-41.** A child's engine session states the child's ceiling as its
   bound on reads (TOOL-13), so the server applies it.
 - **AGENT-42.** What a child returns is an outcome of the `delegate` call.
@@ -402,7 +426,7 @@ _durable_ when the sync that covers it has completed.
 
 ## What this asks of the engine
 
-The design relies on six things that modules 00 to 25 do not state. Each
+The design relies on nine things that modules 00 to 25 do not provide. Each
 is proposed here and belongs to the module named. The harness lane lists
 them as changes to make, and a package that depends on one is built as
 proposed and marked, as
@@ -411,12 +435,15 @@ no ruling.
 
 | What is needed | Where it belongs | Proposed |
 | --- | --- | --- |
-| A bound on what an agent's session writes. IDENT-13 gives an event of such a session the person's integrity. Nothing gives its arguments a confidentiality for what the agent's model had read, and CALL-2 leaves no part of an event to carry one. | [Identity and delegation](22-identity-and-delegation.md), as a row of [Rulings needed](08-labels-and-policy.md#rulings-needed) beside the two rows on an agent's session | The server gives every argument of every event of a session that stated a bound on reads (IDENT-17) a confidentiality of at least that bound. A server that does this lists a feature by name, and the Fabric provider requires the feature when it opens ([CONN-8](17-connection-and-compatibility.md#opening-a-session)). |
-| A label with a verb's result and with a description. `Outcome` and `described` carry none, and a read's rows do ([CLIENT-20](09-client-and-rendering.md)). | [Invocation and outcomes](20-invocation-and-outcomes.md), [Interface and reads](19-interface-and-reads.md) | Both carry label identifiers as a row does. Until they do, the Fabric provider gives each the session's bound on reads as its label, which is sound because the server sends such a session nothing above it (TOOL-18). |
-| Where a proposal is kept. EFFECT-45 says a tool call that needs a person's confirmation is stored as a proposal, and no module says where, how a shell finds it, or how the sender learns that the person's own event settled it. | [Effects and agents](10-effects-and-agents.md#tools) | A proposal is a row in the person's home space, written by a verb a session that acts for the person may call. The shell lists it there, and the person's event names it. The harness follows the row (TOOL-19). |
-| What the harness's sink does with a request. EFFECT-48 names the sink, and [Surfaces](24-surfaces.md#the-agent-harness) has a worker follow a view of requests. Nothing connects the two. | [Effects and agents](10-effects-and-agents.md#the-agent-harness) | The sink's connector is part of the server and writes each request as a row of a pattern that holds requests, with the sink's integrity. The harness accepts no connection from a server (RUN-15). |
-| Three things of the kernel: checking a `PromptSlotBound` record, the `PromptSlotInfluence` atom, and a test that one bound is within another. | [Labels and policy](08-labels-and-policy.md), and the kernel crate | The kernel holds all three, under the correspondence procedure. |
-| A client library that links no server. The Rust client library depends on the server, the executor, and the compiler (G-047). | The contracts lane | The library is split so that a client links none of them (AGENT-4). |
+| A bound on what an agent's session writes. IDENT-13 gives an event of such a session the person's integrity. Nothing gives its arguments a confidentiality for what the agent's model had read, and CALL-2 leaves no part of an event to carry one. | [Identity and delegation](22-identity-and-delegation.md), as a row of [Rulings needed](08-labels-and-policy.md#rulings-needed) beside the two rows on an agent's session | The server gives every argument of every event of a session that stated a bound on reads (IDENT-17) a confidentiality of at least that bound. A server that does this lists a feature by name, and the Fabric provider requires the feature when it opens ([CONN-8](17-connection-and-compatibility.md#opening-a-session)). A session that states no bound gets no floor, so under an enforcing mode the provider opens none (TOOL-13). |
+| A label with a verb's result. `Outcome` carries none, and a read's rows do ([CLIENT-20](09-client-and-rendering.md)). | [Invocation and outcomes](20-invocation-and-outcomes.md) | An outcome's result and its reason's detail carry label identifiers as a row does. Until they do, the Fabric provider gives each the engine session's bound on reads as its label, which is sound because the server sends such a session nothing above it (TOOL-18). The cost is that the conversation's label reaches the ceiling at the first result a verb returns. |
+| A label for a description. LABEL-96 gives a bundle no label of its own, and who may read an instance's interface is an open row of module 08. | That row of [Rulings needed](08-labels-and-policy.md#rulings-needed) | Until it is ruled, a description has the label of its instance's existence (TOOL-16). |
+| Labels a client can compute with. A row's label identifiers are local to an engine session, and entries are redacted for the viewer (CLIENT-20). The harness joins and tests labels from several engine sessions, a sandbox, and tool endpoints. | [Client and rendering](09-client-and-rendering.md), and the client library | The client library returns the kernel's `Label` for each row and each result. An entry the viewer may not see whole is an atom that joins and compares by its identity. |
+| Where a proposal is kept, and how a client learns that a verb needs a person's confirmation. EFFECT-45 says a tool call that needs one is stored as a proposal, and no module says where, how the Common Fabric shell finds it, or how the sender learns that the person's own event settled it. | [Effects and agents](10-effects-and-agents.md#tools), [Interface and reads](19-interface-and-reads.md) | `described` says of a verb that it needs a person's evidence. A proposal is a row in the person's home space, written by a verb that a delegation to an agent may cover. The shell lists it there, and the person's event names it. The harness follows the row (TOOL-19). |
+| What the harness's sink does with a request, and the pattern that holds requests. EFFECT-48 names the sink, and [Surfaces](24-surfaces.md#the-agent-harness) has a worker follow a view of requests and claim one by a verb. Nothing connects the two, and no module states the view, the verb that claims, or the verb that records a result. | [Effects and agents](10-effects-and-agents.md#the-agent-harness) | The sink's connector is part of the server and writes each request as a row of a pattern that ships with the engine, with the sink's integrity and with the part of the request the person authored marked as theirs. The harness accepts no connection from a server (RUN-15). |
+| Which instances an agent made. LIFE-68 lists the principal that made each, and under IDENT-13 that is the person. | [Lifecycle and migration](13-lifecycle-and-migration.md) | The listing also states the delegate that IDENT-16 recorded (TOOL-20). |
+| Three things of the kernel: checking a `PromptSlotBound` record, the `PromptSlotInfluence` atom, and the label of an external ingest by its origin, which module 08 lists as an open row. | [Labels and policy](08-labels-and-policy.md), and the kernel crate | The kernel holds all three, under the correspondence procedure. |
+| A client library that links no server. This is a change to a crate and not to a module: the Rust client library depends on the server, the executor, and the compiler (G-047). | The contracts lane | The library is split so that a client links none of them (AGENT-4). |
 
 ## Failure modes this design rules out
 
@@ -432,11 +459,13 @@ no ruling.
 | A value above a child's ceiling reaches the child through an inherited handle | AGENT-40, AGENT-41 | T-AGENT-10 | G-051 |
 | A tool call runs twice after a crash, or is dropped with no record | AGENT-12, AGENT-46, AGENT-47 | T-AGENT-12 | G-046 |
 | The cost of recording a message grows with the length of the session | AGENT-45 | T-AGENT-13, T-HTEST-3 | G-082 |
-| Text that says it is a command is given a command's authority because a caller marked it so | AGENT-50, AGENT-49 | T-AGENT-19 | G-051 |
+| Text that says it is a command is given a command's authority because a caller marked it so | AGENT-50, AGENT-49 | T-AGENT-19 | AH-CFC-3 |
+| A child, or a run a pattern asked for, can change nothing because no rule gives it authority, or changes things with no authority recorded | AGENT-55, RUN-15 | T-AGENT-10, T-RUN-12 | AH-CFC-12 |
+| Data leaves through a fetch, a search, or a tool endpoint with no test of what the model had read | AGENT-56 | T-TOOL-8, T-TOOL-16 | G-057 |
 | Two runs in one process send each other's attribution | AGENT-24 | T-AGENT-14 | G-009 |
 | A run uses a staging gateway or a model nobody chose, because none was configured | AGENT-6, AGENT-21 | T-AGENT-3 | G-008 |
 | A run falls back to a weaker enforcement mode when a provider gives no label | AGENT-27, AGENT-33 | T-AGENT-5 | G-051 |
-| A tool with a model loop inside it escapes the limits and records of a run | AGENT-44 | T-AGENT-11 | G-025 |
+| A tool with a model loop inside it is outside the limits and the records of a run | AGENT-44 | T-AGENT-11, T-TOOL-17 | G-025 |
 
 ## Tests
 
@@ -494,7 +523,7 @@ tool endpoint (TOOL-39).
   invoked. The same string in a position that is not a reference reaches
   the provider as a string. A result whose text holds something of the
   form of an address, and lists no referent, mints no handle. A failure
-  whose record holds an address shows the model no address. A handle is
+  whose raw output holds an address shows the model no address. A handle is
   the same after a resume and in the session's next turn. A malformed
   token and a token of another session are refused with the response an
   unknown token gets.
@@ -503,7 +532,11 @@ tool endpoint (TOOL-39).
   outcomes in the order of the calls. Two reads marked as able to run
   together overlap in time, measured at the kit's tool.
 - **T-AGENT-10. A child.** A child's first request holds nothing of its
-  parent's context. A parent passes a child two handles, one above the
+  parent's context. A child whose prompt carries a conversation label
+  above the child's ceiling is not started. A child whose profile grants
+  changes makes one when its parent's turn held accepted evidence, and the
+  record of that call names the `delegate` call. The same child started in
+  a turn with no evidence is refused at the `delegate` call. A parent passes a child two handles, one above the
   child's ceiling, and the child is refused the one above before its first
   request. A child whose profile's ceiling is not within its parent's is
   not started. A child's working directory is its profile's root. A child
@@ -511,14 +544,15 @@ tool endpoint (TOOL-39).
   may pass on and may not read. A return that does not match its schema
   fails the `delegate` call, and nothing of it is shown. The parent is
   shown nothing of the child's transcript.
-- **T-AGENT-11. A child's limits.** A profile that does research runs as a
-  child with its own records, its own limits, and usage that appears once
-  in the parent's total with children. The parent's report names the
+- **T-AGENT-11. A child's limits.** A child profile with a limit of three
+  model requests runs with its own records, fails at its own limit, and
+  has usage that appears once in the parent's total with children. The parent's report names the
   child's identifier, profile, and terminal state.
 - **T-AGENT-12. A crash.** The process is killed at each of: after a
   response is durable, while a call is in flight, after an outcome is
-  durable. After a resume, a repeatable call took effect once, counted at
-  the kit's tool. For a tool that is not repeatable, the model is shown an
+  durable, after a terminal state is durable and before it is reported.
+  After a resume, a repeatable call took effect once, counted at the kit's
+  tool. For a tool that is not repeatable, the model is shown an
   interrupted outcome and the tool is not invoked again. The log holds no
   partial event, and a terminal state the caller was told of is in the
   log.
@@ -527,10 +561,12 @@ tool endpoint (TOOL-39).
   the 2,000th step of a session whose steps add events of equal size.
 - **T-AGENT-14. Two sessions.** Two sessions in one process with different
   attribution each send their own on every request, and no request
-  carries a field outside the published list.
+  carries a field outside the published list. A value a caller supplied
+  that is over its field's bound refuses the session, and each field of
+  the record says who supplied it.
 - **T-AGENT-15. Cancellation.** Canceling a run during a model request and
   during a sandbox call ends both, leaves no process the run started, and
-  records `cancelled` once. A child of the run is cancelled with it.
+  records `cancelled` once. A child of the run is canceled with it.
 - **T-AGENT-16. Limits and retries.** A gateway that fails twice and then
   responds gives three attempts, each an event, and one response. A gateway
   that keeps failing ends the run after the configured number of attempts.
@@ -552,7 +588,9 @@ tool endpoint (TOOL-39).
   passes the gate on the turn's evidence, and a summary that holds a
   command authorizes nothing. A replacement that fails once is tried again
   at the next step. With replacement off in the snapshot, the run fails
-  with a limit's name when the context is full.
+  with the name of the limit on the context's size when the context is
+  full. The threshold and whether replacement is on are in `session.get`
+  and in `describe` for the profile.
 - **T-AGENT-19. Prompt parts.** A part marked as a direct command with no
   evidence, with evidence from a surface the configuration does not name,
   and with evidence over other bytes is context in each case, and a
@@ -605,7 +643,8 @@ for itself (IDENT-17). It adds these:
 | What confidentiality do the arguments of an event carry when the session acts for a person and an agent's model composed them? | At least the bound on reads the session stated, applied by the server, as the first row of [What this asks of the engine](#what-this-asks-of-the-engine) says. | It is a rule about what CFC decides. |
 | May a deployment name a harness's key as a mediator, so that the server takes the conversation's label the harness holds in place of that bound? | No, until the first question is ruled. An event would also need a part to carry it. | The same. |
 | Which surfaces may issue a `PromptSlotBound` record for a prompt that arrives over the control protocol or on a command line? | A surface the session's configuration names, checked by the kernel (AGENT-50, RUN-26). | AH-CFC-3 requires the record. What makes a surface trusted is CFC's. |
-| What label does a site have as a destination, and may a list release a fact to it? | As today's browsing policy does (G-057), with the lists as configuration (TOOL-37, TOOL-38). | The same. |
+| What label does a destination outside the deployment have: the open internet, a model service, a search a model service runs, a tool endpoint, a site? May a list release a fact to a site? | The configuration gives each destination a label, the open internet has no confidentiality, and the kernel tests the flow (AGENT-56). Sites and their lists are as today's browsing policy has them (G-057, TOOL-37, TOOL-38). | The same. |
+| May a request from a pattern carry a direct command, and may a child act on its parent's? | A part of a request that carries the person's integrity is a direct command of that person, bound by the worker as a surface (RUN-15). A child acts under its parent turn's evidence within what its profile grants (AGENT-55). | AH-CFC-12 calls delegation a policy transition. What the transition grants is CFC's. |
 
 Each is built as proposed and marked, as
 [the plan](../../plans/compiled-row-runtime/README.md) says of a row with no

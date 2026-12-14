@@ -161,10 +161,10 @@ from the two commands of G-081.
 
 - Found: a host command endpoint over HTTP, `GET <url>/commands` and
   `POST <url>/command` (`src/loom-commands.ts:180-235`, `:394-400`).
-  Client actions, as a chat event the client answers with
+  Client actions, as a chat event the client responds to with
   `resolve_client_action` (`src/contracts/client-action.ts`,
   `src/contracts/client-command.ts:252-445`). A browser host, as JSON
-  operations sent as server-sent events and answered by POST
+  operations sent as server-sent events, with results returned by POST
   (`console/browser-host.ts:1-24`, `src/contracts/browser-host.ts`). The
   `loom` command of cfs, started with an argument list
   (`src/loom-authoring.ts:209-230`, `src/loom-retrieval.ts:567-656`).
@@ -175,7 +175,7 @@ from the two commands of G-081.
 - Found: a request to the command endpoint carries `Accept`,
   `Content-Type`, and `X-Loom-Agent-Run-Id`, and nothing else
   (`src/loom-commands.ts:306-322`, `:51`). The harness sends no credential
-  and checks none of the endpoint's. The answers of this endpoint carry
+  and checks none of the endpoint's. The responses of this endpoint carry
   labels the harness accepts.
 - Answered by: TOOL-8, TOOL-41.
 

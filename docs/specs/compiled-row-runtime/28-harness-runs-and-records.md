@@ -69,8 +69,9 @@ agent's work
   with. The workspace, the mounts, the policy, the model, the credential's
   owner, and each provider's entry are checked against the snapshot, and a
   difference refuses the restore (AH-INT-4, AH-ART-4).
-- **RUN-25.** When the harness starts, each stored session with a run in
-  flight is restored, and its run is resumed as AGENT-47 says or, where
+- **RUN-25.** When `serve` starts, and when `run` is given a session's
+  identifier, each stored session concerned that has a run in flight is
+  restored, and its run is resumed as AGENT-47 says or, where
   the configuration says a run is not to be resumed, fails with the class
   `interrupted`. A session whose log cannot be read is marked failed and
   is not resumed (AH-ART-5).
@@ -91,7 +92,7 @@ agent's work
   | `describe` | Returns the capability description |
   | `session.open` | Opens a session from a profile's name or a profile, an optional idempotency key, and the caller's record |
   | `session.get`, `session.list` | Return a session's state with its calls in flight, or the sessions the connection may see |
-  | `session.close` | Ends a session. A run in flight is cancelled first, as `turn.cancel` does, and the session closes after its terminal state is durable (AH-INT-5). Its records stay |
+  | `session.close` | Ends a session. A run in flight is canceled first, as `turn.cancel` does, and the session closes after its terminal state is durable (AH-INT-5). Its records stay |
   | `turn.start` | Starts a turn from prompt parts |
   | `turn.message` | Adds prompt parts to a run in flight, which the model receives with its next request |
   | `turn.cancel` | Cancels the run in flight (AGENT-18) |
@@ -112,7 +113,7 @@ agent's work
   `session.get`.
 - **RUN-9.** The kinds of stored event are: a session opened and closed; a
   turn started, with its prompt parts; a run completed, failed, and
-  cancelled; a change of status, including `awaiting` with what is
+  canceled; a change of status, including `awaiting` with what is
   awaited; a model request's attempt; a complete message of a model; a
   tool call's outcome, with the record of AGENT-51; a child started and
   completed; a decision of the gate or of the check of a label; a
@@ -148,7 +149,9 @@ agent's work
   configuration gives for it (AGENT-50). `cf-harness run` is such a
   surface only where the configuration names it, and it then binds the
   prompt it was given on its command line to the person whose key the
-  configuration names for it.
+  configuration names for it. A label a caller states for a prompt part is
+  joined with the default label the configuration gives the connection, so
+  a caller can raise a part's label and cannot lower it.
 
 ### Profiles
 
@@ -162,9 +165,9 @@ agent's work
 - **RUN-14.** A profile is checked against its schema, every provider it
   names is opened and asked for its health, and every tool it allows is
   matched to a descriptor, before the session is accepted (AH-INV-4,
-  TOOL-10). A profile that fails its schema, a required provider that does
-  not open or is not healthy, and an allowed tool no provider describes
-  each refuse the session with a class and the field at fault. A provider
+  TOOL-10). A profile that fails its schema, a working directory outside
+  the mounts, a required provider that does not open or is not healthy,
+  and an allowed tool no provider describes each refuse the session with a class and the field at fault. A provider
   the session does not require and that does not open is left out, with
   its tools, and the snapshot says so. A provider that fails after the
   session is accepted fails the run in flight (AGENT-14), and the next
@@ -194,15 +197,21 @@ and this section is built on its proposal.
      commits.
   2. It opens a session whose idempotency key is the request's key, and
      starts the turn the request holds. A request delivered twice opens
-     one session.
+     one session. The worker is a surface the configuration names
+     (RUN-26): it binds as a direct command the part of the request that
+     carries the person's integrity, to that person, and every other part
+     is context.
   3. It renews the claim's lease while the run is in flight.
-  4. It writes the result by a verb (TOOL-14), whose event identifier is
-     derived from the request's key, so a result is written once.
+  4. It writes the result the run supplied with `submit_result` by a
+     verb, whose event identifier is derived from the request's key, so a
+     result is written once.
 
   The claim, the lease, and the result are rows of a pattern, and the
   harness holds no queue of its own.
 - **RUN-27.** A harness that restarts resumes the run of a request it had
-  claimed (RUN-25). A second harness that takes a request whose lease has
+  claimed (RUN-25), after it has read that its claim still holds. Where
+  another claimant holds the request, the run fails with the class
+  `superseded` and makes no further call. A second harness that takes a request whose lease has
   ended starts a new run from the request's prompt: it does not hold the
   first one's log. The effects of the interrupted run stand, the request's
   row records each claimant, and the new run's first prompt says, as
@@ -271,7 +280,7 @@ and this section is built on its proposal.
 | --- | --- | --- | --- |
 | Six programs start a run by six paths, three of them inside the harness's process | RUN-1, RUN-6 | T-RUN-1 | G-061 |
 | A batch run, a chat session, and a job each have their own states, stores, and events | RUN-3, RUN-9, RUN-16 | T-RUN-1, T-RUN-2 | G-063, G-067 |
-| Another repository keeps hand copies of the protocol's constants and of the records' fields, and they drift | RUN-17 | T-RUN-8 | G-064 |
+| Another repository keeps hand copies of the protocol's constants and of the records' fields, and the copies come to differ | RUN-17 | T-RUN-8 | G-064 |
 | A product's manifest is the only manifest type | RUN-11 | T-RUN-7 | G-007 |
 | A caller that reconnects has lost the events sent while it was away | RUN-8 | T-RUN-3 | G-063 |
 | A job has its own idempotency rule, and a chat session has none | RUN-4 | T-RUN-4 | G-063 |
@@ -279,7 +288,7 @@ and this section is built on its proposal.
 | The console reads the harness's files and imports its modules, so neither can change without the other | RUN-22, RUN-10 | T-RUN-10 | G-062 |
 | A page for operators receives raw records because it shares the harness's process | RUN-10 | T-RUN-6 | G-062 |
 | The audit can check only the implementation it shares source with | RUN-19 | T-RUN-9 | G-092 |
-| A caller that can reach the harness can give its own text a command's authority | RUN-12, RUN-26 | T-RUN-11, T-AGENT-19 | G-051 |
+| A caller that can reach the harness can give its own text a command's authority | RUN-12, RUN-26 | T-RUN-11, T-AGENT-19 | AH-CFC-3 |
 | A request from a pattern is run by a program that embeds a second runtime to write the result | RUN-15 | T-RUN-12 | G-044 |
 
 ## Tests
@@ -326,6 +335,8 @@ Each test runs through
   of the kit, and reports the expected clause for each of a set of exports
   with one defect introduced. An export holds everything AH-ART-1 and
   AH-CFC-16 list, and writing one creates no file outside its directory.
+  With `export` killed partway, no file under a final name is
+  incomplete.
   A closed session older than the configured age is removed with its
   files, after an export where the configuration asks for one (RUN-20).
 - **T-RUN-10. The console.** The console's pages, loaded from the binary,
@@ -338,8 +349,12 @@ Each test runs through
   Two harnesses that hold the same person's chain both try to claim it,
   one claim commits, and the result is one row the pattern reads. A
   request of a person neither harness holds a chain for is not claimed.
-  With the claiming harness killed during its run and restarted, the run
-  resumes and one result is written. With it killed and not restarted, the
+  The run changes a row on the command the request's author wrote, and a
+  request whose command part does not carry the person's integrity runs
+  with no authority to change anything. With the claiming harness killed
+  during its run and restarted, the run resumes and one result is written.
+  Restarted after the second harness has taken the request, it makes no
+  further call. With it killed and not restarted, the
   second harness takes the request after the lease ends, its first prompt
   says an earlier run may have acted, and the pattern holds one result and
   both claimants.
@@ -351,15 +366,16 @@ Each test runs through
   mode is in both.
 - **T-RUN-14. A profile refused.** A profile with a field outside its
   schema, one that requires a provider that reports itself unreachable, and
-  one that allows a tool no provider describes are each refused before the
-  session exists, with a class and the field at fault, and no model request
+  one whose working directory is outside its mounts, and one that allows a
+  tool no provider describes are each refused before the session exists, with a class and the field at fault, and no model request
   is sent. A profile whose provider is not required and does not open
   gives a session without that provider's tools, and the snapshot says so.
 - **T-RUN-15. Capabilities.** `describe` returns the lists of RUN-2 and the
   scripted gateway receives nothing. With a profile, it lists the
   session's tools, the tools that do not run in the sandbox, the child
-  profiles with their tools and limits, and the model's native tools, each
-  apart from the others. A method the description does not list is
+  profiles with the tools, the powers outside the sandbox, the network
+  posture, the skills, the limits, and the return schema of each, and the
+  model's native tools, each apart from the others. A method the description does not list is
   refused with the class `unsupported`.
 
 ## Interfaces to other modules
