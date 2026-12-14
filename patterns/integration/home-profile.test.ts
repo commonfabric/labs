@@ -4,6 +4,7 @@ import {
   type Page,
   type ProbeApi,
   waitForCondition,
+  waitForRuntimeIdle,
 } from "@commonfabric/integration";
 import { Identity } from "@commonfabric/identity";
 import { ShellIntegration } from "@commonfabric/integration/shell-utils";
@@ -14,7 +15,6 @@ import {
   fillCfInput,
   readTextProbe,
   submitViaEnter,
-  waitForRuntimeIdle,
   waitForText,
 } from "./cfc-browser-helpers.ts";
 
