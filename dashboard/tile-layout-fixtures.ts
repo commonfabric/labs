@@ -1,6 +1,7 @@
 import type { Status, TileView } from "./types.ts";
 import { ciDurationSub, SPARKLINE_HEIGHT } from "./tile-render-values.ts";
 import { detailList } from "./detail-list.ts";
+import { stepChart } from "./onboarding-chart.ts";
 import {
   CI_RUNS_MAX,
   DUR_MAX_AGE_HOURS,
@@ -189,11 +190,26 @@ const TILE_LAYOUT_FIXTURE_INPUTS: readonly TileLayoutFixture[] = [
     },
   },
   {
-    label: "your metric here",
+    label: "onboarding",
     view: {
-      status: "unknown",
-      value: "—",
-      sub: "see dashboard/README.md",
+      status: "bad",
+      value: "10 need staff",
+      valueLabel: "10 need staff",
+      sub: "for 12d · 4 problems",
+      extra: stepChart({
+        steps: Object.fromEntries(
+          ["tailnet", "github", "discord", "apple", "email", "host", "index"]
+            .map((id) => [
+              id,
+              { failed: 1, waiting: 20, invited: 1, working: 1, done: 20 },
+            ]),
+        ),
+        failing: ["github", "discord", "apple"],
+        notSetUp: [],
+        live: { github: "down" },
+      }),
+      hint: "testers ↗",
+      href: "https://example.com/onboarding",
     },
   },
   {
@@ -354,6 +370,14 @@ const TILE_LAYOUT_FIXTURE_INPUTS: readonly TileLayoutFixture[] = [
       value: "37",
       extra: spendSub("team + visitors") + twoLines(),
       duration: 30 * DAY,
+    },
+  },
+  {
+    label: "your metric here",
+    view: {
+      status: "unknown",
+      value: "—",
+      sub: "see dashboard/README.md",
     },
   },
 ] as const;
