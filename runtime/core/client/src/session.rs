@@ -14,7 +14,7 @@ use commonfabric_core_server::{
     protocol::{Refusal, ServerMessage},
 };
 use futures_util::{SinkExt, StreamExt};
-use http_body_util::{BodyExt, Empty, Limited};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, Uri, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use tokio::{
@@ -73,7 +73,7 @@ pub struct Client {
     pub limits: Limits,
 }
 
-async fn discover(authority: &str, tls: bool) -> Result<Json> {
+async fn http_json(authority: &str, tls: bool, request: Request<Full<Bytes>>) -> Result<Json> {
     let host = authority.parse::<hyper::http::uri::Authority>()?;
     let name = host.host().trim_matches(['[', ']']);
     let tcp =
@@ -100,21 +100,22 @@ async fn discover(authority: &str, tls: bool) -> Result<Json> {
     };
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
     tokio::spawn(connection);
-    let response = sender
-        .send_request(
-            Request::get("/.well-known/cf-server")
-                .header("host", authority)
-                .body(Empty::<Bytes>::new())?,
-        )
-        .await?;
+    let response = sender.send_request(request).await?;
     if !response.status().is_success() {
-        return Err(format!("Discovery failed with {}", response.status()).into());
+        return Err(format!("Server returned {}", response.status()).into());
     }
     let bytes = Limited::new(response.into_body(), 1024 * 1024)
         .collect()
         .await?
         .to_bytes();
-    let mut body: Json = serde_json::from_slice(&bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+async fn discover(authority: &str, tls: bool) -> Result<Json> {
+    let request = Request::get("/.well-known/cf-server")
+        .header("host", authority)
+        .body(Full::default())?;
+    let mut body = http_json(authority, tls, request).await?;
     let signature = body
         .as_object_mut()
         .and_then(|m| m.remove("signature"))
@@ -124,6 +125,24 @@ async fn discover(authority: &str, tls: bool) -> Result<Json> {
         &description_bytes(authority, &body),
         &hex::decode(signature.as_str().ok_or("Missing signature")?)?,
     )?;
+    Ok(body)
+}
+
+fn wake_body(
+    key: &SigningKey,
+    deployment: &MlDsa65Did,
+    source: &crate::Address,
+    lineage: Id,
+    time: u64,
+) -> Result<Vec<u8>> {
+    let mut body = b"cf-row/wake-followers\0".to_vec();
+    body.extend(deployment.digest());
+    body.extend(key.did().digest());
+    body.extend(time.to_le_bytes());
+    body.extend(crate::releases::space_id(source)?);
+    body.extend(lineage);
+    body.extend(source.to_string().as_bytes());
+    body.extend(key.try_sign(&body)?.as_ref());
     Ok(body)
 }
 
@@ -168,7 +187,76 @@ fn control(bytes: &[u8]) -> Result<Option<Control>> {
     }
 }
 
+async fn discover_endpoint(
+    endpoint: &str,
+    credentials: &Credentials,
+) -> Result<(Uri, Authority, MlDsa65Did, Json)> {
+    let uri: Uri = endpoint
+        .parse()
+        .map_err(|_| usage("Expected a WebSocket origin"))?;
+    let scheme = uri
+        .scheme_str()
+        .filter(|s| matches!(*s, "ws" | "wss"))
+        .ok_or_else(|| usage("Expected ws or wss"))?;
+    let host = uri
+        .authority()
+        .filter(|a| {
+            !a.as_str().contains('@')
+                && matches!(uri.path(), "" | "/" | "/ws")
+                && uri.query().is_none()
+        })
+        .ok_or_else(|| usage("Expected a WebSocket origin"))?;
+    let authority = Authority::new(host.host(), host.port_u16())?;
+    let host = host.as_str();
+    let body = discover(host, scheme == "wss").await?;
+    let deployment: MlDsa65Did = body["identity"]
+        .as_str()
+        .ok_or("No deployment identity")?
+        .parse()?;
+    if credentials
+        .deployment
+        .as_ref()
+        .is_some_and(|d| d != &deployment)
+    {
+        return Err("Deployment identity mismatch".into());
+    }
+    Ok((uri, authority, deployment, body))
+}
+
 impl Client {
+    /// Requests a deployment-local wake over HTTP. The operator never
+    /// opens a space session or submits an upgrade event.
+    pub async fn wake_followers(
+        endpoint: &str,
+        credentials: &Credentials,
+        source: &crate::Address,
+        lineage: Id,
+    ) -> Result<Json> {
+        if !credentials.chain.is_empty() || credentials.scope.is_some() {
+            return Err(usage("Use a direct operator key without a session scope").into());
+        }
+        timeout(TIMEOUT, async {
+            let (uri, _, deployment, _) = discover_endpoint(endpoint, credentials).await?;
+            let authority = uri
+                .authority()
+                .ok_or("Missing deployment authority")?
+                .as_str();
+            let body = wake_body(
+                &credentials.signer,
+                &deployment,
+                source,
+                lineage,
+                crate::now(),
+            )?;
+            let request = Request::post("/operator/wake-followers")
+                .header("host", authority)
+                .header("content-type", "application/octet-stream")
+                .body(Full::new(Bytes::from(body)))?;
+            http_json(authority, uri.scheme_str() == Some("wss"), request).await
+        })
+        .await?
+    }
+
     /// Discovers a signed description before presenting any credentials.
     pub async fn connect(
         endpoint: &str,
@@ -206,35 +294,12 @@ impl Client {
         branch: Option<u64>,
         reads_for: Option<ReadDelegation>,
     ) -> Result<Self> {
-        let uri: Uri = endpoint
-            .parse()
-            .map_err(|_| usage("Expected a WebSocket origin"))?;
-        let scheme = uri
-            .scheme_str()
-            .filter(|s| matches!(*s, "ws" | "wss"))
-            .ok_or_else(|| usage("Expected ws or wss"))?;
+        let (uri, authority, deployment, body) = discover_endpoint(endpoint, &credentials).await?;
+        let scheme = uri.scheme_str().ok_or("Missing deployment scheme")?;
         let host = uri
             .authority()
-            .filter(|a| {
-                !a.as_str().contains('@')
-                    && matches!(uri.path(), "" | "/" | "/ws")
-                    && uri.query().is_none()
-            })
-            .ok_or_else(|| usage("Expected a WebSocket origin"))?;
-        let authority = Authority::new(host.host(), host.port_u16())?;
-        let host = host.as_str();
-        let body = discover(host, scheme == "wss").await?;
-        let deployment: MlDsa65Did = body["identity"]
-            .as_str()
-            .ok_or("No deployment identity")?
-            .parse()?;
-        if credentials
-            .deployment
-            .as_ref()
-            .is_some_and(|d| d != &deployment)
-        {
-            return Err("Deployment identity mismatch".into());
-        }
+            .ok_or("Missing deployment authority")?
+            .as_str();
         let path = body["socket"]
             .as_str()
             .filter(|p| p.starts_with('/') && !p.starts_with("//"))
@@ -819,5 +884,97 @@ impl Connection {
             _ => return Err("Unexpected control message".into()),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+    use commonfabric_core_identity::PRINCIPAL_SIGNATURE_LEN;
+
+    #[tokio::test]
+    async fn wake_uses_discovery_and_operator_post_without_opening_a_socket_session() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let endpoint = format!("ws://{host}");
+        let server = SigningKey::from_seed(&[3; 32]);
+        let credentials = Credentials {
+            signer: SigningKey::from_seed(&[7; 32]),
+            deployment: Some(server.did().clone()),
+            chain: Vec::new(),
+            scope: None,
+        };
+        let operator = credentials.signer.did().clone();
+        let source =
+            crate::parse_lenient(&format!("cf://example.com/{}", server.did()), None).unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut description = json!({"identity":server.did().as_str()});
+            description["signature"] = json!(hex::encode(
+                server
+                    .try_sign(&description_bytes(&host, &description))
+                    .unwrap()
+            ));
+            for (method, reply) in [
+                ("GET /.well-known/cf-server HTTP/1.1", description),
+                (
+                    "POST /operator/wake-followers HTTP/1.1",
+                    json!({"status":"committed"}),
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                assert_eq!(request.trim_end(), method);
+                let mut length = 0;
+                for header in reader.by_ref().lines() {
+                    let header = header.unwrap();
+                    if header.is_empty() {
+                        break;
+                    }
+                    if let Some(len) = header.to_lowercase().strip_prefix("content-length: ") {
+                        length = len.parse().unwrap();
+                    }
+                }
+                if method.starts_with("POST") {
+                    let mut bytes = vec![0; length];
+                    reader.read_exact(&mut bytes).unwrap();
+                    let (body, sig) = bytes.split_at(length - PRINCIPAL_SIGNATURE_LEN);
+                    verify_principal_signature(operator.as_str(), body, sig).unwrap();
+                }
+                let text = reply.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                )
+                .unwrap();
+            }
+        });
+        let reply = Client::wake_followers(&endpoint, &credentials, &source, [4; 32])
+            .await
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!(reply["status"], "committed");
+    }
+
+    #[test]
+    fn operator_signature_binds_deployment_source_address_lineage_and_time() {
+        let operator = SigningKey::from_seed(&[7; 32]);
+        let server = MlDsa65Did::from_digest([8; 32]);
+        let source = MlDsa65Did::from_digest([6; 32]);
+        let address = crate::parse_lenient(&format!("cf://example.com/{source}"), None).unwrap();
+        let request = wake_body(&operator, &server, &address, [5; 32], 777).unwrap();
+        let (body, sig) = request.split_at(request.len() - PRINCIPAL_SIGNATURE_LEN);
+        verify_principal_signature(operator.did().as_str(), body, sig).unwrap();
+        let mut expected = b"cf-row/wake-followers\0".to_vec();
+        expected.extend(server.digest());
+        expected.extend(operator.did().digest());
+        expected.extend(777u64.to_le_bytes());
+        expected.extend(source.digest());
+        expected.extend([5; 32]);
+        expected.extend(address.to_string().as_bytes());
+        assert_eq!(body, expected);
     }
 }

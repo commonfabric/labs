@@ -485,3 +485,57 @@ export const Bound = pattern((s:PatternState<{title:string}>)=>({heading:s.title
     assert_ne!(before["projection"], after["projection"]);
     s.ok(&["delete", space, "--confirm-stdin"]);
 }
+
+#[test]
+fn piped_follow_discloses_the_terms_before_a_remote_refusal_without_prompting() {
+    let server = Server::start();
+    let created = server.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let lineage = hex::encode([3; 32]);
+    let publisher = did(2);
+    // A nonmember cannot resolve the target. The disclosure precedes
+    // resolution and must not consume even one line of piped input.
+    for options in [
+        vec![
+            lineage.as_str(),
+            "--source",
+            space,
+            "--publisher",
+            publisher.as_str(),
+        ],
+        vec!["--standing"],
+    ] {
+        let mut child = server
+            .command(2, &["follow", space])
+            .args(&options)
+            .args(["--mode", "auto", "--hold-ms", "300"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"no\n").unwrap();
+        let result = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.code(), Some(11), "{stderr}");
+        assert!(!stderr.contains("Type yes"));
+        for term in [
+            "auto",
+            "300 ms",
+            "whole",
+            "no owner present",
+            "owner leaves",
+            "source server",
+            "principal",
+        ] {
+            assert!(stderr.contains(term), "{stderr}");
+        }
+        if options.len() == 1 {
+            assert!(stderr.contains("Every pattern"));
+        } else {
+            for term in [&lineage, &publisher, space] {
+                assert!(stderr.contains(term));
+            }
+        }
+    }
+}

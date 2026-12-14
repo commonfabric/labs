@@ -18,6 +18,7 @@ pub(super) const BRANCHES: u32 = 2;
 pub(super) const INVITATIONS: u32 = 3;
 pub(super) const BINDINGS: u32 = 4;
 pub(super) const REDEMPTIONS: u32 = 5;
+pub(super) const INSTALLERS: u32 = 6;
 
 fn definition(number: u32) -> Definition {
     Definition {
