@@ -30,6 +30,9 @@ use crate::{Datum, Refusal, Value, World};
 #[derive(Clone)]
 pub struct Session {
     principal: Datum,
+    owner: Option<Text>,
+    #[cfg(not(target_arch = "wasm32"))]
+    review: Option<Rc<ReviewTarget>>,
     clearance: Clearance,
     partition: Vec<u8>,
     trust_context: Vec<u8>,
@@ -48,11 +51,25 @@ impl Session {
     ) -> Self {
         Self {
             principal: Datum::new(Value::Principal(principal), principal_label),
+            owner: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            review: None,
             clearance,
             partition,
             trust_context,
             time,
         }
+    }
+
+    /// Binds the owner recorded by the authenticated host for this instance.
+    pub fn bind_owner(&mut self, owner: Text) {
+        self.owner = Some(owner);
+    }
+
+    pub(crate) fn owns(&self, required: &Text) -> bool {
+        !required.index_key().is_empty()
+            && self.owner.as_ref() == Some(required)
+            && matches!(&*self.principal.value, Value::Principal(actor) if actor == required)
     }
 
     /// Computes the public address solely from the authenticated subject.
@@ -517,6 +534,11 @@ pub(crate) fn resolve(
     }
     Ok(())
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod review;
+#[cfg(not(target_arch = "wasm32"))]
+pub use review::{ReviewTarget, hex as review_hex};
 
 mod diagnostics;
 pub use diagnostics::{Cause, SinkKind, diagnose};

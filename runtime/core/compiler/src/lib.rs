@@ -34,7 +34,7 @@ pub use lock::{LockMode, PlanLock};
 
 /// Compiler extension for a host-resolved integrity requirement. The text
 /// parameter names the policy whose certification the reader requires.
-pub const POLICY_CERTIFIED: u32 = 0x8000_0000;
+pub use commonfabric_core_ir::plan::atom_kind::POLICY_CERTIFIED;
 
 pub const AUTHORING_MODULE: &str = "@commonfabric/pattern-language";
 

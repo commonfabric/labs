@@ -450,6 +450,61 @@ impl Machine<'_, '_, '_> {
         }
     }
 
+    /// Checks mandatory clauses for the actual target before producing any
+    /// witnesses. A signed review never grants authority over a sibling row.
+    fn conditions(&mut self, key: &RowKey, id: Option<PolicyId>) -> Step<Vec<IntegrityAtom>> {
+        let Some(policy) = id.map(|id| &self.plan.policies[&id]) else {
+            return Ok(vec![]);
+        };
+        let mut evidence = vec![];
+        if let Some(owner) = policy.condition(atom_kind::OWNER_PRINCIPAL) {
+            let subject = self.subject(owner)?;
+            if !self.environment.session.owns(&subject.as_str().into()) {
+                return Err(Failure::policy_unavailable());
+            }
+        }
+        if let Some(action) = policy.condition(atom_kind::UI_ACTION) {
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = (action, key);
+                return Err(Failure::policy_unavailable());
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let contract = action.ui_contract().ok_or_else(Failure::invalid_plan)?;
+                if !self.environment.session.reviewed(
+                    self.environment.plan.hash(),
+                    self.handler,
+                    self.ingress,
+                    key,
+                    &contract,
+                ) {
+                    return Err(Failure::policy_unavailable());
+                }
+                evidence.extend(contract.required_event_integrity);
+            }
+        }
+        if let Some(add) = policy.condition(atom_kind::ADD_INTEGRITY) {
+            evidence.extend(
+                add.parameters
+                    .first()
+                    .and_then(AtomParameter::certifications)
+                    .ok_or_else(Failure::invalid_plan)?,
+            );
+        }
+        if !evidence.is_empty() && self.handler.is_none() {
+            return Err(Failure::policy_unavailable());
+        }
+        self.charge(evidence.len() as u64)?;
+        Ok(evidence
+            .into_iter()
+            .map(|policy_id| IntegrityAtom::PolicyCertified {
+                policy_id,
+                enforcer: None,
+            })
+            .collect())
+    }
+
     /// Resolves declared current-principal claims for this exact write.
     fn attest(
         &mut self,
@@ -457,21 +512,28 @@ impl Machine<'_, '_, '_> {
         field: FieldId,
         datum: &mut Datum,
         creating: bool,
+        site: Option<&InstructionSite>,
     ) -> Step<()> {
         let column = &self.plan.relations[&key.relation].fields[&field];
-        let Some(policy) = column.floor.map(|id| &self.plan.policies[&id]) else {
-            return Ok(());
-        };
-        let mut evidence = Vec::new();
+        let mut evidence = self.conditions(key, column.write_ceiling)?;
+        if column.ty.requires_integrity.is_some()
+            && let Some(site) = site
+        {
+            evidence.extend(self.copied_integrity(site, datum)?);
+        }
+        if !evidence.is_empty() && !self.writer_allowed(&Destination::Field(key.relation, field)) {
+            return Err(Failure::policy_unavailable());
+        }
+        let policy = column.floor.map(|id| &self.plan.policies[&id]);
         // SPEC-PENDING https://github.com/commonfabric/specs/pull/50
         for (atom, kind) in policy
-            .authorship
-            .iter()
+            .and_then(|p| p.authorship.as_ref())
+            .into_iter()
             .map(|a| (a, atom_kind::AUTHORED_BY))
             .chain(
                 policy
-                    .represented_principal
-                    .iter()
+                    .and_then(|p| p.represented_principal.as_ref())
+                    .into_iter()
                     .map(|a| (a, atom_kind::REPRESENTS_PRINCIPAL)),
             )
         {
@@ -524,8 +586,8 @@ impl Machine<'_, '_, '_> {
             if !creating
                 && column
                     .write_ceiling
-                    .and_then(|id| self.plan.policies[&id].authorized_writers.as_ref())
-                    .is_none_or(|writers| writers.clauses.is_empty())
+                    .and_then(|id| self.plan.policies[&id].condition(atom_kind::HANDLER))
+                    .is_none()
             {
                 // A vacuously satisfied conjunction names no writer.
                 crate::cfc::Cause::Policy.refused();
@@ -568,6 +630,13 @@ impl Machine<'_, '_, '_> {
         };
         writers.clauses.iter().all(|clause| {
             clause.alternatives.iter().any(|atom| {
+                // Mandatory conditions are checked against the row by conditions().
+                if matches!(
+                    atom.kind,
+                    atom_kind::UI_ACTION | atom_kind::ADD_INTEGRITY | atom_kind::OWNER_PRINCIPAL
+                ) {
+                    return true;
+                }
                 let [AtomParameter::Int { value }] = atom.parameters.as_slice() else {
                     return false;
                 };
@@ -691,6 +760,16 @@ impl Machine<'_, '_, '_> {
             }
             _ => None,
         };
+        if let Destination::Field(relation, field) = destination
+            && let Some(id) = self.plan.relations[relation].fields[field]
+                .ty
+                .requires_integrity
+            && let Some(def) = self.plan.policies.get(&id)
+            && def.integrity != IntegrityExpr::None
+            && policy.integrity.is_none()
+        {
+            return Err(Failure::policy_unavailable());
+        }
         let allowed = self.writer_allowed(destination)
             && (match existence_ceiling {
                 Some(ceiling) => self.labels.can_write_ids(label, ceiling)?,
@@ -745,9 +824,38 @@ impl Machine<'_, '_, '_> {
         for entry in &mut changes {
             Self::join_into(self.labels, admission.as_ref(), &mut entry.label)?;
             self.charge(1)?;
+            if let Change::Set(key, ..)
+            | Change::Create(key, _)
+            | Change::Remove(key)
+            | Change::MoveAfter(key, _) = &entry.change
+            {
+                let relation = &self.plan.relations[&key.relation];
+                self.conditions(key, relation.policies.authorized_writers)?;
+                if relation
+                    .policies
+                    .authorized_writers
+                    .is_some_and(|id| self.plan.policies[&id].has_write_conditions())
+                    && !self.writer_allowed(&Destination::Membership(key.relation))
+                {
+                    return Err(Failure::write_refused(&entry.site));
+                }
+                if matches!(entry.change, Change::Remove(_)) {
+                    for (&field, column) in &relation.fields {
+                        if column
+                            .write_ceiling
+                            .is_some_and(|id| self.plan.policies[&id].has_write_conditions())
+                        {
+                            self.conditions(key, column.write_ceiling)?;
+                            if !self.writer_allowed(&Destination::Field(key.relation, field)) {
+                                return Err(Failure::write_refused(&entry.site));
+                            }
+                        }
+                    }
+                }
+            }
             if let Change::Set(key, field, value) = &mut entry.change {
                 Self::join_into(self.labels, overwrite.as_ref(), &mut value.label)?;
-                self.attest(key, *field, value, false)?;
+                self.attest(key, *field, value, false, Some(&entry.site))?;
                 let has_integrity_floor =
                     self.admit(&entry.destination, &value.label, &entry.site)?;
                 // A replacement can reveal admission to readers of the old
@@ -775,7 +883,7 @@ impl Machine<'_, '_, '_> {
                 Self::join_into(self.labels, admission.as_ref(), &mut row.existence)?;
                 for (field, value) in row.fields.iter_mut() {
                     Self::join_into(self.labels, self.branch.as_ref(), &mut value.label)?;
-                    self.attest(key, *field, value, true)?;
+                    self.attest(key, *field, value, true, None)?;
                     self.charge(1)?;
                     self.admit(
                         &Destination::Field(key.relation, *field),
@@ -797,6 +905,77 @@ impl Machine<'_, '_, '_> {
         }
         self.overlay.staged = changes;
         Ok(())
+    }
+
+    /// For a direct copy, recover the value's certifications from the
+    /// authenticated source and the read. Any computation or branch uses
+    /// only the ordinary join. A matching value alone proves no provenance.
+    fn copied_integrity(
+        &mut self,
+        site: &InstructionSite,
+        datum: &Datum,
+    ) -> Step<Vec<IntegrityAtom>> {
+        let Some(id) = self.handler else {
+            return Ok(vec![]);
+        };
+        let handler = &self.plan.handlers[&id];
+        if handler.function != site.function || !site.block_path.is_empty() {
+            return Ok(vec![]);
+        }
+        let body = &self.plan.functions[site.function.0 as usize].body;
+        let index = site.instruction as usize;
+        let Operation::FieldSet { value, .. } = body.instructions[index].operation else {
+            return Ok(vec![]);
+        };
+        let Some(slot) = (value.0 as usize).checked_sub(body.parameters.len()) else {
+            return Ok(vec![]);
+        };
+        self.charge(body.instructions.len() as u64)?;
+        if !body.instructions.iter().all(|i| {
+            matches!(
+                i.operation,
+                Operation::FieldGet { .. } | Operation::FieldSet { .. }
+            )
+        }) {
+            return Ok(vec![]);
+        }
+        let Some(source) = body.instructions[..index]
+            .iter()
+            .filter(|i| i.result.is_some())
+            .nth(slot)
+        else {
+            return Ok(vec![]);
+        };
+        let Operation::FieldGet { reference } = source.operation else {
+            return Ok(vec![]);
+        };
+        let Some(address) = handler
+            .state
+            .get(&ParameterId(reference.0))
+            .and_then(|input| self.snapshot.inputs.get(input))
+        else {
+            return Ok(vec![]);
+        };
+        let Some(read) = self.overlay.reads.fields.get(address) else {
+            return Ok(vec![]);
+        };
+        let Some(original) = self
+            .snapshot
+            .rows
+            .get(&address.0)
+            .and_then(|row| row.fields.get(&address.1))
+        else {
+            return Ok(vec![]);
+        };
+        if !std::rc::Rc::ptr_eq(&original.value, &read.value)
+            || !std::rc::Rc::ptr_eq(&read.value, &datum.value)
+        {
+            return Ok(vec![]);
+        }
+        Ok(commonfabric_core_kernel::join_integrity(
+            Self::resolve(self.labels, &original.label)?.integrity(),
+            Self::resolve(self.labels, &read.label)?.integrity(),
+        ))
     }
 
     /// Combines admission confidentiality with attempted integrity (§8.12.4.1).
@@ -882,7 +1061,7 @@ impl Machine<'_, '_, '_> {
             return Err(Failure::invalid_value());
         }
         value.label = self.operation_label()?;
-        self.attest(key, field, &mut value, false)?;
+        self.attest(key, field, &mut value, false, None)?;
         let text = self.text_write(
             (key.clone(), field),
             &value,
@@ -956,7 +1135,7 @@ impl Machine<'_, '_, '_> {
             }
             Self::storable(&value)?;
             Self::join_into(self.labels, Some(&existence), &mut value.label)?;
-            self.attest(&key, *field, &mut value, true)?;
+            self.attest(&key, *field, &mut value, true, None)?;
             values.insert(*field, value);
         }
         if self.row(&key).is_some() {

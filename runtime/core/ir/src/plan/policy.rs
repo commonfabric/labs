@@ -14,6 +14,13 @@ pub mod atom_kind {
     pub const HANDLER: u32 = 5;
     pub const AUTHORED_BY: u32 = 6;
     pub const REPRESENTS_PRINCIPAL: u32 = 7;
+
+    // Each write condition occupies its own mandatory clause. Only handler
+    // clauses admit alternatives.
+    pub const OWNER_PRINCIPAL: u32 = 8;
+    pub const UI_ACTION: u32 = 9;
+    pub const ADD_INTEGRITY: u32 = 10;
+    pub const POLICY_CERTIFIED: u32 = 0x8000_0000;
 }
 
 record! {
@@ -23,6 +30,102 @@ record! {
         authorship: Option<PolicyAtom>,
         represented_principal: Option<PolicyAtom>,
         authorized_writers: Option<Confidentiality>,
+    }
+}
+
+/// A reviewed action names the shell surface and its ordered attestations.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UiContract {
+    pub action: String,
+    pub trusted_pattern: String,
+    pub required_event_integrity: Vec<String>,
+}
+
+impl PolicyDef {
+    pub fn has_write_conditions(&self) -> bool {
+        [
+            atom_kind::OWNER_PRINCIPAL,
+            atom_kind::UI_ACTION,
+            atom_kind::ADD_INTEGRITY,
+        ]
+        .into_iter()
+        .any(|kind| self.condition(kind).is_some())
+    }
+
+    /// Returns a mandatory write condition independently of handler alternatives.
+    pub fn condition(&self, kind: u32) -> Option<&PolicyAtom> {
+        self.authorized_writers
+            .as_ref()?
+            .clauses
+            .iter()
+            .flat_map(|clause| &clause.alternatives)
+            .find(|atom| atom.kind == kind)
+    }
+}
+
+impl PolicyAtom {
+    /// Decodes the exact UiAction parameter schema, including tuple order.
+    pub fn ui_contract(&self) -> Option<UiContract> {
+        if self.kind != atom_kind::UI_ACTION || !self.guards.is_empty() || !self.evidence.is_empty()
+        {
+            return None;
+        }
+        let [action, pattern, integrity] = self.parameters.as_slice() else {
+            return None;
+        };
+        Some(UiContract {
+            action: action.nonempty_text()?,
+            trusted_pattern: pattern.nonempty_text()?,
+            required_event_integrity: integrity.certifications()?,
+        })
+    }
+}
+
+impl AtomParameter {
+    pub fn nonempty_text(&self) -> Option<String> {
+        let Self::Text { value } = self else {
+            return None;
+        };
+        let s = String::from_utf16(&value.to_utf16()).ok()?;
+        (!s.trim().is_empty()).then_some(s)
+    }
+
+    /// Encodes a parameterized atom inside an ordered evidence tuple.
+    pub fn certified(policy: Self) -> Self {
+        Self::Tuple {
+            values: vec![
+                Self::Int {
+                    value: i64::from(atom_kind::POLICY_CERTIFIED),
+                },
+                policy,
+            ],
+        }
+    }
+
+    /// Each element denotes a PolicyCertified witness with a literal policy ID.
+    pub fn certifications(&self) -> Option<Vec<String>> {
+        let Self::Tuple { values } = self else {
+            return None;
+        };
+        if values.is_empty() {
+            return None;
+        }
+        values
+            .iter()
+            .map(|entry| {
+                let Self::Tuple { values } = entry else {
+                    return None;
+                };
+                match values.as_slice() {
+                    [Self::Int { value }, policy]
+                        if *value == i64::from(atom_kind::POLICY_CERTIFIED) =>
+                    {
+                        policy.nonempty_text()
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
     }
 }
 

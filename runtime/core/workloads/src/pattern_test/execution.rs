@@ -52,9 +52,6 @@ fn principal_bindings(
 ) -> Result<Map<PolicyId, u32>> {
     let mut bindings = Map::new();
     for (&id, policy) in &plan.policies {
-        if policy.authorship.is_some() || policy.represented_principal.is_some() {
-            continue;
-        }
         let mut label = Label::default();
         let mut dynamic = false;
         for clause in &policy.confidentiality.clauses {
@@ -92,11 +89,57 @@ fn principal_bindings(
                 .ok_or("label classes exhausted")?;
             classes.insert(class, labels.intern(label).map_err(debug)?);
             bindings.insert(id, class);
-        } else if policy.authorized_writers.is_some() {
+        } else if policy.authorized_writers.is_some()
+            || policy.authorship.is_some()
+            || policy.represented_principal.is_some()
+        {
             bindings.insert(id, 0);
         }
     }
     Ok(bindings)
+}
+
+fn integrity_floor(
+    expr: &IntegrityExpr,
+    viewer: &str,
+) -> Option<Vec<commonfabric_core_kernel::IntegrityPattern>> {
+    use commonfabric_core_kernel::IntegrityPattern;
+    match expr {
+        IntegrityExpr::All { terms } => {
+            let mut result = vec![];
+            for term in terms {
+                result.extend(integrity_floor(term, viewer)?);
+            }
+            Some(result)
+        }
+        IntegrityExpr::Atom { atom } if atom.guards.is_empty() && atom.evidence.is_empty() => {
+            let [arg] = atom.parameters.as_slice() else {
+                return None;
+            };
+            let subject = || match arg {
+                AtomParameter::Principal { value } => String::from_utf16(&value.to_utf16()).ok(),
+                AtomParameter::Context {
+                    value: ContextValue::Principal,
+                } => Some(viewer.to_owned()),
+                _ => None,
+            };
+            Some(vec![match atom.kind {
+                atom_kind::AUTHORED_BY => IntegrityPattern::AuthoredBy {
+                    sender: Some(subject()?),
+                    message_id: None,
+                },
+                atom_kind::REPRESENTS_PRINCIPAL => IntegrityPattern::RepresentsPrincipal {
+                    subject: subject()?,
+                },
+                atom_kind::POLICY_CERTIFIED => IntegrityPattern::PolicyCertified {
+                    policy_id: Some(arg.nonempty_text()?),
+                    enforcer: None,
+                },
+                _ => return None,
+            }])
+        }
+        _ => None,
+    }
 }
 
 fn text_field(lineage: LineageId, (row, column): &Address) -> Field {
@@ -239,9 +282,19 @@ impl Runner<'_> {
             partition: partition_id,
             ..Default::default()
         };
-        let (session, display) = policy
+        for (&id, declaration) in &plan.policies {
+            if declaration.integrity != IntegrityExpr::None {
+                policy.floors.insert(
+                    id,
+                    integrity_floor(&declaration.integrity, &browser.principal)
+                        .ok_or("unsupported integrity floor")?,
+                );
+            }
+        }
+        let (mut session, display) = policy
             .session(&browser, self.time / 1000, &self.labels)
             .map_err(debug)?;
+        session.bind_owner(instance.creator.clone());
         let names = &instance.source.names;
         let root = &instance.source.plans.last().unwrap().root;
         for (path, &r) in &names[&ScopeName::Relation] {
@@ -596,6 +649,7 @@ impl Runner<'_> {
         index: usize,
         handler: HandlerId,
         arg: Datum,
+        review: Option<&UiContract>,
     ) -> Result<Disposition> {
         let Some(role) = self.role(actor) else {
             return Ok(refused(ReasonClass::NotFound));
@@ -628,25 +682,34 @@ impl Runner<'_> {
             handler: handler.0,
             owning_row: None,
         };
+        let positions = review
+            .map(|_| self.store.reader()?.read(|s| s.image_positions()))
+            .transpose()
+            .map_err(debug)?;
+        let nonce = positions.as_ref().map(|p| {
+            commonfabric_core_identity::derive_child_seed(
+                &self.seed,
+                &format!("gesture/{actor}/{index}/{}/{}", p.generation, p.batch),
+            )
+        });
         let Some(Admission::New(admission)) = queue
-            .admit(principal, target, None, self.time, self.time)
+            .admit(
+                principal,
+                target,
+                nonce.map(|n| n.to_vec()),
+                self.time,
+                self.time,
+            )
             .map_err(debug)?
         else {
+            if review.is_some() {
+                return Ok(refused(ReasonClass::Evidence));
+            }
             return Err("event admission failed".into());
         };
         let ingress = admission.ingress();
         let random =
             commonfabric_core_identity::derive_child_seed(&self.seed, &format!("random/{ingress}"));
-        let bindings = Default::default();
-        let authority = Default::default();
-        let eval = Evaluator::new(
-            &plan,
-            &snap.world,
-            &snap.session,
-            &snap.identity,
-            &bindings,
-            &authority,
-        );
         let definition = &plan.handlers[&handler];
         client::event_relations(&plan, definition.argument_row_type, &arg)
             .ok_or("invalid event arguments")?;
@@ -676,6 +739,71 @@ impl Runner<'_> {
         }];
         commonfabric_core_abi::event_arguments(payload, &self.labels.public())
             .ok_or("invalid event payload")?;
+        let evidence = if let (Some(surface), Some(nonce), Some(positions)) =
+            (review, nonce, positions)
+        {
+            let signer = &self.actors[self.session_principals[actor]];
+            use commonfabric_core_exec::cfc::ReviewTarget;
+            let Ok(Some((relation, contract))) = ReviewTarget::resolve(&plan, handler, |input| {
+                let (row, field) = snap.world.inputs.get(&input)?;
+                Some(FieldUse {
+                    relation: row.relation,
+                    field: *field,
+                })
+            }) else {
+                return Ok(refused(ReasonClass::Evidence));
+            };
+            let row = client::session_key(
+                instance.id,
+                relation,
+                partition(plan.relations[&relation].scope, snap.partition),
+            );
+            if !snap.world.rows.contains_key(&row) {
+                return Ok(refused(ReasonClass::Evidence));
+            }
+            let target = ReviewTarget {
+                plan: plan.hash(),
+                handler,
+                instance: instance.id,
+                row,
+                contract,
+                ingress,
+            };
+            let mut challenge = gesture::Review::issue(
+                signer,
+                actor,
+                &target,
+                nonce,
+                &positions,
+                self.time as u64,
+                payload,
+            );
+            let signed = challenge.sign(signer, surface)?;
+            if challenge
+                .verify(signer, &mut snap.session, target, &signed, self.time as u64)
+                .is_err()
+            {
+                return Ok(refused(ReasonClass::Evidence));
+            }
+            Some(
+                serde_json::to_vec(
+                    &json!({"payload": signed.payload, "signature": signed.signature}),
+                )
+                .map_err(debug)?,
+            )
+        } else {
+            None
+        };
+        let bindings = Default::default();
+        let authority = Default::default();
+        let eval = Evaluator::new(
+            &plan,
+            &snap.world,
+            &snap.session,
+            &snap.identity,
+            &bindings,
+            &authority,
+        );
         let mut args = vec![arg];
         for &input in definition.state.values() {
             args.push(eval.input(input, &mut self.labels).map_err(debug)?);
@@ -787,7 +915,7 @@ impl Runner<'_> {
         let mut records = vec![];
         let mut deletes = vec![];
         let public = self.public;
-        let event = admission.queue(plan.hash().0, arguments, None, self.time, random);
+        let event = admission.queue(plan.hash().0, arguments, evidence, self.time, random);
         let mut edits = vec![];
         for key in touched {
             let rel = RelationKey {

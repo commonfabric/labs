@@ -113,8 +113,19 @@ function declarations(ts: typeof TS) {
     ts.forEachChild(node, register);
   }
   register(registry);
-  // Read the four additional controls from their own registrations.
-  for (const tag of ["cf-render", "cf-tags", "cf-fab", "cf-pattern-install"]) {
+  // Read the additional controls from their own registrations.
+  for (
+    const tag of [
+      "cf-render",
+      "cf-tags",
+      "cf-fab",
+      "cf-pattern-install",
+      "cf-tabs",
+      "cf-tab-list",
+      "cf-tab",
+      "cf-tab-panel",
+    ]
+  ) {
     const entry = parse(`runtime/ui/src/v2/components/${tag}/index.ts`);
     const definition = (node: TS.Node) => {
       if (

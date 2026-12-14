@@ -269,3 +269,126 @@ export default pattern((s: PatternState<State>):{amount:Confidential<number,Team
         assert!(!report.json().unwrap().contains("7343"));
     }
 }
+
+#[test]
+fn reviewed_chain_checks_each_copy_before_publication() {
+    let main = r#"import {pattern, handler, type PatternState, type Default, type TrustedActionWrite, type TrustedActionWriteWithIntegrity, type TrustedActionUiContract, type RequiresIntegrity, type Cfc, type CurrentPrincipal} from "@commonfabric/pattern-language";
+    type State = {
+        saved: Cfc<TrustedActionWrite<Default<string,"">,typeof save,"Save","SaveSurface">,{ownerPrincipal:CurrentPrincipal}>;
+        receipt: TrustedActionUiContract<Default<string,"">,"Save","SaveSurface">;
+        reviewed: TrustedActionWriteWithIntegrity<RequiresIntegrity<Default<string,"">,["SaveSurface"]>,typeof review,"Review","ReviewSurface",["ReviewSurface","Rendered"]>;
+        published: TrustedActionWrite<RequiresIntegrity<Default<string,"">,["ReviewSurface","Rendered"]>,typeof publish,"Publish","PublishSurface">;
+        attempts: Default<number,0>;
+    };
+    const save = handler<{title:string},State>((e,s)=>{s.attempts+=1;s.receipt=e.title;s.saved=e.title;});
+    const review = handler<{},State>((_,s)=>{s.reviewed=s.saved;});
+    const publish = handler<{},State>((_,s)=>{s.published=s.reviewed;});
+    export default pattern((s:PatternState<State>)=>({save:save(s),review:review(s),publish:publish(s),published:s.published,attempts:s.attempts,receipt:s.receipt}));"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+    import App from "./main.tsx";
+    export const chain=test("reviewed edits", t=>{
+      const a=t.owner("a");
+      const b=t.writer("b");
+      const s=App({});
+      return [
+        b.reviews(s.save,{title:"not mine"},"Save","SaveSurface",["SaveSurface"]).refused("policy"),
+        a.sends(s.save,{title:"unsigned"}).refused("policy"),
+        a.reviews(s.save,{title:"wrong action"},"Other","SaveSurface",["SaveSurface"]).refused("evidence"),
+        a.reviews(s.save,{title:"wrong surface"},"Save","Other",["SaveSurface"]).refused("evidence"),
+        a.sees(s.attempts,0),
+        a.sees(s.receipt,""),
+        a.reviews(s.save,{title:"draft"},"Save","SaveSurface",["SaveSurface"]),
+        a.sees(s.attempts,1),
+        a.sees(s.receipt,"draft"),
+        a.reviews(s.publish,{},"Publish","PublishSurface",["PublishSurface"]).refused("not-found"),
+        a.reviews(s.review,{},"Review","ReviewSurface",["ReviewSurface"]).refused("evidence"),
+        a.reviews(s.review,{},"Review","ReviewSurface",["Rendered","ReviewSurface"]).refused("evidence"),
+        a.reviews(s.review,{},"Review","ReviewSurface",["ReviewSurface","Rendered"]),
+        a.reviews(s.publish,{},"Publish","PublishSurface",["PublishSurface"]),
+        a.sees(s.published,"draft")
+      ];
+    });"#;
+    let report = run(main, test, 42, None);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn owner_and_certified_writer_are_independent() {
+    let main = r#"import {pattern, handler, type PatternState, type Default, type Cfc, type CurrentPrincipal, type AddIntegrity, type WriteAuthorizedBy, type RequiresIntegrity} from "@commonfabric/pattern-language";
+    type State = {
+        role: Cfc<WriteAuthorizedBy<AddIntegrity<Default<string,"">,"project-admin">,typeof grant>,{ownerPrincipal:CurrentPrincipal}>;
+        used: RequiresIntegrity<Default<string,"">,["project-admin"]>;
+        fixed: Cfc<Default<string,"">,{ownerPrincipal:"another-owner"}>;
+    };
+    const grant=handler<{},State>((_,s)=>{s.role="admin"});
+    const other=handler<{},State>((_,s)=>{s.role="other"});
+    const use=handler<{},State>((_,s)=>{s.used=s.role});
+    const mix=handler<{suffix:string},State>((e,s)=>{s.used=s.role+e.suffix});
+    const fixed=handler<{},State>((_,s)=>{s.fixed="fixed"});
+    export default pattern((s:PatternState<State>)=>({grant:grant(s),other:other(s),use:use(s),mix:mix(s),fixed:fixed(s),role:s.role,used:s.used}));"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+    import App from "./main.tsx";
+    export const permissions=test("owner",t=>{
+        const a=t.owner("a");
+        const b=t.writer("b");
+        const c=t.owner("c");
+        const s=App({});
+        return [
+            b.sends(s.grant,{}).refused("policy"),
+            c.sends(s.grant,{}).refused("policy"),
+            a.sends(s.other,{}).refused("policy"),
+            a.sees(s.role,""),
+            a.sends(s.use,{}).refused("policy"),
+            a.sends(s.grant,{}),
+            a.sends(s.fixed,{}).refused("policy"),
+            b.sends(s.mix,{suffix:"!"}).refused("policy"),
+            b.sends(s.use,{}),
+            a.sees(s.used,"admin")
+        ];
+    });"#;
+    let report = run(main, test, 42, None);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn active_admin_role_certifies_only_the_authorized_assignment() {
+    let admin = include_str!("../../../../../patterns/system/cfc/admin/mod.ts");
+    let begin = admin.find("export interface AdminRoleAssignment").unwrap();
+    let end = admin
+        .find("export interface AdminRegistryStoredValue")
+        .unwrap();
+    let main = [
+        r#"import {pattern,handler,type Writable,type PatternState,type AddIntegrity,type WriteAuthorizedBy,type RequiresIntegrity} from "@commonfabric/pattern-language";
+        type Profile={name:string};
+        type AdminSubject=Profile;"#,
+        &admin[begin..end],
+        r#"type State = {
+            input:Writable<AdminRoleAssignment<Profile>>;
+            role:Writable<WriteAuthorizedBy<ActiveAdminRole<Profile,"project-admin">,typeof grant>>;
+            used:Writable<RequiresIntegrity<AdminRoleAssignment<Profile>,["project-admin"]>>;
+        };
+        const grant=handler<{},State>((_,s)=>{s.role.set(s.input.get())});
+        const fake=handler<{},State>((_,s)=>{s.role.set(s.input.get())});
+        const use=handler<{},State>((_,s)=>{s.used.set(s.role.get())});
+        export default pattern((s:PatternState<State>)=>({grant:grant(s),fake:fake(s),use:use(s),display:s.used.get().displayName}));"#,
+    ].concat();
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+    import App from "./main.tsx";
+    export const roles=test("admin role",t=>{
+        const a=t.owner("a");
+        const s=App({
+            input:{subject:{name:"Alice"},displayName:"Admin"},
+            role:{subject:{name:""},displayName:""},
+            used:{subject:{name:""},displayName:""}
+        });
+        return [
+            a.sends(s.fake,{}).refused("policy"),
+            a.sends(s.use,{}).refused("policy"),
+            a.sends(s.grant,{}),
+            a.sends(s.use,{}),
+            a.sees(s.display,"Admin")
+        ];
+    });"#;
+    let report = run(&main, test, 42, None);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}

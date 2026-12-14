@@ -848,7 +848,40 @@ impl Schema<'_> {
                 }
             }
             if let Some(writers) = &policy.authorized_writers {
-                self.confidentiality(writers)?;
+                let mut seen = PlanKeys::new();
+                for clause in &writers.clauses {
+                    for atom in &clause.alternatives {
+                        let valid = match atom.kind {
+                            atom_kind::OWNER_PRINCIPAL => match atom.parameters.as_slice() {
+                                [
+                                    AtomParameter::Context {
+                                        value: ContextValue::Principal,
+                                    },
+                                ] => true,
+                                [AtomParameter::Principal { value }] => {
+                                    !value.index_key().is_empty()
+                                }
+                                _ => false,
+                            },
+                            atom_kind::UI_ACTION => atom.ui_contract().is_some(),
+                            atom_kind::ADD_INTEGRITY => {
+                                matches!(atom.parameters.as_slice(), [p] if p.certifications().is_some())
+                            }
+                            _ => {
+                                self.atom(atom)?;
+                                continue;
+                            }
+                        };
+                        require(
+                            valid
+                                && clause.alternatives.len() == 1
+                                && seen.insert(atom.kind)
+                                && atom.guards.is_empty()
+                                && atom.evidence.is_empty(),
+                            InvalidPolicy,
+                        )?;
+                    }
+                }
             }
         }
         for rule in self.plan.rules.values() {
@@ -962,6 +995,21 @@ impl Schema<'_> {
     }
 
     fn atom(&self, atom: &PolicyAtom) -> Check {
+        require(
+            !matches!(
+                atom.kind,
+                atom_kind::OWNER_PRINCIPAL | atom_kind::UI_ACTION | atom_kind::ADD_INTEGRITY
+            ),
+            InvalidPolicy,
+        )?;
+        if atom.kind == atom_kind::POLICY_CERTIFIED {
+            require(
+                atom.guards.is_empty()
+                    && atom.evidence.is_empty()
+                    && matches!(atom.parameters.as_slice(), [p] if p.nonempty_text().is_some()),
+                InvalidPolicy,
+            )?;
+        }
         if atom.kind == atom_kind::HANDLER {
             let [AtomParameter::Int { value }] = atom.parameters.as_slice() else {
                 return Err(InvalidPolicy);

@@ -4,7 +4,8 @@
 use super::{Peer, create::Live};
 use crate::{auth::hex, lifecycle::now, plans::ReviewCrypto, protocol::EventMessage};
 use commonfabric_core_abi::space::{Nonce, Review};
-use commonfabric_core_ir::plan::{PlanHash, VerbId};
+use commonfabric_core_exec::{cfc::ReviewTarget, client};
+use commonfabric_core_ir::plan::{PlanHash, Scope, VerbId, atom_kind};
 use commonfabric_core_kernel::trusted::{
     self, Action, Binding, NonceRecord, Refusal, ReviewState, SignedGesture, Transaction, Values,
 };
@@ -50,6 +51,46 @@ impl Live {
         {
             return None;
         }
+        let mut owning_row = instance;
+        if installed
+            .plan
+            .policies
+            .values()
+            .any(|p| p.condition(atom_kind::UI_ACTION).is_some())
+        {
+            let mut policy = client::BrowserPolicy {
+                instance,
+                ..Default::default()
+            };
+            super::application::bind_inputs(
+                &installed.plan,
+                installed.lock.as_deref(),
+                &mut policy,
+                &Default::default(),
+                &mut Vec::new(),
+                &commonfabric_core_kernel::LabelDictionary::new().public(),
+            )?;
+            if let Some((relation, contract)) =
+                ReviewTarget::resolve(&installed.plan, verb.handler, |input| {
+                    policy.inputs.get(&input).cloned()
+                })
+                .ok()?
+            {
+                if surface.action != contract.action
+                    || surface.template != ReviewTarget::template_hash(verb.handler, &contract)
+                {
+                    return None;
+                }
+                let partition = if installed.plan.relations[&relation].scope == Scope::PerSpace {
+                    0
+                } else {
+                    u32::from_le_bytes(peer.session.principal.0[..4].try_into().ok()?).max(1)
+                };
+                owning_row = *client::session_key(instance, relation, partition)
+                    .id
+                    .as_bytes();
+            }
+        }
         let issued_at = now();
         let expires_at = issued_at.checked_add(60_000)?;
         let mut nonce = [0; 32];
@@ -62,7 +103,7 @@ impl Live {
             nonce: hex(&nonce),
             issued_at,
             expires_at,
-            owning_row: instance.clone(),
+            owning_row: hex(&owning_row),
             instance,
             plan_hash: surface.plan.clone(),
             template_hash: surface.template.clone(),
@@ -108,6 +149,16 @@ impl Live {
         let signed: SignedGesture =
             serde_json::from_slice(m.evidence.as_deref().ok_or(Refusal::Missing)?)
                 .map_err(|_| Refusal::Missing)?;
+        let evidence: trusted::Evidence =
+            serde_json::from_str(&signed.payload).map_err(|_| Refusal::Missing)?;
+        let owning_row = peer
+            .reviews
+            .lock()
+            .map_err(|_| Refusal::Commit)?
+            .get(&evidence.nonce)
+            .ok_or(Refusal::Session)?
+            .owning_row
+            .clone();
         let reviewer = hex(&peer.id);
         let instance = hex(&m.instance);
         let position = self
@@ -128,7 +179,7 @@ impl Live {
                 session: &reviewer,
                 key: &peer.session.session_signing_key,
                 instance: &instance,
-                owning_row: &instance,
+                owning_row: &owning_row,
                 action_node: &surface.action,
                 now: now(),
                 gesture: Some(&signed),

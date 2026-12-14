@@ -255,6 +255,7 @@ impl Runner<'_> {
             index,
             handler,
             Datum::new(Value::Record(args), tree.public),
+            None,
         )?;
         if matches!(disposition, Disposition::Committed { .. }) {
             Ok(())

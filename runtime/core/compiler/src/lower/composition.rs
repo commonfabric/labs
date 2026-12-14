@@ -134,7 +134,7 @@ pub(super) fn declarations<'a>(
         let root = path(graph, module, call);
         let (body_file, body) = graph.resolved_callback(module, call)?;
 
-        let state = types[0]
+        let mut state = types[0]
             .fields()
             .cloned()
             .ok_or_else(|| error("PLAN-14", "expected state fields".into()))?;
@@ -228,7 +228,28 @@ pub(super) fn declarations<'a>(
             }
             decl.derived_sites.push(format!("{path}/apply"));
             if let Some(field) = output.get(&name) {
-                schema::declare_policies(&path, field, decl)?;
+                // A direct export shares the stored column's write policy.
+                // Output lowering checks the lexical binding before publication.
+                let mut output = field.clone();
+                for attr in &field.attributes {
+                    if schema::write_attribute(&attr.0) {
+                        let column = state.get_mut(&name).ok_or_else(|| {
+                            graph.error(
+                                &body_file,
+                                p.span,
+                                "PLAN-50",
+                                "write policy requires a stored field",
+                            )
+                        })?;
+                        if !column.attributes.contains(attr) {
+                            column.attributes.push(attr.clone());
+                        }
+                    }
+                }
+                output
+                    .attributes
+                    .retain(|(role, _)| !schema::write_attribute(role));
+                schema::declare_policies(&path, &output, decl)?;
             }
         }
         let mut applications = Map::new();
