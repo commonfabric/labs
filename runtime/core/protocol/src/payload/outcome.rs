@@ -30,8 +30,21 @@ impl Response {
     /// Decodes a frame reply with its retry key or an installation without one.
     pub fn decode(event: Option<Vec<u8>>, bytes: &[u8]) -> Option<Self> {
         let mut r = Reader::payload(bytes);
-        let response = Self::read(event, &mut r).ok()?;
-        r.finish_message().ok()?;
+        let mut response = Self::read(event, &mut r).ok()?;
+        for _ in 0..r.count(65536, 5).ok()? {
+            let tag = r.byte().ok()?;
+            let data = blob(&mut r).ok()?;
+            if matches!(tag, 1 | 2) {
+                let Self::Settled(receipt) = &mut response else {
+                    return None;
+                };
+                if receipt.observation.is_some() || observation_tag(receipt) != Some(tag) {
+                    return None;
+                }
+                receipt.observation = Some(Box::new(decode_label(data)?));
+            }
+        }
+        r.finish().ok()?;
         Some(response)
     }
 
@@ -81,7 +94,15 @@ impl Response {
                 write_reason(w, reason)?;
             }
         }
-        w.u32(0)
+        if let Self::Settled(receipt) = self
+            && let Some(label) = &receipt.observation
+        {
+            w.u32(1)?;
+            w.byte(observation_tag(receipt).ok_or(Error::Encoding)?)?;
+            blob_out(w, &encode_label(label)?)
+        } else {
+            w.u32(0)
+        }
     }
 
     fn read(event: Option<Vec<u8>>, r: &mut Reader) -> Result<Self> {
@@ -131,6 +152,7 @@ impl Response {
             _ => return Err(Error::Encoding),
         };
         Ok(Self::Settled(Outcome {
+            observation: None,
             event,
             request,
             generation,
@@ -202,4 +224,35 @@ fn read_reason(r: &mut Reader) -> Result<Reason> {
     };
     d.finish()?;
     Ok(Reason::detailed(detail))
+}
+
+fn observation_tag(receipt: &Outcome) -> Option<u8> {
+    match &receipt.disposition {
+        Disposition::Committed {
+            result: Shown::Value(_),
+            ..
+        } => Some(1),
+        Disposition::Refused { reason } if reason.detail().is_some() => Some(2),
+        _ => None,
+    }
+}
+
+/// Each observation carries its own CLIENT-20 entry so a lookup can be
+/// decoded without a preceding subscription or another session's dictionary.
+pub fn encode_label(entry: &ObservationLabel) -> Result<Vec<u8>> {
+    if entry.id == 0 {
+        return Err(Error::Encoding);
+    }
+    let mut w = Writer::payload();
+    w.u32(entry.id)?;
+    super::evidence::encode(&mut w, &entry.label)?;
+    Ok(w.finish())
+}
+
+pub fn decode_label(bytes: &[u8]) -> Option<ObservationLabel> {
+    let mut r = Reader::payload(bytes);
+    let id = r.u32().ok()?;
+    let label = super::evidence::decode(&mut r).ok()?;
+    r.finish().ok()?;
+    (id != 0).then_some(ObservationLabel { id, label })
 }

@@ -2,17 +2,15 @@
 
 use std::collections::BTreeMap;
 
-use commonfabric_core_abi::{
-    Core,
+use commonfabric_core_ir::plan::{Bytes, Number, PlanHash, Text};
+use commonfabric_core_protocol::argument::{Argument as Input, encode_arguments};
+use commonfabric_core_protocol::{
     describe::{Export, Field, Type},
     outcome::{self, Disposition, Shown, Value},
     space::arguments,
 };
-use commonfabric_core_exec::{Datum, Reference, RowKey, Value as Input, client::Event};
-use commonfabric_core_ir::identity::Id as RowId;
-use commonfabric_core_ir::plan::{Bytes, HandlerId, Number, PlanHash, RelationId, Text};
-use commonfabric_core_kernel::LabelDictionary;
-use commonfabric_core_server::protocol::{ClientMessage, EventMessage, Outcome};
+
+use commonfabric_core_protocol::protocol::{EventMessage, Outcome};
 
 use crate::{Address, Entity, Id, Json, Result, at, json, now, space, usage};
 
@@ -76,6 +74,10 @@ pub(crate) fn output(value: &Value, base: &Address) -> Result<Json> {
     })
 }
 
+pub(super) fn observation(entry: &outcome::ObservationLabel) -> Json {
+    json!({"id":entry.id,"label":entry.label})
+}
+
 pub fn receipt(r: &outcome::Outcome, address: &Address) -> Result<Json> {
     let mut reply = match &r.disposition {
         Disposition::Committed {
@@ -100,6 +102,14 @@ pub fn receipt(r: &outcome::Outcome, address: &Address) -> Result<Json> {
         Disposition::PlanChanged => json!({"status":"plan-changed"}),
         Disposition::Fault => json!({"status":"fault"}),
     };
+    if let Some(entry) = r.observation.as_deref() {
+        let field = if matches!(r.disposition, Disposition::Committed { .. }) {
+            "result_label"
+        } else {
+            "detail_label"
+        };
+        reply[field] = observation(entry);
+    }
     reply["generation"] = json!(r.generation);
     Ok(reply)
 }
@@ -147,9 +157,9 @@ fn text(v: &Json) -> Result<&str> {
     Ok(v.as_str().ok_or_else(|| usage("Expected string"))?)
 }
 
-fn input(t: &Type, v: &Json, labels: &LabelDictionary, base: &Address) -> Result<Datum> {
+fn input(t: &Type, v: &Json, base: &Address) -> Result<Input> {
     let invalid = || usage(&format!("Expected {}", ty(t)));
-    let child = |t: &Type, v: &Json| input(t, v, labels, base);
+    let child = |t: &Type, v: &Json| input(t, v, base);
     let value = match t {
         Type::Scalar(s) => match s.as_str() {
             "bool" | "boolean" => Input::Bool(v.as_bool().ok_or_else(invalid)?),
@@ -183,7 +193,7 @@ fn input(t: &Type, v: &Json, labels: &LabelDictionary, base: &Address) -> Result
             if v.is_null() {
                 Input::Undefined
             } else {
-                Input::Some(child(t, v)?)
+                Input::Some(Box::new(child(t, v)?))
             }
         }
         Type::Array(t) => Input::Array(
@@ -212,7 +222,7 @@ fn input(t: &Type, v: &Json, labels: &LabelDictionary, base: &Address) -> Result
             } else {
                 Input::Union {
                     tag: f.id,
-                    payload: child(&f.ty, &v[&f.name])?,
+                    payload: Box::new(child(&f.ty, &v[&f.name])?),
                 }
             }
         }
@@ -231,16 +241,13 @@ fn input(t: &Type, v: &Json, labels: &LabelDictionary, base: &Address) -> Result
                 .as_u64()
                 .and_then(|n| n.try_into().ok())
                 .ok_or_else(invalid)?;
-            Input::Reference(Reference::Row(RowKey {
-                relation: RelationId(relation),
-                id: RowId::from_bytes(*id),
-            }))
+            Input::Row(relation, *id)
         }
     };
-    Ok(Datum::new(value, labels.public()))
+    Ok(value)
 }
 
-/// Uses the typed browser event writer so numbers, text and nested records
+/// Uses the typed protocol event writer so numbers, text and nested records
 /// retain their declared types.
 pub fn event(
     address: &Address,
@@ -253,31 +260,23 @@ pub fn event(
     let Some(Type::Record(fs)) = &export.event else {
         return Err("Expected event record".into());
     };
-    let labels = LabelDictionary::new();
-    let event = Event {
-        subscription: 1,
-        id: id.to_vec(),
+    let fields = fields(fs, args)?
+        .into_iter()
+        .map(|(f, v)| Ok((f.id, input(&f.ty, v, address)?)))
+        .collect::<Result<_>>()?;
+    Ok(EventMessage {
+        client_event_id: id.to_vec(),
         space: space(address)?.to_vec(),
         instance: instance.to_vec(),
-        plan,
-        handler: HandlerId(export.id),
-        target: None,
-        causes: Default::default(),
-        session_values: Default::default(),
-        created_at: now() as f64,
+        plan: Some(plan.0),
+        handler: export.id,
+        created_at_ms: now() as f64,
         owning_row: None,
-        arguments: fields(fs, args)?
-            .into_iter()
-            .map(|(f, v)| Ok((f.id, input(&f.ty, v, &labels, address)?)))
-            .collect::<Result<_>>()?,
+        arguments: encode_arguments(&fields).ok_or("Invalid event")?,
+        session_values: vec![],
         dependencies: vec![],
-    };
-    let ClientMessage::Event(m) =
-        ClientMessage::decode(&Core::encode_event(&event).ok_or("Invalid event")?)?
-    else {
-        return Err("Expected event".into());
-    };
-    Ok(m)
+        evidence: None,
+    })
 }
 
 fn binding(v: &Json) -> Result<Value> {
@@ -346,7 +345,7 @@ pub fn preview(id: [u8; 16], secret: Option<Vec<u8>>) -> Result<Vec<u8>> {
         let record = arguments(&[(1, Value::Bytes(value))].into()).ok_or("Invalid parameter")?;
         bytes.extend_from_slice(&record[8..]);
     }
-    commonfabric_core_abi::space::preview(&bytes).ok_or("Invalid preview")?;
+    commonfabric_core_protocol::space::preview(&bytes).ok_or("Invalid preview")?;
     Ok(bytes)
 }
 

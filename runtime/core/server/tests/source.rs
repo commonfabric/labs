@@ -387,6 +387,7 @@ fn assert_install_receipt(store: &Store, outcome: &call::Outcome) {
             assert_eq!(
                 *outcome,
                 call::Outcome {
+                    observation: None,
                     event: None,
                     request: None,
                     generation: head.generation,

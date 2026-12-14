@@ -236,7 +236,7 @@ impl Nonce {
 #[cfg(not(target_arch = "wasm32"))]
 mod event {
     use super::*;
-    use commonfabric_core_exec::space_instance::{
+    use commonfabric_core_store::schema::admin::{
         PrincipalId, Review as Gesture, ReviewEvidence, ReviewSurface, Role, SpaceVerb,
         SpaceVerbId, Subject, space_review_signing_bytes,
     };
@@ -274,8 +274,8 @@ mod event {
         })
     }
 
-    use commonfabric_core_exec::space_instance::Invite;
     use commonfabric_core_store::schema::Value;
+    use commonfabric_core_store::schema::admin::Invite;
     use std::collections::BTreeMap;
 
     /// Reserved events carry a sorted record of permanent field IDs.
@@ -284,7 +284,7 @@ mod event {
         w.len(fields.len()).ok()?;
         for (id, value) in fields {
             w.u32(*id).ok()?;
-            crate::browser::server::values(&mut w, value, 0).ok()?;
+            crate::payload::server::values(&mut w, value, 0).ok()?;
         }
         Some(w.finish())
     }
@@ -297,7 +297,7 @@ mod event {
             if fields.last_key_value().is_some_and(|(n, _)| *n >= id) {
                 return None;
             }
-            fields.insert(id, crate::browser::stored(&mut r, 0).ok()?);
+            fields.insert(id, crate::payload::stored(&mut r, 0).ok()?);
         }
         r.finish().ok()?;
         Some(fields)
@@ -469,90 +469,6 @@ mod event {
 #[cfg(not(target_arch = "wasm32"))]
 pub use event::*;
 
-/// Encodes a plan-free projection of the reserved views. The core has already
-/// filtered the entire view by role. Each scalar carries the empty label.
-pub fn projection(
-    view: u32,
-    edits: &[commonfabric_core_exec::client::views::Edit],
-    delta: bool,
-) -> Option<Vec<u8>> {
-    use commonfabric_core_exec::client::views::Edit;
-    if edits.len() > 65536 {
-        return None;
-    }
-    let mut w = Writer::payload();
-    w.u32(delta.into()).ok()?;
-    if delta {
-        w.byte(3).ok()?;
-    }
-    w.u32(1).ok()?;
-    w.u32(view).ok()?;
-    w.u32(0).ok()?;
-    w.len(edits.len()).ok()?;
-    let mut first = true;
-    let mut label = |w: &mut Writer| -> Option<()> {
-        w.u32(0).ok()?;
-        if first {
-            w.u32(8).ok()?;
-            w.u64(0).ok()?;
-            first = false;
-        }
-        Some(())
-    };
-    for edit in edits {
-        match edit {
-            Edit::Existence(l) if l == &Default::default() => {
-                w.byte(3).ok()?;
-                label(&mut w)?;
-            }
-            Edit::Remove(id) => {
-                w.byte(0).ok()?;
-                w.bytes(id.as_bytes()).ok()?;
-            }
-            Edit::Place { id, at } => {
-                w.byte(1).ok()?;
-                w.bytes(id.as_bytes()).ok()?;
-                w.u32(*at).ok()?;
-            }
-            Edit::Update {
-                support: None,
-                id,
-                label: row,
-                fields,
-            } => {
-                w.byte(2).ok()?;
-                w.bytes(id.as_bytes()).ok()?;
-                w.byte(row.is_some().into()).ok()?;
-                if let Some(l) = row {
-                    if l != &Default::default() {
-                        return None;
-                    }
-                    label(&mut w)?;
-                }
-                w.len(fields.len()).ok()?;
-                for (key, column) in fields {
-                    w.u32(*key).ok()?;
-                    w.byte(column.is_some().into()).ok()?;
-                    let Some(column) = column else { continue };
-                    if column.wrapped
-                        || !column.references.is_empty()
-                        || column.labels != [commonfabric_core_kernel::Label::default()]
-                    {
-                        return None;
-                    }
-                    w.bytes(&[0, 1]).ok()?;
-                    crate::browser::server::values(&mut w, column.value.as_ref()?, 0).ok()?;
-                    w.u32(1).ok()?;
-                    label(&mut w)?;
-                    w.u32(0).ok()?;
-                }
-            }
-            _ => return None,
-        }
-    }
-    Some(w.finish())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,7 +480,7 @@ mod tests {
     #[test]
     fn shared_space_messages() {
         let file: serde_json::Value =
-            serde_json::from_str(include_str!("../vectors/messages.json")).unwrap();
+            serde_json::from_str(include_str!("../../abi/vectors/messages.json")).unwrap();
         for group in ["accepted", "skipped", "refused"] {
             for v in file["spaces"][group].as_array().unwrap() {
                 let s = v["hex"].as_str().unwrap();

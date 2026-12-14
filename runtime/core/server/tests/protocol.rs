@@ -60,6 +60,7 @@ fn vectors() -> Vec<RowMessage> {
             },
             |disposition| {
                 Outcome::Receipt(Box::new(call::Outcome {
+                    observation: None,
                     event: Some(vec![b'a' + index as u8]),
                     request: None,
                     generation: 1,

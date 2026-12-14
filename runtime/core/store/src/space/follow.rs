@@ -37,18 +37,7 @@ pub struct ReleaseInstall<'a> {
 
 pub(crate) const SCHEMA: &str = include_str!("follow/schema.sql");
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum Mode {
-    Auto,
-    Review,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct Settings {
-    pub mode: Mode,
-    pub hold_ms: u64,
-    pub keeps_source: bool,
-}
+pub use crate::schema::admin::{Mode, Settings};
 
 /// Attribution is fixed at creation even if this owner later leaves.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -3,7 +3,6 @@
 #![forbid(unsafe_code)]
 #![cfg(not(target_arch = "wasm32"))]
 
-mod bundle;
 mod calls;
 mod journal;
 mod read;
@@ -16,14 +15,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value as Json, json};
 
-pub use bundle::bundle;
 pub use calls::Confirmation;
-pub use commonfabric_core_abi::source::SourceBundle;
 pub use commonfabric_core_address::{Address, Entity, parse_lenient};
+pub use commonfabric_core_protocol::source::SourceBundle;
 pub use journal::Journal;
 pub use read::Read;
 pub use session::{Client, Credentials};
-pub use source::{Condition, Save};
+pub use source::{Condition, Save, invalid_bundle};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub type Id = [u8; 32];
@@ -64,7 +62,7 @@ pub fn fixed<const N: usize>(text: &str) -> Result<[u8; N]> {
     Ok(bytes)
 }
 
-fn space(address: &Address) -> Result<Id> {
+pub fn space(address: &Address) -> Result<Id> {
     Ok(commonfabric_core_identity::parse_mldsa65_did(
         address
             .space()

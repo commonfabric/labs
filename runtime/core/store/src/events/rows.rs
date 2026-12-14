@@ -149,18 +149,6 @@ pub fn complete_internal(
 }
 
 impl EventTarget {
-    /// Encodes the instance, little-endian handler, and optional owning row.
-    /// The length distinguishes the two canonical forms.
-    pub fn encode(self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(if self.owning_row.is_some() { 68 } else { 36 });
-        bytes.extend_from_slice(&self.instance);
-        bytes.extend_from_slice(&self.handler.to_le_bytes());
-        if let Some(owner) = self.owning_row {
-            bytes.extend_from_slice(&owner);
-        }
-        bytes
-    }
-
     /// Recovers an invocation site from either canonical target length.
     pub(super) fn decode(value: ValueRef<'_>) -> Result<Self> {
         let ValueRef::Blob(bytes) = value else {

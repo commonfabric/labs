@@ -1,19 +1,19 @@
 //! Client-side construction of publication statements and unreviewed
 //! owner calls. Only the session's local key signs a publication.
 
-use commonfabric_core_abi::{outcome::Value, space::arguments};
 use commonfabric_core_identity::{
     Kind, MlDsa65Did,
     releases::{
         Action, PublicationStatement, Replacement, SignedStatement, Statement, verify_statement,
     },
 };
+use commonfabric_core_protocol::{outcome::Value, space::arguments};
 
 use crate::{
     Address, Client, Credentials, Entity, Id, Json, Read, Result, at, fixed, json, now,
     parse_lenient, space, usage,
 };
-pub use commonfabric_core_exec::space_instance::following::{Apply, Audience, Mode, Settings};
+pub use commonfabric_core_protocol::admin::{Apply, Audience, Mode, Settings};
 
 /// The absence of a target denotes a standing follow.
 pub struct Source {
@@ -241,7 +241,7 @@ impl Client {
 
     /// Reads through the bounded catalog windows before deciding that a
     /// publication is absent. A stale head still fails the writer guard.
-    pub(crate) async fn catalog_row(
+    pub async fn catalog_row(
         &mut self,
         base: &Address,
         name: &str,
@@ -401,13 +401,13 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonfabric_core_abi::{
+    use commonfabric_core_identity::{Delegation, Scope, SigningKey};
+    use commonfabric_core_ir::plan::WorkCounts;
+    use commonfabric_core_protocol::admin::{VERBS, Verb};
+    use commonfabric_core_protocol::{
         describe::{Export, ExportKind, Field, Type},
         space::{read_arguments, reviewed_verb},
     };
-    use commonfabric_core_exec::space_instance::following::{VERBS, Verb};
-    use commonfabric_core_identity::{Delegation, Scope, SigningKey};
-    use commonfabric_core_ir::plan::WorkCounts;
 
     fn encode(verb: Verb, args: Json) -> std::collections::BTreeMap<u32, Value> {
         let (name, _, columns) = VERBS.iter().find(|(_, v, _)| *v == verb).unwrap();

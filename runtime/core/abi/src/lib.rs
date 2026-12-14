@@ -11,31 +11,125 @@ use commonfabric_core_verify::InstalledProgram;
 use plan::{Location, Refusal};
 
 #[cfg(feature = "tooling")]
-pub mod administration;
+pub use commonfabric_core_protocol::administration;
 #[cfg(feature = "tooling")]
 mod batch;
 mod browser;
 #[cfg(not(feature = "tooling"))]
 mod browser_install;
 #[cfg(feature = "tooling")]
-pub mod collaborative;
+pub use commonfabric_core_protocol::collaborative;
 #[cfg(feature = "tooling")]
-pub mod describe;
+pub use commonfabric_core_protocol::describe;
 #[cfg(feature = "tooling")]
 mod flows;
 #[cfg(feature = "tooling")]
 mod operations;
 #[cfg(feature = "tooling")]
-pub mod outcome_query;
+pub use commonfabric_core_protocol::outcome_query;
 #[cfg(feature = "tooling")]
 mod plan;
 #[cfg(feature = "tooling")]
-pub mod resolve;
+pub mod resolve {
+    pub use crate::browser::released_mounts;
+    pub use commonfabric_core_protocol::resolve::*;
+}
 #[cfg(feature = "tooling")]
-pub mod session;
+pub use commonfabric_core_protocol::session;
 #[cfg(feature = "tooling")]
-pub mod space;
-mod wire;
+pub mod space {
+    use crate::wire::Writer;
+    pub use commonfabric_core_protocol::space::*;
+    /// Encodes a plan-free projection of the reserved views. The core has already
+    /// filtered the entire view by role. Each scalar carries the empty label.
+    pub fn projection(
+        view: u32,
+        edits: &[commonfabric_core_exec::client::views::Edit],
+        delta: bool,
+    ) -> Option<Vec<u8>> {
+        use commonfabric_core_exec::client::views::Edit;
+        if edits.len() > 65536 {
+            return None;
+        }
+        let mut w = Writer::payload();
+        w.u32(delta.into()).ok()?;
+        if delta {
+            w.byte(3).ok()?;
+        }
+        w.u32(1).ok()?;
+        w.u32(view).ok()?;
+        w.u32(0).ok()?;
+        w.len(edits.len()).ok()?;
+        let mut first = true;
+        let mut label = |w: &mut Writer| -> Option<()> {
+            w.u32(0).ok()?;
+            if first {
+                w.u32(8).ok()?;
+                w.u64(0).ok()?;
+                first = false;
+            }
+            Some(())
+        };
+        for edit in edits {
+            match edit {
+                Edit::Existence(l) if l == &Default::default() => {
+                    w.byte(3).ok()?;
+                    label(&mut w)?;
+                }
+                Edit::Remove(id) => {
+                    w.byte(0).ok()?;
+                    w.bytes(id.as_bytes()).ok()?;
+                }
+                Edit::Place { id, at } => {
+                    w.byte(1).ok()?;
+                    w.bytes(id.as_bytes()).ok()?;
+                    w.u32(*at).ok()?;
+                }
+                Edit::Update {
+                    support: None,
+                    id,
+                    label: row,
+                    fields,
+                } => {
+                    w.byte(2).ok()?;
+                    w.bytes(id.as_bytes()).ok()?;
+                    w.byte(row.is_some().into()).ok()?;
+                    if let Some(l) = row {
+                        if l != &Default::default() {
+                            return None;
+                        }
+                        label(&mut w)?;
+                    }
+                    w.len(fields.len()).ok()?;
+                    for (key, column) in fields {
+                        w.u32(*key).ok()?;
+                        w.byte(column.is_some().into()).ok()?;
+                        let Some(column) = column else { continue };
+                        if column.wrapped
+                            || !column.references.is_empty()
+                            || column.labels != [commonfabric_core_kernel::Label::default()]
+                        {
+                            return None;
+                        }
+                        w.bytes(&[0, 1]).ok()?;
+                        commonfabric_core_protocol::payload::server::values(
+                            &mut w,
+                            column.value.as_ref()?,
+                            0,
+                        )
+                        .ok()?;
+                        w.u32(1).ok()?;
+                        label(&mut w)?;
+                        w.u32(0).ok()?;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(w.finish())
+    }
+}
+use commonfabric_core_protocol::wire;
 
 pub use browser::outcome;
 pub use browser::server::{encode_first, encode_frame};
@@ -47,8 +141,7 @@ pub use flows::check_flows;
 #[cfg(feature = "tooling")]
 pub use operations::run_operation;
 
-/// Maximum request or reply size, including the envelope.
-pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024 + 64;
+pub use commonfabric_core_protocol::MAX_FRAME_BYTES;
 
 /// Execution profile for v1 of the verified pure scalar ABI.
 #[cfg(feature = "tooling")]
@@ -59,59 +152,7 @@ const MAX_INSTALLED_BYTES: usize = 32 * 1024 * 1024;
 #[cfg(feature = "tooling")]
 const MAX_FUEL: u64 = 32 * 1024 * 1024;
 
-type Result<T> = std::result::Result<T, Error>;
-
-#[derive(Debug)]
-enum Error {
-    Version,
-    Encoding,
-    Limit,
-    Handle,
-    Arguments,
-    Label,
-    #[cfg(not(feature = "tooling"))]
-    Digest,
-    #[cfg(not(feature = "tooling"))]
-    Plan,
-    #[cfg(feature = "tooling")]
-    UnknownPolicy(u32),
-    #[cfg(feature = "tooling")]
-    UnknownOperation,
-    #[cfg(feature = "tooling")]
-    Operation(commonfabric_core_oplib::Fault),
-}
-
-impl Error {
-    fn reply(self) -> Vec<u8> {
-        #[cfg(feature = "tooling")]
-        use commonfabric_core_oplib::Fault;
-        let code = match self {
-            Self::Version => "unsupported_frame",
-            Self::Encoding => "invalid_encoding",
-            Self::Limit => "limit_exceeded",
-            Self::Handle => "unknown_handle",
-            Self::Arguments => "invalid_arguments",
-            Self::Label => "invalid_label",
-            #[cfg(not(feature = "tooling"))]
-            Self::Digest => "digest_mismatch",
-            #[cfg(not(feature = "tooling"))]
-            Self::Plan => "invalid_plan",
-            #[cfg(feature = "tooling")]
-            Self::UnknownPolicy(id) => {
-                return wire::Writer::error("unknown_policy", &id.to_string());
-            }
-            #[cfg(feature = "tooling")]
-            Self::UnknownOperation => "unknown_operation",
-            #[cfg(feature = "tooling")]
-            Self::Operation(Fault::Fuel) => "fuel_exhausted",
-            #[cfg(feature = "tooling")]
-            Self::Operation(Fault::Range) => "range_error",
-            #[cfg(feature = "tooling")]
-            Self::Operation(Fault::Syntax) => "syntax_error",
-        };
-        wire::Writer::error(code, "")
-    }
-}
+use commonfabric_core_protocol::{Error, Result};
 
 fn reply(result: Result<wire::Writer>) -> Vec<u8> {
     match result {
@@ -220,7 +261,12 @@ impl Core {
 }
 
 #[cfg(all(feature = "tooling", not(target_arch = "wasm32")))]
-pub use browser::decode_projection;
+pub fn decode_projection(
+    bytes: &[u8],
+    delta: bool,
+) -> Option<commonfabric_core_exec::client::views::Changes> {
+    commonfabric_core_protocol::payload::decode_projection_as(bytes, delta)
+}
 
 #[cfg(test)]
 mod tests {

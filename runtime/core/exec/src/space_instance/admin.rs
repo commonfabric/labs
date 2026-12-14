@@ -166,6 +166,7 @@ pub struct InstanceView {
     pub lineage: LineageId,
     pub owning_row: Option<Id>,
     pub created_by: PrincipalId,
+    pub delegate: Option<PrincipalId>,
     pub created_at_position: u64,
     pub is_root: bool,
 }
@@ -201,7 +202,13 @@ pub(super) struct Administration {
 pub(super) enum Change {
     Install(LineageId, PlanHash, Option<Hash>, Option<Hash>),
     Guard(LineageId, Hash),
-    Create(Id, LineageId, bool, Option<(Hash, u64)>),
+    Create(
+        Id,
+        LineageId,
+        bool,
+        Option<PrincipalId>,
+        Option<(Hash, u64)>,
+    ),
     Bind(Id, InputId),
     Remove(Id),
     Forget(LineageId),
@@ -271,7 +278,7 @@ impl Administration {
                     Err(SaveRefusal::Condition { present_revision }),
                 );
             }
-            Change::Create(instance_id, lineage, is_root, operation) => {
+            Change::Create(instance_id, lineage, is_root, delegate, operation) => {
                 if is_root && self.root_made {
                     return Err(INVALID);
                 }
@@ -283,6 +290,7 @@ impl Administration {
                         lineage,
                         owning_row: None,
                         created_by: actor,
+                        delegate,
                         created_at_position: p.batch,
                         is_root,
                     },
@@ -324,9 +332,12 @@ impl SpaceInstance {
             .read(|s| Ok((s.image_positions()?, log::history_floor(s)?)))?;
         for (batch, actor, c) in self.store.admin_changes(0)? {
             let change = match c {
-                AdminChange::Instantiate { id, lineage, root } => {
-                    Change::Create(Id::from_bytes(id), LineageId(lineage), root, None)
-                }
+                AdminChange::Instantiate {
+                    id,
+                    lineage,
+                    root,
+                    delegate,
+                } => Change::Create(Id::from_bytes(id), LineageId(lineage), root, delegate, None),
                 AdminChange::Bind { instance, input } => {
                     Change::Bind(Id::from_bytes(instance), InputId(input))
                 }
@@ -476,7 +487,13 @@ impl SpaceInstance {
                 actor: founder,
                 ingress: 0,
                 batch: 0,
-                change: Change::Create(instance.id, instance.lineage, Some(instance) == root, None),
+                change: Change::Create(
+                    instance.id,
+                    instance.lineage,
+                    Some(instance) == root,
+                    None,
+                    None,
+                ),
             };
             self.admin.apply(p)?;
         }
@@ -581,11 +598,12 @@ impl SpaceInstance {
             change,
         };
         let (record, result) = match change {
-            Change::Create(id, l, root, _) => (
+            Change::Create(id, l, root, delegate, _) => (
                 AdminChange::Instantiate {
                     id: *id.as_bytes(),
                     lineage: l.0,
                     root,
+                    delegate,
                 },
                 Value::Bytes(id.as_bytes().to_vec()),
             ),
@@ -1317,12 +1335,19 @@ impl SpaceInstance {
             return Err(ReasonClass::Invalid.into());
         }
         let founder = self.founder;
+        // A represented device signs as the person. Retain its identity
+        // only on the creation record, never in ordinary event provenance.
+        let delegate = call.event(None).provenance.map(|p| p.delegate).or_else(|| {
+            (session.session_signing_key != actor.0)
+                .then_some(PrincipalId(session.session_signing_key))
+        });
         self.write_admin(
             call,
             Change::Create(
                 id,
                 lineage,
                 is_root,
+                delegate,
                 operation.map(|(event, pos)| (content_hash(event), pos)),
             ),
             |writer| {

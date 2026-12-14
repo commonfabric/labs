@@ -57,6 +57,7 @@ export type {
 export type {
   Disposition,
   Minted,
+  ObservationLabel,
   Outcome,
   Reason,
   ReasonClass,

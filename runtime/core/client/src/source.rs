@@ -1,14 +1,10 @@
 //! Conditional installs, nonmutating compile reports and direct source reads.
 
-use commonfabric_core_abi::{
+use crate::{Address, Client, Id, Json, Result, SourceBundle, json, space, usage, values};
+use commonfabric_core_protocol::{
     administration::{Condition as WireCondition, Options},
     source::{LockMode, SaveResult, SourceMessage, SourceResult},
 };
-use commonfabric_core_compiler::{
-    CompileRequest, PlanLock, lock::default_lineage, resolve_bindings,
-};
-
-use crate::{Address, Client, Id, Json, Result, SourceBundle, json, space, usage, values};
 
 /// An editor guards the lineage revision even for comment-only changes.
 pub enum Condition {
@@ -52,72 +48,7 @@ impl Client {
             .transpose()
     }
 
-    /// Supplies the principal only for the authenticated home root.
-    pub async fn root_bindings(
-        &mut self,
-        base: &Address,
-        lineage: Id,
-        mut bindings: Json,
-    ) -> Result<Json> {
-        if base.space() == Some(self.principal().as_str())
-            && let Some(row) = self.catalog_row(base, "lineages", lineage).await?
-            && row["4"] == true
-        {
-            let hash = crate::fixed(row["2"].as_str().ok_or("Missing plan hash")?)?;
-            let source = self.source(base, hash).await?;
-            if let Some(text) = source["lock"].as_str() {
-                let lock = PlanLock::parse(text).map_err(|_| "Invalid installed lock")?;
-                if let Some(input) = lock.principal_input("owner")
-                    && let Some(map) = bindings.as_object_mut()
-                {
-                    map.entry(input.to_string())
-                        .or_insert_with(|| json!(self.principal().as_str()));
-                }
-            }
-        }
-        Ok(bindings)
-    }
-
-    /// An unlocked first save can use the lineage already named at genesis.
-    /// Independent patterns still receive fresh server-assigned lineages.
-    async fn root_lock(
-        &mut self,
-        address: &Address,
-        bundle: &SourceBundle,
-    ) -> Result<Option<Vec<u8>>> {
-        let row = match self.catalog_row(address, "space", space(address)?).await {
-            Ok(Some(row)) => row,
-            Ok(None) => return Ok(None),
-            Err(e)
-                if e.downcast_ref::<crate::Failure>()
-                    .is_some_and(|f| f.0["status"] == "not-found") =>
-            {
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
-        };
-        let Some(root) = row["2"].as_str() else {
-            return Ok(None);
-        };
-        let request = CompileRequest {
-            entry: bundle.entry.clone(),
-            modules: bundle.modules.clone(),
-            lock: None,
-            lock_mode: commonfabric_core_compiler::LockMode::Init,
-            limits: Default::default(),
-        };
-        if let Ok(analysis) = resolve_bindings(&request)
-            && default_lineage(&analysis, &bundle.entry) == root
-        {
-            let lock = PlanLock::new(root.into())
-                .and_then(|l| l.to_json())
-                .map_err(|_| "Invalid root lineage")?;
-            return Ok(Some(lock.into_bytes()));
-        }
-        Ok(None)
-    }
-
-    pub async fn save(&mut self, address: &Address, mut save: Save) -> Result<Json> {
+    pub async fn send_save(&mut self, address: &Address, save: Save) -> Result<Json> {
         self.check_authority(address)?;
         let id = save.event_id;
         let condition = match save.condition {
@@ -127,15 +58,6 @@ impl Client {
             }
             Condition::Revision(n) => WireCondition::ExpectedRevision(n),
         };
-        if address.space() == Some(self.principal().as_str())
-            && matches!(save.condition, Condition::First)
-            && save.bundle.lock.is_none()
-            && !save.update_lock
-            && let Some(lock) = self.root_lock(address, &save.bundle).await?
-        {
-            save.bundle.lock = Some(lock);
-            save.update_lock = true;
-        }
         let options = Options {
             condition: Some(condition),
             client_event_id: Some(id.to_vec()),
@@ -160,7 +82,7 @@ impl Client {
         }
         .encode_with(&options)
         .ok_or_else(|| {
-            crate::bundle::invalid_bundle(
+            invalid_bundle(
                 &entry,
                 "Source request exceeds the wire limits or is invalid",
             )
@@ -213,11 +135,7 @@ impl Client {
                 diagnostics,
             } if !check => {
                 let text = String::from_utf8(lock)?;
-                reply["lineage"] = json!(
-                    PlanLock::parse(&text)
-                        .map_err(|_| "Invalid returned lock")?
-                        .lineage
-                );
+                reply["lineage"] = json!(serde_json::from_str::<LockIdentity>(&text)?.lineage);
                 reply["lock"] = json!(text);
                 reply["plan_hash"] = json!(hex::encode(plan_hash));
                 reply["sub_plans"] =
@@ -327,4 +245,17 @@ impl Client {
         reply["address"] = json!(address.to_string());
         Ok(reply)
     }
+}
+
+#[derive(serde::Deserialize)]
+struct LockIdentity {
+    lineage: String,
+}
+
+pub fn invalid_bundle(entry: &str, message: impl ToString) -> crate::Failure {
+    crate::Failure(json!({
+        "status":"rejected","class":"invalid",
+        "diagnostics":[{"file":entry,"line":1,"column":1,"severity":"Error",
+            "rule":"bundle","code":"bundle","message":message.to_string()}]
+    }))
 }

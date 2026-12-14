@@ -218,6 +218,7 @@ dependencies = [
  "commonfabric-core-ir",
  "commonfabric-core-kernel",
  "commonfabric-core-oplib",
+ "commonfabric-core-protocol",
  "commonfabric-core-store",
  "commonfabric-core-verify",
  "serde",
@@ -243,6 +244,7 @@ dependencies = [
  "commonfabric-core-client",
  "commonfabric-core-compiler",
  "commonfabric-core-identity",
+ "commonfabric-core-ir",
  "commonfabric-core-server",
  "commonfabric-core-store",
  "commonfabric-core-workloads",
@@ -258,14 +260,10 @@ dependencies = [
 name = "commonfabric-core-client"
 version = "0.0.0"
 dependencies = [
- "commonfabric-core-abi",
  "commonfabric-core-address",
- "commonfabric-core-compiler",
- "commonfabric-core-exec",
  "commonfabric-core-identity",
  "commonfabric-core-ir",
- "commonfabric-core-kernel",
- "commonfabric-core-server",
+ "commonfabric-core-protocol",
  "futures-util",
  "getrandom 0.4.4",
  "hex",
@@ -381,6 +379,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonfabric-core-protocol"
+version = "0.0.0"
+dependencies = [
+ "commonfabric-core-identity",
+ "commonfabric-core-ir",
+ "commonfabric-core-kernel",
+ "commonfabric-core-oplib",
+ "commonfabric-core-store",
+ "commonfabric-core-verify",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "commonfabric-core-reference"
 version = "0.0.0"
 dependencies = [
@@ -403,6 +415,7 @@ dependencies = [
  "commonfabric-core-identity",
  "commonfabric-core-ir",
  "commonfabric-core-kernel",
+ "commonfabric-core-protocol",
  "commonfabric-core-store",
  "commonfabric-core-verify",
  "futures-util",

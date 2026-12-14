@@ -797,6 +797,7 @@ fn populated(f: &Fixture) -> SpaceInstance {
                     overlay.commit_decision = EventOutcome::Invocation {
                         applied: true,
                         receipt: Box::new(Outcome {
+                            observation: None,
                             event: Some(vec![n as u8; 16]),
                             request: None,
                             generation: 0,
@@ -1124,6 +1125,7 @@ fn configured_genesis_is_listed_once_and_removed_ids_stay_retired() {
             lineage: LINEAGE,
             owning_row: None,
             created_by: OWNER,
+            delegate: None,
             created_at_position: 0,
             is_root: true
         }]

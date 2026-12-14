@@ -21,43 +21,7 @@ pub use store::{
     State as InvitationState,
 };
 
-/// Client terms of an invitation. The authenticated session supplies the issuer.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub struct Invite<'a> {
-    pub id: InvitationId,
-    pub role: Role,
-    pub addressee: Option<PrincipalId>,
-    pub max_uses: u32,
-    pub expires_at_ms: i64,
-    pub note: &'a str,
-    pub secret: Option<&'a [u8]>,
-}
-
-impl Invite<'_> {
-    /// Binds the member-access warning and all terms to the SPACE-25 gesture.
-    /// The enclosing signature binds the space and verb.
-    pub fn args_digest(self) -> [u8; 32] {
-        content_hash(&self.review_bytes())
-    }
-
-    pub(super) fn review_bytes(self) -> Vec<u8> {
-        let mut bytes = b"cf-invite/member-access\0".to_vec();
-        bytes.extend(self.id);
-        bytes.push(self.role as u8);
-        bytes.push(u8::from(self.addressee.is_some()));
-        if let Some(actor) = self.addressee {
-            bytes.extend(actor.0);
-        }
-        bytes.extend(self.max_uses.to_le_bytes());
-        bytes.extend(self.expires_at_ms.to_le_bytes());
-        bytes.extend((self.note.len() as u64).to_le_bytes());
-        bytes.extend(self.note.as_bytes());
-        if let Some(secret) = self.secret {
-            bytes.extend(content_hash(secret));
-        }
-        bytes
-    }
-}
+pub use commonfabric_core_store::schema::admin::Invite;
 
 /// The original result of the principal's first redemption.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

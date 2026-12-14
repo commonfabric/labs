@@ -4,6 +4,8 @@
 
 // Only the child sandbox implements the allocator and platform system calls.
 #[cfg(not(target_arch = "wasm32"))]
+mod bundle;
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
 #[path = "../../compiler/src/confinement.rs"]
 mod confinement;
@@ -11,6 +13,8 @@ mod confinement;
 mod host;
 #[cfg(not(target_arch = "wasm32"))]
 mod install;
+#[cfg(not(target_arch = "wasm32"))]
+mod source;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "../../compiler/src/worker.rs"]
 mod worker;

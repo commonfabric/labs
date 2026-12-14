@@ -88,15 +88,124 @@ export type Reason =
     readonly detail?: never;
   };
 
+/** A session dictionary entry with the kernel label encoded as hex. */
+export interface ObservationLabel {
+  readonly id: number;
+  readonly label: string;
+}
+
+// Check the kernel evidence layout before retaining an opaque dictionary
+// entry. A malformed atom must fail the whole message on both clients.
+function checkLabel(bytes: Bytes) {
+  const r = new FrameReader(bytes, "payload");
+  const invalid = (): never => {
+    throw new TypeError("Invalid kernel label");
+  };
+  const text = () => {
+    if (!r.text().isWellFormed()) invalid();
+  };
+  const optional = () => {
+    if (r.bool()) text();
+  };
+  const atom = () => {
+    switch (r.u8()) {
+      case 0:
+      case 1:
+      case 2:
+        return text();
+      case 3:
+      case 4:
+        r.u64();
+        return;
+      case 5:
+        switch (r.u8()) {
+          case 0:
+            text();
+            optional();
+            optional();
+            return optional();
+          case 1:
+            text();
+            text();
+            text();
+            return text();
+          case 2:
+            text();
+            optional();
+            return optional();
+          default:
+            return invalid();
+        }
+      default:
+        return invalid();
+    }
+  };
+  r.list(() => r.list(atom));
+  r.list(() => {
+    switch (r.u8()) {
+      case 0:
+        text();
+        if (r.bool()) atom();
+        return;
+      case 1:
+        text();
+        return optional();
+      case 2: {
+        const source = r.u8();
+        if (source > 1 || (source === 1 && r.u8() !== 0)) invalid();
+        text();
+        text();
+        text();
+        return text();
+      }
+      case 3:
+      case 4:
+        return text();
+      default:
+        return invalid();
+    }
+  });
+  r.end();
+}
+
+export function readObservation(bytes: Bytes): ObservationLabel {
+  const r = new FrameReader(bytes, "payload");
+  const id = r.u32();
+  const label = r.blob();
+  r.end();
+  if (!id || label.length < 8 || label.length > 65536) {
+    throw new RangeError("Invalid observation label");
+  }
+  checkLabel(label);
+  return { id, label: label.toHex() };
+}
+
+export function writeObservation(entry: ObservationLabel): Bytes {
+  const w = new FrameWriter("payload");
+  const label = Uint8Array.fromHex(entry.label);
+  if (!entry.id || label.length < 8 || label.length > 65536) {
+    throw new RangeError("Invalid observation label");
+  }
+  checkLabel(label);
+  w.u32(entry.id);
+  w.blob(label);
+  return w.finish();
+}
+
 /** Caller-visible part of a settled receipt. */
 export type Disposition =
   | {
     readonly kind: "committed";
     readonly positions: Positions;
     readonly result: Shown<ResultValue>;
+    readonly resultLabel?: ObservationLabel;
     readonly minted: readonly Minted[];
   }
-  | { readonly kind: "refused"; readonly reason: Reason }
+  | {
+    readonly kind: "refused";
+    readonly detailLabel?: ObservationLabel;
+    readonly reason: Reason;
+  }
   | { readonly kind: "fault" | "plan-changed" | "undisclosed" };
 
 /** A receipt released in a frame or a successful installation response. */
@@ -358,7 +467,21 @@ export function readResponse(frame: FrameReader): Response {
         throw new TypeError("Invalid event outcome tag");
     }
   }
-  r.endMessage();
+  r.endMessage((tag, bytes) => {
+    if (
+      tag === 1 && reply.kind === "committed" &&
+      reply.result.kind === "value" && !reply.resultLabel
+    ) {
+      reply = { ...reply, resultLabel: readObservation(bytes) };
+    } else if (
+      tag === 2 && reply.kind === "refused" &&
+      reply.reason.detail !== undefined && !reply.detailLabel
+    ) {
+      reply = { ...reply, detailLabel: readObservation(bytes) };
+    } else if (tag === 1 || tag === 2) {
+      throw new TypeError("Unexpected observation label");
+    }
+  });
   return reply;
 }
 
@@ -396,6 +519,19 @@ export function writeResponse(frame: FrameWriter, reply: Response): void {
       });
     }
   }
-  w.u32(0);
+  const entry = reply.kind === "committed"
+    ? reply.resultLabel
+    : reply.kind === "refused"
+    ? reply.detailLabel
+    : undefined;
+  w.u32(entry ? 1 : 0);
+  if (entry) {
+    if (
+      (reply.kind === "committed" && reply.result.kind !== "value") ||
+      (reply.kind === "refused" && reply.reason.detail === undefined)
+    ) throw new TypeError("Unexpected observation label");
+    w.u8(reply.kind === "committed" ? 1 : 2);
+    w.blob(writeObservation(entry));
+  }
   frame.blob(w.finish());
 }

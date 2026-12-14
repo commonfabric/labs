@@ -45,6 +45,8 @@ impl Live {
                 if !peer.verified.owner_metadata() {
                     receipt.disposition = call::Disposition::Undisclosed;
                 }
+                peer.verified
+                    .bind_observation(&mut receipt, Default::default());
                 return Ok(SettledState::Found(receipt));
             }
         }

@@ -3,7 +3,10 @@
 #![forbid(unsafe_code)]
 
 pub mod plans;
-pub mod protocol;
+pub use commonfabric_core_protocol::protocol;
+#[cfg(not(target_arch = "wasm32"))]
+const _: () =
+    assert!(protocol::MAX_IDENTIFIER_BYTES == commonfabric_core_exec::client::MAX_IDENTIFIER_BYTES);
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod auth;

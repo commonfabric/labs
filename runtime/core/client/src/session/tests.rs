@@ -1,9 +1,9 @@
 //! Signed loopback sessions share one socket and reuse the same request IDs.
 
 use super::*;
-use commonfabric_core_abi::session::{Closing, Refused};
 use commonfabric_core_identity::{Kind, ReadsFor, Role};
-use commonfabric_core_server::protocol::ClientMessage;
+use commonfabric_core_protocol::protocol::ClientMessage;
+use commonfabric_core_protocol::session::{Closing, Refused};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::protocol::Role as SocketRole;
 
@@ -100,6 +100,7 @@ async fn welcome(
     expires: u64,
 ) -> Result<()> {
     let message = Control::Welcome {
+        offers: vec![],
         principal: principal.to_string(),
         expires,
         renewal_nonce: [4 + session as u8; 16],

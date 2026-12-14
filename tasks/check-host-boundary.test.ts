@@ -30,6 +30,7 @@ describe("check-host-boundary", () => {
         "runtime/core/store",
         "runtime/core/exec",
         "runtime/core/abi",
+        "runtime/core/protocol",
         "runtime/core/wasm",
         "runtime/core/server",
         "runtime/row-client",

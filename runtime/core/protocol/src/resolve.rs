@@ -428,8 +428,6 @@ impl Identifiers {
     }
 }
 
-pub use crate::browser::released_mounts;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,7 +486,8 @@ mod tests {
 
     #[test]
     fn address_resolution_vectors() {
-        let file: Value = serde_json::from_str(include_str!("../vectors/messages.json")).unwrap();
+        let file: Value =
+            serde_json::from_str(include_str!("../../abi/vectors/messages.json")).unwrap();
         let cases = &file["resolution"];
         for group in ["accepted", "skipped", "refused"] {
             let entries = cases[group].as_array().unwrap();

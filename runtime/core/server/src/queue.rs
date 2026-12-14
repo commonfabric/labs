@@ -449,11 +449,8 @@ impl Queue {
             })),
             Some(Admission::Redelivery { outcome, .. }) => {
                 session.clear_busy(&event.client_event_id);
-                Ok(Some((admission.redeliver)(
-                    session.acting,
-                    &event,
-                    &outcome,
-                )?))
+                let result = (admission.redeliver)(session.acting, &event, &outcome)?;
+                Ok(Some(session.checked_outcome(target, result)))
             }
             Some(Admission::InFlight { ingress }) => {
                 if self.full(state, wire_size) {
@@ -671,7 +668,10 @@ impl Queue {
         state.queued_bytes -= waiters.iter().map(|request| request.size).sum::<usize>();
         drop(state);
         for request in waiters {
-            send_outcome(&request.session, request.message, outcome.clone());
+            let checked = request
+                .session
+                .checked_outcome(event.target, outcome.clone());
+            send_outcome(&request.session, request.message, checked);
         }
     }
 

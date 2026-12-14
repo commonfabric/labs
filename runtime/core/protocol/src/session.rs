@@ -117,6 +117,7 @@ pub enum Control {
     },
     Open(Open),
     Welcome {
+        offers: Vec<String>,
         principal: String,
         expires: u64,
         renewal_nonce: Nonce,
@@ -221,7 +222,7 @@ impl Control {
         let last_tag = match kind {
             13 => 5,
             14 => 10,
-            15 => 7,
+            15 => 9,
             16 => 3,
             17 => 1,
             18 | 19 => 2,
@@ -290,6 +291,11 @@ impl Control {
                 })
             }
             15 => Self::Welcome {
+                offers: if f.0.contains_key(&9) {
+                    f.names(9)?
+                } else {
+                    vec![]
+                },
                 principal: f.did(1)?,
                 expires: f.read(2, Reader::u64)?,
                 renewal_nonce: f.array(3)?,
@@ -396,6 +402,7 @@ impl Control {
                 14
             }
             Self::Welcome {
+                offers,
                 principal,
                 expires,
                 renewal_nonce,
@@ -415,6 +422,9 @@ impl Control {
                 add(5, &w.finish());
                 add(6, token);
                 add(7, server_signature);
+                if !offers.is_empty() {
+                    add(9, &features(offers)?);
+                }
                 15
             }
             Self::Refused {

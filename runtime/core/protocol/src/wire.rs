@@ -16,8 +16,8 @@ pub const OUTCOME: u8 = 24;
 #[cfg(feature = "tooling")]
 pub const SETTLED: u8 = 25;
 
-pub(super) const HEADER: &[u8] = b"CRAB\x01";
-pub(super) const MAX_POLICY_BYTES: usize = 65_536;
+pub const HEADER: &[u8] = b"CRAB\x01";
+pub const MAX_POLICY_BYTES: usize = 65_536;
 const BODY_START: usize = HEADER.len() + 1 + 4;
 const MAX_TEXT_UNITS: usize = 32_768;
 #[cfg(feature = "tooling")]
@@ -27,7 +27,7 @@ const RECORD_KEY_BYTES: usize = 64;
 
 /// Platform-independent allocation budget for one decoded operation payload.
 #[cfg(feature = "tooling")]
-pub(super) struct DataBudget(usize);
+pub struct DataBudget(usize);
 
 #[cfg(feature = "tooling")]
 impl DataBudget {
@@ -41,7 +41,7 @@ impl DataBudget {
     }
 }
 
-pub(super) struct Reader<'a>(&'a [u8]);
+pub struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
     pub fn new(bytes: &'a [u8]) -> Result<Self> {
@@ -74,7 +74,16 @@ impl<'a> Reader<'a> {
 
     /// Accepts required tags from 1 through N once each in any order.
     #[cfg(feature = "tooling")]
-    pub fn fields<const N: usize>(mut self) -> Result<[&'a [u8]; N]> {
+    pub fn fields<const N: usize>(self) -> Result<[&'a [u8]; N]> {
+        let values = self.optional_fields()?;
+        if values.contains(&None) {
+            return Err(Error::Encoding);
+        }
+        Ok(values.map(Option::unwrap))
+    }
+
+    #[cfg(feature = "tooling")]
+    pub fn optional_fields<const N: usize>(mut self) -> Result<[Option<&'a [u8]>; N]> {
         let mut values = [None; N];
         for _ in 0..self.count(65_536, 5)? {
             let index = usize::from(self.byte()?).wrapping_sub(1);
@@ -85,10 +94,7 @@ impl<'a> Reader<'a> {
             }
         }
         self.finish()?;
-        if values.contains(&None) {
-            return Err(Error::Encoding);
-        }
-        Ok(values.map(Option::unwrap))
+        Ok(values)
     }
 
     pub fn payload(bytes: &'a [u8]) -> Self {
@@ -264,14 +270,14 @@ impl<'a> Reader<'a> {
     }
 }
 
-pub(super) fn text(bytes: &[u8]) -> Vec<u16> {
+pub fn text(bytes: &[u8]) -> Vec<u16> {
     bytes
         .chunks_exact(2)
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
         .collect()
 }
 
-pub(super) struct Writer(Vec<u8>);
+pub struct Writer(Vec<u8>);
 
 impl Writer {
     pub fn payload() -> Self {

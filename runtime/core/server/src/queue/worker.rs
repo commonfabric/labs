@@ -186,6 +186,7 @@ pub trait SpaceCore {
             log::EventOutcome::Invocation { receipt, .. } => Outcome::Receipt(receipt),
             log::EventOutcome::Accepted(allocations) => Outcome::Committed { allocations },
             log::EventOutcome::Refused(reason) => Outcome::Receipt(Box::new(call::Outcome {
+                observation: None,
                 event: Some(event.client_event_id.clone()),
                 request: None,
                 generation: 0,
@@ -1036,7 +1037,7 @@ impl Subscriptions {
             let first = seen.entry(session.acting.id).or_default().insert(id);
             let outcome = EventOutcome {
                 client_event_id: id.clone(),
-                kind: kind.clone(),
+                kind: session.checked_outcome(event.target, kind.clone()),
             };
             if first {
                 frames
