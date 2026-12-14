@@ -21,6 +21,7 @@ import type { MainBrowsingInputs } from "@commonfabric/cf-harness/browsing/acces
 import { declaresBrowsingScopes } from "@commonfabric/cf-harness/browsing/host-sessions";
 import type { CfHarnessHostMountConfig } from "@commonfabric/cf-harness/host-mounts";
 import type { BrowsingReceipt } from "@commonfabric/cf-harness/contracts/browsing-receipt";
+import { BROWSING_START_TOOL_ID } from "@commonfabric/cf-harness/contracts/tool-descriptor";
 import type { HarnessTranscriptEvent } from "@commonfabric/cf-harness/contracts/transcript";
 import { CFC_CONCEPT_KIND } from "@commonfabric/api/cfc";
 import { debugStr } from "@commonfabric/data-model";
@@ -80,7 +81,7 @@ export const LOCAL_JOB_DELEGATE_TOOL = "delegate_task";
  * The tool with which a job's agent starts browsing runs, which a job that may
  * browse in sessions has beside its profile's (CFC BD33).
  */
-export const LOCAL_JOB_START_BROWSING_TOOL = "start_browsing";
+export const LOCAL_JOB_START_BROWSING_TOOL = BROWSING_START_TOOL_ID;
 
 /** What the lane runs with. */
 export interface LocalJobLaneOptions {

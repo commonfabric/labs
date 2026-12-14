@@ -54,6 +54,7 @@ export const scriptedJob = (
           ...options,
           runState: options.engine!.getRunState(),
           browsing: options.engine!.browsing,
+          browsingStarter: options.engine!.browsingStarter,
           workspaceHostPath: workspace,
           sandboxRuntime: {
             describe: () => ({

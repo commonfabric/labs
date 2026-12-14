@@ -75,7 +75,7 @@ import {
   type HarnessSubagentProfile,
 } from "./contracts/subagent.ts";
 import {
-  BROWSING_MAIN_TOOL_IDS,
+  BROWSING_START_TOOL_ID,
   type BuiltinToolId,
   LOOM_COMMAND_TOOL_IDS,
   LOOM_RETRIEVAL_TOOL_IDS,
@@ -475,15 +475,14 @@ export interface RunCfHarnessCliDependencies
    * holds one (the agent runner's local lane, for a job that declared one).
    * The `browser` subagent profile reaches it when the run allows that
    * profile; the CLI itself has no flag that names a host. With
-   * {@link browsing}, the run's main agent manages its sessions instead.
+   * {@link browsing}, the job can start a child run to manage sessions.
    */
   browserHost?: HarnessBrowserHost;
 
   /**
-   * What the embedder knows about the person for the main agent's browsing:
-   * the run's consent, the person's DID, and where receipts go. It gives the
-   * run {@link browserHost}'s sessions, and a run given it without a host
-   * does not start.
+   * The person's DID, consent and receipt destination for browsing runs.
+   * The harness requires a {@link browserHost} with these inputs and checks
+   * consent before offering the job the tool to start a browsing run.
    */
   browsing?: MainBrowsingInputs;
 
@@ -1062,14 +1061,15 @@ export const parseCfHarnessCliToolId = (
 
 const parseBuiltinToolIds = (
   values: readonly string[],
-  besides: ReadonlySet<BuiltinToolId>,
+  browsing: MainBrowsingInputs | undefined,
 ): readonly BuiltinToolId[] | undefined => {
   if (values.length === 0) {
     return undefined;
   }
   const parsed = values.map((value) =>
-    parseCfHarnessCliToolId(value) ??
-      [...besides].find((toolId) => toolId === value)
+    browsing !== undefined && value === BROWSING_START_TOOL_ID
+      ? value
+      : parseCfHarnessCliToolId(value)
   );
   if (parsed.some((value) => value === undefined)) {
     throw new Error(
@@ -1810,12 +1810,7 @@ export const parseCfHarnessCliArgs = async (
       ? args["skill-script-execution-target"]
       : undefined,
   );
-  const allowedToolIds = parseBuiltinToolIds(
-    args["allow-tool"],
-    deps.browsing === undefined
-      ? new Set()
-      : new Set<BuiltinToolId>([...BROWSING_MAIN_TOOL_IDS, "start_browsing"]),
-  );
+  const allowedToolIds = parseBuiltinToolIds(args["allow-tool"], deps.browsing);
   const allowedSubagentProfiles = resolveAllowedSubagentProfiles(
     allowedToolIds,
     parseSubagentProfiles(args["allow-subagent-profile"]),
