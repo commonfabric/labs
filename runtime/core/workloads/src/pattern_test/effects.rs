@@ -6,7 +6,7 @@ use commonfabric_core_exec::{
     outbox::{
         DerivedRequests, Failure, OutboxCheck, OutboxResponse, PayerConfig, SinkSpec,
         derived::{Binding, Demand, DerivedFailure, Site},
-        native::{Request, Slot, input},
+        native::{self, Request, Slot, input},
     },
 };
 use commonfabric_core_kernel::{Atom, IntegrityAtom};
@@ -38,7 +38,7 @@ impl DerefMut for Writer {
 
 pub(super) struct Effects {
     installer: PrincipalId,
-    turns: Map<(usize, RuleId), (usize, u32)>,
+    turns: Map<(usize, RuleId), (usize, u32, String)>,
     dialogs: Map<(usize, RuleId), dialog::Dialog<'static>>,
     pub(super) sinks: Map<Id, SinkSpec>,
     replies: Map<Id, VecDeque<Result<String>>>,
@@ -256,11 +256,28 @@ impl Runner<'_> {
                 )?;
                 continue;
             }
+            if Request::idle(&payload) {
+                if let Some(requests) = self.effects.requests.get_mut(&(index, id)) {
+                    requests.release(Demand {
+                        consumer: Consumer::Subscription {
+                            session: actor as u64,
+                            id: view.0.into(),
+                        },
+                        row: instance.id,
+                    });
+                }
+                slot.idle(
+                    &mut snap.world,
+                    native::disclosure(&payload, &mut self.labels).ok_or("invalid idle label")?,
+                );
+                continue;
+            }
             let Some(request) = Request::encode(&payload, &mut self.labels) else {
                 slot.status(
                     &mut snap.world,
                     Some(Err("Destination".into())),
-                    payload.label,
+                    native::disclosure(&payload, &mut self.labels)
+                        .ok_or("invalid request label")?,
                 );
                 continue;
             };
@@ -537,12 +554,15 @@ impl Runner<'_> {
             let Value::Record(fields) = &*payload.value else {
                 return Err("missing dialog options".into());
             };
+            if !(0..=10).all(|i| fields.contains_key(&i)) {
+                return Err("incomplete dialog options".into());
+            }
             let int = |i| match *fields[&i].value {
                 Value::Int(n) => u32::try_from(n).map_err(debug),
                 _ => Err("invalid dialog budget".into()),
             };
-            let (add, stop) = (int(6)?, int(7)?);
-            if handler.0 != add && handler.0 != stop {
+            let (add, stop, clear) = (int(6)?, int(7)?, int(8)?);
+            if handler.0 != add && handler.0 != stop && handler.0 != clear {
                 continue;
             }
             let target = EventTarget {
@@ -633,9 +653,11 @@ impl Runner<'_> {
                 let Value::Text(s) = &*data[&0].value else {
                     return Err("invalid message".into());
                 };
-                dialog::Action::AddMessage(text(s), class(&message_label)?)
+                dialog::Command::Action(dialog::Action::AddMessage(text(s), class(&message_label)?))
+            } else if handler.0 == clear {
+                dialog::Command::Clear(clear)
             } else {
-                dialog::Action::Stop
+                dialog::Command::Action(dialog::Action::Stop)
             };
             let effect = &plan.effects[&EffectId(id.0)];
             let sink = content_hash(text(&effect.sink).as_bytes());
@@ -644,33 +666,55 @@ impl Runner<'_> {
             else {
                 return Err("missing turn rule".into());
             };
-            let Value::Text(description) = &*fields[&8].value else {
+            let Value::Text(description) = &*fields[&9].value else {
                 return Err("invalid tools".into());
             };
             let descriptions: Map<String, Json> =
                 serde_json::from_str(&text(description)).map_err(debug)?;
             let mut tools = Map::new();
             for (name, tool) in descriptions {
-                let handler =
-                    u32::try_from(tool["handler"].as_u64().ok_or("missing tool handler")?)
-                        .map_err(debug)?;
-                if !plan
-                    .interface
-                    .verbs
-                    .values()
-                    .any(|v| v.handler.0 == handler)
-                {
-                    return Err("unexported tool".into());
-                }
+                let number = |key: &str| {
+                    u32::try_from(tool[key].as_u64().ok_or("missing tool binding")?).map_err(debug)
+                };
+                let (handler, view) = match tool["kind"].as_str() {
+                    Some("verb") => {
+                        let handler = number("handler")?;
+                        if !plan
+                            .interface
+                            .verbs
+                            .values()
+                            .any(|v| v.handler.0 == handler)
+                        {
+                            return Err("unexported tool".into());
+                        }
+                        (handler, None)
+                    }
+                    Some("view") => {
+                        let view = number("view")?;
+                        if !plan.interface.outputs.contains_key(&ViewId(view)) {
+                            return Err("unexported view".into());
+                        }
+                        (rule.handler.0, Some(view))
+                    }
+                    _ => return Err("unknown tool".into()),
+                };
                 tools.insert(
                     name,
                     dialog::Tool {
                         handler,
                         confirmation: false,
-                        operation: dialog::Operation::Verb,
+                        operation: dialog::Operation::Export {
+                            view,
+                            input: tool["input"].clone(),
+                            result: tool["result"].clone(),
+                        },
                     },
                 );
             }
+            let Value::Text(model) = &*fields[&10].value else {
+                return Err("invalid model".into());
+            };
+            let model = text(model);
             let d = dialog::Dialog {
                 instance: instance.id,
                 plan: plan.hash().0,
@@ -713,7 +757,13 @@ impl Runner<'_> {
                 subject: did,
             };
             let Some(report) = d
-                .run(&mut self.store.0, &check, queued, action)
+                .run_compiled(
+                    &mut self.store.0,
+                    &check,
+                    queued,
+                    action,
+                    &mut |_, _, _, _, _| Ok(None),
+                )
                 .map_err(debug)?
                 .filter(|r| r.accepted == 1)
             else {
@@ -727,15 +777,18 @@ impl Runner<'_> {
                     d.plan,
                     target(d.rule),
                 )?;
-                d.run(
+                d.run_compiled(
                     &mut self.store.0,
                     &check,
                     queued,
-                    dialog::Action::Fire(vec![], prompt),
+                    dialog::Command::Generate(&model, prompt),
+                    &mut |_, _, _, _, _| Ok(None),
                 )
                 .map_err(debug)?;
             }
-            self.effects.turns.insert((index, id), (actor, prompt));
+            self.effects
+                .turns
+                .insert((index, id), (actor, prompt, model));
             self.effects.dialogs.insert((index, id), d);
             use commonfabric_core_store::schema::{
                 Value as Stored,
@@ -758,7 +811,7 @@ impl Runner<'_> {
     // Dispatch calls in response order. Each call and its result share the
     // verb's sequencer commit. Only a successful final result starts a step.
     fn advance_dialog(&mut self, key: (usize, RuleId)) -> Result<()> {
-        let (actor, prompt) = self.effects.turns[&key];
+        let (actor, prompt, model) = self.effects.turns[&key].clone();
         let d = self.effects.dialogs.remove(&key).ok_or("missing dialog")?;
         let mut follow = false;
         loop {
@@ -784,12 +837,12 @@ impl Runner<'_> {
                 subject: did,
             };
             let report = d
-                .run_with_verb(
+                .run_compiled(
                     &mut self.store.0,
                     &check,
                     queued,
-                    dialog::Action::Dispatch(m.id),
-                    &mut |store, event, handler, input, label| {
+                    dialog::Command::Action(dialog::Action::Dispatch(m.id)),
+                    &mut |store, event, tool, input, label| {
                         let bindings = Default::default();
                         let authority = Default::default();
                         let eval = Evaluator::new(
@@ -800,38 +853,118 @@ impl Runner<'_> {
                             &bindings,
                             &authority,
                         );
-                        let id = HandlerId(handler);
+                        let id = HandlerId(tool.handler);
                         let label = self
                             .labels
                             .intern(label.clone())
                             .map_err(|_| binding::Error::Format("invalid tool label"))?;
-                        let value = Datum::new(Value::Text(input.into()), label.clone());
-                        let mut args = vec![Datum::new(Value::Record([(0, value)].into()), label)];
+                        let dialog::Operation::Export {
+                            view,
+                            input: schema,
+                            result,
+                        } = &tool.operation
+                        else {
+                            return Ok(None);
+                        };
+                        let Some(value) = serde_json::from_str(input)
+                            .ok()
+                            .and_then(|data| native::decode(schema, &data, &label))
+                        else {
+                            return Ok(None);
+                        };
+                        let arg = Datum::new(value, label);
+                        if let Some(view) = view {
+                            let view = ViewId(*view);
+                            let query = &plan.queries[&plan.views[&view].query];
+                            let args = if query
+                                .parameters
+                                .iter()
+                                .any(|p| matches!(p.source, ParameterSource::Caller))
+                            {
+                                vec![arg]
+                            } else {
+                                vec![]
+                            };
+                            let Some((rows, label)) = native::read_tool(
+                                &eval,
+                                view,
+                                &args,
+                                &mut self.labels,
+                                &snap.display,
+                                FUEL,
+                            ) else {
+                                return Ok(None);
+                            };
+                            let data = if matches!(query.identity, ElementIdentity::Input { .. }) {
+                                Datum::new(Value::Array(rows), self.labels.public())
+                            } else if let [row] = rows.as_slice() {
+                                row.clone()
+                            } else {
+                                return Ok(None);
+                            };
+                            let Some(data) = native::encode_data(result, &data) else {
+                                return Ok(None);
+                            };
+                            return Ok(Some(dialog::ToolResult {
+                                writes: vec![],
+                                text: data.to_string(),
+                                label,
+                            }));
+                        }
+                        let mut args = vec![arg];
                         for &input in plan.handlers[&id].state.values() {
                             let Ok(arg) = eval.input(input, &mut self.labels) else {
                                 return Ok(None);
                             };
                             args.push(arg);
                         }
-                        let Ok((run, Disposition::Committed { .. })) = eval.invoke(
+                        let Ok((
+                            run,
+                            Disposition::Committed {
+                                result: commonfabric_core_store::schema::outcome::Shown::Value(_),
+                                ..
+                            },
+                        )) = eval.invoke(
                             id,
                             args,
                             event.ingress,
                             &mut self.labels,
                             FUEL,
                             &snap.display,
-                        ) else {
+                        )
+                        else {
                             return Ok(None);
                         };
-                        // A public test destination cannot receive the outcome of a
-                        // branch whose existence it is not cleared to observe.
-                        if !self
-                            .labels
-                            .resolve(&run.branch_label)
-                            .is_ok_and(|l| l.confidentiality().is_empty())
+                        let Ok(returned) = &run.result else {
+                            return Ok(None);
+                        };
+                        let Some(disclosure) = native::disclosure(returned, &mut self.labels)
+                        else {
+                            return Ok(None);
+                        };
+                        let Ok(observed) = self.labels.join_ids(&run.branch_label, &disclosure)
+                        else {
+                            return Ok(None);
+                        };
+                        let Ok(shape) = self.labels.resolve(&observed) else {
+                            return Ok(None);
+                        };
+                        if !shape.confidentiality().is_empty() || !shape.exchange_units().is_empty()
                         {
                             return Ok(None);
                         }
+                        let output = commonfabric_core_kernel::Label {
+                            integrity: shape.integrity().to_vec(),
+                            confidentiality: vec![],
+                        };
+                        let text = if result == "unit" {
+                            "Committed".into()
+                        } else {
+                            let Some(data) = native::encode_data(result, returned) else {
+                                return Ok(None);
+                            };
+                            data.to_string()
+                        };
                         let mut touched = std::collections::BTreeSet::new();
                         for change in &run.changes {
                             let Change::Set(k, field, _) = &change.change else {
@@ -906,7 +1039,11 @@ impl Runner<'_> {
                                 .collect();
                             writes.push((relation, row));
                         }
-                        Ok(Some(writes))
+                        Ok(Some(dialog::ToolResult {
+                            writes,
+                            text,
+                            label: output,
+                        }))
                     },
                 )
                 .map_err(debug)?;
@@ -922,14 +1059,15 @@ impl Runner<'_> {
                 owning_row: None,
             };
             let queued = event(&mut self.store, self.time, d.principal, d.plan, target)?;
-            d.run(
+            d.run_compiled(
                 &mut self.store.0,
                 &OutboxCheck {
                     sinks: &self.effects.sinks,
                     subject: did,
                 },
                 queued,
-                dialog::Action::Fire(vec![], prompt),
+                dialog::Command::Generate(&model, prompt),
+                &mut |_, _, _, _, _| Ok(None),
             )
             .map_err(debug)?;
         }

@@ -22,7 +22,7 @@ pub struct Request {
 enum Reply {
     Text,
     Object(Json),
-    Http,
+    Http(Option<Json>),
 }
 
 pub fn input(plan: &ExecutablePlan, id: RuleId) -> Option<InputId> {
@@ -61,17 +61,52 @@ pub fn input(plan: &ExecutablePlan, id: RuleId) -> Option<InputId> {
         })
 }
 
+/// Includes the presence of every optional and every nested author value.
+pub fn disclosure(data: &Datum, labels: &mut LabelDictionary) -> Option<TimedLabel> {
+    let mut label = data.label.clone();
+    for child in data.children() {
+        let nested = disclosure(child, labels)?;
+        label = labels.join_ids(&label, &nested).ok()?;
+    }
+    Some(label)
+}
+
+fn public_data(data: &Datum, labels: &LabelDictionary) -> bool {
+    data.label == labels.public() && data.children().all(|child| public_data(child, labels))
+}
+
+fn present(data: &Datum) -> &Value {
+    match &*data.value {
+        Value::Some(inner) => &inner.value,
+        other => other,
+    }
+}
+
 impl Request {
-    /// Only a public, flat connector payload may cross the viewer to
-    /// installer boundary. An HTTP demand must be a bodyless GET.
-    pub fn public(payload: &Datum, labels: &LabelDictionary, demand: bool) -> Option<Vec<u8>> {
-        let Value::Record(fields) = &*payload.value else {
-            return None;
+    /// An inactive arm and a missing or blank input have no request key.
+    pub fn idle(payload: &Datum) -> bool {
+        let Value::Record(fields) = present(payload) else {
+            return matches!(present(payload), Value::Undefined);
         };
-        if payload.label != labels.public() || fields.values().any(|d| d.label != labels.public()) {
+        fields.get(&0).is_some_and(|source| match present(source) {
+            Value::Undefined => true,
+            Value::Text(text) => text
+                .to_utf16()
+                .into_iter()
+                .all(|unit| char::from_u32(unit.into()).is_some_and(char::is_whitespace)),
+            _ => false,
+        })
+    }
+
+    /// Only public data may cross the viewer to installer boundary.
+    pub fn public(payload: &Datum, labels: &LabelDictionary, demand: bool) -> Option<Vec<u8>> {
+        if !public_data(payload, labels) || (demand && Self::idle(payload)) {
             return None;
         }
-        if fields.len() == 3 {
+        let Value::Record(fields) = present(payload) else {
+            return None;
+        };
+        if matches!(fields.len(), 3 | 4) {
             let Value::Text(method) = &*fields.get(&1)?.value else {
                 return None;
             };
@@ -81,7 +116,9 @@ impl Request {
                 {
                     return None;
                 }
-            } else if !matches!(method.index_key(), b"PUT" | b"PATCH" | b"POST" | b"DELETE") {
+            } else if fields.len() != 3
+                || !matches!(method.index_key(), b"PUT" | b"PATCH" | b"POST" | b"DELETE")
+            {
                 return None;
             }
         } else if !demand {
@@ -91,23 +128,22 @@ impl Request {
     }
 
     pub fn encode(payload: &Datum, labels: &mut LabelDictionary) -> Option<Self> {
-        let Value::Record(fields) = &*payload.value else {
+        let Value::Record(fields) = present(payload) else {
             return None;
         };
-        let mut label = payload.label.clone();
-        for field in fields.values() {
-            label = labels.join_ids(&label, &field.label).ok()?;
+        if Self::idle(payload) {
+            return None;
         }
-        Self::encode_fields(fields, label)
+        Self::encode_fields(fields, disclosure(payload, labels)?)
     }
 
     fn encode_fields(fields: &PlanTable<u32, Datum>, label: TimedLabel) -> Option<Self> {
-        let text = |i| match &*fields.get(&i)?.value {
+        let text = |i| match present(fields.get(&i)?) {
             Value::Text(s) => String::from_utf16(&s.to_utf16()).ok(),
             _ => None,
         };
         let (bytes, reply) = match fields.len() {
-            3 => {
+            3 | 4 => {
                 let path = text(0)?;
                 if !path.starts_with('/') || path.starts_with("//") || path.contains(['\r', '\n']) {
                     return None;
@@ -117,10 +153,23 @@ impl Request {
                     .into_bytes();
                 bytes.push(b'\n');
                 bytes.extend(text(2)?.as_bytes());
-                (bytes, Reply::Http)
+                let schema = if fields.len() == 4 {
+                    Some(serde_json::from_str(&text(3)?).ok()?)
+                } else {
+                    None
+                };
+                (bytes, Reply::Http(schema))
             }
-            5 => {
-                let mut obj = json!({"prompt":text(0)?});
+            5 | 7 => {
+                let mut obj = if fields.len() == 7 {
+                    // Keep author data in the user prompt. Canonical JSON
+                    // separates it from instructions and preserves structure.
+                    let context =
+                        encode_data(&serde_json::from_str(&text(6)?).ok()?, fields.get(&5)?)?;
+                    json!({"prompt":json!({"context":context,"prompt":text(0)?}).to_string()})
+                } else {
+                    json!({"prompt":text(0)?})
+                };
                 for (idx, k) in [(1, "system"), (2, "model")] {
                     let s = text(idx)?;
                     if !s.is_empty() {
@@ -164,13 +213,16 @@ impl Request {
 
     fn decode(&self, bytes: &[u8], label: &TimedLabel) -> Option<Value> {
         Some(match &self.reply {
-            Reply::Http => {
+            Reply::Http(schema) => {
                 let (head, body) = std::str::from_utf8(bytes).ok()?.split_once('\n')?;
                 let status = serde_json::from_str::<Json>(head).ok()?["status"].as_u64()?;
                 if !(200..300).contains(&status) {
                     return None;
                 }
-                Value::Text(body.into())
+                match schema {
+                    Some(schema) => decode(schema, &serde_json::from_str(body).ok()?, label)?,
+                    None => Value::Text(body.into()),
+                }
             }
             Reply::Text => Value::Text(
                 serde_json::from_slice::<Json>(bytes).ok()?["text"]
@@ -234,6 +286,15 @@ pub struct Slot<'a> {
 }
 
 impl Slot<'_> {
+    pub fn idle(self, world: &mut World, label: TimedLabel) {
+        let pending = Datum::new(Value::Bool(false), label.clone());
+        self.bind(
+            world,
+            FieldId(11),
+            Datum::new(Value::Record([(1, pending)].into()), label),
+        );
+    }
+
     pub fn status(
         self,
         world: &mut World,
@@ -279,12 +340,35 @@ impl Slot<'_> {
 
 // Follow schema order even when optional members are absent. No reference,
 // event binding, null, or other capability can be made by a response.
-fn decode(schema: &Json, v: &Json, label: &TimedLabel) -> Option<Value> {
+pub fn decode(schema: &Json, v: &Json, label: &TimedLabel) -> Option<Value> {
+    if let Some(cases) = schema.get("anyOf") {
+        let cases = cases.as_array()?;
+        for (tag, case) in cases.iter().enumerate() {
+            if let Some(data) = primitive(case, v) {
+                return Some(if cases.len() == 1 {
+                    data
+                } else {
+                    Value::Union {
+                        tag: tag as u32,
+                        payload: Datum::new(data, label.clone()),
+                    }
+                });
+            }
+        }
+        return None;
+    }
     let child = |schema, v| decode(schema, v, label).map(|v| Datum::new(v, label.clone()));
     Some(match schema["type"].as_str()? {
-        "number" => Value::Number(Number::new(v.as_f64()?)),
-        "string" => Value::Text(v.as_str()?.into()),
-        "boolean" => Value::Bool(v.as_bool()?),
+        "string" if schema.get("enum").is_some() => {
+            v.as_str()?;
+            Value::Enum(
+                schema["enum"]
+                    .as_array()?
+                    .iter()
+                    .position(|item| item == v)? as u32,
+            )
+        }
+        "number" | "string" | "boolean" => primitive(schema, v)?,
         "array" => Value::Array(
             v.as_array()?
                 .iter()
@@ -310,4 +394,89 @@ fn decode(schema: &Json, v: &Json, label: &TimedLabel) -> Option<Value> {
         }
         _ => return None,
     })
+}
+
+fn primitive(schema: &Json, v: &Json) -> Option<Value> {
+    let same =
+        |allowed: &Json| allowed == v || (allowed.is_number() && allowed.as_f64() == v.as_f64());
+    if schema.get("const").is_some_and(|c| !same(c))
+        || schema
+            .get("enum")
+            .is_some_and(|values| !values.as_array().is_some_and(|a| a.iter().any(same)))
+    {
+        return None;
+    }
+    Some(match schema["type"].as_str()? {
+        "number" => Value::Number(Number::new(v.as_f64()?)),
+        "string" => Value::Text(v.as_str()?.into()),
+        "boolean" => Value::Bool(v.as_bool()?),
+        _ => return None,
+    })
+}
+
+/// Uses the declared names for numbered record fields. Missing members stay absent.
+pub fn encode_data(schema: &Json, data: &Datum) -> Option<Json> {
+    Some(match present(data) {
+        Value::Number(n) => Json::Number(serde_json::Number::from_f64(f64::from_bits(n.bits()))?),
+        Value::Text(s) => json!(String::from_utf16(&s.to_utf16()).ok()?),
+        Value::Bool(b) => json!(b),
+        Value::Enum(n) => schema.get("enum")?.get(*n as usize)?.clone(),
+        Value::Union { tag, payload } => {
+            encode_data(schema.get("anyOf")?.get(*tag as usize)?, payload)?
+        }
+        Value::Array(items) => Json::Array(
+            items
+                .iter()
+                .map(|item| encode_data(&schema["items"], item))
+                .collect::<Option<_>>()?,
+        ),
+        Value::Record(fields) => {
+            let mut out = serde_json::Map::new();
+            let names = schema["properties"].as_object()?;
+            for (i, (name, shape)) in names.iter().enumerate() {
+                if let Some(v) = fields.get(&(i as u32))
+                    && !matches!(present(v), Value::Undefined)
+                {
+                    out.insert(name.clone(), encode_data(shape, v)?);
+                }
+            }
+            Json::Object(out)
+        }
+        _ => return None,
+    })
+}
+
+/// Evaluates an exported view with the same clearance checks as a subscription.
+/// Its declared floor, existence and nested field labels all reach the dialog.
+pub fn read_tool(
+    eval: &crate::eval::Evaluator<'_>,
+    view: ViewId,
+    args: &[Datum],
+    labels: &mut LabelDictionary,
+    display: &commonfabric_core_kernel::Clearance,
+    fuel: u64,
+) -> Option<(Vec<Datum>, commonfabric_core_kernel::Label)> {
+    let plan = eval.plan();
+    let export = plan.interface.outputs.get(&view)?;
+    let field = export.fields.values().next()?.field;
+    let def = plan.views.get(&view)?;
+    let floor = eval.view_label(&def.label, def.query, args, labels).ok()?;
+    let mut output = eval
+        .query(def.query, args, labels, fuel, &mut Default::default())
+        .ok()?;
+    output.existence = labels.join_ids(&output.existence, &floor).ok()?;
+    let packed = client::views::pack(eval, display, view, &output, labels).ok()?;
+    let mut label = packed.existence;
+    for row in packed.rows {
+        label = commonfabric_core_kernel::join_labels(&label, &row.label);
+        for item in row.fields.values().flat_map(|f| &f.labels) {
+            label = commonfabric_core_kernel::join_labels(&label, item);
+        }
+    }
+    let rows = output
+        .rows
+        .iter()
+        .map(|r| r.field(field).ok().cloned())
+        .collect::<Option<_>>()?;
+    Some((rows, label))
 }

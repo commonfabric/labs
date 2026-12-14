@@ -1,6 +1,7 @@
 //! Handler helpers for a messages relation. The binding holds plan and policy
 //! inputs only. Pending requests, calls and proposals survive in the space.
 
+use serde_json::Value as Json;
 use std::collections::BTreeMap;
 
 use commonfabric_core_ir::{bundle::content_hash, identity::SiteId};
@@ -247,9 +248,12 @@ pub type View = fn(ReadContext<'_>, Option<Id>, &str) -> Result<(String, LabelCl
 /// A field verb stores the exact byte string supplied as its argument.
 pub enum Operation<'a> {
     View(View),
-    /// A declared, unit-returning verb with one string input. Its host must
-    /// stage the evaluated writes in this same dialog commit.
-    Verb,
+    /// The host stages a verified export under the dialog principal.
+    Export {
+        view: Option<u32>,
+        input: Json,
+        result: Json,
+    },
     Write {
         relation: RelationKey,
         field: u32,
@@ -349,10 +353,25 @@ pub fn prompt(
             .map(|i| Data::text(&handle(&request, i)))
             .collect(),
     );
+    let argument = if tools
+        .values()
+        .any(|t| matches!(t.operation, Operation::Export { .. }))
+    {
+        "object matching the declared input schema"
+    } else {
+        "string"
+    };
     let tools = Data::Array(
         tools
             .iter()
             .map(|(name, tool)| {
+                if let Operation::Export { input, result, .. } = &tool.operation {
+                    return record([
+                        ("name", Data::text(name)),
+                        ("input", Data::text(&input.to_string())),
+                        ("result", Data::text(&result.to_string())),
+                    ]);
+                }
                 record([
                     ("name", Data::text(name)),
                     (
@@ -363,14 +382,7 @@ pub fn prompt(
                             "string"
                         }),
                     ),
-                    (
-                        "result",
-                        Data::text(if matches!(tool.operation, Operation::Verb) {
-                            "unit"
-                        } else {
-                            "string"
-                        }),
-                    ),
+                    ("result", Data::text("string")),
                 ])
             })
             .collect(),
@@ -399,7 +411,7 @@ pub fn prompt(
         })
         .collect::<Result<_>>()?;
     let system = format!(
-        "{system}\n{context}\nReturn JSON {{text:string,calls?:{{name:string,input:string,handle?:string}}[]}}"
+        "{system}\n{context}\nReturn JSON {{text:string,calls?:{{name:string,input:{argument},handle?:string}}[]}}"
     );
     Ok(json(record([
         ("system", Data::text(&system)),
@@ -455,7 +467,21 @@ fn decode(
                     };
                     let name = string(field(args, "name")?)?;
                     let tool = tools.get(&name)?;
-                    let input = string(field(args, "input")?)?;
+                    let data = field(args, "input")?;
+                    let input = if let Operation::Export { input, .. } = &tool.operation {
+                        // A single string input also has a compact wire form.
+                        match data {
+                            Data::Record(_) => json(data.clone()).ok()?,
+                            _ if input["properties"].as_object()?.len() == 1
+                                && input["properties"]["input"]["type"] == "string" =>
+                            {
+                                serde_json::json!({"input":string(data)?}).to_string()
+                            }
+                            _ => return None,
+                        }
+                    } else {
+                        string(data)?
+                    };
                     let target = match field(args, "handle") {
                         Some(h) if args.len() == 3 => Some(*handles.get(&string(h)?)?),
                         None if args.len() == 2
@@ -504,10 +530,23 @@ struct Turn<'a, 'b> {
     next_position: i64,
 }
 
-/// Stages an exported verb under the checked model argument and its branch
-/// label. Refusal returns no writes. The caller cannot commit a partial turn.
-pub type StageVerb<'a> = dyn FnMut(&mut Store, &QueuedEvent, u32, &str, &Label) -> Result<Option<Vec<(RelationKey, Row)>>>
-    + 'a;
+/// A successful export and its writes are committed with the tool result.
+pub struct ToolResult {
+    pub writes: Vec<(RelationKey, Row)>,
+    pub text: String,
+    pub label: Label,
+}
+
+pub type StageTool<'a> =
+    dyn FnMut(&mut Store, &QueuedEvent, &Tool<'_>, &str, &Label) -> Result<Option<ToolResult>> + 'a;
+
+/// A compiled binding supplies the model selection and clear verb separately
+/// from the standard dialog actions.
+pub enum Command<'a> {
+    Action(Action),
+    Generate(&'a str, LabelClassId),
+    Clear(u32),
+}
 
 impl Dialog<'_> {
     /// Reads trusted relation state for the rule, including pending work.
@@ -532,16 +571,22 @@ impl Dialog<'_> {
         event: QueuedEvent,
         action: Action,
     ) -> Result<Option<BatchReport>> {
-        self.run_with_verb(outbox, check, event, action, &mut |_, _, _, _, _| Ok(None))
+        self.run_compiled(
+            outbox,
+            check,
+            event,
+            Command::Action(action),
+            &mut |_, _, _, _, _| Ok(None),
+        )
     }
 
-    pub fn run_with_verb(
+    pub fn run_compiled(
         &self,
         outbox: &mut Outbox,
         check: &OutboxCheck<'_>,
         event: QueuedEvent,
-        action: Action,
-        stage: &mut StageVerb<'_>,
+        command: Command<'_>,
+        stage: &mut StageTool<'_>,
     ) -> Result<Option<BatchReport>> {
         let store = outbox.store();
         if self.plan != event.plan_hash
@@ -569,6 +614,23 @@ impl Dialog<'_> {
             requests: vec![],
             cancel: None,
         };
+        let action = match command {
+            Command::Clear(handler) => {
+                turn.target(handler, None)?;
+                for row in &turn.rows {
+                    if row.role == RoleKind::Model && row.status == Status::Pending {
+                        turn.cancel = row.request;
+                    }
+                    turn.overlay.deletes.push((self.relation, row.id));
+                }
+                return turn.commit();
+            }
+            Command::Generate(model, class) => {
+                turn.fire(vec![], class, model)?;
+                return turn.commit_if_changed();
+            }
+            Command::Action(action) => action,
+        };
         match action {
             Action::AddMessage(text, class) => {
                 turn.target(self.add, None)?;
@@ -582,7 +644,7 @@ impl Dialog<'_> {
                 }];
                 turn.append(RoleKind::Person, Status::Settled, text, class)?;
             }
-            Action::Fire(handles, class) => turn.fire(handles, class)?,
+            Action::Fire(handles, class) => turn.fire(handles, class, "")?,
             Action::Receive => turn.receive()?,
             Action::Dispatch(id) => turn.dispatch(id, false, stage)?,
             Action::ApproveProposal(id) => turn.dispatch(id, true, stage)?,
@@ -609,7 +671,7 @@ impl Dialog<'_> {
                 }
             }
         }
-        turn.commit()
+        turn.commit_if_changed()
     }
 }
 
@@ -743,7 +805,7 @@ impl Turn<'_, '_> {
             .count()
     }
 
-    fn fire(&mut self, handles: Vec<Id>, class: LabelClassId) -> Result<()> {
+    fn fire(&mut self, handles: Vec<Id>, class: LabelClassId, model: &str) -> Result<()> {
         let d = self.dialog;
         self.target(d.rule, None)?;
         if !self.triggered() {
@@ -810,6 +872,13 @@ impl Turn<'_, '_> {
                     class,
                 )?;
                 return Ok(());
+            };
+            let payload = if model.is_empty() {
+                payload
+            } else {
+                let mut request: Json = serde_json::from_slice(&payload).map_err(|_| invalid())?;
+                request["model"] = Json::String(model.to_owned());
+                request.to_string().into_bytes()
             };
             let pending = self.append(RoleKind::Model, Status::Pending, String::new(), class)?;
             pending.request = Some(request);
@@ -895,7 +964,7 @@ impl Turn<'_, '_> {
         Ok(())
     }
 
-    fn dispatch(&mut self, id: Id, approve: bool, stage: &mut StageVerb<'_>) -> Result<()> {
+    fn dispatch(&mut self, id: Id, approve: bool, stage: &mut StageTool<'_>) -> Result<()> {
         let Some(mut row) = self
             .rows
             .iter()
@@ -953,17 +1022,34 @@ impl Turn<'_, '_> {
         }];
         let viewer = make_principal(self.event.admitted_at_ms as u64, d.facts);
         let result = match &tool.operation {
-            Operation::Verb => {
+            Operation::Export { view, .. } => {
+                let ceiling = Label {
+                    confidentiality: d.ceiling.clone(),
+                    ..Default::default()
+                };
                 match stage(
                     self.outbox.store_mut(),
                     &self.event,
-                    tool.handler,
+                    tool,
                     &row.text,
                     &value,
                 )? {
-                    Some(writes) if writes.iter().all(|(relation, _)| *relation != d.relation) => {
-                        self.overlay.upserts.extend(writes);
-                        Some(("Committed".into(), class))
+                    Some(output)
+                        if (view.is_none() || output.writes.is_empty())
+                            && output
+                                .writes
+                                .iter()
+                                .all(|(relation, _)| *relation != d.relation)
+                            && can_access(&viewer, &output.label)
+                            && can_write(&output.label, &ceiling) =>
+                    {
+                        self.overlay.upserts.extend(output.writes);
+                        // The host may have interned labels for staged fields.
+                        self.labels = current_labels(self.outbox.store())?;
+                        Some((
+                            output.text,
+                            self.intern(join_labels(&value, &output.label))?,
+                        ))
                     }
                     _ => None,
                 }
@@ -1081,10 +1167,14 @@ impl Turn<'_, '_> {
         Ok(())
     }
 
-    fn commit(mut self) -> Result<Option<BatchReport>> {
+    fn commit_if_changed(self) -> Result<Option<BatchReport>> {
         if self.changes.is_empty() && !self.consume_response {
             return Ok(None);
         }
+        self.commit()
+    }
+
+    fn commit(mut self) -> Result<Option<BatchReport>> {
         let relation = self.dialog.relation;
         let indexes = self.outbox.store().indexes(relation)?;
         for m in self.changes {

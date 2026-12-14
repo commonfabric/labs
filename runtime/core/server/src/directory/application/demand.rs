@@ -436,12 +436,6 @@ impl Execution<'_> {
                 input,
                 relation: RelationId(id.0),
             };
-            let Some((site, installer, binding)) =
-                resolve(installed, instance, id, &self.application.effects, time)
-            else {
-                slot.status(world, Some(Err("MissingPayer".into())), labels.public());
-                continue;
-            };
             let verified = commonfabric_core_verify::verify_plan(plan).ok()?;
             let result = Evaluator::new(
                 &verified,
@@ -464,12 +458,18 @@ impl Execution<'_> {
             };
             let payload = row.field(FieldId(0)).ok()?;
             let mut label = labels.join_ids(&result.existence, &row.record.label).ok()?;
-            label = labels.join_ids(&label, &payload.label).ok()?;
-            if let Value::Record(fields) = &*payload.value {
-                for v in fields.values() {
-                    label = labels.join_ids(&label, &v.label).ok()?;
-                }
+            let disclosure = native::disclosure(payload, labels)?;
+            label = labels.join_ids(&label, &disclosure).ok()?;
+            if native::Request::idle(payload) {
+                slot.idle(world, label);
+                continue;
             }
+            let Some((site, installer, binding)) =
+                resolve(installed, instance, id, &self.application.effects, time)
+            else {
+                slot.status(world, Some(Err("MissingPayer".into())), label);
+                continue;
+            };
             if label != labels.public()
                 || !self.core?.role(installer).is_some_and(|r| r.can_write())
             {

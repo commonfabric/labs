@@ -358,7 +358,10 @@ impl<'a> Checker<'a, '_> {
                 self.stored(event, s, "event")?;
                 let context = self.named(Origin::Author("HandlerContext".into()), &[], s)?;
                 let fields = self.state(state, s)?;
-                self.callback(cb, &[event.clone(), fields, context], Some(T::Void))?;
+                let (result, _) = self.callback(cb, &[event.clone(), fields, context], None)?;
+                if !matches!(result, T::Void | T::Undefined) && !decodable(&result) {
+                    return Err(self.error(s, "handler results must be plain data"));
+                }
                 T::Handler(
                     event.clone().into(),
                     T::Record(
@@ -434,7 +437,7 @@ impl<'a> Checker<'a, '_> {
                 let reason = self.member(obj, "reason", s)?;
                 self.reason(&reason, s)?
             }
-            ("generateObject", [_], [x])
+            ("generateObject" | "fetchJson", [_], [x])
             | ("generateText" | "fetchText" | "fetch" | "llmDialog", [], [x]) => {
                 let Expression::ObjectExpression(options) = x.get_inner_expression() else {
                     return Err(self.error(s, "expected a literal request"));
@@ -477,6 +480,7 @@ impl<'a> Checker<'a, '_> {
                             T::Verb(T::record([("text", T::String)]).into()),
                         ),
                         ("stop", T::Verb(T::record([]).into())),
+                        ("clear", T::Verb(T::record([]).into())),
                     ]));
                 }
                 let key = if n.starts_with("fetch") {
@@ -484,7 +488,18 @@ impl<'a> Checker<'a, '_> {
                 } else {
                     "prompt"
                 };
-                self.require(&request, &T::record([(key, T::String)]), s)?;
+                let source = self.member(request.clone(), key, s)?;
+                let wanted = if method == "GET" {
+                    T::String.optional()
+                } else {
+                    T::String
+                };
+                self.require(&source, &wanted, s)?;
+                if let Some(context) = request.fields().and_then(|fields| fields.get("context"))
+                    && !decodable(&context.ty)
+                {
+                    return Err(self.error(s, "context requires plain JSON data"));
+                }
                 if method != "GET" {
                     if !matches!(method, "POST" | "PUT" | "DELETE" | "PATCH") {
                         return Err(self.non_repeatable(s));
@@ -497,8 +512,9 @@ impl<'a> Checker<'a, '_> {
                 }
                 let data = ts.first().cloned().unwrap_or(T::String);
                 self.stored(&data, s, "model response")?;
-                if n == "generateObject"
-                    && (!matches!(data, T::Record(_) | T::Row(..)) || !decodable(&data))
+                if (n == "generateObject" && !matches!(data, T::Record(_) | T::Row(..)))
+                    || !decodable(&data)
+                    || matches!(data, T::Optional(_))
                 {
                     return Err(
                         self.error(s, "EFFECT-41 requires plain JSON data without references")
@@ -1028,7 +1044,8 @@ impl<'a> Checker<'a, '_> {
 
 fn decodable(t: &Ty) -> bool {
     match t {
-        T::Bool | T::Number | T::String => true,
+        T::Bool | T::Number | T::String | T::Literal(_) | T::Numeric(_) | T::Boolean(_) => true,
+        T::Union(items) => t.printable() && items.iter().all(decodable),
         T::Record(fields) | T::Row(_, fields) => fields
             .values()
             .all(|f| f.attributes.is_empty() && decodable(&f.ty)),

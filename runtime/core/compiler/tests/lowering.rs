@@ -3269,3 +3269,66 @@ export default pattern((s:PatternState<{{path:string}}>)=>{{const r={expression}
         );
     }
 }
+
+#[test]
+fn copy_profile_and_cell_bindings_verify() {
+    let source = r#"import {pattern,handler,type PatternState,type InstanceRef,UI} from "@commonfabric/pattern-language";
+interface Piece { name:string }
+interface State {piece:InstanceRef<Piece>;name:string}
+const notify=handler<{},State>((_,s)=>{});
+export default pattern((s:PatternState<State>)=>({[UI]:<div>
+<cf-copy-button text={s.name} size="icon" variant="outline" disabled={false} feedbackDuration={500} iconOnly oncf-copy-success={notify(s)} oncf-copy-error={notify(s)}/>
+<cf-profile-badge $profile={s.piece} size="md" variant="chip" noNavigate fallbackName={s.name}/>
+<cf-profile-badge profile={s.piece}/>
+<cf-cell-link $cell={s.piece} label={s.name} link="/name" spaceName="home" static/>
+</div>}));"#;
+    use commonfabric_core_ir::plan::{TemplateNode, Text};
+    let (_, mut plan) = accepted(&request(source));
+    let template = plan.templates.values_mut().next().unwrap();
+    let TemplateNode::Element { children, .. } = &mut template.root else {
+        panic!()
+    };
+    let mut badges = 0;
+    for child in children {
+        if let TemplateNode::Component {
+            component,
+            properties,
+            ..
+        } = child
+            && component == &Text::from("cf-profile-badge")
+        {
+            assert!(properties.contains_key(&Text::from("profile")));
+            *component = Text::from("cf-cell-link");
+            badges += 1;
+        }
+    }
+    assert_eq!(badges, 2);
+    assert!(verify_plan(&plan).is_err());
+    refused(
+        &request(&source.replace("text={s.name}", "text={42}")),
+        "Type error",
+    );
+}
+
+#[test]
+fn connector_replies_reject_references_and_null() {
+    for call in [
+        "fetchJson<Data>({url:s.path})",
+        "generateObject<Data>({prompt:s.path})",
+    ] {
+        for ty in ["InstanceRef<{name:string}>", "string|null"] {
+            let source = format!(
+                r#"import {{pattern,fetchJson,generateObject,type InstanceRef,type PatternState}} from "@commonfabric/pattern-language";
+            type Data={{item:{ty}}};
+            export default pattern((s:PatternState<{{path:string}}>)=>{{
+                const request={call};
+                return {{result:request.result}};
+            }});"#
+            );
+            assert!(matches!(
+                parity(&request(&source)),
+                CompileResponse::Rejected(_)
+            ));
+        }
+    }
+}

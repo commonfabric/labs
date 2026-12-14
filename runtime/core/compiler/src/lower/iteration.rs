@@ -592,9 +592,9 @@ impl<'a> Lower<'a, '_> {
         if let Ty::Author(n) = &target {
             if matches!(
                 n.as_str(),
-                "fetch" | "fetchText" | "generateText" | "generateObject"
+                "fetch" | "fetchText" | "fetchJson" | "generateText" | "generateObject"
             ) {
-                return self.request_value(f, c, n);
+                return self.request_value(f, c, n, None);
             }
             return self.search(f, c, &args, n);
         }

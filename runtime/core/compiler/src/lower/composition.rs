@@ -366,6 +366,7 @@ pub(super) fn declarations<'a>(
                         | "generateText"
                         | "generateObject"
                         | "fetchText"
+                        | "fetchJson"
                         | "fetch"
                         | "llmDialog"
                 )
@@ -386,6 +387,8 @@ pub(super) fn declarations<'a>(
                         format!("{path}/stop"),
                         format!("{path}/append"),
                         format!("{path}/cancel"),
+                        format!("{path}/clear"),
+                        format!("{path}/reset"),
                     ]);
                 }
                 sites.insert((module.clone(), *start), path);

@@ -1162,7 +1162,12 @@ fn attribute_sink(tag: &Text, name: &Text, sink: &SinkClass, native: bool) -> bo
     }
     if let SinkClass::ComponentProperty { property } = sink {
         if !safe_property(property) {
-            return false;
+            // The badge receives a profile binding. HTML's profile URL and
+            // every other property sink keep their usual destination checks.
+            return !native
+                && tag.index_key() == b"cf-profile-badge"
+                && name == property
+                && name.index_key() == b"profile";
         }
         if native {
             // These are the native control properties admitted by the row renderer.

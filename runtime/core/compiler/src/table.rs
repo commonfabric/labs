@@ -186,6 +186,7 @@ pub fn language() -> Table {
         ("generateText", "function", &[0][..]),
         ("generateObject", "function", &[1][..]),
         ("fetchText", "function", &[0][..]),
+        ("fetchJson", "function", &[1][..]),
         ("fetch", "function", &[0, 0][..]),
         ("llmDialog", "function", &[0][..]),
         ("embed", "function", &[1][..]),
@@ -684,10 +685,45 @@ pub fn language() -> Table {
             "cf-profile-badge",
             "CFProfileBadge",
             vec![
+                ("$profile", "?CellLike<any>"),
                 ("profile", "?CellLike<any>"),
-                ("size", "?string"),
-                ("fallbackName", "?string"),
+                (
+                    "size",
+                    r#"?"xs" | "sm" | "md" | "lg" | "xl" | CellLike<string>"#,
+                ),
+                (
+                    "variant",
+                    r#"?"full" | "chip" | "circle" | "hero" | CellLike<string>"#,
+                ),
+                ("fallbackName", "?string | CellLike<string>"),
+                ("noNavigate", "?boolean"),
                 ("showName", "?boolean"),
+            ],
+        ),
+        (
+            "cf-copy-button",
+            "CFCopyButton",
+            vec![
+                ("text", "string | Record<string, string>"),
+                (
+                    "variant",
+                    r#"?| "primary" | "secondary" | "destructive" | "outline" | "ghost" | "link" | "pill""#,
+                ),
+                (
+                    "size",
+                    r#"?| "xs" | "s" | "m" | "l" | "xl" | "icon" | "default" | "sm" | "md" | "lg""#,
+                ),
+                ("disabled", "?boolean"),
+                ("feedbackDuration", "?number"),
+                ("iconOnly", "?boolean"),
+                (
+                    "oncf-copy-success",
+                    "?EventHandler<{ text: string; length: number }>",
+                ),
+                (
+                    "oncf-copy-error",
+                    "?EventHandler<{ error: Error; text: string }>",
+                ),
             ],
         ),
         (

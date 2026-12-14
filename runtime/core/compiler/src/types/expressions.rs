@@ -299,12 +299,6 @@ impl<'a> Checker<'a, '_> {
                 return Err(self.bad(x.span, "private field"));
             }
         };
-        if optional && matches!(ty, T::Optional(_)) {
-            return Err(self.error(
-                m.span(),
-                "narrow the lookup before reading an optional field",
-            ));
-        }
         Ok(if optional { ty.optional() } else { ty })
     }
     // Only a let owned by the enclosing function can be accumulated
@@ -603,6 +597,15 @@ impl<'a> Checker<'a, '_> {
                     Some(t) => t,
                     None => c.expr(&x.consequent, Some(&b))?,
                 };
+                // Preserve optional members when the other arm supplies
+                // only the required fields of a wider record.
+                if let (T::Record(left), T::Record(right)) = (&a, &b)
+                    && left.len() > right.len()
+                    && c.assignable(&b, &a)?
+                    && c.assignable(&a, &b)?
+                {
+                    return Ok(a);
+                }
                 c.join(a, b, s)?
             }
             AssignmentExpression(a) => {

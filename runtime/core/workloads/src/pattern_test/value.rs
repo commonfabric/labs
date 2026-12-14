@@ -234,6 +234,17 @@ pub(super) fn project(plan: &ExecutablePlan, ty: TypeId, v: &Datum, shape: &Shap
             };
             json!(text(cases.get(tag).ok_or("unknown enum case")?))
         }
+        Value::Union { tag, payload } if matches!(shape, Shape::Union(_)) => {
+            let TypeDef::Union { cases } = def else {
+                return Err("expected a union export".into());
+            };
+            project(
+                plan,
+                *cases.get(tag).ok_or("unknown union case")?,
+                payload,
+                shape,
+            )?
+        }
         Value::Bool(b) => json!(b),
         Value::Number(n) => json!(f64::from_bits(n.bits())),
         Value::Int(n) => json!(n),
@@ -367,6 +378,13 @@ pub(super) fn normalize_fields(
         }
         (TypeDef::Optional { value }, Value::Some(inner)) => {
             normalize_fields(plan, *value, inner, labels)?
+        }
+        // Reading a present sparse member produces the bare payload.
+        // A standalone optional export has an explicit presence wrapper.
+        (TypeDef::Optional { value }, v) if !matches!(v, Value::Undefined) => {
+            let mut inner = Datum::new(std::mem::replace(v, Value::Undefined), datum.label.clone());
+            normalize_fields(plan, *value, &mut inner, labels)?;
+            *v = Value::Some(inner);
         }
         (TypeDef::Array { element }, Value::Array(items)) => {
             for item in items {

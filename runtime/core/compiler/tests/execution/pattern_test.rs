@@ -626,3 +626,256 @@ export const check=test("budget",t=>{
     );
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
+
+#[test]
+fn native_idle_demand_keeps_the_first_reply() {
+    for source in [
+        "generateText({prompt:s.question})",
+        "generateText({prompt:s.active ? s.question : undefined})",
+        "fetchText({url:s.active ? s.question : undefined})",
+        "fetchJson<{value:string}>({url:s.active ? s.question : undefined})",
+        "generateObject<{value:string}>({prompt:s.active ? s.question : undefined})",
+    ] {
+        let (response, answer) = if source.contains('<') {
+            (r#"'{"value":"first"}'"#, r#"{value:"first"}"#)
+        } else {
+            (r#""first""#, r#""first""#)
+        };
+        let sink = if source.starts_with("fetch") {
+            "http"
+        } else {
+            "model"
+        };
+        let report=run(
+            &r#"import {pattern,handler,generateText,fetchText,fetchJson,generateObject,type PatternState} from "@commonfabric/pattern-language";
+            type S={question:string;active:boolean};
+            const ask=handler<{text:string},S>((e,s)=>{s.question=e.text;s.active=true;});
+            export default pattern((s:PatternState<S>)=>{
+              const r=REQUEST;
+              return {pending:r.pending,answer:r.result,error:r.error,ask:ask(s)};
+            });"#.replace("REQUEST",source),
+            &r#"import {test,mock,wait} from "@commonfabric/pattern-language/test";
+            import P from "./main.tsx";
+            export const idle=test("idle",t=>{
+                const a=t.owner("ada");
+                const p=P({question:"",active:false});
+                return [mock("SINK",{ok:RESPONSE}),a.sees(p.pending,false),a.sees(p.answer,undefined),a.sees(p.error,undefined),wait(1),
+                  a.sends(p.ask,{text:"  "}),a.sees(p.pending,false),wait(1),
+                  a.sends(p.ask,{text:"/ask"}),a.sees(p.pending,true),wait(1),a.sees(p.answer,ANSWER),
+                  a.sends(p.ask,{text:""}),a.sees(p.pending,false),a.sees(p.answer,undefined)];
+            });"#.replace("SINK",sink).replace("RESPONSE",response).replace("ANSWER",answer),42,None);
+        assert_eq!(report.kind, ResultKind::Passed, "{source} {report}");
+    }
+}
+
+#[test]
+fn native_guarded_demand() {
+    for (fallback, answer) in [("undefined", "r?.result"), ("{pending:false}", "r.result")] {
+        let report=run(
+        &r#"import {pattern,handler,generateText,type PatternState} from "@commonfabric/pattern-language";
+        type S={prompt:string};
+        const start=handler<{},S>((_,s)=>{s.prompt="run";});
+        export default pattern((s:PatternState<S>)=>{
+            const r=s.prompt ? generateText({prompt:s.prompt}) : FALLBACK;
+            return {start:start(s),answer:ANSWER ?? ""};
+        });"#.replace("FALLBACK",fallback).replace("ANSWER",answer),
+        r#"import {test,mock,wait} from "@commonfabric/pattern-language/test";
+        import P from "./main.tsx";
+        export const guard=test("guard",t=>{
+          const a=t.owner("ada");const p=P({prompt:""});
+          return [mock("model",{ok:"first"}),a.sees(p.answer,""),wait(1),a.sends(p.start,{}),a.sees(p.answer,""),wait(1),a.sees(p.answer,"first")];
+        });"#,0,None);
+        assert_eq!(report.kind, ResultKind::Passed, "{fallback} {report}");
+    }
+}
+
+#[test]
+fn native_json_enforces_declared_members() {
+    for (call, sink) in [
+        ("fetchJson<Data>({url:s.path})", "http"),
+        (
+            "generateObject<Data>({prompt:s.path,context:{path:s.path}})",
+            "model",
+        ),
+    ] {
+        for (response, expected, error) in [
+            (
+                r#"ok:'{"confidence":"low","values":[1,2]}'"#,
+                r#"{confidence:"low",values:[1,2]}"#,
+                "undefined",
+            ),
+            (
+                r#"ok:'{"confidence":"high","values":[],"score":2}'"#,
+                r#"{confidence:"high",values:[],score:2}"#,
+                "undefined",
+            ),
+            (
+                r#"ok:'{"confidence":"high","values":[],"score":"none"}'"#,
+                r#"{confidence:"high",values:[],score:"none"}"#,
+                "undefined",
+            ),
+            (
+                r#"ok:'{"confidence":"high","values":[],"score":3}'"#,
+                "undefined",
+                r#""Decode""#,
+            ),
+            (
+                r#"ok:'{"confidence":"wrong","values":[]}'"#,
+                "undefined",
+                r#""Decode""#,
+            ),
+            (
+                r#"ok:'{"confidence":"high","values":[null]}'"#,
+                "undefined",
+                r#""Decode""#,
+            ),
+            (
+                r#"ok:'{"confidence":"high","values":[],"name":null}'"#,
+                "undefined",
+                r#""Decode""#,
+            ),
+            (r#"ok:'{'"#, "undefined", r#""Decode""#),
+            (r#"error:"Timeout""#, "undefined", r#""Timeout""#),
+        ] {
+            let report=run(
+                &r#"import {pattern,generateObject,fetchJson,type PatternState} from "@commonfabric/pattern-language";
+                type Data={confidence:"low"|"medium"|"high";name?:string;values:number[];score?:1|2|"none"};
+                export default pattern((s:PatternState<{path:string}>)=>{
+                  const r=REQUEST;
+                  return {pending:r.pending,answer:r.result,error:r.error};
+                });"#.replace("REQUEST",call),
+                &format!(r#"import {{test,mock,wait}} from "@commonfabric/pattern-language/test";
+                import P from "./main.tsx";
+                export const decode=test("decode",t=>{{
+                  const a=t.owner("ada");const p=P({{path:"/ask"}});
+                  return [mock("{sink}",{{{response}}}),a.sees(p.pending,true),wait(1),a.sees(p.pending,false),a.sees(p.answer,{expected}),a.sees(p.error,{error})];
+                }});"#),0,None);
+            assert_eq!(
+                report.kind,
+                ResultKind::Passed,
+                "{call} {response} {report}"
+            );
+        }
+    }
+}
+
+#[test]
+fn native_dialog_structured_verb_and_read_tools() {
+    let main = r#"import {pattern,handler,llmDialog,type PatternState} from "@commonfabric/pattern-language";
+type State={title:string};
+const rename=handler<{title:string;labels?:string[];active:boolean},State>((e,s)=>{
+  if(e.active) s.title=e.title;
+  return {saved:e.title};
+});
+export default pattern((s:PatternState<State>)=>{
+ const update=rename(s);
+ const lookup=(q:{prefix:string})=>q.prefix+s.title;
+ const d=llmDialog({model:"small",tools:{rename:update,lookup:{kind:"view",view:lookup},read:{kind:"view",view:"title"}}});
+ return {add:d.addMessage,clear:d.clear,update,lookup,history:d.messages,title:s.title,pending:d.pending};
+});"#;
+    let test = r#"import {test,mock,wait} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const tools=test("tools",t=>{
+ const a=t.owner("ada");
+ const p=P({title:"before"});
+ return [mock("model",{ok:'{"text":"go","calls":[{"name":"rename","input":{"active":true,"title":"after","labels":["one"]}},{"name":"lookup","input":{"prefix":"found "}},{"name":"read","input":{}}]}'}),
+ mock("model",{ok:"done"}),a.sends(p.add,{text:"change"}),wait(1),a.sees(p.pending,false),
+ a.sees(p.title,"after"),a.sees(p.lookup,"found after").given({prefix:"found "}),
+ a.sees(p.history,rows=>rows[5].text==='{"saved":"after"}'),
+ a.sees(p.history,rows=>rows[6].text==='"found after"'),
+ a.sees(p.history,rows=>rows[7].text==='"after"'),
+ a.sees(p.history,rows=>rows[8].text==="done"),
+ a.sends(p.clear,{}),a.sees(p.history,[]),a.sends(p.clear,{}),
+ a.sends(p.add,{text:"canceled"}),a.sends(p.clear,{}),wait(1),a.sees(p.history,[]),
+ mock("model",{ok:"fresh"}),a.sends(p.add,{text:"restart"}),wait(1),a.sees(p.history,[{text:"restart"},{text:"fresh"}])];
+});"#;
+    let report = run(main, test, 42, None);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+    for input in [
+        r#"{"active":true,"title":"after","labels":null}"#,
+        r#"{"active":"yes","title":"after"}"#,
+        r#"{"active":true,"title":"after","extra":1}"#,
+    ] {
+        let report = run(
+            main,
+            &format!(
+                r#"import {{test,mock,wait}} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const invalid=test("invalid",t=>{{
+ const a=t.owner("ada");const p=P({{title:"before"}});
+ return [mock("model",{{ok:'{{"text":"go","calls":[{{"name":"rename","input":{input}}}]}}'}}),
+ a.sends(p.add,{{text:"change"}}),wait(1),a.sees(p.title,"before"),a.sees(p.history,rows=>rows[3].state==="error")];
+}});"#
+            ),
+            0,
+            None,
+        );
+        assert_eq!(report.kind, ResultKind::Passed, "{report}");
+    }
+}
+
+#[test]
+fn native_context_participates_in_identity_and_clearance() {
+    let report = run(
+        r#"import {pattern,handler,generateText,type PatternState} from "@commonfabric/pattern-language";
+        type S={title:string};
+        const rename=handler<{title:string},S>((e,s)=>{s.title=e.title;});
+        export default pattern((s:PatternState<S>)=>{
+            const r=generateText({prompt:"run",model:"small",context:{items:[{name:s.title}]}});
+            return {rename:rename(s),answer:r.result};
+        });"#,
+        r#"import {test,mock,wait} from "@commonfabric/pattern-language/test";
+        import P from "./main.tsx";
+        export const context=test("context",t=>{
+          const a=t.owner("ada");const p=P({title:"one"});
+          return [mock("model",{ok:"first"}),mock("model",{ok:"second"}),a.sees(p.answer,undefined),wait(1),a.sees(p.answer,"first"),
+            a.sends(p.rename,{title:"two"}),a.sees(p.answer,undefined),wait(1),a.sees(p.answer,"second"),
+            a.sends(p.rename,{title:"one"}),a.sees(p.answer,"first")];
+        });"#,
+        42,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+    let report = run(
+        r#"import {pattern,generateText,type PatternState,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Private<T>=Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
+type State={secret:Private<string>};
+export default pattern((s:PatternState<State>):{error:Private<string>}=>{
+    const a=generateText({prompt:"run",context:{nested:[{title:s.secret}]}});
+    return {error:a.error ?? ""};
+});"#,
+        r#"import {test,mock,wait} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const check=test("private context",t=>{
+ const a=t.owner("ada");
+ const p=P({secret:"private"});
+ return [mock("model",{ok:"never sent"}),a.sees(p.error,"Denied"),wait(1),a.sees(p.error,"Denied")];
+});"#,
+        1,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn native_dialog_refuses_a_private_read() {
+    let report = run(
+        r#"import {pattern,llmDialog,type PatternState,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Private<T>=Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
+type S={secret:Private<string>};
+export default pattern((s:PatternState<S>)=>{
+ const d=llmDialog({tools:{read:{kind:"view",view:"secret"}}});
+ return {add:d.addMessage,history:d.messages,secret:s.secret};
+});"#,
+        r#"import {test,mock,wait} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const testRead=test("private read",t=>{
+ const a=t.owner("ada");const p=P({secret:"private"});
+ return [mock("model",{ok:'{"text":"read","calls":[{"name":"read","input":{}}]}'}),
+ a.sends(p.add,{text:"read"}),wait(1),a.sees(p.history,rows=>rows[3].text==="Tool refused")];
+});"#,
+        0,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
