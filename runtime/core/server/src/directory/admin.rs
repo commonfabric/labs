@@ -269,6 +269,15 @@ impl Live {
                     if !*root || initial.is_none() && !inputs.is_empty() {
                         return Ok(None);
                     }
+                    if initial.is_none()
+                        && store
+                            .source_bundle(instance.plan)
+                            .map_err(|_| invalid())?
+                            .and_then(|source| source.files)
+                            .is_none()
+                    {
+                        return Ok(None);
+                    }
                     crate::exec_core::install::initial_state(
                         store, instance, actor, &bindings, initial,
                     )
