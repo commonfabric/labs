@@ -24,6 +24,7 @@ import { gcpSpend } from "./tiles/gcp-spend.ts";
 import { githubCiSpend } from "./tiles/github-ci-spend.ts";
 import { githubMembers } from "./tiles/github-members.ts";
 import { modelSpend } from "./tiles/model-spend.ts";
+import { onboarding } from "./tiles/onboarding.ts";
 import { placeholder } from "./tiles/placeholder.ts";
 import { prodErrors } from "./tiles/prod-errors.ts";
 import { prodUptime } from "./tiles/prod-uptime.ts";
@@ -39,60 +40,57 @@ const { flakes: cfsFlakes, selection: cfsSelection } = cfsSelectionTiles;
 /**
  * The grid four tiles across, which is also the order the page lists them in.
  * Down its first five rows, the second column holds labs' tiles and the third
- * cfs'. The fourth holds weaver's, then the placeholder, then production's.
- * The first holds what spans repositories, with the spend at its foot.
+ * cfs'. The fourth holds weaver's, then the spend tiles. The first holds the ci
+ * tile, the benchmarks, then production. The last row holds the people: the
+ * testers being onboarded, then the counts.
  */
 const FOUR_ACROSS: Tile[][] = [
   [ciHealth,      labsCiTrust,      cfsCiTrust,      weaverCiTrust],
   [keyBenchmarks, labsCiDuration,   cfsCiDuration,   weaverCiDuration],
-  [benchmark,     labsFlakes,       cfsFlakes,       placeholder],
-  [githubCiSpend, labsSelection,    cfsSelection,    prodUptime],
-  [gcpSpend,      labsCoverageDebt, cfsCoverageDebt, prodErrors],
-  [modelSpend,    dau,              githubMembers,   discordOnline],
+  [benchmark,     labsFlakes,       cfsFlakes,       githubCiSpend],
+  [prodUptime,    labsSelection,    cfsSelection,    gcpSpend],
+  [prodErrors,    labsCoverageDebt, cfsCoverageDebt, modelSpend],
+  [onboarding,    dau,              githubMembers,   discordOnline],
 ];
 
 /**
- * Tiles in the order the page lists them, followed by the tiles shown on pages
- * of their own.
+ * Tiles in the order the page lists them, followed by the placeholder, which
+ * only some arrangements show, and the tiles shown on pages of their own.
  */
-export const TILES: Tile[] = [...FOUR_ACROSS.flat(), recentCommits];
+export const TILES: Tile[] = [...FOUR_ACROSS.flat(), placeholder, recentCommits];
 
-const THREE_ACROSS: Arrangement<Tile> = [
-  [ciHealth,         keyBenchmarks,   prodUptime],
-  [placeholder,      benchmark,       prodErrors],
+const THREE_ACROSS: Tile[][] = [
+  [ciHealth,         keyBenchmarks,   benchmark],
   [labsCiTrust,      cfsCiTrust,      weaverCiTrust],
   [labsCiDuration,   cfsCiDuration,   weaverCiDuration],
-  [labsFlakes,       cfsFlakes,       githubCiSpend],
-  [labsSelection,    cfsSelection,    gcpSpend],
-  [labsCoverageDebt, cfsCoverageDebt, modelSpend],
-  [dau,              githubMembers,   discordOnline],
+  [labsFlakes,       cfsFlakes,       onboarding],
+  [labsSelection,    cfsSelection,    dau],
+  [labsCoverageDebt, cfsCoverageDebt, githubMembers],
+  [prodUptime,       prodErrors,      discordOnline],
+  [githubCiSpend,    gcpSpend,        modelSpend],
 ];
 
 const FIVE_ACROSS: Arrangement<Tile> = [
-  [labsCiTrust,      cfsCiTrust,      weaverCiTrust,    ciHealth,      githubCiSpend],
-  [labsCiDuration,   cfsCiDuration,   weaverCiDuration, keyBenchmarks, gcpSpend],
-  [labsFlakes,       cfsFlakes,       prodUptime,       benchmark,     modelSpend],
-  [labsSelection,    cfsSelection,    prodErrors,       placeholder,   placeholder],
-  [labsCoverageDebt, cfsCoverageDebt, dau,              githubMembers, discordOnline],
+  [labsCiTrust,      cfsCiTrust,      weaverCiTrust,    ciHealth,      onboarding],
+  [labsCiDuration,   cfsCiDuration,   weaverCiDuration, keyBenchmarks, dau],
+  [labsFlakes,       cfsFlakes,       prodUptime,       benchmark,     githubMembers],
+  [labsSelection,    cfsSelection,    prodErrors,       placeholder,   discordOnline],
+  [labsCoverageDebt, cfsCoverageDebt, githubCiSpend,    gcpSpend,      modelSpend],
 ];
 
-/** Four across turned on its side: a row for each of its columns. */
-const SIX_ACROSS: Arrangement<Tile> = FOUR_ACROSS[0].map((_, column) =>
-  FOUR_ACROSS.map((row) => row[column])
-);
+/** Returns `rows` turned on its side: a row for each of its columns. */
+const onItsSide = (rows: Tile[][]): Arrangement<Tile> =>
+  rows[0].map((_, column) => rows.map((row) => row[column]));
 
-const EIGHT_ACROSS: Arrangement<Tile> = [
-  [keyBenchmarks, benchmark,  ciHealth,    labsCiTrust,   labsCiDuration,   labsFlakes, labsSelection, labsCoverageDebt],
-  [githubCiSpend, gcpSpend,   modelSpend,  cfsCiTrust,    cfsCiDuration,    cfsFlakes,  cfsSelection,  cfsCoverageDebt],
-  [prodUptime,    prodErrors, placeholder, weaverCiTrust, weaverCiDuration, dau,        githubMembers, discordOnline],
-];
+const SIX_ACROSS = onItsSide(FOUR_ACROSS);
+const EIGHT_ACROSS = onItsSide(THREE_ACROSS);
 
 /**
  * A single column, which can keep each kind of tile across the repositories
  * together or each repository's tiles together, but not both. It keeps each
  * kind together: the ci tile, then trust, duration, flakes, selection and
  * coverage across the repositories, then the benchmarks, production, the
- * spend tiles, the counts of people, and the placeholder.
+ * spend tiles, and the people.
  */
 const ONE_ACROSS: Arrangement<Tile> = [
   ciHealth,
@@ -115,10 +113,10 @@ const ONE_ACROSS: Arrangement<Tile> = [
   githubCiSpend,
   gcpSpend,
   modelSpend,
+  onboarding,
   dau,
   githubMembers,
   discordOnline,
-  placeholder,
 ].map((tile) => [tile]);
 
 /**
@@ -126,10 +124,9 @@ const ONE_ACROSS: Arrangement<Tile> = [
  * one that fits its window best, as `board-fit.ts` describes. The page starts
  * in the first. Each keeps related tiles together, in a line across or down:
  * each repository's tiles, each kind of tile across the repositories, the
- * benchmarks, production, the spend tiles, and the counts of people; the
- * single column keeps all but each repository's tiles. A tile can fill more than one cell,
- * as the placeholder does in five across, where it would otherwise leave a
- * hole.
+ * benchmarks, production, the spend tiles, and the people; the single column
+ * keeps all but each repository's tiles. The placeholder fills the cell that
+ * five across has to spare, and the others leave it out.
  */
 export const ARRANGEMENTS: Arrangements<Tile> = [
   FOUR_ACROSS,

@@ -123,6 +123,16 @@ export const WEAVER_CI_WORKFLOW = "ci.yml";
 // for a failure somebody can still act on.
 export const CI_FAILURE_FRESH_HOURS = 48;
 
+// How long a tester can wait for someone at Common Fabric to act before the
+// onboarding tile turns from orange to red.
+export const ONBOARDING_STUCK_HOURS = 24;
+
+// How long the onboarding app can be busy with one step of a tester's before
+// the onboarding tile says that the app is stuck, and turns orange. Making a
+// cloud host is the longest of them, and the app rounds its times down to the
+// hour, so a wait can look an hour longer than it is.
+export const ONBOARDING_APP_STUCK_HOURS = 3;
+
 // Tile display windows and status thresholds (tune here).
 export const TRUST_GOOD = 90, TRUST_WARN = 75; // first-try-green %
 export const DUR_GOOD = 12, DUR_WARN = 20; // median CI minutes

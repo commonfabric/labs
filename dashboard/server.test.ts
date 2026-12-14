@@ -223,12 +223,10 @@ boardTest("registered tiles render before their first collection completes", asy
   }
 });
 
-boardTest("the page carries a copy of a tile for each further cell an arrangement gives it", () => {
-  // Five across shows the placeholder twice, and no arrangement shows any
-  // other tile more than once.
+boardTest("the page carries one copy of each tile, since no arrangement shows any twice", () => {
   const copies = [...page(new Map()).matchAll(/data-tile-label="([^"]*)" data-tile-copy="(\d+)" inert/g)]
     .map(([, label, copy]) => `${label} ${copy}`);
-  assertEquals(copies, ["your metric here 1"]);
+  assertEquals(copies, []);
 });
 
 boardTest("a tile with a page of its own is shown there, and the dashboard links to it", async () => {
@@ -1471,6 +1469,43 @@ boardTest("a tile that asks to be collected again is collected from the snapshot
   release.resolve();
   await second;
   assertEquals(fetches, 2, "the snapshot was not fetched again");
+});
+
+boardTest("a tile that reads no run sources is collected again as soon as it asks", async () => {
+  const env = (key: string) => key;
+  const sourceCtx: Ctx = { runs: () => Promise.resolve([]), runsFor: () => Promise.resolve([]), env };
+  let news = "first";
+  let collections = 0;
+  let asked: Ctx | undefined;
+  const tile: Tile = {
+    label: "onboarding",
+    intervalMs: 60 * 60_000,
+    collect(ctx): Promise<TileView> {
+      collections++;
+      asked = ctx;
+      // News that arrives during a collection is shown by one more.
+      if (collections === 2) {
+        news = "third";
+        ctx.collectAgain?.();
+        return Promise.resolve({ status: "good", value: "second" });
+      }
+      return Promise.resolve({ status: "good", value: `${news} ${ctx.env("given")}` });
+    },
+  };
+
+  await tick([tile], sourceCtx);
+  assertStringIncludes(tileHtml("onboarding"), "first given");
+  await tick([tile], sourceCtx);
+  assertEquals(collections, 1, "the tile is not due");
+  using published = observeUpdate(() => tileHtml("onboarding").includes("third given"));
+  asked!.collectAgain!();
+  await published.promise;
+  assertEquals(collections, 3);
+
+  // What it asks for after the board is reset is not collected.
+  resetBoardForTest();
+  asked!.collectAgain!();
+  assertEquals(collections, 3);
 });
 
 boardTest("a tile asking to be collected again after the board is reset is not collected", async () => {

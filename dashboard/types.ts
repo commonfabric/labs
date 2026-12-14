@@ -101,10 +101,11 @@ export interface Ctx {
   // For a tile collected from run-source snapshots: why the snapshot of that
   // source is missing or out of date, or undefined when it is current.
   runSourceProblem?(source: RunSource): string | undefined;
-  // For a tile collected from run-source snapshots: asks for the tile to be
-  // collected again from the snapshots it was last published from, for when
-  // data of its own has arrived since its last collection. Each ask brings
-  // one more collection, so a tile asks only when such data arrives.
+  // Asks for the tile to be collected again now, ahead of its interval, for
+  // when data of its own has arrived since its last collection. A tile that
+  // reads run sources is collected from the snapshots it was last published
+  // from. Each ask brings one more collection, so a tile asks only when such
+  // data arrives.
   collectAgain?(): void;
   /**
    * The run lists this context reads runs through, which a tile reading runs

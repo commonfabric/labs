@@ -24,19 +24,20 @@ describe("registry", () => {
       "all benchmarks",
       "labs flakes",
       "cfs flakes",
-      "your metric here",
       "github spend",
+      "production",
       "labs selection",
       "cfs selection",
-      "production",
       "cloud spend",
+      "prod errors",
       "labs coverage debt",
       "cfs coverage debt",
-      "prod errors",
       "model spend",
+      "onboarding",
       "dau",
       "github users",
       "discord online",
+      "your metric here",
       "recent commits",
     ]);
   });
@@ -44,23 +45,21 @@ describe("registry", () => {
   const labels = (arrangement: typeof ARRANGEMENTS[number]) =>
     arrangement.map((row) => row.map((tile) => tile.label));
 
-  it("places every tile the dashboard shows in each arrangement", () => {
-    const shown = TILES.filter((tile) => !tile.page).map((tile) => tile.label)
-      .sort();
+  it("places every tile the dashboard shows once in each arrangement", () => {
+    const shown = TILES.filter((tile) => !tile.page).map((tile) => tile.label);
+    const spare = "your metric here";
+    const measuring = shown.filter((label) => label !== spare);
     expect(ARRANGEMENTS.length).toBeGreaterThan(1);
     for (const arrangement of ARRANGEMENTS.map(labels)) {
       const across = arrangement[0].length;
       for (const row of arrangement) expect(row.length).toBe(across);
-      // Only the placeholder fills more than one cell.
-      const cells = arrangement.flat();
-      expect([...new Set(cells)].sort()).toEqual(shown);
-      expect(cells.filter((label) => label !== "your metric here").length)
-        .toBe(shown.length - 1);
+      // Only the placeholder fills the cells to spare.
+      expect(arrangement.flat().filter((label) => label !== spare).sort())
+        .toEqual(measuring.toSorted());
     }
+    expect(ARRANGEMENTS.map(labels).flat(2)).toContain(spare);
     // The page starts four across, in the order it lists the tiles.
-    expect(labels(ARRANGEMENTS[0]).flat()).toEqual(
-      TILES.filter((tile) => !tile.page).map((tile) => tile.label),
-    );
+    expect(labels(ARRANGEMENTS[0]).flat()).toEqual(measuring);
   });
 
   it("keeps related tiles in an unbroken line in every arrangement", () => {
@@ -85,7 +84,7 @@ describe("registry", () => {
       ["key benchmarks", "all benchmarks"],
       ["github spend", "cloud spend", "model spend"],
       ["production", "prod errors"],
-      ["dau", "github users", "discord online"],
+      ["onboarding", "dau", "github users", "discord online"],
     ];
     const brokenLines = (arrangement: string[][]) => {
       const at = (label: string) => {

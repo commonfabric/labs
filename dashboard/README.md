@@ -43,6 +43,9 @@ dashboard/
   green-star.ts THE ONE PLACE the green branch's star is drawn
   green-branch.ts the commits each repository's green branch is at and was at
   github-webhooks.ts the GitHub webhook relay's deliveries, and whether what was read from GitHub is still current
+  latest-event.ts  the newest of a stream of server-sent events, and whether the stream can still be read
+  tailnet-proxy.ts  the proxy that requests to hosts on the tailnet go through
+  onboarding-chart.ts  the onboarding tile's bar for each step
   detail-list.ts  the row list a tile's body is built from
   theme.ts      light/dark surface colors, theme switch markup and browser behavior
   lib.ts        shared helpers (github, memo, escapeHtml, sparkline, strip, …)
@@ -146,22 +149,24 @@ the smallest a tile is shown: zoomed in, the board scrolls rather than show its
 tiles any smaller than that; zoomed out, it fits whole in a smaller window. A
 board that fits whole fills its window at any zoom.
 
-Every arrangement but the single column keeps related tiles beside each
-other, in a line across or down, in the same order: the tiles of each
-repository, each kind of tile across the repositories (trust, duration, flakes,
-selection, coverage), the two benchmark tiles, the two production tiles, the
-three spend tiles, and the three counts of people. A line can run across in one
-arrangement and down in another; six across is four across turned on its side.
-A single column cannot keep each kind of tile across the repositories together
-and each repository's tiles together too. It keeps the kinds: the ci tile, then
-trust, duration, flakes, selection and coverage across the repositories, then
-the benchmarks, production, spend, the counts of people, and the placeholder.
+Every arrangement but the single column keeps related tiles beside each other,
+in a line across or down, in the same order: the tiles of each repository, each
+kind of tile across the repositories (trust, duration, flakes, selection,
+coverage), the two benchmark tiles, the two production tiles, the three spend
+tiles, and the people, which are the onboarding tile and the three counts of
+people. A line can run across in one arrangement and down in another; six across
+is four across turned on its side, and eight across is three across turned on
+its side. A single column cannot keep each kind of tile across the repositories
+together and each repository's tiles together too. It keeps the kinds: the ci
+tile, then trust, duration, flakes, selection and coverage across the
+repositories, then the benchmarks, production, spend, and the people.
 
-Every arrangement fills every cell. A tile can fill more than one: the page
-then shows copies of it, and an arrangement with fewer cells for it hides the
-rest. The placeholder fills two cells of five across. `registry.test.ts` checks
-that every arrangement holds every tile and keeps every line unbroken, apart
-from each repository's tiles in the single column.
+Every arrangement fills every cell. The placeholder fills a cell that the other
+tiles leave over, as they do in five across, and the other arrangements hide it.
+A tile can fill more than one cell: the page then shows copies of it, and an
+arrangement with fewer cells for it hides the rest. `registry.test.ts` checks
+that every arrangement holds every tile but the placeholder once, and keeps
+every line unbroken, apart from each repository's tiles in the single column.
 
 ### Tiles on pages of their own
 
@@ -201,13 +206,13 @@ sweep of its own, described below, which runs in the background so that no
 snapshot's tiles wait for it. A problem with either snapshot turns only that
 main build's row unreadable, rather than graying the whole tile.
 
-A tile that reads snapshots can ask, through `ctx.collectAgain()`, to be
-collected again, for when it has data of its own that arrived after its last
-collection. The scheduler collects it from the snapshots it was last published
-from beside its neighbours, without fetching them again, so the tile still
-describes the same runs as they do. A tile that asks while it is being
-collected is collected again once that collection's views are published, so it
-never gets ahead of the tiles sharing its snapshot.
+A tile can ask, through `ctx.collectAgain?.()`, to be collected again ahead of
+its interval, for when it has data of its own that arrived after its last
+collection. The scheduler collects a tile that reads snapshots from those it was
+last published from beside its neighbours, without fetching them again, so the
+tile still describes the same runs as they do. A tile that asks while it is
+being collected is collected again once that collection's views are published,
+so it never gets ahead of the tiles sharing its snapshot.
 
 A tile still being collected when one of its sources falls due is left out of
 that source's collection, and counts as collected with it. Once its own
@@ -705,6 +710,7 @@ export const myTile: Tile = {
   async collect(ctx): Promise<TileView> {
     // ctx.runs() -> shared CI runs; ctx.env("KEY") -> env var.
     // If a required env var is missing, return a gray "unknown" view — don't throw.
+    // When a source pushes data, ctx.collectAgain?.() collects the tile at once.
     const s: Status = "good";
     return { status: s, value: "42", sub: "things" };
   },
@@ -1283,7 +1289,8 @@ installation with the same permissions; see [Credentials](#credentials).
 | discord online | Discord gateway presence, team vs visitors over time | `DISCORD_BOT_TOKEN`, `DISCORD_GUILD_ID` (Server Members + Presence intents) |
 | dau | distinct people active per UTC day on one named service, counted from the `enduser.id` attribute the memory server sets on the `memory.session.open`, `memory.transact` and `memory.subscriber.sync` spans in SigNoz. The headline is yesterday, the last day that ran to the end (today is still filling, and a part-day always reads as a drop); the sparkline is the retained history. Gray while the named service has sent no spans at all — which is the resting state until a deployment's tracing is switched on — and gray, naming the last day it sent any, when it sent none yesterday, so a deployment that stopped exporting does not show an old count as current. A day the service exported with nobody in it is a zero. Keys that nobody linked by delegation count as separate people; see [dau](#dau) below | `SIGNOZ_URL`, `SIGNOZ_API_KEY`; optional `PROD_SERVICE`, `SIGNOZ_UI_URL` |
 | github users | organization members plus outside collaborators, with each roster's size charted over about two months. The headline counts unique users across both rosters | `GH_TOKEN` (with org Members read) |
-| your metric here | nothing: it is gray, holding a place in the grid for a measurement nobody has built yet, and points at [Add a tile](#add-a-tile). Being gray, it never colors the favicon | none |
+| onboarding | how the early testers' onboarding is going, from the tester onboarding app (see [Following the onboarding app](#following-the-onboarding-app)). When a tester waits for someone at Common Fabric, the headline counts them, as in `2 need staff`, and the line under it says how long the one waiting longest has waited. The tile is then orange, and red once that wait reaches `ONBOARDING_STUCK_HOURS`. It is orange too when a provider the app uses is failing, as in `Apple failing`, or has stopped sending the app its news, as in `GitHub silent`; and when the app has been busy with one step for `ONBOARDING_APP_STUCK_HOURS`, as in `app stuck 3h`. Otherwise it is green, and the headline counts the testers being onboarded or, when there are none, those who have been. Under that is a bar for each step, divided among the states the testers are in: failed in red, waiting in faint gray, invited in gray, working in blue, and done in green. A bar's tooltip has the numbers. It links to the app, which decides for itself what to show whom. Gray, with `no data` and why, while the app cannot be read | optional `ONBOARDING_URL`, `PROD_PROXY` |
+| your metric here | nothing: it is gray, holding a place in the grid for a measurement nobody has built yet, and points at [Add a tile](#add-a-tile). Being gray, it never colors the favicon. Only an arrangement with a cell to spare shows it | none |
 
 The **production** tile starts gray and says `waiting for connectivity` until
 its direct **commonfabric.com** check receives an HTTP response. It performs no
@@ -1799,6 +1806,42 @@ does. If that file cannot be read, the tile turns gray, the page lists
 every test as not marked and says so, and `flaky.json` is answered with status
 503.
 
+### Following the onboarding app
+
+The tester onboarding app, in `onboarding/` in the infra repository, invites
+each early tester to the services they need and sets up their cloud host. It
+gives the dashboard a summary at `/summary/changes`, which its README describes
+under "Watching it": a stream of server-sent events, each carrying the whole
+summary. Everyone who can open the dashboard sees the onboarding tile, so the
+summary has only counts, times to the hour, and the names of steps. The app has
+another view that says who each tester is, and the tile must not read it.
+
+The app pushes the summary whenever it changes, and the tile is collected again
+at once. The tile is also collected about every thirty seconds, which keeps the
+waits it shows up to date, and opens the stream again when it has ended, as it
+does when the app restarts. A connection whose far end has gone can stay open
+and carry nothing. The app sends a comment whenever it has sent nothing for
+fifteen seconds, so a connection that has carried nothing for a minute is
+replaced at the next collection. The tile drops its counts and says `no data` as
+soon as it finds that the stream cannot be read, or that nothing has confirmed
+the counts for a minute, since a count that may be out of date looks the same as
+a current one.
+
+The app knows the dashboard by its place in the tailnet, so no credential is
+involved. The policy in infra's `tofu/tailnet` grants `tag:dashboard` the role
+`observer` in the `commonfabric.com/cap/onboarding` capability, on the app's port
+8443, and that role reads the summary alone. In the deployment, the request goes
+through the Tailscale sidecar, at `PROD_PROXY`. A dashboard on an employee's own
+computer reads the summary as that employee.
+
+To develop the tile against made-up testers, run the app's demo server, from
+`onboarding/` in an infra checkout, and point the dashboard at it:
+
+```bash
+deno run -A demo.ts 8741
+ONBOARDING_URL=http://dashboard.localhost:8741 deno task dashboard
+```
+
 ### What the GitHub figure covers
 
 The **github spend** tile reads the billing usage report for one account. It
@@ -2262,7 +2305,8 @@ it.
 | `ESTUARY_URL` | production | the estuary server as an origin. The tile checks `/_health` on it and links to it. Defaults to `https://estuary.saga-castor.ts.net`. `PROD_URL` remains an alias when `ESTUARY_URL` is unset. |
 | `RAPIDS_URL` | production | the rapids server as an origin. The tile checks `/_health` on it and links to it. Defaults to `https://rapids.saga-castor.ts.net`. |
 | `BASTION_HOST` | production | the deployment bastion's hostname. A URL is also accepted; its hostname is used, along with its port when it carries one, which otherwise is 22. A tailnet name is checked hourly by connecting through `PROD_PROXY`, and any other name by an A and AAAA lookup on every refresh. Defaults to `bastion.saga-castor.ts.net`. |
-| `PROD_PROXY` | production | optional proxy for reaching tailnet hosts. Use `socks5h://127.0.0.1:1055` with the Tailscale userspace proxy. Also accepts `socks5://`, `http://`, and `https://`; invalid values and URLs containing credentials fail closed instead of fetching directly. Setting it also moves the tailnet name checks onto the proxy, since a dashboard that needs a proxy cannot resolve MagicDNS names itself. The bastion check needs a SOCKS5 proxy to do that, and stays gray over an `http://` or `https://` one. |
+| `ONBOARDING_URL` | onboarding | the tester onboarding app as an origin. The tile reads `/summary/changes` on it and links to it. Defaults to `https://onboarding.saga-castor.ts.net:8443`. See [Following the onboarding app](#following-the-onboarding-app). |
+| `PROD_PROXY` | production, onboarding | optional proxy for reaching tailnet hosts. Use `socks5h://127.0.0.1:1055` with the Tailscale userspace proxy. Also accepts `socks5://`, `http://`, and `https://`; invalid values and URLs containing credentials fail closed instead of fetching directly. Setting it also moves the tailnet name checks onto the proxy, since a dashboard that needs a proxy cannot resolve MagicDNS names itself. The bastion check needs a SOCKS5 proxy to do that, and stays gray over an `http://` or `https://` one. |
 | `COMMON_FABRIC_URL` | production | override the public-site URL (e.g. the `www` host if the apex redirects). |
 | `DASHBOARD_REPO` | CI tiles, github users | which repo the CI tiles read. Its owner is the organization the **github users** tile reads (default `commonfabric/labs`). The flakes, selection, and coverage debt tiles read the repository their dataset names instead (see [Repositories with test records](#repositories-with-test-records)). |
 | `GITHUB_WEBHOOK_RELAY` | GitHub tiles | the `host:port` of the GitHub webhook relay's subscriber listener (default `github-webhooks.stage.commonfabric.dev:8081`). An empty value turns the relay off, and the dashboard then reads GitHub on its intervals alone. See [Following the GitHub webhook relay](#following-the-github-webhook-relay). |
@@ -2704,8 +2748,12 @@ Env knobs for the dev loop:
 - `COMMON_FABRIC_URL` — replace the public-site target in the production tile.
 - `BASTION_HOST` — replace the default bastion hostname the production tile
   checks.
-- `PROD_PROXY` — route the estuary and rapids health checks through a proxy, for
-  example `socks5h://127.0.0.1:1055` with a local Tailscale userspace proxy.
+- `ONBOARDING_URL` — point the onboarding tile at another copy of the tester
+  onboarding app, such as its demo server (see
+  [Following the onboarding app](#following-the-onboarding-app)).
+- `PROD_PROXY` — route the estuary and rapids health checks, and the onboarding
+  tile's stream, through a proxy, for example `socks5h://127.0.0.1:1055` with a
+  local Tailscale userspace proxy.
 - The other credential envs (see **Credentials** above — `SIGNOZ_*`, `GCP_*`,
   `OPENAI_ADMIN_KEY`/`ANTHROPIC_ADMIN_KEY`/`OPENROUTER_KEY`, `DISCORD_*`) — set
   one to develop that gated tile against its real backend.

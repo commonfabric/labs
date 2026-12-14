@@ -167,7 +167,7 @@ test("zooming the browser out lets the board fit whole in a smaller window", asy
 
 test("a tile filling several cells shows a copy in each, and only there", async () => {
   // Four across with a row of the placeholder under it, and a column.
-  const placeholder = tiles[11];
+  const placeholder = tiles[24];
   assertEquals(placeholder.label, "your metric here");
   const arrangements: Arrangements<Labeled> = [
     [...fourAcross, [placeholder, placeholder, placeholder, placeholder]],
@@ -189,11 +189,10 @@ test("a tile filling several cells shows a copy in each, and only there", async 
     }
   };
   const fourAcrossCopies = await shownCopies(1100, 1400);
-  assertEquals(fourAcrossCopies.length, 5);
-  assertEquals(new Set(fourAcrossCopies.slice(1).map(({ top }) => top)).size, 1);
+  assertEquals(fourAcrossCopies.length, 4);
+  assertEquals(new Set(fourAcrossCopies.map(({ top }) => top)).size, 1);
   assertEquals(fourAcrossCopies.map(({ inert }) => inert), [
     false,
-    true,
     true,
     true,
     true,

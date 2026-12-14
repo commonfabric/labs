@@ -310,18 +310,19 @@ function rememberPublishedFrom(tile: Tile, from: SnapshotsTaken): void {
 // Tiles to collect again once they are no longer being collected, by label:
 // ones that asked to be while a collection of theirs was under way, and ones
 // left out of a source's collection because they were busy.
-const collectAgainWhenIdle = new Map<string, Tile>();
+const collectAgainWhenIdle = new Map<string, () => Promise<void>>();
 
-// Collects a tile that reads run sources again, from the snapshots it was
-// last published from, without fetching them again, so its view describes the
-// same runs as its neighbours. A tile being collected already is collected
-// again once that collection's view is out.
-function collectAgain(tile: Tile): void {
+// Collects a tile again, ahead of its interval. One that reads run sources is
+// collected from the snapshots it was last published from, without fetching
+// them again, so its view describes the same runs as its neighbours. A tile
+// being collected already is collected again once that collection's view is
+// out.
+function collectAgain(tile: Tile, collect = () => collectFromPublished(tile)): void {
   if (activeTileUpdates.has(tile.label)) {
-    collectAgainWhenIdle.set(tile.label, tile);
+    collectAgainWhenIdle.set(tile.label, collect);
     return;
   }
-  collectFromPublished(tile).catch((error) =>
+  collect().catch((error) =>
     console.error(`tile "${tile.label}" could not be collected again:`, error)
   );
 }
@@ -330,13 +331,33 @@ function collectAgain(tile: Tile): void {
 // collected. Called once a collection's views are published.
 function collectAgainIfIdle(tiles: readonly Tile[]): void {
   for (const tile of tiles) {
-    if (
-      collectAgainWhenIdle.has(tile.label) && !activeTileUpdates.has(tile.label)
-    ) {
+    const collect = collectAgainWhenIdle.get(tile.label);
+    if (collect && !activeTileUpdates.has(tile.label)) {
       collectAgainWhenIdle.delete(tile.label);
-      collectAgain(tile);
+      collectAgain(tile, collect);
     }
   }
+}
+
+// Collects a tile that reads no run sources with `base` and publishes its view.
+async function refreshTile(tile: Tile, base: Ctx): Promise<void> {
+  // A tile the board holds no collection of is left for the next tick.
+  const again = async () => {
+    if (lastRun.has(tile.label)) await refreshTile(tile, base);
+  };
+  beginTileUpdate(tile, Date.now());
+  let view: TileView;
+  try {
+    view = await collectView(
+      tile,
+      { ...base, collectAgain: () => collectAgain(tile, again) },
+      (intermediate) => publishIntermediateView(tile, intermediate),
+    );
+  } finally {
+    finishTileUpdate(tile);
+  }
+  publishViews([{ tile, view }], allUpdatesSettled());
+  collectAgainIfIdle([tile]);
 }
 
 async function collectFromPublished(tile: Tile): Promise<void> {
@@ -584,29 +605,12 @@ export async function tick(tiles: Tile[] = TILES, sourceCtx: Ctx = ctx) {
   );
   if (!dueTiles.length && !dueSources.length && !dueActivity.length) return;
 
-  for (const tile of dueTiles) beginTileUpdate(tile, now);
   for (const tile of dueActivity) activeActivityUpdates.add(tile.label);
   for (const group of dueSources) {
     activeRunSourceUpdates.add(runSourceKey(group.source));
     changedSources.delete(runSourceKey(group.source));
     for (const tile of group.tiles) beginTileUpdate(tile, now);
   }
-
-  const refreshTile = async (tile: Tile) => {
-    let released = false;
-    try {
-      const view = await collectView(
-        tile,
-        sourceCtx,
-        (intermediate) => publishIntermediateView(tile, intermediate),
-      );
-      finishTileUpdate(tile);
-      released = true;
-      publishViews([{ tile, view }], allUpdatesSettled());
-    } finally {
-      if (!released) finishTileUpdate(tile);
-    }
-  };
 
   const refreshActivity = async (tile: Tile) => {
     let badge = "";
@@ -685,7 +689,7 @@ export async function tick(tiles: Tile[] = TILES, sourceCtx: Ctx = ctx) {
       for (const { tile } of current) rememberPublishedFrom(tile, from);
       for (const tile of group.busy) {
         rememberPublishedFrom(tile, from);
-        collectAgainWhenIdle.set(tile.label, tile);
+        collectAgainWhenIdle.set(tile.label, () => collectFromPublished(tile));
       }
       activeRunSourceUpdates.delete(runSourceKey(group.source));
       for (const tile of group.tiles) finishTileUpdate(tile);
@@ -705,7 +709,7 @@ export async function tick(tiles: Tile[] = TILES, sourceCtx: Ctx = ctx) {
   };
 
   await Promise.all([
-    ...dueTiles.map(refreshTile),
+    ...dueTiles.map((tile) => refreshTile(tile, sourceCtx)),
     ...dueSources.map(refreshSource),
     ...dueActivity.map(refreshActivity),
   ]);
