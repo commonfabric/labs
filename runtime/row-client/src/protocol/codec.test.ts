@@ -25,6 +25,7 @@ import {
   outcomeQuery,
   outcomeTarget,
 } from "./codec.ts";
+import { decodeTextEdit, encodeTextEdit } from "./collaborative.ts";
 import {
   decodeMaterialMessage,
   decodeMaterialResponse,
@@ -40,13 +41,28 @@ import {
   spaceReviewSigningBytes,
 } from "./space.ts";
 
-/** Reads the complete frames used by the Rust round-trip tests. */
+/** Snapshot, join, leave, resume, publish, edit, closure and peer list vectors. */
+const editorFrames = [
+  "435241420123110000000300000002000000010000000300000000",
+  "435241420123110000000300000002000000010000000000000000",
+  "435241420123110000000300000002000000010000000200000000",
+  "4352414201231f0000000300000002000000010000000402000000000000000101000000cd00000000",
+  "43524142012327000000030000000200000001000000010200000000000000000000000100000001000000410000000000",
+  "435241420122290000000100000000000000030000000200000001000000000100000000000000020000003dd800de00000000",
+  "4352414201223900000001000000000000000300000002000000010000000102000000000000000101000000ab01000000000000000100000001000000410000000000",
+  "4352414201221900000001000000000000000300000002000000010000000200000000",
+  "4352414201245b00000001000000000000000300000002000000010000000101000000070000000000000021212121212121212121212121212121212121212121212121212121212121210200000000000000000000000100000001000000410000000000",
+  "4352414201241d0000000100000000000000030000000200000001000000000000000000000000",
+];
+
+/** Reads complete CRAB frames shared by every session codec check. */
 function vectors(): Bytes[] {
   const core = new URL("../../../core/", import.meta.url);
   return ["server/tests/protocol-vectors.hex", "abi/tests/source.hex"]
     .flatMap((file) =>
       Deno.readTextFileSync(new URL(file, core)).trim().split("\n")
     )
+    .concat(editorFrames)
     .map((hex) => Uint8Array.fromHex(hex));
 }
 
@@ -330,6 +346,33 @@ describe("codec", () => {
     );
   });
 
+  it("preserves unpaired UTF-16 units and disjoint editor changes", () => {
+    const edit = {
+      view: 2,
+      subId: 3,
+      hole: 1,
+      base: 1n << 63n,
+      changes: [
+        { from: 0, to: 3, insert: "🦊" },
+        { from: 5, to: 6, insert: "\ud800" },
+      ],
+    };
+    const bytes = encodeTextEdit(edit);
+    expect(bytes[0]).toBe(33);
+    expect(decodeTextEdit(bytes)).toEqual(edit);
+    expect(() => decodeTextEdit(bytes.subarray(0, -1))).toThrow();
+    expect(() =>
+      encodeTextEdit({ ...edit, changes: [...edit.changes].reverse() })
+    ).toThrow();
+    expect(() => encodeTextEdit({ ...edit, changes: [] })).toThrow();
+  });
+
+  it("rejects sibling records after admission is lost", () => {
+    const bytes = Uint8Array.fromHex(editorFrames[8]);
+    bytes[30] = 0;
+    expect(() => decodeServerMessage(bytes)).toThrow("Unadmitted presence");
+  });
+
   describe("T-CONN-1", () => {
     it("round-trips every Rust kind and skips unknown tagged fields", () => {
       const kinds = {
@@ -346,6 +389,11 @@ describe("codec", () => {
         saved: 10,
         bundle: 11,
         designateRoot: 12,
+        snapshot: 34,
+        edit: 34,
+        editorClosed: 34,
+        editor: 35,
+        presence: 36,
       } satisfies Record<RowMessage["kind"], number>;
       const seen = new Set<string>();
       for (const frame of vectors()) {

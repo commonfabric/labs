@@ -1,9 +1,12 @@
 /** Coordinates a row session's transport, browser core, and renderer. */
 
+import { CollaborativeEditor } from "../bindings/collaborative.ts";
 import {
   type Bytes,
   decodeServerMessage,
   encodeMessage,
+  encodeTextEdit,
+  type EventMessage,
   type EventOutcome,
   type FrameMessage,
   type KnownClientMessage,
@@ -18,6 +21,7 @@ import {
   type SourceResult,
   type SubscribeMessage,
   type SubscriptionDelta,
+  textHandler,
   type ViewMessage,
   type ViewWindow,
   type WindowMessage,
@@ -29,6 +33,7 @@ import {
 } from "../protocol/binary.ts";
 import {
   type DomContainer,
+  type DomElement,
   type DomHost,
   Renderer,
   type RendererOptions,
@@ -77,6 +82,9 @@ export interface RowClientHostOptions {
   readonly onSubscriptionRefused?: (subId: number) => void;
   /** Reports the caller-visible receipt after the frame has been applied. */
   readonly onOutcome?: (reply: EventOutcome) => void;
+
+  /** Retains an editor invocation for the shell's reload protocol. */
+  readonly onTextEdit?: (event: EventMessage) => void;
 
   readonly onError?: (error: unknown) => void;
   /** Maximum bytes retained by queued deliveries. Defaults to two full frames. */
@@ -163,6 +171,7 @@ export class RowClientHost {
   readonly #clock: Clock;
   readonly #scheduler: FrameScheduler;
   readonly #pending = new PendingEvents();
+  readonly #editors = new Set<CollaborativeEditor>();
   readonly #sourceRequests = new Map<number, PendingSource>();
   readonly #subscriptions = new Map<number, Subscription>();
   readonly #usedSubIds = new Set<number>();
@@ -213,6 +222,7 @@ export class RowClientHost {
     this.#clock = options.clock ?? browserClock;
     this.#scheduler = options.scheduler ?? browserFrameScheduler;
     this.#renderer = new Renderer(options.document, options.root, {
+      bindEditor: (...args) => this.#bindEditor(...args),
       ...options.renderer,
       onEvent: (event) => this.submit(event),
     });
@@ -455,6 +465,56 @@ export class RowClientHost {
     }
   }
 
+  /** Uses a single unambiguous subscription, leaving input resolution to the host. */
+  #bindEditor(
+    element: DomElement,
+    planHash: string,
+    view: number,
+    hole: number,
+  ) {
+    if (
+      typeof HTMLElement === "undefined" || !(element instanceof HTMLElement)
+    ) return;
+    const candidates = [...this.#subscriptions.values()].filter((s) =>
+      s.view.view === view
+    );
+    const target = candidates.length === 1
+      ? candidates[0]!.view
+      : this.#subscriptions.size === 1
+      ? this.#subscriptions.values().next().value?.view
+      : undefined;
+    const instance = target?.instance;
+    if (!target || !instance || target.branch !== undefined) return;
+    const { subId, space } = target;
+    const editor = new CollaborativeEditor(element, { subId, view, hole }, {
+      core: this.#options.core,
+      send: (message) => this.#send(message),
+      submit: (edit) => {
+        const event: EventMessage = {
+          kind: "event",
+          clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+          instance,
+          space,
+          planHash,
+          handler: textHandler,
+          createdAtMs: this.#clock.now(),
+          arguments: encodeTextEdit(edit),
+          dependencies: [],
+          sessionValues: new Uint8Array(),
+        };
+        this.#pending.add(subId, event);
+        this.#options.onTextEdit?.(event);
+        this.#flushEvents();
+        return event.clientEventId;
+      },
+    });
+    this.#editors.add(editor);
+    return () => {
+      this.#editors.delete(editor);
+      editor.dispose();
+    };
+  }
+
   #connectionChanged(connected: boolean): void {
     if (this.#closing || connected === this.#connected) return;
     this.#connected = connected;
@@ -474,6 +534,7 @@ export class RowClientHost {
     }
     this.#awaitingRecoveryAnchor = this.#recoveringSubs.size > 0;
     if (!connected) {
+      for (const editor of this.#editors) editor.disconnect();
       this.#cancelSources("Row session disconnected");
       this.#pending.disconnect([
         this.#deliveringOutcomes,
@@ -485,6 +546,7 @@ export class RowClientHost {
       for (const sub of this.#subscriptions.values()) {
         this.#request(sub, "subscribe");
       }
+      for (const editor of this.#editors) editor.connect();
       this.#pending.resend();
       this.#restoringConnection = false;
       return this.#resumeAfterBaseline(this.#recoveryEpoch);
@@ -513,6 +575,28 @@ export class RowClientHost {
     this.#lastSeq = message.seq;
     if (message.kind === "saved" || message.kind === "bundle") {
       this.#sourceReply(message);
+      return;
+    }
+    if (message.kind === "presence" || message.kind === "editorClosed") {
+      // A pending IME composition must never postpone a revocation.
+      for (const editor of this.#editors) {
+        if (!editor.matches(message)) continue;
+        if (message.kind === "editorClosed") editor.close();
+        else editor.presence(message);
+      }
+      return;
+    }
+    if (message.kind === "snapshot" || message.kind === "edit") {
+      if (!this.#checkDeliveryCapacity(deliveryBytes)) return;
+      this.#enqueue(
+        async () => {
+          for (const editor of this.#editors) {
+            if (editor.matches(message)) await editor.receive(message);
+          }
+        },
+        true,
+        deliveryBytes,
+      );
       return;
     }
     const response = message.kind === "first" || message.kind === "refusal"
@@ -804,6 +888,7 @@ export class RowClientHost {
       for (const sub of this.#subscriptions.values()) {
         this.#request(sub, "subscribe");
       }
+      for (const editor of this.#editors) editor.connect();
       this.#pending.resend();
       this.#restoringConnection = false;
       this.#flushEvents();
@@ -883,7 +968,10 @@ export class RowClientHost {
           this.#clock.now(),
         );
         this.#reloadPlans(reloads);
-        for (const reply of message.outcomes) this.#options.onOutcome?.(reply);
+        for (const reply of message.outcomes) {
+          for (const editor of this.#editors) editor.settle(reply);
+          this.#options.onOutcome?.(reply);
+        }
         break;
       }
       case "refusal":
@@ -1111,9 +1199,9 @@ export class RowClientHost {
     this.#options.onLoadingChange?.(sub.view.subId, loading);
   }
 
-  #send(message: KnownClientMessage): void {
-    if (!this.#connected || this.#closing) return;
-    this.#options.transport.send(encodeMessage(message));
+  #send(message: KnownClientMessage): boolean {
+    if (!this.#connected || this.#closing) return false;
+    return this.#options.transport.send(encodeMessage(message));
   }
 
   #flushEvents(): void {

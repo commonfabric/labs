@@ -9,7 +9,12 @@ type Call =
     readonly bytes: Bytes;
     readonly nowMs?: number;
   }
-  | { readonly entry: "submit"; readonly bytes: Bytes; readonly nowMs: number }
+  | {
+    readonly entry: "submit";
+    readonly bytes: Bytes;
+    readonly nowMs: number;
+    readonly mode?: "mapping";
+  }
   | { readonly entry: "tick"; readonly nowMs: number }
   | { readonly entry: "unsubscribe"; readonly target: UnsubscribeTarget };
 

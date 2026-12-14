@@ -1,6 +1,10 @@
 //! Installs verified instances and sequences their authenticated events.
 
+mod collaborative;
 mod demand;
+mod editor;
+use commonfabric_core_abi::collaborative::{EDIT, Submission};
+pub(crate) use editor::Cursor;
 pub(crate) mod diagnostics;
 mod dispatch;
 use diagnostics::{Failure, report};
@@ -627,6 +631,7 @@ impl BrowserBindings {
         }
         if request.rule.is_none()
             && !refresh
+            && request.message.handler != EDIT
             && verified
                 .session_handler(HandlerId(request.target.handler))
                 .is_none()
@@ -735,6 +740,63 @@ impl BrowserBindings {
         let homes = self.roots.attach(actor, plan, world);
         let (session, viewer) =
             checked(policy.session(&browser(&self.connections, actor), 0, dictionary))?;
+        if rule.is_none() && message.handler == EDIT {
+            let Some(submission) = Submission::decode(&message.arguments) else {
+                return decline(ReasonClass::Invalid);
+            };
+            let Some(input) = self.editor_input(actor, submission.editor, verified.hash()) else {
+                return decline(ReasonClass::NotFound);
+            };
+            if !self.roots.can_read(actor)
+                || !world.may_receive_presence(dictionary, &viewer, input)
+            {
+                return decline(ReasonClass::Policy);
+            }
+            let mut result = EventOverlay::new(EventOutcome::Accepted(vec![]));
+            let version = match dispatch::edit_text(
+                &Evaluator::new(
+                    &verified,
+                    world,
+                    &session,
+                    self.identity.as_ref().ok_or("Missing mint")?,
+                    &Default::default(),
+                    &Default::default(),
+                ),
+                dictionary,
+                labels,
+                overlay,
+                &mut result,
+                dispatch::Edit {
+                    input,
+                    base: submission.base,
+                    changes: submission.changes,
+                    history: &projection.history,
+                },
+            ) {
+                Ok(Ok(version)) => version,
+                Ok(Err(commonfabric_core_ir::collaborative::Error::Stale)) => {
+                    return decline(ReasonClass::Expired);
+                }
+                Ok(Err(_)) => return decline(ReasonClass::Invalid),
+                Err(error) if error.is::<binding::Error>() => return Err(error),
+                Err(_) => return decline(ReasonClass::Policy),
+            };
+            let partition = result.upserts.last().ok_or("Missing text row")?.1.partition;
+            let disposition = Disposition::Committed {
+                positions: call::Positions {
+                    space: head.space_position + u64::from(partition == 0),
+                    user: (partition != 0)
+                        .then(|| head.partitions.get(&partition).copied().unwrap_or_default() + 1),
+                },
+                result: Shown::Value(Stored::Int(version.try_into()?)),
+                minted: vec![],
+            };
+            result.commit_decision = EventOutcome::Invocation {
+                applied: true,
+                receipt: Box::new(receipt(request, head.generation, disposition)),
+            };
+            return Ok(result);
+        }
         let home_inputs = homes.bind(
             &verified,
             world,
@@ -1066,7 +1128,7 @@ impl BrowserBindings {
             roots: &self.roots,
             sites: &self.sites,
             assets: &self.assets,
-            members: &self.seed.members,
+            host: self,
             root: self.root.as_ref().ok_or("Missing image")?,
             actor,
             session: &session,
@@ -1093,12 +1155,15 @@ impl BrowserBindings {
             Some(output) => output,
             None => query.project(&verified, &mut demand, read.worlds)?,
         };
-        let rows = world::rows(
+        let mut rows = world::rows(
             image.sequenced(),
             plan,
             actor.principal,
             demand.relations.iter().copied(),
         )?;
+        for row in &mut rows {
+            demand.mask_editor(plan, &policy.inputs, row);
+        }
         self.bind_slots(&mut policy, &demand, &applied)?;
         let support = demand.support(image.sequenced(), plan, actor.principal, &rows)?;
         let mut classes = table(read.labels, &policy, &rows)?;
@@ -1213,7 +1278,15 @@ impl BrowserBindings {
                         .slot(&id)
                         .and_then(|slot| source.row(slot))
                         .filter(|row| visible(plan, k.relation, row, peer.actor.principal))
-                        .map(|row| confirmed_row(k.relation, row));
+                        .map(|row| {
+                            let mut row = confirmed_row(k.relation, row);
+                            demand.mask_editor(
+                                plan,
+                                &self.installations[&k.lineage].inputs,
+                                &mut row,
+                            );
+                            row
+                        });
                     match (current, peer.recipient.confirmed(sub, &id)) {
                         (Some(row), prior) if prior.is_none_or(|old| old.row != row.row) => {
                             edits.push(client::RowEdit::Put(Box::new(row)));
@@ -1270,7 +1343,7 @@ impl BrowserBindings {
                         roots: &self.roots,
                         sites: &self.sites,
                         assets: &self.assets,
-                        members: &self.seed.members,
+                        host: self,
                         root,
                         actor: peer.actor,
                         session: &peer.session,
@@ -1576,6 +1649,26 @@ impl Bindings for BrowserBindings {
         let demand = Demand::new(&self.assets, plan, subscription(request, row)?, &policy)?;
         let queries = demand.mounted.iter().map(|v| plan.views[v].query).collect();
         text::install(store, &self.assets, &mut self.sites, Some((hash, &queries)))?;
+        if !plan.interface.text_contracts.is_empty() {
+            for (_, asset) in self.assets.installed_plans() {
+                let provider = asset.installed.verified();
+                if !provider.interface.text_exports.is_empty()
+                    && provider
+                        .interface
+                        .provides
+                        .keys()
+                        .any(|id| plan.interface.text_contracts.contains_key(id))
+                {
+                    let inputs = &self.installations[&provider.header.lineage].inputs;
+                    world::promote(
+                        image,
+                        store,
+                        &provider,
+                        inputs.values().map(|f| f.relation).collect(),
+                    )?;
+                }
+            }
+        }
         world::promote(image, store, plan, demand.relations)
     }
 
@@ -1609,7 +1702,7 @@ impl Bindings for BrowserBindings {
                     demand::collections(plan, plan.queries[&rule.query].inputs.iter().cloned()),
                 )?;
                 rule.handler
-            } else if is_refresh(&event.message) {
+            } else if is_refresh(&event.message) || event.message.handler == EDIT {
                 continue;
             } else {
                 let handler = HandlerId(event.target.handler);
@@ -1673,7 +1766,11 @@ impl Bindings for BrowserBindings {
     ) -> HostResult<Option<Reason>> {
         let message = &request.message;
         // Provisional references can only be resolved against the accepted prefix.
-        if request.rule.is_some() || is_refresh(message) || !message.dependencies.is_empty() {
+        if request.rule.is_some()
+            || message.handler == EDIT
+            || is_refresh(message)
+            || !message.dependencies.is_empty()
+        {
             return Ok(None);
         }
         let hash = PlanHash(request.queued().plan_hash);
@@ -1798,7 +1895,16 @@ impl Bindings for BrowserBindings {
                     fuel: NonZeroU64::MIN,
                 });
             }
-            if plan_hash == hash.0 {
+            if message.handler == EDIT {
+                if message.evidence.is_some()
+                    || message.owning_row.is_some()
+                    || !message.dependencies.is_empty()
+                    || !message.session_values.is_empty()
+                    || Submission::decode(&message.arguments).is_none()
+                {
+                    return Err(ReasonClass::Invalid);
+                }
+            } else if plan_hash == hash.0 {
                 verified
                     .session_handler(HandlerId(message.handler))
                     .ok_or(ReasonClass::NotFound)?;
@@ -2316,10 +2422,16 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
     }
     fn redeliver(
         _: ActingSession,
-        _: &crate::protocol::EventMessage,
+        message: &crate::protocol::EventMessage,
         outcome: &[u8],
     ) -> HostResult<Outcome> {
-        B::redeliver(EventOutcome::decode(outcome)?)
+        let mut outcome = B::redeliver(EventOutcome::decode(outcome)?)?;
+        if message.handler == EDIT
+            && let Outcome::Receipt(receipt) = &mut outcome
+        {
+            hide_version(receipt);
+        }
+        Ok(outcome)
     }
     fn batch(
         &mut self,
@@ -2357,6 +2469,14 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                 outcomes: rejected.into_values().collect(),
                 ..Default::default()
             });
+        }
+        if self
+            .assets
+            .entries
+            .values()
+            .any(|asset| collaborative::enabled(asset.installed.verified().executable()))
+        {
+            resources.worlds.batch.begin(resources.sequencer.store())?;
         }
         let requests = events
             .iter()
@@ -2667,6 +2787,16 @@ impl Receipts {
                     .first_chunk()
                     .ok_or(binding::Error::Format("Invalid event target"))?;
                 let target = commonfabric_core_ir::bundle::content_hash(&event.target);
+                if event.target
+                    == (commonfabric_core_store::events::EventTarget {
+                        instance: *instance,
+                        handler: EDIT,
+                        owning_row: None,
+                    })
+                    .encode()
+                {
+                    hide_version(&mut receipt);
+                }
                 receipt.event = Some(key.event.to_vec());
                 return Ok(check_delivery(
                     s,
@@ -2713,6 +2843,14 @@ impl Receipts {
                 receipt,
             ))
         })?
+    }
+}
+
+/// Only the checked field stream may disclose a text version. The logged
+/// receipt retains it for reconnecting authors.
+pub(crate) fn hide_version(receipt: &mut call::Outcome) {
+    if let Disposition::Committed { result, .. } = &mut receipt.disposition {
+        *result = Shown::Value(Stored::Unit);
     }
 }
 

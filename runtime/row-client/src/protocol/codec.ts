@@ -13,6 +13,7 @@ import {
   FrameWriter,
   readEnvelope,
 } from "./binary.ts";
+import { readEditor, writeEditor } from "./collaborative.ts";
 import type {
   ClientMessage,
   EventMessage,
@@ -114,6 +115,13 @@ const eventPlanTag = 1;
 export function encodeMessage(message: RowMessage): Bytes {
   const writer = new FrameWriter();
   switch (message.kind) {
+    case "editor":
+    case "snapshot":
+    case "edit":
+    case "presence":
+    case "editorClosed":
+      writeEditor(writer, message);
+      break;
     case "subscribe":
       writer.messageKind(0);
       writer.u32(message.subId);
@@ -504,6 +512,10 @@ function readMessage(
   kind: number,
 ): RowMessage | UnknownMessage {
   switch (kind) {
+    case 34:
+    case 35:
+    case 36:
+      return readEditor(read, kind);
     case 0: {
       const subId = read.u32();
       const requestId = positive(read.u32());

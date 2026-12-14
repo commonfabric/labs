@@ -5,9 +5,11 @@ import { decodeText, encodeText } from "../../../core/abi/host-text.mjs";
 /** Maximum size of a CRAB frame. */
 export const MAX_FRAME_BYTES = 16 * 1024 * 1024 + 64;
 
+/** Largest UTF-16 field a CRAB text snapshot can encode. */
+export const MAX_TEXT_UNITS = 32_768;
+
 const header = Uint8Array.of(0x43, 0x52, 0x41, 0x42, 1);
 const maxCollection = 65_536;
-const maxTextUnits = 32_768;
 const maxIdentifierBytes = 65_536;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -89,7 +91,7 @@ export class FrameReader {
   /** Returns text preserving each UTF-16 code unit. */
   text(): string {
     const units = this.u32();
-    if (units > maxTextUnits) throw new RangeError("Oversized text field");
+    if (units > MAX_TEXT_UNITS) throw new RangeError("Oversized text field");
     return decodeText(this.bytes(units * 2));
   }
 
@@ -226,7 +228,7 @@ export class FrameWriter {
 
   /** Writes text unchanged, including unpaired surrogates. */
   text(value: string): void {
-    if (value.length > maxTextUnits) throw new RangeError("Oversized text");
+    if (value.length > MAX_TEXT_UNITS) throw new RangeError("Oversized text");
     const bytes = encodeText(value);
     this.u32(bytes.length / 2);
     this.bytes(bytes);

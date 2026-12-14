@@ -3,8 +3,10 @@
 
 use super::*;
 use commonfabric_core_exec::{
-    Datum, Reference, Refusal,
+    Datum, Reference, Refusal, VerifiedPlan,
+    across::transfer,
     eval::{OutputRow, QueryBindings, QueryOutput},
+    members::Member,
     runtime::QueryOrder,
 };
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
@@ -20,6 +22,60 @@ pub(super) struct Provider<'a> {
     members: BTreeMap<(InterfaceId, Id, Id), Datum>,
     handles: BTreeSet<(InterfaceId, Id)>,
     mounted: BTreeMap<Id, (Id, PlanHash)>,
+}
+
+impl projection::Read<'_> {
+    // Interface rows bind the member, but their packed string may predate
+    // the latest edit. Resolve only in that member's authenticated world.
+    pub(super) fn member_text(
+        &self,
+        reader: &VerifiedPlan,
+        member: Member,
+        interface: InterfaceId,
+        field: ExportFieldId,
+        worlds: &mut Worlds,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<Datum> {
+        let asset = self
+            .assets
+            .installed_plan(member.plan)
+            .ok_or("Unknown text provider")?;
+        let provider = asset.installed.verified();
+        let policy = self.host.policy(
+            provider.executable(),
+            self.labels,
+            self.actor,
+            self.policy.time.saturating_mul(1000).try_into()?,
+        )?;
+        if policy.instance != *member.instance.as_bytes()
+            || !crate::describe::visible(
+                self.store,
+                self.actor.principal,
+                self.labels,
+                member.instance,
+            )
+        {
+            return Err("Member unavailable".into());
+        }
+        let projection = worlds.project(
+            &provider,
+            self.actor.principal,
+            &policy,
+            self.labels,
+            self.root,
+            None,
+        )?;
+        self.roots
+            .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
+        let world = &projection.world;
+        let dictionary = &mut projection.dictionary;
+        let address =
+            checked(member.resolve_text(reader, &provider, world, interface, field, false))?;
+        let (session, _) = checked(policy.session(self.session, 0, dictionary))?;
+        let value =
+            checked(world.project_text(dictionary, session.clearance(), &provider, address))?;
+        checked(transfer(&value, dictionary, labels))
+    }
 }
 
 impl<'a> Provider<'a> {
@@ -41,6 +97,7 @@ impl<'a> Provider<'a> {
             handles: BTreeSet::new(),
             mounted: Default::default(),
         };
+        let mut worlds = Worlds::default();
         let inputs = demand
             .mounted
             .iter()
@@ -55,7 +112,7 @@ impl<'a> Provider<'a> {
             })
             .collect::<BTreeSet<_>>();
         for input in inputs {
-            if let Some(binding) = read.members.get(&input.0) {
+            if let Some(binding) = read.host.seed.members.get(&input.0) {
                 let TypeDef::Reference {
                     kind: RefKind::Members { interface },
                 } = plan.types[plan.inputs[&input].ty.0 as usize]
@@ -122,6 +179,34 @@ impl<'a> Provider<'a> {
                         let Some(InterfaceCell::Value(cell)) = row.fields.get(&field.0) else {
                             return Err("Unavailable member column".into());
                         };
+                        if plan
+                            .interface
+                            .text_contracts
+                            .get(&interface)
+                            .is_some_and(|fields| fields.contains_key(field))
+                        {
+                            // A missing or refused provider withholds just the
+                            // text. Never fall back to stale interface bytes.
+                            let mut value = read
+                                .member_text(
+                                    evaluator.plan(),
+                                    Member {
+                                        instance,
+                                        plan: hash,
+                                    },
+                                    interface,
+                                    *field,
+                                    &mut worlds,
+                                    labels,
+                                )
+                                .unwrap_or_else(|_| {
+                                    Datum::new(Value::Text("".into()), labels.public())
+                                });
+                            let class = labels.intern(portable_class(read.labels, cell.label)?)?;
+                            value.label = labels.join_ids(&value.label, &class)?;
+                            fields.insert(field.0, value);
+                            continue;
+                        }
                         let packed = views::Field {
                             wrapped: false,
                             value: Some(cell.value.clone()),

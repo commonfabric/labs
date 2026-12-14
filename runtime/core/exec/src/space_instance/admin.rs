@@ -1047,6 +1047,34 @@ pub fn rehearsal(event: &BranchEvent, index: usize) -> binding::Result<(Saved, E
     Ok((saved, plan))
 }
 
+/// The directory binds singleton state to the instance's own column. A
+/// stored text also has a private read handle for the same writable field.
+fn private_column(plan: &ExecutablePlan, slot: &InputDef) -> bool {
+    use commonfabric_core_ir::plan::StorageClass;
+    match plan.types[slot.ty.0 as usize] {
+        TypeDef::Reference {
+            kind: RefKind::Writable { .. },
+        } => true,
+        TypeDef::Reference {
+            kind: RefKind::FieldRef { row_type, field },
+        } => {
+            plan.relations.values().any(|r| {
+                r.row_type == row_type
+                    && r.fields
+                        .get(&field)
+                        .is_some_and(|f| f.storage == StorageClass::CollaborativeText)
+            }) && plan.inputs.values().any(|other| {
+                matches!(
+                    plan.types[other.ty.0 as usize],
+                    TypeDef::Reference { kind: RefKind::Writable { row_type: r, field: f } }
+                        if r == row_type && f == field
+                )
+            })
+        }
+        _ => false,
+    }
+}
+
 /// Bindings supplied by the executor have passed the source's type, label
 /// and capability checks. This entry point verifies the destination slot.
 fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Binding) -> bool {
@@ -1144,18 +1172,10 @@ impl SpaceInstance {
         if bindings.keys().any(|key| !plan.inputs.contains_key(key))
             || plan.inputs.iter().any(|(id, slot)| match bindings.get(id) {
                 Some(value) => !compatible(&plan, slot, value),
-                // Compiled singleton state has a private writable handle.
-                // The directory binds it to the instance's own column.
                 None => {
                     slot.wish.is_none()
                         && slot.default.is_none()
-                        && !(operation.is_some()
-                            && matches!(
-                                plan.types[slot.ty.0 as usize],
-                                TypeDef::Reference {
-                                    kind: RefKind::Writable { .. }
-                                }
-                            ))
+                        && !(operation.is_some() && private_column(&plan, slot))
                 }
             })
         {

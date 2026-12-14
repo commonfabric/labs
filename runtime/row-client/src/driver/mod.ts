@@ -8,11 +8,13 @@ import {
   decodeRows,
   type Describe,
   type Described,
+  type EditorRequest,
   encodeDescription,
   encodeMessage,
   encodeOutcomeQuery,
   encodeResolution,
   encodeSpaceMessage,
+  encodeTextEdit,
   type EventMessage,
   type FrameMessage,
   FrameReader,
@@ -31,6 +33,8 @@ import {
   spaceReviewSigningBytes,
   spaceVerbs,
   type SubscribeMessage,
+  type TextEdit,
+  textHandler,
   type ViewWindow,
   type Welcome,
 } from "../protocol/mod.ts";
@@ -484,6 +488,16 @@ export class RowDriver {
       sessionValues: new Uint8Array(),
       dependencies: [],
     };
+  }
+
+  /** Sends a room operation or requests a fresh text baseline. */
+  editor(request: EditorRequest) {
+    this.#send(request);
+  }
+
+  /** Builds a retryable versioned edit with ordinary event identity. */
+  textEvent(edit: TextEdit, options: CallOptions = {}) {
+    return this.event(textHandler, encodeTextEdit(edit), undefined, options);
   }
 
   /** Invokes a fresh gesture using the executable that supplied its binding. */

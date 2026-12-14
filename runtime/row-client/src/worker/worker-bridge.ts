@@ -131,8 +131,14 @@ export function openWorkerCore(
         if (!result.tick) throw new Error("Missing worker tick");
         return [result.bytes, result.tick];
       },
-      submit: (bytes, nowMs) =>
-        call({ id: ++nextId, entry: "submit", bytes: bytes.slice(), nowMs }),
+      submit: (bytes, nowMs, mode) =>
+        call({
+          id: ++nextId,
+          entry: "submit",
+          bytes: bytes.slice(),
+          nowMs,
+          ...(mode && { mode }),
+        }),
       tick: (nowMs) => call({ id: ++nextId, entry: "tick", nowMs }),
       unsubscribe: (target) =>
         call({ id: ++nextId, entry: "unsubscribe", target }),

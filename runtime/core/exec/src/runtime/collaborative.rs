@@ -114,6 +114,40 @@ impl World {
                 .all(|label| may_read_text(labels, clearance, label))
     }
 
+    /// Projects a member text export under the provider's read policy.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn project_text(
+        &self,
+        labels: &mut LabelDictionary,
+        clearance: &Clearance,
+        plan: &crate::VerifiedPlan,
+        (key, field): Address,
+    ) -> Result<Datum, crate::Refusal> {
+        use crate::{Refusal, cfc};
+        let row = self.rows.get(&key).ok_or(Refusal::Missing)?;
+        let def = plan
+            .relations
+            .get(&key.relation)
+            .and_then(|r| r.fields.get(&field))
+            .ok_or(Refusal::Missing)?;
+        let mut value = cfc::project_field(
+            self,
+            (key.relation, field),
+            &def.ty,
+            row.fields.get(&field),
+            labels,
+        )?;
+        let membership = cfc::membership(self, key.relation, labels)?;
+        value.label = cfc::join(labels, &value.label, &membership)?;
+        value.label = cfc::join(labels, &value.label, &row.existence)?;
+        if !matches!(*value.value, Value::Text(_))
+            || cfc::readable(&value, clearance, labels) != Ok(true)
+        {
+            return Err(Refusal::Refused);
+        }
+        Ok(value)
+    }
+
     fn unbind(&mut self, holder: &Address) {
         if let Some(source) = self.positions.remove(holder)
             && let Some(state) = self.text.get_mut(&source)
@@ -322,8 +356,23 @@ pub mod durable {
         snapshot: &Snapshot<'_>,
         field: Field,
         labels: &mut LabelDictionary,
-        mut resolve: impl FnMut(Field) -> Result<Address>,
+        resolve: impl FnMut(Field) -> Result<Address>,
         mut label: impl FnMut(u32) -> Result<TimedLabel>,
+    ) -> Result<()> {
+        restore_bound(world, snapshot, field, labels, resolve, |_, id, _| {
+            label(id)
+        })
+    }
+
+    /// Restores positions with a class resolver scoped to each stored field.
+    /// Expiry bindings can differ between two holders of the same class.
+    pub fn restore_bound(
+        world: &mut World,
+        snapshot: &Snapshot<'_>,
+        field: Field,
+        labels: &mut LabelDictionary,
+        mut resolve: impl FnMut(Field) -> Result<Address>,
+        mut label: impl FnMut(Field, u32, &mut LabelDictionary) -> Result<TimedLabel>,
     ) -> Result<()> {
         let source = resolve(field)?;
         let floor = text::floor(snapshot, field)?;
@@ -336,8 +385,11 @@ pub mod durable {
         };
         for a in text::anchors(snapshot, field)? {
             let holder = resolve(a.holder)?;
-            let writer = label(a.writer_label)?;
-            let field_label = label(a.field_label)?;
+            if !world.rows.contains_key(&holder.0) {
+                continue;
+            }
+            let writer = label(a.holder, a.writer_label, labels)?;
+            let field_label = label(field, a.field_label, labels)?;
             let joined = offset_label(labels, &writer, &field_label)
                 .map_err(|_| Error::Format("Unresolved text label"))?;
             if let Some(value) = world
@@ -355,6 +407,46 @@ pub mod durable {
         }
         world.text.insert(source, state);
         Ok(())
+    }
+
+    /// Advances text metadata over predecessors whose ordinary rows are
+    /// already visible in this projection. Rebinds each position's label in
+    /// the receiving world's dictionary.
+    pub fn replay(world: &mut World, entry: &Staged) {
+        let mut bind = |holder: Address, source: &Address, version, value: &Datum| {
+            if !world.rows.contains_key(&source.0) {
+                return;
+            }
+            world.unbind(&holder);
+            let Some(stored) = world
+                .rows
+                .get_mut(&holder.0)
+                .and_then(|row| row.fields.get_mut(&holder.1))
+            else {
+                return;
+            };
+            if let Some(fields) = record(value) {
+                for (&slot, field) in fields {
+                    if let Value::Number(n) = &*field.value {
+                        update(stored, slot, f64::from_bits(n.bits()) as u32);
+                    }
+                }
+            }
+            let local = stored.clone();
+            world.bind(holder, source, version, &local);
+        };
+        match (&entry.change, &entry.text) {
+            (Change::Create(row, data), Some(TextWrite::Created(fields))) => {
+                for (field, source, version) in fields {
+                    bind((row.clone(), *field), source, *version, &data.fields[field]);
+                }
+            }
+            (Change::Set(row, field, value), Some(TextWrite::Position { source, version })) => {
+                bind((row.clone(), *field), source, *version, value);
+            }
+            (Change::Set(row, ..), _) if world.rows.contains_key(row) => world.apply_text(entry),
+            _ => {}
+        }
     }
 }
 

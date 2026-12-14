@@ -4,6 +4,7 @@
  */
 
 import type { Bytes, Session } from "./binary.ts";
+import type { EditorDelivery, EditorRequest } from "./collaborative.ts";
 import type { Outcome, Response } from "./outcome.ts";
 
 /** Confirmed positions in the space and the viewer's optional user partition. */
@@ -292,7 +293,8 @@ export type KnownClientMessage =
   | UnsubscribeMessage
   | EventMessage
   | SavePattern
-  | FetchSource;
+  | FetchSource
+  | EditorRequest;
 
 /** Server messages that enter the browser core. */
 export type ViewMessage =
@@ -302,7 +304,11 @@ export type ViewMessage =
   | StreamMessage;
 
 /** Messages carried from the server to its authenticated client. */
-export type KnownServerMessage = ViewMessage | SavePatternResult | SourceReply;
+export type KnownServerMessage =
+  | ViewMessage
+  | SavePatternResult
+  | SourceReply
+  | EditorDelivery;
 
 /** A length-checked envelope whose body the receiver skips. */
 export interface UnknownMessage {

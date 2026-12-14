@@ -7,12 +7,14 @@ use commonfabric_core_store::{image, sequencer::RowKey as StoredKey};
 
 #[derive(Default)]
 pub struct Worlds {
+    pub(super) batch: collaborative::Batch,
     entries: BTreeMap<(LineageId, [u8; 32]), Projection>,
     touched: BTreeSet<StoredKey>,
 }
 
 #[derive(Default)]
 pub(super) struct Projection {
+    pub history: collaborative::History,
     pub world: World,
     pub dictionary: LabelDictionary,
     pub classes: BTreeMap<u32, TimedLabel>,
@@ -21,7 +23,7 @@ pub(super) struct Projection {
     dirty: BTreeSet<StoredKey>,
     expiry: Option<i64>,
     pub expired: BTreeSet<RelationId>,
-    head: (u64, u64),
+    pub head: (u64, u64),
     position: Option<commonfabric_core_kernel::MemoPosition>,
     plan: Option<PlanHash>,
     time: u64,
@@ -281,6 +283,7 @@ impl Worlds {
     }
 
     pub(super) fn observe(&mut self, result: &EventOverlay) {
+        self.batch.decide(result.commit_decision.applied());
         for k in result
             .upserts
             .iter()
@@ -297,6 +300,7 @@ impl Worlds {
     }
 
     pub(super) fn committed(&mut self, generation: u64, batch: u64) {
+        self.batch.finish();
         // Entries with a contiguous edit stream only need the observed rows.
         self.entries.retain(|_, entry| {
             if entry.head.0 != generation || entry.head.1.checked_add(1) != Some(batch) {
@@ -377,6 +381,9 @@ impl Worlds {
             }
         }
         entry.apply(plan, verified.hash(), policy, labels, changed, rebuild)?;
+        if overlay.is_some() && collaborative::enabled(plan) {
+            self.batch.project(entry, plan, labels)?;
+        }
         Ok(entry)
     }
 }

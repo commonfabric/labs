@@ -54,7 +54,7 @@ pub(super) struct Read<'a> {
     pub roots: &'a roots::Roots,
     pub sites: &'a text::Sites,
     pub assets: &'a PlanAssets,
-    pub members: &'a BTreeMap<u32, MemberInput>,
+    pub host: &'a BrowserBindings,
     pub root: &'a image::Root,
     pub actor: ActingSession,
     pub session: &'a BrowserSession,
@@ -167,6 +167,15 @@ impl Read<'_> {
             demand.position = self.policy.position;
         }
         let plan = verified.executable();
+        let has_text = collaborative::enabled(plan);
+        if has_text {
+            // A changed position invalidates views of its holder even when
+            // only the text row changed in the ordinary image.
+            demand.cache.park();
+            self.store
+                .reader()?
+                .read(|snapshot| projection.restore_text(plan, self.labels, snapshot))?;
+        }
         self.roots
             .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
         projection.classes.insert(0, projection.dictionary.public());
@@ -174,7 +183,9 @@ impl Read<'_> {
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
         let homes = self.roots.attach(self.actor, plan, world);
-        if plan.inputs.values().any(|input| input.wish.is_some()) {
+        if !plan.interface.text_contracts.is_empty()
+            || plan.inputs.values().any(|input| input.wish.is_some())
+        {
             demand.cache.park();
         }
         let result = (|| {
@@ -272,7 +283,7 @@ impl Read<'_> {
                     };
                     let mut evaluate = || {
                         let source = q.nodes.first().and_then(|n| match n.operator {
-                            Operator::Scan { relation } if !historical => {
+                            Operator::Scan { relation } if !historical && !has_text => {
                                 Some(indexed::Source::Sqlite(snapshot, key(plan, relation)))
                             }
                             _ => None,
@@ -418,6 +429,22 @@ impl Read<'_> {
             // After checking the live sinks, send that baseline for private
             // copies only. Keep presence, labels and computed fields intact.
             for ((id, _), output) in &mut result {
+                // A shared editor receives the versioned stream separately.
+                if let Some(editors) = plan.interface.text_editors.get(id) {
+                    let template = &plan.templates[&plan.views[id]
+                        .template
+                        .ok_or("Missing text editor template")?];
+                    for hole in editors.keys() {
+                        let column = template.holes[hole].field;
+                        for row in &mut output.rows {
+                            if let Some(copy) = row.fields.get_mut(&column.0)
+                                && copy.value.is_some()
+                            {
+                                copy.value = Some(Stored::text(&Text::from("")));
+                            }
+                        }
+                    }
+                }
                 let Some(editors) = demand.session_editors.get(id) else {
                     continue;
                 };
@@ -473,6 +500,9 @@ pub(super) fn indexed(
     actor: ActingSession,
 ) -> HostResult<bool> {
     let plan = verified.executable();
+    if collaborative::enabled(plan) {
+        return Ok(false);
+    }
     let mut worlds = Worlds::default();
     let projection = worlds.project(verified, actor.principal, policy, labels, root, None)?;
     projection.classes.insert(0, projection.dictionary.public());
@@ -603,7 +633,8 @@ impl ExecSpaceCore {
         let mut policy = host.policy(plan, read.labels, actor, policy_time(read.sequencer)?)?;
         let mut demand = Demand::new(&host.assets, plan, subscription.clone(), &policy)?;
         // These inputs have no historical representation in the row log.
-        if !host.seed.members.is_empty()
+        if collaborative::enabled(plan)
+            || !host.seed.members.is_empty()
             || plan.inputs.values().any(|i| i.wish.is_some())
             || !current.controls.is_empty()
         {
@@ -614,7 +645,7 @@ impl ExecSpaceCore {
             roots: &host.roots,
             sites: &host.sites,
             assets: &host.assets,
-            members: &host.seed.members,
+            host,
             root: old.sequenced(),
             actor,
             session: &peer.session,

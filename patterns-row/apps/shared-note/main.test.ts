@@ -37,6 +37,8 @@ export const discussion =
     const bob = t.writer("Bob");
     const note = SharedNote({});
     return [
+      alice.sends(note.selectAnchors, { start: "missing", end: "missing" })
+        .refused("handler"),
       alice.sends(note.addComment, { quote: "", body: "  " }).refused(
         "handler",
       ),

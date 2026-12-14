@@ -7,22 +7,57 @@ import type { Page } from "playwright-core";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { provision } from "../demo/serve.ts";
+import type { SessionSigners } from "../demo/session.ts";
 import { commitGesture } from "../scripts/browser-transfers.ts";
 import { build } from "../scripts/build-browser.ts";
-import { decodeServerMessage } from "../src/protocol/mod.ts";
+import { authenticateSocket, sessionSocket } from "../src/host/transport.ts";
+import { didFromDigest, parseDid } from "../src/identity/mod.ts";
+import {
+  decodeClientMessage,
+  decodeResolution,
+  decodeServerMessage,
+  decodeSpaceMessage,
+  decodeTextEdit,
+  type EditorRequest,
+  encodeMessage,
+  encodeResolution,
+  encodeSpaceMessage,
+  spaceArguments,
+  spaceReviewEvidence,
+  spaceReviewSigningBytes,
+  spaceVerbs,
+  type TextEdit,
+  textHandler,
+} from "../src/protocol/mod.ts";
 import { chrome, root, unitOnly, withShell } from "./browser.ts";
+
+import { receive } from "./directory.ts";
 
 const workspace = fromFileUrl(root);
 const exact = { exact: true };
 
 /** Tracks each document's connection and all outcomes across navigation. */
 async function open(page: Page, url: string, errors: string[]) {
+  await page.addInitScript(controlWire);
+  const edits: TextEdit[] = [];
+  let publication: EditorRequest | undefined;
   page.on("pageerror", (error) => errors.push(error.message));
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(message.text());
   });
   page.on("websocket", (socket) => {
     socket.on("socketerror", (error) => errors.push(String(error)));
+    socket.on("framesent", ({ payload }) => {
+      if (typeof payload === "string") return;
+      const message = decodeClientMessage(new Uint8Array(payload));
+      if (message.kind === "event" && message.handler === textHandler) {
+        edits.push(decodeTextEdit(message.arguments));
+      }
+      if (message.kind === "editor" && message.action === "publish") {
+        publication = message;
+      }
+    });
     socket.on("framereceived", ({ payload }) => {
       if (typeof payload === "string") {
         errors.push("Unexpected text frame.");
@@ -46,7 +81,7 @@ async function open(page: Page, url: string, errors: string[]) {
       reload ? page.reload() : page.goto(url),
     ]);
     expect(response?.status()).toBe(200);
-    await page.locator("body[data-ready=true]").waitFor();
+    await page.locator("cf-code-editor[data-version] textarea").waitFor();
     const identity = await page.getByLabel("Development identity").inputValue();
     return { socket, identity };
   }
@@ -62,7 +97,22 @@ async function open(page: Page, url: string, errors: string[]) {
     page,
     identity: connection.identity,
     title: input("Note title"),
-    content: textarea("Note content"),
+    content: page.locator("cf-code-editor textarea"),
+    edits,
+    get publication() {
+      return publication;
+    },
+    get socket() {
+      return connection.socket;
+    },
+    hold: () =>
+      page.evaluate(() => {
+        document.dispatchEvent(new Event("hold-events"));
+      }),
+    release: () =>
+      page.evaluate(() => {
+        document.dispatchEvent(new Event("release-events"));
+      }),
     input,
     textarea,
     button,
@@ -79,19 +129,209 @@ async function open(page: Page, url: string, errors: string[]) {
 /** One viewer's signed tab and note controls. */
 type Viewer = Awaited<ReturnType<typeof open>>;
 
+/** Delays outgoing events at the real socket while peer edits keep arriving. */
+function controlWire() {
+  globalThis.WebSocket = class extends WebSocket {
+    #held: Uint8Array<ArrayBuffer>[] | undefined;
+
+    constructor(...args: ConstructorParameters<typeof WebSocket>) {
+      super(...args);
+      document.addEventListener("hold-events", () => {
+        this.#held = [];
+      });
+      document.addEventListener("release-events", () => {
+        for (const bytes of this.#held ?? []) super.send(bytes);
+        this.#held = undefined;
+        delete document.documentElement.dataset.held;
+      });
+      document.addEventListener("publish", (event) => {
+        if (event instanceof CustomEvent) {
+          super.send(new Uint8Array(event.detail));
+        }
+      });
+    }
+
+    override send(data: Parameters<WebSocket["send"]>[0]) {
+      // Let session-only selection refreshes through after the edit.
+      if (
+        this.#held?.length === 0 && data instanceof Uint8Array && data[5] === 3
+      ) {
+        this.#held.push(
+          new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice(),
+        );
+        document.documentElement.dataset.held = String(this.#held.length);
+        return;
+      }
+      super.send(data);
+    }
+  };
+}
+
+/** Signs an actual directory revocation as the space owner. */
+async function revoke(url: string, space: string, signers: SessionSigners) {
+  const { identity, keys: [key, writer] } = signers;
+  const socket = await sessionSocket(url, identity);
+  const closed = Promise.withResolvers<void>();
+  socket.onclose = () => closed.resolve();
+  try {
+    await authenticateSocket(socket, { identity, key });
+    const did = didFromDigest(Uint8Array.fromHex(space));
+    socket.send(encodeResolution({
+      kind: "resolve",
+      requestId: 1,
+      address: `cf://${new URL(url).host}/${did}/~space`,
+    }));
+    const resolved = decodeResolution(await receive(socket));
+    if (resolved.kind !== "resolved" || resolved.result.kind !== "found") {
+      throw new Error("Cannot resolve space instance");
+    }
+    const verbId = spaceVerbs.revoke;
+    socket.send(
+      encodeSpaceMessage({ kind: "review", requestId: 2, space, verbId }),
+    );
+    const review = decodeSpaceMessage(await receive(socket));
+    if (review.kind !== "nonce") throw new Error("Missing revoke review");
+    const args = spaceArguments(
+      new Map([[1, { kind: "bytes", value: parseDid(writer.did)! }]]),
+    );
+    const signed = spaceReviewSigningBytes({
+      space,
+      verbId,
+      arguments: args,
+      nonce: review.nonce,
+      gestureTimeMs: BigInt(Date.now()),
+      surface: "terminal",
+    });
+    socket.send(encodeMessage({
+      kind: "event",
+      space,
+      instance: resolved.result.entity,
+      handler: verbId,
+      clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+      createdAtMs: Date.now(),
+      arguments: args,
+      sessionValues: new Uint8Array(),
+      dependencies: [],
+      evidence: spaceReviewEvidence(signed, key.sign(signed)),
+    }));
+    const reply = decodeServerMessage(await receive(socket));
+    if (reply.kind !== "frame" || reply.outcomes[0]?.kind !== "committed") {
+      throw new Error("Writer revocation failed");
+    }
+  } finally {
+    socket.close();
+    await closed.promise;
+  }
+}
+
+/** Opens two signed Chrome sessions using one directory, including across restarts. */
+async function direct(
+  dir: string,
+  visit: (
+    alice: Viewer,
+    bob: Viewer,
+    remove: () => Promise<void>,
+  ) => Promise<void>,
+) {
+  await using resources = new AsyncDisposableStack();
+  const { child, ids: [space], signers } = await provision(
+    resources,
+    [{ dir }],
+    dir,
+    new URL("runtime/core/target/debug/commonfabric-row-server", root),
+  );
+  await chrome(async (page) => {
+    const errors: string[] = [];
+    const peer = await page.context().browser()!.newPage();
+    const origin = child.native;
+    async function connect(tab: Page, viewer: number) {
+      const seed = (await Deno.readFile(join(dir, `viewer-${viewer}.seed`)))
+        .toHex();
+      await tab.addInitScript(({ origin, value }) => {
+        if (location.origin === origin) {
+          sessionStorage.setItem("row-fixture", value);
+        }
+      }, {
+        origin,
+        value: JSON.stringify({ seed, identity: signers.identity, space }),
+      });
+      return await open(tab, origin + "/?viewer=" + viewer, errors);
+    }
+    try {
+      const [alice, bob] = await Promise.all([
+        connect(page, 0),
+        connect(peer, 1),
+      ]);
+      await visit(alice, bob, () => revoke(origin, space, signers));
+      await Promise.all([page.close(), peer.close()]);
+      expect(errors).toEqual([]);
+    } catch (error) {
+      console.error(errors);
+      throw error;
+    }
+  }, ["--disable-updater-scheduler"]);
+}
+
+/** Checks the actual displayed selection in UTF-16 code units. */
+async function select(viewer: Viewer, from: number, to = from) {
+  await viewer.content.evaluate((node, { from, to }) => {
+    if (!(node instanceof HTMLTextAreaElement)) {
+      throw new TypeError("Expected a textarea");
+    }
+    node.focus();
+    node.setSelectionRange(from, to);
+  }, { from, to });
+}
+
+/** Waits for an authoritative version and compares the editor's rendered text. */
+async function confirmed(viewer: Viewer, version: number, text: string) {
+  await viewer.page.locator(
+    `cf-code-editor[data-version="${version}"][data-pending=false]`,
+  ).waitFor();
+  expect(await viewer.content.inputValue()).toBe(text);
+}
+
+/** Requires the highlighted range and the thread excerpt to agree with the document. */
+async function highlight(viewer: Viewer, from: number, text: string) {
+  const to = from + text.length;
+  const mark = viewer.page.locator(
+    `cf-code-editor mark[data-from="${from}"][data-to="${to}"]`,
+  );
+  await mark.waitFor({ state: "attached" });
+  expect(await mark.textContent()).toBe(text);
+  if (text) {
+    expect(await mark.isVisible()).toBe(true);
+    await viewer.page.locator("article blockquote").filter({ hasText: text })
+      .waitFor();
+  }
+}
+
+/** Selects the signed sibling's current caret or selection. */
+function caret(viewer: Viewer, peer: Viewer, from: number, to = from) {
+  const principal = parseDid(peer.identity)!.toHex();
+  return viewer.page.locator(
+    `cf-code-editor [data-caret="${principal}"][data-from="${from}"][data-to="${to}"]`,
+  );
+}
+
+/** Builds the shipped note using the native compiler and real browser Wasm. */
+async function install(dir: string) {
+  await build(
+    join(workspace, "patterns-row/apps/shared-note/main.tsx"),
+    dir,
+    "127.0.0.1:0",
+    undefined,
+    true,
+    undefined,
+    "rust",
+  );
+}
+
 /** Compiles the shipped source and serves it with an empty database. */
 async function exercise(visit: (alice: Viewer, bob: Viewer) => Promise<void>) {
   const dir = await Deno.makeTempDir();
   try {
-    await build(
-      join(workspace, "patterns-row/apps/shared-note/main.tsx"),
-      dir,
-      "127.0.0.1:0",
-      undefined,
-      true,
-      undefined,
-      "rust",
-    );
+    await install(dir);
     await withShell([
       "runtime/row-client/integration/source-shell.ts",
       "--cache-assets",
@@ -158,11 +398,10 @@ describe("shared-note", { ignore: unitOnly }, () => {
       expect(await alice.content.inputValue()).toBe(markdown);
       expect(await bob.content.inputValue()).toBe(markdown);
       await bob.button("Hide preview").click();
-      await bob.content.press("Control+End");
-      await bob.content.press("Home");
+      await select(bob, markdown.indexOf("Bring"));
       await bob.content.press("Delete");
       await bob.content.pressSequentially("Please b");
-      await bob.content.press("End");
+      await select(bob, (await bob.content.inputValue()).length);
       await bob.content.pressSequentially(" and *mint*");
       await alice.page.locator("cf-markdown em").filter({ hasText: "mint" })
         .waitFor();
@@ -226,7 +465,8 @@ describe("shared-note", { ignore: unitOnly }, () => {
         expect(await viewer.content.inputValue()).toBe(revision);
       }
       await alice.page.setViewportSize({ width: 390, height: 844 });
-      const editor = await alice.page.locator("section").boundingBox();
+      const editor = await alice.page.locator("section:has(cf-code-editor)")
+        .boundingBox();
       const discussion = await alice.page.locator("aside").boundingBox();
       expect(discussion!.y).toBeGreaterThanOrEqual(editor!.y + editor!.height);
       expect(discussion!.x + discussion!.width).toBeLessThanOrEqual(390);
@@ -248,6 +488,224 @@ describe("shared-note", { ignore: unitOnly }, () => {
           .waitFor();
         expect(await viewer.page.getByText(reply, exact).count()).toBe(0);
       }
+
+      // Reload after the shell has persisted an edit but before the
+      // server sees its event. The original retry ID must settle once.
+      const version = Number(
+        await alice.page.locator("cf-code-editor")
+          .getAttribute("data-version"),
+      );
+      await select(alice, revision.length);
+      await alice.hold();
+      await alice.content.press("!");
+      await alice.page.locator("html[data-held='1']").waitFor({
+        state: "attached",
+      });
+      await alice.reload();
+      for (const viewer of viewers) {
+        await confirmed(viewer, version + 1, revision + "!");
+      }
     });
+  });
+
+  it("maps concurrent typing, selected passages and carets through restart and revocation", async () => {
+    const dir = await Deno.makeTempDir();
+    try {
+      await install(dir);
+      let version = 0;
+      let text = "";
+      await direct(dir, async (alice, bob) => {
+        const viewers = [alice, bob];
+        const synced = () =>
+          Promise.all(viewers.map((v) => confirmed(v, version, text)));
+        await synced();
+        await alice.input("Display name").fill("Alice");
+        await alice.input("Display name").blur();
+        await bob.input("Display name").fill("Bob");
+        await bob.input("Display name").blur();
+        await alice.page.locator("[data-peer]").filter({ hasText: "Bob" })
+          .waitFor();
+        await bob.page.locator("[data-peer]").filter({ hasText: "Alice" })
+          .waitFor();
+
+        // Delay Bob by a generated number of committed edits, first at
+        // the same offset, then on opposite ends of the document.
+        for (const word of ["tea", "cake"]) {
+          await select(bob, text.length);
+          await bob.hold();
+          const base = version;
+          await bob.content.pressSequentially(word);
+          await bob.page.locator("html[data-held='1']").waitFor({
+            state: "attached",
+          });
+          expect(await bob.content.inputValue()).toBe(text + word);
+          await select(alice, 0);
+          const count = (base * 3 + 1) % 5 + 1;
+          for (let i = 0; i < count; i++) {
+            await alice.content.press("X");
+            text = "X" + text;
+            await confirmed(alice, ++version, text);
+          }
+          await bob.page.locator(
+            `cf-code-editor[data-version="${version}"][data-pending=true]`,
+          ).waitFor();
+          expect(await bob.content.inputValue()).toBe(text + word);
+          await bob.release();
+          text += word;
+          version += 2;
+          await synced();
+          expect(bob.edits.at(-2)?.base).toBe(BigInt(base));
+          expect(bob.edits.at(-1)?.base).toBe(BigInt(version - 1));
+          await caret(alice, bob, text.length).waitFor();
+          if (base) await caret(bob, alice, count).waitFor();
+        }
+
+        // The browser produces interim composition text, then commits once.
+        await select(bob, 0);
+        const sent = bob.edits.length;
+        await bob.content.evaluate((node) => {
+          if (!(node instanceof HTMLTextAreaElement)) {
+            throw new TypeError("Expected textarea");
+          }
+          const base = node.value;
+          node.dispatchEvent(new CompositionEvent("compositionstart"));
+          for (const syllable of ["あ", "朝"]) {
+            node.value = syllable + base;
+            node.setSelectionRange(1, 1);
+            node.dispatchEvent(new InputEvent("input", { isComposing: true }));
+          }
+          node.dispatchEvent(
+            new CompositionEvent("compositionend", { data: "朝" }),
+          );
+        });
+        text = "朝" + text;
+        version++;
+        await synced();
+        expect(bob.edits.length).toBe(sent + 1);
+        expect(bob.edits.at(-1)?.changes).toEqual([{
+          from: 0,
+          to: 0,
+          insert: "朝",
+        }]);
+
+        const start = text.indexOf("tea");
+        await select(bob, 0);
+        await bob.hold();
+        await bob.content.press("Y");
+        await bob.page.locator("html[data-held='1']").waitFor({
+          state: "attached",
+        });
+        await select(alice, start, start + 3);
+        await alice.page.getByText("Comment on selection", exact).waitFor();
+        await caret(bob, alice, start + 1, start + 4).waitFor();
+        await alice.textarea("Comment").fill("Brew now?");
+        await bob.release();
+        text = "Y" + text;
+        version++;
+        await synced();
+        await alice.click("Post comment");
+        for (const viewer of viewers) await highlight(viewer, start + 1, "tea");
+
+        // Check both sides of the range and the visible mapping of an
+        // unconfirmed insertion. A deletion shifts the anchors back again.
+        await select(bob, 0);
+        await bob.hold();
+        await bob.content.press("Z");
+        await highlight(bob, start + 2, "tea");
+        await select(bob, start + 2, start + 5);
+        await bob.page.getByText("Syncing selection…", exact).waitFor();
+        await bob.release();
+        await bob.page.getByText("Comment on selection", exact).waitFor();
+        text = "Z" + text;
+        version++;
+        await synced();
+        for (const viewer of viewers) await highlight(viewer, start + 2, "tea");
+        for (
+          const [at, key, passage] of [
+            [0, "Delete", "tea"],
+            [start + 1, "A", "Atea"],
+            [start + 3, "B", "AtBea"],
+            [start + 6, "C", "AtBea"],
+          ] as const
+        ) {
+          await select(bob, at);
+          await bob.content.press(key);
+          text = text.slice(0, at) +
+            (key === "Delete" ? text.slice(at + 1) : key + text.slice(at));
+          version++;
+          await synced();
+          for (const viewer of viewers) {
+            await highlight(viewer, start + 1, passage);
+          }
+        }
+
+        // A malformed position removes Bob from the room. Neither editor
+        // depends on successful presence admission to keep editing.
+        await caret(alice, bob, start + 7).waitFor();
+        const publication = bob.publication;
+        if (publication?.action !== "publish") {
+          throw new Error("Missing peer publication");
+        }
+        const invalid = encodeMessage({ ...publication, to: text.length + 1 });
+        await bob.page.evaluate((bytes) => {
+          document.dispatchEvent(new CustomEvent("publish", { detail: bytes }));
+        }, Array.from(invalid));
+        for (const viewer of viewers) {
+          await viewer.page.locator("[data-peer]").waitFor({
+            state: "detached",
+          });
+          await select(viewer, text.length);
+          await viewer.content.press("!");
+          text += "!";
+          version++;
+          await synced();
+          expect(await viewer.page.locator("[data-caret]").count()).toBe(0);
+        }
+      });
+
+      // Reopen the same SQLite directory in a new native server process.
+      await direct(dir, async (alice, bob, remove) => {
+        const start = text.indexOf("AtBea");
+        for (const viewer of [alice, bob]) {
+          await confirmed(viewer, version, text);
+          await highlight(viewer, start, "AtBea");
+          await viewer.page.getByText("Brew now?", exact).waitFor();
+        }
+        await select(alice, start, start + 5);
+        await caret(bob, alice, start, start + 5).waitFor();
+        await alice.content.press("Backspace");
+        text = text.slice(0, start) + text.slice(start + 5);
+        version++;
+        for (const viewer of [alice, bob]) {
+          await confirmed(viewer, version, text);
+          await highlight(viewer, start, "");
+        }
+        await select(bob, 1);
+        await caret(alice, bob, 1).waitFor();
+        await caret(bob, alice, start).waitFor();
+        await remove();
+        for (const viewer of [alice, bob]) {
+          await viewer.page.locator("[data-peer]").waitFor({
+            state: "detached",
+          });
+          expect(await viewer.page.locator("[data-caret]").count()).toBe(0);
+        }
+        expect(bob.socket.isClosed()).toBe(true);
+
+        // Changing membership retires the directory's live engine. Rejoin
+        // as the owner and make sure new edits and carets stay private.
+        await alice.reload();
+        await confirmed(alice, version, text);
+        await select(alice, text.length);
+        await alice.content.press("?");
+        await confirmed(alice, version + 1, text + "?");
+        for (const viewer of [alice, bob]) {
+          expect(await viewer.page.locator("[data-peer]").count()).toBe(0);
+          expect(await viewer.page.locator("[data-caret]").count()).toBe(0);
+        }
+      });
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
   });
 });

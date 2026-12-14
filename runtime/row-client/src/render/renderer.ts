@@ -153,6 +153,14 @@ export interface RendererOptions {
   readonly onDeferredIssue?: (issue: SinkIssue) => void;
 
   readonly components?: ComponentBindingRegistry;
+
+  /** Binds a code editor to the coordinates of its value hole. */
+  readonly bindEditor?: (
+    element: DomElement,
+    planHash: string,
+    view: number,
+    hole: HoleId,
+  ) => (() => void) | undefined;
 }
 
 /** Applies decoded changes to reusable templates under a single DOM root. */
@@ -380,6 +388,7 @@ export class Renderer {
     try {
       return this.#bindTemplate(
         blueprint,
+        entry.definition.view,
         instance,
         templateKey,
         cleanups,
@@ -398,6 +407,7 @@ export class Renderer {
   /** Binds the clone and records each resource as soon as it is acquired. */
   #bindTemplate(
     blueprint: Blueprint,
+    view: number,
     instance: InstanceRef,
     templateKey: TemplateKey,
     cleanups: (() => void)[],
@@ -407,6 +417,22 @@ export class Renderer {
       blueprint.tree.cloneNode(true);
     const holes = new Map<HoleId, readonly HoleWriter[]>();
     const components = this.#options.components;
+    if (this.#options.bindEditor) {
+      for (const [hole, targets] of blueprint.holes) {
+        for (const { path, component, name } of targets) {
+          if (!component || name !== "value") continue;
+          const element = atPath(fragment, path) as DomElement;
+          if (element.localName !== "cf-code-editor") continue;
+          const release = this.#options.bindEditor(
+            element,
+            templateKey.planHash,
+            view,
+            hole,
+          );
+          if (release) cleanups.push(release);
+        }
+      }
+    }
     for (const [hole, targets] of blueprint.holes) {
       holes.set(
         hole,

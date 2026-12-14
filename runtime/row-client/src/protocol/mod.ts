@@ -121,3 +121,15 @@ export {
   type MaterialRequest,
   type MaterialResponse,
 } from "./material.ts";
+export {
+  decodeTextEdit,
+  type EditorAddress,
+  type EditorDelivery,
+  type EditorRequest,
+  encodeTextEdit,
+  type Peer,
+  type Presence,
+  type Replacement,
+  type TextEdit,
+  textHandler,
+} from "./collaborative.ts";

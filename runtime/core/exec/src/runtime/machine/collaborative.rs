@@ -225,3 +225,81 @@ impl Machine<'_, '_, '_> {
         Ok(Some(TextWrite::Edit(edit)))
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Evaluator<'_> {
+    /// Applies the field write checker to the mapped string of a browser edit.
+    /// The editor supplies no handler identity or evidence of its own.
+    pub fn admit_text(
+        &self,
+        input: InputId,
+        mapped: Text,
+        labels: &mut LabelDictionary,
+    ) -> Result<crate::runtime::Staged, crate::Refusal> {
+        let link = self.input(input, labels)?;
+        let value = Datum::new(Value::Text(mapped), labels.public());
+        let (mut run, _) = execute(
+            self,
+            self.world,
+            FunctionId(u32::MAX),
+            vec![link, value],
+            ExecutionOrigin::Editor(input),
+            labels,
+            16_777_216,
+        )?;
+        let clearance = self.session.clearance();
+        crate::cfc::event_admitted(&run, clearance, labels)?;
+        let entry = run.changes.pop().ok_or(crate::Refusal::Refused)?;
+        let crate::runtime::Destination::Field(relation, _) = entry.destination else {
+            return Err(crate::Refusal::Refused);
+        };
+        crate::cfc::check_roles(
+            self.plan(),
+            relation,
+            self.policies,
+            self.writer_authority.get(&relation),
+            clearance,
+            labels,
+        )?;
+        Ok(entry)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Machine<'_, '_, '_> {
+    pub(super) fn stage_editor(&mut self, input: InputId, mut args: Vec<Datum>) -> Step<()> {
+        use crate::runtime::{Destination, Staged};
+        let mapped = args.pop().ok_or_else(Failure::invalid_value)?;
+        let link = args.pop().ok_or_else(Failure::invalid_value)?;
+        let Reference::Field {
+            row,
+            field,
+            writable: true,
+        } = Self::reference(&link)?
+        else {
+            return Err(Failure::invalid_value());
+        };
+        let relation = &self.plan.relations[&row.relation];
+        if relation.fields[field].storage != StorageClass::CollaborativeText
+            || relation.scope == Scope::PerSession
+            || matches!(relation.kind, RowKind::Statement { .. })
+        {
+            return Err(Failure::invalid_value());
+        }
+        self.read_field(row, *field, &link)?;
+        let mut value = self.prepare_write(mapped)?;
+        value.label = self.operation_label()?;
+        self.overlay.staged.push(Staged {
+            label: value.label.clone(),
+            change: crate::runtime::Change::Set(row.clone(), *field, value),
+            destination: Destination::Field(row.relation, *field),
+            text: None,
+            site: InstructionSite {
+                function: FunctionId(u32::MAX),
+                block_path: vec![],
+                instruction: input.0,
+            },
+        });
+        Ok(())
+    }
+}
