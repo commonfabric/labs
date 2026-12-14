@@ -474,6 +474,114 @@ describe("host", () => {
     }
   });
 
+  describe("whenSettled()", () => {
+    it("waits for every baseline, the worker reply and the rendered text", async () => {
+      const f = fixture();
+      f.open();
+      const result = spy(() => f.text());
+      const settled = f.host.whenSettled().then(result);
+      f.scheduler.paint();
+      await Promise.resolve();
+      expect(result.calls).toHaveLength(0);
+
+      f.open(2);
+      f.stage([mountScreen, setHole(1, 0, "first")]);
+      f.transport.receive(first(f.transport.subscriptions()[0]!));
+      f.scheduler.paint();
+      f.scheduler.paint();
+      await Promise.resolve();
+      expect(result.calls).toHaveLength(0);
+
+      const worker = Promise.withResolvers<Bytes>();
+      const delivered = Promise.withResolvers<void>();
+      f.onDeliver(() => worker.promise);
+      f.onTick(() => delivered.resolve());
+      f.stage([setHole(1, 0, "both")]);
+      f.transport.receive(first(f.transport.subscriptions()[1]!, 2n));
+      f.scheduler.paint();
+      await Promise.resolve();
+      expect(result.calls).toHaveLength(0);
+      expect(f.text()).toBe("first");
+      worker.resolve(success());
+      await worker.promise;
+      f.scheduler.paint();
+      await delivered.promise;
+      expect(result.calls).toHaveLength(0);
+      f.scheduler.paint();
+      expect(await settled).toBe("both");
+      await f.host.close();
+    });
+
+    it("extends a pending flush across busy, committed and refused actions", async () => {
+      const f = fixture();
+      f.show();
+      const result = spy(() => f.text());
+      const settled = f.host.whenSettled().then(result);
+      f.submit({ event: event("a"), changes: [setHole(1, 0, "predicted")] });
+      f.scheduler.paint();
+      await Promise.resolve();
+      expect(result.calls).toHaveLength(0);
+      f.transport.receive(frame(2n, [
+        { kind: "busy", clientEventId: id("a"), retryAfterMs: 10 },
+      ]));
+      f.scheduler.paint();
+      f.scheduler.paint();
+      await Promise.resolve();
+      expect(result.calls).toHaveLength(0);
+      f.scheduler.advance(10);
+      expect(f.transport.events()).toHaveLength(2);
+      f.stage([setHole(1, 0, "committed")]);
+      f.transport.receive(frame(3n, [committed("a")]));
+      expect(f.text()).toBe("predicted");
+      f.scheduler.paint();
+      expect(f.text()).toBe("committed");
+      f.submit({ event: event("b"), changes: [] });
+      f.scheduler.paint();
+      await Promise.resolve();
+      expect(result.calls).toHaveLength(0);
+      f.stage([setHole(1, 0, "refused")]);
+      f.transport.receive(frame(4n, [{
+        kind: "refused",
+        generation: 1n,
+        clientEventId: id("b"),
+        reason: { class: "policy" },
+      }]));
+      await Promise.resolve();
+      expect(result.calls).toHaveLength(0);
+      f.scheduler.paint();
+      f.scheduler.paint();
+      expect(await settled).toBe("refused");
+      await f.host.close();
+    });
+
+    it("rejects a refused initial subscription instead of reporting a ready view", async () => {
+      const f = fixture();
+      f.open();
+      const settled = f.host.whenSettled();
+      f.transport.receive({
+        kind: "refusal",
+        seq: 1n,
+        subId: 1,
+        requestId: f.transport.subscriptions()[0]!.requestId,
+        reason: "refused",
+      });
+      f.scheduler.paint();
+      await expect(settled).rejects.toThrow("Row subscription refused");
+      await f.host.close();
+    });
+
+    it("rejects callers when the view closes before the next paint", async () => {
+      const f = fixture();
+      f.show();
+      const settled = f.host.whenSettled();
+      const closing = f.host.close();
+      await expect(settled).rejects.toThrow("Row session closed");
+      await closing;
+      await expect(f.host.whenSettled()).rejects.toThrow("Row session closed");
+      expect(f.scheduler.frames.size).toBe(0);
+    });
+  });
+
   describe("source on demand", () => {
     const bundle = {
       entry: "a.ts",
@@ -742,6 +850,7 @@ describe("host", () => {
         return success();
       });
       f.transport.receive(frame(2n));
+      const settled = f.host.whenSettled().then(f.text);
       f.scheduler.advance(0);
       f.transport.receive(frame(3n));
       f.transport.receive(frame(4n));
@@ -758,6 +867,8 @@ describe("host", () => {
         "deliver",
         "tick",
       ]);
+      f.scheduler.paint();
+      expect(await settled).toBe("4");
       await f.host.close();
     });
 

@@ -1,9 +1,6 @@
 /** Product navigation beside one canonical address component. */
 
-import {
-  encodeAddressComponent,
-  parseAddressStrict,
-} from "@commonfabric/row-client/address";
+import { rowPath } from "@commonfabric/row-client/address";
 
 /** State local to the shell displaying a canonical address. */
 export interface RowLocation {
@@ -19,8 +16,7 @@ export interface RowLocation {
 
 /** Builds a fresh location without inheriting the previous query or fragment. */
 export function rowLocation(base: URL, state: RowLocation) {
-  const address = encodeAddressComponent(parseAddressStrict(state.address));
-  const url = new URL((state.embed ? "/.embed/row/" : "/row/") + address, base);
+  const url = new URL(rowPath(state.address, state.embed), base);
   if (state.panel) {
     if (!["members", "history", "inspector"].includes(state.panel)) {
       throw new Error("Unknown panel");

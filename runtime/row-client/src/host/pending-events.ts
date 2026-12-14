@@ -53,6 +53,11 @@ export class PendingEvents {
   readonly #events = new Map<string, Pending>();
   #replaying = false;
 
+  /** Whether an invocation still needs a terminal reply, including retries. */
+  get pending() {
+    return this.#events.size > 0;
+  }
+
   /** Returns the target space of an event retained for settlement. */
   spaceFor(clientEventId: string): string | undefined {
     return this.#events.get(clientEventId)?.space;
@@ -76,6 +81,15 @@ export class PendingEvents {
     }
     this.#add(0, event, bytes, action.label);
     if (action.held) this.hold(action.clientEventId, true);
+  }
+
+  /** Action labels and identifiers without copying the queued wire images. */
+  get actions(): UnconfirmedAction[] {
+    const actions = [];
+    for (const { action, transmission } of this.#events.values()) {
+      if (action && transmission) actions.push({ ...action });
+    }
+    return actions;
   }
 
   /** Projects only unsettled wire images and their action labels. */
@@ -327,14 +341,7 @@ export class PendingEventsStore {
 
   /** Returns the exact ordered list for a storage failure prompt. */
   get actions(): UnconfirmedAction[] {
-    return [...this.#restored.snapshot(), ...this.#live.snapshot()].map(
-      ({ clientEventId, space, instance, label }) => ({
-        clientEventId,
-        space,
-        instance,
-        label,
-      }),
-    );
+    return this.#restored.actions.concat(this.#live.actions);
   }
 
   /** Records a gesture before transport, including events paused for a plan. */

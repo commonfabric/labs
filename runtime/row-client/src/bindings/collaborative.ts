@@ -38,6 +38,9 @@ export interface EditorHost {
   /** Shared DATA-82 mapping in the browser worker. */
   readonly core: CoreBridge;
 
+  /** Includes asynchronous selection painting in view settlement. */
+  trackPaint?(paint: Promise<void>): void;
+
   /** Sends a transient control message. */
   send(message: EditorRequest): boolean;
 
@@ -498,8 +501,9 @@ export class CollaborativeEditor {
         this.#surface.paint(mapped.marks, mapped.peers);
       }
     };
-    draw().catch(() => {
+    const paint = draw().catch(() => {
       if (stamp === this.#paint) this.#surface.paint([], []);
     });
+    this.#host.trackPaint?.(paint);
   }
 }

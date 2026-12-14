@@ -186,10 +186,18 @@ export async function mountPattern(
         send(bytes) {
           const message = decodeClientMessage(bytes);
           if (message.kind !== "event") return transport.send(bytes);
-          session.submit(message, "Pattern action");
+          // The journal owns retransmission after a busy reply.
+          if (
+            !session.pending.some((e) =>
+              e.clientEventId === message.clientEventId
+            )
+          ) {
+            session.submit(message, "Pattern action");
+          }
           return true;
         },
       },
+      hasPendingReplay: () => session.pending.length > 0,
       onOutcome: (outcome) => session.settle(outcome),
       onError: report,
       onRenderIssues: (issues) => report(new Error(JSON.stringify(issues))),
@@ -197,7 +205,12 @@ export async function mountPattern(
         report(new Error("Pattern subscription refused")),
     });
     host.subscribe(sub);
-    return { socket, close: () => host.close(), send: live.send.bind(live) };
+    return {
+      socket,
+      whenSettled: () => host.whenSettled(),
+      close: () => host.close(),
+      send: live.send.bind(live),
+    };
   } catch (error) {
     socket.close();
     throw error;
