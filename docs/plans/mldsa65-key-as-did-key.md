@@ -75,10 +75,12 @@ longer than the key in base64url, and the 57-character identifier is no longer
 sent beside it. Three carriers cost more than that:
 
 - A delegation's envelope is binary, with its signature as bytes and its `iss`
-  as text. The key becomes base58btc text inside bytes that a JSON carrier then
-  encodes again.
+  as text, as UCAN defines it. A delegation keeps that standard form wherever it
+  is presented as a proof, so the key is base58btc text inside bytes that a JSON
+  carrier then encodes again. This is the 670 bytes in the table.
 - A routed statement is binary in the same way, and its principal is text. With
-  the `did:key` there it is 669 bytes longer.
+  the `did:key` there it is 669 bytes longer. No standard fixes how it travels,
+  so its key is encoded once: see "Open".
 - An HTTP request names its signer twice, in `CF-User-DID` and percent-encoded
   in the `proof-did` of `CF-Request-Auth`, so it carries the key twice.
 
@@ -196,8 +198,8 @@ its clients open Memory at the toolshed, which verifies each `session.open` or
 `connection.auth` itself.
 
 With the router off no routed record is signed with an ML-DSA-65 key. Step 5 and
-the open question about a routed record's principal are therefore settled with
-the router's own change, and do not have to land before step 2 of the rollout.
+the two open questions about routed records are therefore settled with the
+router's own change, and do not have to land before step 2 of the rollout.
 
 ## Open
 
@@ -211,12 +213,16 @@ the router's own change, and do not have to land before step 2 of the rollout.
   limits grow or the key reaches the verifier another way. The receipt names the
   statement's principal without signing as it, so the comparison between the two
   is of identifiers.
+- **How a routed statement travels.** `connection.auth` carries the record as
+  base64url in a JSON frame, which would encode the key's base58btc text a
+  second time: a record of 6,144 bytes in a frame of 8,255 characters, measured
+  with a deployment name of 17 characters. The key is encoded once, so either
+  the record travels as a binary frame, or the frame carries the principal as a
+  string of its own beside the rest of the record.
 - **A request's two copies of its DID.** Whether a request sends the `did:key`
   twice, or one header carries the identifier. With two, a request's headers
   grow by about 2,600 characters, which matters to a server that limits the
   headers in total.
-- **A delegation's `iss`.** UCAN defines `iss` as a DID, so the key is text in
-  the envelope. This is the 670 bytes in the table.
 - **A key derived from a signature.** Whether the custody seal's entry key is
   made from a signature before this lands, since the bytes it digests change.
 - **Length limits.** `isWellFormedDID`'s 256 characters, and every proxy, log
