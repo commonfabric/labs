@@ -34,13 +34,17 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 
+import { writeCounterpartProfile } from "./counterpart-fixture.ts";
 import { writeOwnProfile } from "./own-profile-fixture.ts";
 
 const signer = await Identity.fromPassphrase("fabrichat-manager");
 const home = signer.did();
 
-// Stand-ins for principals, each a base58btc key as a principal's is.
-const BOB = "did:key:z6MkBob";
+// Someone with a profile of their own, whom the user starts a direct chat with.
+const bob = await Identity.fromPassphrase("fabrichat-manager bob");
+const BOB = bob.did();
+
+// A stand-in for a principal, a base58btc key as a principal's is.
 const CAROL = "did:key:z6MkCaro1";
 
 const MANAGER_PATH = fromFileUrl(
@@ -179,10 +183,13 @@ describe("fabrichat-manager", () => {
       await runtime.idle();
       await manager.pull();
     };
+    const bobProfile = runtime.getCellFromLink(
+      await writeCounterpartProfile(server, bob, "Bob"),
+    );
     const rooms = () =>
       // deno-lint-ignore no-explicit-any
       manager.key("rooms").asSchema(entryListSchema).get() as any[];
-    return { manager, send, rooms, profile };
+    return { manager, send, rooms, profile, bobProfile };
   };
 
   it("reads a chip's `target.name`, arriving as the link to a profile, as that profile's cell", async () => {
@@ -216,9 +223,13 @@ describe("fabrichat-manager", () => {
   });
 
   it("creates each room as its space's root, at the address the space's genesis reserves for one", async () => {
-    const { send, rooms } = await startManager();
+    const { send, rooms, bobProfile } = await startManager();
 
-    await send("openDirect", { requestId: "d-1", counterpart: BOB });
+    await send("openDirect", {
+      requestId: "d-1",
+      counterpart: BOB,
+      profile: bobProfile,
+    });
     await send("createGroup", {
       requestId: "g-1",
       title: "Team",
@@ -243,9 +254,13 @@ describe("fabrichat-manager", () => {
   });
 
   it("lists this user among the participants of each room it creates", async () => {
-    const { send, rooms, profile } = await startManager();
+    const { send, rooms, profile, bobProfile } = await startManager();
 
-    await send("openDirect", { requestId: "d-1", counterpart: BOB });
+    await send("openDirect", {
+      requestId: "d-1",
+      counterpart: BOB,
+      profile: bobProfile,
+    });
     await send("createGroup", {
       requestId: "g-1",
       title: "Team",
@@ -258,15 +273,24 @@ describe("fabrichat-manager", () => {
       await room.pull();
       const participants = room.key("participants")
         .asSchema(participantListSchema).get() as Cell<unknown>[];
-      expect(participants.length).toBe(1);
-      expect(participants[0].equalLinks(profile)).toBe(true);
+      const expected = entry.kind === "direct"
+        ? [profile, bobProfile]
+        : [profile];
+      expect(participants.length).toBe(expected.length);
+      for (const one of expected) {
+        expect(participants.some((known) => known.equalLinks(one))).toBe(true);
+      }
     }
   });
 
   it("declares each room's space a `fabrichat-room`", async () => {
-    const { send, rooms } = await startManager();
+    const { send, rooms, bobProfile } = await startManager();
 
-    await send("openDirect", { requestId: "d-1", counterpart: BOB });
+    await send("openDirect", {
+      requestId: "d-1",
+      counterpart: BOB,
+      profile: bobProfile,
+    });
     await send("createGroup", {
       requestId: "g-1",
       title: "Team",
@@ -282,9 +306,13 @@ describe("fabrichat-manager", () => {
   });
 
   it("creates each room in a space of its own that grants its creator, and a direct room's counterpart, alone", async () => {
-    const { send, rooms } = await startManager();
+    const { send, rooms, bobProfile } = await startManager();
 
-    await send("openDirect", { requestId: "d-1", counterpart: BOB });
+    await send("openDirect", {
+      requestId: "d-1",
+      counterpart: BOB,
+      profile: bobProfile,
+    });
     await send("createGroup", {
       requestId: "g-1",
       title: "Team",

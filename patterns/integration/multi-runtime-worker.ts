@@ -40,6 +40,7 @@ import {
   type FabricKeyPair,
 } from "@commonfabric/data-model/fabric-primitives";
 import type { JSONSchema } from "@commonfabric/api";
+import type { ACL } from "@commonfabric/memory/acl";
 import type {
   Cell,
   MemorySpace,
@@ -1139,19 +1140,19 @@ const handlers: Record<
 
   /**
    * Mint a profile of this session's own, holding `name`, in a space created
-   * for it that admits this session's identity alone, and answer with the
-   * link that reaches it. Its label attests this identity with
-   * `represents-principal`, as a Fabric profile's does, so a session the
+   * for it that admits this session's identity, and whoever `grants` names,
+   * and answer with the link that reaches it. Its label attests this identity
+   * with `represents-principal`, as a Fabric profile's does, so a session the
    * space refuses can't read whom it attests.
    */
-  async createOwnProfile({ name }) {
+  async createOwnProfile({ name, grants }) {
     if (typeof name !== "string") {
       throw new TypeError("createOwnProfile takes a string name.");
     }
     const runtime = controller().runtime;
     const profile = await writeOwnProfile(
       runtime,
-      await runtime.createSpace(),
+      await runtime.createSpace({ grants: grants as ACL }),
       "own profile",
       name,
     );

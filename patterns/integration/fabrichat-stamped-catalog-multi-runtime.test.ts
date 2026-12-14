@@ -18,6 +18,7 @@ import {
   describe,
   it,
 } from "@commonfabric/test-support/test";
+import { addCounterpart } from "./counterpart-fixture.ts";
 import {
   MultiRuntimeHarness,
   type MultiRuntimeSession,
@@ -105,9 +106,11 @@ describe("fabrichat stamped catalog across runtimes", () => {
   });
 
   it("creates a direct room, and lists it in the catalog", async () => {
+    const cy = await addCounterpart(harness, ada, "cy");
     await ada.send("openDirect", {
       requestId: "d-cy",
-      counterpart: CY,
+      counterpart: cy.did,
+      profile: cy.profile,
     }, START_ACTION);
     await harness.settle();
     expect(await ada.read(["requests", "d-cy", "status"])).toBe("done");
@@ -121,5 +124,8 @@ describe("fabrichat stamped catalog across runtimes", () => {
       kind: "fabrichat-room",
       state: "saved",
     });
+    await harness.settleUntil(async () =>
+      (await ada.read(["participants", "length"], { piece: room })) === 2
+    );
   });
 });

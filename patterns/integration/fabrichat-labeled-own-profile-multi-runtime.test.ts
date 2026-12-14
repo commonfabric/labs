@@ -4,7 +4,7 @@
  * Ada's Home stand-in lives in her home space, and her manager's profile lives
  * in a space of its own. A start reads only as much of her profile as tells
  * it she has one, so a group with no other members and a direct room with
- * someone named by principal each land in a space of its own that admits no
+ * someone named by their profile each land in a space of its own that admits no
  * such label, and a group naming a profile, her own included, is refused
  * without reading its inbox pointer.
  *
@@ -20,6 +20,7 @@ import {
   describe,
   it,
 } from "@commonfabric/test-support/test";
+import { addCounterpart } from "./counterpart-fixture.ts";
 import {
   MultiRuntimeHarness,
   type MultiRuntimeSession,
@@ -39,9 +40,6 @@ const ADA = "fabrichat-labeled-own-profile-ada";
 // The reviewed action a start is admitted from, as
 // `../system/fabrichat/schemas.tsx` names it.
 const START_ACTION = { surface: "ChatStartSurface", action: "ChatStart" };
-
-// A stand-in for another principal, a base58btc key as a principal's is.
-const CY = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
 
 /** A link to `address`, as an event carries one. */
 const linkTo = (address: { id: string; space: string; path: string[] }) => ({
@@ -107,15 +105,20 @@ describe("fabrichat labeled own profile across runtimes", () => {
     });
   });
 
-  it("creates a direct room with someone named by principal", async () => {
+  it("creates a direct room with someone named by their profile", async () => {
+    const cy = await addCounterpart(harness, ada, "cy");
     await ada.send("openDirect", {
       requestId: "d-cy",
-      counterpart: CY,
+      counterpart: cy.did,
+      profile: cy.profile,
     }, START_ACTION);
     await harness.settle();
     expect(await ada.read(["requests", "d-cy", "status"])).toBe("done");
 
     const room = await ada.link(["requests", "d-cy", "entry", "room"]);
     expect(await ada.read(["about", "kind"], { piece: room })).toBe("direct");
+    await harness.settleUntil(async () =>
+      (await ada.read(["participants", "length"], { piece: room })) === 2
+    );
   });
 });

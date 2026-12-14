@@ -9,8 +9,9 @@
  * stranger, named in none; and an invited sender with a room of their own. A
  * group's space grants its starter alone at creation, and the starter then
  * grants the member, as offering them its space does; a direct room's space
- * grants its counterpart at creation. Either way the member reads the room,
- * and the stranger's read is refused.
+ * grants its counterpart at creation, and the start, which names them by their
+ * profile, lists them among its participants. Either way the member reads the
+ * room, and the stranger's read is refused.
  * `fabrichat-manager.test.ts` checks the access list each room's space holds.
  *
  * No toolshed or browser required (Deno workers + in-process storage server).
@@ -25,6 +26,7 @@ import {
   describe,
   it,
 } from "@commonfabric/test-support/test";
+import { PROFILE_SPACE_GRANTS } from "./counterpart-fixture.ts";
 import {
   MultiRuntimeHarness,
   type MultiRuntimeSession,
@@ -64,6 +66,9 @@ describe("fabrichat spaces across runtimes", () => {
   let stranger: MultiRuntimeSession;
   let invited: MultiRuntimeSession;
 
+  /** The member's own profile, which anyone can read. */
+  let memberProfile: FabricValue;
+
   beforeAll(async () => {
     harness = await MultiRuntimeHarness.create({
       programPath: PROGRAM_PATH,
@@ -77,6 +82,10 @@ describe("fabrichat spaces across runtimes", () => {
       aclMode: "enforce",
     });
     [starter, member, stranger, invited] = harness.sessions;
+    memberProfile = await member.createOwnProfile(
+      "Member",
+      PROFILE_SPACE_GRANTS,
+    );
     await harness.settle();
   });
 
@@ -86,13 +95,14 @@ describe("fabrichat spaces across runtimes", () => {
 
   /**
    * Has the starter send `event` on the manager's `stream` from its reviewed
-   * start control, checks that the request was done and that the manager
-   * joined the starter to the room it produced, and returns that room's
-   * address.
+   * start control, checks that the request was done and that the room it
+   * produced lists the starter, and whoever's profile named `counterpart` the
+   * event names, and no one else, and returns that room's address.
    */
   async function start(
     stream: "openDirect" | "createGroup",
     event: Record<string, FabricValue> & { requestId: string },
+    counterpart?: string,
   ): Promise<PieceAddress> {
     await starter.send(stream, event, START_ACTION);
     await harness.settle();
@@ -105,18 +115,28 @@ describe("fabrichat spaces across runtimes", () => {
       "room",
     ]);
     // The room starts with no participants, and holds no messages whose
-    // authors it would add, so the one it lists is the starter's join. Under
-    // server execution the join is an event the served start emits, which
-    // commits in a later wave than the start's own, and `settle()` waits only
-    // for the start's; so the wait is for the room to list anyone, and the
-    // assertions then say who.
-    await harness.settleUntil(async () =>
-      (await starter.read(["participants", "length"], { piece: room })) !== 0
+    // authors it would add, so those it lists are the starter's join and the
+    // counterpart's, which either may precede. Under server execution each
+    // join is an event the served start leads to, which commits in a later
+    // wave than the start's own, and `settle()` waits only for the start's; so
+    // the wait is for the room to list as many, and the assertions then say
+    // who.
+    const expected = [
+      "Starter",
+      ...(counterpart === undefined ? [] : [counterpart]),
+    ].toSorted();
+    const listed = async () =>
+      await starter.read(["participants", "length"], {
+        piece: room,
+      }) as number;
+    await harness.settleUntil(async () => (await listed()) >= expected.length);
+    expect(await listed()).toBe(expected.length);
+    const names = await Promise.all(
+      expected.map((_, index) =>
+        starter.read(["participants", index, "name"], { piece: room })
+      ),
     );
-    expect(await starter.read(["participants", "length"], { piece: room }))
-      .toBe(1);
-    expect(await starter.read(["participants", 0, "name"], { piece: room }))
-      .toBe("Starter");
+    expect(names.toSorted()).toEqual(expected);
     return room;
   }
 
@@ -197,7 +217,8 @@ describe("fabrichat spaces across runtimes", () => {
     const direct = await start("openDirect", {
       requestId: "d-offer",
       counterpart: member.identity.did(),
-    });
+      profile: memberProfile,
+    }, "Member");
 
     // A member granted the group's space holds OWNER, so a group room's views say
     // they may offer its space to someone, and a direct room's, which keeps
@@ -218,7 +239,8 @@ describe("fabrichat spaces across runtimes", () => {
     const room = await start("openDirect", {
       requestId: "d-1",
       counterpart: member.identity.did(),
-    });
+      profile: memberProfile,
+    }, "Member");
 
     expect(room.space).not.toBe(harness.spaceDid);
     expect(await member.read(["about", "kind"], { piece: room }))
@@ -233,18 +255,24 @@ describe("fabrichat spaces across runtimes", () => {
         writeRefusals(await session.loggerCounts())
       ),
     );
+    const profile = await invited.createOwnProfile(
+      "Invited member",
+      PROFILE_SPACE_GRANTS,
+    );
     const room = await start("openDirect", {
       requestId: "d-member-send",
       counterpart: invited.identity.did(),
-    });
-    // Open the room before selecting a profile. The same session's existing
+      profile,
+    }, "Invited member");
+    // Open the room before selecting a profile, which the room listing it
+    // among its participants does not do for them. The same session's existing
     // room must pick up that selection when its member sends.
     expect(await invited.read(["about", "kind"], { piece: room })).toBe(
       "direct",
     );
     expect(await invited.read(["messages", "count"], { piece: room })).toBe(0);
+    expect(await invited.read(["canSend"], { piece: room })).toBe(false);
 
-    const profile = await invited.createOwnProfile("Invited member");
     await invited.client().call("createPiece", {
       programPath: PROFILE_HOLDER_PATH,
       rootPath: ROOT_PATH,

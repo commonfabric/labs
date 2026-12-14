@@ -668,14 +668,20 @@ export class MultiRuntimeSession {
 
   /**
    * Mint a profile of this session's own, holding `name`, in a space created
-   * for it that admits this session's identity alone, and answer with the
-   * link that reaches it. Its label attests this session's identity with
-   * `represents-principal`, as a Fabric profile's does, so a session the
-   * space refuses can't read whom it attests. The link can be passed back in
-   * a `send` event, as {@link createCell}'s can.
+   * for it that admits this session's identity, and whoever `grants` names,
+   * and answer with the link that reaches it. Its label attests this session's
+   * identity with `represents-principal`, as a Fabric profile's does, so a
+   * session the space refuses can't read whom it attests. The link can be
+   * passed back in a `send` event, as {@link createCell}'s can.
    */
-  async createOwnProfile(name: string): Promise<FabricValue> {
-    return await this.#client.call("createOwnProfile", { name });
+  async createOwnProfile(
+    name: string,
+    grants: ACL = {},
+  ): Promise<FabricValue> {
+    return await this.#client.call("createOwnProfile", {
+      name,
+      grants: grants as FabricValue,
+    });
   }
 
   /**

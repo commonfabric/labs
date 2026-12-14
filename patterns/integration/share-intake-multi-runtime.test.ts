@@ -22,6 +22,7 @@
 
 import { expect } from "@std/expect";
 import { join } from "@std/path";
+import { PROFILE_SPACE_GRANTS } from "./counterpart-fixture.ts";
 import {
   MultiRuntimeHarness,
   type MultiRuntimeSession,
@@ -349,6 +350,7 @@ describe("share intake across runtimes", () => {
     await owner.send("openOwnerChat", {
       requestId: "owner direct",
       counterpart: sender.identity.did(),
+      profile: await sender.createOwnProfile("Sender", PROFILE_SPACE_GRANTS),
     }, START_ACTION);
     await harness.settle();
     expect(await owner.read(["ownerChatRequests", "owner direct", "status"]))
