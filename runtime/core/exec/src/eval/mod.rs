@@ -10,6 +10,8 @@ use crate::{
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod composition;
 mod derivations;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod derived;
@@ -588,7 +590,9 @@ impl<'a> Evaluator<'a> {
             .zip(args)
             .enumerate()
             .filter_map(|(index, pair)| guarded.binary_search(&index).is_err().then_some(pair))
-            .try_for_each(|(ty, value)| types::check(self.plan(), *ty, value))
+            .try_for_each(|(ty, value)| {
+                types::check_bound(self.plan(), *ty, value, Some(self.world))
+            })
     }
 
     fn bind_viewer(&self, world: &mut World, labels: &LabelDictionary) {
@@ -665,7 +669,14 @@ impl<'a> Evaluator<'a> {
             return Err(Refusal::Refused);
         }
         let data = self.world.rows.get(row).ok_or(Refusal::Missing)?;
-        if let InputKind::Reference { writes, .. } = &def.kind {
+        if let InputKind::Reference { writes, .. } = &def.kind
+            && !matches!(
+                self.plan.types[def.ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Instance { .. } | RefKind::Verb { .. }
+                }
+            )
+        {
             return Ok(Datum::new(
                 Value::Reference(crate::Reference::Field {
                     row: row.clone(),

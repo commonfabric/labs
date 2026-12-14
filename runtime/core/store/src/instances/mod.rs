@@ -15,6 +15,8 @@ use crate::{
     schema::{RelationKey, Value},
 };
 
+mod handles;
+pub use handles::*;
 mod interface;
 pub use interface::*;
 
@@ -60,6 +62,10 @@ CREATE TABLE IF NOT EXISTS bindings(
     instance BLOB NOT NULL, input INTEGER NOT NULL, payload BLOB NOT NULL,
     PRIMARY KEY(instance,input)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS captured_verbs(
+    handle BLOB PRIMARY KEY, child BLOB NOT NULL, payload BLOB NOT NULL, published INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS captured_children ON captured_verbs(child);
 CREATE TABLE IF NOT EXISTS owner_state(
     owner BLOB NOT NULL, site BLOB NOT NULL, lineage BLOB NOT NULL,
     partition BLOB NOT NULL, payload BLOB NOT NULL,
@@ -114,6 +120,8 @@ pub enum Source {
         query_id: u32,
         parameters: BTreeMap<u32, Labeled>,
     },
+    Instance(InstanceSource),
+    Verb(Box<VerbSource>),
 }
 
 /// The map is from the reader's fields to the provider's fields.
@@ -324,6 +332,7 @@ impl Writer<'_> {
                 ],
             )?;
             for (input, binding) in bindings {
+                handles::admit(db, instance, *input, &binding.source)?;
                 db.execute(
                     "INSERT INTO bindings(instance,input,payload) VALUES(?,?,?)",
                     params![instance.id.as_bytes(), input.0, encode(binding)?],
@@ -335,7 +344,23 @@ impl Writer<'_> {
 
     /// Replaces a checked input on an existing instance.
     pub fn rebind(&self, instance: Id, input: InputId, binding: &Binding) -> Result<()> {
+        if matches!(binding.source, Source::Instance(_) | Source::Verb(_)) {
+            return Err(Error::Format("Handle rebinding requires a fresh capture"));
+        }
         self.write_op(|db| {
+            let prior = db.query(
+                "SELECT payload FROM bindings WHERE instance=? AND input=?",
+                params![instance.as_bytes(), input.0],
+                |r| r.get::<_, Vec<u8>>(0),
+            )?;
+            let previous: Binding = decode(
+                prior
+                    .first()
+                    .ok_or(Error::Format("Unknown instance input"))?,
+            )?;
+            if matches!(previous.source, Source::Instance(_) | Source::Verb(_)) {
+                return Err(Error::Format("Captured input is immutable"));
+            }
             if db.execute(
                 "UPDATE bindings SET payload=? WHERE instance=? AND input=?",
                 params![encode(binding)?, instance.as_bytes(), input.0],
@@ -385,6 +410,7 @@ impl Writer<'_> {
                     [id.as_bytes()],
                     |row| row.get::<_, [u8; 32]>(0),
                 )? {
+                    db.execute("DELETE FROM captured_verbs WHERE child=?", [child])?;
                     db.execute("DELETE FROM bindings WHERE instance=?", [child])?;
                     db.execute("DELETE FROM instance_labels WHERE instance=?", [child])?;
                     db.execute("DELETE FROM instances WHERE id=?", [child])?;

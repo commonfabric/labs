@@ -8,7 +8,7 @@ use commonfabric_core_store::{image, sequencer::RowKey as StoredKey};
 #[derive(Default)]
 pub struct Worlds {
     pub(super) batch: collaborative::Batch,
-    entries: BTreeMap<(LineageId, [u8; 32]), Projection>,
+    entries: BTreeMap<(LineageId, [u8; 32], [u8; 32]), Projection>,
     touched: BTreeSet<StoredKey>,
 }
 
@@ -114,10 +114,11 @@ pub(super) fn promote_with(
         }
         if let (Some((projection, output)), Some(h)) = (prepared, hydration.as_mut()) {
             let p = h.query.actor.principal;
-            h.worlds.make_room(plan, p);
-            h.worlds
-                .entries
-                .insert((plan.header.lineage, p.0), projection);
+            h.worlds.make_room(plan, p, h.query.policy.instance);
+            h.worlds.entries.insert(
+                (plan.header.lineage, h.query.policy.instance, p.0),
+                projection,
+            );
             return Ok(Some(output));
         }
     }
@@ -275,8 +276,8 @@ fn bind_collection_floors(plan: &ExecutablePlan, world: &mut World) {
 }
 
 impl Worlds {
-    fn make_room(&mut self, plan: &ExecutablePlan, p: PrincipalId) {
-        let cache_key = (plan.header.lineage, p.0);
+    fn make_room(&mut self, plan: &ExecutablePlan, p: PrincipalId, instance: [u8; 32]) {
+        let cache_key = (plan.header.lineage, instance, p.0);
         if self.entries.len() >= 8 && !self.entries.contains_key(&cache_key) {
             self.entries.pop_first();
         }
@@ -291,7 +292,7 @@ impl Worlds {
             .chain(result.deletes.iter().copied())
         {
             self.touched.insert(k);
-            for ((lineage, _), entry) in &mut self.entries {
+            for ((lineage, _, _), entry) in &mut self.entries {
                 if *lineage == k.0.lineage {
                     entry.dirty.insert(k);
                 }
@@ -323,8 +324,11 @@ impl Worlds {
     ) -> HostResult<&mut Projection> {
         let plan = verified.executable();
         let loaded = loaded_relations(plan, root);
-        self.make_room(plan, p);
-        let entry = self.entries.entry((plan.header.lineage, p.0)).or_default();
+        self.make_room(plan, p, policy.instance);
+        let entry = self
+            .entries
+            .entry((plan.header.lineage, policy.instance, p.0))
+            .or_default();
         let head = (root.positions().generation, root.positions().batch);
         // Mark the entry invalid until all fallible updates have succeeded.
         let position = entry.position.take();

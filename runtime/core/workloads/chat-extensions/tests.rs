@@ -1,7 +1,8 @@
-//! Checks the Module 16 compilation and durable installation prerequisites.
+//! Runs Module 16 against separately compiled and durably installed extensions.
 
 #![cfg(not(target_arch = "wasm32"))]
 
+mod scenarios;
 use std::{collections::BTreeSet, fs, path::Path, process::Command};
 
 use commonfabric_core_exec::space_instance::following::release_bytes;
@@ -33,6 +34,9 @@ struct Artifact {
 }
 
 struct Bundle {
+    lock: commonfabric_core_server::exec_core::composition::Lock,
+    name: String,
+    linked_names: Vec<String>,
     entry: String,
     root: PlanHash,
     imports: Vec<PlanHash>,
@@ -106,6 +110,9 @@ fn install(store: &mut Store, entry: &str) -> Bundle {
         })
     );
     Bundle {
+        lock: serde_json::from_slice(&fs::read(dir.join("root.lock")).unwrap()).unwrap(),
+        name: manifest.root.root,
+        linked_names: manifest.links.into_iter().map(|a| a.root).collect(),
         entry: entry.to_owned(),
         root,
         imports: hashes,
@@ -128,7 +135,6 @@ fn restore(store: &Store, bundle: &Bundle) -> InstalledPlan {
     plan
 }
 
-#[test]
 fn independently_installed_roots_and_imports_survive_reopen() {
     let revision = Command::new("git")
         .args(["rev-parse", "HEAD"])
@@ -178,4 +184,18 @@ fn independently_installed_roots_and_imports_survive_reopen() {
             "chat_before": hex(&before.0), "chat_after": hex(&after.0)
         })
     );
+}
+
+/// Keep profile output together so each count and identity has one run.
+#[test]
+fn chat_extension_profiles() {
+    for enabled in [false, true] {
+        println!(
+            "{}",
+            json!({"stage":"profile","release_by_gesture":enabled,"skip_for_integrity":enabled,"gesture_release_exercised":false})
+        );
+        independently_installed_roots_and_imports_survive_reopen();
+        scenarios::run(enabled);
+        println!("{}", json!({"stage":"end_profile","enabled":enabled}));
+    }
 }

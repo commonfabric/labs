@@ -257,6 +257,25 @@ impl Machine<'_, '_, '_> {
                 .clone();
             self.use_read_label(&label)?;
             value.label = Self::join(self.labels, &value.label, &label)?;
+            // A direct copy of an anchored selection into a new row keeps the
+            // current source and version. Equal numeric offsets alone confer no binding.
+            let address = (source.clone(), *column);
+            if let Some(state) = self.environment.world.text.get(&address) {
+                let payload = match &*value.value {
+                    Value::Some(inner) => &inner.value,
+                    _ => &value.value,
+                };
+                if matches!(**payload, Value::Record(_)) {
+                    self.overlay.text_values.push((
+                        payload.clone(),
+                        address.clone(),
+                        crate::runtime::collaborative::TextWrite::Position {
+                            source: address,
+                            version: state.version(),
+                        },
+                    ));
+                }
+            }
         }
         self.use_read_label(&value.label)?;
         self.overlay

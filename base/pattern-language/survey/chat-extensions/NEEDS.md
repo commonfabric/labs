@@ -95,87 +95,96 @@ The
 [installation test](../../../../runtime/core/workloads/chat-extensions/tests.rs)
 compiles Chat first and Sticker last, installs each entry through the server
 catalog in one file-backed store, and verifies each root and its imports after
-reopening the store. Its counts cover plan installation. T-VERIFY-5 also needs
-the event and view checks below.
+reopening the store. Run from `runtime/core` with
+`cargo test -p commonfabric-core-workloads --test chat-extensions -- --nocapture`.
+The
+[participant scenarios](../../../../runtime/core/workloads/chat-extensions/scenarios.rs)
+use the native
+[composition host](../../../../runtime/core/server/src/exec_core/composition/mod.rs)
+and the
+[window scenarios](../../../../runtime/core/workloads/chat-extensions/scenarios/windows.rs)
+exercise projections and the store index. The host keeps reaction and body rows
+in memory. The catalog, captured handles, overrides and occurrence index have
+separate store checks. The normal browser dispatch path still needs integration.
 
-### Open decision on S2
+### S2 and S5 deletion check
 
-[S2](../../../../docs/specs/compiled-row-runtime/16-chat-extensions-workload.md#s2-a-comment-stays-on-its-words)
-selects “bring a blanket”, deletes “a blanket”, and requires an empty range at
-the start of that deletion.
 [DATA-84](../../../../docs/specs/compiled-row-runtime/05-data-model.md#shared-text)
-moves an anchor inside a deletion to the start of the deletion. The first anchor
-precedes the deleted suffix. Even without intervening insertions, the selection
-`[0, 15)` maps to `[0, 6)` after deleting `[6, 15)`. It still covers “bring ”.
-Insertions at the start or inside the surviving prefix also remain covered. S5
-repeats this condition for the private Note.
+moves an anchor inside a deletion to its start. The first anchor precedes “a
+blanket”. Deleting that suffix leaves `"please bring along "` highlighted,
+including the trailing space. Deleting the highlighted prefix next collapses
+both anchors at its start. The comment survives both operations. This two-step
+check awaits
+[S2 prose alignment](../../../../docs/specs/compiled-row-runtime/16-chat-extensions-workload.md#s2-a-comment-stays-on-its-words)
+and also applies to S5. The executable check uses a single-reader private Note.
 
-The owner needs to decide whether S2 should check the surviving prefix and then
-delete it to check collapse, or delete the entire highlighted span in one edit.
-Both the deletion and the empty-range condition remain open.
+### Publication decision
+
+`Private` in `interfaces.ts` explicitly limits a field to the current principal.
+DATA-67 preserves that label across scopes. The Note comment operation reads
+Bea's private selection and draft before inserting into a collection readable by
+everyone on the Note. Admission refuses that write with two or three readers.
+The same boundary needs a decision for OfferHelp and Quote drafts and for the
+use of `openHere` in publishing and canceling statements. LABEL-94 covers the
+location of a reviewed pattern reference. It supplies no general release for
+private words, offsets or control flow. Specify how the participant submits
+those values to a wider audience before testing shared publication.
 
 ### Server checks
 
-M5.14 supplies the authenticated bindings, admission decisions, and durable
-state in the server. M7.9 runs the same scenarios against these compiled plans.
-Run with `release_by_gesture` and `skip_for_integrity` both disabled and both
-enabled. Keep the following checks independent of compilation.
+- [x] Resolve trusted role inputs against each instance and policy position
+      through `resolve_readers`. Exercise a protected Whisper send and hide its
+      occurrence and position from a third participant. Key projections by
+      lineage, instance and principal.
+- [ ] Carry the same provider policy through ordinary dispatch, persistent
+      windows, aggregates and noninterference comparisons. Test issuer evidence
+      without fixture grants.
+- [x] Resolve configured handle inputs by exported name. Persist the instance
+      and captured verb together. Restore their endpoints and labels after
+      reopening, check wrong issuer, session, replay and removal, and exercise
+      repeated posts and sparse redirects separately.
+- [ ] Restore mixed scalar and handle bindings with omitted optional inputs in
+      the general application path. Commit statement, provider state, capture
+      and last-owner cleanup together through publish and cancel events.
+- [x] Resolve member projections, absent optional outputs, read-only text and
+      explicit setter grants. Check Task and Poll pins and admit Feature on
+      certified text only. The fixture registers writable exports separately
+      because the lock contains internal writers for ordinary scalar inputs too.
+      It supplies a participant audience for the Poll flag, which has an
+      integrity requirement and no confidentiality annotation.
+- [ ] Persist provider grants and recheck public and personal pins through the
+      two Planner instances. Connect availability to mounted views.
+- [x] Partition scoped fields on read and write. Verify user and session flags,
+      draft visibility and disconnect cleanup separately.
+- [x] Resolve the trusted action and verify its signed session, event, target
+      and ingress. Reject substitutions, replay and adoption of a draft.
+- [ ] Commit a reviewed installation with its durable nonce. Compare Dan's
+      access under both values of `release_by_gesture` on a published reaction.
+- [x] Resolve both latest-20 listing queries with private omission audits.
+      Exercise `skip_for_integrity` off and on, strict RestrictedPoll refusal,
+      the two due sorts without loading notes and the strict note sort.
+- [x] Compare the latest 50 identities and summaries in interleaved windows of
+      1,000 and 10,000 messages. Check stored order, Whisper visibility, the
+      indexed top 50 for Ada and strict refusal for Cy. Record index maintenance
+      separately from reads.
+- [ ] Evaluate each kind once per window, update only the changed kind, and
+      measure weekly counts, scrolling, delivery and view rebuilds at both
+      sizes. A group of per-instance queries still costs multiple evaluations.
+- [x] Route `region_editors` through versioned text admission. Check pending
+      selection, two-step collapse, a UTC stamp, presence clearance and
+      read-only Quote access to the current version.
+- [ ] Verify shared publication, cross-instance movement of published Quote
+      anchors, presence lifetime, private observation equivalence and durable
+      rows and bytes per edit.
 
-- [ ] Resolve each `UserRole` or structured User subject against the exact
-      instance and current policy epoch in `server/src/exec_core.rs`. Pass
-      trusted principal and roster inputs to `exec::cfc::resolve_readers`.
-      Preserve each disjunction and refuse missing roles. Supply policy and
-      integrity labels, including poll creator and moderator evidence. On
-      Whisper creation label the event field before admission, bind its sender
-      to the acting issuer, and enforce the same audience on existence and
-      payload. Check that hidden occurrences never enter windows or counts.
-- [ ] In the provider and dispatch paths under `server/src/exec_core/`, resolve
-      contract input IDs by exported name against the installed plan's lock.
-      Persist bound values with their labels, exact instance and verb contracts,
-      and ownership. Restore them after restart. Materialize
-      `Staged.bound_verbs` in the same commit as the reaction instance, with the
-      captured statement and the handler's remaining state. Reject stale,
-      cross-session and repeated publication. Collect the instance and back
-      references on cancellation of its last owned occurrence. The store's
-      `instances::Source` currently represents values, field links, and queries.
-      Add authenticated instance and verb sources to the store and server before
-      enabling these in `exec/src/pattern_refs/durable.rs`. Its binding checks
-      reject these handles and optional value kinds. Preserve rejection of
-      unauthenticated handles and check omitted optional fields on restoration.
-      Run redirection, sparse overrides and repeated post checks independently
-      (DATA-46 to DATA-49, DATA-80).
-- [ ] Populate `World.member_values`, `member_unavailable` and `member_text`
-      from the same authenticated snapshot. Keep absence, refusal, availability
-      labels, and actual payloads separate. Map writable exports to
-      `World.member_writers` only after validating the provider's writable
-      binding. Supply its `Destination::Verb` policy, preserve the acting
-      principal, and recheck both the writer and the destination at commit
-      (LABEL-45 and LABEL-46). Verify public and personal Poll pins are
-      distinct. Check Feature admission against the referenced summary before
-      any effect.
-- [ ] Materialize `field_scopes` into per-user and per-session partitions before
-      setting `World.scoped_fields`. Route writeback to those partitions. Check
-      hide, expansion, draft visibility and cleanup across two sessions for one
-      principal and another principal in the same space.
-- [ ] Resolve adoption through `ReviewTarget::resolve` and
-      `Session::verify_review`. Bind the exact displayed reaction, configured
-      reference, destination and reviewed event to the session, ingress and
-      nonce. Populate `World.reviewed_events` from this transaction only. Check
-      refusal on substitution and replay, and preserve origin confidentiality
-      with release disabled (CORE-102 and LABEL-94).
-- [ ] For the two `listing_reads`, compute visibility on the requested latest-20
-      window. Supply `World.listing_omissions` only after checking the exact
-      provider export with `ListingOmission::authorized` and recording the
-      private audit. Require the integrity ruling for omission due to missing
-      evidence. RestrictedPoll allows neither omission. Compare each listing,
-      active order, weekly count and three task orders independently, including
-      stable ties, missing dates last, and no note read on date sorts. Measure
-      work at both W0 sizes.
-- [ ] Route `region_editors` to their collaborative text bindings. Verify
-      pending selection rejection, moving highlights, presence lifetime,
-      versioned anchors, and Quote after concurrent changes. Apply source labels
-      to offsets, versions, and edits. M8 checks actual selection events,
-      scrolling, trusted controls and rendered results.
+### M8 browser handoff
+
+Exercise each participant in a separate browser through the proxy. Delay Bea's
+connection, drive actual selections, and compare text, highlights, presence,
+notices and network traffic after reconnect. Check scrolling, mounted views,
+fallback, unavailable items, live Sticker delivery and trusted adoption
+controls. Record rows, plans and bytes delivered independently of store reads.
+The native test has no browser delivery counters.
 
 ## Choices the scenario leaves open
 

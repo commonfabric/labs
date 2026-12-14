@@ -29,11 +29,34 @@ impl Machine<'_, '_, '_> {
             return Err(Failure::invalid_value());
         };
         let address = (row.clone(), *field);
+        #[cfg(not(target_arch = "wasm32"))]
+        let borrowed = self.environment.world.borrowed_text.get(&address);
+        #[cfg(not(target_arch = "wasm32"))]
+        let current = if let Some((value, _)) = borrowed {
+            if !matches!(op, LibraryOpId::TEXT_VERSION | LibraryOpId::TEXT_RANGE)
+                || !matches!(
+                    &*link.value,
+                    Value::Reference(Reference::Field {
+                        writable: false,
+                        ..
+                    })
+                )
+            {
+                return Err(Failure::read_refused());
+            }
+            self.use_read_label(&value.label)?;
+            value.clone()
+        } else {
+            self.read_field(row, *field, link)?
+        };
+        #[cfg(target_arch = "wasm32")]
         let current = self.read_field(row, *field, link)?;
         let Value::Text(text) = &*current.value else {
             return Err(Failure::invalid_value());
         };
         let state = self.environment.world.text.get(&address);
+        #[cfg(not(target_arch = "wasm32"))]
+        let state = borrowed.map(|(_, s)| s).or(state);
         let committed = state.map_or(0, |s| s.version());
         self.charge(self.overlay.staged.len() as u64)?;
         let pending = self
@@ -236,14 +259,38 @@ impl Evaluator<'_> {
         mapped: Text,
         labels: &mut LabelDictionary,
     ) -> Result<crate::runtime::Staged, crate::Refusal> {
-        let link = self.input(input, labels)?;
         let value = Datum::new(Value::Text(mapped), labels.public());
+        self.admit_direct(input, value, ExecutionOrigin::Editor(input), labels)
+    }
+
+    /// Checks an authenticated setter send using the provider's own write
+    /// admission. Only a bound, writable boolean column can receive this call.
+    pub fn admit_flag(
+        &self,
+        input: InputId,
+        value: Datum,
+        labels: &mut LabelDictionary,
+    ) -> Result<crate::runtime::Staged, crate::Refusal> {
+        if !matches!(*value.value, Value::Bool(_)) {
+            return Err(crate::Refusal::InvalidInput);
+        }
+        self.admit_direct(input, value, ExecutionOrigin::Setter(input), labels)
+    }
+
+    fn admit_direct(
+        &self,
+        input: InputId,
+        value: Datum,
+        origin: ExecutionOrigin,
+        labels: &mut LabelDictionary,
+    ) -> Result<crate::runtime::Staged, crate::Refusal> {
+        let link = self.input(input, labels)?;
         let (mut run, _) = execute(
             self,
             self.world,
             FunctionId(u32::MAX),
             vec![link, value],
-            ExecutionOrigin::Editor(input),
+            origin,
             labels,
             16_777_216,
         )?;
@@ -267,7 +314,12 @@ impl Evaluator<'_> {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Machine<'_, '_, '_> {
-    pub(super) fn stage_editor(&mut self, input: InputId, mut args: Vec<Datum>) -> Step<()> {
+    pub(super) fn stage_editor(
+        &mut self,
+        input: InputId,
+        mut args: Vec<Datum>,
+        setter: bool,
+    ) -> Step<()> {
         use crate::runtime::{Destination, Staged};
         let mapped = args.pop().ok_or_else(Failure::invalid_value)?;
         let link = args.pop().ok_or_else(Failure::invalid_value)?;
@@ -280,15 +332,36 @@ impl Machine<'_, '_, '_> {
             return Err(Failure::invalid_value());
         };
         let relation = &self.plan.relations[&row.relation];
-        if relation.fields[field].storage != StorageClass::CollaborativeText
+        let column = &relation.fields[field];
+        let compatible = if setter {
+            column.storage == StorageClass::Column
+                && matches!(self.plan.types[column.ty.ty.0 as usize], TypeDef::Bool)
+                && matches!(self.plan.types[self.plan.inputs[&input].ty.0 as usize],TypeDef::Reference{kind:RefKind::Writable{field:f,row_type}} if f==*field && row_type==relation.row_type)
+        } else {
+            column.storage == StorageClass::CollaborativeText
+        };
+        if !compatible
             || relation.scope == Scope::PerSession
             || matches!(relation.kind, RowKind::Statement { .. })
         {
             return Err(Failure::invalid_value());
         }
-        self.read_field(row, *field, &link)?;
+        if setter {
+            self.existence(row, &link)?;
+        } else {
+            self.read_field(row, *field, &link)?;
+        }
         let mut value = self.prepare_write(mapped)?;
-        value.label = self.operation_label()?;
+        let observed = self.operation_label()?;
+        value.label = if setter {
+            // The provider resolved the exact setter value and its evidence.
+            // Looking up the target contributes its own confidentiality.
+            let direct = self.overwrite_label(&observed, &value.label)?;
+            self.branch = Some(direct.clone());
+            direct
+        } else {
+            observed
+        };
         self.overlay.staged.push(Staged {
             bound_verbs: PlanTable::new(),
             label: value.label.clone(),

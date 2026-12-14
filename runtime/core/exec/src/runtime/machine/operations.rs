@@ -54,6 +54,18 @@ impl Machine<'_, '_, '_> {
         match source.value.as_ref() {
             Value::Record(data) => match data.get(&field.0) {
                 None => self.immutable_result(Value::Undefined),
+                #[cfg(not(target_arch = "wasm32"))]
+                Some(item)
+                    if matches!(*item.value, Value::Reason(UnavailableReason::Refused))
+                        && self
+                            .environment
+                            .world
+                            .deferred
+                            .iter()
+                            .any(|(_, leaf)| std::rc::Rc::ptr_eq(&leaf.value, &item.value)) =>
+                {
+                    Err(Failure::read_refused())
+                }
                 Some(item) => self.select(item.clone()),
             },
             Value::Reference(Reference::Row(key)) => self

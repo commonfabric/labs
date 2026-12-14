@@ -1,0 +1,701 @@
+//! Resolves projections, restricted delivery and ordered append operations.
+
+use super::*;
+use commonfabric_core_exec::runtime::{ListingOmission, Staged};
+use commonfabric_core_kernel::TimedLabel;
+
+/// An export resolved at the same policy position as its reader.
+pub struct Projection {
+    pub(super) view: ViewId,
+    pub datum: Datum,
+    pub(super) provider: PlanHash,
+    pub(super) instance: Id,
+}
+
+impl Frame {
+    pub fn export(
+        &self,
+        decl: &Declaration,
+        identity: &SpaceIdentity,
+        labels: &mut LabelDictionary,
+        name: &str,
+        counters: &mut EvalCounters,
+    ) -> HostResult<Projection> {
+        let view = decl.output(name)?;
+        let output = self.query(
+            decl,
+            identity,
+            labels,
+            decl.plan.views[&view].query,
+            counters,
+        )?;
+        let [row] = output.rows.as_slice() else {
+            return Err("Expected singleton export".into());
+        };
+        let column = decl.plan.interface.outputs[&view]
+            .fields
+            .values()
+            .find(|f| f.name.current == Text::from(name))
+            .ok_or("Unknown export")?;
+        let mut datum = checked(row.field(column.field))?.clone();
+        for shape in [&row.record.label, &output.existence] {
+            if shape != &labels.public() {
+                datum.label = labels.join_ids(&datum.label, shape)?;
+            }
+        }
+        // A direct singleton copy carries the original field's evidence. Comparing
+        // the resulting words alone cannot distinguish a copy from a computation.
+        if let Some(input) =
+            commonfabric_core_exec::eval::composition::direct(&decl.plan, view, column.field)
+            && let Some((row, field)) = self.world.inputs.get(&input)
+        {
+            let source = &self.world.rows[row].fields[field];
+            if source.value != datum.value {
+                return Err("Changed direct export".into());
+            }
+            let observed = labels.join_ids(&datum.label, &source.label)?;
+            let shape = labels.resolve(&observed)?;
+            let certified = commonfabric_core_kernel::FactoredLabel::new(
+                Label {
+                    confidentiality: shape.confidentiality().to_vec(),
+                    integrity: labels.resolve(&source.label)?.integrity().to_vec(),
+                },
+                shape.exchange_units().to_vec(),
+            )?;
+            datum.label = labels.intern(certified)?;
+        }
+        if !commonfabric_core_exec::cfc::readable(&datum, self.session.clearance(), labels)? {
+            return Err("Unavailable export".into());
+        }
+        Ok(Projection {
+            view,
+            datum,
+            provider: self.hash,
+            instance: self.instance,
+        })
+    }
+
+    /// A declared confidential creation channel protects both the new instance and its send.
+    pub fn creation_channel(
+        &mut self,
+        decl: &Declaration,
+        handler: HandlerId,
+    ) -> HostResult<TimedLabel> {
+        if self.hash != decl.plan.hash() {
+            return Err("Plan changed".into());
+        }
+        let floors = decl
+            .plan
+            .interface
+            .event_floors
+            .get(&handler)
+            .ok_or("Missing protected event")?;
+        let [policy] = floors.values().copied().collect::<Vec<_>>()[..] else {
+            return Err("Ambiguous channel".into());
+        };
+        let ceiling = self.world.policies[&policy].clone();
+        let effects = &decl.plan.handlers[&handler].effects;
+        for &site in &effects.creates_instances {
+            self.world
+                .destinations
+                .get_mut(&Destination::Instance(site))
+                .ok_or("Missing instance channel")?
+                .ceiling = ceiling.clone();
+        }
+        for target in &effects.sends {
+            let EventTarget::Member { interface, verb } = *target else {
+                return Err("Unsupported delivery".into());
+            };
+            self.world
+                .destinations
+                .get_mut(&Destination::Member(interface, verb))
+                .ok_or("Missing delivery channel")?
+                .ceiling = ceiling.clone();
+        }
+        Ok(ceiling)
+    }
+
+    /// Admits a protected append only on a relation that partitions its listings.
+    pub fn protect_occurrence(
+        &mut self,
+        d: &Declaration,
+        relation: RelationId,
+        audience: &TimedLabel,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<()> {
+        if self.hash != d.plan.hash()
+            || !d.plan.interface.listing_relations.contains(&relation)
+            || !labels.can_access_id(self.session.clearance(), audience)?
+        {
+            return Err("Not a private listing".into());
+        }
+        for (dest, policy) in &mut self.world.destinations {
+            if matches!(dest,Destination::Membership(r)|Destination::Field(r,_) if *r==relation) {
+                policy.ceiling = labels.join_ids(&policy.ceiling, audience)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Installs a projected member after checking its exact occurrence and provider.
+    pub fn project(
+        &mut self,
+        reader: &Declaration,
+        key: &RowKey,
+        via: FieldId,
+        provider: &Declaration,
+        projected: &Projection,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<bool> {
+        if self.hash != reader.plan.hash() || projected.provider != provider.plan.hash() {
+            return Err("Unbound projection".into());
+        }
+        let row = self.world.rows.get(key).ok_or("Missing occurrence")?;
+        let source = row.fields.get(&via).ok_or("Missing member")?;
+        if *source.value != Value::Reference(Reference::Handle(projected.instance)) {
+            return Err("Wrong provider".into());
+        }
+        let (interface, field) = contract(reader, key.relation, via, provider, projected.view)?;
+        let readable = commonfabric_core_exec::cfc::readable(
+            &projected.datum,
+            self.session.clearance(),
+            labels,
+        )?;
+        let slot = (projected.instance, interface, Some(field));
+        let availability = labels.join_ids(&row.existence, &source.label)?;
+        self.world
+            .member_unavailable
+            .insert(slot, Datum::new(Value::Bool(!readable), availability));
+        if readable {
+            self.world
+                .member_values
+                .insert(slot, projected.datum.clone());
+        } else {
+            self.world.member_values.remove(&slot);
+        }
+        Ok(readable)
+    }
+
+    /// Resolves a latest-N listing at the verified slice, after existence filtering.
+    pub fn listing<'a>(
+        &mut self,
+        reader: &Declaration,
+        query: QueryId,
+        via: FieldId,
+        labels: &mut LabelDictionary,
+        options: &mut Listing<'_>,
+        mut resolve: impl FnMut(Id) -> HostResult<(&'a Declaration<'a>, &'a Projection)>,
+    ) -> HostResult<()> {
+        let plan = &reader.plan;
+        let node = plan
+            .interface
+            .listing_reads
+            .get(&query)
+            .ok_or("Unbound listing")?;
+        let nodes = &plan.queries[&query].nodes;
+        let Operator::Window { spec, from } = &nodes[node.0 as usize].operator else {
+            return Err("Missing listing window".into());
+        };
+        let Operator::Scan { relation } = nodes[from.node.0 as usize].operator else {
+            return Err("Missing listing relation".into());
+        };
+        let Some(QueryArgument::Constant { id }) = spec.offset else {
+            return Err("Unbounded listing".into());
+        };
+        let Constant::Value {
+            value: Literal::Number { value },
+            ..
+        } = plan.constants[id.0 as usize]
+        else {
+            return Err("Missing width".into());
+        };
+        let width = -f64::from_bits(value.bits());
+        if !(1.0..=65536.0).contains(&width)
+            || width.fract() != 0.0
+            || spec.direction != Direction::Ascending
+        {
+            return Err("Unsupported listing order".into());
+        }
+        let policies = commonfabric_core_exec::eval::composition::map_floors(plan, query);
+        let mut keys = self
+            .world
+            .row_order
+            .iter()
+            .filter(|(key, _)| key.relation == relation)
+            .map(|(key, (order, _))| (*order, key.clone()))
+            .collect::<Vec<_>>();
+        keys.sort();
+        for (_, key) in keys.into_iter().rev().take(width as usize) {
+            let source = self.world.rows[&key]
+                .fields
+                .get(&via)
+                .ok_or("Missing member")?;
+            let Value::Reference(Reference::Handle(id)) = *source.value else {
+                return Err("Expected member".into());
+            };
+            let (provider, projected) = resolve(id)?;
+            let readable = self.project(reader, &key, via, provider, projected, labels)?;
+            let mut sufficient = true;
+            for policy in &policies {
+                let floor = self
+                    .world
+                    .integrity
+                    .get(policy)
+                    .ok_or("Missing integrity requirement")?;
+                sufficient &= labels.satisfies_integrity_id(floor, &projected.datum.label)?;
+            }
+            if !sufficient && !options.skip_for_integrity {
+                return Err("Integrity required".into());
+            }
+            if !readable || !sufficient {
+                let omission = ListingOmission::authorized(&provider.plan, projected.view)
+                    .ok_or("Strict provider")?;
+                (options.audit)(query, &key, omission.source())?;
+                self.world.listing_omissions.insert((query, key), omission);
+            }
+        }
+        Ok(())
+    }
+
+    /// A successful send used for an append cannot depend on the rest of the list.
+    pub fn append(
+        &self,
+        decl: &Declaration,
+        identity: &SpaceIdentity,
+        labels: &mut LabelDictionary,
+        handler: HandlerId,
+        event: Datum,
+        ingress: u64,
+    ) -> HostResult<Staged> {
+        let effects = &decl
+            .plan
+            .handlers
+            .get(&handler)
+            .ok_or("Missing append")?
+            .effects;
+        if !effects.reads.relations.is_empty()
+            || !effects.reads.queries.is_empty()
+            || effects.creates.len() != 1
+        {
+            return Err("Not an independent append".into());
+        }
+        let mut run = self.run(decl, identity, labels, handler, event, ingress)?;
+        if run.changes.len() != 1 || !matches!(run.changes[0].change, Change::Create(..)) {
+            return Err("Expected one append".into());
+        }
+        Ok(run.changes.pop().unwrap())
+    }
+}
+
+pub type Audit<'a> = dyn FnMut(QueryId, &RowKey, (PlanHash, ViewId)) -> HostResult<()> + 'a;
+pub struct Listing<'a> {
+    pub skip_for_integrity: bool,
+    pub audit: &'a mut Audit<'a>,
+}
+
+fn contract(
+    reader: &Declaration,
+    relation: RelationId,
+    via: FieldId,
+    provider: &Declaration,
+    view: ViewId,
+) -> HostResult<(InterfaceId, ExportFieldId)> {
+    let ty = reader.plan.relations[&relation].fields[&via].ty.ty;
+    let TypeDef::Reference {
+        kind: RefKind::Instance { interface },
+    } = reader.plan.types[ty.0 as usize]
+    else {
+        return Err("Expected instance".into());
+    };
+    let export = provider
+        .plan
+        .interface
+        .outputs
+        .get(&view)
+        .ok_or("Missing export")?;
+    let (&field, expected) = reader
+        .plan
+        .interface
+        .requires
+        .get(&interface)
+        .and_then(|c| c.outputs.iter().find(|(_, v)| export.name.accepts(&v.name)))
+        .ok_or("Missing member contract")?;
+    let supplied = export
+        .fields
+        .values()
+        .find(|v| v.name.accepts(&expected.name))
+        .ok_or("Missing export field")?;
+    if !reader
+        .plan
+        .accepts_export(expected.ty.ty, &provider.plan, supplied.ty.ty)
+    {
+        return Err("Mismatched export".into());
+    }
+    Ok((interface, field))
+}
+
+impl Frame {
+    /// Supplies a bound singleton projection to query parameters without copying it into storage.
+    pub fn bind_export(
+        &mut self,
+        reader: &Declaration,
+        input: &str,
+        provider: &Declaration,
+        projection: &Projection,
+    ) -> HostResult<()> {
+        let (key, column) = self
+            .world
+            .inputs
+            .get(&reader.input(input)?)
+            .ok_or("Unbound provider")?;
+        if self.hash != reader.plan.hash()
+            || provider.plan.hash() != projection.provider
+            || *self.world.rows[key].fields[column].value
+                != Value::Reference(Reference::Handle(projection.instance))
+        {
+            return Err("Wrong provider".into());
+        }
+        let name = String::from_utf16(
+            &provider.plan.interface.outputs[&projection.view]
+                .name
+                .current
+                .to_utf16(),
+        )?;
+        let id = InputId(
+            *reader
+                .lock
+                .exports
+                .active
+                .get(&format!("member:{}.{}.{name}", reader.name, input))
+                .ok_or("Missing member input")?,
+        );
+        let ty = reader
+            .plan
+            .inputs
+            .get(&id)
+            .ok_or("Unknown member input")?
+            .ty;
+        let export = &provider.plan.interface.outputs[&projection.view];
+        if !export.fields.values().any(|field| {
+            field.name.current == export.name.current
+                && reader.plan.accepts_export(ty, &provider.plan, field.ty.ty)
+        }) {
+            return Err("Incompatible projection".into());
+        }
+        self.arguments.insert(id, projection.datum.clone());
+        for (&q, query) in &reader.plan.queries {
+            for param in &query.parameters {
+                if matches!(param.source,ParameterSource::Input{input} if input==id) {
+                    self.world
+                        .query_parameters
+                        .insert((q, param.id), projection.datum.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Frame {
+    /// Follows a sparse read override on this disposable projection only. The
+    /// original stored column remains the source for every other occurrence.
+    pub fn redirected(
+        mut self,
+        reader: &Declaration,
+        name: &str,
+        link: &commonfabric_core_store::instances::Link,
+        source: (&Declaration, &Frame, &Projection),
+        classes: &BTreeMap<u32, TimedLabel>,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<Self> {
+        let (provider, frame, projection) = source;
+        if self.hash != reader.plan.hash()
+            || frame.hash != provider.plan.hash()
+            || projection.provider != frame.hash
+            || frame.instance != projection.instance
+            || frame.actor != self.actor
+            || link.writable
+        {
+            return Err("Wrong redirect source".into());
+        }
+        let reference = checked(commonfabric_core_exec::instances::field_reference(
+            link,
+            frame.instance,
+            classes,
+            None,
+            labels,
+        ))?;
+        let Value::Reference(Reference::Field { row, field, .. }) = &*reference.value else {
+            return Err("Expected field".into());
+        };
+        let supplied = provider.plan.interface.outputs[&projection.view]
+            .fields
+            .values()
+            .next()
+            .ok_or("Missing field")?;
+        let input = commonfabric_core_exec::eval::composition::direct(
+            &provider.plan,
+            projection.view,
+            supplied.field,
+        )
+        .ok_or("Unbound source")?;
+        if frame.world.inputs.get(&input) != Some(&(row.clone(), *field)) {
+            return Err("Wrong redirect column".into());
+        }
+        let target = reader.input(name)?;
+        if !reader.plan.accepts_export(
+            reader.plan.inputs[&target].ty,
+            &provider.plan,
+            supplied.ty.ty,
+        ) {
+            return Err("Incompatible redirect".into());
+        }
+        let (key, column) = self.world.inputs.get(&target).ok_or("Missing target")?;
+        let old = self
+            .world
+            .rows
+            .get_mut(key)
+            .and_then(|r| r.fields.get_mut(column))
+            .ok_or("No stored value")?;
+        let mut value = projection.datum.clone();
+        value.label = labels.join_ids(&reference.label, &value.label)?;
+        value.label = labels.join_ids(&old.label, &value.label)?;
+        if !commonfabric_core_exec::cfc::readable(&value, self.session.clearance(), labels)? {
+            return Err("Redirect unavailable".into());
+        }
+        *old = value;
+        self.read_only = true;
+        Ok(self)
+    }
+}
+
+impl Frame {
+    /// Reads exactly the requested fields of a verified record projection.
+    pub fn select_fields(
+        &self,
+        provider: &Declaration,
+        identity: &SpaceIdentity,
+        labels: &mut LabelDictionary,
+        name: &str,
+        fields: &[u32],
+        reads: &mut Vec<InputId>,
+    ) -> HostResult<Projection> {
+        if self.hash != provider.plan.hash() {
+            return Err("Wrong provider".into());
+        }
+        let view = provider.output(name)?;
+        let output = provider.plan.interface.outputs[&view]
+            .fields
+            .values()
+            .next()
+            .ok_or("Missing field")?;
+        let mapping =
+            commonfabric_core_exec::eval::composition::nested(&provider.plan, view, output.field)
+                .ok_or("Computed record")?;
+        let bindings = Default::default();
+        let authority = Default::default();
+        let eval = Evaluator::new(
+            &provider.plan,
+            &self.world,
+            &self.session,
+            identity,
+            &bindings,
+            &authority,
+        );
+        let mut record = BTreeMap::new();
+        for &field in fields {
+            let input = *mapping.get(&field).ok_or("Missing field")?;
+            reads.push(input);
+            let value = checked(eval.input(input, labels))?;
+            if !commonfabric_core_exec::cfc::readable(&value, self.session.clearance(), labels)? {
+                return Err("Withheld field".into());
+            }
+            let datum = match &*value.value {
+                Value::Some(inner) => inner.clone(),
+                _ => value,
+            };
+            record.insert(field, datum);
+        }
+        Ok(Projection {
+            view,
+            datum: Datum::new(Value::Record(record), labels.public()),
+            provider: self.hash,
+            instance: self.instance,
+        })
+    }
+}
+
+impl Frame {
+    /// Binds absent optional fields only when the provider has no such export.
+    pub fn absent_exports(
+        &mut self,
+        reader: &Declaration,
+        input: &str,
+        provider: &Declaration,
+        source: &Frame,
+    ) -> HostResult<()> {
+        let id = reader.input(input)?;
+        let (row, field) = self.world.inputs.get(&id).ok_or("Missing member")?;
+        let target = &self.world.rows[row].fields[field];
+        if reader.plan.hash() != self.hash
+            || provider.plan.hash() != source.hash
+            || source.actor != self.actor
+            || *target.value != Value::Reference(Reference::Handle(source.instance))
+        {
+            return Err("Wrong member".into());
+        }
+        let TypeDef::Reference {
+            kind: RefKind::Instance { interface },
+        } = reader.plan.types[reader.plan.inputs[&id].ty.0 as usize]
+        else {
+            return Err("Expected member".into());
+        };
+        for (&key, output) in &reader.plan.interface.requires[&interface].outputs {
+            if provider
+                .plan
+                .interface
+                .outputs
+                .values()
+                .any(|o| o.name.accepts(&output.name))
+            {
+                continue;
+            }
+            let name = String::from_utf16(&output.name.current.to_utf16())?;
+            let local = InputId(
+                *reader
+                    .lock
+                    .exports
+                    .active
+                    .get(&format!("member:{}.{}.{name}", reader.name, input))
+                    .ok_or("Missing member input")?,
+            );
+            if !matches!(
+                reader.plan.types[reader.plan.inputs[&local].ty.0 as usize],
+                TypeDef::Optional { .. }
+            ) {
+                return Err("Missing required export".into());
+            }
+            let value = Datum::new(Value::Undefined, target.label.clone());
+            let slot = (source.instance, interface, Some(key));
+            self.world
+                .member_unavailable
+                .insert(slot, Datum::new(Value::Bool(false), target.label.clone()));
+            self.world.member_values.insert(slot, value.clone());
+            self.arguments.insert(local, value);
+        }
+        Ok(())
+    }
+}
+
+impl Frame {
+    /// Resolves a read-only text field by exported name across independent
+    /// locks. Neither a plain string nor the provider's writer can stand in.
+    pub fn borrow_text(
+        &mut self,
+        reader: &Declaration,
+        input: &str,
+        provider: &Declaration,
+        source: &Frame,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<u64> {
+        let id = reader.input(input)?;
+        let (row, column) = self.world.inputs.get(&id).ok_or("Missing binding")?;
+        let target = &self.world.rows[row].fields[column];
+        if self.hash != reader.plan.hash()
+            || source.hash != provider.plan.hash()
+            || self.actor != source.actor
+            || *target.value != Value::Reference(Reference::Handle(source.instance))
+        {
+            return Err("Wrong provider".into());
+        }
+        let TypeDef::Reference {
+            kind: RefKind::Instance { interface },
+        } = reader.plan.types[reader.plan.inputs[&id].ty.0 as usize]
+        else {
+            return Err("Not an instance".into());
+        };
+        let contract = reader
+            .plan
+            .interface
+            .text_contracts
+            .get(&interface)
+            .ok_or("Missing text permission")?;
+        let [(&field, false)] = contract.iter().collect::<Vec<_>>()[..] else {
+            return Err("Expected one read-only binding".into());
+        };
+        let expected = &reader.plan.interface.requires[&interface].outputs[&field];
+        let name = String::from_utf16(&expected.name.current.to_utf16())?;
+        let view = provider.output(&name)?;
+        let bound = provider
+            .plan
+            .interface
+            .text_exports
+            .get(&view)
+            .ok_or("No text binding")?;
+        let address = source
+            .world
+            .inputs
+            .get(bound)
+            .ok_or("Unresolved source")?
+            .clone();
+        if self.world.rows.contains_key(&address.0)
+            || provider.plan.relations[&address.0.relation].fields[&address.1].storage
+                != StorageClass::CollaborativeText
+            || !reader.plan.accepts_export(
+                expected.ty.ty,
+                &provider.plan,
+                provider.plan.relations[&address.0.relation].fields[&address.1]
+                    .ty
+                    .ty,
+            )
+        {
+            return Err("Incompatible text".into());
+        }
+        let mut value = checked(source.world.project_text(
+            labels,
+            self.session.clearance(),
+            &provider.plan,
+            address.clone(),
+        ))?;
+        value.label = labels.join_ids(&target.label, &value.label)?;
+        if !commonfabric_core_exec::cfc::readable(&value, self.session.clearance(), labels)? {
+            return Err("Text unavailable".into());
+        }
+        let mut history = source
+            .world
+            .text
+            .get(&address)
+            .ok_or("Missing history")?
+            .clone();
+        history.anchors.clear();
+        let version = history.version();
+        let link = Datum::new(
+            Value::Reference(Reference::Field {
+                row: address.0.clone(),
+                field: address.1,
+                writable: false,
+            }),
+            value.label.clone(),
+        );
+        let local = InputId(
+            *reader
+                .lock
+                .exports
+                .active
+                .get(&format!("member:{}.{}.{name}", reader.name, input))
+                .ok_or("Missing text input")?,
+        );
+        let optional = Datum::new(Value::Some(value.clone()), value.label.clone());
+        self.arguments.insert(local, optional.clone());
+        let slot = (source.instance, interface, Some(field));
+        self.world.member_values.insert(slot, optional);
+        self.world
+            .member_unavailable
+            .insert(slot, Datum::new(Value::Bool(false), target.label.clone()));
+        self.world
+            .member_text
+            .insert((source.instance, interface, field), link);
+        self.world.borrowed_text.insert(address, (value, history));
+        Ok(version)
+    }
+}
