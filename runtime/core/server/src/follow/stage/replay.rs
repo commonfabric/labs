@@ -4,6 +4,7 @@
 use super::*;
 use commonfabric_core_identity::releases::verify_statement;
 use commonfabric_core_ir::plan::encode_executable;
+use commonfabric_core_kernel::succession::{Evidence, FollowInstallation, SuccessionLink};
 use std::path::PathBuf;
 
 pub(super) fn encode(records: &[RecordedStatement], material: &Material) -> HostResult<Vec<u8>> {
@@ -52,8 +53,9 @@ fn pairing(
     live: &Live,
     target: Follow,
     number: u64,
+    successor: Hash,
     rest: &mut &[u8],
-) -> HostResult<Option<Vec<u8>>> {
+) -> HostResult<Option<(Vec<u8>, Evidence)>> {
     let Some(input) = rest.strip_prefix(b"CF/replacement/1") else {
         return Ok(None);
     };
@@ -90,7 +92,11 @@ fn pairing(
     else {
         return Err("Missing replacement".into());
     };
-    if p.publisher.digest() != predecessor.target.publisher.0
+    if !history
+        .releases
+        .iter()
+        .any(|r| r.number == p.number && r.plan == *prior)
+        || p.publisher.digest() != predecessor.target.publisher.0
         || pointer.lineage != target.target.lineage
         || pointer.source_space.digest() != target.target.source_space
         || !pointer.map.is_some_and(|m| {
@@ -102,7 +108,28 @@ fn pairing(
     {
         return Err("Replacement does not match installation".into());
     }
-    Ok(Some([prior.as_slice(), &bytes].concat()))
+    // RULING-PENDING(LABEL-97). Rebuild the original pairing from the
+    // predecessor publication and the signed target upgrade.
+    let source_space = predecessor.target.source_space;
+    let link = SuccessionLink {
+        issuer: p.publisher.digest(),
+        lineage: p.lineage,
+        from_plan: *prior,
+        to_plan: successor,
+    };
+    let installed = Some(FollowInstallation {
+        space: live.core.space_id(),
+        source_space,
+        lineage: link.lineage,
+        publisher: link.issuer,
+    });
+    let edge = Evidence::Replacement {
+        link,
+        source_space,
+        installed,
+        replacement_lineage: target.target.lineage,
+    };
+    Ok(Some(([prior.as_slice(), &bytes].concat(), edge)))
 }
 
 pub(super) fn restore(dir: &Shared, live: &mut Live, key: Key) -> HostResult<()> {
@@ -116,15 +143,9 @@ pub(super) fn restore(dir: &Shared, live: &mut Live, key: Key) -> HostResult<()>
         return Ok(());
     };
     let records = live.core.store().list_upgrade_records(f.follow_id)?;
-    let Some(Statement::Upgrade(head)) = records.last().map(|r| &r.statement) else {
-        return Err("Missing upgrade record".into());
-    };
     let lineage = LineageId(key.lineage);
-    if live
-        .core
-        .running(lineage)
-        .is_some_and(|v| v.plan_hash.0 == head.new_plan)
-    {
+    let head = records.last().ok_or("Missing upgrade record")?.digest()?;
+    if api::has_release_link(live.core.store(), head)? {
         return Ok(());
     }
     let present = api::release_links(live.core.store())?
@@ -149,7 +170,7 @@ pub(super) fn restore(dir: &Shared, live: &mut Live, key: Key) -> HostResult<()>
         verify_statement(&signed, None, server, 0)?;
         let input = std::fs::read(path(dir, f, u.release_digest))?;
         let mut rest = input.as_slice();
-        let replacement = pairing(live, f, u.number, &mut rest)?;
+        let (replacement, edge) = pairing(live, f, u.number, u.new_plan, &mut rest)?.unzip();
         let mut rest = rest
             .strip_prefix(b"CF/release/1")
             .ok_or("Unknown release input")?;
@@ -230,7 +251,12 @@ pub(super) fn restore(dir: &Shared, live: &mut Live, key: Key) -> HostResult<()>
         {
             return Err("Release does not match committed decision".into());
         }
+        let before = old.as_ref().map(InstalledPlan::verified);
         let cutover = api::Cutover {
+            evidence: edge.or_else(|| proof.evidence()),
+            previous: before.as_ref(),
+            migration: migration::restore(dir, live, f, revision, old.as_ref(), &plan, lock)?,
+            number: u.number,
             plan: &plan,
             imports: &imports,
             lock,

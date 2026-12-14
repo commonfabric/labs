@@ -128,6 +128,13 @@ impl Policy {
         let mut declarations = PolicySet::new();
         for plan in store.retained_plans()? {
             let lineage = plan.header.lineage;
+            if let Some(head) = store.active_plan(lineage)?
+                && head
+                    != commonfabric_core_ir::plan::executable_hash(&plan)
+                        .map_err(binding::Error::from)?
+            {
+                continue;
+            }
             for (relation, def) in plan.relations {
                 let key = RelationKey { lineage, relation };
                 if relations.get(&key).is_some_and(|prior| prior != &def) {

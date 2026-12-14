@@ -6,6 +6,8 @@ mod checkpoint;
 mod connection;
 mod probe;
 mod read_gate;
+mod release;
+pub use release::ReleaseMigration;
 mod retention;
 mod rows;
 mod source;
@@ -30,7 +32,7 @@ use rusqlite::{OpenFlags, Transaction, TransactionBehavior, params};
 
 use crate::park::{lock, wal};
 use crate::schema::{
-    Index, LABEL_DEADLINES, METADATA, RelationKey, Schema, index_id, packed::Layout, table,
+    Index, LABEL_DEADLINES, METADATA, RelationKey, Schema, index_id, packed::Layout,
 };
 use crate::sequencer::SpacePositions;
 
@@ -212,6 +214,7 @@ impl Catalog {
         &mut self,
         db: &Database,
         plan: &ExecutablePlan,
+        retirement: bool,
         visibility: &mut impl FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId>,
     ) -> Result<PlanHash> {
         let schemas = Schema::derive(plan).map_err(Error::Format)?;
@@ -224,8 +227,9 @@ impl Catalog {
                 lineage: plan.header.lineage,
                 relation,
             };
-            let table = table(key);
             let prior = self.schemas.get(&key);
+            schema.generation = prior.map_or(0, |p| p.generation);
+            let table = schema.table(key);
             let packed = schema
                 .fields
                 .iter()
@@ -263,7 +267,9 @@ impl Catalog {
                         db.batch(&ddl)?;
                     }
                 }
-                Some(previous) => migrate(db, self, &table, key, previous, &schema, visibility)?,
+                Some(previous) => {
+                    migrate(db, self, key, previous, &schema, retirement, visibility)?
+                }
             }
             cover_windows()?;
             db.execute(
@@ -334,6 +340,9 @@ pub struct Store {
     path: PathBuf,
     page_size: u64,
     readers: Arc<ReadGate>,
+    pub(crate) reference_publisher: Option<Arc<crate::space::follow::ReferencePublisher>>,
+    // Weak leases distinguish live staging work from crash leftovers.
+    release_jobs: BTreeMap<LineageId, Vec<std::sync::Weak<()>>>,
     pub(crate) retry_limits: crate::events::RetryLimits,
     lock: Option<lock::SpaceLock>,
 }
@@ -347,7 +356,22 @@ fn installation_key(lineage: LineageId) -> String {
     key
 }
 
+fn active_plan_key(lineage: LineageId) -> String {
+    format!("active/{}", installation_key(lineage))
+}
+
 impl Store {
+    pub(crate) fn active_plan(&self, lineage: LineageId) -> Result<Option<PlanHash>> {
+        Ok(self
+            .db
+            .query(
+                "SELECT v FROM meta WHERE k=?",
+                [active_plan_key(lineage)],
+                |r| Ok(PlanHash(r.get(0)?)),
+            )?
+            .pop())
+    }
+
     /// Derives a stable mint from this database's private random instance key.
     pub fn space_identity(&self) -> Result<commonfabric_core_ir::identity::SpaceIdentity> {
         Ok(commonfabric_core_ir::identity::SpaceIdentity::new(
@@ -383,6 +407,8 @@ impl Store {
             checkpointer: None,
             readers: Arc::default(),
             retry_limits: Default::default(),
+            release_jobs: Default::default(),
+            reference_publisher: None,
             lock: None,
         };
         store.take_work();
@@ -488,6 +514,8 @@ impl Store {
             page_size,
             readers: Arc::default(),
             retry_limits: Default::default(),
+            release_jobs: Default::default(),
+            reference_publisher: None,
             lock: Some(lock),
         };
         store.open_members()?;
@@ -676,6 +704,7 @@ impl Store {
         }
         for (relation, mut schema) in schemas {
             let prior = self.catalog.schema(RelationKey { lineage, relation })?;
+            schema.generation = prior.generation;
             schema.layout = prior.layout;
             if &schema != prior {
                 return Err(Error::Format("Incompatible installed schema"));
@@ -731,12 +760,13 @@ impl Store {
                     return Err(Error::Format("Cannot save a followed lineage"));
                 }
             }
-            writer.install(&[], plans, source.as_ref(), &mut visibility)
+            writer.install(&[], plans, source.as_ref(), None, false, &mut visibility)
         })
     }
 
     /// Commits a batch of relation writes atomically.
     pub fn write<T>(&mut self, write: impl FnOnce(&Writer<'_>) -> Result<T>) -> Result<T> {
+        let reference_publisher = self.reference_publisher.clone();
         let members = self.members.clone();
         let mut publication = None;
         let result = self.transact(|db, catalog| {
@@ -746,6 +776,8 @@ impl Store {
                 installed: OnceCell::new(),
                 membership: RefCell::default(),
                 failed: Cell::new(false),
+                release: Cell::new(None),
+                reference_publisher: reference_publisher.as_deref(),
                 enqueued_internal: RefCell::new(BTreeSet::new()),
             };
             let value = write(&writer)?;
@@ -1026,22 +1058,45 @@ pub struct Writer<'a> {
     installed: OnceCell<Catalog>,
     pub(crate) membership: RefCell<Vec<crate::members::Change>>,
     failed: Cell<bool>,
+    pub(crate) release: Cell<Option<[u8; 32]>>,
+    pub(crate) reference_publisher: Option<&'a crate::space::follow::ReferencePublisher>,
 
     /// Internal events inserted by this transaction and eligible in a later batch.
     pub(crate) enqueued_internal: RefCell<BTreeSet<u64>>,
 }
 
 impl Writer<'_> {
+    /// Only a signed upgrade in the space transaction can install under a follow.
+    pub(crate) fn install_release_schema(
+        &self,
+        plan: &ExecutablePlan,
+        migration: Option<&ReleaseMigration>,
+    ) -> Result<()> {
+        self.install(
+            &[],
+            &[SourcePlan::plain(plan)],
+            None,
+            migration,
+            false,
+            &mut source::existing_visibility,
+        )
+    }
+
     /// Stages one complete schema change for publication after sync.
     fn install(
         &self,
         imports: &[SourcePlan<'_>],
         plans: &[SourcePlan<'_>],
         source: Option<&source::CheckedBundle<'_>>,
+        migration: Option<&ReleaseMigration>,
+        retirement: bool,
         visibility: &mut impl FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId>,
     ) -> Result<()> {
         self.write_op(|db| {
             let mut catalog = self.catalog.clone();
+            if let Some(stage) = migration {
+                stage.publish(db, &mut catalog, plans[0].plan)?;
+            }
             // An import supplies code to the root instance. It has no separate
             // durable layout and does not supersede another declaration.
             if let Some(source) = source {
@@ -1052,7 +1107,13 @@ impl Writer<'_> {
                 }
             }
             for item in plans {
-                let hash = catalog.install(db, item.plan, visibility)?;
+                let hash = catalog.install(db, item.plan, retirement, visibility)?;
+                // Recovery checks the live declarations even when historical
+                // versions remain addressable by their executable hash.
+                db.execute(
+                    "INSERT OR REPLACE INTO meta VALUES(?,?)",
+                    params![active_plan_key(item.plan.header.lineage), hash.0],
+                )?;
                 if let Some(source) = source {
                     source::record_install(
                         db,
@@ -1228,27 +1289,29 @@ fn transaction<T>(
 fn migrate(
     db: &Database,
     catalog: &Catalog,
-    table: &str,
     key: RelationKey,
     previous: &Schema,
     schema: &Schema,
+    retirement: bool,
     visibility: &mut impl FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId>,
 ) -> Result<()> {
+    let table = &schema.table(key);
     if previous.fields.iter().any(|(id, field)| {
         schema
             .fields
             .get(id)
-            .is_none_or(|next| !next.same_type(field))
+            .map_or(!retirement, |next| !next.same_type(field))
     }) {
         return Err(Error::Format(
             "Removing fields or changing their semantic type requires a lifecycle migration",
         ));
     }
-    if previous
-        .fields
-        .iter()
-        .any(|(id, field)| schema.fields[id].path != field.path)
-    {
+    if previous.fields.iter().any(|(id, field)| {
+        schema
+            .fields
+            .get(id)
+            .is_some_and(|next| next.path != field.path)
+    }) {
         return Err(Error::Format(
             "Changing an existing field path requires a lifecycle migration",
         ));

@@ -13,7 +13,8 @@ use commonfabric_core_store::{events::EventTarget, schema::Value};
 
 enum Command<'a> {
     Publication(&'a [u8], Option<api::Audience>),
-    Follow(Option<Target>, Settings, Option<Vec<u8>>),
+    Follow(Target, Settings, Option<Vec<u8>>),
+    Standing(api::StandingScope, Settings),
     Unfollow(Option<LineageId>),
     Apply(LineageId, Apply),
 }
@@ -43,7 +44,16 @@ fn parse(verb: Verb, args: &BTreeMap<u32, Value>) -> Option<Command<'_>> {
                 keeps_source: *keeps,
             };
             if args.len() == 3 {
-                return Some(Command::Follow(None, settings, None));
+                return Some(Command::Standing(Default::default(), settings));
+            }
+            if !args.contains_key(&1) && args.len() == 5 {
+                return Some(Command::Standing(
+                    api::StandingScope {
+                        source_space: Some(hash(2)?),
+                        publisher: Some(PrincipalId(hash(3)?)),
+                    },
+                    settings,
+                ));
             }
             let target = Target {
                 source_space: hash(2)?,
@@ -66,7 +76,7 @@ fn parse(verb: Verb, args: &BTreeMap<u32, Value>) -> Option<Command<'_>> {
             } else {
                 None
             };
-            Some(Command::Follow(Some(target), settings, proof))
+            Some(Command::Follow(target, settings, proof))
         }
         Verb::Apply if args.len() == 2 => Some(Command::Apply(
             LineageId(hash(1)?),
@@ -167,11 +177,35 @@ impl Shared {
                         live.core, event, verb, bytes, audience, plan
                     )?
                 }
-                Command::Follow(target, settings, proof) => {
-                    let selection =
-                        target.map_or(Selection::Standing { existing: &[] }, Selection::Lineage);
-                    let receipt = live.core.follow(event, selection, settings)?;
-                    if let (Some(t), Some(proof)) = (target, proof)
+                Command::Standing(scope, settings) => {
+                    let mut existing = vec![];
+                    for (source, lineage) in live.core.store().reference_homes()? {
+                        if scope.source_space.is_some_and(|s| s != source) {
+                            continue;
+                        }
+                        if let Some(publisher) = stage::publisher(self, source, lineage, actor) {
+                            existing.push(Target {
+                                source_space: source,
+                                lineage,
+                                publisher,
+                            });
+                        }
+                    }
+                    let selection = if scope == api::StandingScope::default() {
+                        Selection::Standing {
+                            existing: &existing,
+                        }
+                    } else {
+                        Selection::ScopedStanding {
+                            scope,
+                            existing: &existing,
+                        }
+                    };
+                    live.core.follow(event, selection, settings)?
+                }
+                Command::Follow(t, settings, proof) => {
+                    let receipt = live.core.follow(event, Selection::Lineage(t), settings)?;
+                    if let Some(proof) = proof
                         && proof.len() == 40 + commonfabric_core_identity::PRINCIPAL_SIGNATURE_LEN
                         && proof[..32] == actor.0
                     {

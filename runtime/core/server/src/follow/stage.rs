@@ -14,9 +14,7 @@ use commonfabric_core_ir::{
     plan::ExecutablePlan,
 };
 use commonfabric_core_store::schema::outcome::{Disposition, Outcome, ReasonClass};
-use commonfabric_core_verify::upgrade::{
-    LockUpgradeInput, RowWork, UpgradeCheckInput, verify_upgrade,
-};
+use commonfabric_core_verify::upgrade::{LockUpgradeInput, UpgradeCheckInput, verify_upgrade};
 use exchange::Source;
 
 struct Release {
@@ -39,6 +37,8 @@ struct History {
     deprecation: Option<Vec<u8>>,
 }
 
+mod migration;
+use migration::Destination;
 mod replacement;
 mod replay;
 
@@ -211,12 +211,32 @@ fn prior(live: &Live, lineage: LineageId) -> HostResult<Option<InstalledPlan>> {
     let Some(saved) = live.core.running(lineage) else {
         return Ok(None);
     };
+    let mut imports = Vec::new();
+    for hash in live.core.lineage_imports(saved)? {
+        let bytes = live
+            .core
+            .executable_bytes(PlanHash(hash))?
+            .ok_or("Missing prior import")?;
+        imports.push(
+            InstalledPlan::install_with_imports(
+                &bytes,
+                PlanHash(hash),
+                &imports.iter().collect::<Vec<_>>(),
+            )
+            .map_err(|_| "Invalid prior import")?,
+        );
+    }
     let bytes = live
         .core
         .executable_bytes(saved.plan_hash)?
         .ok_or("Missing prior executable")?;
     Ok(Some(
-        InstalledPlan::install(&bytes, saved.plan_hash).map_err(|_| "Invalid prior executable")?,
+        InstalledPlan::install_with_imports(
+            &bytes,
+            saved.plan_hash,
+            &imports.iter().collect::<Vec<_>>(),
+        )
+        .map_err(|_| "Invalid prior executable")?,
     ))
 }
 
@@ -306,11 +326,12 @@ impl Prepared<'_> {
     fn install(
         &self,
         dir: &Shared,
-        live: &mut Live,
+        dest: &mut Destination<'_>,
         view: &mut Stage,
         owner: Option<Event<'_>>,
         branch: Option<u64>,
     ) -> HostResult<Option<Outcome>> {
+        let live = dest.live()?;
         let f = self.follow;
         let lineage = LineageId(f.target.lineage);
         let current = live.core.running(lineage).map_or(0, |v| v.revision);
@@ -321,7 +342,7 @@ impl Prepared<'_> {
             now_ms: now(),
         };
         if at.now_ms >= self.source.expires || current != self.revision {
-            return Err("Expired release observation".into());
+            return Err(migration::Restage.into());
         }
         let old = prior(live, lineage)?;
         let before = old.as_ref().map(|p| p.verified());
@@ -361,12 +382,6 @@ impl Prepared<'_> {
             .map_err(|e| format!("guard: {e:?}"))?
             .changes;
         view.changes = Some(format!("{changes:?}").into_bytes());
-        if changes
-            .iter()
-            .any(|c| c.row_work() != RowWork::NoRowRewrite)
-        {
-            return Err("guard: migration required".into());
-        }
         let number = self.release.number;
         let hold = self.release.time.saturating_add(f.settings.hold_ms);
         if owner.is_none() && (f.settings.mode == api::Mode::Review || now() < hold) {
@@ -414,8 +429,14 @@ impl Prepared<'_> {
         if let (Some(id), Some(e)) = (branch, owner) {
             return self.rehearse(live, id, e).map(Some);
         }
+        let migration = dest.migrate(dir, f, current, &input, Some(self.source))?;
+        let live = dest.live()?;
         let key = &dir.following.runtime().key;
         let cutover = api::Cutover {
+            evidence: proof.evidence(),
+            previous: before.as_ref(),
+            migration,
+            number,
             replacement: None,
             plan: &plan,
             imports: &self.material.imports,
@@ -456,10 +477,12 @@ fn refused(view: &mut Stage, reason: String) {
 pub(super) fn refresh(dir: &Shared, mirror: &Mirror) -> HostResult<Duration> {
     let key = mirror.key;
     let ids = mirror.spaces.lock().unwrap().clone();
+    // A wake ticket completes after its destination has had a turn.
+    // Never hold another space's writer while waiting for that turn.
+    let acquire = |id| dir.following.runtime().handle.block_on(dir.turn(id));
     for &id in &ids {
-        if let Some(mut turn) = dir.available(id)
-            && let Some(live) = turn.slot.live.as_mut()
-        {
+        let mut turn = acquire(id);
+        if let Some(live) = turn.slot.live.as_mut() {
             replay::restore(dir, live, key)?;
         }
     }
@@ -471,10 +494,7 @@ pub(super) fn refresh(dir: &Shared, mirror: &Mirror) -> HostResult<Duration> {
         Duration::MAX
     };
     for id in ids {
-        let Some(turn) = dir.available(id) else {
-            delay = delay.min(Duration::from_millis(25));
-            continue;
-        };
+        let turn = acquire(id);
         let Some(live) = turn.slot.live.as_ref() else {
             continue;
         };
@@ -491,39 +511,49 @@ pub(super) fn refresh(dir: &Shared, mirror: &Mirror) -> HostResult<Duration> {
             .core
             .running(LineageId(key.lineage))
             .map_or(0, |v| v.revision);
+        let target = history.as_ref().and_then(|h| h.target(f, None));
+        let previous = target
+            .map(|r| live.core.store().release_refusal(f.follow_id, r.digest))
+            .transpose()?
+            .flatten();
         drop(turn);
         let mut view = history.as_ref().map(|h| h.observation(f));
         let prepared = if let (Some(h), Some(s), Some(v)) = (&history, &source, &mut view)
-            && let Some(r) = h.target(f, None)
+            && let Some(r) = target
         {
             v.number = Some(r.number);
-            let due = r.time.saturating_add(f.settings.hold_ms);
-            if due > now() && f.settings.mode == api::Mode::Auto {
-                delay = delay.min(Duration::from_millis(due.saturating_sub(now())))
-            }
-            match Material::fetch(&dir.following, s, r, f.settings.keeps_source) {
-                Some(material) => Some(Prepared {
-                    history: h,
-                    source: s,
-                    release: r,
-                    material,
-                    follow: f,
-                    revision,
-                }),
-                None => {
-                    v.state = State::Unavailable;
-                    delay = delay.min(Duration::from_secs(2));
-                    None
+            if let Some(refusal) = previous {
+                v.changes = refusal.changes;
+                v.difference = refusal.difference;
+                refused(v, refusal.reason);
+                None
+            } else {
+                let due = r.time.saturating_add(f.settings.hold_ms);
+                if due > now() && f.settings.mode == api::Mode::Auto {
+                    delay = delay.min(Duration::from_millis(due.saturating_sub(now())))
+                }
+                match Material::fetch(&dir.following, s, r, f.settings.keeps_source) {
+                    Some(material) => Some(Prepared {
+                        history: h,
+                        source: s,
+                        release: r,
+                        material,
+                        follow: f,
+                        revision,
+                    }),
+                    None => {
+                        v.state = State::Unavailable;
+                        delay = delay.min(Duration::from_secs(2));
+                        None
+                    }
                 }
             }
         } else {
             None
         };
-        let Some(mut turn) = dir.available(id) else {
-            delay = delay.min(Duration::from_millis(25));
-            continue;
-        };
-        let Some(live) = turn.slot.live.as_mut() else {
+        let turn = acquire(id);
+        let mut dest = Destination::Automatic(Some(turn));
+        let Ok(live) = dest.live() else {
             continue;
         };
         if !live.core.store().list_follows()?.contains(&f) {
@@ -531,32 +561,40 @@ pub(super) fn refresh(dir: &Shared, mirror: &Mirror) -> HostResult<Duration> {
         }
         let mut installed = false;
         if let (Some(p), Some(v)) = (prepared, &mut view) {
-            if let Some(last) = live
-                .stages
-                .get(&f.follow_id)
-                .filter(|s| s.state == State::Refused && s.number == v.number)
-            {
-                *v = last.clone();
-            } else {
-                match p.install(dir, live, v, None, None) {
-                    Ok(Some(out)) if matches!(out.disposition, Disposition::Committed { .. }) => {
-                        installed = true;
-                        checkpoint(&dir.root, id, live.core.store())?;
-                        live.position = live
-                            .core
-                            .store()
-                            .reader()?
-                            .read(|s| Ok(s.image_positions()?.space_position + 1))?;
-                        v.observed_digest = Some(p.release.digest);
-                        v.number = None;
-                        mirror.changed.notify_one();
-                    }
-                    Ok(Some(_)) => refused(v, "guard".into()),
-                    Err(err) => refused(v, err.to_string()),
-                    Ok(None) => {}
+            let result = p.install(dir, &mut dest, v, None, None);
+            let Ok(live) = dest.live() else { continue };
+            if result.is_err() && !live.core.store().list_follows()?.contains(&f) {
+                continue;
+            }
+            match result {
+                Ok(Some(out)) if matches!(out.disposition, Disposition::Committed { .. }) => {
+                    installed = true;
+                    checkpoint(&dir.root, id, live.core.store())?;
+                    live.position = live
+                        .core
+                        .store()
+                        .reader()?
+                        .read(|s| Ok(s.image_positions()?.space_position + 1))?;
+                    v.observed_digest = Some(p.release.digest);
+                    v.number = None;
+                    mirror.changed.notify_one();
                 }
+                Ok(Some(_)) => refused(v, "guard".into()),
+                Err(err) if err.is::<migration::Restage>() => {
+                    delay = delay.min(Duration::from_millis(25));
+                    dest.reclaim(dir, LineageId(key.lineage))?;
+                    continue;
+                }
+                Err(err) => refused(v, err.to_string()),
+                Ok(None) => {}
+            }
+            if v.state == State::Refused {
+                dest.live()?
+                    .core
+                    .refuse_release(f.follow_id, p.release.digest, v)?;
             }
         }
+        let Ok(live) = dest.live() else { continue };
         if !installed
             && !f.replacement_applied
             && let (Some(s), Some(h)) = (&source, &history)
@@ -588,6 +626,7 @@ pub(super) fn refresh(dir: &Shared, mirror: &Mirror) -> HostResult<Duration> {
         if changed || installed {
             live.publication_changed(installed)?;
         }
+        dest.reclaim(dir, LineageId(key.lineage))?;
     }
     Ok(delay)
 }
@@ -638,9 +677,13 @@ pub(super) fn apply(
                 follow: f,
                 revision,
             };
-            if let Ok(Some(out)) =
-                p.install(dir, live, &mut history.observation(f), Some(event), branch)
-            {
+            if let Ok(Some(out)) = p.install(
+                dir,
+                &mut Destination::Held(live),
+                &mut history.observation(f),
+                Some(event),
+                branch,
+            ) {
                 return Ok(out);
             }
         }
@@ -707,4 +750,20 @@ pub(super) fn replacement_plan(
     };
     let plan = InstalledPlan::install(&bytes, PlanHash(release.plan)).ok()?;
     Some((target, map.number, plan.verified().executable().clone()))
+}
+
+/// Only a readable and verified home publication can supply a publisher.
+pub(super) fn publisher(
+    dir: &Shared,
+    source: Hash,
+    lineage: Hash,
+    issuer: PrincipalId,
+) -> Option<PrincipalId> {
+    let key = Key {
+        source,
+        lineage,
+        issuer: issuer.0,
+    };
+    let view = Source::open(dir, key)?;
+    Some(PrincipalId(History::read(&view.records, key)?.publisher))
 }

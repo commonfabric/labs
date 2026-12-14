@@ -687,10 +687,13 @@ impl Writer<'_> {
             return Err(Error::Format("Unexpected installed pattern"));
         }
         self.write_op(|db| {
-            db.execute(
+            if db.execute(
                 "INSERT OR IGNORE INTO pattern_versions VALUES(?,?,0)",
                 params![reference.lineage, reference.hash],
-            )?;
+            )? == 1
+            {
+                self.register_reference_home(reference.home, reference.lineage)?;
+            }
             Ok(())
         })
     }
@@ -707,6 +710,18 @@ impl Writer<'_> {
                 Ok(true)
             })?;
         Ok(inputs)
+    }
+
+    /// A local save need not have a pattern reference registered.
+    pub fn registered_pattern(&self, lineage: LineageId) -> Result<bool> {
+        Ok(!self
+            .db()
+            .query(
+                "SELECT 1 FROM pattern_versions WHERE lineage=? LIMIT 1",
+                [lineage.0],
+                |_| Ok(()),
+            )?
+            .is_empty())
     }
 
     /// Advances only along a host-verified chain of compatible upgrades.

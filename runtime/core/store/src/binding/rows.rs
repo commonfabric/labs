@@ -16,7 +16,7 @@ use crate::{
     schema::{
         Access, Column, Index, RelationKey, Schema, Value, index_id, index_name, key,
         packed::{Layout, Slot},
-        physical_index, table,
+        physical_index,
     },
 };
 
@@ -114,7 +114,7 @@ impl Snapshot<'_> {
     /// Returns one row by primary identifier if present.
     pub fn get(&self, relation: RelationKey, id: &[u8; 32]) -> Result<Option<Row>> {
         let schema = self.catalog.schema(relation)?;
-        let table = table(relation);
+        let table = schema.table(relation);
         previous_row(self.db, &table, id, schema)?
             .map(|raw| raw.decode(self.db, self.catalog, &table, schema))
             .transpose()
@@ -123,7 +123,7 @@ impl Snapshot<'_> {
     /// Loads every row in an installed relation inside the snapshot.
     pub fn scan_relation(&self, relation: RelationKey) -> Result<Vec<Row>> {
         let schema = self.catalog.schema(relation)?;
-        let table = table(relation);
+        let table = schema.table(relation);
         let select = format!(
             "SELECT {} FROM {table} ORDER BY id",
             schema.value_columns().join(", ")
@@ -215,7 +215,7 @@ impl Snapshot<'_> {
             rows: Vec::new(),
         };
         read.seek(&query, window.prefix.len())?;
-        let table = table(relation);
+        let table = schema.table(relation);
         read.rows
             .into_iter()
             .map(|raw| {
@@ -272,7 +272,7 @@ pub(super) fn cover_windows(
     schema: &Schema,
 ) -> Result<()> {
     use commonfabric_core_ir::plan::{IndexDef, Operator};
-    let table = table(relation);
+    let table = schema.table(relation);
     for (&id, definition) in &plan.relations[&relation.relation].indexes {
         let IndexDef::Ordered { keys } = definition else {
             continue;
@@ -327,7 +327,7 @@ fn window_query<'a>(
     schema: &'a Schema,
     window: &Window<'_>,
 ) -> Result<Option<(Seek, &'a Access)>> {
-    let table = table(relation);
+    let table = schema.table(relation);
     let name = index_name(window.index);
     let Some(access) = schema.indexes.get(&name) else {
         return Err(Error::Format("Index is absent from the installed relation"));
@@ -541,7 +541,7 @@ impl Writer<'_> {
     /// Returns one row by primary identifier inside the active write transaction.
     pub fn get(&self, relation: RelationKey, id: &[u8; 32]) -> Result<Option<Row>> {
         let schema = self.catalog.schema(relation)?;
-        let table = table(relation);
+        let table = schema.table(relation);
         previous_row(self.db, &table, id, schema)?
             .map(|raw| raw.decode(self.db, self.catalog, &table, schema))
             .transpose()
@@ -550,8 +550,8 @@ impl Writer<'_> {
     /// Inserts or replaces a row and clears its prior exact deadline bindings.
     pub fn upsert(&self, relation: RelationKey, row: &Row) -> Result<()> {
         self.row_operation(|| {
-            let table = table(relation);
             let schema = self.catalog.schema(relation)?;
+            let table = schema.table(relation);
             if self.catalog.aggregates.contains_key(&relation) {
                 let prior = self.get(relation, &row.id)?;
                 self.update_aggregates(relation, prior.as_ref(), Some(row))?;
@@ -565,7 +565,7 @@ impl Writer<'_> {
     pub fn delete(&self, relation: RelationKey, id: &[u8; 32]) -> Result<bool> {
         self.row_operation(|| {
             let schema = self.catalog.schema(relation)?;
-            let table = table(relation);
+            let table = schema.table(relation);
             let Some(prior) = previous_row(self.db, &table, id, schema)? else {
                 return Ok(false);
             };
@@ -594,8 +594,8 @@ impl Writer<'_> {
         through: i64,
         limit: u32,
     ) -> Result<Vec<[u8; 32]>> {
-        self.catalog.schema(relation)?;
-        let table = table(relation);
+        let schema = self.catalog.schema(relation)?;
+        let table = schema.table(relation);
         self.db.query(
             &format!(
                 "SELECT id FROM {table} INDEXED BY {table}_exp
@@ -1175,10 +1175,11 @@ impl Snapshot<'_> {
     /// Jumps over each complete class using the leading index component.
     pub fn live_classes(&self, relation: RelationKey, index: Index, now: i64) -> Result<Vec<u32>> {
         let name = index_name(index);
-        if !self.catalog.schema(relation)?.indexes.contains_key(&name) {
+        let schema = self.catalog.schema(relation)?;
+        if !schema.indexes.contains_key(&name) {
             return Err(Error::Format("Unknown index"));
         }
-        let table = table(relation);
+        let table = schema.table(relation);
         let physical = physical_index(&table, &name, false);
         let sql = format!(
             "SELECT v_{name} FROM {table} INDEXED BY {physical}
@@ -1199,8 +1200,8 @@ impl Snapshot<'_> {
 
     /// Returns the first live deadline through the engine's partial index.
     pub fn next_expiry(&self, relation: RelationKey, after: i64) -> Result<Option<i64>> {
-        self.catalog.schema(relation)?;
-        let table = table(relation);
+        let schema = self.catalog.schema(relation)?;
+        let table = schema.table(relation);
         let sql = format!(
             "SELECT expiry FROM {table} INDEXED BY {table}_exp
              WHERE expiry > ? ORDER BY expiry LIMIT 1"
@@ -1246,7 +1247,7 @@ impl Snapshot<'_> {
         } else {
             read.seek(&query, window.prefix.len())?;
         }
-        let table = table(relation);
+        let table = schema.table(relation);
         let mut result = Vec::new();
         for raw in read.rows {
             let row = raw.decode_with_blobs(
@@ -1403,6 +1404,7 @@ mod tests {
         let index = Index::Declared(17);
         let schema = Schema {
             layout: 0,
+            generation: 0,
             fields: BTreeMap::new(),
             indexes: BTreeMap::from([(
                 index_name(index),
@@ -1423,7 +1425,7 @@ mod tests {
             collations.into_iter().collect::<BTreeSet<_>>(),
             ["BINARY", "NOCASE", "RTRIM"].map(str::to_owned).into(),
         );
-        let table = table(relation);
+        let table = schema.table(relation);
         db.batch(&schema.create_table(&table)).unwrap();
         for ddl in schema.create_indexes(&table) {
             db.batch(&ddl).unwrap();

@@ -78,6 +78,18 @@ impl Store {
                         };
                         verify_statement(&signed, None, &record.server, 0)
                             .map_err(|_| Error::Format("Invalid restored signature"))?;
+                        // Replaying an older backup consumes this once, in
+                        // the same transaction as the restored schema.
+                        db.batch(
+                            "CREATE TABLE IF NOT EXISTS pending_release_restore(
+                            digest BLOB PRIMARY KEY) WITHOUT ROWID",
+                        )?;
+                        db.execute(
+                            "INSERT INTO pending_release_restore VALUES(?)",
+                            [signed
+                                .digest()
+                                .map_err(|_| Error::Format("Invalid restored digest"))?],
+                        )?;
                     }
                     append(db, change.clone())?;
                 }

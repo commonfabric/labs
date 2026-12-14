@@ -594,6 +594,23 @@ fn release_fixture(server: &Server) -> (String, Value) {
     (space, saved)
 }
 
+/// Uses the exported argument name assigned by the compiler.
+fn append_item(server: &Server, instance: &str, title: &str) {
+    let description = server.ok(&["describe", instance]);
+    let add = description["exports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "add")
+        .unwrap();
+    let name = add["event"]["record"][0]["name"].as_str().unwrap();
+    server.ok(&[
+        "call",
+        &format!("{instance}/add"),
+        &json!({name:title}).to_string(),
+    ]);
+}
+
 fn field(reply: &Value, index: &str) -> Value {
     reply["edits"]
         .as_array()
@@ -697,7 +714,11 @@ fn t_follow_2_4_16_and_t_life_14_signed_publication_needs_an_active_follow() {
         s.ok(&["describe", address])["plan_hash"],
         saved["plan_hash"]
     );
-    s.ok(&["read", &format!("{address}/count")]);
+    append_item(&s, address, "first");
+    assert_eq!(
+        scalar(&s.ok(&["read", &format!("{address}/count")])),
+        &json!(1.0)
+    );
     s.ok(&["unfollow", space, lineage]);
     s.ok(&[
         "save",
@@ -712,10 +733,82 @@ fn t_follow_2_4_16_and_t_life_14_signed_publication_needs_an_active_follow() {
     inspect_upgrade(s, space, &source, 0);
 }
 
+/// RULING-PENDING(LABEL-97). Inspect a real server commit after restart
+/// with authenticated root facts supplied by the test host.
+fn check_trust(s: &Server, space: &str, old: &Value, new: &Value) {
+    use commonfabric_core_store::{binding::Store, space::follow::succession::*};
+    let store = Store::open(s.database(space)).unwrap();
+    let decode = |v: &Value| -> [u8; 32] {
+        hex::decode(v.as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap()
+    };
+    let owner = OwnerStatement {
+        issuer: SigningKey::from_seed(&[2; 32]).did().digest(),
+        space: space
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .parse::<commonfabric_core_identity::MlDsa65Did>()
+            .unwrap()
+            .digest(),
+    };
+    let publisher = SigningKey::from_seed(&[1; 32]).did().digest();
+    let delegates = [publisher];
+    let mut root = PlanStatement {
+        lineage: decode(&old["lineage"]),
+        endorsement: Endorsement {
+            plan_hash: decode(&old["plan_hash"]),
+            issuer: owner.issuer,
+            succession_signers: &[],
+            revoked: false,
+        },
+    };
+    let matches = |root: &PlanStatement<'_>, authority, enabled| {
+        // RULING-PENDING(LABEL-97). Never infer opt-in from a signed map.
+        store
+            .matches_release_statement(
+                root,
+                authority,
+                decode(&new["lineage"]),
+                SuccessionSettings {
+                    successor_trust: enabled,
+                },
+            )
+            .unwrap()
+    };
+    assert!(!matches(&root, Some(owner), false));
+    assert!(!matches(&root, None, true));
+    assert!(!matches(
+        &root,
+        Some(OwnerStatement {
+            space: [0; 32],
+            ..owner
+        }),
+        true
+    ));
+    assert!(matches(&root, Some(owner), true));
+    root.endorsement.issuer = [55; 32];
+    assert!(!matches(&root, Some(owner), true));
+    root.endorsement.succession_signers = &delegates;
+    assert!(!matches(&root, None, false));
+    assert!(matches(&root, None, true));
+    root.endorsement.revoked = true;
+    assert!(!matches(&root, None, true));
+    root.lineage = decode(&new["lineage"]);
+    root.endorsement.plan_hash = decode(&new["plan_hash"]);
+    assert!(!matches(&root, None, false));
+    root.endorsement.revoked = false;
+    assert!(matches(&root, None, false));
+}
+
 fn inspect_upgrade(mut s: Server, space: &str, source: &str, index: usize) {
     if let Some(decoder) = std::env::var_os("CF_ROW_INSPECTOR") {
-        s._process.0.kill().unwrap();
-        s._process.0.wait().unwrap();
+        if s._process.0.try_wait().unwrap().is_none() {
+            s._process.0.kill().unwrap();
+            s._process.0.wait().unwrap();
+        }
         let output = Command::new(decoder)
             .arg(s.database(space))
             .arg(did(9))
@@ -851,7 +944,7 @@ fn t_follow_3_8_11_12_mirror_and_owner_apply() {
 
 #[test]
 fn t_follow_5_7_8_15_hold_retraction_and_replacement() {
-    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    let mut s = Server::configured(9, json!({"operators":[did(1)]}));
     let (source, saved) = release_fixture(&s);
     let lineage = saved["lineage"].as_str().unwrap();
     let (next, other) = release_fixture(&s);
@@ -901,7 +994,25 @@ fn t_follow_5_7_8_15_hold_retraction_and_replacement() {
         field(&s.ok(&["read", &format!("{space}/~space/lineages")]), "2"),
         saved["plan_hash"]
     );
-    let map = json!({"publisher":did(1),"number":1});
+    let app = s.ok(&["instantiate", space, lineage])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    append_item(&s, &app, "preserve");
+    let before = s.ok(&["read", &format!("{space}/~space/instances")])["rows"].clone();
+    let verb = |plan: &Value| {
+        let lock: Value = serde_json::from_str(plan["lock"].as_str().unwrap()).unwrap();
+        lock["exports"]["active"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k.starts_with("verb:"))
+            .unwrap()
+            .1
+            .as_u64()
+            .unwrap()
+    };
+    let map = json!({"publisher":did(1),"number":1,"verbs":[[verb(&saved),verb(&other)]]});
     s.ok(&[
         "deprecate",
         &source,
@@ -920,7 +1031,66 @@ fn t_follow_5_7_8_15_hold_retraction_and_replacement() {
     assert_eq!(heads["rows"].as_array().unwrap().len(), 2, "{heads}");
     assert_eq!(
         s.ok(&["read", &format!("{space}/~space/instances")])["rows"],
-        json!([])
+        before
+    );
+    assert_eq!(s.ok(&["describe", &app])["plan_hash"], saved["plan_hash"]);
+    assert_eq!(
+        scalar(&s.ok(&["read", &format!("{app}/count")])),
+        &json!(1.0)
+    );
+    let successor = s.ok(&["instantiate", space, replacement])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        scalar(&s.ok(&["read", &format!("{successor}/count")])),
+        &json!(0.0)
+    );
+    let home = s.ok(&["create", "--home"]);
+    s.ok(&[
+        "delegation",
+        "issue",
+        home["address"].as_str().unwrap(),
+        &did(3),
+        "--acts-for",
+        "--expires",
+        &(now() + 30000).to_string(),
+        "--out",
+        "paired",
+    ]);
+    let description = s.ok(&["describe", &successor]);
+    let add = description["exports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "add")
+        .unwrap();
+    let arg = add["event"]["record"][0]["name"].as_str().unwrap();
+    let call = |verb: &str, status| {
+        let scope = json!({"role":"owner","verbs":[[lineage,verb]]});
+        s.run(
+            3,
+            &[
+                "call",
+                &format!("{successor}/add"),
+                &json!({arg:"independent"}).to_string(),
+                "--delegation",
+                "paired",
+                "--scope",
+                &scope.to_string(),
+            ],
+            status,
+        )
+    };
+    call("other", 4);
+    call("add", 0);
+    assert_eq!(
+        scalar(&s.ok(&["read", &format!("{successor}/count")])),
+        &json!(1.0)
+    );
+    assert_eq!(
+        scalar(&s.ok(&["read", &format!("{app}/count")])),
+        &json!(1.0)
     );
     s.ok(&["hand-over", &source, lineage, &did(2)]);
     s.ok(&["wake-followers", &source, lineage]);
@@ -931,6 +1101,9 @@ fn t_follow_5_7_8_15_hold_retraction_and_replacement() {
             .iter()
             .any(|e| e["fields"]["17"] == "suspended" && e["fields"]["3"] == true)
     );
+    s._process.0.kill().unwrap();
+    s._process.0.wait().unwrap();
+    check_trust(&s, space, &saved, &other);
     inspect_upgrade(s, space, &next, 1);
 }
 
@@ -1047,9 +1220,22 @@ fn t_label_34_t_follow_6_7_10_14_removed_issuer_and_existing_rows() {
 
 #[test]
 fn t_follow_13_restore_replays_reviewed_release_from_the_monotone_journal() {
-    let mut s = Server::configured(9, json!({"operators":[did(1)]}));
-    let (source, saved) = release_fixture(&s);
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let secret = hex::encode([91u8; 32]);
+    let origin = Server::configured(
+        8,
+        json!({"peers":[{"listen":address,"server":did(9),"secret":secret}]}),
+    );
+    let (source, saved) = release_fixture(&origin);
     let lineage = saved["lineage"].as_str().unwrap();
+    let source_id = source.rsplit('/').next().unwrap();
+    let mut s = Server::configured(
+        9,
+        json!({"operators":[did(1)],"peers":[{"connect":address,"server":did(8),"secret":secret,"sources":[source_id]}]}),
+    );
     let created = s.ok(&["create"]);
     let space = created["address"].as_str().unwrap();
     s.ok(&[
@@ -1065,6 +1251,14 @@ fn t_follow_13_restore_replays_reviewed_release_from_the_monotone_journal() {
         "--hold-ms",
         "0",
     ]);
+    origin.ok(&["publish", &source, lineage, "--audience", "everyone"]);
+    s.ok(&["apply", space, lineage, "1"]);
+    let app = s.ok(&["instantiate", space, lineage])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let host = s.origin.replace("ws://", "cf://");
+    append_item(&s, &app, "before backup");
     s._process.0.kill().unwrap();
     s._process.0.wait().unwrap();
     let database = s.database(space);
@@ -1081,18 +1275,19 @@ fn t_follow_13_restore_replays_reviewed_release_from_the_monotone_journal() {
             address.rsplit('/').next().unwrap()
         )
     };
-    let source = local(&s, &source);
     let space = local(&s, space);
-    s.ok(&["publish", &source, lineage, "--audience", "everyone"]);
-    s.ok(&["apply", &space, lineage, "1"]);
     let updated = MAIN
         .replace("./api", "@commonfabric/pattern-language")
+        .replace(
+            "{title:string}[]",
+            "{title:string;priority:Default<number,1>}[]",
+        )
         .replace(
             "count:s.items.length",
             "count:s.items.length,also:s.items.length",
         );
-    fs::write(s.dir.path().join("main.tsx"), updated).unwrap();
-    let second = s.ok(&[
+    fs::write(origin.dir.path().join("main.tsx"), updated).unwrap();
+    let second = origin.ok(&[
         "save",
         &source,
         "main.tsx",
@@ -1103,12 +1298,16 @@ fn t_follow_13_restore_replays_reviewed_release_from_the_monotone_journal() {
         "1",
     ]);
     assert_ne!(saved["plan_hash"], second["plan_hash"]);
-    s.ok(&["publish", &source, lineage, "--base", "1"]);
+    origin.ok(&["publish", &source, lineage, "--base", "1"]);
     s.ok(&["apply", &space, lineage, "2"]);
+    // A second publication of the same executable still has its own record.
+    origin.ok(&["publish", &source, lineage, "--base", "2"]);
+    s.ok(&["apply", &space, lineage, "3"]);
     let upgrade = field(&s.ok(&["follows", &space]), "16");
-    assert_eq!(upgrade.as_array().unwrap().len(), 2);
+    assert_eq!(upgrade.as_array().unwrap().len(), 3);
     s._process.0.kill().unwrap();
     s._process.0.wait().unwrap();
+    drop(origin);
     let _ = fs::remove_file(format!("{}-shm", database.display()));
     for (path, bytes) in backup {
         match bytes {
@@ -1119,7 +1318,6 @@ fn t_follow_13_restore_replays_reviewed_release_from_the_monotone_journal() {
         }
     }
     let s = Server::launch(s.dir, 9);
-    let source = local(&s, &source);
     let space = local(&s, &space);
     assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 1);
     assert_eq!(field(&s.ok(&["follows", &space]), "16"), upgrade);
@@ -1129,7 +1327,18 @@ fn t_follow_13_restore_replays_reviewed_release_from_the_monotone_journal() {
     );
     assert_eq!(
         field(&s.ok(&["read", &format!("{space}/~space/lineages")]), "3"),
-        2
+        3
+    );
+    assert_eq!(field(&s.ok(&["follows", &space]), "17"), "unavailable");
+    let app = app.replace(&host, &s.origin.replace("ws://", "cf://"));
+    assert_eq!(
+        scalar(&s.ok(&["read", &format!("{app}/also")])),
+        &json!(1.0)
+    );
+    append_item(&s, &app, "offline");
+    assert_eq!(
+        scalar(&s.ok(&["read", &format!("{app}/also")])),
+        &json!(2.0)
     );
 }
 
@@ -1211,4 +1420,183 @@ fn t_ident_15_delegated_owner_may_follow_apply_and_unfollow() {
     assert_eq!(field(&s.ok(&["follows", space]), "17"), "current");
     scoped(&["unfollow", space, lineage], "unfollow", "owner", 0);
     assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 0);
+}
+
+/// A first release must provision writable storage without a local save.
+/// The successor adds a required field to every existing row.
+#[test]
+fn t_follow_5_10_13_fresh_rows_and_schema_cutover_survive_restart() {
+    let mut s = Server::configured(9, json!({"operators":[did(1)]}));
+    let (source, saved) = release_fixture(&s);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    s.ok(&["publish", &source, lineage, "--audience", "everyone"]);
+    s.ok(&[
+        "follow",
+        space,
+        lineage,
+        "--source",
+        &source,
+        "--publisher",
+        &did(1),
+        "--mode",
+        "auto",
+        "--hold-ms",
+        "0",
+    ]);
+    s.ok(&["wake-followers", &source, lineage]);
+    let mut instances = vec![];
+    for i in 1..=3 {
+        let app = s.ok(&["instantiate", space, lineage])["instance"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for _ in 0..i {
+            append_item(&s, &app, "first");
+        }
+        instances.push(app);
+    }
+    let updated = MAIN
+        .replace("./api", "@commonfabric/pattern-language")
+        .replace(
+            "{title:string}[]",
+            "{title:string;priority:Default<number,1>}[]",
+        )
+        .replace(
+            "count:s.items.length",
+            "count:s.items.length,also:s.items.length",
+        );
+    fs::write(s.dir.path().join("main.tsx"), updated).unwrap();
+    let next = s.ok(&[
+        "save",
+        &source,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--update-lock",
+        "--revision",
+        "1",
+    ]);
+    assert_ne!(next["plan_hash"], saved["plan_hash"]);
+    s.ok(&["publish", &source, lineage, "--base", "1"]);
+    s.ok(&["wake-followers", &source, lineage]);
+    let view = s.ok(&["follows", space]);
+    assert_eq!(field(&view, "17"), "current", "{view}");
+    assert_eq!(field(&view, "16").as_array().unwrap().len(), 2);
+    for (i, app) in instances.iter().enumerate() {
+        assert_eq!(s.ok(&["describe", app])["plan_hash"], next["plan_hash"]);
+        assert_eq!(
+            scalar(&s.ok(&["read", &format!("{app}/also")])),
+            &json!((i + 1) as f64)
+        );
+        append_item(&s, app, "second");
+    }
+    s._process.0.kill().unwrap();
+    s._process.0.wait().unwrap();
+    check_trust(&s, space, &saved, &next);
+    let host = s.origin.replace("ws://", "cf://");
+    let s = Server::launch(s.dir, 9);
+    for (i, app) in instances.iter().enumerate() {
+        let app = app.replace(&host, &s.origin.replace("ws://", "cf://"));
+        assert_eq!(s.ok(&["describe", &app])["plan_hash"], next["plan_hash"]);
+        assert_eq!(
+            scalar(&s.ok(&["read", &format!("{app}/count")])),
+            &json!((i + 2) as f64)
+        );
+        append_item(&s, &app, "third");
+    }
+    let local = |a: &str| a.replace(&host, &s.origin.replace("ws://", "cf://"));
+    let space = local(space);
+    fs::write(
+        s.dir.path().join("main.tsx"),
+        MAIN.replace("./api", "@commonfabric/pattern-language"),
+    )
+    .unwrap();
+    fs::write(
+        s.dir.path().join("present.lock"),
+        next["lock"].as_str().unwrap(),
+    )
+    .unwrap();
+    let revert = [
+        "save",
+        &space,
+        "main.tsx",
+        "--lock",
+        "present.lock",
+        "--update-lock",
+        "--revision",
+        "2",
+    ];
+    assert_eq!(s.run(1, &revert, 26)["class"], "guard");
+    s.ok(&["unfollow", &space, lineage]);
+    assert_eq!(s.ok(&revert)["revision"], 3);
+    for (i, app) in instances.iter().enumerate() {
+        assert_eq!(
+            scalar(&s.ok(&["read", &format!("{}/count", local(app))])),
+            &json!((i + 3) as f64)
+        );
+        append_item(&s, &local(app), "fourth");
+    }
+}
+
+#[test]
+fn t_follow_4_scoped_standing_follow_backfills_registered_reference_only() {
+    use commonfabric_core_store::{binding::Store, instances::PatternReference};
+    let mut s = Server::configured(9, json!({"operators":[did(1)]}));
+    let (source, saved) = release_fixture(&s);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    s.ok(&["save", space, "main.tsx", "--lock", "lock", "--first"]);
+    s.ok(&["publish", &source, lineage, "--audience", "everyone"]);
+    let digest = |name: &str| {
+        name.rsplit('/')
+            .next()
+            .unwrap()
+            .parse::<commonfabric_core_identity::MlDsa65Did>()
+            .unwrap()
+            .digest()
+    };
+    let selector = json!({"sourceSpace":hex::encode(digest(&source)),
+        "publisher":hex::encode(digest(&did(1))),"mode":0,"holdMs":"0000000000000000","keepsSource":false});
+    let call = format!("{space}/~space/follow");
+    s.ok(&["call", &call, &selector.to_string()]);
+    let view = s.ok(&["follows", space]);
+    assert_eq!(view["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(field(&view, "5"), selector["sourceSpace"]);
+    assert_eq!(field(&view, "6"), selector["publisher"]);
+    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 0);
+    s.ok(&["unfollow", space, "--standing"]);
+    // Model the DATA-72 registration at the store boundary. The directory
+    // has no client verb that accepts a foreign pattern reference.
+    s._process.0.kill().unwrap();
+    s._process.0.wait().unwrap();
+    {
+        let mut store = Store::open(s.database(space)).unwrap();
+        let reference = PatternReference {
+            home: digest(&source),
+            hash: hex::decode(saved["plan_hash"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+            lineage: hex::decode(lineage).unwrap().try_into().unwrap(),
+            inputs: Default::default(),
+        };
+        store.write(|w| w.register_pattern(&reference)).unwrap();
+    }
+    let host = s.origin.replace("ws://", "cf://");
+    let s = Server::launch(s.dir, 9);
+    let local = |a: &str| a.replace(&host, &s.origin.replace("ws://", "cf://"));
+    s.ok(&["call", &local(&call), &selector.to_string()]);
+    assert_eq!(
+        s.ok(&["wake-followers", &local(&source), lineage])["woken"],
+        1
+    );
+    s.ok(&["unfollow", &local(space), lineage]);
+    assert_eq!(
+        s.ok(&["wake-followers", &local(&source), lineage])["woken"],
+        0
+    );
+    s.ok(&["unfollow", &local(space), "--standing"]);
 }

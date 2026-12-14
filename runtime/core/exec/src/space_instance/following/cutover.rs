@@ -22,6 +22,10 @@ const INVALID: Error = Error::Format("Invalid release generation");
 pub struct Cutover<'a> {
     pub follow: Follow,
     pub ingress: Hash,
+    pub number: u64,
+    pub evidence: Option<commonfabric_core_kernel::succession::Evidence>,
+    pub migration: Option<binding::ReleaseMigration>,
+    pub previous: Option<&'a VerifiedPlan<'a>>,
     pub plan: &'a VerifiedPlan<'a>,
     pub imports: &'a [(Hash, Vec<u8>)],
     pub lock: &'a [u8],
@@ -57,6 +61,11 @@ pub struct ReleaseLink {
     pub plan: Hash,
     pub prior: Hash,
     pub record: Hash,
+}
+
+/// The same executable may be published with a different lock or bundle.
+pub fn has_release_link(store: &Store, digest: Hash) -> binding::Result<bool> {
+    Ok(projection::get(store, RELEASE_LINKS, digest)?.is_some())
 }
 
 pub fn release_links(store: &Store) -> binding::Result<Vec<ReleaseLink>> {
@@ -99,6 +108,48 @@ pub fn retain_imports(store: &mut Store, imports: Vec<(PlanHash, Vec<u8>)>) -> b
 }
 
 impl SpaceInstance {
+    /// Each call borrows the writer for one bounded migration turn.
+    pub fn begin_release<'a>(
+        &mut self,
+        input: &'a commonfabric_core_verify::upgrade::UpgradeCheckInput<'a>,
+    ) -> crate::upgrade::Result<Option<crate::upgrade::follow::Migration<'a>>> {
+        crate::upgrade::follow::Migration::begin(&mut self.store, input)
+    }
+
+    pub fn migrate_release(
+        &mut self,
+        job: &mut crate::upgrade::follow::Migration<'_>,
+    ) -> crate::upgrade::Result<bool> {
+        job.turn(&mut self.store)
+    }
+
+    pub fn refuse_release(&mut self, id: Hash, digest: Hash, stage: &Stage) -> binding::Result<()> {
+        self.store.refuse_release(
+            id,
+            digest,
+            commonfabric_core_store::space::follow::Refusal {
+                reason: stage.refusal.clone().ok_or(INVALID)?,
+                changes: stage.changes.clone(),
+                difference: stage.difference.clone(),
+            },
+        )
+    }
+
+    pub fn reclaim_release(&mut self, lineage: LineageId) -> binding::Result<bool> {
+        self.store.reclaim_release(
+            lineage,
+            crate::upgrade::MigrationTurnBudget::default().max_rows,
+        )
+    }
+
+    /// The directory supplies the home lookup for DATA-72 registrations.
+    pub fn set_reference_publisher(
+        &mut self,
+        resolver: std::sync::Arc<commonfabric_core_store::space::follow::ReferencePublisher>,
+    ) {
+        self.store.set_reference_publisher(resolver);
+    }
+
     pub fn replacement_map(&self, lineage: LineageId) -> binding::Result<Option<Vec<u8>>> {
         Ok(
             match projection::get(&self.store, MAPS, lineage.0)?
@@ -142,6 +193,30 @@ impl SpaceInstance {
                 .map(|b| b.try_into().unwrap())
                 .collect(),
         )))
+    }
+
+    pub fn lineage_imports(&self, saved: Saved) -> binding::Result<Vec<Hash>> {
+        if let Some((_, imports)) = self.release_files(saved)? {
+            return Ok(imports);
+        }
+        let Some(row) = projection::get(
+            &self.store,
+            projection::SAVES,
+            content_hash(&saved.position.to_le_bytes()),
+        )?
+        else {
+            return Ok(vec![]);
+        };
+        let Some(Value::Bytes(hashes)) = row.fields.get(&3) else {
+            return Err(INVALID);
+        };
+        if hashes.len() % 32 != 0 {
+            return Err(INVALID);
+        }
+        Ok(hashes
+            .chunks_exact(32)
+            .map(|h| h.try_into().unwrap())
+            .collect())
     }
 
     pub fn lineage_lock(&self, lineage: LineageId) -> binding::Result<Option<Vec<u8>>> {
@@ -273,6 +348,26 @@ impl SpaceInstance {
                 projection::publish(tx.writer, MAPS, rows)?;
             }
             let digest = advance(tx)?;
+            if links.contains_key(&digest) {
+                return Err(Failure::Store(INVALID));
+            }
+            tx.install_release(
+                offer.plan,
+                commonfabric_core_store::space::follow::ReleaseInstall {
+                    number: offer.number,
+                    prior,
+                    digest,
+                    restored_position: offer.restored_position,
+                    migration: offer.migration.as_ref(),
+                    evidence: offer.evidence,
+                },
+            )?;
+            if let Some(previous) = offer.previous
+                && previous.hash() != hash
+                && tx.writer.registered_pattern(lineage)?
+            {
+                crate::pattern_refs::upgrade(tx.writer, previous, offer.plan)?;
+            }
             let mut link =
                 projection::row(digest, tx.positions.batch, Value::Bytes(hash.0.to_vec()));
             link.fields.insert(2, Value::Bytes(prior.to_vec()));

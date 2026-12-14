@@ -99,7 +99,13 @@ pub struct Event<'a> {
 /// Only the host resolves readable reference homes for a standing follow.
 pub enum Selection<'a> {
     Lineage(Target),
-    Standing { existing: &'a [Target] },
+    Standing {
+        existing: &'a [Target],
+    },
+    ScopedStanding {
+        scope: StandingScope,
+        existing: &'a [Target],
+    },
 }
 
 /// An explicit apply selects a release or a signed deprecation by digest.
@@ -256,6 +262,19 @@ impl SpaceInstance {
             bytes.extend(t.source_space);
             bytes.extend(t.publisher.0);
         }
+        if let Selection::ScopedStanding { scope, .. } = selection {
+            bytes.extend(
+                scope
+                    .source_space
+                    .ok_or(Error::Format("Missing standing source"))?,
+            );
+            bytes.extend(
+                scope
+                    .publisher
+                    .ok_or(Error::Format("Missing standing publisher"))?
+                    .0,
+            );
+        }
         let call = match self.start(event, Verb::Follow, content_hash(&bytes))? {
             Start::Settled(out) => return Ok(out),
             Start::Fresh(call) => *call,
@@ -273,6 +292,10 @@ impl SpaceInstance {
             match selection {
                 Selection::Lineage(target) => {
                     Ok(Value::Bytes(tx.record_follow(target, settings)?.to_vec()))
+                }
+                Selection::ScopedStanding { scope, existing } => {
+                    tx.record_standing_follow(scope, settings, existing)?;
+                    Ok(Value::Unit)
                 }
                 Selection::Standing { existing } => {
                     tx.record_standing_follow(StandingScope::default(), settings, existing)?;

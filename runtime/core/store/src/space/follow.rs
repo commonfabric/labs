@@ -3,6 +3,7 @@
 
 mod history;
 mod publication;
+pub mod succession;
 
 use history::Change;
 pub use history::FollowHistory;
@@ -23,6 +24,16 @@ use commonfabric_core_identity::{
 use commonfabric_core_ir::identity::{Cause, SiteId, SpaceIdentity, mint};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
+
+/// Written only alongside the corresponding authenticated upgrade.
+pub struct ReleaseInstall<'a> {
+    pub number: u64,
+    pub prior: Hash,
+    pub digest: Hash,
+    pub restored_position: Option<u64>,
+    pub migration: Option<&'a crate::binding::ReleaseMigration>,
+    pub evidence: Option<commonfabric_core_kernel::succession::Evidence>,
+}
 
 pub(crate) const SCHEMA: &str = include_str!("follow/schema.sql");
 
@@ -222,6 +233,65 @@ impl Store {
 }
 
 impl SpaceTransaction<'_, '_> {
+    /// Publishes the exact plan admitted by FOLLOW-22. A restore can be
+    /// several releases behind the monotone plane, so match the numbered
+    /// record and its predecessor, even when a newer record exists.
+    pub fn install_release(
+        &self,
+        plan: &commonfabric_core_ir::plan::ExecutablePlan,
+        install: ReleaseInstall<'_>,
+    ) -> Result<()> {
+        let ReleaseInstall {
+            number,
+            prior,
+            digest,
+            restored_position,
+            migration,
+            evidence,
+        } = install;
+        let invalid = Error::Format("Missing release admission");
+        let hash = commonfabric_core_ir::plan::executable_hash(plan)?;
+        self.writer.write_op(|db| {
+            let bytes = db
+                .query(
+                    "SELECT u.statement FROM follows f JOIN upgrade_records u USING(follow_id)
+                 WHERE f.active=1 AND f.lineage=? AND u.number=?",
+                    params![plan.header.lineage.0, number.to_be_bytes()],
+                    |r| r.get::<_, Vec<u8>>(0),
+                )?
+                .pop()
+                .ok_or(Error::Format("Missing active release"))?;
+            let signed = SignedStatement::decode(&bytes)
+                .map_err(|_| Error::Format("Invalid upgrade record"))?;
+            let Statement::Upgrade(u) = &signed.statement else {
+                return Err(invalid);
+            };
+            if self.event.review.is_some()
+                || u.new_plan != hash.0
+                || u.prior_plan != prior
+                || u.position != restored_position.unwrap_or(self.positions.space_position)
+                || signed.digest().ok() != Some(digest)
+            {
+                return Err(invalid);
+            }
+            if restored_position.is_some() {
+                if db.execute(
+                    "DELETE FROM pending_release_restore WHERE digest=?",
+                    [digest],
+                )? != 1
+                {
+                    return Err(invalid);
+                }
+            } else if self.writer.release.take() != Some(digest) {
+                return Err(invalid);
+            }
+            if let Some(edge) = evidence {
+                succession::record(db, digest, u, edge)?;
+            }
+            self.writer.install_release_schema(plan, migration)
+        })
+    }
+
     fn owner(&self) -> Result<Origin> {
         let owner = self.actor();
         if own_role(self.writer.db(), owner)? != Some(Role::Owner) {
@@ -412,7 +482,13 @@ impl Writer<'_> {
             let bytes = record
                 .encode()
                 .map_err(|_| Error::Format("Invalid upgrade encoding"))?;
-            history::append(db, Change::Upgrade(bytes))
+            history::append(db, Change::Upgrade(bytes))?;
+            self.release.set(Some(
+                record
+                    .digest()
+                    .map_err(|_| Error::Format("Invalid record digest"))?,
+            ));
+            Ok(())
         })
     }
 
@@ -424,5 +500,129 @@ impl Writer<'_> {
         observed: Observation,
     ) -> Result<()> {
         self.advance_follow_installed(server, record, observed)
+    }
+}
+
+/// Resolves the issuer's publication at the authenticated reference home.
+pub type ReferencePublisher =
+    dyn Fn(SpaceId, LineageId, PrincipalId) -> Option<(PrincipalId, i64)> + Send + Sync;
+
+impl Store {
+    pub fn set_reference_publisher(&mut self, resolver: std::sync::Arc<ReferencePublisher>) {
+        self.reference_publisher = Some(resolver);
+    }
+
+    /// A save alone never creates a home for a standing follow.
+    pub fn reference_homes(&self) -> Result<Vec<(SpaceId, LineageId)>> {
+        let db = self.db();
+        if db
+            .query(
+                "SELECT 1 FROM sqlite_schema WHERE name='reference_homes'",
+                [],
+                |_| Ok(()),
+            )?
+            .is_empty()
+        {
+            return Ok(vec![]);
+        }
+        db.query(
+            "SELECT home,lineage FROM reference_homes ORDER BY lineage",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+    }
+}
+
+impl Writer<'_> {
+    /// A reference registers its first home once. Reusing the reference
+    /// after an individual unfollow cannot recreate that follow.
+    pub(crate) fn register_reference_home(&self, home: SpaceId, lineage: LineageId) -> Result<()> {
+        self.write_op(|db| {
+            db.batch(
+                "CREATE TABLE IF NOT EXISTS reference_homes(
+                lineage BLOB PRIMARY KEY, home BLOB NOT NULL) WITHOUT ROWID",
+            )?;
+            if db.execute(
+                "INSERT OR IGNORE INTO reference_homes VALUES(?,?)",
+                params![lineage, home],
+            )? == 1
+                && let Some(resolve) = self.reference_publisher
+                && let Some(s) = standing(&db.read_only(), true)?.pop()
+                && s.scope.source_space.is_none_or(|v| v == home)
+                && !self.is_lineage_followed(lineage)?
+                && let Some((publisher, time)) = resolve(home, lineage, s.origin.owner)
+            {
+                let position = crate::log::meta(db, "space_position")?
+                    .checked_add(1)
+                    .ok_or(Error::Format("Space position exhausted"))?;
+                self.follow_reference(
+                    Target {
+                        source_space: home,
+                        lineage,
+                        publisher,
+                    },
+                    position,
+                    time,
+                )?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// A refused automatic submission survives parking. Its digest selects
+/// only the exact signed release, never another publisher's observation.
+pub struct Refusal {
+    pub reason: String,
+    pub changes: Option<Vec<u8>>,
+    pub difference: Option<Vec<u8>>,
+}
+
+impl Store {
+    pub fn release_refusal(&self, id: Hash, release: Hash) -> Result<Option<Refusal>> {
+        let db = self.db();
+        if db
+            .query(
+                "SELECT 1 FROM sqlite_schema WHERE name='release_refusals'",
+                [],
+                |_| Ok(()),
+            )?
+            .is_empty()
+        {
+            return Ok(None);
+        }
+        let sql = "SELECT reason,changes,difference FROM release_refusals WHERE follow_id=? AND release=?";
+        Ok(db
+            .query(sql, params![id, release], |row| {
+                Ok(Refusal {
+                    reason: row.get(0)?,
+                    changes: row.get(1)?,
+                    difference: row.get(2)?,
+                })
+            })?
+            .pop())
+    }
+
+    pub fn refuse_release(&mut self, id: Hash, release: Hash, refusal: Refusal) -> Result<()> {
+        self.write(|w| {
+            w.write_op(|db| {
+                db.batch(
+                    "CREATE TABLE IF NOT EXISTS release_refusals(
+                    follow_id BLOB PRIMARY KEY, release BLOB, reason TEXT,
+                    changes BLOB, difference BLOB) WITHOUT ROWID",
+                )?;
+                db.execute(
+                    "INSERT OR REPLACE INTO release_refusals VALUES(?,?,?,?,?)",
+                    params![
+                        id,
+                        release,
+                        refusal.reason,
+                        refusal.changes,
+                        refusal.difference
+                    ],
+                )?;
+                Ok(())
+            })
+        })
     }
 }

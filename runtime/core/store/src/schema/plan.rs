@@ -107,6 +107,10 @@ pub(crate) struct Schema {
     pub(crate) layout: u32,
     pub(crate) fields: BTreeMap<u32, Field>,
     pub(crate) indexes: BTreeMap<String, Access>,
+    // A background rewrite builds a new indexed table before the catalog
+    // switches readers. Generation zero uses the base relation name.
+    #[serde(default)]
+    pub(crate) generation: u32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -181,6 +185,14 @@ impl Field {
 }
 
 impl Schema {
+    pub(crate) fn table(&self, key: RelationKey) -> String {
+        let base = table(key);
+        match self.generation {
+            0 => base,
+            id => format!("{base}_g{id}"),
+        }
+    }
+
     pub(crate) fn derive(
         plan: &ExecutablePlan,
     ) -> Result<BTreeMap<RelationId, Self>, &'static str> {
@@ -378,6 +390,7 @@ impl Schema {
                     id,
                     Self {
                         layout: 0,
+                        generation: 0,
                         fields,
                         indexes,
                     },
