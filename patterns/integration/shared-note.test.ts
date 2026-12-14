@@ -3,8 +3,10 @@ import { join } from "@std/path";
 
 import { type DID, Identity } from "@commonfabric/identity";
 import {
+  callRowVerb,
   createTestSpace,
   env,
+  installRowPattern,
   type Page,
   type ProbeApi,
   waitForCondition,
@@ -239,7 +241,7 @@ describe("shared-note", () => {
   let grace: Identity;
   let spaceDid: DID;
   let controller: PiecesController;
-  let piece: PieceController;
+  let piece: Pick<PieceController, "id" | "getCell">;
   let cancel: (() => void) | undefined;
 
   beforeAll(async () => {
@@ -250,6 +252,22 @@ describe("shared-note", () => {
     spaceDid = await createTestSpace(ada, {
       grants: { [grace.did()]: "OWNER" },
     });
+    if (env.ROW_ENGINE) {
+      const id = await installRowPattern(
+        ada,
+        spaceDid,
+        "apps/shared-note/main.tsx",
+      );
+      await callRowVerb(ada, spaceDid, id, "setTitle", { title: "Team plan" });
+      await callRowVerb(ada, spaceDid, id, "setContent", { content: MARKDOWN });
+      piece = {
+        id,
+        getCell() {
+          throw new Error("The note observer requires a legacy result cell");
+        },
+      };
+      return;
+    }
     controller = await initializePiecesController({
       space: spaceDid,
       apiUrl: new URL(API_URL),

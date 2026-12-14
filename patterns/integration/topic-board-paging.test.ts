@@ -14,7 +14,12 @@
 import { expect } from "@std/expect";
 
 import type { Identity } from "@commonfabric/identity";
-import { env, type Page } from "@commonfabric/integration";
+import {
+  createTestSpace,
+  env,
+  type Page,
+  seedRowTopicChildren,
+} from "@commonfabric/integration";
 import { login, ShellIntegration } from "@commonfabric/integration/shell-utils";
 import { beforeAll, describe, it } from "@commonfabric/test-support/test";
 
@@ -25,6 +30,7 @@ import {
   seedTopicBoard,
   type TopicBoardFixture,
   topicIndexActivity,
+  topicTitle,
 } from "./topic-board-fixture.ts";
 import { CARD_PAGE, waitForBoardCards } from "./topic-board-session.ts";
 import { waitForPieceView } from "./topics-navigation-helpers.ts";
@@ -60,6 +66,18 @@ describe("Topics board paging", () => {
   beforeAll(async () => {
     identity = await seedIdentity(crypto.randomUUID());
     otherIdentity = await seedIdentity(crypto.randomUUID());
+    if (env.ROW_ENGINE) {
+      fixture = await seedRowTopicChildren(
+        shell.page(),
+        identity,
+        await createTestSpace(identity, {
+          grants: { [otherIdentity.did()]: "WRITE" },
+        }),
+        Array.from({ length: TOPIC_COUNT }, (_, index) => topicTitle(index)),
+        "Topic board benchmark",
+      );
+      return;
+    }
     fixture = await seedTopicBoard({
       apiUrl: new URL(API_URL),
       identity,

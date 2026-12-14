@@ -27,7 +27,12 @@
  */
 
 import { type DID, Identity } from "@commonfabric/identity";
-import { createTestSpace, env } from "@commonfabric/integration";
+import {
+  createTestSpace,
+  env,
+  fileRowTopics,
+  installRowPair,
+} from "@commonfabric/integration";
 import { ShellIntegration } from "@commonfabric/integration/shell-utils";
 import { resolveLocalProgram } from "@commonfabric/runner/local-program.deno";
 import {
@@ -112,13 +117,45 @@ describe("Topics create, on screen against off screen", () => {
   let identity: Identity;
   let spaceDid: DID;
   let cc: PiecesController;
-  let rendered: PieceController;
-  let unrendered: PieceController;
+
+  /** Connects the board's creation stream to its compiled verb. */
+  function rowBoard(id: string) {
+    return {
+      id,
+      result: {
+        async set(value: { title: string; agentName: string }, path: string[]) {
+          if (path.length !== 1 || path[0] !== "addTopic") {
+            throw new Error("Unknown topic stream");
+          }
+          await fileRowTopics(
+            identity,
+            spaceDid,
+            id,
+            [value.title],
+            value.agentName,
+          );
+        },
+      },
+    };
+  }
+
+  let rendered: PieceController | ReturnType<typeof rowBoard>;
+  let unrendered: PieceController | ReturnType<typeof rowBoard>;
   const sinkCancels: Array<() => void> = [];
 
   beforeAll(async () => {
     identity = await Identity.generate({ implementation: "noble" });
     spaceDid = await createTestSpace(identity);
+    if (env.ROW_ENGINE) {
+      const [on, off] = await installRowPair(
+        identity,
+        spaceDid,
+        "apps/topics/ui.tsx",
+      );
+      rendered = rowBoard(on);
+      unrendered = rowBoard(off);
+      return;
+    }
     cc = await initializePiecesController({
       space: spaceDid,
       apiUrl: new URL(API_URL),
@@ -138,13 +175,15 @@ describe("Topics create, on screen against off screen", () => {
       (resolver) => cc.runtime.harness.resolve(resolver),
       { main: sourcePath, root: rootPath },
     );
-    rendered = await cc.create(program, { start: true });
-    unrendered = await cc.create(program, { start: true });
+    const first = await cc.create(program, { start: true });
+    const second = await cc.create(program, { start: true });
+    rendered = first;
+    unrendered = second;
 
     // Both boards stay demanded for the whole run, so each create lands against
     // an up-to-date list rather than waking a cold one — through the narrowest
     // surface that does that. See DEMAND.
-    for (const board of [rendered, unrendered]) {
+    for (const board of [first, second]) {
       const cancel = demandBoard(board);
       if (cancel) sinkCancels.push(cancel);
     }
