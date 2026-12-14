@@ -365,14 +365,14 @@ impl PatternSpace {
     }
 }
 
-/// Prepares a principal's root from its saved lock and the client's initial
-/// text rows. The writer derives the principal, column map, IDs and labels.
+/// Prepares a root from its saved lock and any authorized initial text rows.
+/// The writer derives the principal, column map, IDs and labels.
 pub(crate) fn initial_state(
     store: &mut Store,
     instance: commonfabric_core_store::instances::Instance,
     actor: PrincipalId,
     bindings: &BTreeMap<InputId, commonfabric_core_store::instances::Binding>,
-    bytes: &[u8],
+    bytes: Option<&[u8]>,
 ) -> HostResult<commonfabric_core_exec::space_instance::InitialState> {
     use commonfabric_core_store::instances::Source;
 
@@ -398,14 +398,55 @@ pub(crate) fn initial_state(
         &commonfabric_core_kernel::LabelDictionary::new().public(),
     )
     .ok_or("Invalid root bindings")?;
-    let mut seed = Bootstrap {
-        inputs: policy
-            .inputs
-            .iter()
-            .map(|(input, field)| [input.0, field.relation.0, field.field.0])
-            .collect(),
-        ..Default::default()
-    };
+    let mut seed = Bootstrap::default();
+    let identity = store.space_identity()?;
+    // A member collection lives in the interface index. Its input and
+    // writable slot share a state site, with no scalar row to seed.
+    let mut collections = BTreeSet::new();
+    for (&id, field) in &policy.inputs {
+        let TypeDef::Reference {
+            kind: RefKind::Members { interface },
+        } = plan.types[plan.inputs[&id].ty.0 as usize]
+        else {
+            continue;
+        };
+        let def = &plan.relations[&field.relation];
+        if def.scope != Scope::PerSpace || def.fields.len() != 1 || bindings.contains_key(&id) {
+            return Err("Expected a private member collection".into());
+        }
+        let contract = plan
+            .interface
+            .requires
+            .get(&interface)
+            .ok_or("Missing member interface")?;
+        let (&order, _) = contract
+            .outputs
+            .first_key_value()
+            .ok_or("Missing member order")?;
+        let mut site = plan.header.lineage.0;
+        site[..4].copy_from_slice(&field.relation.0.to_le_bytes());
+        let collection = mint(
+            &identity,
+            &Cause::State {
+                owner: instance.id,
+                site: SiteId(site),
+                partition: Partition::Space,
+            },
+        );
+        seed.members.insert(
+            id.0,
+            MemberInput {
+                collection: *collection.as_bytes(),
+                order: order.0,
+            },
+        );
+        collections.insert(field.relation);
+    }
+    for (input, field) in &policy.inputs {
+        if !collections.contains(&field.relation) {
+            seed.inputs.push([input.0, field.relation.0, field.field.0]);
+        }
+    }
     let name = subject(actor);
     for (id, binding) in bindings {
         let field = policy.inputs.get(id).ok_or("Unknown input")?;
@@ -423,7 +464,11 @@ pub(crate) fn initial_state(
             attest: Default::default(),
         });
     }
-    for (relation, field, value) in serde_json::from_slice::<Vec<(u32, u32, String)>>(bytes)? {
+    let text: Vec<(u32, u32, String)> = bytes
+        .map(serde_json::from_slice)
+        .transpose()?
+        .unwrap_or_default();
+    for (relation, field, value) in text {
         let def = plan
             .relations
             .get(&RelationId(relation))
@@ -431,7 +476,7 @@ pub(crate) fn initial_state(
         if def.scope != Scope::PerSpace
             || !matches!(def.kind, RowKind::Record)
             || def.owner_column.is_some()
-            || seed.inputs.iter().any(|i| i[1] == relation)
+            || policy.inputs.values().any(|f| f.relation.0 == relation)
         {
             return Err("Expected a space collection".into());
         }
@@ -445,7 +490,7 @@ pub(crate) fn initial_state(
     }
     let mut host = BrowserBindings::new(assets.clone(), vec![actor], seed);
     host.preflight(store)?;
-    host.identity = Some(store.space_identity()?);
+    host.identity = Some(identity);
     let mut state = host
         .installations
         .remove(&instance.lineage)
@@ -460,6 +505,7 @@ pub(crate) fn initial_state(
     let labels = host.prepare_labels(store)?;
     let rows = host.initial_rows(plan, &state, &labels)?;
     Ok(commonfabric_core_exec::space_instance::InitialState {
+        members: descriptor.members.keys().copied().map(InputId).collect(),
         descriptor: serde_json::to_vec(&descriptor)?,
         rows: rows.into_iter().map(|((key, _), row)| (key, row)).collect(),
     })

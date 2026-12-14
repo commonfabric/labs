@@ -68,6 +68,16 @@ impl BrowserBindings {
                 );
                 let public = labels.dictionary().public();
                 for (&field, column) in &def.fields {
+                    if per_user
+                        && spec.is_none()
+                        && empty_selection(plan, column)
+                        && let Some(principal) = actor
+                    {
+                        let claim = claim(IntegrityAtom::RepresentsPrincipal {
+                            subject: subject(principal),
+                        });
+                        row.field_labels.insert(field.0, class(labels, claim)?);
+                    }
                     if let Some(c) = column.default {
                         let Constant::Value { value, .. } = &plan.constants[c.0 as usize] else {
                             return Err("Invalid state default".into());
@@ -145,6 +155,35 @@ impl BrowserBindings {
         }
         Ok(rows)
     }
+}
+
+// The writer can attest that a new user partition has no selected
+// reference. A supplied value or a later write carries its own evidence.
+fn empty_selection(plan: &ExecutablePlan, column: &FieldDef) -> bool {
+    let Some(requirement) = column.ty.requires_integrity else {
+        return false;
+    };
+    let IntegrityExpr::Atom { atom } = unwrap_singleton(&plan.policies[&requirement].integrity)
+    else {
+        return false;
+    };
+    column.ty.optional
+        && column.default.is_none()
+        && matches!(
+            plan.types[column.ty.ty.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::RowRef { .. }
+            }
+        )
+        && atom.kind == atom_kind::REPRESENTS_PRINCIPAL
+        && atom.guards.is_empty()
+        && atom.evidence.is_empty()
+        && matches!(
+            atom.parameters.as_slice(),
+            [AtomParameter::Context {
+                value: ContextValue::Principal
+            }]
+        )
 }
 
 pub(super) fn required(plan: &ExecutablePlan, field: &FieldType) -> bool {

@@ -1118,6 +1118,7 @@ fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Binding) -> bool
 /// Initial browser state checked against the installed plan by the host.
 pub struct InitialState {
     pub descriptor: Vec<u8>,
+    pub members: Vec<InputId>,
     pub rows: Vec<(RelationKey, Row)>,
 }
 
@@ -1213,17 +1214,31 @@ impl SpaceInstance {
         }
         let saved = self.admin.current(lineage).ok_or(ReasonClass::NotFound)?;
         let plan = self.plan(saved.plan_hash)?;
-        if bindings.keys().any(|key| !plan.inputs.contains_key(key))
-            || plan.inputs.iter().any(|(id, slot)| match bindings.get(id) {
-                Some(value) => !compatible(&plan, slot, value),
-                None => {
-                    slot.wish.is_none()
-                        && slot.default.is_none()
-                        && !(operation.is_some() && private_column(&plan, slot))
-                }
-            })
-        {
+        if bindings.keys().any(|key| !plan.inputs.contains_key(key)) {
             return Err(ReasonClass::Invalid.into());
+        }
+        let mut members = Vec::new();
+        for (&id, slot) in &plan.inputs {
+            let ty = &plan.types[slot.ty.0 as usize];
+            match bindings.get(&id) {
+                Some(value) if compatible(&plan, slot, value) => {}
+                None if slot.wish.is_some()
+                    || slot.default.is_some()
+                    || matches!(ty, TypeDef::Optional { .. })
+                    || operation.is_some() && private_column(&plan, slot) => {}
+                // The root installer can supply a private member collection.
+                None if is_root
+                    && matches!(
+                        ty,
+                        TypeDef::Reference {
+                            kind: RefKind::Members { .. }
+                        }
+                    ) =>
+                {
+                    members.push(id)
+                }
+                _ => return Err(ReasonClass::Invalid.into()),
+            }
         }
         let call = self.invocation(
             actor,
@@ -1245,6 +1260,13 @@ impl SpaceInstance {
             plan: saved.plan_hash,
         };
         let initial = prepare(&mut self.store, instance)?;
+        if !members.is_empty()
+            && initial
+                .as_ref()
+                .is_none_or(|state| state.members != members)
+        {
+            return Err(ReasonClass::Invalid.into());
+        }
         let founder = self.founder;
         self.write_admin(
             call,

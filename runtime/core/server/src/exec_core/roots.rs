@@ -8,12 +8,27 @@ use commonfabric_core_store::instances::Instance;
 use crate::lifecycle::chain::Verified;
 use std::sync::RwLock;
 
+enum Home {
+    Unregistered,
+    Ready(Arc<Snapshot>),
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct Homes(Arc<RwLock<BTreeMap<[u8; 32], Arc<Snapshot>>>>);
+pub(crate) struct Homes(Arc<RwLock<BTreeMap<[u8; 32], Home>>>);
 
 impl Homes {
     pub fn get(&self, id: [u8; 32]) -> Option<Arc<Snapshot>> {
-        self.0.read().expect("home snapshots").get(&id).cloned()
+        match self.0.read().expect("home snapshots").get(&id) {
+            Some(Home::Ready(snapshot)) => Some(snapshot.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn unregistered(&self, id: [u8; 32]) {
+        self.0
+            .write()
+            .expect("home snapshots")
+            .insert(id, Home::Unregistered);
     }
 
     /// Retains only roots with a resident writer or an active consumer.
@@ -99,7 +114,7 @@ impl Homes {
             self.0
                 .write()
                 .expect("home snapshots")
-                .insert(id, Arc::new(snapshot));
+                .insert(id, Home::Ready(Arc::new(snapshot)));
             return Ok(());
         }
         let seed = install::bindings(store, root.lineage)?;
@@ -176,6 +191,21 @@ impl Homes {
         world: &mut World,
     ) -> WishInputs {
         let address = address(actor);
+        // Only a directory lookup can establish that this principal has no
+        // home yet. A missing snapshot or a refused export stays unavailable.
+        if verified.is_some_and(|auth| auth.unrestricted() && !auth.has_read_grant())
+            && plan.inputs.values().any(|def| optional_home(plan, def))
+            && matches!(
+                self.0.read().expect("home snapshots").get(&actor.0),
+                Some(Home::Unregistered)
+            )
+        {
+            world.wishes.no_root(address);
+            return WishInputs {
+                empty_home: true,
+                ..Default::default()
+            };
+        }
         let own = self
             .get(actor.0)
             .filter(|_| verified.is_none_or(|v| v.covers(&actor.0)));
@@ -184,6 +214,7 @@ impl Homes {
         {
             world.wishes.designate(address, root);
             return WishInputs {
+                empty_home: false,
                 person: Some(person),
                 profile: own.map(|root| (address, root)),
             };
@@ -204,11 +235,23 @@ impl Homes {
 /// arguments. Only absent names reach the person's root.
 #[derive(Default)]
 pub(crate) struct WishInputs {
+    empty_home: bool,
     pub person: Option<PrincipalId>,
-    pub profile: Option<([u8; 32], Arc<Snapshot>)>,
+    profile: Option<([u8; 32], Arc<Snapshot>)>,
+}
+
+fn optional_home(plan: &ExecutablePlan, def: &InputDef) -> bool {
+    def.wish
+        .as_ref()
+        .is_some_and(|w| w.source == WishSource::Home)
+        && matches!(plan.types[def.ty.0 as usize], TypeDef::Optional { .. })
 }
 
 impl WishInputs {
+    pub(crate) fn needs_binding(&self) -> bool {
+        self.empty_home || self.profile.is_some()
+    }
+
     pub fn bind(
         &self,
         plan: &VerifiedPlan,
@@ -218,26 +261,33 @@ impl WishInputs {
         labels: &mut LabelDictionary,
     ) -> HostResult<BTreeMap<InputId, Datum>> {
         let mut values = BTreeMap::new();
-        let Some((address, profile)) = &self.profile else {
-            return Ok(values);
-        };
-        let mut source = world.clone();
-        source.wishes.designate(*address, profile.clone());
-        let bindings = BTreeMap::new();
-        let authority = BTreeMap::new();
-        let eval = Evaluator::new(plan, &source, caller, identity, &bindings, &authority);
-        for (&input, def) in &plan.inputs {
-            if let Some(wish) = &def.wish
-                && wish.source == WishSource::Home
-                && !world.inputs.contains_key(&input)
-                && profile.exports(&wish.name)
-            {
-                values.insert(
-                    input,
-                    eval.wish(input, labels)
-                        .map_err(|_| "Unavailable profile export")?,
-                );
+        if self.empty_home {
+            for (&input, def) in &plan.inputs {
+                if optional_home(plan.executable(), def) && !world.inputs.contains_key(&input) {
+                    values.insert(input, Datum::new(Value::Undefined, labels.public()));
+                }
             }
+        } else if let Some((address, profile)) = &self.profile {
+            let mut source = world.clone();
+            source.wishes.designate(*address, profile.clone());
+            let bindings = BTreeMap::new();
+            let authority = BTreeMap::new();
+            let eval = Evaluator::new(plan, &source, caller, identity, &bindings, &authority);
+            for (&input, def) in &plan.inputs {
+                if let Some(wish) = &def.wish
+                    && wish.source == WishSource::Home
+                    && !world.inputs.contains_key(&input)
+                    && profile.exports(&wish.name)
+                {
+                    values.insert(
+                        input,
+                        eval.wish(input, labels)
+                            .map_err(|_| "Unavailable profile export")?,
+                    );
+                }
+            }
+        } else {
+            return Ok(values);
         }
         for (&id, query) in &plan.queries {
             for p in &query.parameters {
@@ -528,7 +578,7 @@ impl BrowserBindings {
                 .0
                 .write()
                 .expect("home snapshots")
-                .insert(self.roots.space, root);
+                .insert(self.roots.space, Home::Ready(root));
         } else if home {
             self.roots.homes.remove(self.roots.space);
         }

@@ -85,6 +85,10 @@ async fn save(
             lock,
         },
     };
+    save_message(s, msg, o).await
+}
+
+async fn save_message(s: &mut Socket, msg: SourceMessage, o: Options) -> (SaveResult, Options) {
     let bytes = exchange(s, msg.encode_with(&o).unwrap()).await;
     let (
         SourceMessage::SavePatternResult {
@@ -790,6 +794,228 @@ fn ids(rows: &[u8]) -> Vec<[u8; 32]> {
     ids.sort();
     ids.dedup();
     ids
+}
+
+async fn instantiate_root(
+    server: &Server,
+    entry: &str,
+    modules: &[(&str, &str)],
+) -> (FrameMessage, commonfabric_core_compiler::PlanLock) {
+    use commonfabric_core_compiler::PlanLock;
+    use commonfabric_core_ir::plan::LineageId;
+
+    let mut owner = server.connect(1).await;
+    let lineage = LineageId([42; 32]);
+    let mut space = genesis(10, 1, 7);
+    space.genesis.root = Some(lineage);
+    space.genesis.signature = key(10)
+        .try_sign(&space.genesis.signing_bytes())
+        .unwrap()
+        .to_vec();
+    let target = (id(10), create(&mut owner, &space).await);
+    commit(
+        &mut owner,
+        target,
+        3,
+        SpaceVerb::Grant(person(2), Role::Writer),
+    )
+    .await;
+    let lock = PlanLock::new(hex::encode(lineage.0)).unwrap();
+    let save = SourceMessage::SavePattern {
+        request_id: 4,
+        space: target.0.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle: SourceBundle {
+            entry: entry.into(),
+            modules: modules
+                .iter()
+                .map(|&(path, text)| (path.into(), text.into()))
+                .collect(),
+            lock: Some(lock.to_json().unwrap().into_bytes()),
+        },
+    };
+    let (response, _) = save_message(&mut owner, save, options(1, Condition::First)).await;
+    let SaveResult::Accepted { lock, .. } = response else {
+        panic!("{response:?}")
+    };
+    let lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let args = arguments(
+        &[
+            (1, Value::Bytes(lineage.0.to_vec())),
+            (2, Value::Record(Default::default())),
+            (3, Value::Bool(true)),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let frame = invoke(
+        &mut owner,
+        event(target, 2, SpaceVerbId::Instantiate, args, None),
+    )
+    .await;
+    (frame, lock)
+}
+
+async fn fresh_ui(entry: &str, modules: &[(&str, &str)]) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (frame, lock) = instantiate_root(&server, entry, modules).await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let view = lock
+        .views
+        .active
+        .iter()
+        .find(|(name, _)| name.starts_with("entry#") && name.ends_with(".[UI]"))
+        .unwrap()
+        .1;
+    for viewer in [1, 2] {
+        let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), viewer).await;
+        socket::subscription(browser, id(10).to_vec(), instance.clone(), false, *view).await;
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn fresh_root_lunch_poll() {
+    fresh_ui(
+        "main.tsx",
+        &[(
+            "main.tsx",
+            include_str!("../../../../patterns-row/apps/lunch-poll/main.tsx"),
+        )],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn fresh_root_fabrichat() {
+    fresh_ui(
+        "main.tsx",
+        &[
+            (
+                "main.tsx",
+                include_str!("../../../../patterns-row/system/fabrichat/main.tsx"),
+            ),
+            (
+                "rows.tsx",
+                include_str!("../../../../patterns-row/system/fabrichat/rows.tsx"),
+            ),
+            (
+                "pieces.tsx",
+                include_str!("../../../../patterns-row/system/fabrichat/pieces.tsx"),
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn fresh_root_topics() {
+    fresh_ui(
+        "ui.tsx",
+        &[(
+            "ui.tsx",
+            include_str!("../../../../patterns-row/apps/topics/ui.tsx"),
+        )],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn fresh_root_shared_note() {
+    fresh_ui(
+        "main.tsx",
+        &[(
+            "main.tsx",
+            include_str!("../../../../patterns-row/apps/shared-note/main.tsx"),
+        )],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn fresh_root_reads_undefined_and_defaults_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+type State = {title?: string; fallback: Default<string,"No title">};
+export const Page = pattern((s: PatternState<State>) => ({
+    message: s.title === undefined ? s.fallback : "Defined"
+}));
+"#;
+    let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", source)]).await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    server.stop().await;
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let app = (id(10), instance.as_slice().try_into().unwrap());
+    let view = lock.views.active["entry#Page.message"];
+    assert_value(
+        &rows(&mut owner, app, view, None).await,
+        Value::text(&"No title".into()),
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn fresh_root_does_not_hide_an_unavailable_home_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern, type PatternState, UI, type Wish} from '@commonfabric/pattern-language';
+type State = {title?: Wish<string,"home","title">};
+export const Page = pattern((s: PatternState<State>) => ({
+    message: s.title ?? "No title",
+    [UI]: <p>{s.title ?? "No title"}</p>
+}));
+"#;
+    let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", source)]).await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let view = lock.views.active["entry#Page.[UI]"];
+    let open = || socket::authenticate_url(format!("ws://{}/ws", server.addr), 1);
+    socket::subscription(open().await, id(10).to_vec(), instance.clone(), false, view).await;
+    let mut owner = server.connect(1).await;
+    let app = (id(10), instance.as_slice().try_into().unwrap());
+    let message = lock.views.active["entry#Page.message"];
+    assert_value(
+        &rows(&mut owner, app, message, None).await,
+        Value::text(&"No title".into()),
+    );
+    create(&mut owner, &genesis(1, 1, 8)).await;
+    let bytes = exchange(
+        &mut open().await,
+        subscription(id(10), instance.as_slice().try_into().unwrap(), view),
+    )
+    .await;
+    assert!(matches!(
+        ServerMessage::decode(&bytes).unwrap(),
+        ServerMessage::Refusal(_)
+    ));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn fresh_root_rejects_omitted_required_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern, type PatternState, UI} from '@commonfabric/pattern-language';
+export const Page = pattern((s: PatternState<{title: string}>) => ({[UI]: <p>{s.title}</p>}));
+"#;
+    let (frame, _) = instantiate_root(&server, "main.tsx", &[("main.tsx", source)]).await;
+    assert!(
+        matches!(&frame.replies[0].kind, Outcome::Rejected {reason} if reason.class() == ReasonClass::Invalid),
+        "{frame:?}"
+    );
+    server.stop().await;
 }
 
 #[tokio::test]
