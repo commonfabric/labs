@@ -1,8 +1,8 @@
 # Server-primary execution v2 — implementation plan
 
-Executes the [v2 spec](../specs/server-side-execution/README.md). The spec
-is the authority on *what*; this plan sequences *when* and carries the
-progress state. Tick a box in the PR that lands the item. Success criteria
+The [archived v2 design](../history/specs/server-side-execution/v2/README.md)
+gives the context for this work. This plan tracks its sequence and progress.
+Tick a box in the PR that lands the item. Success criteria
 are measurable gates — a phase is done when its criteria are ticked, not
 when its tasks are.
 
@@ -31,7 +31,7 @@ rollout and investigate the separately scoped builtin follow-ups. OW28 covers
 fresh compilation through a real serving host,
 durable completion, child execution, recovery, supersession, and demanded
 instances. The
-[coverage register](../specs/server-side-execution/verification-coverage.md#current-status)
+[coverage register](../history/specs/server-side-execution/v2/verification-coverage.md#current-status)
 records the current dispositions; the
 [coverage status audit](../history/plans/server-execution-v2/optimize/coverage-status-audit-2026-09-09.md)
 records the omission evidence and the bounded status investigation.
@@ -61,8 +61,8 @@ serving runtime, which uploads it as a verb
 of its own and, in the cycle after, commits the update's setup transaction
 DIRECTLY to the store — the loop's own derived-class commit outside the
 wave, its written docs re-verified against the seq it was stamped at — so
-the update's module authority publishes from a durable verdict as
-`docs/specs/module-loading.md` requires (`docs/features/server-pattern-lifecycle.md`,
+the update's module authority publishes from a durable verdict
+(`docs/features/server-pattern-lifecycle.md`,
 "Direct commits"). A wave open at such a commit exempts contributions
 sealed after it from the conflict on the docs it wrote. `--check` stays
 client-side. OFF is byte-identical.**
@@ -1285,7 +1285,7 @@ Tasks:
       service-identity envelope, attribution within the derived
       commit (protocol.md §1/§7; runtime-mapping.md N57 resolved).
       **In progress 2026-08-02**: the batch-3 rulings are drafted as
-      [scopes.md](../specs/server-side-execution/scopes.md) (scope
+      [scopes.md](../history/specs/server-side-execution/v2/scopes.md) (scope
       keys instances, never authority). Scout complete 2026-08-02:
       scopes.md anchored (§Anchors verified), the five
       main-vs-SpaceServer mismatches M1–M5 recorded (scopes.md §7).
@@ -1329,7 +1329,7 @@ Tasks:
       per-phase skip lists in `tasks/server-execution-on-skips.ts` (empty
       as of stage A).
 - [x] Stand up the scenario-trace suite
-      ([scenario-traces.md](../specs/server-side-execution/scenario-traces.md),
+      ([scenario-traces.md](../history/specs/server-side-execution/v2/scenario-traces.md),
       2026-08-03) — twelve end-to-end journeys, cell-by-cell with
       citations, executed by smaller-model agents under the
       cite-or-GAP / flag-don't-fix protocol with owner-tier
@@ -1343,7 +1343,7 @@ Tasks:
       client-vended-stream future note; inheritance uniform across
       run kinds; plus the LT4/5/7/8/9 one-liners. Companion
       instrument
-      [field-provenance.md](../specs/server-side-execution/field-provenance.md)
+      [field-provenance.md](../history/specs/server-side-execution/v2/field-provenance.md)
       (2026-08-03): per-field producer→carrier→consumer→retirement
       chains closure-checked across six path families — targets
       the destroyed-in-transit defect class the trace run showed
@@ -1436,7 +1436,7 @@ Stages, one PR each except C, which is a three-PR train (below):
       dark: nothing drives the renew cadence until stage F's
       SpaceServer. *(The lease has since moved into the memory server's
       memory, with no renewal or expiry:
-      [`serving-loop.md` §2](../specs/server-side-execution/serving-loop.md#2-the-lease-single-deriver-operationally).)*
+      [`serving-loop.md` §2](../history/specs/server-side-execution/v2/serving-loop.md#2-the-lease-single-deriver-operationally).)*
 - [x] **C — main reduction** (a THREE-PR TRAIN, not one PR — the
       surface is ~25 source files across five packages plus ~110
       goldens, and the seams below are where it cuts cleanly):
@@ -1473,8 +1473,8 @@ Stages, one PR each except C, which is a three-PR train (below):
   - [x] **C.3 — flag retirement + doc archival**: retire the
         `persistentSchedulerState` entry in
         `EXPERIMENTAL_OPTIONS.md`, and archive
-        `docs/specs/persistent-scheduler-state.md` plus
-        `docs/specs/scheduler-v2/per-doc-rehydration.md`'s account of
+        `docs/history/specs/persistent-scheduler-state.md` plus
+        `docs/history/specs/scheduler-v2/per-doc-rehydration.md`'s account of
         the persisted form per the documentation lifecycle.
 - [x] **D — seal-into-wave**: action transactions seal into the wave
       accumulator server-side; per-doc CAS with per-write-class
@@ -1484,7 +1484,7 @@ Stages, one PR each except C, which is a three-PR train (below):
       **OFF-ARM NEUTRAL**: re-key the scheduler, the dependency
       graph, and the basis index from scope NAME to scope INSTANCE
       at every site in
-      [key-vocabulary.md](../specs/server-side-execution/key-vocabulary.md).
+      [key-vocabulary.md](../history/specs/server-side-execution/v2/key-vocabulary.md).
       (Scope note, 2026-08-03 dry-run: the basis index's key SHAPE
       is stage C.2's DDL — E feeds it instance VALUES through the
       engine-side writer, an engine identity consumer, not a tenth

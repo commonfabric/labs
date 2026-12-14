@@ -583,8 +583,9 @@ plays through Web Audio from `bytes()`, and a video has no route. And assets
 travel with the program: a server-execution upload sends the whole program in
 one request, which takes at most 4 MiB through the memory router, a binary file
 counting at four thirds of its size.
-[Static assets for iframe guests](../../specs/iframe-static-assets.md) is the
-design. `patterns/examples/iframe-donut-menu/` is a complete example.
+[Guest assets](../../specs/iframe-static-assets.md) describes the frame
+boundary. The [archived design](../../history/specs/iframe-static-assets.md)
+covers data-file storage. `patterns/examples/iframe-donut-menu/` is a complete example.
 
 ## Optional SQLite
 

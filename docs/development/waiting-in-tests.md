@@ -465,7 +465,7 @@ cover the serving loop: `settled()` on a serving runtime, and a client's
 `storageManager.synced()` and `idle()`, can all resolve before the loop has
 drained the commit at all, and a client that runs the pattern itself shows its
 own speculation of the served node until W covers the commit
-([speculation.md §4](../specs/server-side-execution/speculation.md)).
+([speculation.md §4](../history/specs/server-side-execution/v2/speculation.md)).
 
 `ArrivalLog` records what a callback the test already registers hands it — a
 navigate callback, a scheduler `onError`, a fault injector, a settle gate — with

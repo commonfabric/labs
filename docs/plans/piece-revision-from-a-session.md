@@ -39,7 +39,7 @@ the controller that makes those calls — a fabric session is a connected
 Undo already has a face, and it is not the agent's. The piece menu that
 `cf-render` gives every host, the Weaver included, lists every recorded
 revision, and an earlier one offers **Use this version**
-([`piece-source-lifecycle.md`, "Trust model"](../specs/piece-source-lifecycle.md#trust-model)).
+([`piece-source-lifecycle.md`, "Trust model"](../history/specs/piece-source-lifecycle.md#trust-model)).
 A session that could revert could quietly discard a person's change, and
 what it would buy is a button that already exists.
 
@@ -89,7 +89,7 @@ is addressed by handle rather than by path and is not a file read.
 
 A binary media file (an image, a font, a sound) is stored in the source as
 a base64 `data:` URL
-([`iframe-static-assets.md`](../specs/iframe-static-assets.md), part 2), so
+([`iframe-static-assets.md`](../history/specs/iframe-static-assets.md), part 2), so
 the read leaves it out of `files` and lists it under `omittedFiles` by name,
 media type, and size in bytes, with the reason. A few pictures would
 otherwise put several hundred kilobytes of base64 into the child's context,
@@ -187,7 +187,7 @@ piece-controller change rather than a harness one.
 `dangerouslyAllowIncompatibleSchema` is not exposed. A session cannot
 obtain the informed consent that flag stands for, and the spec requires
 explicit human confirmation bound to the exact compiled candidate
-([`piece-source-lifecycle.md`, "Compatibility policy"](../specs/piece-source-lifecycle.md#compatibility-policy)).
+([`piece-source-lifecycle.md`, "Compatibility policy"](../history/specs/piece-source-lifecycle.md#compatibility-policy)).
 An incompatible candidate is a refusal carrying `checkPattern`'s report,
 which is what the child needs to write its next attempt.
 
@@ -220,7 +220,7 @@ shows one of them mattering, and not before.
 
 The name is the spec's. Its transition table calls this row "Directly edit
 or wish an existing piece to change", appending a **direct edit**
-([`piece-source-lifecycle.md`, "Source transitions"](../specs/piece-source-lifecycle.md#source-transitions));
+([`piece-source-lifecycle.md`, "Source transitions"](../history/specs/piece-source-lifecycle.md#source-transitions));
 `update_pattern` would collide with `origin-update`, a different row.
 
 ### What applying it does to labels

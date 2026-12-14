@@ -4,8 +4,8 @@ A collaborative field carries anchors. An anchor is a point in the field's text,
 held as an offset under an id that a pattern chooses. Memory moves every anchor
 through every edit of the field, whoever made the edit, in the same transaction
 that stores the edit. `docs/features/collaborative-fields.md` describes anchors,
-and `docs/specs/memory-v2/07-op-views-and-annotations.md` §7.7.4 and §7.15
-specify them.
+and `docs/history/specs/memory-v2/07-op-views-and-annotations.md` §7.7.4 and
+§7.15 specify them.
 
 A highlight is the text from one anchor to another. The editor is a view of the
 field's anchors: it never decides where an anchor is, and it never writes one. A

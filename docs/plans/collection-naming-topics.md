@@ -1,6 +1,6 @@
 # Collection naming: the first customer
 
-The build plan for [Naming in collections](../specs/collection-naming.md),
+The build plan for [Naming in collections](../history/specs/collection-naming.md),
 carried by a parallel exemplar so that the Topics board is touched once, at
 the end, by a diff the exemplar has already proven. Member names are what the
 spec calls them; for the exemplar and for Topics they are decimal numbers, so a
@@ -243,7 +243,7 @@ ruled. A later reversal is a decision recorded here, not a discovery.
    more than the largest name present, permanent, never reused. Members that
    predate the namespace are named in filing order by a backfill verb run
    once. A keyset read of the map conflicts with a concurrent key write
-   (`docs/specs/memory-v2/08-conflict-granularity.md`), so two creators
+   (`docs/history/specs/memory-v2/08-conflict-granularity.md`), so two creators
    serialize through one retry of `editWithRetry`.
 5. **A member's display name stays its title.** The number renders as a badge
    beside it, never in place of it, and every reader reaches it through the

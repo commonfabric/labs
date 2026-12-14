@@ -22,7 +22,7 @@ The retention half waits on three resolutions, in order:
    replayed invocation id returns the original outcome only while the record
    that carries it survives.
 2. The CFC label review for stored invocation records, against
-   [label metadata confidentiality](../specs/cfc-label-metadata-confidentiality.md).
+   [label metadata confidentiality](../history/specs/cfc-label-metadata-confidentiality.md).
 3. Confirmation of the storage layer's collection story for unreferenced cells.
    An expiry policy that cannot actually release storage is a policy in name
    only.

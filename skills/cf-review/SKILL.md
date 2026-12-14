@@ -356,7 +356,8 @@ file.
   `skills/writing-code/SKILL.md`
 - Comment style, `//` and JSDoc alike, file headers included:
   `docs/development/code-comment-style.md`
-- Transformer semantics: `docs/specs/ts-transformer/README.md`
+- Compiler semantics: `docs/specs/compiled-row-runtime/03-compiler-and-plan.md`
+- CTS transformer implementation: `base/ts-transformers/AGENTS.md`
 - CFC and its specification: `docs/development/cfc-spec-correspondence.md`
 - Reactivity model: `docs/common/concepts/reactivity.md`
 - Debugging & gotchas: `docs/development/debugging/README.md`

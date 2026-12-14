@@ -906,7 +906,7 @@ So a validator reading a value that arrived through a codec decode asks
 already a `FabricValue`. The memory wire parser is the worked example: every
 position where a message names fields asks that question, and the positions
 it covers are listed under "Record positions in an envelope" in
-[the memory protocol chapter](../specs/memory-v2/04-protocol.md).
+[the memory protocol chapter](../history/specs/memory-v2/04-protocol.md).
 
 ### Avoid representing invalid state
 

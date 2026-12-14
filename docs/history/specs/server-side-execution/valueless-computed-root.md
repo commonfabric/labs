@@ -8,7 +8,7 @@ reason: "Decision record, with measurements, for the serving loop starting a sto
 # Starting a stopped piece from a derived document it never wrote
 
 The live rule is "A computed document a demand names" in
-[`serving-loop.md`](../../../specs/server-side-execution/serving-loop.md) §1.
+[`serving-loop.md`](v2/serving-loop.md) §1.
 This records why the rule takes the shape it does, which alternatives were
 rejected, and what it was measured to cost.
 

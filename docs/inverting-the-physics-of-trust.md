@@ -281,7 +281,7 @@ microkernel it is meant to shrink to, and shrinking it is part of the
 work. Confidential hardware is provisioned and every release binary
 carries signed provenance; the attestation protocol that would let a
 peer refuse an unproven runtime is specified in
-`docs/specs/verifiable-execution/` and not yet built. The semantics are
+`docs/history/specs/verifiable-execution/` and not yet built. The semantics are
 in place; robustness and performance are not yet, and they are the
 current work. That is the ordinary condition of a young kernel.
 

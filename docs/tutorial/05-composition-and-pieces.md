@@ -67,7 +67,7 @@ A piece is identified by an entity id (a hash, e.g. `fid1:abc...`) and can carry
 a human **slug** for URLs. In the current shell,
 `/{spaceName}/{pieceIdOrSlug}` shows a piece's UI.
 
-[Common Fabric URLs](../specs/fabric-urls.md) describes a possible future
+[Common Fabric URLs](../history/specs/fabric-urls.md) describes a possible future
 canonical browser form using an ASP host, a registered space name or space DID,
 and the piece DID. No deployment is planned; the current shell routes remain
 authoritative.

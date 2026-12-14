@@ -63,7 +63,7 @@ persist split gave existence its own frozen `observes:"shape"` entry, and
 template-population Stage A closed the per-child half — a `*`-path `shape`
 template on declared list-coordinator containers makes a per-child existence
 probe consume the membership `J`; see
-[`cfc-template-population.md`](./cfc-template-population.md) §6.)
+[`cfc-template-population.md`](../history/specs/cfc-template-population.md) §6.)
 
 **SC-5 [normative] Bless the prepare/digest factoring — §8.10.1.** The runner
 implements the per-attempt verify loop as verify-at-prepare + a canonical-digest
@@ -149,7 +149,7 @@ containers by the machinery-read marker (#4674)**: runtime-minted `*`-path
 per-class entries — O(1) per container where per-slot entries were O(n) —
 make the per-child probe, the raw slot materialization, and the standalone
 slot-pointer observation consume the membership/assignment `J`
-([`cfc-template-population.md`](./cfc-template-population.md) §6 Stage A,
+([`cfc-template-population.md`](../history/specs/cfc-template-population.md) §6 Stage A,
 including the frozen-vs-membership join rule and the machinery boundaries).
 The formerly remaining slice — generic pure-link value writes
 (non-declared containers) kept the container-anchored compaction because
@@ -170,7 +170,7 @@ re-creating attempt's join (`prepare.ts` re-mint-on-recreation; deletion
 alone still leaves the entry as a fail-safe over-taint).)
 
 (Design settled 2026-07-02, C0 #4476 + follow-up patches:
-`docs/specs/cfc-observation-classes.md` — the §4 read-API → class table, the
+`docs/history/specs/cfc-observation-classes.md` — the §4 read-API → class table, the
 §5 SC-4 grow-vs-replace split, the §3 `origin:"link"` ⇒ implicit
 `observes:"followRef"` covering-rule carve-out, and `count` folding into
 `enumerate`. The §4.6.3 spec table LANDED 2026-07-10 (specs 31220671: the
@@ -200,7 +200,7 @@ effective label is a no-op (no envelope write, no version bump, no replication
 traffic), with equality defined over the canonical form (§4.1.3 c14n). One
 exception, taken once per document: a stored version-1 envelope is rewritten
 in version 2 with unchanged labels by a writer selecting version 2
-([content-addressed-cfc-labels.md](content-addressed-cfc-labels.md)), and
+([content-addressed-cfc-labels.md](../history/specs/content-addressed-cfc-labels.md)), and
 never the reverse. Without
 this, label persistence and reactive scheduling interact pathologically.
 
@@ -625,7 +625,7 @@ artifact + symbol within it — §8.15.** §8.15.6 currently says "the handler's
 identity (code hash) is the unit of write authorization—no separate naming
 scheme is required" and leaves the hash target and rebinding semantics
 undefined (audit 3.4). Owner decision (2026-06-12), matching the shipped
-scheme (identity PRs E1–E4; `docs/specs/content-addressed-action-identity.md`
+scheme (identity PRs E1–E4; `docs/history/specs/content-addressed-action-identity.md`
 in the labs repo): implementation identity is the pair **(content hash of the
 verified code artifact, symbol/binding path within it)**. Same artifact hash
 + same symbol = same identity wherever the artifact is loaded; any code
@@ -686,7 +686,7 @@ interpretation recorded here is now normative text._
 provenance profiled — §8.9.1.** SC-23's interpretation still has no spec home:
 §8.9.1 names decomposition and trusted claims only, and nothing in the spec
 mentions journal-order bounds. Proposed edit, two parts
-([`cfc-value-level-provenance.md`](./cfc-value-level-provenance.md)): (1) a
+([`cfc-value-level-provenance.md`](../history/specs/cfc-value-level-provenance.md)): (1) a
 normative paragraph sanctioning per-write gating over the last-overlapping-
 write read prefix as structural precision (both prefix directions, trigger
 reads at −∞, read|write interleaving digest-bound per §8.10.1) — the shipped
@@ -715,7 +715,7 @@ entry criteria in `cfc-value-level-provenance.md`.
 §4.6.4.1/§4.6.4.2 (inv-12; supersedes SC-14's posture).** §4.6.4.1's
 known-exposure paragraph is posture ("MUST treat persisted label metadata as
 visible … SHOULD prefer atom forms"); the enforcement design
-([`cfc-label-metadata-confidentiality.md`](./cfc-label-metadata-confidentiality.md))
+([`cfc-label-metadata-confidentiality.md`](../history/specs/cfc-label-metadata-confidentiality.md))
 needs it normative: cross-space persistence of source-bearing atom fields
 follows a classification-governed representation — `public` / `commitment`
 (canonical digest, equality-preserving, honestly probe-able) / `reference`
@@ -748,7 +748,7 @@ at the persist seam from each source-bearing derived-containment payload
 entry, resolved by `inspectConfLabel` at
 concrete clause/alternative metadata paths with the interim rule staying
 the label source and the in-hand computation the fallback on template-less
-envelopes ([`cfc-template-population.md`](./cfc-template-population.md)
+envelopes ([`cfc-template-population.md`](../history/specs/cfc-template-population.md)
 §5/§6 Stage B note); stage 3 remains per the design doc.
 
 **SC-26 [reconcile] §8.12.7 route 2 conflates grant records with the rewrite
@@ -757,7 +757,7 @@ ShareGrant consulted at access time — a durable *input* to route-1 evaluation
 — while route 2's text describes an in-place store-label rewrite (durable
 *output*); the §13 summary table says "persistent policy state / label
 rewrite" as if one thing. Proposed edit
-([`cfc-persisted-declassification.md`](./cfc-persisted-declassification.md)):
+([`cfc-persisted-declassification.md`](../history/specs/cfc-persisted-declassification.md)):
 split into 2a (grant records: reserved-path, trusted-writer,
 content-addressed, fail-closed point-query resolution per §4.9.3, consumed
 via a `policyState` exchange-rule guard kind, revocable, digest-bound into
@@ -782,7 +782,7 @@ nothing; out-of-fabric irrevocability is served by egress records, SC-27).
 Out-of-fabric egress is irrevocable; modeling it with the same revocable
 artifact as internal sharing invites the un-sending confusion (revoking the
 record of a send is not un-sending). Proposed edit
-([`cfc-persisted-declassification.md`](./cfc-persisted-declassification.md)
+([`cfc-persisted-declassification.md`](../history/specs/cfc-persisted-declassification.md)
 §6): the permanent **sent** record is minted by the successful post-commit
 send path (the transaction commits before the outbox flush, and the release
 can still be refused during the flush — a commit-time record would assert
@@ -906,7 +906,7 @@ this file is the single tracking place:
   `PathLabelTemplate` named as the fix; the open part of that build is the
   envelope persistence/population design, tracked with SC-4/SC-8 — **design
   settled 2026-07-10 in
-  [`cfc-template-population.md`](./cfc-template-population.md)**:
+  [`cfc-template-population.md`](../history/specs/cfc-template-population.md)**:
   runtime-minted `*`-path per-class entries (the existing declared-`*`
   entry form; no new wire shape), closing both SC-8 under-taints in Stage
   A and carrying Stage-2 full metadata population in Stage B. **Stage A
@@ -916,7 +916,7 @@ this file is the single tracking place:
 
 ## From the exchange-rules pattern-authoring design (2026-07-11)
 
-Companion design: [`cfc-exchange-rules-authoring.md`](./cfc-exchange-rules-authoring.md).
+Companion design: [`cfc-exchange-rules-authoring.md`](../history/specs/cfc-exchange-rules-authoring.md).
 Critical review and dependency-ordered implementation work:
 [`cfc-exchange-rule-authoring.md`](../plans/cfc-exchange-rule-authoring.md).
 All `open`; Stage 0 of that plan records corrections required before these
@@ -1046,7 +1046,7 @@ pointing at the reserved shape. Authoring sketch:
 Design of record:
 `docs/history/plans/server-execution-v2/optimize/ow34-attribution-design.md`.
 The serving-side binding sentence lives in
-`docs/specs/server-side-execution/serving-loop.md` §3c; the coverage row is
+`docs/history/specs/server-side-execution/v2/serving-loop.md` §3c; the coverage row is
 verification-coverage.md OW59.
 
 **SC-38 [normative] The current-principal family's served-execution reading
@@ -1283,7 +1283,7 @@ still counts these reads, which over-gates and never under-gates; §18.6.2
 governs that set too, so a runtime that claims the amended list owes either the
 wider application or this boundary stated, as SC-23 stated its own. The design and the runner's
 implementation are in
-[`cfc-write-destination-reads.md`](./cfc-write-destination-reads.md); the
+[`cfc-write-destination-reads.md`](../history/specs/cfc-write-destination-reads.md); the
 runtime marks the class with `writeDestinationRead` rather than by address, so
 §18.6.4's "excluded address patterns" obligation is discharged for this class
 by naming the marker.
@@ -1344,7 +1344,7 @@ that marker, named as something the spec does not yet have.
 
 ## From the input-witnessed `TransformedBy` (2026-09-23)
 
-Design of record: [`cfc-transformed-by-input-witnesses.md`](cfc-transformed-by-input-witnesses.md).
+Design of record: [`cfc-transformed-by-input-witnesses.md`](../history/specs/cfc-transformed-by-input-witnesses.md).
 
 **SC-43 [reconcile] `TransformedBy`'s input witnesses as standalone summary
 atoms — §8.9.3, §8.7.1, §15.** `open`. Three passages give the atom three
@@ -1474,7 +1474,7 @@ are stamped the file-correspondence rules are retired.
 ## From the row-set member build (2026-09-28)
 
 `sqliteQuery` implements §8.17.6 as
-[`sqlite-builtin/06-cfc.md`](./sqlite-builtin/06-cfc.md) describes ("Where a
+[`sqlite-builtin/06-cfc.md`](../history/specs/sqlite-builtin/06-cfc.md) describes ("Where a
 query's selection inputs are labeled"). Three points where the text and the
 runner differ, or where the text leaves a choice open:
 
@@ -1519,7 +1519,7 @@ label here is the root's or the join over the member's fields.
 §18.4.5, `Cfc/Membership.lean`.** `open`. §4.9.3's `resolveCapability` returns
 implicit OWNER when `principal === space`, and the Lean model's `readerRoleB`
 carries the same `p = space` disjunct. The memory server no longer agrees:
-under [random space identities](./random-space-identities.md), a space's key
+under [random space identities](../history/specs/random-space-identities.md), a space's key
 signs its genesis commit and nothing else, and the server grants the space's
 own DID OWNER only while the space has no ACL document at sequence 0. Past
 genesis, the space DID holds what the ACL grants it, which for a space created
@@ -1551,7 +1551,7 @@ not depend on the disjunct; building the model confirms it. Implemented in
 
 **SC-53 [normative] What a current-principal claim attests, and what admits
 one — the audit-3.5 principal-resolution chain (§6/§8.15), beside SC-38.**
-`open`. [The label-metadata classification](./cfc-label-metadata-confidentiality.md)
+`open`. [The label-metadata classification](../history/specs/cfc-label-metadata-confidentiality.md)
 §2 already reads an `authored-by` subject as attribution "minted under the
 acting principal's own authority", and the runtime holds that reading. A claim
 the `__ctCurrentPrincipal` placeholder resolves to (`authored-by`, or
@@ -1563,7 +1563,7 @@ writer, as a lone `writeAuthorizedBy` or a `writePolicyAnyOf` whose every
 member names one; it need not declare a UI contract. A position that does
 declare one keeps requiring its gesture for a write, which is then the only
 case where the claim comes with a trusted gesture; an initialization waives
-it, as [protected initialization](./cfc-protected-initialization.md) states. A
+it, as [protected initialization](../history/specs/cfc-protected-initialization.md) states. A
 served run with no actor, which keeps the ambient service snapshot (SC-38), is
 refused a write whose persisted label would mint the claim on a position
 without an `ownerPrincipal`, so such a claim never names the service; a value

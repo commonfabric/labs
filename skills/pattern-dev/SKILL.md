@@ -252,9 +252,9 @@ after it, and several such computations over one list order against each other
 in a cycle. A helper that only reads takes `Cell<T>` or `ReadonlyCell<T>`.
 `deno task cf check <pattern>.tsx --show-transformed` shows both: the size of
 the schema each `lift` was given, and a `materializerWriteInputPaths` entry on
-one the scheduler treats as a writer. "Imported capability contracts" in
-`docs/specs/ts-transformer/ts_transformers_current_behavior_spec.md` is the
-rule.
+one the scheduler treats as a writer. The archived CTS design covers this in
+"Imported capability contracts" in
+`docs/history/specs/ts-transformer/ts_transformers_current_behavior_spec.md`.
 
 Runtime notes:
 

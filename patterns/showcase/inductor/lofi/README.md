@@ -336,13 +336,13 @@ to flip when top/3175 is fixed.
    several. The hidden offset raises the cost of probing but does not stop it.
    Missing semantics: an attested distinct-principal (personhood) atom.
 2. _Pseudonym linkability._ Commits and owner-integrity labels in the pool space
-   name the contributor's core identity (`docs/specs/profile-delegation.md`,
-   "Attribution and unlinkability"; the intermediate key is deferred). And the
-   release is exact and live: a released rule's count moves the moment a
-   contribution lands, and each contribution is an identity-signed commit, so
-   anyone who reads the pool space can tell which principal's commit moved a
-   released rule's count, and so that they hold it. Missing semantics:
-   unlinkable pseudonymous authorship.
+   name the contributor's core identity
+   (`docs/history/specs/profile-delegation.md`, "Attribution and unlinkability";
+   the intermediate key is deferred). And the release is exact and live: a
+   released rule's count moves the moment a contribution lands, and each
+   contribution is an identity-signed commit, so anyone who reads the pool space
+   can tell which principal's commit moved a released rule's count, and so that
+   they hold it. Missing semantics: unlinkable pseudonymous authorship.
 
 **Platform limit, not a pattern cut.** Labels are enforced by the client; a
 reader with raw access to the pool space sees confidential contributions. This

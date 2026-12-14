@@ -7,8 +7,8 @@ and UI contract hints.
 
 Normative contract details live in:
 
-- [CFC Authoring Contract](../specs/ts-transformer/cfc_authoring_contract.md)
-- [CFC UI Helper Contract](../specs/ts-transformer/cfc_ui_helper_contract.md)
+- [CFC Authoring Contract](../history/specs/ts-transformer/cfc_authoring_contract.md)
+- [CFC UI Helper Contract](../history/specs/ts-transformer/cfc_ui_helper_contract.md)
 - [CFC Runner Implementation Plan](./runner_cfc_implementation.md)
 
 This plan is intentionally about the target system only.

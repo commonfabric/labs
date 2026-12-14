@@ -195,11 +195,11 @@ Implemented. What the later stages depend on it leaving behind:
   should refuse a document outright states that as a `requiredIntegrity`
   floor on its items.
 - The live documents that describe the copy are rewritten:
-  `docs/specs/cfc-cross-space-integrity.md` (its premise that a reference
+  `docs/history/specs/cfc-cross-space-integrity.md` (its premise that a reference
   carries the label across a space boundary becomes: a reference carries its
   own restriction, and the target's labels are consulted at dereference),
-  `docs/specs/cfc-observation-classes.md` ("Label views across a link"),
-  `docs/specs/cfc-label-metadata-confidentiality.md`, and the conformance
+  `docs/history/specs/cfc-observation-classes.md` ("Label views across a link"),
+  `docs/history/specs/cfc-label-metadata-confidentiality.md`, and the conformance
   statement, which stops needing the over-approximation that was never
   declared.
 - The tests that pin copying are reshaped, not deleted:
@@ -242,7 +242,7 @@ document whose envelope the transaction writes beside a mergeable op, so the
 commit conflicts and the handler re-runs against the live list through
 `editWithRetry`; preparation then stamps the live position. The tail operation
 stays mergeable, an append that persists no labels keeps its zero-read merge,
-and what stops merging is a stale envelope. `docs/specs/memory-v2/08-conflict-granularity.md`
+and what stops merging is a stale envelope. `docs/history/specs/memory-v2/08-conflict-granularity.md`
 §4 states the rule. The retry cost on the chat-room workload, where every
 message append under persisted flow labels is a labeled append, is measured
 with the rest of this plan's probes.
@@ -337,7 +337,7 @@ and 3. What it leaves behind:
   build's predecessors do not know makes every labeled document unreadable
   to them, where a member they do not read leaves the document readable and
   is dropped by a writer that rewrites the envelope without knowing it,
-  which is the conservative outcome (`docs/specs/cfc-stored-envelope.md`).
+  which is the conservative outcome (`docs/history/specs/cfc-stored-envelope.md`).
   Envelopes that hold no such stamp are written byte for byte as before.
 - A document stored before this stage is read as it stands and is not
   rewritten for it. Its link entries keep their atoms and the copies beneath
@@ -403,7 +403,7 @@ Depends on stage 1's acceptance measurement.
 
 The sqlite builtin holds two arrangements that the refusal of a link to an
 unlabeled document made necessary, in `builtins/sqlite-builtins.ts` and
-`docs/specs/sqlite-builtin/06-cfc.md`. A row that holds a link column
+`docs/history/specs/sqlite-builtin/06-cfc.md`. A row that holds a link column
 declares no existence label, so that the links beneath its root would not
 meet the refusal; its existence therefore lacks the join of its column
 labels, and it should declare that join as every other row does. A row with

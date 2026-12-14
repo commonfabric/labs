@@ -1341,7 +1341,7 @@ decision-input recorders and write paths advance the epoch. A snapshot whose
 token is read is canonicalized and hashed in full, once. The token belongs to
 one transaction: a fresh transaction prepares independently even when its
 effective CFC label is unchanged.
-[CFC commit preparation](../specs/cfc-commit-preparation.md#the-prepared-digest-and-the-commit-time-recheck)
+[CFC commit preparation](../history/specs/cfc-commit-preparation.md#the-prepared-digest-and-the-commit-time-recheck)
 describes the arrangement.
 
 Compare cache designs over preparation plus recheck as well as individual

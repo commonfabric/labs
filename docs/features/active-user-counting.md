@@ -13,7 +13,7 @@ identities are one-to-one by construction. That equality is described in
 An identity is a keypair, not a person. There are no accounts. The only way the
 system learns that two identities belong to the same person is a delegation
 from one to the other: a UCAN chain, described in
-[`docs/specs/profile-delegation.md`](../specs/profile-delegation.md), that one
+[`docs/history/specs/profile-delegation.md`](../history/specs/profile-delegation.md), that one
 identity signs to let another key act under its grant. The server uses that
 link, and the other facts it holds about a session, to decide which person the
 session stands for. The next section says how.

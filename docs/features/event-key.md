@@ -21,7 +21,7 @@ it, how far it can be trusted, and why it is available only in a handler.
 
 Each event has a durable event id, minted by the runtime when the event is sent
 and carried unchanged by every run of that event
-([events, §1](../specs/server-side-execution/events.md#1-the-event-as-data)).
+([events, §1](../history/specs/server-side-execution/v2/events.md#1-the-event-as-data)).
 The event key is derived from it:
 
 ```text
@@ -57,7 +57,7 @@ It differs for:
 
 - a second gesture, which is a new event with a new id;
 - an Attention Retry, which appends a new event marked `retryOf` the original
-  ([events, §5](../specs/server-side-execution/events.md)). The original never
+  ([events, §5](../history/specs/server-side-execution/v2/events.md)). The original never
   ran, so the retry is a new request, not a second run of the old one;
 - one event id reaching two streams;
 - one event id sent by two actors.

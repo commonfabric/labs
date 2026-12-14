@@ -91,7 +91,7 @@ interface RoomWindowEvent {
 
 ## Scope
 
-`windows` is `PerSession` ([scopes](../scoped-cell-instances.md#summary)): a
+`windows` is `PerSession` ([scopes](../scoped-cell-instances.md)): a
 session's windows are its own, and another session of the same person reads
 none of them. They are no part of the room's record. Only the room's
 `commitWindow` handler writes them.

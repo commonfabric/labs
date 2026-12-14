@@ -441,7 +441,7 @@ writes and removals of either on such an element.
 
 The source has to be a standing share sheet as `standingSheetOwnerOf()` in
 `runtime/runner/src/cfc/standing-share.ts` accepts one, which is the rule
-[`cfc-persisted-declassification.md`](cfc-persisted-declassification.md) §3.1
+[`cfc-persisted-declassification.md`](../history/specs/cfc-persisted-declassification.md) §3.1
 states for a reader: the writer's lock, one author in the label, and that
 author's address, all three. The sheet also has to be stored in the space of the piece the view was
 mounted from, since the mark calls that space's readers everyone here; the

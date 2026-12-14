@@ -861,7 +861,7 @@ Important details:
 - a warm cache hit may skip the body verifier only when the compiled bodies came
   from an integrity-gated read; a miss or partial hit always re-verifies (see
   the compilation-cache threat model in
-  [module-loading.md](../module-loading.md))
+  [module-loading.md](../../history/specs/module-loading.md))
 - runtime capability injection happens explicitly: `commonfabric` and its
   siblings are records under `cf:runtime/<specifier>` in the same graph
 - a module body receives a `require` bound to `compartment.importNow`. A declared

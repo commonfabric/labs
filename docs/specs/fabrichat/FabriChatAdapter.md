@@ -11,7 +11,7 @@ already say, and it holds only what a rendering needs.
 An adapter is a piece in the container's space, beside its placement. It holds:
 
 - **`placement`** (`PerSpace`, see
-  [scopes](../scoped-cell-instances.md#summary)): a link to one
+  [scopes](../scoped-cell-instances.md)): a link to one
   `FabriChatPlacement`. It is set when the adapter is created, and never changes
   afterward.
 

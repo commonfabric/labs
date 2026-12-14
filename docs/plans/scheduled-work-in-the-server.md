@@ -79,7 +79,7 @@ path, which is the relationship a scheduler would have to a pattern.
 The alternative would be a new builtin. That carries an obligation a reserved
 key does not: any new builtin under server-execution v2 has to be classified
 into one of five placement classes and given a contract row in
-[`builtins.md`](../specs/server-side-execution/builtins.md). A reserved key is
+[`builtins.md`](../history/specs/server-side-execution/v2/builtins.md). A reserved key is
 static data sitting on the result, readable by a schema probe without running
 anything, which is what a scheduler needs.
 
@@ -113,7 +113,7 @@ more likely to be a mistake than an intention.
 The loop already has one exception to its own laziness, and it is close to the
 right shape. The explicit warm request activates a parked space with no live
 session and no events, and injects what
-[`serving-loop.md` §1](../specs/server-side-execution/serving-loop.md) calls
+[`serving-loop.md` §1](../history/specs/server-side-execution/v2/serving-loop.md) calls
 identity-less warm demand — a demand key with no demanding pair, unioned into
 that tenure's demand pass. Today the serving-side provisioning path is the only
 thing that issues one.

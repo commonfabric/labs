@@ -1,9 +1,9 @@
 # @commonfabric/schema-generator
 
-Short notes on the JSON Schema generator and ref/definitions behavior. The
-canonical behavior reference is the mapping spec:
-`docs/specs/schema-generator/ts_to_json_schema_mapping.md`; see also `AGENTS.md`
-for the working guide.
+See `AGENTS.md` for the generator's formatter chain, wrapper vocabulary and
+tests. The
+[archived type mapping](../../docs/history/specs/schema-generator/ts_to_json_schema_mapping.md)
+records the CTS schema dialect at cutover.
 
 ## All‑Named Hoisting (default)
 

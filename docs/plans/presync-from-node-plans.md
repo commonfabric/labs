@@ -253,7 +253,7 @@ in; its handle collection goes.
 Cross-space targets past the first hop are the one thing the server walk
 cannot deliver, since its query is per space. The walk reports them instead:
 a link it follows into another space is a crossing on the frame that answers
-the watch (`SessionSync.crossings`, `docs/specs/memory-v2/04-protocol.md`),
+the watch (`SessionSync.crossings`, `docs/history/specs/memory-v2/04-protocol.md`),
 carrying the target and the target-rooted path and schema the read needed.
 The storage manager kicks a load for each from the target space under that
 selector, registered as a pending load and listed while it is in flight
@@ -565,10 +565,9 @@ the pull request.
       `[UI]`; restate it in plan terms.
 - [ ] `docs/development/debugging/profiling.md` names the `runner/start/*`
       timing rows; rename or add rows as the waves change.
-- [ ] `docs/specs/server-side-execution/serving-loop.md` §3b says
-      computations self-heal through the change channel and so need no
-      pending-load park; stage 4 changes that for first runs on resume, and
-      the section says so.
+- [ ] Document how stage 4 handles pending loads on the first run after
+      resume. The [serving loop design](../history/specs/server-side-execution/v2/serving-loop.md)
+      records the assumptions about change-channel delivery in §3b.
 - [ ] Archive this plan to `docs/history/plans/` when stage 5 lands.
 
 ## What this plan does not do

@@ -505,7 +505,7 @@ requires.
 
 A collection's handle, and so its database, is keyed on where the pattern
 declares the collection rather than on what the declaration says
-([03.1](../specs/sqlite-builtin/03-database-sources.md#031-cell-derived-default)).
+([03.1](../history/specs/sqlite-builtin/03-database-sources.md#031-cell-derived-default)).
 An update of the pattern's source keeps both, whether or not it changes the
 declaration. An update that gives the declaration another place, by
 renumbering it among the pattern's anonymous cells, gives the collection a new

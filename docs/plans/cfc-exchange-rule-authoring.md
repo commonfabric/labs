@@ -7,9 +7,9 @@ blocked on the owner decisions named below and are not authorized by completion
 of the direct slice.
 
 This plan turns the direction in
-[CFC Exchange Rules — Pattern Authoring Surface](../specs/cfc-exchange-rules-authoring.md)
+[CFC Exchange Rules — Pattern Authoring Surface](../history/specs/cfc-exchange-rules-authoring.md)
 into dependency-ordered implementation work. The companion
-[extensions](../specs/cfc-exchange-rules-authoring-extensions.md) are triaged
+[extensions](../history/specs/cfc-exchange-rules-authoring-extensions.md) are triaged
 near the end of this plan; they are not part of the first shipping slice.
 
 The normative CFC specification lives in the paired `specs` repository at
@@ -498,7 +498,7 @@ Likely files:
 - `base/api/cfc.ts`
 - `base/schema-generator/src/formatters/common-fabric-formatter.ts`
 - `base/ts-transformers/src/transformers/schema-generator.ts`
-- `docs/specs/ts-transformer/cfc_authoring_contract.md`
+- `docs/history/specs/ts-transformer/cfc_authoring_contract.md`
 
 Focused tests:
 

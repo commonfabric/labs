@@ -69,6 +69,10 @@ mapped in [`../README.md`](../README.md).
 
 ## Continuous integration, deployment, and measurement
 
+- [Compiled row reference machine](compiled-row-reference-machine.md) —
+  measurement conditions and stable storage checks
+- [Wave 55 cutover readiness](compiled-row-audit-wave55.md) — audit findings
+  and outstanding decisions
 - [`pr-review-comments.md`](pr-review-comments.md) — reading the review
   comments on a pull request: the commands that list a reviewer's findings and
   tell you which threads are still open, which automated reviewers post here,

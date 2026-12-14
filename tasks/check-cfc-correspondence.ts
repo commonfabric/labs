@@ -167,7 +167,7 @@ export const EXEMPTIONS: readonly Exemption[] = [
     file: "runtime/memory/v2/cfc-anchors-label.ts",
     citation: "§7.7.4",
     reason: "cites the memory-v2 specification, " +
-      "docs/specs/memory-v2/07-op-views-and-annotations.md, where the " +
+      "docs/history/specs/memory-v2/07-op-views-and-annotations.md, where the " +
       "engine's labeling of moved anchors is arranged",
   },
   {

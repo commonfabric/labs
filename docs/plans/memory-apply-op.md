@@ -23,7 +23,7 @@ Implementation checkpoint:
   text readiness reviews remain intentionally deferred.
 
 This plan implements
-[Collaborative Operations, Views, and Anchors](../specs/memory-v2/07-op-views-and-annotations.md).
+[Collaborative Operations, Views, and Anchors](../history/specs/memory-v2/07-op-views-and-annotations.md).
 The specification defines the behavior and invariants; this document defines
 the dependency order, concrete code seams, tests, and completion gates. If code
 or a work package conflicts with the specification, stop and update the design

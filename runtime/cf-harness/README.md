@@ -553,7 +553,9 @@ deno task run -- --model-provider openai-codex --prompt "List the available view
   --fabric-delegation "$HOME/.cf-row/agent.link"
 ```
 
-- `--fabric-space` (`CF_HARNESS_FABRIC_SPACE`) takes a row address such as
+- `--fabric-space` (`CF_HARNESS_FABRIC_SPACE`) takes
+  [a row address](../../docs/specs/compiled-row-runtime/18-addresses.md#the-form)
+  such as
   `cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/~root`.
   The authority names the server. The path gives the space DID and a target,
   which can be a permanent instance ID, a bound name, `~root`, or `~space`. Omit

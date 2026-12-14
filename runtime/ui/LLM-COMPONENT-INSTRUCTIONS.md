@@ -1025,7 +1025,7 @@ answers, and a leak bound conditional on the policy). **Tag**:
 
 Only a trusted click on the dialog's **Seal & consent** seals; a scripted click
 cannot. See `docs/common/components/COMPONENTS.md` and
-`docs/specs/cfc-custody-seal.md`.
+`docs/history/specs/cfc-custody-seal.md`.
 
 ### cf-custody-answer
 
@@ -1059,7 +1059,7 @@ an alert; before the room has terms it asks nothing. **Tag**:
 - `cf-published` - `detail.instance` when this component published it; fires
   once the published answer is shown.
 
-See `docs/specs/cfc-custody-seal.md`.
+See `docs/history/specs/cfc-custody-seal.md`.
 
 ## Styling Components
 

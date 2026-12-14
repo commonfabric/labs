@@ -3,7 +3,7 @@
 The part of a person's profile that FabriChat reads. It is not a record
 FabriChat keeps: it is a view of the person's shared profile, which lives in
 that person's own profile space ([shared profile
-space](../shared-profile-space.md)), reached through a link.
+space](../../history/specs/shared-profile-space.md)), reached through a link.
 
 ```ts
 // Shown for illustration only.
@@ -56,5 +56,5 @@ whether it is verified, don't depend on reading the profile.
 Showing people from their profiles assumes that a room's members can read one
 another's profiles. A profile space's access list decides that. The list a new
 profile's space is created with grants everyone access, as [shared profile
-space](../shared-profile-space.md#profile-space-identity) says, so anyone who
+space](../../history/specs/shared-profile-space.md#profile-space-identity) says, so anyone who
 shares a room can read it.

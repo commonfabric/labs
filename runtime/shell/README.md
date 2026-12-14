@@ -62,9 +62,9 @@ The shell currently supports these browser URL forms:
   [the private inbox](../../docs/features/private-inbox.md#joining-with-an-invitation-link-in-the-shell)
   says what joining does.
 
-[space-vocabulary]: ../../docs/specs/cell-reference-grammar.md#d8-the-space-segments-vocabulary
+[space-vocabulary]: ../../docs/history/specs/cell-reference-grammar.md#d8-the-space-segments-vocabulary
 
-[Common Fabric URLs](../../docs/specs/fabric-urls.md) and the
+[Common Fabric URLs](../../docs/history/specs/fabric-urls.md) and the
 [space name registry](../../docs/plans/space-name-registry.md) describe a
 possible future ASP, namespace, registered-name, DID, and displayed-URL
 contract. No deployment is planned. The forms above remain the authoritative

@@ -806,7 +806,7 @@ process:
   with it.
 - `currencyDelivery` — what passed between the currency indexes of the
   spaces the memory server holds
-  ([`serving-loop.md` §3b](../../specs/server-side-execution/serving-loop.md)),
+  ([`serving-loop.md` §3b](../../history/specs/server-side-execution/v2/serving-loop.md)),
   as `CurrencyDeliveryReport` in `runtime/memory/v2/server.ts` describes it.
   `triggers`, `pulls`, `advancesQueued` and `holds` accumulate since the
   server started: a trigger tells a space that a space it reads changed, a
@@ -824,7 +824,7 @@ process:
   pieces and documents on that circle from the stores.
 - `sessionReports` — the diagnostics clients reported about their own
   sessions over the memory protocol's `session.report`
-  ([`04-protocol.md` §4.14](../../specs/memory-v2/04-protocol.md)), best-effort
+  ([`04-protocol.md` §4.14](../../history/specs/memory-v2/04-protocol.md)), best-effort
   and only from clients whose server advertises `sessionReportV1`, kept by
   `SessionReportLog` in `runtime/memory/v2/session-reports.ts`. The one
   reporter is the scheduler's remote-echo breaker
@@ -845,7 +845,7 @@ process:
   `trippedMs` is a loop the breaker held; a clear by `convergence` after a
   renewal or two is a disagreement that settled.
 - `servingLoop` — the serving loop's counters
-  ([`serving-loop.md` §7](../../specs/server-side-execution/serving-loop.md)),
+  ([`serving-loop.md` §7](../../history/specs/server-side-execution/v2/serving-loop.md)),
   present only when this process serves. `settle.series` is a ready-made
   per-authored-input latency series: admission to watermark coverage, with the
   wave and cycle counts behind each entry. `actions.entries` lists up to 50

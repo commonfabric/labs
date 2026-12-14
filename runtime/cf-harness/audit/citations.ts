@@ -57,7 +57,7 @@ export interface SpecCitation {
 const CFC_SPEC = "docs/specs/agent-harness/02-cfc-integration.md";
 const RUNTIME_SPEC = "docs/specs/agent-harness/01-runtime-contract.md";
 const MATRIX_SPEC = "docs/specs/cfc-enforcement-matrix.md";
-const SQLITE_CFC_SPEC = "docs/specs/sqlite-builtin/06-cfc.md";
+const SQLITE_CFC_SPEC = "docs/history/specs/sqlite-builtin/06-cfc.md";
 
 /**
  * Every citation the checks draw on, keyed by the clause id where the clause

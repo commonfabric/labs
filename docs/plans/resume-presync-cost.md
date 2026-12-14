@@ -108,7 +108,7 @@ Exit: a number per stage that a pull request can quote.
       such a document rather than reading the space the snapshot is
       addressed in (`loadSchemaDocClosure`, `runtime/runner/src/traverse.ts`);
       a document the registry lacks is read from the space, as for a stored
-      document (`docs/specs/content-addressed-schemas.md`, "Space
+      document (`docs/history/specs/content-addressed-schemas.md`, "Space
       boundaries").
 - [x] Tests: the inline form is the same object on a second call for the
       same reference (`runtime/runner/test/link-utils.test.ts`); an
@@ -280,7 +280,7 @@ could deliver is missing.
       (`runtime/runner/test/resume-node-plan-presync.test.ts`).
 - [x] The server reports the links its walk follows out of the space in
       the frame that answers the watch (`crossings` on the session sync
-      payload, `docs/specs/memory-v2/04-protocol.md`, advertised as
+      payload, `docs/history/specs/memory-v2/04-protocol.md`, advertised as
       `syncCrossingsV1`), each as the target-rooted path and schema the
       read needed, the way the walk already shapes a same-space miss. The
       storage manager kicks a load for each from the target space and lists
@@ -324,7 +324,7 @@ Exit: a load's watch responses are read as they arrive.
 - [x] `docs/plans/presync-from-node-plans.md` describes the cross-space
       pass; it now
       says a round reads only the plans whose reads left a load pending.
-- [x] `docs/specs/memory-v2/04-protocol.md` says nothing about `data:`
+- [x] `docs/history/specs/memory-v2/04-protocol.md` says nothing about `data:`
       documents carrying schemas inline, and stays silent; the comment at
       `runtime/runner/src/link-utils.ts` that did is gone with stage 1.
 
@@ -432,7 +432,7 @@ where the pre-sync was no longer the whole cost.
       and computes its digest only when something reads it. A commit whose
       activity epoch stands where the preparation left it accepts the
       snapshot by identity; one whose epoch moved snapshots again, hashes
-      both and compares (`docs/specs/cfc-commit-preparation.md`, "The
+      both and compares (`docs/history/specs/cfc-commit-preparation.md`, "The
       prepared digest and the commit-time recheck"). The snapshot's records
       are frozen without entering the deep-frozen cache. On the thirty-row
       room's reload each of the 1,223 prepared commits had hashed a digest
@@ -483,7 +483,7 @@ where the pre-sync was no longer the whole cost.
 - [x] A link schema written into an ordinary document is stored as a
       reference when the reference is the shorter wire form; a trivial
       schema, one decomposition refuses, and a bare handle stamp stay
-      inline (`docs/specs/content-addressed-schemas.md`). A nested
+      inline (`docs/history/specs/content-addressed-schemas.md`). A nested
       instance's argument document had carried one inline closure per
       captured input, 27 KB of a 64 KB operation per message row in the
       first-run commit, which is now 40 KB.
@@ -590,7 +590,7 @@ The 3.2 MB watch frame is mostly two 5 KB selectors repeated 296 times. A
 selector table per frame — each distinct selector once, roots naming it by
 hash, as the frame log already records them — would cut the bytes out by an
 order of magnitude. It is a protocol change under
-`docs/specs/memory-v2/04-protocol.md` and a separate plan.
+`docs/history/specs/memory-v2/04-protocol.md` and a separate plan.
 
 The compiled program is 1.7 MB per cold worker and evaluates in 0.9 s, with
 no cache in the browser; shrinking the compiled output and caching compiled

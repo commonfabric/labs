@@ -250,7 +250,7 @@ Every handler in the table runs once per event, and keeps no memory of the
 events it has acted on: the runtime delivers one durable stream entry to its
 handler exactly once as a completed run, and a client's re-sent append is
 deduplicated at its event id
-([events](../server-side-execution/events.md), "One entry, one COMPLETED
+([events](../../history/specs/server-side-execution/v2/events.md), "One entry, one COMPLETED
 delivery" and §4). So two sends of the same text are two messages.
 
 An act on a message, and a reply, takes the message by its cell and reads it
@@ -376,11 +376,11 @@ what the document states is what the room allows.
 - **A private space, created from a pattern.** The manager's
   `FabriChatRoom.inSpace()` creates a space with a random DID whose genesis
   document names its creator an OWNER, plus the grants it names
-  ([random space identities](../random-space-identities.md)), reserves the
+  ([random space identities](../../history/specs/random-space-identities.md)), reserves the
   room as the space's root
   ([custom space roots](../../features/custom-space-roots.md)), and declares
   the space's kind ([space kinds](../../features/space-kinds.md)).
 - **Once-only delivery.** The room keeps no memory of the events it has acted
   on, so it relies on the runtime delivering each durable stream entry to its
   handler exactly once, and deduplicating a client's re-sent append at its
-  event id ([events](../server-side-execution/events.md), §4).
+  event id ([events](../../history/specs/server-side-execution/v2/events.md), §4).

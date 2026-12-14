@@ -790,7 +790,7 @@ A scope on its own is written `.@scope`, which is the reference grammar's
 own relative spelling rather than a navigation word of shuttle's: `.` is
 the context's own cell, and the head of a relative reference is where that
 reference takes a member or a qualifier
-([`cell-reference-grammar.md`](../../specs/cell-reference-grammar.md), D1) —
+([`cell-reference-grammar.md`](../../history/specs/cell-reference-grammar.md), D1) —
 `.#argument` the member, `.@user` the qualifier. The head is read before the
 path, so it governs the rest rather than standing as a segment. So `@`
 carries one meaning, a qualifier on the piece, and is an ordinary character
