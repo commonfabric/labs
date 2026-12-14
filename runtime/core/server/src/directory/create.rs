@@ -32,10 +32,13 @@ use std::time::SystemTime;
 
 const _: () = assert!(PROOF_BYTES == PRINCIPAL_SIGNATURE_LEN);
 
-/// Per-creator limits keyed by canonical principal DID. Absence denies creation.
+/// Per-creator limits keyed by canonical principal DID. A named limit takes precedence over the default.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreationPolicy {
+    #[serde(default)]
+    pub default: Option<usize>,
+    #[serde(default)]
     pub creators: BTreeMap<String, usize>,
     #[serde(default)]
     pub sender_role: bool,
@@ -946,7 +949,12 @@ impl Shared {
         if !matches!(slot.record, Registration::Unknown) {
             return slot.retry(id, digest);
         }
-        let Some(&limit) = self.policy.creators.get(&did(&actor.0)) else {
+        let Some(&limit) = self
+            .policy
+            .creators
+            .get(&did(&actor.0))
+            .or(self.policy.default.as_ref())
+        else {
             return Ok(Refused);
         };
         if layout::locate(&self.root.join("data"), id)?.try_exists()?

@@ -329,6 +329,38 @@ impl BrowserBindings {
     fn initialize(&mut self, store: &mut Store) -> HostResult<()> {
         self.identity = Some(store.space_identity()?);
         self.install_roots(store)?;
+        let mut labels = self.prepare_labels(store)?;
+        for (_, asset) in self.assets.installed_plans() {
+            let verified = asset.installed.verified();
+            let plan = verified.executable();
+            let state = &self.installations[&plan.header.lineage];
+            for &relation in plan.relations.keys() {
+                let k = key(plan, relation);
+                self.indexes.insert(k, store.indexes(k)?);
+            }
+            let mut seeds = self.initial_rows(plan, state, &labels)?;
+            store.record_installation(plan.header.lineage, &state.descriptor)?;
+            store.reader()?.read(|s| {
+                for &(relation, id) in &seeds.keys().copied().collect::<Vec<_>>() {
+                    if s.get(relation, &id)?.is_some() {
+                        seeds.remove(&(relation, id));
+                    }
+                }
+                Ok(())
+            })?;
+            if !seeds.is_empty() {
+                labels.write(store, |tx| {
+                    for ((relation, _), row) in seeds {
+                        tx.upsert_row(relation, &row)?;
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_labels(&mut self, store: &mut Store) -> HostResult<LabelStore> {
         let mut initial = Vec::new();
         for (_, asset) in self.assets.installed_plans() {
             for &principal in &self.principals {
@@ -366,49 +398,31 @@ impl BrowserBindings {
                 )?,
             );
         }
-        for (_, asset) in self.assets.installed_plans() {
-            let verified = asset.installed.verified();
-            let plan = verified.executable();
-            let state = &self.installations[&plan.header.lineage];
-            for &relation in plan.relations.keys() {
-                let k = key(plan, relation);
-                self.indexes.insert(k, store.indexes(k)?);
-            }
-            let identity = self.identity.as_ref().ok_or("Missing mint")?;
-            let state_id = |relation: RelationId, owner: Option<PrincipalId>| {
-                let mut site = plan.header.lineage.0;
-                site[..4].copy_from_slice(&relation.0.to_le_bytes());
-                let name = owner.map(|p| subject(p).encode_utf16().collect::<Vec<_>>());
-                *mint(
-                    identity,
-                    &Cause::State {
-                        owner: Id::from_bytes(state.owner),
-                        site: SiteId(site),
-                        partition: name.as_deref().map_or(Partition::Space, Partition::User),
-                    },
-                )
-                .as_bytes()
-            };
-            let mut seeds = self.seed_rows(plan, state, &labels, state_id)?;
-            store.record_installation(plan.header.lineage, &state.descriptor)?;
-            store.reader()?.read(|s| {
-                for &(relation, id) in &seeds.keys().copied().collect::<Vec<_>>() {
-                    if s.get(relation, &id)?.is_some() {
-                        seeds.remove(&(relation, id));
-                    }
-                }
-                Ok(())
-            })?;
-            if !seeds.is_empty() {
-                labels.write(store, |tx| {
-                    for ((relation, _), row) in seeds {
-                        tx.upsert_row(relation, &row)?;
-                    }
-                    Ok(())
-                })?;
-            }
-        }
-        Ok(())
+        Ok(labels)
+    }
+
+    fn initial_rows(
+        &self,
+        plan: &ExecutablePlan,
+        state: &install::State,
+        labels: &LabelStore,
+    ) -> HostResult<seed::Seeds> {
+        let identity = self.identity.as_ref().ok_or("Missing mint")?;
+        let state_id = |relation: RelationId, owner: Option<PrincipalId>| {
+            let mut site = plan.header.lineage.0;
+            site[..4].copy_from_slice(&relation.0.to_le_bytes());
+            let name = owner.map(|p| subject(p).encode_utf16().collect::<Vec<_>>());
+            *mint(
+                identity,
+                &Cause::State {
+                    owner: Id::from_bytes(state.owner),
+                    site: SiteId(site),
+                    partition: name.as_deref().map_or(Partition::Space, Partition::User),
+                },
+            )
+            .as_bytes()
+        };
+        self.seed_rows(plan, state, labels, state_id)
     }
 
     fn policy(

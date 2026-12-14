@@ -1352,3 +1352,39 @@ async fn wake_followers(State(state): State<Arc<HttpState>>, body: Bytes) -> Res
         Err(_) => StatusCode::FORBIDDEN.into_response(),
     }
 }
+
+/// Publishes immutable files first. The retention index belongs to the
+/// deployment, so a binary upgrade never replaces it with build-machine state.
+#[cfg(feature = "embed-assets")]
+pub(crate) fn publish_embedded(dir: &std::path::Path) -> HostResult<()> {
+    use std::io::Write;
+    let publish = |path: &std::path::Path, bytes: &[u8]| -> HostResult<()> {
+        let parent = path.parent().ok_or("Missing asset parent")?;
+        fs::create_dir_all(parent)?;
+        if parent.canonicalize()? != parent {
+            return Err("Invalid asset directory".into());
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        temp.write_all(bytes)?;
+        temp.as_file().sync_all()?;
+        temp.persist(path)?;
+        Ok(())
+    };
+    macro_rules! embed {
+        ($($name:literal),+) => {
+            $(
+                let bytes = include_bytes!(concat!("../../target/row-assets/", $name));
+                publish(&dir.join("assets").join(digest(bytes)).join($name), bytes)?;
+                publish(&dir.join($name), bytes)?;
+            )+
+        }
+    }
+    embed!(
+        "commonfabric_core_wasm.wasm",
+        "index.html",
+        "main.js",
+        "worker.js",
+        "build-manifest.json"
+    );
+    Ok(())
+}

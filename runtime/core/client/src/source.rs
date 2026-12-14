@@ -25,6 +25,33 @@ pub struct Save {
 }
 
 impl Client {
+    /// The authenticated principal's home at the connected deployment.
+    pub fn home_address(&self) -> Result<Address> {
+        Ok(Address::new(
+            self.authority.clone(),
+            Some(self.principal().to_string()),
+            None,
+            vec![],
+        )?)
+    }
+
+    /// Returns the installed hash and conditional save revision, if present.
+    pub async fn installed_lineage(
+        &mut self,
+        base: &Address,
+        lineage: Id,
+    ) -> Result<Option<(Id, u64)>> {
+        self.catalog_row(base, "lineages", lineage)
+            .await?
+            .map(|row| {
+                Ok((
+                    crate::fixed(row["2"].as_str().ok_or("Missing plan hash")?)?,
+                    row["3"].as_u64().ok_or("Missing revision")?,
+                ))
+            })
+            .transpose()
+    }
+
     /// Supplies the principal only for the authenticated home root.
     pub async fn root_bindings(
         &mut self,

@@ -27,7 +27,7 @@ struct Server {
     _process: Process,
     dir: TempDir,
     origin: String,
-    deployment: u8,
+    deployment: String,
 }
 
 fn did(n: u8) -> String {
@@ -91,7 +91,7 @@ impl Server {
 
     fn launch_mode(dir: TempDir, deployment: u8, mode: &str) -> Self {
         let root = dir.path();
-        let mut process = Process(
+        let process = Process(
             Command::new(binary())
                 .args(["--compile-mode", mode])
                 .arg(root.join("config.json"))
@@ -102,6 +102,10 @@ impl Server {
                 .spawn()
                 .unwrap(),
         );
+        Self::listening(process, dir, did(deployment))
+    }
+
+    fn listening(mut process: Process, dir: TempDir, deployment: String) -> Self {
         let mut stderr = BufReader::new(process.0.stderr.take().unwrap());
         let mut line = String::new();
         stderr.read_line(&mut line).unwrap();
@@ -143,7 +147,7 @@ impl Server {
             .env_remove("CF_ROW_KEY_FILE")
             .env("CF_ROW_SEED", hex::encode([n; 32]))
             .env("CF_ROW_SERVER", &self.origin)
-            .env("CF_ROW_DEPLOYMENT", did(self.deployment))
+            .env("CF_ROW_DEPLOYMENT", &self.deployment)
             .env("CF_ROW_JOURNAL", self.dir.path().join("journal"))
             .args(args);
         cmd
@@ -1746,4 +1750,142 @@ fn t_follow_4_scoped_standing_follow_backfills_registered_reference_only() {
         0
     );
     s.ok(&["unfollow", &local(space), "--standing"]);
+}
+
+#[test]
+fn unified_server_installs_a_live_root_and_bounds_each_creator() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = env!("CARGO_BIN_EXE_cf-row");
+    let root = dir.path();
+    let init = || {
+        let output = Command::new(binary)
+            .arg("init")
+            .arg(root)
+            .args([
+                "--creator-key",
+                &did(1),
+                "--creator-limit",
+                "2",
+                "--any-creator-limit",
+                "1",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let deployment = init()["deployment"].as_str().unwrap().to_owned();
+    let seed = root.join("deployment.seed");
+    let saved = fs::read(&seed).unwrap();
+    assert_eq!(saved.len(), 32);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(seed.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(init()["status"], "found");
+    assert_eq!(fs::read(seed).unwrap(), saved);
+    let process = Process(
+        Command::new(binary)
+            .arg("serve")
+            .arg(root)
+            .env("CF_ROW_LISTEN", "127.0.0.1:0")
+            .env("CF_ROW_COMPILE_MODE", "isolated")
+            .env_remove("CF_ROW_AUTHORITY")
+            .env_remove("CF_ROW_SIGNING_SEED_FILE")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let s = Server::listening(process, dir, deployment);
+    let entry = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../patterns-row/system/home/main.tsx"
+    );
+    let setup = ["home", "setup", entry, "--lock", "root.lock"];
+    let first = s.ok(&setup);
+    assert_eq!(first["status"], "committed");
+    let again = s.ok(&setup);
+    assert_eq!(again["status"], "found");
+    assert_eq!(first["instance"], again["instance"]);
+    let base = first["address"].as_str().unwrap();
+    let root = format!("{base}/~root");
+    assert_eq!(s.ok(&["resolve", &root])["address"], first["instance"]);
+    for view in ["pendingRuns", "spaces", "activeOffers"] {
+        assert_eq!(
+            s.ok(&["read", &format!("{root}/{view}")])["status"],
+            "first"
+        );
+    }
+    let lock = fs::read_to_string(s.dir.path().join("root.lock")).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&lock).unwrap()["lineage"],
+        first["lineage"]
+    );
+    s.ok(&["create"]);
+    s.run(1, &["create"], 3);
+    for creator in [2, 3] {
+        s.run(creator, &["create"], 0);
+        s.run(creator, &["create"], 3);
+    }
+}
+
+#[test]
+fn watched_imports_advance_the_revision_and_preserve_the_last_committed_lock() {
+    let s = Server::start();
+    let dir = s.dir.path();
+    let space = s.ok(&["create"]);
+    let entry = dir.join("main.tsx");
+    let api = dir.join("api.ts");
+    let language = "export * from '@commonfabric/pattern-language';";
+    fs::write(&entry, MAIN).unwrap();
+    fs::write(&api, language).unwrap();
+    let mut process = Process(
+        s.command(
+            1,
+            &[
+                "save",
+                space["address"].as_str().unwrap(),
+                "main.tsx",
+                "--lock",
+                "pattern.lock",
+                "--watch",
+            ],
+        )
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap(),
+    );
+    let stdout = process.0.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let next = || {
+        let line = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let lock = || fs::read_to_string(dir.join("pattern.lock")).unwrap();
+    let first = next();
+    assert_eq!(first["revision"], 1);
+    assert_eq!(first["lock"], lock());
+    fs::write(api, format!("{language}\n// edited import\n")).unwrap();
+    let second = next();
+    assert_eq!(second["revision"], 2);
+    fs::write(&entry, MAIN.replace("count:s.", "size:s.")).unwrap();
+    assert_eq!(next()["status"], "rejected");
+    assert_eq!(second["lock"], lock());
+    fs::write(
+        entry,
+        MAIN.replace("count:s.", "extra:s.items.length,count:s."),
+    )
+    .unwrap();
+    let third = next();
+    assert_eq!(third["revision"], 3);
+    assert_ne!(second["lock"], lock());
+    assert_eq!(third["lock"], lock());
 }

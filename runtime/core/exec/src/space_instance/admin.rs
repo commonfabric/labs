@@ -1115,6 +1115,22 @@ fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Binding) -> bool
     }
 }
 
+/// Initial browser state checked against the installed plan by the host.
+pub struct InitialState {
+    pub descriptor: Vec<u8>,
+    pub rows: Vec<(RelationKey, Row)>,
+}
+
+/// A single instance request at the directory's current writer position.
+pub struct Creation<'a> {
+    pub session: Session,
+    pub lineage: LineageId,
+    pub bindings: &'a BTreeMap<InputId, Binding>,
+    pub is_root: bool,
+    pub now_ms: i64,
+    pub operation: Option<(&'a [u8], u64)>,
+}
+
 impl SpaceInstance {
     /// Creates a top-level instance with the caller as its recorded creator.
     pub fn instantiate(
@@ -1150,6 +1166,34 @@ impl SpaceInstance {
         now_ms: i64,
         operation: Option<(&[u8], u64)>,
     ) -> Result<InstanceView> {
+        self.instantiate_with(
+            Creation {
+                session,
+                lineage,
+                bindings,
+                is_root,
+                now_ms,
+                operation,
+            },
+            |_, _| Ok(None),
+        )
+    }
+
+    /// Validates authority and inputs before preparing state for the minted ID.
+    /// Rows and their descriptor commit with the root and its receipt.
+    pub fn instantiate_with(
+        &mut self,
+        creation: Creation<'_>,
+        prepare: impl FnOnce(&mut Store, Instance) -> Result<Option<InitialState>>,
+    ) -> Result<InstanceView> {
+        let Creation {
+            session,
+            lineage,
+            bindings,
+            is_root,
+            now_ms,
+            operation,
+        } = creation;
         let actor = session.principal;
         let role = self.require_role(actor)?;
         if !role.can_write() || is_root && !role.is_owner() {
@@ -1200,6 +1244,7 @@ impl SpaceInstance {
             lineage,
             plan: saved.plan_hash,
         };
+        let initial = prepare(&mut self.store, instance)?;
         let founder = self.founder;
         self.write_admin(
             call,
@@ -1211,6 +1256,15 @@ impl SpaceInstance {
             ),
             |writer| {
                 writer.create_instance(instance, bindings)?;
+                if let Some(state) = initial {
+                    writer.insert_installation(lineage, &state.descriptor)?;
+                    for (key, row) in state.rows {
+                        if key.lineage != lineage || writer.get(key, &row.id)?.is_some() {
+                            return Err(INVALID);
+                        }
+                        writer.upsert(key, &row)?;
+                    }
+                }
                 if is_root {
                     writer.initialize_root(Some(founder))?;
                     writer.set_root(Some(id))?;

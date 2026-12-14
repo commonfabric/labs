@@ -1,0 +1,265 @@
+//! Conditional saves and first-run installation over the signed client session.
+
+use std::{fs, io::Write, path::Path};
+
+use commonfabric_core_client::{
+    Address, Client, Condition, Entity, Failure, Result, Save, at, bundle, fixed, random, usage,
+};
+use commonfabric_core_compiler::{
+    CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process,
+};
+use notify::{RecursiveMode, Watcher};
+use serde_json::{Value, json};
+
+use crate::{
+    address,
+    args::{Cli, Command, Install},
+    event_id,
+};
+
+fn read_lock(path: Option<&Path>) -> Result<Option<Vec<u8>>> {
+    match path.map(fs::read).transpose() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        result => Ok(result?),
+    }
+}
+
+fn parse_lock(bytes: &[u8]) -> Result<PlanLock> {
+    Ok(PlanLock::parse(std::str::from_utf8(bytes)?).map_err(|_| usage("Invalid pattern lock"))?)
+}
+
+/// Leaves the prior lock intact on rejection or a partial local write.
+fn write_lock(path: &Path, text: &str) -> Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    temp.write_all(text.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+pub async fn save(client: &mut Client, cli: &Cli, args: &Install) -> Result<Value> {
+    let check = matches!(cli.command, Command::Check(_));
+    if check && args.watch {
+        return Err(usage("Only save accepts --watch").into());
+    }
+    let space = address(&args.space)?;
+    let path = args.lock.as_deref();
+    let mut lock = read_lock(path)?;
+    if (check || args.revision.is_some()) && path.is_some() && lock.is_none() {
+        return Err(usage("Missing input lock").into());
+    }
+    let mut revision = args.revision;
+    if !args.first
+        && revision.is_none()
+        && let Some(bytes) = &lock
+    {
+        let lineage = fixed(&parse_lock(bytes)?.lineage)?;
+        revision = client
+            .installed_lineage(&space, lineage)
+            .await?
+            .map(|(_, n)| n);
+    }
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let _watcher = if args.watch {
+        let entry = args.entry.canonicalize()?;
+        let root = args
+            .root
+            .as_deref()
+            .unwrap_or(entry.parent().ok_or("Missing entry parent")?);
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                if event.as_ref().map_or(true, |e| {
+                    !e.kind.is_access()
+                        && (e.need_rescan()
+                            || e.paths
+                                .iter()
+                                .any(|p| p.extension().is_some_and(|s| s == "ts" || s == "tsx")))
+                }) {
+                    let _ = tx.send(event);
+                }
+            })?;
+        watcher.watch(&root.canonicalize()?, RecursiveMode::Recursive)?;
+        Some(watcher)
+    } else {
+        None
+    };
+    let mut previous = None;
+    loop {
+        let source = match bundle(&args.entry, args.root.as_deref(), lock.clone()) {
+            Ok(source) => Some(source),
+            Err(e) if args.watch => {
+                eprintln!("{e}");
+                None
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(bundle) = source
+            && previous.as_ref() != Some(&bundle.modules)
+        {
+            if args.watch {
+                previous = Some(bundle.modules.clone());
+            }
+            let result = client
+                .save(
+                    &space,
+                    Save {
+                        condition: revision.map_or(Condition::First, Condition::Revision),
+                        update_lock: lock.is_some() && (args.update_lock || args.watch),
+                        bundle,
+                        check,
+                        event_id: event_id(cli)?,
+                    },
+                )
+                .await?;
+            if result["status"] == "committed" && !check && (path.is_some() || args.watch) {
+                let text = result["lock"].as_str().ok_or("Missing committed lock")?;
+                if let Some(path) = path {
+                    write_lock(path, text)?;
+                }
+                lock = Some(text.as_bytes().to_vec());
+                revision = Some(
+                    result["revision"]
+                        .as_u64()
+                        .ok_or("Missing committed revision")?,
+                );
+            }
+            if !args.watch || !matches!(result["status"].as_str(), Some("committed" | "rejected")) {
+                return Ok(result);
+            }
+            println!("{result}");
+            std::io::stdout().flush()?;
+        }
+        events.recv().await.ok_or("File watcher stopped")??;
+    }
+}
+
+async fn resolve(client: &mut Client, target: &Address) -> Result<Option<Value>> {
+    match client.resolve(target).await {
+        Ok(v) => Ok(Some(v)),
+        Err(e)
+            if e.downcast_ref::<Failure>()
+                .is_some_and(|f| f.0["status"] == "not-found") =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn committed(reply: Value) -> Result<Value> {
+    if reply["status"] != "committed" {
+        return Err(Failure(reply).into());
+    }
+    Ok(reply)
+}
+
+/// Returns the same instance on a repeat and resumes after a committed
+/// genesis or save. An existing root is never replaced by setup.
+pub async fn home(client: &mut Client, entry: &Path, path: Option<&Path>) -> Result<Value> {
+    let base = client.home_address()?;
+    let root = at(&base, Entity::Root, vec![])?;
+    let exists = resolve(client, &base).await?.is_some();
+    if exists && let Some(found) = resolve(client, &root).await? {
+        if let Some(path) = path
+            && !path.try_exists()?
+        {
+            let source = client
+                .source(
+                    &base,
+                    fixed(
+                        found["target"]["plan_hash"]
+                            .as_str()
+                            .ok_or("Missing root hash")?,
+                    )?,
+                )
+                .await?;
+            write_lock(
+                path,
+                source["lock"].as_str().ok_or("Missing installed lock")?,
+            )?;
+        }
+        return Ok(
+            json!({"status":"found","address":base.to_string(),"instance":found["address"],"lineage":found["target"]["lineage"]}),
+        );
+    }
+    let mut source = bundle(entry, None, read_lock(path)?)?;
+    let lock = source.lock.as_deref().map(parse_lock).transpose()?;
+    let request = CompileRequest {
+        entry: source.entry.clone(),
+        modules: source.modules.clone(),
+        lock_mode: if lock.is_some() {
+            LockMode::Check
+        } else {
+            LockMode::Init
+        },
+        lock,
+        limits: Default::default(),
+    };
+    let plan = match compile_in_process(&request) {
+        CompileResponse::Analyzed {
+            executable: Some(plan),
+            ..
+        } => plan,
+        CompileResponse::Rejected(errors) => {
+            return Err(Failure(json!({"status":"rejected","diagnostics":errors})).into());
+        }
+        _ => return Err(usage("Expected a root pattern").into()),
+    };
+    let lock = &plan.updated_lock;
+    let lineage = fixed(&lock.lineage)?;
+    let text = lock.to_json().map_err(|_| "Invalid compiler lock")?;
+    if !exists {
+        committed(client.create(true, Some(lineage), random()?).await?)?;
+    }
+    if let Some((hash, _)) = client.installed_lineage(&base, lineage).await? {
+        if hash != plan.plan_hash {
+            return Err("Installed root differs from the local plan".into());
+        }
+    } else {
+        source.lock = Some(text.as_bytes().to_vec());
+        let saved = committed(
+            client
+                .save(
+                    &base,
+                    Save {
+                        bundle: source,
+                        condition: Condition::First,
+                        check: false,
+                        update_lock: false,
+                        event_id: random()?,
+                    },
+                )
+                .await?,
+        )?;
+        if saved["plan_hash"] != hex::encode(plan.plan_hash) || saved["lock"] != text {
+            return Err("Server and local compiles disagree".into());
+        }
+    }
+    if let Some(path) = path {
+        write_lock(path, &text)?;
+    }
+    let bindings = client.root_bindings(&base, lineage, json!({})).await?;
+    let mut args = json!({"lineage":lock.lineage,"bindings":bindings,"root":true});
+    if let Some(&relation) = lock
+        .relations
+        .active
+        .get(&format!("{}.directory", plan.root))
+        && let Some(&field) = lock
+            .fields
+            .get(&relation)
+            .and_then(|f| f.active.get("label"))
+    {
+        args["initial"] = json!(hex::encode(serde_json::to_vec(&json!([[
+            relation, field, "My home"
+        ]]))?));
+    }
+    let verb = at(&base, Entity::SpaceInstance, vec!["instantiate".into()])?;
+    let result = committed(
+        client
+            .call(&verb, args, random()?, &mut |_| Ok(false))
+            .await?,
+    )?;
+    Ok(
+        json!({"status":"committed","address":base.to_string(),"instance":result["instance"],"lineage":lock.lineage}),
+    )
+}

@@ -141,13 +141,35 @@ impl Read {
         if self.delivery.is_none() {
             self.sponsor(live, &installed, crate::lifecycle::now() as i64)?;
         }
-        let verified = commonfabric_core_verify::verify_plan(&installed.plan).ok()?;
+        // A linked view needs the verified imports of this exact installation.
+        let assets;
+        let verified = if installed.branch.is_none() && !installed.plan.sub_plans.is_empty() {
+            assets = crate::http::PlanAssets::from_store(live.core.store(), installed.hash).ok()?;
+            assets.root(installed.hash)?.installed.verified()
+        } else {
+            commonfabric_core_verify::verify_plan(&installed.plan).ok()?
+        };
+        if installed.branch.is_none()
+            && live
+                .core
+                .store()
+                .installation(installed.plan.header.lineage)
+                .ok()?
+                .is_some()
+        {
+            installed.ui = Some(super::Ui::load(
+                live.core.store(),
+                &installed.plan,
+                self.instance,
+            )?);
+        }
         let Projection {
             mut policy,
             session,
             world,
             mut labels,
             mut positions,
+            classes,
             ..
         } = live.projection(
             peer,
@@ -214,6 +236,15 @@ impl Read {
         // This interface releases only the checked view. Its recipient has
         // no local state rows with which to resolve private singleton slots.
         policy.inputs.clear();
+        let classes = policy
+            .bindings
+            .values()
+            .copied()
+            .filter(|id| *id != 0)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|id| Some((id, super::ui::portable(classes.class_shape(id)?)?)))
+            .collect::<Option<Vec<_>>>()?;
         let release = Release {
             plan: &verified,
             session: &session,
@@ -237,7 +268,7 @@ impl Read {
             };
             let checked = CheckedFrame::check_views(
                 &frame,
-                &[],
+                &classes,
                 &self.recipient,
                 &[(sub, release)].into(),
                 [(sub, edits)].into(),
@@ -269,7 +300,9 @@ impl Read {
                 rows: vec![],
                 plans: vec![],
             };
-            let checked = release.first_views(&first, &[], &[], false, image).ok()?;
+            let checked = release
+                .first_views(&first, &[], &classes, false, image)
+                .ok()?;
             let ServerMessage::First(f) =
                 ServerMessage::decode(&commonfabric_core_abi::encode_first(&checked)?).ok()?
             else {

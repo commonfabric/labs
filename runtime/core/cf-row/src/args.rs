@@ -8,7 +8,7 @@ use serde_json::Value;
 #[derive(Parser)]
 #[command(
     name = "cf-row",
-    about = "Authenticated row client and local pattern tests."
+    about = "Run a row server, manage spaces and test patterns."
 )]
 pub struct Cli {
     /// Deployment WebSocket origin
@@ -51,7 +51,7 @@ pub struct Install {
     #[arg(
         long,
         conflicts_with = "revision",
-        required_unless_present = "revision"
+        required_unless_present_any = ["revision", "lock", "watch"]
     )]
     pub first: bool,
     /// Require this lineage revision and the corresponding lock
@@ -60,12 +60,15 @@ pub struct Install {
     /// Bundle root, defaulting to the entry directory
     #[arg(long)]
     pub root: Option<PathBuf>,
-    /// Read the compiler lock from this path
+    /// Read the compiler lock and write it after a committed save
     #[arg(long)]
     pub lock: Option<PathBuf>,
     /// Allow the compiler to update the supplied lock
     #[arg(long, requires = "lock")]
     pub update_lock: bool,
+    /// Save again when a source module changes
+    #[arg(long, conflicts_with = "event_id")]
+    pub watch: bool,
 }
 
 #[derive(Args)]
@@ -156,7 +159,78 @@ pub struct Follow {
 }
 
 #[derive(Subcommand)]
+pub enum Home {
+    /// Create the authenticated principal's home and install its root
+    Setup {
+        entry: PathBuf,
+        #[arg(long)]
+        lock: Option<PathBuf>,
+    },
+}
+
+#[derive(Args)]
+pub struct Init {
+    pub dir: PathBuf,
+    /// A key file or creator DID. Repeat for multiple creators
+    #[arg(long)]
+    pub creator_key: Vec<String>,
+    #[arg(long, default_value_t = 8)]
+    pub creator_limit: usize,
+    #[arg(long)]
+    pub any_creator_limit: Option<usize>,
+    #[arg(long, default_value = "127.0.0.1:8090")]
+    pub listen: std::net::SocketAddr,
+}
+
+#[derive(Args)]
+pub struct Serve {
+    #[arg(default_value = ".")]
+    pub dir: PathBuf,
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    #[arg(long)]
+    pub assets: Option<PathBuf>,
+    #[arg(long)]
+    pub listen: Option<std::net::SocketAddr>,
+    #[arg(long)]
+    pub dev_reload: bool,
+    #[arg(long, value_parser = ["isolated", "in-process"])]
+    pub compile_mode: Option<String>,
+    #[arg(long)]
+    pub dev_origin: Vec<String>,
+}
+
+#[derive(Args)]
+pub struct Dev {
+    /// Issue a one-day delegation to a local agent
+    #[arg(long)]
+    pub agent: bool,
+    #[arg(long, default_value_t = 8090)]
+    pub port: u16,
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+    #[arg(long)]
+    pub home_entry: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
 pub enum Command {
+    /// Start a loopback server and set up the developer's home
+    Dev(Dev),
+    /// Write a private deployment seed, configuration and creation policy
+    Init(Init),
+    /// Run a deployment from its directory or configuration file
+    Serve(Serve),
+    #[command(hide = true)]
+    CompileWorker {
+        #[arg(default_value_t = 256 << 20)]
+        memory_bytes: usize,
+        #[arg(long)]
+        check_types: bool,
+    },
+    /// Manage the signed-in person's home
+    #[command(subcommand)]
+    Home(Home),
     /// Compile and run local pattern tests in isolated spaces
     Test {
         /// One or more .test.ts or .test.tsx modules

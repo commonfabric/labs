@@ -721,13 +721,7 @@ impl Store {
             }
             return Ok(());
         }
-        self.transact(|db, _| {
-            db.execute(
-                "INSERT INTO meta VALUES (?, ?)",
-                params![installation_key(lineage), descriptor],
-            )?;
-            Ok(())
-        })
+        self.write(|writer| writer.insert_installation(lineage, descriptor))
     }
 
     /// Installs a plan. Existing keys retain their visibility classes.
@@ -1066,6 +1060,17 @@ pub struct Writer<'a> {
 }
 
 impl Writer<'_> {
+    /// Couples a fresh installation descriptor to the creating transaction.
+    pub fn insert_installation(&self, lineage: LineageId, descriptor: &[u8]) -> Result<()> {
+        self.write_op(|db| {
+            db.execute(
+                "INSERT INTO meta VALUES (?, ?)",
+                params![installation_key(lineage), descriptor],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Only a signed upgrade in the space transaction can install under a follow.
     pub(crate) fn install_release_schema(
         &self,

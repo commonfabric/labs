@@ -251,6 +251,7 @@ pub(super) fn describe(
                 ("lineage", "bytes"),
                 ("bindings", "record"),
                 ("root", "bool"),
+                ("initial?", "bytes"),
             ],
             Bind => &[
                 ("instance", "bytes"),

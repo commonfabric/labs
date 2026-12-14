@@ -48,7 +48,7 @@ pub struct CompileConfig {
     pub timeout_ms: u64,
     pub cpu_seconds: u32,
     pub memory_bytes: usize,
-    /// Defaults to the compiler shipped alongside the server executable.
+    /// An explicit executable takes the standalone framed compiler arguments.
     pub executable: Option<PathBuf>,
 }
 
@@ -185,9 +185,19 @@ impl ChildCompiler {
             os::unix::fs::{PermissionsExt, symlink},
         };
 
-        let binary = match &config.executable {
-            Some(path) => std::path::absolute(path)?,
-            None => std::env::current_exe()?.with_file_name("commonfabric-compiler"),
+        let (binary, command) = match &config.executable {
+            Some(path) => (std::path::absolute(path)?, ""),
+            None => {
+                let exe = std::env::current_exe()?;
+                if exe
+                    .file_name()
+                    .is_some_and(|s| s == "commonfabric-row-server")
+                {
+                    (exe.with_file_name("commonfabric-compiler"), "")
+                } else {
+                    (exe, "compile-worker ")
+                }
+            }
         };
         let dir = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
@@ -197,7 +207,7 @@ impl ChildCompiler {
         fs::write(
             &launcher,
             format!(
-                "#!/bin/sh\nulimit -t {} || exit 74\nexec /usr/bin/env -i \"${{0%/*}}/compiler\" \"$@\"\n",
+                "#!/bin/sh\nulimit -t {} || exit 74\nexec /usr/bin/env -i \"${{0%/*}}/compiler\" {command}\"$@\"\n",
                 config.cpu_seconds,
             ),
         )?;

@@ -1,0 +1,59 @@
+#!/bin/sh
+# Run the row binary from the nearest checkout, even through a symlink on PATH.
+set -eu
+
+row_checkout() {
+  [ -f "$1/runtime/core/cf-row/Cargo.toml" ]
+}
+
+row_root() {
+  dir=$PWD
+  while [ "$dir" != / ]; do
+    if row_checkout "$dir"; then printf '%s\n' "$dir"; return; fi
+    if row_checkout "$dir/vendor/labs"; then printf '%s\n' "$dir/vendor/labs"; return; fi
+    dir=${dir%/*}
+    dir=${dir:-/}
+  done
+  target=$0
+  while [ -L "$target" ]; do
+    link=$(readlink "$target")
+    case $link in
+      /*) target=$link ;;
+      *) target=$(dirname "$target")/$link ;;
+    esac
+  done
+  CDPATH= cd -- "$(dirname "$target")/.." && pwd -P
+}
+
+root=${CF_ROW_LABS_ROOT:-${CF_LABS_ROOT:-$(row_root)}}
+if ! row_checkout "$root"; then
+  echo "cf-row: no checkout found. Set CF_ROW_LABS_ROOT." >&2
+  exit 2
+fi
+root=$(CDPATH= cd -- "$root" && pwd -P)
+if [ "${1:-}" = which ]; then
+  printf '%s\n' "$root"
+  exit 0
+fi
+core=$root/runtime/core
+binary=$core/target/debug/cf-row
+# Include build scripts and modules outside src. Cargo can decide that a
+# changed file is unrelated, so remember the start of a successful check.
+stamp=$binary.checked
+since=$binary
+if [ "$stamp" -nt "$binary" ]; then since=$stamp; fi
+if [ ! -x "$binary" ] || [ -n "$(find "$core" \
+    \( -name target -o -name tests -o -name examples \) -prune -o \
+    \( -name '*.rs' -o -name Cargo.toml -o -name Cargo.lock -o -name rust-toolchain.toml -o -name browser-support.json \) \
+    -newer "$since" -print -quit)" ]; then
+  (
+    cd "$core"
+    mkdir -p target/debug
+    start=$(mktemp "$stamp.XXXXXXXX")
+    trap 'rm -f "$start"' EXIT
+    cargo build --locked --target-dir target -p commonfabric-core-cf-row
+    mv "$start" "$stamp"
+  )
+fi
+export CF_ROW_LABS_ROOT="$root"
+exec "$binary" "$@"
