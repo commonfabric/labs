@@ -1,9 +1,48 @@
 # Using cf-row
 
-`cf-row` is a Rust command-line client for a signed row server. It uses
-[the row client library](../../runtime/core/client/) and the server's public
-protocol. Run `cargo build --locked --bin cf-row` in `runtime/core` and put
-`target/debug` on `PATH`. Use `cf-row --help` or `cf-row COMMAND --help`
+The Rust binary `cf-row` runs the server, its isolated compiler worker and
+[the signed client](../../runtime/core/client/). Use `bin/cf-row` from a
+checkout. It finds the nearest checkout and builds a missing or stale binary
+with Cargo. Put `bin` on `PATH` for the examples below. Run `cf-row which`
+through the wrapper to see the checkout.
+
+## Start a local deployment
+
+Run `bin/cf-row dev` from the repository root. Open
+<http://127.0.0.1:8090/> and choose `~/.cf-row/dev.key` to sign in. The shell
+has no built-in signer. The command builds missing or stale browser assets
+with `deno task row-assets`. The running server, client and browser need no
+Deno process. Press Ctrl-C to shut down.
+
+Use `--port PORT`, `--dir DIR`, `--key FILE` or `--home-entry PATH` to change
+the defaults. The first run initializes `.cf-row/dev`, authorizes the selected
+key and installs `patterns-row/system/home/main.tsx` over a signed session.
+Restarts reuse the deployment and the installed root. Keep the deployment
+seed and the personal key private.
+
+With `--agent`, the command also creates or reuses `~/.cf-row/agent.key`
+and issues a 24-hour acts-for delegation in `~/.cf-row/agent.link`, scoped to
+the home space with further delegation disabled. Copy the four printed
+`CF_HARNESS_FABRIC_*` exports into the agent's environment. Keep the personal
+key out of that environment.
+
+For a standalone deployment, see [the server guide](../../runtime/core/server/README.md).
+Run `cf-row init DIR --creator-key FILE` once and `cf-row serve DIR` with a
+release containing embedded assets, or pass `--assets runtime/core/target/row-assets`
+to serve a local build. In another terminal, select the authorized key and run
+
+```sh
+export CF_ROW_SERVER=ws://127.0.0.1:8090
+export CF_ROW_KEY_FILE="$HOME/.cf-row/dev.key"
+cf-row home setup patterns-row/system/home/main.tsx --lock home.lock
+```
+
+`home setup ENTRY [--lock FILE]` compiles locally to identify the root,
+creates the personal space, saves the source and installs the root with its
+owner binding and initial state. Repeating setup returns the existing root.
+Use `save` to update the source.
+
+Use `cf-row --help` or `cf-row COMMAND --help`
 for syntax. Most commands write one JSON result to stdout. `follow VIEW` writes one
 JSON object per line. Prompts, pending event notices and argument errors go
 to stderr.
@@ -32,13 +71,12 @@ an `add` verb. Run it from the directory containing the entry module.
 
 ```sh
 set -e
-export CF_ROW_SERVER=ws://127.0.0.1:8080
+export CF_ROW_SERVER=ws://127.0.0.1:8090
 export CF_ROW_KEY_FILE="$HOME/.cf-row/owner.key"
 cf-row identity
 space=$(cf-row create | jq -er .address)
 cf-row check "$space" main.tsx --first
-cf-row save "$space" main.tsx --first > saved.json
-jq -j .lock saved.json > pattern.lock
+cf-row save "$space" main.tsx --lock pattern.lock > saved.json
 lineage=$(jq -r .lineage saved.json)
 cf-row source "$space" "$(jq -r .plan_hash saved.json)"
 app=$(cf-row instantiate "$space" "$lineage" | jq -er .instance)
@@ -72,16 +110,19 @@ cf-row read "$app/count"
 - `create [--home] [--root LINEAGE]` signs a genesis naming the current
   principal as first owner. The reply includes `address` and `space_instance`.
   A regular space gets a fresh key. `--home` uses the principal's own key.
-- `save SPACE ENTRY (--first | --revision N) [--root DIR] [--lock FILE]
-  [--update-lock]` walks local TypeScript and TSX imports under the entry
-  directory or the specified root. `--first` requires a new lineage. Keep
-  the returned lock, including its exact line endings. `--revision N`
-  requires that lock and guards the current lineage revision. A source edit
-  can advance the revision even when the plan hash stays the same.
-  `--update-lock` allows the compiler to update the supplied lock. Save the
-  returned lock yourself.
-- `check` takes the same arguments as `save` and requests a compile without
-  installation. Inspect `diagnostics` for each compile error and `changes`
+- `save SPACE ENTRY [--first | --revision N] [--root DIR] [--lock FILE]
+  [--update-lock] [--watch]` walks local TypeScript and TSX imports under
+  the entry directory or the specified root. With `--lock FILE` it reads an
+  existing lock, selects the installed revision or a first save and atomically
+  writes the returned lock on commit. A rejected edit leaves the file intact.
+  Use `--first` to require a new lineage or `--revision N` with a lock to
+  require a particular revision. A source edit can advance the revision even
+  when the plan hash stays the same. `--update-lock` permits compiler changes
+  to the lock. `--watch` permits those changes and saves again when any
+  bundled module changes. For example, run
+  `cf-row save "$space" main.tsx --lock pattern.lock --watch`.
+- `check` compiles once without installing or writing the lock. Omit
+  `--watch`. Inspect `diagnostics` for each compile error and `changes`
   for the proposed changes. For example,
   `cf-row check "$space" main.tsx --revision 1 --lock pattern.lock`.
 - `source SPACE PLAN_HASH` fetches an owner's saved entry, module texts,
@@ -99,8 +140,7 @@ cf-row read "$app/count"
 
 These commands require a deployment that exposes the
 [release and follow interface](../specs/compiled-row-runtime/25-releases-and-following.md).
-The directory server in this checkout does not yet route these exports or
-the operator wake request. A missing export returns `not-found`.
+A missing export returns `not-found`.
 
 ### Publish from the source space
 
@@ -254,9 +294,7 @@ scope permits all. `--grant-scope` uses the same syntax as `--scope`.
 `delegation list HOME` reads recorded links. `delegation revoke HOME ID_OR_DID`
 signs a revocation for a link or delegate.
 
-The signed directory server does not expose `name`, `unname`, `names`,
-`record-delegation`, `delegations` or `revoke-delegation`. Commands that
-request these exports report `not-found`. An issued file can still authorize
+An issued file can still authorize
 a session even if recording failed. Treat it as an active delegation.
 
 ## Exit status

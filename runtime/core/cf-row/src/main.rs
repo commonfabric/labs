@@ -1,6 +1,19 @@
 //! Prints JSON replies and translates protocol outcomes into process statuses.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+// Only the child sandbox implements the allocator and platform system calls.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(unsafe_code)]
+#[path = "../../compiler/src/confinement.rs"]
+mod confinement;
+#[cfg(not(target_arch = "wasm32"))]
+mod host;
+#[cfg(not(target_arch = "wasm32"))]
+mod install;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "../../compiler/src/worker.rs"]
+mod worker;
 
 #[cfg(target_arch = "wasm32")]
 fn main() {}
@@ -18,7 +31,6 @@ mod tests_command;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
-    fs,
     io::{self, IsTerminal, Write},
     path::PathBuf,
     process::ExitCode,
@@ -28,8 +40,7 @@ use std::{
 use clap::Parser;
 #[cfg(not(target_arch = "wasm32"))]
 use commonfabric_core_client::{
-    Address, Client, Condition, Failure, Id, Read, Result, bundle, fixed, parse_lenient, random,
-    usage,
+    Address, Client, Failure, Id, Read, Result, fixed, parse_lenient, random, usage,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::{Value, json};
@@ -116,6 +127,9 @@ fn event_id(cli: &Cli) -> Result<Id> {
 async fn run(cli: Cli) -> Result<Value> {
     use Command::*;
     match &cli.command {
+        Init(init) => return host::init(init, false),
+        Serve(serve) => return host::serve(serve).await,
+        Dev(dev) => return host::dev(&cli, dev).await,
         Keygen { path } => return Ok(json!({"status":"identity","did":keys::generate(path)?})),
         Identity => {
             return Ok(
@@ -148,7 +162,8 @@ async fn run(cli: Cli) -> Result<Value> {
     if cli.branch.is_some()
         && matches!(
             cli.command,
-            Create { .. }
+            Home(_)
+                | Create { .. }
                 | Source { .. }
                 | Outcome { .. }
                 | Replay { .. }
@@ -187,29 +202,10 @@ async fn run(cli: Cli) -> Result<Value> {
                 )
                 .await
         }
-        Save(s) | Check(s) => {
-            let bundle = bundle(
-                &s.entry,
-                s.root.as_deref(),
-                s.lock.as_ref().map(fs::read).transpose()?,
-            )?;
-            let condition = s
-                .revision
-                .map(Condition::Revision)
-                .unwrap_or(Condition::First);
-            client
-                .save(
-                    &address(&s.space)?,
-                    commonfabric_core_client::Save {
-                        bundle,
-                        condition,
-                        check: matches!(cli.command, Check(_)),
-                        update_lock: s.update_lock,
-                        event_id: event_id(&cli)?,
-                    },
-                )
-                .await
+        Home(args::Home::Setup { entry, lock }) => {
+            install::home(&mut client, entry, lock.as_deref()).await
         }
+        Save(s) | Check(s) => install::save(&mut client, &cli, s).await,
         Source { space, plan_hash } => client.source(&address(space)?, fixed(plan_hash)?).await,
         Resolve { address: a } => client.resolve(&address(a)?).await,
         Describe { address: a } => client.describe(&address(a)?).await,
@@ -277,6 +273,16 @@ async fn run(cli: Cli) -> Result<Value> {
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Command::CompileWorker {
+        memory_bytes,
+        check_types,
+    } = cli.command
+    {
+        return match worker::run(memory_bytes, check_types) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     if let Command::Test {
         paths,
         seed,
@@ -286,18 +292,31 @@ fn main() -> ExitCode {
     {
         return tests_command::run(&paths, seed, json, store_dir.as_deref());
     }
+    if matches!(cli.command, Command::Serve(_) | Command::Dev(_)) {
+        return tokio::runtime::Runtime::new()
+            .expect("server runtime")
+            .block_on(finish(cli));
+    }
     client_main(cli)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::main(flavor = "current_thread")]
 async fn client_main(cli: Cli) -> ExitCode {
+    finish(cli).await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn finish(cli: Cli) -> ExitCode {
     let result = run(cli)
         .await
         .unwrap_or_else(|e| match e.downcast::<Failure>() {
             Ok(f) => f.0,
             Err(e) => json!({"status":"error","message":e.to_string()}),
         });
+    if result.is_null() {
+        return ExitCode::SUCCESS;
+    }
     println!("{result}");
     ExitCode::from(code(&result))
 }

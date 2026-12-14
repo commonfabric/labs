@@ -231,7 +231,7 @@ impl Live {
                     &report,
                 ));
             }
-            (9, 3) => {
+            (9, 3 | 4) => {
                 let Value::Record(inputs) = arg(2)? else {
                     return Err(invalid());
                 };
@@ -245,14 +245,36 @@ impl Live {
                     .iter()
                     .map(|(id, v)| Ok((InputId(*id), self.binding(peer, v)?)))
                     .collect::<Result<_>>()?;
-                let instance = self.core.instantiate_event(
+                let initial = if args.len() == 4 {
+                    if !*root
+                        || actor.0 != self.core.space_id()
+                        || session.acts_for
+                        || !peer.verified.unrestricted()
+                    {
+                        return Err(ReasonClass::Policy.into());
+                    }
+                    Some(bytes(arg(4)?)?)
+                } else {
+                    None
+                };
+                let request = commonfabric_core_exec::space_instance::Creation {
                     session,
-                    LineageId(fixed(first)?),
-                    &bindings,
-                    *root,
-                    time,
-                    Some((&m.client_event_id, self.position + 1)),
-                )?;
+                    lineage: LineageId(fixed(first)?),
+                    bindings: &bindings,
+                    is_root: *root,
+                    now_ms: time,
+                    operation: Some((&m.client_event_id, self.position + 1)),
+                };
+                let instance = self.core.instantiate_with(request, |store, instance| {
+                    initial
+                        .map(|bytes| {
+                            crate::exec_core::install::initial_state(
+                                store, instance, actor, &bindings, bytes,
+                            )
+                            .map_err(|_| invalid())
+                        })
+                        .transpose()
+                })?;
                 return Ok(Value::Bytes(instance.instance_id.as_bytes().to_vec()));
             }
             (10, 3) => {

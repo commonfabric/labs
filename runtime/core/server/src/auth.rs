@@ -49,13 +49,12 @@ impl Auth {
         self.deployment.sessions.clone()
     }
 
-    /// Loads the deployment seed before binding a listener.
-    pub fn provision(
+    /// Loads a private deployment seed before binding a listener.
+    pub(crate) fn from_file(
+        file: &std::path::Path,
         static_dir: &std::path::Path,
         config: SessionConfig,
     ) -> crate::HostResult<Self> {
-        let file = std::env::var_os("CF_ROW_SIGNING_SEED_FILE")
-            .ok_or("CF_ROW_SIGNING_SEED_FILE is required")?;
         let path = std::fs::canonicalize(file)?;
         if path.starts_with(static_dir) {
             return Err("Deployment seed must be outside the static asset tree".into());
@@ -63,13 +62,7 @@ impl Auth {
         let seed: [u8; 32] = std::fs::read(path)?
             .try_into()
             .map_err(|_| "Expected a 32-byte deployment seed")?;
-        let mut auth = Self::new(SigningKey::from_seed(&seed), config)?;
-        auth.dev_reload = match std::env::var("CF_ROW_DEV_RELOAD").as_deref() {
-            Ok("1" | "true") => true,
-            Ok("0" | "false") | Err(std::env::VarError::NotPresent) => false,
-            _ => return Err("Expected a boolean for CF_ROW_DEV_RELOAD".into()),
-        };
-        Ok(auth)
+        Self::new(SigningKey::from_seed(&seed), config)
     }
 
     /// Adds exact browser origins for loopback-proxied development sessions.

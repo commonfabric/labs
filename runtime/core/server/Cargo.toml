@@ -4,6 +4,9 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[features]
+embed-assets = []
+
 [[bin]]
 name = "commonfabric-row-server"
 path = "src/main.rs"

@@ -1,50 +1,68 @@
 # Compiled-row server
 
-`commonfabric-row-server` serves a directory of spaces. A signed `create`
-publishes each space. Its durable member relation determines access. A principal
-can open a session before joining any space.
+`cf-row serve` serves a directory of spaces. A signed `create` publishes each
+space. Its durable member relation determines access. A principal can open a
+session before joining any space.
 
 ## Start a directory
 
-Run from `runtime/core`. Create an empty public asset directory and a private
-data directory. Provision a private file containing exactly 32 raw bytes for the
-deployment's ML-DSA-65 signing seed. Keep the same seed across restarts. The
-process refuses to listen without it.
+From the repository root, build a standalone binary with the browser files
+embedded. Deno is a build dependency only.
 
-Save this configuration as `server.json`.
-
-```json
-{
-  "listen": "127.0.0.1:8090",
-  "static_dir": "public",
-  "data_dir": "data"
-}
+```sh
+deno task row-assets
+(cd runtime/core && cargo build --locked --release -p commonfabric-core-cf-row --features embed-assets)
+export PATH="$PWD/runtime/core/target/release:$PATH"
+cf-row keygen owner.key
+cf-row init deployment --creator-key owner.key
+cf-row serve deployment
 ```
 
-Save the creation policy as `data/creation.json`. An empty map disables new
-space creation while allowing sessions, invitations and existing grants.
+The default address is <http://127.0.0.1:8090/>. In another terminal with the
+binary on `PATH`, install Home on a signed session.
+
+```sh
+cf-row --server ws://127.0.0.1:8090 --key owner.key home setup patterns-row/system/home/main.tsx
+```
+
+Open the address and select `owner.key` to sign in. The server never creates a
+personal space, root instance or signing seed. For the local development
+workflow, including `bin/cf-row dev --agent`, see
+[Using cf-row](../../../docs/development/cf-row.md).
+
+`cf-row init DIR` writes `deployment.seed` (32 random bytes, mode 0600),
+`server.json` and `data/creation.json`. Repeating it preserves the deployment.
+Keep the seed private and stable across restarts. Operators can mount the seed
+as a secret and set `CF_ROW_SIGNING_SEED_FILE`. Startup requires it.
+
+Repeat `--creator-key FILE_OR_DID` for each named creator. The limit is eight
+spaces per named creator unless set with `--creator-limit N`. Use
+`--any-creator-limit N` to allow every other principal up to N spaces each. The
+optional `default` in `data/creation.json` supplies this limit. A named entry in
+`creators` takes precedence, including zero. Without either grant, a principal
+can join existing spaces but cannot create one.
 
 ```json
 {
   "creators": {},
+  "default": 1,
   "invitation_lifetime_ms": 60000
 }
 ```
 
-To allow creation, add a creator's canonical ML-DSA-65 DID as a key in
-`creators` and set its value to the maximum number of spaces that creator may
-hold. The optional booleans `sender_role` and `invitation_by_secret` default to
-false. Set `invitation_lifetime_ms` to a positive bound to issue time-limited
-invitations.
+The optional booleans `sender_role` and `invitation_by_secret` default to false.
+Set `invitation_lifetime_ms` to a positive bound for invitations.
 
-```sh
-CF_ROW_SIGNING_SEED_FILE=/private/row/deployment.seed \
-  cargo run --locked -p commonfabric-core-server -- server.json
-```
+`cf-row serve [DIR]` reads `DIR/server.json` in the selected directory (default
+`.`). Use `--config FILE` to select another file. Relative file settings resolve
+beside the configuration. Command-line and environment paths resolve from the
+working directory. Keep private files outside the public tree. Move the entire
+`data/spaces` subtree together.
 
-The server resolves relative paths from its working directory. Keep the seed,
-configuration and data outside the public asset tree. Keep the entire
-`data/spaces` subtree together when moving a stopped deployment.
+With no static directory, an embedded release publishes the browser build under
+`data/public` at startup, retaining digest paths for prior builds. Use
+`--assets DIR` for an external browser build. A development binary without
+embedded files can serve sessions without a browser build.
 
 ## Signed space storage
 
@@ -70,17 +88,44 @@ either direction without opening space databases.
 
 ## Server settings
 
-The configuration rejects unknown fields.
+The configuration rejects unknown fields. Command-line options override the
+environment, which overrides the file. `--listen ADDR` replaces the listener,
+`--dev-reload` enables browser manifest reload and repeated
+`--dev-origin ORIGIN` entries extend the configured origins.
+
+Use the uppercase field name prefixed with `CF_ROW_`, for example
+`CF_ROW_STATIC_DIR`, `CF_ROW_LISTEN`, `CF_ROW_DATA_DIR` or `CF_ROW_AUTHORITY`.
+The deployment DID uses `CF_ROW_SERVER_DID` because the client uses
+`CF_ROW_SERVER` for its URL. Use plain strings for paths, addresses and
+`CF_ROW_COMPILE_MODE`, and JSON for numbers, booleans, arrays and objects. For
+example, `CF_ROW_DEV_ORIGINS='["http://localhost:8090"]'` adds a loopback
+origin. `CF_ROW_FEATURES` accepts the object and `CF_ROW_OFFERS` and
+`CF_ROW_REQUIRES` replace individual lists. Use `CF_ROW_CREATION_FILE` to select
+a policy file or `CF_ROW_CREATION` to supply the policy as JSON.
+
+`CF_ROW_COMPILE` accepts the entire compiler configuration. Each field also has
+an individual override such as `CF_ROW_COMPILE_WORKERS`,
+`CF_ROW_COMPILE_TIMEOUT_MS` or `CF_ROW_COMPILE_LIMITS_WORK_BUDGET`. Isolated
+mode starts the same executable as a confined `compile-worker` with an empty
+environment. An explicit `compile.executable` selects a standalone framed
+compiler. The compatibility binary `commonfabric-row-server` uses its sibling
+`commonfabric-compiler` and resolves paths from the working directory.
 
 | Field         | Meaning                                                                                                                                              |
 | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `static_dir`  | Required public asset directory.                                                                                                                     |
+| `static_dir`  | Public asset directory, defaulting to `data_dir/public`.                                                                                             |
 | `data_dir`    | Required private directory containing `creation.json`.                                                                                               |
 | `listen`      | Socket address, defaulting to `127.0.0.1:8090`. Port zero selects an available port.                                                                 |
 | `server`      | Optional deployment DID. Startup checks it against the signing seed.                                                                                 |
 | `features`    | Arrays named `offers` and `requires`, each defaulting to `["base"]` when the object is omitted. Require `base` and offer every required feature.     |
 | `compile`     | [Compiler worker, queue and resource limits](src/compile.rs). The command-line override is `--compile-mode isolated` or `--compile-mode in-process`. |
 | `dev_origins` | Exact additional HTTP or HTTPS origins for a loopback listener. Repeat `--dev-origin ORIGIN` to add entries on the command line.                     |
+
+Additional settings include `signing_seed_file`, `authority`, `dev_reload`,
+`creation_file`, the inline `creation` policy, `max_sessions`,
+`events_per_second`, `valid_for_ms`, `lifetime_ms`, `represents_ms`,
+`acts_for_ms` and `reads_for_ms`. Each has the same environment override
+convention, for example `CF_ROW_MAX_SESSIONS` and `CF_ROW_ACTS_FOR_MS`.
 
 On Unix, send the process SIGHUP to reload the feature lists from the same file.
 Sessions that no longer satisfy the requirements receive a closing message.

@@ -4,7 +4,7 @@ use super::*;
 use commonfabric_core_exec::{Datum, Reference, RowKey};
 use serde_json::Value as Json;
 
-type Seeds = BTreeMap<(RelationKey, [u8; 32]), Row>;
+pub(super) type Seeds = BTreeMap<(RelationKey, [u8; 32]), Row>;
 
 impl BrowserBindings {
     pub(super) fn seed_rows(

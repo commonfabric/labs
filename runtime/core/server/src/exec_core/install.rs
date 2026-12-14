@@ -364,3 +364,103 @@ impl PatternSpace {
         }
     }
 }
+
+/// Prepares a principal's root from its saved lock and the client's initial
+/// text rows. The writer derives the principal, column map, IDs and labels.
+pub(crate) fn initial_state(
+    store: &mut Store,
+    instance: commonfabric_core_store::instances::Instance,
+    actor: PrincipalId,
+    bindings: &BTreeMap<InputId, commonfabric_core_store::instances::Binding>,
+    bytes: &[u8],
+) -> HostResult<commonfabric_core_exec::space_instance::InitialState> {
+    use commonfabric_core_store::instances::Source;
+
+    let assets = PlanAssets::from_store(store, instance.plan)?;
+    let plan = assets
+        .root(instance.plan)
+        .ok_or("Missing root")?
+        .installed
+        .verified()
+        .executable();
+    let files = store
+        .source_bundle(instance.plan)?
+        .and_then(|s| s.files)
+        .ok_or("Missing root source")?;
+    let mut policy = BrowserPolicy::default();
+    let mut rows = Vec::new();
+    crate::directory::application::bind_inputs(
+        plan,
+        Some(&files.lock),
+        &mut policy,
+        bindings,
+        &mut rows,
+        &commonfabric_core_kernel::LabelDictionary::new().public(),
+    )
+    .ok_or("Invalid root bindings")?;
+    let mut seed = Bootstrap {
+        inputs: policy
+            .inputs
+            .iter()
+            .map(|(input, field)| [input.0, field.relation.0, field.field.0])
+            .collect(),
+        ..Default::default()
+    };
+    let name = subject(actor);
+    for (id, binding) in bindings {
+        let field = policy.inputs.get(id).ok_or("Unknown input")?;
+        let Source::Value(value) = &binding.source else {
+            return Err("Expected scalar input".into());
+        };
+        if value.label != 0 || value.value != Stored::text(&Text::from(name.as_str())) {
+            return Err("Expected authenticated principal".into());
+        }
+        seed.rows.push(SeedRow {
+            relation: field.relation.0,
+            subject: Some(name.clone()),
+            fields: [(field.field.0, serde_json::json!({"context":"principal"}))].into(),
+            each_principal: false,
+            attest: Default::default(),
+        });
+    }
+    for (relation, field, value) in serde_json::from_slice::<Vec<(u32, u32, String)>>(bytes)? {
+        let def = plan
+            .relations
+            .get(&RelationId(relation))
+            .ok_or("Unknown relation")?;
+        if def.scope != Scope::PerSpace
+            || !matches!(def.kind, RowKind::Record)
+            || def.owner_column.is_some()
+            || seed.inputs.iter().any(|i| i[1] == relation)
+        {
+            return Err("Expected a space collection".into());
+        }
+        seed.rows.push(SeedRow {
+            relation,
+            subject: None,
+            fields: [(field, value.into())].into(),
+            each_principal: false,
+            attest: Default::default(),
+        });
+    }
+    let mut host = BrowserBindings::new(assets.clone(), vec![actor], seed);
+    host.preflight(store)?;
+    host.identity = Some(store.space_identity()?);
+    let mut state = host
+        .installations
+        .remove(&instance.lineage)
+        .ok_or("Missing root state")?;
+    state.owner = *instance.id.as_bytes();
+    let mut descriptor: Installation = serde_json::from_slice(&state.descriptor)?;
+    descriptor.owner = state.owner;
+    for &relation in plan.relations.keys() {
+        let key = key(plan, relation);
+        host.indexes.insert(key, store.indexes(key)?);
+    }
+    let labels = host.prepare_labels(store)?;
+    let rows = host.initial_rows(plan, &state, &labels)?;
+    Ok(commonfabric_core_exec::space_instance::InitialState {
+        descriptor: serde_json::to_vec(&descriptor)?,
+        rows: rows.into_iter().map(|((key, _), row)| (key, row)).collect(),
+    })
+}

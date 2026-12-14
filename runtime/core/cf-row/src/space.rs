@@ -52,11 +52,12 @@ fn row(space: &str, entity: &str) -> Result<String> {
     Err(usage("Expected canonical entity address in this space or hex ID").into())
 }
 
-async fn delegate(
+pub(crate) async fn delegate(
     client: &mut Client,
     cli: &Cli,
     action: &Action,
     review: Confirmation<'_>,
+    key: Option<&std::path::Path>,
 ) -> Result<Value> {
     let home = match action {
         Action::Issue { home, .. } | Action::List { home } | Action::Revoke { home, .. } => home,
@@ -69,7 +70,7 @@ async fn delegate(
             .read(&export(home, "delegations")?, Default::default())
             .await;
     }
-    let root = keys::signer(cli.key.as_deref())?;
+    let root = keys::signer(key)?;
     if root.did() != client.principal() {
         return Err(usage("Expected issuer's root key").into());
     }
@@ -138,7 +139,9 @@ async fn delegate(
 pub async fn run(client: &mut Client, cli: &Cli, review: Confirmation<'_>) -> Result<Value> {
     use Command::*;
     let (space, name, args) = match &cli.command {
-        Delegation(action) => return delegate(client, cli, action, review).await,
+        Delegation(action) => {
+            return delegate(client, cli, action, review, cli.key.as_deref()).await;
+        }
         Members { space } => (space, "members", Value::Null),
         Lineages { space } => (space, "lineages", Value::Null),
         Instances { space } => (space, "instances", Value::Null),
