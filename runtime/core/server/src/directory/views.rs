@@ -352,6 +352,7 @@ pub(super) fn required_role(verb: SpaceVerbId) -> Role {
 }
 
 pub(super) struct InstancePlan {
+    pub ui: Option<super::application::Ui>,
     pub hash: PlanHash,
     pub plan: commonfabric_core_ir::plan::ExecutablePlan,
     pub lock: Option<Vec<u8>>,
@@ -437,7 +438,7 @@ impl Live {
         let mut bytes = None;
         let mut snapshot = None;
         if let Some(branch) = branch {
-            let view = self.branch(peer, branch)?;
+            let view = self.private_branch(peer, branch)?;
             let image = super::branch::Image::load(self, view).ok()?;
             if image.removed.contains(id.as_bytes())
                 || !self
@@ -466,6 +467,7 @@ impl Live {
             lock = self.core.lineage_lock(row.lineage).ok().flatten();
         }
         Some(InstancePlan {
+            ui: None,
             hash,
             plan,
             lock,
@@ -660,7 +662,7 @@ impl Demand {
             }
             let plan = live.instance_plan(peer, m.instance.as_slice().try_into().ok()?, branch)?;
             let mut request = m.clone();
-            let read = super::application::Read::new(peer, &plan, &mut request, options)?;
+            let read = super::application::Read::new(peer, plan, &mut request, options)?;
             return Some(Self {
                 request: m.request_id,
                 resumed: m.positions.is_some(),
@@ -769,7 +771,7 @@ impl Demand {
             return None;
         }
         let branch = if let Some(id) = self.branch {
-            Some(live.branch(peer, id)?)
+            Some(live.private_branch(peer, id)?)
         } else {
             None
         };
@@ -1100,7 +1102,7 @@ impl Demand {
             }
             11 => {
                 for v in live.core.branches(actor).ok()? {
-                    if self.branch.is_none_or(|id| id == v.branch_id) {
+                    if v.created_by == actor && self.branch.is_none_or(|id| id == v.branch_id) {
                         add(
                             content_hash(&v.branch_id.to_le_bytes()),
                             vec![

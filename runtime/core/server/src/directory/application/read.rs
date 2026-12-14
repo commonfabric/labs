@@ -19,7 +19,9 @@ use commonfabric_core_ir::{identity::Id, plan::ViewId};
 use std::collections::BTreeMap;
 
 pub(crate) struct Read {
+    initial: Option<Box<InstancePlan>>,
     delivery: Option<Delivery>,
+    pub(super) browser: Option<super::ui::Browser>,
     instance: [u8; 32],
     hash: commonfabric_core_ir::plan::PlanHash,
     pub(super) slot: ViewId,
@@ -30,16 +32,42 @@ pub(crate) struct Read {
 impl Read {
     pub fn new(
         peer: &Peer,
-        plan: &InstancePlan,
+        plan: InstancePlan,
         request: &mut SubscribeMessage,
         options: &ReadOptions,
     ) -> Option<Self> {
-        let delivery = Delivery::new(plan.hash, &plan.plan, request, options);
+        let browser = if peer.engine
+            && plan.branch.is_some()
+            && crate::http::root_view(&plan.plan) == Some(ViewId(request.view))
+            && plan
+                .plan
+                .views
+                .get(&ViewId(request.view))?
+                .template
+                .is_some()
+        {
+            if options.once
+                || options.projection.is_some()
+                || !peer.verified.unrestricted()
+                || peer.session.acts_for
+            {
+                return None;
+            }
+            Some(super::ui::Browser::new(request))
+        } else {
+            None
+        };
+        let delivery = if browser.is_some() {
+            None
+        } else {
+            Delivery::new(plan.hash, &plan.plan, request, options)
+        };
         // A compiler-generated demand view has no interface export. Only
         // the verified request tuple is eligible for this subscription.
         let instance = request.instance.as_slice().try_into().ok()?;
         let slot = ViewId(request.view);
-        if delivery.is_none()
+        if browser.is_none()
+            && delivery.is_none()
             && (options.once
                 || options.projection.is_some()
                 || plan.branch.is_some()
@@ -50,7 +78,9 @@ impl Read {
         Some(Self {
             instance,
             hash: plan.hash,
+            initial: Some(Box::new(plan)),
             slot,
+            browser,
             delivery,
             recipient: Recipient::new(BrowserSession {
                 principal: did(&peer.session.principal.0),
@@ -81,7 +111,33 @@ impl Read {
         tables: &mut Dictionaries,
         delta: bool,
     ) -> Option<Vec<u8>> {
-        let installed = self.current(live, peer, demand.branch)?;
+        // The first release shares the subscription's authenticated turn.
+        // Every subsequent release reopens the branch under live authority.
+        let mut installed = match self.initial.take() {
+            Some(plan) => *plan,
+            None => self.current(live, peer, demand.branch)?,
+        };
+        if let Some(browser) = &mut self.browser {
+            installed.ui = Some(super::Ui::load(
+                live.core.store(),
+                &installed.plan,
+                self.instance,
+            )?);
+            browser.attach(live, peer, demand.branch?, self.instance, self.hash);
+            let projection = live.projection(peer, self.instance, &installed, true)?;
+            self.positions = projection.positions;
+            let bytes = browser.release(
+                live,
+                demand,
+                sub,
+                tables,
+                &mut self.recipient,
+                &installed,
+                projection,
+                delta,
+            )?;
+            return Some(bytes);
+        }
         if self.delivery.is_none() {
             self.sponsor(live, &installed, crate::lifecycle::now() as i64)?;
         }
