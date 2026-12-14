@@ -142,12 +142,12 @@ export class DeviceIdentity {
     return RowDriver.directory(socket, spaceDigest(did), this.#key);
   }
 
-  /** Issues a fresh engine open and checks the reply against its client nonce. */
+  /** Issues a signed open and checks the reply against its client nonce. */
   open(
     server: URL,
     identity: string,
     challenge: Challenge,
-    core: CoreSupport,
+    core?: CoreSupport,
     understands: readonly string[] = ["base"],
   ) {
     if (identity !== challenge.identity || !parseDid(identity)) {
@@ -156,8 +156,9 @@ export class DeviceIdentity {
     const clientNonce = crypto.getRandomValues(new Uint8Array(16));
     const message: Open = {
       kind: "open",
-      clientKind: "engine",
-      core,
+      ...(core
+        ? { clientKind: "engine" as const, core }
+        : { clientKind: "row" as const }),
       understands,
       requires: ["base"],
       clientNonce: clientNonce.slice(),

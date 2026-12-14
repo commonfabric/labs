@@ -21,6 +21,7 @@ import {
 import { provision } from "../../../../../runtime/row-client/demo/serve.ts";
 import {
   connectDirectory,
+  openSession,
   type SessionSigners,
 } from "../../../../../runtime/row-client/demo/session.ts";
 
@@ -97,8 +98,12 @@ export async function readTopics(
 /** Splits prose into bounded UTF-16 fields for the event codec. */
 function parts(text: string) {
   const chunks: string[] = [];
-  for (let i = 0; i < text.length; i += 32768) {
-    chunks.push(text.slice(i, i + 32768));
+  for (let i = 0; i < text.length;) {
+    let end = Math.min(text.length, i + 32768);
+    // Each field is encoded and rendered independently.
+    if (text.codePointAt(end - 1)! > 0xffff) end--;
+    chunks.push(text.slice(i, end));
+    i = end;
   }
   return chunks;
 }
@@ -196,6 +201,13 @@ export async function seed(
   if (relation === undefined || root === undefined) {
     throw new Error("Expected the native Topics lock.");
   }
+  // Demand the view on the empty space so both search indexes are maintained
+  // incrementally. A cold rebuild after a full import can exceed the WAL budget.
+  const initial = await openSession(origin, 0, {
+    hash: planHash,
+    rootViewId: root,
+  }, signers);
+  initial.socket.close();
   // The directory transport renews the lease and consumes control frames
   // independently of the batch receipts on this socket.
   const { socket, metadata } = await connectDirectory(origin, 0, signers);

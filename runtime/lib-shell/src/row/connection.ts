@@ -1,6 +1,5 @@
 /** A device-authenticated directory socket with out-of-band update handling. */
 
-import { browserSupport } from "@commonfabric/row-client";
 import {
   decodeControl,
   encodeControl,
@@ -53,7 +52,8 @@ export async function connectDevice(
       if (message.kind === "challenge" && !proof) {
         serverTime = message.time;
         started = performance.now();
-        proof = device.open(base, identity, message, browserSupport);
+        // The directory driver decodes projected rows, including panel baselines.
+        proof = device.open(base, identity, message);
         socket.send(encodeControl(proof.message));
         return;
       }

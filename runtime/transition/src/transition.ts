@@ -552,12 +552,10 @@ export async function runTransition(options: Options): Promise<Report> {
     const dir = Deno.makeTempDirSync();
     try {
       const build = options.compiled ?? await buildServer(dir, true);
-      const signers = jobs.flatMap((job) => job.viewers.map((v) => v.key.did));
       return await serveDirectory(
         target,
         build.binary,
         key.did,
-        signers,
         jobs.filter((j) => !j.result.reason).length + 1,
         async (server) => {
           const { items, checks, index } = await populate(
@@ -588,14 +586,7 @@ export async function runTransition(options: Options): Promise<Report> {
     }
   });
   // The owner decides whether to start this configuration after reading the report.
-  const config = JSON.parse(Deno.readTextFileSync(join(target, "server.json")));
-  config.principals = [
-    key.did,
-    ...(result.directory?.grants.map((g) => g.did) ?? []),
-  ];
-  Deno.writeTextFileSync(join(target, "open.json"), JSON.stringify(config), {
-    createNew: true,
-  });
+  Deno.renameSync(join(target, "server.json"), join(target, "open.json"));
   return { ...result, integrity };
 }
 

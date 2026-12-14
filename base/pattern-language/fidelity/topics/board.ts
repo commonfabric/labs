@@ -71,6 +71,9 @@ interface Topic {
 
 /** A thread entry keeps its place after retraction. */
 interface Reply {
+  /** Stable selection across removals and edits in the board. */
+  serial: number;
+
   /** Parent by row identity. */
   topic: Topic;
 
@@ -140,6 +143,9 @@ interface Filing {
 
 /** Shared records and independently scoped view controls. */
 export interface Board extends Filing {
+  /** Last assigned reply number, including retracted replies. */
+  lastReply: PerSpace<Default<number, 0>>;
+
   /** All threads in posting order. */
   comments: PerSpace<Default<Reply[], []>>;
 
@@ -159,7 +165,7 @@ export interface Board extends Filing {
   bodyOffset: PerSession<Private<Default<number, 0>>>;
 
   /** Only the reader chooses which reply to expand. */
-  reading?: PerSession<Private<Reply>>;
+  reading: PerSession<Private<Default<number, 0>>>;
 
   /** Index into the expanded reply's continuation. */
   part: PerSession<Private<Default<number, 0>>>;
@@ -269,7 +275,7 @@ const update: (state: Members) => Verb<Save> = handler<Save, Members>(
 );
 
 /** Limits reply lookup to this board. */
-type Thread = Pick<Board, "topics" | "comments">;
+type Thread = Pick<Board, "topics" | "comments" | "lastReply">;
 
 /** Imported replies retain their posting order and removal status. */
 type Replies = {
@@ -284,12 +290,15 @@ type Replies = {
 
 const comment: (state: Thread) => Verb<Replies> = handler<Replies, Thread>(
   ({ rows }, state, { issuer, time }) => {
+    let serial = state.lastReply;
     for (const row of rows) {
       const topic = member(state.topics, row.topic);
       const text = row.continuation.length === 0 ? row.text.trim() : row.text;
       if (text === "") throw new Error("A comment needs text.");
       const posted = stamp(row.author, issuer, time);
+      serial += 1;
       state.comments.push({
+        serial,
         topic,
         text,
         continuation: row.continuation,
@@ -299,6 +308,7 @@ const comment: (state: Thread) => Verb<Replies> = handler<Replies, Thread>(
       if (!row.removed) topic.commentCount += 1;
       topic.lastActivityAt = time;
     }
+    state.lastReply = serial;
   },
 );
 
@@ -477,7 +487,7 @@ const readBody = handler<{ offset: number }, Pick<Board, "bodyOffset">>(
   },
 );
 const readReply = handler<
-  { reply: Reply; part: number },
+  { reply: number; part: number },
   Pick<Board, "reading" | "part">
 >(
   ({ reply, part }, state) => {
@@ -501,7 +511,7 @@ const select = handler<
   >
 >(({ number }, state) => {
   state.selected = number;
-  state.reading = undefined;
+  state.reading = 0;
   state.bodyOffset = 0;
   state.editing = "";
   state.draft = "";

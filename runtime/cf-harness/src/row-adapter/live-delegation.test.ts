@@ -1,27 +1,19 @@
-/** Exercises the harness against a native directory with a local issuer journal. */
+/** Exercises the harness against a signed native directory. */
 
 import { expect } from "@std/expect";
 import { fromFileUrl } from "@std/path";
 
 import {
   decodeRows,
-  decodeSpaceMessage,
-  encodeSpaceMessage,
   FrameWriter,
-  genesisSigningBytes,
   spaceArguments,
   spaceVerbs,
 } from "@commonfabric/row-client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { receive } from "../../../row-client/conformance/matrix.ts";
-import { withServer } from "../../../row-client/integration/browser.ts";
-import { buildFixture } from "../../../row-client/scripts/native-fixture.ts";
+import { withDeployment } from "../../../row-client/conformance/mod.ts";
 import {
-  authenticateSocket,
-  sessionSocket,
-} from "../../../row-client/src/host/transport.ts";
-import {
+  didFromDigest,
   fullScope,
   issueDelegation,
   parseDid,
@@ -41,109 +33,32 @@ import {
 } from "./mod.ts";
 import { openSession } from "./session.ts";
 
-/** Installs the conformance root and enables the stock server's delegation provider. */
+/** Opens the reserved instance of a signed space with an installed root. */
 async function withDirectory(
   issuer: SigningKey,
-  run: (url: string, identity: string) => Promise<void>,
+  run: (
+    url: string,
+    identity: string,
+    target: { space: string; entity: "~space" },
+  ) => Promise<void>,
 ) {
-  const dir = await Deno.makeTempDir();
-  try {
-    const { fixture, server } = await buildFixture(
-      dir,
-      fromFileUrl(
-        new URL("../../../core/server/tests/driver.rs", import.meta.url),
+  await withDeployment(
+    ({ identity, space, withDirectory }) =>
+      withDirectory((url) =>
+        run(url, identity, {
+          space: didFromDigest(Uint8Array.fromHex(space)),
+          entity: "~space",
+        })
       ),
-    );
-    const installed = await new Deno.Command(fixture, { cwd: dir }).output();
-    expect(installed.success).toBe(true);
-    const seed = crypto.getRandomValues(new Uint8Array(32));
-    const identity = new SigningKey(seed).did;
-    const peer = new SigningKey().did;
-    await Deno.mkdir(dir + "/public");
-    await Deno.writeFile(dir + "/seed", seed, { mode: 0o600 });
-    await Deno.writeFile(
-      dir + "/pair",
-      crypto.getRandomValues(new Uint8Array(32)),
-      { mode: 0o600 },
-    );
-    await Deno.writeTextFile(dir + "/revocations", "[]");
-    await Deno.writeTextFile(
-      dir + "/creation.json",
-      JSON.stringify({
-        creators: { [issuer.did]: 1 },
-        plans: ["root.plan"],
-        invitation_lifetime_ms: 60000,
-      }),
-    );
-    await Deno.writeTextFile(
-      dir + "/server.json",
-      JSON.stringify({
-        listen: "127.0.0.1:0",
-        server: identity,
-        principals: [issuer.did],
-        static_dir: dir + "/public",
-        spaces: [],
-        plans_dir: dir,
-        known_peers: { [peer]: "127.0.0.1:0" },
-        peer_secrets: { [peer]: dir + "/pair" },
-        peer_homes: [{
-          issuer: issuer.did,
-          peer,
-          generation: 0,
-          journal: dir + "/revocations",
-        }],
-      }),
-    );
-
-    await withServer(
-      server,
-      ["--compile-mode", "in-process", dir + "/server.json"],
-      (host) => run("http://" + host, identity),
-      { CF_ROW_SIGNING_SEED_FILE: dir + "/seed" },
-    );
-  } finally {
-    await Deno.remove(dir, { recursive: true });
-  }
-}
-
-/** Creates a space whose only member is the issuer. */
-async function create(url: string, identity: string, key: SigningKey) {
-  const owner = await sessionSocket(url, identity);
-  const closed = Promise.withResolvers<void>();
-  owner.onclose = () => closed.resolve();
-  try {
-    await authenticateSocket(owner, { identity, key });
-    const signer = new SigningKey();
-    const genesis = {
-      space: parseDid(signer.did)!.toHex(),
-      firstOwner: parseDid(key.did)!.toHex(),
-      createdAtMs: BigInt(Date.now()),
-      root: "01".repeat(32),
-    };
-    owner.send(encodeSpaceMessage({
-      kind: "create",
-      requestId: 1,
-      genesis: {
-        ...genesis,
-        signature: signer.sign(genesisSigningBytes(genesis)).toHex(),
-      },
-    }));
-    const reply = decodeSpaceMessage(await receive(owner));
-    if (reply.kind !== "created" || reply.result.kind !== "created") {
-      throw new Error("Space creation refused");
-    }
-    return { space: signer.did, entity: "~space" } as const;
-  } finally {
-    owner.close();
-    await closed.promise;
-  }
+    issuer,
+  );
 }
 
 /** Restricts an agent to the issuer's space and records every observed receipt. */
 function delegate(
   issuer: SigningKey,
   key: SigningKey,
-  target: Awaited<ReturnType<typeof create>>,
+  target: { space: string; entity: "~space" },
 ) {
   const start = BigInt(Date.now());
   const link = issueDelegation(issuer, {
@@ -396,8 +311,7 @@ async function withRoot(
   ) => Promise<void>,
 ) {
   const key = new SigningKey();
-  await withDirectory(key, async (url, server) => {
-    const { space } = await create(url, server, key);
+  await withDirectory(key, async (url, server, { space }) => {
     await run(url, server, key, new SigningKey(), { space, entity: "~root" });
   });
 }
@@ -405,8 +319,7 @@ async function withRoot(
 describe("live-delegation", () => {
   it("installs and revises source under an owner delegation with no read ceiling", async () => {
     const issuer = new SigningKey();
-    await withDirectory(issuer, async (url, server) => {
-      const directory = await create(url, server, issuer);
+    await withDirectory(issuer, async (url, server, directory) => {
       const { agent, policy } = delegate(issuer, new SigningKey(), directory);
       const admin = await connectRowAdapter(
         url,
@@ -457,8 +370,7 @@ export const Page = pattern((s: PatternState<{}>) => ({[UI]: <p>Hello</p>}));`;
 
   it("boots the shipped harness with a signed delegation and reads from the selected space", async () => {
     const issuer = new SigningKey();
-    await withDirectory(issuer, async (url, server) => {
-      const directory = await create(url, server, issuer);
+    await withDirectory(issuer, async (url, server, directory) => {
       const seed = crypto.getRandomValues(new Uint8Array(32));
       const { agent, policy } = delegate(
         issuer,
@@ -668,8 +580,7 @@ export const Page = pattern((s: PatternState<{}>) => ({[UI]: <p>Hello</p>}));`;
 
   it("commits a bounded agent call once and refuses reviewed actions and reads beyond its ceiling", async () => {
     const issuer = new SigningKey(), key = new SigningKey();
-    await withDirectory(issuer, async (url, identity) => {
-      const target = await create(url, identity, issuer);
+    await withDirectory(issuer, async (url, identity, target) => {
       const { agent, link, ids, policy } = delegate(issuer, key, target);
       const app = {
         ...agent,
@@ -679,7 +590,7 @@ export const Page = pattern((s: PatternState<{}>) => ({[UI]: <p>Hello</p>}));`;
       try {
         const { views, verbs } = root.discover();
         expect(views).toHaveLength(1);
-        expect(verbs).toEqual([]);
+        expect(verbs.map((verb) => verb.name)).toEqual(["add"]);
         expect((await root.readTool(views[0])).value.edits).toEqual([]);
       } finally {
         await root.close();
@@ -716,9 +627,7 @@ export const Page = pattern((s: PatternState<{}>) => ({[UI]: <p>Hello</p>}));`;
         expect(await branch()).toEqual(result);
         const id = deriveToolCallEventId("response", 3).toHex();
         expect(ids).toEqual([id, id]);
-        await expect(client.outcome("branch", "response", 3)).rejects.toThrow(
-          "outcome refused",
-        );
+        expect(await client.outcome("branch", "response", 3)).toEqual(result);
         const after = await client.readTool("branches");
         expect(after.value.edits.filter((e) => e.kind === "update"))
           .toHaveLength(1);
@@ -749,9 +658,10 @@ export const Page = pattern((s: PatternState<{}>) => ({[UI]: <p>Hello</p>}));`;
             1,
           )).status,
         ).toBe("committed");
-        await expect(client.callTool("name", {}, "create", 2)).rejects.toThrow(
-          "Unknown row verb",
-        );
+        await expect(client.callTool("delete", {}, "create", 2)).rejects
+          .toThrow(
+            "Unknown row verb",
+          );
       } finally {
         await client.close();
       }
@@ -806,8 +716,7 @@ export const Page = pattern((s: PatternState<{}>) => ({[UI]: <p>Hello</p>}));`;
 
   it("completes a delegated harness job and leaves one branch after a refused deletion", async () => {
     const issuer = new SigningKey(), key = new SigningKey();
-    await withDirectory(issuer, async (url, identity) => {
-      const directory = await create(url, identity, issuer);
+    await withDirectory(issuer, async (url, identity, directory) => {
       const { agent, ids, policy } = delegate(issuer, key, directory);
       const client = await connectRowAdapter(url, agent, identity, policy);
       let branch: Uint8Array;

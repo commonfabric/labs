@@ -97,12 +97,11 @@ export async function serveNative<T>(
   }
 }
 
-/** Launches an empty directory whose signers are fixed before it listens. */
+/** Launches a private directory with a single authorized creator. */
 export async function serveDirectory<T>(
   dir: string,
   binary: string,
   creator: string,
-  signers: string[],
   limit: number,
   run: (server: { url: string; server: string }) => Promise<T>,
 ) {
@@ -116,17 +115,15 @@ export async function serveDirectory<T>(
   Deno.mkdirSync(assets);
   Deno.writeTextFileSync(
     join(dir, "creation.json"),
-    JSON.stringify({ creators: { [creator]: limit }, plans: [] }),
+    JSON.stringify({ creators: { [creator]: limit } }),
   );
   Deno.writeTextFileSync(
     config,
     JSON.stringify({
       listen: "127.0.0.1:0",
       server,
-      principals: [creator, ...signers],
       static_dir: assets,
-      spaces: [],
-      plans_dir: dir,
+      data_dir: dir,
     }),
   );
   return await serveNative(
