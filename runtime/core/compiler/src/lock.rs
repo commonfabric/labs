@@ -161,7 +161,38 @@ pub fn default_lineage(analysis: &crate::Analysis, entry: &str) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+pub(crate) fn interface_name(key: &str) -> bool {
+    key.starts_with("event:") || key.starts_with("principal:")
+}
+
 impl PlanLock {
+    /// Structural argument rows have ordinal IDs. Recover the source fields in
+    /// the same sorted order as handler lowering, separately for each verb.
+    pub fn verb_fields(&self) -> BTreeMap<u32, Vec<String>> {
+        let mut result = BTreeMap::<u32, Vec<String>>::new();
+        for (key, name) in self.named_exports("event:") {
+            result.entry(key).or_default().push(name);
+        }
+        for names in result.values_mut() {
+            names.sort();
+        }
+        result
+    }
+
+    /// Returns a required principal input on the entry pattern.
+    pub fn principal_input(&self, name: &str) -> Option<u32> {
+        self.named_exports("principal:")
+            .find_map(|(id, field)| (field == name).then_some(id))
+    }
+
+    fn named_exports(&self, prefix: &'static str) -> impl Iterator<Item = (u32, String)> {
+        self.exports.active.keys().filter_map(move |key| {
+            let (path, field) =
+                serde_json::from_str::<(String, String)>(key.strip_prefix(prefix)?).ok()?;
+            Some((*self.exports.active.get(&path)?, field))
+        })
+    }
+
     /// Validates an externally supplied lineage before assigning any names.
     pub fn new(lineage: String) -> Result<Self, LockError> {
         let mut lock = Self {
@@ -494,12 +525,21 @@ impl Reconcile<'_> {
                 "invalid retirement",
             )?;
         }
-        let adding = declared.iter().any(|n| !scope.active.contains_key(n));
+        // A field label records the spelling for describe. It cannot rename
+        // an export or carry its ID across edits. Retire its own ID on change.
+        let label = |name: &str| key == "exports" && interface_name(name);
+        let adding = declared
+            .iter()
+            .any(|n| !label(n) && !scope.active.contains_key(n));
         for (name, id) in std::mem::take(&mut scope.active) {
             if declared.remove(&name) {
                 scope.active.insert(name, id);
             } else {
-                if self.mode != LockMode::Check && adding && !confirmed.contains(&name) {
+                if self.mode != LockMode::Check
+                    && adding
+                    && !label(&name)
+                    && !confirmed.contains(&name)
+                {
                     return Err(LockError::Ambiguous(key.into()));
                 }
                 scope.retired.push(id);

@@ -150,11 +150,19 @@ pub async fn run(client: &mut Client, cli: &Cli, review: Confirmation<'_>) -> Re
             lineage,
             bindings,
             root,
-        } => (
-            space,
-            "instantiate",
-            json!({"lineage":lineage,"bindings":bindings,"root":root}),
-        ),
+        } => {
+            let mut bindings = bindings.clone();
+            if *root {
+                bindings = client
+                    .root_bindings(&address(space)?, fixed(lineage)?, bindings)
+                    .await?;
+            }
+            (
+                space,
+                "instantiate",
+                json!({"lineage":lineage,"bindings":bindings,"root":root}),
+            )
+        }
         Bind {
             space,
             instance,

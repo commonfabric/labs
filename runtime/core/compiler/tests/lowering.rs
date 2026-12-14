@@ -77,6 +77,48 @@ fn refused(r: &CompileRequest, rule: &str) -> Diagnostic {
 }
 
 #[test]
+fn event_names_belong_to_the_verb_even_when_the_row_type_is_shared() {
+    let mut req = request(
+        r#"
+import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = {text:Default<string,"">};
+const add = handler<{title:string},State>(({title},s)=>{s.text=title;});
+const edit = handler<{label:string},State>(({label},s)=>{s.text=label;});
+export const List = pattern((s:PatternState<State>)=>({add:add(s),edit:edit(s)}));
+"#,
+    );
+    let (compiled, plan) = accepted(&req);
+    let mut lock = compiled.updated_lock;
+    let names = lock.verb_fields();
+    let add = lock.exports.active["verb:entry#List.add"];
+    let edit = lock.exports.active["verb:entry#List.edit"];
+    assert_eq!(names[&add], ["title"]);
+    assert_eq!(names[&edit], ["label"]);
+    let mut verbs = plan.interface.verbs.values();
+    assert_eq!(
+        verbs.next().unwrap().argument_row_type,
+        verbs.next().unwrap().argument_row_type
+    );
+    req.lock_mode = LockMode::Check;
+    req.lock = Some(lock.clone());
+    assert_eq!(accepted(&req).0.updated_lock, lock);
+    let exports = &mut req.lock.as_mut().unwrap().exports.active;
+    let key = exports
+        .keys()
+        .find(|k| k.starts_with("event:") && k.contains("title"))
+        .unwrap()
+        .clone();
+    let id = exports.remove(&key).unwrap();
+    exports.insert(key.replace("title", "wrong"), id);
+    refused(&req, "PLAN-11");
+    lock.exports
+        .active
+        .retain(|key, _| !key.starts_with("event:"));
+    req.lock = Some(lock.clone());
+    assert_eq!(accepted(&req).0.updated_lock, lock);
+}
+
+#[test]
 fn sender_admission_follows_the_declaration_and_changes_only_the_interface() {
     let (writer, mut expected) = accepted(&request(COUNTER));
     assert!(expected.interface.sender_handlers.is_empty());

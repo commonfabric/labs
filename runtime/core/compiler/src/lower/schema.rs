@@ -112,7 +112,7 @@ impl Providers {
     }
 }
 
-fn wish(f: &Field) -> Option<WishSpec> {
+pub(super) fn wish(f: &Field) -> Option<WishSpec> {
     let Ty::Tuple(pair) = attribute(f, "Wish")? else {
         return None;
     };

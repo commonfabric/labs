@@ -11,6 +11,14 @@ use commonfabric_core_ir::bundle::SourceManifest;
 
 use crate::{Failure, Result, SourceBundle, json, usage};
 
+pub(crate) fn invalid_bundle(entry: &str, message: impl ToString) -> Failure {
+    Failure(json!({
+        "status":"rejected","class":"invalid",
+        "diagnostics":[{"file":entry,"line":1,"column":1,"severity":"Error",
+            "rule":"bundle","code":"bundle","message":message.to_string()}]
+    }))
+}
+
 /// Restricts file reads to TS and TSX modules inside the chosen bundle root.
 pub fn bundle(entry: &Path, root: Option<&Path>, lock: Option<Vec<u8>>) -> Result<SourceBundle> {
     let path = entry.canonicalize()?;
@@ -44,8 +52,13 @@ pub fn bundle(entry: &Path, root: Option<&Path>, lock: Option<Vec<u8>>) -> Resul
             .read_to_string(&mut text)?;
         Ok(Some(text))
     })
-    .map_err(|error| Failure(json!({"status":"rejected","diagnostics":[error]})))?;
-    SourceManifest::from_files(&entry, &modules, lock.as_deref())?;
+    .map_err(|error| {
+        let mut diagnostic = json!(error);
+        diagnostic["code"] = json!(error.rule);
+        Failure(json!({"status":"rejected","class":"invalid","diagnostics":[diagnostic]}))
+    })?;
+    SourceManifest::from_files(&entry, &modules, lock.as_deref())
+        .map_err(|e| invalid_bundle(&entry, e))?;
     Ok(SourceBundle {
         entry,
         modules,

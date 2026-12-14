@@ -241,7 +241,7 @@ impl Client {
 
     /// Reads through the bounded catalog windows before deciding that a
     /// publication is absent. A stale head still fails the writer guard.
-    async fn catalog_row(
+    pub(crate) async fn catalog_row(
         &mut self,
         base: &Address,
         name: &str,

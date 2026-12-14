@@ -1449,12 +1449,23 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
     let SourceMessage::SavePatternResult {
         seq: 7,
         request_id: 26,
-        outcome: None,
-        result: SaveResult::Refused,
+        outcome: Some(receipt),
+        result:
+            SaveResult::Accepted {
+                plan_hash: board,
+                sub_plan_hashes,
+                ..
+            },
     } = result
     else {
         panic!("{result:?}")
     };
+    assert_eq!(receipt.request, Some(26));
+    assert!(matches!(
+        receipt.disposition,
+        commonfabric_core_abi::outcome::Disposition::Committed { .. }
+    ));
+    assert_eq!(sub_plan_hashes.len(), 1);
     assert!(
         matches!(exchange(&mut owner, save(27, text, None)).await, SourceMessage::SavePatternResult {
         seq: 8, request_id: 27, outcome: None, result: SaveResult::Busy { retry_after_ms }
@@ -1464,6 +1475,14 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
     task.await.unwrap().unwrap();
     let store = Store::open(&path).unwrap();
     assert!(store.source_bundle(PlanHash(declined)).unwrap().is_none());
+    let board = store.source_bundle(PlanHash(board)).unwrap().unwrap();
+    let card = store
+        .source_bundle(PlanHash(sub_plan_hashes[0]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(board.export, "MixedBoard");
+    assert_eq!(card.export, "CardRow");
+    assert_eq!(board.bundle_hash, card.bundle_hash);
     let saved = store.source_bundle(PlanHash(plan_hash)).unwrap().unwrap();
     let files = saved.files.expect("file-backed manifest");
     assert_eq!(

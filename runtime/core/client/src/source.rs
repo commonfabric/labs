@@ -4,7 +4,9 @@ use commonfabric_core_abi::{
     administration::{Condition as WireCondition, Options},
     source::{LockMode, SaveResult, SourceMessage, SourceResult},
 };
-use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_compiler::{
+    CompileRequest, PlanLock, lock::default_lineage, resolve_bindings,
+};
 
 use crate::{Address, Client, Id, Json, Result, SourceBundle, json, space, usage, values};
 
@@ -23,7 +25,72 @@ pub struct Save {
 }
 
 impl Client {
-    pub async fn save(&mut self, address: &Address, save: Save) -> Result<Json> {
+    /// Supplies the principal only for the authenticated home root.
+    pub async fn root_bindings(
+        &mut self,
+        base: &Address,
+        lineage: Id,
+        mut bindings: Json,
+    ) -> Result<Json> {
+        if base.space() == Some(self.principal().as_str())
+            && let Some(row) = self.catalog_row(base, "lineages", lineage).await?
+            && row["4"] == true
+        {
+            let hash = crate::fixed(row["2"].as_str().ok_or("Missing plan hash")?)?;
+            let source = self.source(base, hash).await?;
+            if let Some(text) = source["lock"].as_str() {
+                let lock = PlanLock::parse(text).map_err(|_| "Invalid installed lock")?;
+                if let Some(input) = lock.principal_input("owner")
+                    && let Some(map) = bindings.as_object_mut()
+                {
+                    map.entry(input.to_string())
+                        .or_insert_with(|| json!(self.principal().as_str()));
+                }
+            }
+        }
+        Ok(bindings)
+    }
+
+    /// An unlocked first save can use the lineage already named at genesis.
+    /// Independent patterns still receive fresh server-assigned lineages.
+    async fn root_lock(
+        &mut self,
+        address: &Address,
+        bundle: &SourceBundle,
+    ) -> Result<Option<Vec<u8>>> {
+        let row = match self.catalog_row(address, "space", space(address)?).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return Ok(None),
+            Err(e)
+                if e.downcast_ref::<crate::Failure>()
+                    .is_some_and(|f| f.0["status"] == "not-found") =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        let Some(root) = row["2"].as_str() else {
+            return Ok(None);
+        };
+        let request = CompileRequest {
+            entry: bundle.entry.clone(),
+            modules: bundle.modules.clone(),
+            lock: None,
+            lock_mode: commonfabric_core_compiler::LockMode::Init,
+            limits: Default::default(),
+        };
+        if let Ok(analysis) = resolve_bindings(&request)
+            && default_lineage(&analysis, &bundle.entry) == root
+        {
+            let lock = PlanLock::new(root.into())
+                .and_then(|l| l.to_json())
+                .map_err(|_| "Invalid root lineage")?;
+            return Ok(Some(lock.into_bytes()));
+        }
+        Ok(None)
+    }
+
+    pub async fn save(&mut self, address: &Address, mut save: Save) -> Result<Json> {
         self.check_authority(address)?;
         let id = save.event_id;
         let condition = match save.condition {
@@ -33,6 +100,15 @@ impl Client {
             }
             Condition::Revision(n) => WireCondition::ExpectedRevision(n),
         };
+        if address.space() == Some(self.principal().as_str())
+            && matches!(save.condition, Condition::First)
+            && save.bundle.lock.is_none()
+            && !save.update_lock
+            && let Some(lock) = self.root_lock(address, &save.bundle).await?
+        {
+            save.bundle.lock = Some(lock);
+            save.update_lock = true;
+        }
         let options = Options {
             condition: Some(condition),
             client_event_id: Some(id.to_vec()),
@@ -46,7 +122,8 @@ impl Client {
             (true, true) => LockMode::Update,
             (false, true) => return Err(usage("Updating a lock requires an input lock").into()),
         };
-        let args = json!({"entry":save.bundle.entry,"condition":format!("{condition:?}")});
+        let entry = save.bundle.entry.clone();
+        let args = json!({"entry":entry,"condition":format!("{condition:?}")});
         let bytes = SourceMessage::SavePattern {
             request_id: 1,
             space: space(address)?.to_vec(),
@@ -55,7 +132,12 @@ impl Client {
             expected_plan_hash: None,
         }
         .encode_with(&options)
-        .ok_or("Invalid source request")?;
+        .ok_or_else(|| {
+            crate::bundle::invalid_bundle(
+                &entry,
+                "Source request exceeds the wire limits or is invalid",
+            )
+        })?;
         if save.check {
             let reply = self.exchange(bytes).await?;
             self.saved(&reply, id, true, address)
@@ -123,7 +205,12 @@ impl Client {
                 reply["receipt"] = receipt;
                 ("committed", diagnostics)
             }
-            SaveResult::Rejected { diagnostics } => ("rejected", diagnostics),
+            SaveResult::Rejected { diagnostics } => {
+                if reply["class"].is_null() || reply["class"] == "compile" {
+                    reply["class"] = json!("invalid");
+                }
+                ("rejected", diagnostics)
+            }
             SaveResult::Busy { retry_after_ms } => {
                 reply["retry_after_ms"] = json!(retry_after_ms);
                 ("busy", vec![])
@@ -137,7 +224,13 @@ impl Client {
             {
                 ("checked", vec![])
             }
-            SaveResult::Refused => ("refused", vec![]),
+            SaveResult::Refused => {
+                // A session can hide an inaccessible target before directory dispatch.
+                if reply["class"].is_null() {
+                    reply["class"] = json!("not-found");
+                }
+                ("refused", vec![])
+            }
             SaveResult::Fault => ("fault", vec![]),
             _ => return Err("Unexpected install or plan claim".into()),
         };
@@ -148,7 +241,7 @@ impl Client {
                 .map(|d| {
                     json!({
                         "file": d.file, "line": d.line, "column": d.column,
-                        "severity": format!("{:?}",d.severity), "rule": d.rule, "message": d.message
+                        "severity": format!("{:?}",d.severity), "rule": d.rule, "code": d.rule, "message": d.message
                     })
                 })
                 .collect(),
