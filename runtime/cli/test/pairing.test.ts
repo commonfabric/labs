@@ -35,8 +35,10 @@ describe("pairing", () => {
 
     beforeEach(async () => {
       directory = await Deno.makeTempDir({ prefix: "cf-pairing-" });
-      const pkcs8 = await Identity.generateKeyFile();
-      served = { pkcs8, did: (await Identity.fromKeyFile(pkcs8)).did() };
+      const identity = await Identity.fromRaw(
+        crypto.getRandomValues(new Uint8Array(32)),
+      );
+      served = { pkcs8: identity.toKeyFile(), did: identity.did() };
       sent = [];
       answer = () =>
         Response.json({
@@ -79,8 +81,31 @@ describe("pairing", () => {
         const target = `${directory}/identity.key`;
 
         expect(await refusal(pair(target))).toMatch(
-          /without a key cf can use/,
+          /returned a key this device cannot read/,
         );
+        await expect(Deno.lstat(target)).rejects.toThrow(Deno.errors.NotFound);
+      });
+
+      it("keeps nothing when the service hands over an ML-DSA-65 seed, beside an Ed25519 key or alone", async () => {
+        const target = `${directory}/identity.key`;
+        for (const mldsa65Did of [false, true]) {
+          const pkcs8 = Identity.generateKeyFile({ mldsa65Did });
+          served = { pkcs8, did: (await Identity.fromKeyFile(pkcs8)).did() };
+
+          expect(await refusal(pair(target))).toMatch(
+            /returned an ML-DSA-65 seed/,
+          );
+          await expect(Deno.lstat(target)).rejects.toThrow(
+            Deno.errors.NotFound,
+          );
+        }
+      });
+
+      it("keeps nothing when the key is not the one the service names", async () => {
+        served.did = Identity.generateMldsa65().did();
+        const target = `${directory}/identity.key`;
+
+        expect(await refusal(pair(target))).toMatch(/a different identity/);
         await expect(Deno.lstat(target)).rejects.toThrow(Deno.errors.NotFound);
       });
 

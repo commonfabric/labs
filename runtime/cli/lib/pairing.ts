@@ -15,6 +15,7 @@
 
 import { Identity, type PrincipalDID } from "@commonfabric/identity";
 import {
+  identityOfRedeemedKey,
   LoomPairingError,
   normalizePairingCode,
   redeemPairingCode,
@@ -68,29 +69,21 @@ export async function pairWithService(options: PairOptions): Promise<Paired> {
   const held = await existingIdentity(options.keyfile);
   if (held === undefined) await preparePlace(options.keyfile);
   let pkcs8: Uint8Array;
-  let named: string | null;
+  let did: PrincipalDID;
   try {
-    ({ pkcs8, did: named } = await redeemPairingCode(
-      { code, loomUrl },
+    const request = { code, loomUrl };
+    const key = await redeemPairingCode(
+      request,
       { name: "cf", platform: Deno.build.os },
       options.fetch,
-    ));
+    );
+    pkcs8 = key.pkcs8;
+    did = (await identityOfRedeemedKey(request, key)).did();
   } catch (error) {
     if (error instanceof LoomPairingError) {
       throw new PairingError(error.message);
     }
     throw error;
-  }
-  const identity = await Identity.fromKeyFile(pkcs8).catch(() => undefined);
-  if (identity === undefined) {
-    throw new PairingError("The service answered without a key cf can use.");
-  }
-  const did = identity.did();
-  if (named !== null && named !== did) {
-    throw new PairingError(
-      `The service named ${named} but handed over the key of ${did}; cf ` +
-        "keeps neither.",
-    );
   }
   if (held !== undefined) {
     if (held === did) return { did, wrote: false };

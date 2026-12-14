@@ -25,6 +25,7 @@ export const DEFAULT_LOOM_URL = "http://localhost:9900";
 const PAIRING_LINK_PREFIX = "#pair=";
 
 import {
+  identityOfRedeemedKey,
   LoomPairingError,
   type LoomPairingFailure,
   type LoomPairingRequest,
@@ -35,6 +36,7 @@ import {
 } from "@commonfabric/runner/pairing";
 
 export {
+  identityOfRedeemedKey,
   LoomPairingError,
   type LoomPairingFailure,
   type LoomPairingRequest,
