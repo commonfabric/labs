@@ -364,6 +364,16 @@ impl Execution<'_> {
         }
         if let Some(ui) = &installed.ui {
             ui.bind(plan, &mut policy, &store, actor)?;
+        } else if plan
+            .policies
+            .values()
+            .any(|p| p.authorized_writers.is_some())
+        {
+            Ui {
+                inputs: None,
+                edits: Default::default(),
+            }
+            .bind(plan, &mut policy, &store, actor)?;
         }
         if !configured || (!bindings.is_empty() && policy.inputs.is_empty()) {
             bind_inputs(
@@ -419,6 +429,10 @@ impl Execution<'_> {
             principal: did(&principal),
             id: peer.map_or_else(Vec::new, |p| p.id.to_vec()),
         };
+        if !plan.rules.is_empty() && installed.branch.is_none() {
+            let (caller, _) = policy.session(&session, 0, &labels).ok()?;
+            self.join_responses(installed, instance, &caller, &mut world, &mut labels)?;
+        }
         let homes = &self.application.homes;
         let fallback = homes.attach(actor, peer.map(|p| &p.verified), plan, &mut world);
         let home_inputs = if fallback.needs_binding() {

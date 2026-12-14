@@ -675,6 +675,11 @@ impl DerivedRequests {
         Ok(report)
     }
 
+    /// A refused request has no outbox entry or response row.
+    pub fn refusal(&self, key: &DerivedRequestKey) -> Option<&DerivedFailure> {
+        self.errors.get(key).map(|e| &e.0)
+    }
+
     /// Consumes the dispatcher's logged response by ingress. A late response
     /// can settle only the row that still names its request ID.
     pub fn receive(&self, outbox: &mut Outbox, mut event: QueuedEvent) -> Result<BatchReport> {
@@ -728,6 +733,12 @@ impl DerivedRequests {
                         row.fields.insert(10, Value::Bytes(payload.clone()));
                         1
                     } else {
+                        let error = match &response.response {
+                            OutboxResponse::Error(f) => format!("{f:?}"),
+                            OutboxResponse::Unknown => "Unknown".into(),
+                            _ => return Err(invalid_row()),
+                        };
+                        row.fields.insert(10, Value::Bytes(error.into_bytes()));
                         2
                     };
                     row.fields.insert(8, Value::Int(state));

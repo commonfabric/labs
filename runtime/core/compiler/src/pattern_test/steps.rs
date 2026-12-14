@@ -172,6 +172,22 @@ impl Context<'_> {
         let m = self.module;
         let mut c = m.call(e)?;
         let bad = || m.error(e.span(), "invalid test step or outcome");
+        if m.function(&c.callee) == Some("mock") {
+            let args = m.args(c, 2)?;
+            let Expression::ObjectExpression(o) = args[1] else {
+                return Err(bad());
+            };
+            let [ObjectPropertyKind::ObjectProperty(p)] = o.properties.as_slice() else {
+                return Err(bad());
+            };
+            let value = m.string(&p.value)?;
+            let reply = match p.key.static_name().as_deref() {
+                Some("ok") => Ok(value),
+                Some("error") => Err(value),
+                _ => return Err(bad()),
+            };
+            return Ok(Action::Mock(m.string(args[0])?, reply));
+        }
         if m.function(&c.callee) == Some("wait") {
             let arg = m.args(c, 1)?[0];
             let fail = || {

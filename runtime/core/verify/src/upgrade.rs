@@ -174,32 +174,72 @@ impl<'a> LockSnapshot<'a> {
     }
 }
 
-// A derived request reserves its effect, rule and entire response layout
-// under one relation number. The response's wire positions are intrinsic.
-fn fixed_response(plan: &ExecutablePlan, id: RelationId) -> bool {
-    let relation = &plan.relations[&id];
-    plan.effects
-        .get(&EffectId(id.0))
-        .is_some_and(|effect| effect.repeatable && effect.response == relation.row_type)
-        && plan
-            .rules
-            .get(&RuleId(id.0))
-            .is_some_and(|rule| matches!(rule.trigger, RuleTrigger::Demand { .. }))
-        && relation.fields.len() == 11
-        && relation
-            .fields
-            .iter()
-            .enumerate()
-            .all(|(i, (&field, slot))| {
-                field.0 as usize == i
-                    && slot.ty.optional == (i >= 9)
-                    && plan.types[slot.ty.ty.0 as usize]
-                        == if matches!(i, 3 | 4 | 6 | 8 | 9) {
-                            TypeDef::Int
-                        } else {
-                            TypeDef::Bytes
-                        }
-            })
+/// A request reserves its effect, rule and entire response layout under
+/// one relation number. Only these intrinsic layouts omit per-field locks.
+pub fn fixed_response(plan: &ExecutablePlan, id: RelationId) -> bool {
+    let Some(relation) = plan.relations.get(&id) else {
+        return false;
+    };
+    let Some(effect) = plan.effects.get(&EffectId(id.0)) else {
+        return false;
+    };
+    let Some(rule) = plan.rules.get(&RuleId(id.0)) else {
+        return false;
+    };
+    if effect.response != relation.row_type
+        || relation.source != RelationSource::Stored
+        || relation.scope != Scope::PerSpace
+    {
+        return false;
+    }
+    let dialog = match (&rule.trigger, effect.repeatable, relation.fields.len()) {
+        (RuleTrigger::Change, false, 13) => true,
+        (RuleTrigger::Demand { .. }, true, 11 | 12) => false,
+        _ => return false,
+    };
+    relation
+        .fields
+        .iter()
+        .enumerate()
+        .all(|(i, (&field, slot))| {
+            if field.0 as usize != i || slot.ty.optional != (i >= if dialog { 5 } else { 9 }) {
+                return false;
+            }
+            let Some(ty) = plan.types.get(slot.ty.ty.0 as usize) else {
+                return false;
+            };
+            if i == if dialog { 12 } else { 11 } {
+                let TypeDef::Record { fields } = ty else {
+                    return false;
+                };
+                let has = |key, optional, expected: TypeDef| {
+                    fields.get(&key).is_some_and(|f| {
+                        f.optional == optional && plan.types.get(f.ty.0 as usize) == Some(&expected)
+                    })
+                };
+                return has(1, false, TypeDef::Bool)
+                    && if dialog {
+                        fields.len() == 2
+                            && fields.get(&0).is_some_and(|f| {
+                                !f.optional
+                                    && matches!(
+                                        plan.types.get(f.ty.0 as usize),
+                                        Some(TypeDef::Array { .. })
+                                    )
+                            })
+                    } else {
+                        fields.len() == 3
+                            && has(0, true, TypeDef::String)
+                            && fields.get(&2).is_some_and(|f| f.optional)
+                    };
+            }
+            let number = if dialog {
+                matches!(i, 0 | 1 | 2 | 4 | 9 | 10)
+            } else {
+                matches!(i, 3 | 4 | 6 | 8 | 9)
+            };
+            *ty == if number { TypeDef::Int } else { TypeDef::Bytes }
+        })
 }
 
 /// The exact locks from the stored and freshly compiled bundles.

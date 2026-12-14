@@ -371,7 +371,7 @@ impl Module<'_> {
             } else if spec == MODULE
                 && matches!(
                     export.as_str(),
-                    "test" | "button" | "field" | CONTROL_FUNCTION | "wait" | "including"
+                    "test" | "button" | "field" | CONTROL_FUNCTION | "wait" | "mock" | "including"
                 )
             {
                 self.functions.insert(local, export);

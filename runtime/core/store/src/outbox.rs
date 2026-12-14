@@ -266,6 +266,11 @@ impl Outbox {
         })
     }
 
+    /// External events and connector responses must share one ingress allocator.
+    pub fn admission_mut(&mut self) -> &mut EventAdmission<'static> {
+        &mut self.admission
+    }
+
     pub fn store(&self) -> &Store {
         self.admission.store()
     }

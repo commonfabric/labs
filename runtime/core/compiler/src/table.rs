@@ -183,6 +183,11 @@ pub fn language() -> Table {
         ("WritePolicyAnyOf", "type", &[2][..]),
         ("cfcAtom", "const", &[0][..]),
         ("cfcPattern", "const", &[0][..]),
+        ("generateText", "function", &[0][..]),
+        ("generateObject", "function", &[1][..]),
+        ("fetchText", "function", &[0][..]),
+        ("fetch", "function", &[0, 0][..]),
+        ("llmDialog", "function", &[0][..]),
         ("embed", "function", &[1][..]),
         ("exchangeRule", "function", &[1][..]),
         ("exchangeRules", "function", &[1][..]),
@@ -1186,3 +1191,6 @@ pub fn language() -> Table {
         writes,
     }
 }
+
+/// Public fields shared by type checking and dialog projection.
+pub(crate) const DIALOG_FIELDS: [&str; 2] = [stringify!(messages), stringify!(pending)];

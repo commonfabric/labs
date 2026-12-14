@@ -202,6 +202,17 @@ describe("T-LANG-20", () => {
     const printed = JSON.parse(new TextDecoder().decode(stdout));
     const expected = declarations(ts);
     expect(printed.exports).toEqual(expected.exports);
+    for (
+      const name of [
+        "generateText",
+        "generateObject",
+        "fetchText",
+        "fetch",
+        "llmDialog",
+      ]
+    ) {
+      expect(printed.exports[name].type_only).toBe(false);
+    }
     expect(printed.members).toEqual(expected.members);
     // Pin the narrower row component declarations separately from the
     // host's cell-aware JSX attributes. All other entries must agree exactly.

@@ -23,6 +23,7 @@ use std::{
 };
 
 mod controls;
+mod effects;
 mod execution;
 mod gesture;
 mod setup;
@@ -237,7 +238,8 @@ struct Runner<'a> {
     // Steps and ephemeral rows use session indices. Durable rows use the principal.
     session_principals: Vec<usize>,
     instances: Vec<Instance<'a>>,
-    store: Store,
+    store: effects::Writer,
+    effects: effects::Effects,
     labels: LabelDictionary,
     public: u32,
     seed: [u8; 32],
@@ -287,9 +289,13 @@ impl Runner<'_> {
 
     fn step(&mut self, action: &Action) -> Result<()> {
         match action {
+            Action::Mock(s, r) => {
+                self.effects.mock(s, r.clone());
+                Ok(())
+            }
             Action::Wait(ms) => {
                 self.time = self.time.checked_add(*ms).ok_or("clock overflow")?;
-                Ok(())
+                self.settle()
             }
             Action::See(actor, target, params, expected) => {
                 let params = params

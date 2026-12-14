@@ -3,7 +3,20 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
-mod support;
+#[allow(dead_code)]
+#[path = "../../tests/browser/fixture.rs"]
+mod fixture;
+#[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
+#[allow(dead_code)]
+#[path = "support/socket.rs"]
+mod socket;
+
+#[path = "support/bundle.rs"]
+mod bundle;
+#[path = "support/gesture.rs"]
+mod gesture;
 
 use commonfabric_core_abi::event_arguments;
 use commonfabric_core_compiler::CompiledPlan;
@@ -11,8 +24,8 @@ use commonfabric_core_exec::{Reference, Value};
 use commonfabric_core_ir::plan::decode_executable;
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_server::protocol::{Outcome, Reason, ReasonClass};
+use gesture::*;
 use serde_json::json;
-use support::gesture::*;
 
 const COUNTER: &str = r#"
 import { handler, pattern, UI, type PatternState, type PerSpace, type Default } from "@commonfabric/pattern-language";
@@ -763,4 +776,462 @@ async fn direct_provider_edit_reaches_only_the_authorized_member_viewer() {
         assert_eq!(app.view(viewer).one("nav").text, expected);
     }
     app.shutdown().await;
+}
+
+#[tokio::test]
+async fn reviewed_owner_write_consumes_one_durable_claim() {
+    fn now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+    use commonfabric_core_abi::space::{Nonce, Review};
+    use commonfabric_core_exec::{cfc::ReviewTarget, client::session_key};
+    use commonfabric_core_ir::{bundle::content_hash, plan::atom_kind};
+    use commonfabric_core_server::{
+        auth::Auth,
+        http::serve_directory,
+        protocol::{ClientMessage, EventMessage, ServerMessage},
+    };
+    use commonfabric_core_store::{
+        binding::{SourceFiles, SourcePlan, Store},
+        labels::{ConsumedClaim, LabelStore},
+    };
+    use futures_util::{SinkExt, StreamExt};
+    use socket::{hex, key};
+    use tokio_tungstenite::tungstenite::Message;
+    async fn exchange(socket: &mut socket::Socket, bytes: Vec<u8>) -> Vec<u8> {
+        socket.send(Message::Binary(bytes.into())).await.unwrap();
+        socket.next().await.unwrap().unwrap().into_data().to_vec()
+    }
+    let source = r#"import {pattern,handler,type PatternState,type Default,type Cfc,type CurrentPrincipal,type TrustedActionWrite} from "@commonfabric/pattern-language";
+    type State={saved:Cfc<TrustedActionWrite<Default<string,"">,typeof save,"Save","SaveSurface">,{ownerPrincipal:CurrentPrincipal}>};
+    const save=handler<{},State>((_,s)=>{s.saved="saved";});
+    export default pattern((s:PatternState<State>)=>({save:save(s),saved:s.saved}));"#;
+    let compiled = compile(source);
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let (&verb, export) = plan.interface.verbs.iter().next().unwrap();
+    let (&relation, contract) = plan
+        .relations
+        .iter()
+        .find_map(|(id, r)| {
+            let policy = r.fields.values().next()?.write_ceiling?;
+            Some((
+                id,
+                plan.policies[&policy]
+                    .condition(atom_kind::UI_ACTION)?
+                    .ui_contract()?,
+            ))
+        })
+        .unwrap();
+    let template = ReviewTarget::template_hash(export.handler, &contract);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("public")).unwrap();
+    installed::synthetic(root, 7, &plan);
+    installed::writer(root, 7, 2);
+    let db = installed::path(root, 7);
+    let mut store = Store::open(&db).unwrap();
+    let instance = *store
+        .configured_instance(plan.header.lineage)
+        .unwrap()
+        .as_bytes();
+    let files = SourceFiles {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.as_bytes().to_vec())].into(),
+        lock: compiled.updated_lock.to_json().unwrap().into_bytes(),
+    };
+    store
+        .install_plans_with_source(
+            &[SourcePlan {
+                plan: &plan,
+                entry: &files.entry,
+                export: "default",
+                debug: None,
+            }],
+            &files.record("compiler-1").unwrap(),
+            Some(&files),
+        )
+        .unwrap();
+    let position = store
+        .reader()
+        .unwrap()
+        .read(|s| Ok(s.image_positions()?.space_position))
+        .unwrap();
+    store.park().unwrap();
+    let row = session_key(instance, relation, 0);
+    let space = installed::id(7);
+    let hash = hex(&compiled.plan_hash);
+    let mut replay = None;
+    let mut accepted = None;
+    let mut denied = None;
+    for restart in [false, true] {
+        let settings = serde_json::from_value(json!({"reviewed_actions": [{
+            "plan": hash, "verb": verb.0, "template": template,
+            "action": "Save", "purpose": "save", "inputs": {}
+        }]}))
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, done) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(serve_directory(
+            listener,
+            root.join("public"),
+            Auth::new(key(99), Default::default()).unwrap(),
+            root.join("spaces"),
+            settings,
+            Default::default(),
+            async {
+                let _ = done.await;
+            },
+        ));
+        for signer in if restart { vec![1] } else { vec![2, 1] } {
+            let mut ws = socket::authenticate(addr, 7, signer).await;
+            let invoke = async |ws: &mut socket::Socket, n: u8, evidence: Option<Vec<u8>>| {
+                let m = EventMessage {
+                    space: space.to_vec(),
+                    instance: instance.to_vec(),
+                    handler: verb.0,
+                    client_event_id: vec![n; 32],
+                    plan: None,
+                    created_at_ms: now() as f64,
+                    arguments: vec![0; 4],
+                    evidence,
+                    session_values: vec![],
+                    owning_row: None,
+                    dependencies: vec![],
+                };
+                let reply = exchange(ws, ClientMessage::Event(m).encode().unwrap()).await;
+                let ServerMessage::Frame(frame) = ServerMessage::decode(&reply).unwrap() else {
+                    panic!("expected a receipt")
+                };
+                frame.outcomes[0].kind.clone()
+            };
+            if restart {
+                assert!(
+                    matches!(invoke(&mut ws,9,replay.take()).await,Outcome::Refused{reason} if reason.class()==ReasonClass::Evidence)
+                );
+                continue;
+            }
+            let mut request = Review {
+                request_id: 5,
+                space_id: space,
+                verb_id: 1,
+            }
+            .encode()
+            .unwrap();
+            // The fourth field selects a pattern instance for review.
+            request[6..10].copy_from_slice(&96u32.to_le_bytes());
+            request[10..14].copy_from_slice(&4u32.to_le_bytes());
+            request[65..69].copy_from_slice(&verb.0.to_le_bytes());
+            request.extend([4, 32, 0, 0, 0]);
+            request.extend(instance);
+            let nonce = Nonce::decode(&exchange(&mut ws, request).await)
+                .unwrap()
+                .nonce;
+            let sign = |action: &str, surface: &str| {
+                let payload = json!({
+                    "plan_hash": hash, "template_hash": surface, "action_node": action,
+                    "instance": hex(&instance), "owning_row": hex(row.id.as_bytes()),
+                    "positions": {"space": position}, "disclosed_digest": hex(&content_hash(b"[]")),
+                    "user_inputs": {}, "nonce": hex(&nonce), "gesture_time": now()
+                })
+                .to_string();
+                let signature = key(signer)
+                    .try_sign(format!("cf-gesture\n{payload}").as_bytes())
+                    .unwrap()
+                    .to_vec();
+                serde_json::to_vec(&json!({"signature":signature,"payload":payload})).unwrap()
+            };
+            let proof = sign("Save", &template);
+            if signer == 2 {
+                denied = Some(nonce);
+                let outcome = invoke(&mut ws, 3, Some(proof)).await;
+                assert!(
+                    matches!(&outcome,Outcome::Refused{reason} if reason.class()==ReasonClass::Policy),
+                    "{outcome:?}"
+                );
+                continue;
+            }
+            for (n, input) in [
+                (4, None),
+                (5, Some(sign("Other", &template))),
+                (6, Some(sign("Save", &hex(&[8; 32])))),
+                (7, Some(proof.clone())),
+                (8, Some(proof.clone())),
+            ] {
+                let outcome = invoke(&mut ws, n, input).await;
+                if n == 7 {
+                    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+                } else {
+                    assert!(
+                        matches!(&outcome,Outcome::Refused{reason} if reason.class()==ReasonClass::Evidence),
+                        "{n} {outcome:?}"
+                    );
+                }
+            }
+            accepted = Some(nonce);
+            replay = Some(proof);
+        }
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(
+            LabelStore::open(&store)
+                .unwrap()
+                .is_consumed(&ConsumedClaim {
+                    class: 0,
+                    id: accepted.unwrap()
+                })
+        );
+        assert!(
+            !LabelStore::open(&store)
+                .unwrap()
+                .is_consumed(&ConsumedClaim {
+                    class: 0,
+                    id: denied.unwrap()
+                })
+        );
+        store.park().unwrap();
+    }
+}
+
+#[path = "support/connectors.rs"]
+mod connectors;
+
+#[tokio::test]
+async fn compiled_fetch_subscribes_to_the_author_output() {
+    use commonfabric_core_exec::outbox::derived::Site;
+    use commonfabric_core_kernel::Atom;
+    use commonfabric_core_server::{
+        auth::Auth, directory::Directory, http::serve, protocol::ServerMessage,
+    };
+    use commonfabric_core_store::{
+        binding::Store,
+        labels::{Grant, LabelStore},
+    };
+    use socket::{hex, key};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        time::{Duration, timeout},
+    };
+
+    let source = r#"import {pattern,fetchText,type PatternState,type Default} from "@commonfabric/pattern-language";
+export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
+ const page=fetchText({url:s.path,maxRequests:1});
+ return {answer:page.result ?? "waiting"};
+});"#;
+    let compiled = compile(source);
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let (&rule, _) = plan.rules.first_key_value().unwrap();
+    let view = plan.interface.outputs.first_key_value().unwrap().0;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("public")).unwrap();
+    installed::synthetic(root, 7, &plan);
+    use commonfabric_core_store::binding::{SourceFiles, SourcePlan};
+    let mut store = Store::open(installed::path(root, 7)).unwrap();
+    let instance = *store
+        .configured_instance(plan.header.lineage)
+        .unwrap()
+        .as_bytes();
+    let files = SourceFiles {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.as_bytes().to_vec())].into(),
+        lock: compiled.updated_lock.to_json().unwrap().into_bytes(),
+    };
+    store
+        .install_plans_with_source(
+            &[SourcePlan {
+                plan: &plan,
+                entry: &files.entry,
+                export: "default",
+                debug: None,
+            }],
+            &files.record("compiler-1").unwrap(),
+            Some(&files),
+        )
+        .unwrap();
+    let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+    let site = Site::from_plan(&verified, instance, rule, "http").unwrap();
+    let sink = [7; 32];
+    let grant = [8; 32];
+    LabelStore::open(&store)
+        .unwrap()
+        .write(&mut store, |tx| {
+            tx.intern_class(Default::default())?;
+            tx.record_grant(Grant {
+                id: grant,
+                resource: sink,
+                kind: "send".into(),
+                grantee: Atom::User(key(1).did().to_string()),
+                deadline: None,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    store.park().unwrap();
+    let service = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = json!([{
+        "url":format!("http://{}/",service.local_addr().unwrap()), "sink_id":hex(&sink),
+        "connector":{"http":{"methods":["GET"]}}, "timeout_ms":5000, "max_response_bytes":4096,
+        "idempotent":true, "repeatable":true,
+        "bindings":[{"plan_hash":hex(&compiled.plan_hash),"effect":rule.0,"name":"http",
+            "site":hex(&site.call_site.0),"grant":hex(&grant),"lifetime_ms":60000,
+            "demand_installer":key(1).did().to_string()}]
+    }]);
+    let registry = connectors::registry(serde_json::from_value(config).unwrap())
+        .unwrap()
+        .unwrap();
+    let directory = Directory::with_effects(
+        &root.join("spaces"),
+        Default::default(),
+        std::sync::Arc::new(registry),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, done) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(serve(
+        listener,
+        root.join("public"),
+        Auth::new(key(99), Default::default()).unwrap(),
+        directory,
+        Default::default(),
+        async {
+            let _ = done.await;
+        },
+    ));
+    timeout(Duration::from_secs(10), async {
+        use commonfabric_core_server::protocol::{ClientMessage, SubscribeMessage, ViewWindow};
+        use futures_util::SinkExt;
+        let mut ws = signed_socket(addr, 1).await;
+        let subscribe = ClientMessage::Subscribe(SubscribeMessage {
+            sub_id: 1,
+            request_id: 42,
+            space: installed::id(7).to_vec(),
+            instance: instance.to_vec(),
+            view: view.0,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 1,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        });
+        ws.send(tokio_tungstenite::tungstenite::Message::Binary(
+            subscribe.encode().unwrap().into(),
+        ))
+        .await
+        .unwrap();
+        let response = socket::receive(&mut ws).await;
+        let ServerMessage::First(first) = response else {
+            panic!("{response:?}")
+        };
+        let has_text = |rows: &[u8], text: &str| {
+            let encoded: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            rows.windows(encoded.len()).any(|w| w == encoded)
+        };
+        assert!(has_text(&first.rows, "waiting"));
+        let (mut stream, _) = service.accept().await.unwrap();
+        let mut request = vec![];
+        while !request.ends_with(b"\r\n\r\n") {
+            assert!(request.len() < 4096);
+            assert!(stream.read_buf(&mut request).await.unwrap() > 0);
+        }
+        assert!(request.starts_with(b"GET /read HTTP/1.1"));
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+            .await
+            .unwrap();
+        drop(stream);
+        let mut position = first.positions.space;
+        while position < first.positions.space + 2 {
+            let ServerMessage::Frame(frame) = socket::receive(&mut ws).await else {
+                panic!("expected a position update")
+            };
+
+            let delta = &frame.deltas[0];
+            assert_eq!(delta.sub_id, 1);
+            position = delta.positions.space;
+            if position == first.positions.space + 2 {
+                assert!(has_text(&delta.delta, "hello"));
+            }
+        }
+        assert_eq!(position, first.positions.space + 2);
+
+        // A new subscriber reads the settled value even if this interval
+        // has no request budget left.
+        let mut reopened = signed_socket(addr, 1).await;
+        reopened
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                subscribe.encode().unwrap().into(),
+            ))
+            .await
+            .unwrap();
+        let ServerMessage::First(cached) = socket::receive(&mut reopened).await else {
+            panic!("expected the cached response")
+        };
+        assert_eq!(cached.positions.space, position);
+        assert!(has_text(&cached.rows, "hello"));
+    })
+    .await
+    .unwrap();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+async fn signed_socket(addr: std::net::SocketAddr, signer: u8) -> socket::Socket {
+    use commonfabric_core_abi::session::{ClientKind, Control, Open};
+    use commonfabric_core_server::{auth::PROTOCOL, lifecycle::open_bytes};
+    use futures_util::{SinkExt, StreamExt};
+    use socket::{Socket, key};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
+
+    let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
+    let (inner, _) = connect_async(request).await.unwrap();
+    let mut socket = Socket {
+        inner,
+        instance: [0; 32],
+    };
+    let challenge = socket.next().await.unwrap().unwrap().into_data();
+    let Control::Challenge {
+        identity, nonce, ..
+    } = Control::decode(&challenge).unwrap()
+    else {
+        panic!("Expected challenge");
+    };
+    assert_eq!(identity, key(99).did().as_str());
+    let open = Control::Open(Open {
+        kind: ClientKind::Row,
+        understands: vec!["base".into()],
+        requires: vec![],
+        client_nonce: [8; 16],
+        signing_key: key(signer).did().to_string(),
+        signature: key(signer)
+            .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
+            .unwrap()
+            .to_vec(),
+        chain: vec![],
+        scope: None,
+        client: None,
+    });
+    socket
+        .send(Message::Binary(open.encode().unwrap().into()))
+        .await
+        .unwrap();
+    let reply = socket.next().await.unwrap().unwrap().into_data();
+    assert!(matches!(
+        Control::decode(&reply).unwrap(),
+        Control::Welcome { .. }
+    ));
+    socket
 }

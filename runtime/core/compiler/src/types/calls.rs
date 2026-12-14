@@ -393,7 +393,8 @@ impl<'a> Checker<'a, '_> {
                         (self.file.clone(), span.start, 0)..(self.file.clone(), span.end, 0),
                     );
                     for ((module, start, _), (call, target, _)) in calls {
-                        if matches!(target, T::Verb(_))
+                        if (matches!(target, T::Verb(_))
+                            || matches!(target,T::Author(n) if n=="fetch"))
                             && self.facts.writes.contains(&(module.clone(), *start))
                         {
                             return Err(self.non_repeatable(call.span));
@@ -432,6 +433,82 @@ impl<'a> Checker<'a, '_> {
                 let obj = self.checked(x, &reasons)?;
                 let reason = self.member(obj, "reason", s)?;
                 self.reason(&reason, s)?
+            }
+            ("generateObject", [_], [x])
+            | ("generateText" | "fetchText" | "fetch" | "llmDialog", [], [x]) => {
+                let Expression::ObjectExpression(options) = x.get_inner_expression() else {
+                    return Err(self.error(s, "expected a literal request"));
+                };
+                let mut method = "GET";
+                let mut demand = true;
+                for p in &options.properties {
+                    let ObjectPropertyKind::ObjectProperty(p) = p else {
+                        return Err(self.error(s, "name each request field"));
+                    };
+                    match p.key.static_name().as_deref() {
+                        Some("method") if n == "fetch" => {
+                            let Expression::StringLiteral(m) = p.value.get_inner_expression()
+                            else {
+                                return Err(self.non_repeatable(s));
+                            };
+                            method = m.value.as_str();
+                        }
+                        Some("repeatable" | "allow_demand") => {
+                            demand &= matches!(p.value.get_inner_expression(),Expression::BooleanLiteral(b) if b.value)
+                        }
+                        _ => {}
+                    }
+                }
+                let request = self.expr(x, None)?;
+                if n == "llmDialog" {
+                    return Ok(T::record([
+                        (
+                            crate::table::DIALOG_FIELDS[0],
+                            T::record([
+                                ("role", T::String),
+                                ("state", T::String),
+                                ("text", T::String),
+                            ])
+                            .array(),
+                        ),
+                        ("pending", T::Bool),
+                        (
+                            "addMessage",
+                            T::Verb(T::record([("text", T::String)]).into()),
+                        ),
+                        ("stop", T::Verb(T::record([]).into())),
+                    ]));
+                }
+                let key = if n.starts_with("fetch") {
+                    "url"
+                } else {
+                    "prompt"
+                };
+                self.require(&request, &T::record([(key, T::String)]), s)?;
+                if method != "GET" {
+                    if !matches!(method, "POST" | "PUT" | "DELETE" | "PATCH") {
+                        return Err(self.non_repeatable(s));
+                    }
+                    self.write();
+                    return Ok(T::Void);
+                }
+                if !demand {
+                    return Err(self.non_repeatable(s));
+                }
+                let data = ts.first().cloned().unwrap_or(T::String);
+                self.stored(&data, s, "model response")?;
+                if n == "generateObject"
+                    && (!matches!(data, T::Record(_) | T::Row(..)) || !decodable(&data))
+                {
+                    return Err(
+                        self.error(s, "EFFECT-41 requires plain JSON data without references")
+                    );
+                }
+                T::record([
+                    ("error", T::String.optional()),
+                    ("pending", T::Bool),
+                    ("result", data.optional()),
+                ])
             }
             ("embed", _, [x]) => {
                 if let Expression::ObjectExpression(options) = x.get_inner_expression() {
@@ -946,5 +1023,16 @@ impl<'a> Checker<'a, '_> {
             }
             Ok(())
         })
+    }
+}
+
+fn decodable(t: &Ty) -> bool {
+    match t {
+        T::Bool | T::Number | T::String => true,
+        T::Record(fields) | T::Row(_, fields) => fields
+            .values()
+            .all(|f| f.attributes.is_empty() && decodable(&f.ty)),
+        T::Optional(t) | T::Array(t, _) => decodable(t),
+        _ => false,
     }
 }

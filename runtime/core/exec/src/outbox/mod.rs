@@ -2,6 +2,7 @@
 
 pub mod derived;
 pub mod dialog;
+pub mod native;
 pub use derived::{DerivedRequestKey, DerivedRequests, DerivedState, PayerConfig};
 
 use std::{cell::RefCell, collections::BTreeMap};

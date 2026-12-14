@@ -962,7 +962,7 @@ impl<'a> Lower<'a, '_> {
         })
     }
 
-    fn fork_projection(&mut self, f: &mut Frame) {
+    pub(super) fn fork_projection(&mut self, f: &mut Frame) {
         let locals = self.plan.functions[f.id.0 as usize].locals.clone();
         f.id = self.frame(&f.file, true).id;
         self.plan.functions[f.id.0 as usize].locals = locals;
@@ -1197,6 +1197,7 @@ impl<'a> Lower<'a, '_> {
                 f.context.insert(name.into(), v);
             }
         }
+        self.response_inputs(&mut f, &mut parameters, &mut inputs)?;
         for st in &body.body.statements[..body.body.statements.len() - 1] {
             self.statement(&mut f, st)?
         }
@@ -1481,6 +1482,18 @@ impl<'a> Lower<'a, '_> {
             } else {
                 compact(&mut f.block, &mut inputs, &mut parameters)?
             };
+            // A response projection also depends on its request and the
+            // stored row selected by the request key.
+            for rule in self.plan.rules.values() {
+                if let Some(site) = self.plan.views.values().find(|v| v.query == rule.query)
+                    && site
+                        .inputs
+                        .difference(&self.plan.queries[&rule.query].inputs)
+                        .any(|v| matches!(v, ViewInput::Binding { .. }) && inputs.contains(v))
+                {
+                    inputs.extend(site.inputs.iter().cloned());
+                }
+            }
             let indexed = !sources.is_empty();
             let mut site = f.site();
             site.instruction -= if mapped { 1 } else { 2 };
@@ -1764,7 +1777,7 @@ impl<'a> Lower<'a, '_> {
 
 /// A projection has pure expressions and value-producing arms. Trace its returned row
 /// backwards so an unrelated column cannot introduce a binding or a label.
-fn compact(
+pub(super) fn compact(
     block: &mut Block,
     inputs: &mut Set<ViewInput>,
     parameters: &mut Vec<Parameter>,

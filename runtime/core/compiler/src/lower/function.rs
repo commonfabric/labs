@@ -24,6 +24,7 @@ pub(super) enum Binding {
     Mutable(LocalId, Value),
     EventPath(String, Vec<String>),
     Verb(HandlerId),
+    Dialog(Map<String, Binding>),
 }
 
 #[derive(Clone)]
@@ -151,6 +152,10 @@ impl Frame {
                         .ok_or_else(|| self.fail("use a named binding"))?
                         .into_owned();
                     let field = match &b {
+                        Binding::Dialog(m) => m
+                            .get(&name)
+                            .cloned()
+                            .ok_or_else(|| self.fail("unknown dialog output"))?,
                         Binding::State => Binding::Field(name),
                         Binding::Row(rel, row) => Binding::Column(*rel, *row, name),
                         Binding::Context => Binding::ContextField(name),
@@ -352,6 +357,7 @@ impl<'a> Lower<'a, '_> {
         match e.get_inner_expression() {
             Expression::Identifier(id) => f.env.get(&self.graph.symbol(&f.file, id)?).cloned(),
             Expression::StaticMemberExpression(m) => match self.binding(f, &m.object)? {
+                Binding::Dialog(fields) => fields.get(m.property.name.as_str()).cloned(),
                 Binding::State => Some(Binding::Field(m.property.name.to_string())),
                 Binding::Context => Some(Binding::ContextField(m.property.name.to_string())),
                 Binding::Event => Some(Binding::EventField(m.property.name.to_string())),
@@ -1700,6 +1706,22 @@ impl<'a> Lower<'a, '_> {
                     {
                         continue;
                     }
+                    if let Expression::CallExpression(c) = e.get_inner_expression()
+                        && let Ty::Author(n) = self.graph.operation(&f.file, c)?
+                        && matches!(
+                            n.as_str(),
+                            "llmDialog" | "generateText" | "generateObject" | "fetchText" | "fetch"
+                        )
+                    {
+                        if n == "llmDialog" {
+                            let dialog = self.dialog(f, c)?;
+                            f.bind(&decl.id, dialog)?;
+                        } else {
+                            let value = self.expr(f, e)?;
+                            self.bind_value(f, &decl.id, value)?;
+                        }
+                        continue;
+                    }
                     let binding = if v.kind == VariableDeclarationKind::Let {
                         let k = decl
                             .id
@@ -2000,6 +2022,9 @@ impl<'a> Lower<'a, '_> {
                 let event = self.event_record(f, ty, args);
                 self.send_member(f, c.span, receiver, interface, verb, event);
                 Ok(())
+            }
+            Expression::CallExpression(c) if matches!(self.graph.operation(&f.file,c)?,Ty::Author(n) if n=="fetch") => {
+                self.enqueue_fetch(f, c)
             }
             Expression::CallExpression(c) if self.graph.writes(&f.file, c) => {
                 let Some(m) = c.callee.as_member_expression() else {
