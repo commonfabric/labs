@@ -338,6 +338,11 @@ impl<'a> Checker<'a, '_> {
                     return Err(self.bad(v.span, "ambient declaration"));
                 }
                 for d in &v.declarations {
+                    if let Some(id) = d.id.get_binding_identifier()
+                        && self.exchange.contains_key(&self.key(id)?)
+                    {
+                        continue;
+                    }
                     self.variable(d)?;
                 }
             }

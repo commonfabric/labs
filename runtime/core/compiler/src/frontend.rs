@@ -48,6 +48,37 @@ pub struct ModuleAnalysis {
     pub types: BTreeMap<u32, String>,
     pub imports: Vec<String>,
     pub references: Vec<AuthoringReference>,
+    /// Static declarations and references resolved during type checking.
+    #[serde(default, skip_serializing_if = "ExchangeAnalysis::is_empty")]
+    pub exchange: ExchangeAnalysis,
+}
+
+/// Subject-independent templates and the defining pair selected at each `PolicyOf` byte offset.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExchangeAnalysis {
+    pub policies: BTreeMap<String, PolicyManifest>,
+    pub references: BTreeMap<u32, PolicyReference>,
+}
+
+impl ExchangeAnalysis {
+    fn is_empty(&self) -> bool {
+        self.policies.is_empty() && self.references.is_empty()
+    }
+}
+
+/// The module and export that own a template, before binding a concrete space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyReference {
+    pub module: String,
+    pub symbol: String,
+    pub policy_digest: [u8; 32],
+}
+
+/// Analysis of a static declaration. Installation and evidence belong to the host and kernel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyManifest {
+    pub manifest: serde_json::Value,
+    pub policy_digest: [u8; 32],
 }
 
 #[derive(Debug, Clone)]
@@ -291,6 +322,13 @@ pub(crate) fn parse<'a>(
             .name()
             .and_then(|n| scopes.get_root_binding(n.into()))
         {
+            if !entry.is_type {
+                source
+                    .value_exports
+                    .entry(symbol)
+                    .or_default()
+                    .push(name.clone());
+            }
             Binding::Local(Access {
                 symbol,
                 properties: vec![],
@@ -712,6 +750,7 @@ impl Linker<'_> {
                 types: Default::default(),
                 imports: self.paths.values().cloned().collect(),
                 references: references.into_values().collect(),
+                exchange: ExchangeAnalysis::default(),
             },
         ))
     }

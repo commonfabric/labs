@@ -1,10 +1,10 @@
 # CFC examples and policy patterns
 
-**Wave 85c covers 4 of 17 suites and 26 of 264 original assertion steps.** Three
-new suites account for 18 steps. Staged Publish covers another eight. The 13
-blocked suites account for 238 steps and all 46 helper expectations. The native
-run passes **238/238 tests across 88 files**, including **8/8** tests in the
-four CFC suites. Native tests can group several original steps.
+**Wave 87b covers 4 of 17 suites and 26 of 264 original assertion steps.** The
+exchange work adds no passing suites. The 13 blocked suites account for 238
+steps and all 46 helper expectations. The native run passes **238/238 tests
+across 88 files**, including **8/8** tests in the four CFC suites. Native tests
+can group several original steps.
 
 The list names 13 example directories including the agent demo, plus four other
 targets. The 38 original test files contain **264 pattern assertion steps and 46
@@ -26,7 +26,7 @@ unrepresentable policy. Probe passes earn no credit toward a rebuild.
 | ------------------------------------------- | ---------: | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `examples/cfc-authorized-save/`             |          8 | Rebuilt & Passing | [cfc-authorized-save/main.test.tsx](cfc-authorized-save/main.test.tsx) · **2/2**                                                                                            |
 | `examples/cfc-authorship-chat/`             |          8 | Rebuilt & Passing | [cfc-authorship-chat/main.test.tsx](cfc-authorship-chat/main.test.tsx) · **1/1**                                                                                            |
-| `examples/cfc-exchange-rules/`              |         42 | Blocked           | LANG-27, PLAN-50, LABEL-13. `[Unresolved type] expected a value export` at `exchangeRule` in every defining module. See breakdown below.                                    |
+| `examples/cfc-exchange-rules/`              |         42 | Blocked           | PLAN-50, LABEL-13, LABEL-67. All eight probes stop at module policy installation. See the exchange rule breakdown.                                                          |
 | `examples/cfc-group-chat-demo/`             |    46 + 19 | Blocked           | LANG-25, LABEL-11. A signed profile save with `RepresentsCurrentUser` on the profile record gives `refused policy`.                                                         |
 | `examples/cfc-input-cell-demo/`             |         18 | Blocked           | LANG-23, LABEL-9, PLAN-50. Both entries give `[PLAN-50] unresolved Confidential policy on entry#default.secret`.                                                            |
 | `examples/cfc-render-policy-demo/`          |          5 | Blocked           | LANG-23, LABEL-9, PLAN-50. The health resource gives `[PLAN-50] unresolved Confidential policy on entry#default.content`. Trusted disclosure also needs release authority.  |
@@ -39,8 +39,8 @@ unrepresentable policy. Probe passes earn no credit toward a rebuild.
 | `examples/cfc-agent-prompt-injection-demo/` |         23 | Blocked           | EFFECT-39–41, EFFECT-43–44, EFFECT-46. `[Unresolved type] no authoring export agent`. The actual `llmDialog()` ceiling gives `[PLAN-61] unknown dialog option`.             |
 | `dev/test/cfc-trusted-write/`               |          9 | Blocked           | LANG-59, LIFE-78, LABEL-46–47. `[LIFE-78] unsupported or ill-typed pure test expression` binding `note.pinned` into the other pattern. Frozen has a separate blocker below. |
 | `apps/budget-tracker/confidential.tsx`      |          3 | Blocked           | LANG-23, LABEL-9, PLAN-50. `[PLAN-50] unresolved Confidential policy on entry#default.expenses.description`.                                                                |
-| `apps/redactor/policy.tsx`                  |    31 + 27 | Blocked           | LANG-27, PLAN-50, LABEL-13. `[Unresolved type] expected a value export` on `releaseRedactedDraft` at the call to `exchangeRule`.                                            |
-| `showcase/inductor/pool/pool-policy.tsx`    |          3 | Blocked           | LANG-27, PLAN-50, LABEL-13, LABEL-46–47. `[Unresolved type] expected a value export` on `releaseThresholdConsensus` at the call to `exchangeRule`.                          |
+| `apps/redactor/policy.tsx`                  |    31 + 27 | Blocked           | PLAN-50 at `probe.tsx:3:76` for `policy.tsx#redactionRules`. Both rules resolve. The kernel lacks module-policy exchange.                                                   |
+| `showcase/inductor/pool/pool-policy.tsx`    |          3 | Blocked           | PLAN-50 at `probe.tsx:3:76` for `pool-policy.tsx#poolRules`. The kernel lacks module-policy exchange. Writer and seal checks remain untested.                               |
 
 ## Wave 85c parity
 
@@ -95,24 +95,50 @@ establish shell gesture delivery or full LIFE-40 activation parity.
 
 ## Exchange rule breakdown
 
-All paths here are under
-[examples/cfc-exchange-rules](../../patterns/examples/cfc-exchange-rules/). Each
-probe uses the original rule declarations and rule set with a `Confidential`
-field referencing `PolicyOf<typeof rules>`. For imported rules the defining
-module stays separate. Every row is blocked at the same
-`[Unresolved type] expected a value export` on `exchangeRule` (LANG-27, PLAN-50,
-LABEL-13). Locations refer to the reduced probe.
+**Wave 87b rebuilds 0 of 11 test entries** across these eight examples, the two
+redactor entries and the pool policy entry. All 76 pattern steps and 27 redactor
+helper expectations remain blocked.
 
-| Original test stem    | Assertions | First location                 | Policy that must survive                                                                                                              |
-| --------------------- | ---------: | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `direct-release`      |          2 | `probe.tsx:3:37`               | Add the space reader alternative only with role evidence.                                                                             |
-| `imported-policy`     |          2 | `direct-release.tsx:2:37`      | Retain the defining module's identity and subject.                                                                                    |
-| `blessed-object`      |          3 | `probe.tsx:3:30`               | Release the object and counts from `countBallot` and refuse hand counts.                                                              |
-| `blessed-computation` |          4 | `probe.tsx:3:29`               | Release `tallyBallot` and refuse the other function and raw note.                                                                     |
-| `derived-release`     |          6 | `blessed-computation.tsx:2:29` | Keep the tally public through derivations and refuse a mix with private input.                                                        |
-| `custody-projector`   |          8 | `probe.tsx:3:30`               | Preserve the projector-only rule, proposal, incomplete seats and malformed or conflicting terms.                                      |
-| `custody-answer-room` |          9 | `probe.tsx:3:30`               | Preserve the seal input witness, seal-only release, write-once terms and published answer. The host must seal and publish the answer. |
-| `witnessed-chain`     |          8 | `probe.tsx:3:29`               | Require the submit → commit → tally witnesses. Refuse relay, appended vote, forged list and planted brief.                            |
+The [compiler](../../runtime/core/compiler/src/types/exchange.rs) resolves the
+exported constants, checks single ownership, and constructs a manifest for each
+set. The defining module's identity covers its source and transitive imports. A
+re-export keeps that identity. The compiler tests compare a nested witness
+manifest with a digest from `@commonfabric/data-model` and reject invalid
+declarations. This checks what the rule requires. No computation receives a
+stamp from these declarations.
+
+Each reduced `cf-row test --json` probe uses the original rule declarations and
+set, named placeholder functions for the referenced exports, and one
+`Confidential` field with `PolicyOf<typeof rules>`. The imported cases keep the
+defining module separate. Each invocation exits 2 with `CompileFailed` and zero
+tests. For example, the imported reader probe reports
+``[PLAN-50] cannot install module policy `direct-release.tsx#directReleaseRules`: kernel lacks module-policy exchange``.
+The table gives the location in `probe.tsx` and the exact defining pair in that
+diagnostic. The [original tests](../../patterns/examples/cfc-exchange-rules/)
+remain the acceptance criteria.
+
+| Original test stem    | Steps | Location | Defining pair                           | Required behavior                                                                               |
+| --------------------- | ----: | -------- | --------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `direct-release`      |     2 | 16:76    | `probe.tsx#directReleaseRules`          | Add the reader alternative only with role evidence for the owning space.                        |
+| `imported-policy`     |     2 | 3:76     | `direct-release.tsx#directReleaseRules` | Retain the defining module and bind the owning space.                                           |
+| `blessed-object`      |     3 | 20:76    | `probe.tsx#countRules`                  | Release the object and counts from `countBallot` and refuse hand counts.                        |
+| `blessed-computation` |     4 | 20:76    | `probe.tsx#ballotRules`                 | Release `tallyBallot` and refuse the other function and raw note.                               |
+| `derived-release`     |     6 | 3:76     | `blessed-computation.tsx#ballotRules`   | Retain release through derivation and refuse a mix with private input.                          |
+| `custody-projector`   |     8 | 20:76    | `probe.tsx#custodyRules`                | Preserve projector-only release, proposal, incomplete seats and malformed or conflicting terms. |
+| `custody-answer-room` |     9 | 31:76    | `probe.tsx#custodyRules`                | Require the seal witness, seal-only release, write-once terms and a host-published answer.      |
+| `witnessed-chain`     |     8 | 38:76    | `probe.tsx#ballotRules`                 | Require submit → commit → tally. Refuse relay, appended vote, forged list and planted brief.    |
+
+The [portable atom registry](../../runtime/core/ir/src/plan/policy.rs) and
+[kernel labels](../../runtime/core/kernel/src/lib.rs) lack a module policy
+reference and verified transformation witnesses. The kernel's
+[`ExchangeUnit`](../../runtime/core/kernel/src/factored.rs) combines three
+confidentiality expressions. It cannot match an access-specific role against a
+policy subject or verify the writers of all confidential inputs.
+[LABEL-67](../../docs/specs/compiled-row-runtime/08-labels-and-policy.md#the-kernel)
+reserves exchange decisions for the kernel. Emission therefore stops before
+creating a store. The tests do not exercise runtime approval or refusal of
+relays, forged lists, planted inputs, hand counts, raw prompts or custody
+publication.
 
 ## Remaining blockers
 
@@ -172,10 +198,10 @@ LABEL-13). Locations refer to the reduced probe.
 ## Reproduction
 
 From the repository root, build the native CLI and run all native tests with the
-default seed of zero. The four CFC suites also pass with seed 85. The blocked
-rows retain the Wave 85a diagnostics except where Wave 85c reached a later
-blocker. Reduced probes establish individual blockers only. No partial suite or
-probe contributes to the totals.
+default seed of zero. The four CFC suites also pass with seed 85. Wave 87b
+rechecks the three exchange targets. Other blocked rows retain the Wave 85a and
+85c diagnostics. Reduced probes establish individual blockers only. No partial
+suite or probe contributes to the totals.
 
 ```sh
 (cd runtime/core && cargo build -p commonfabric-core-cf-row)

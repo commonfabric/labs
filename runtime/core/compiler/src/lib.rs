@@ -27,7 +27,10 @@ pub mod table;
 mod types;
 
 pub use bundle::{SourceBundle, WireError};
-pub use frontend::{Analysis, AuthoringReference, ModuleAnalysis, collect_modules};
+pub use frontend::{
+    Analysis, AuthoringReference, ExchangeAnalysis, ModuleAnalysis, PolicyManifest,
+    PolicyReference, collect_modules,
+};
 pub use isolated::{SubprocessCompiler, compile_isolated};
 pub use limits::{Limits, MAX_MODULE_BYTES};
 pub use lock::{LockMode, PlanLock};

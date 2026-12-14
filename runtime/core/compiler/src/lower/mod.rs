@@ -160,6 +160,34 @@ fn build(
     if patterns.is_empty() {
         return Ok(None);
     }
+    // LABEL-13 requires a portable module reference and its manifest at installation.
+    for (module, info) in graph.analysis {
+        if let Some((&offset, policy)) = info.exchange.references.first_key_value() {
+            return Err(Error::at(
+                module,
+                &req.modules[module],
+                offset as usize,
+                "PLAN-50",
+                format!(
+                    "cannot install module policy `{}#{}`: kernel lacks module-policy exchange",
+                    policy.module, policy.symbol
+                ),
+            ));
+        }
+    }
+    if let Some((owner, name)) = graph.analysis.iter().find_map(|(owner, info)| {
+        info.exchange
+            .policies
+            .keys()
+            .next()
+            .map(|name| (owner, name))
+    }) {
+        return Err(Error::error(
+            owner,
+            "PLAN-50",
+            format!("cannot install exchange rules `{name}`: kernel lacks module-policy exchange"),
+        ));
+    }
     let selected = entry(&graph, &patterns)?;
     if let Some(types) = types {
         let root = &patterns[&selected];

@@ -209,6 +209,9 @@ impl<'a> Checker<'a, '_> {
                 }
                 TSTypeReference(r) => {
                     let origin = c.type_name(&r.type_name);
+                    if matches!(&origin, Some(Origin::Author(n)) if n == "PolicyOf") {
+                        return c.policy_reference(r);
+                    }
                     let wrapped =
                         matches!(&origin, Some(Origin::Author(n)) if wrapper(n).is_some());
                     let mut args = Vec::new();

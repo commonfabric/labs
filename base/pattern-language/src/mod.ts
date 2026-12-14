@@ -1,7 +1,14 @@
 /** The authoring imports for the compiled row language. */
 
 export type * from "@commonfabric/api/cfc-authoring";
-export { cfcAtom } from "@commonfabric/api/cfc-authoring";
+export {
+  cfcAtom,
+  cfcPattern,
+  exchangeRule,
+  exchangeRules,
+  THIS_POLICY,
+  v,
+} from "@commonfabric/api/cfc-authoring";
 
 /**
  * Declares that a handler accepts events from principals with the `sender`

@@ -3576,3 +3576,266 @@ fn cfc_components_keep_public_properties_and_a_public_text_ceiling() {
         assert!(verify_plan(&forged).is_err());
     }
 }
+
+const READER_RULES: &str = r#"
+import { cfcPattern, exchangeRule as rule, exchangeRules, THIS_POLICY, v } from "@commonfabric/pattern-language";
+export const release = rule({
+    appliesTo: THIS_POLICY,
+    pre: { integrity: [cfcPattern.hasRole(v("who"), THIS_POLICY.subject, "reader")] },
+    post: { addAlternatives: [cfcPattern.user(v("who"))] }
+});
+export const rules = exchangeRules([release]);
+"#;
+
+const WITNESSED_RULES: &str = r#"
+import { exchangeRule, exchangeRules, THIS_POLICY, type PolicyOf, type Confidential } from "@commonfabric/pattern-language";
+export const release = exchangeRule({
+    appliesTo: THIS_POLICY,
+    pre: { integrity: [{
+        type: "https://commonfabric.org/cfc/atom/TransformedBy",
+        identity: { kind: "verified", moduleIdentity: THIS_POLICY.moduleIdentity, symbol: "tally" },
+        inputWitness: {
+            type: "https://commonfabric.org/cfc/atom/TransformedBy",
+            identity: { kind: "verified", moduleIdentity: THIS_POLICY.moduleIdentity, symbol: "commit" },
+            inputWitness: {
+                type: "https://commonfabric.org/cfc/atom/TransformedBy",
+                identity: { kind: "verified", moduleIdentity: THIS_POLICY.moduleIdentity, symbol: "submit" }
+            }
+        }
+    }] },
+    post: { dropClause: true }
+});
+export const rules = exchangeRules([release]);
+export type Secret = Confidential<string, readonly [PolicyOf<typeof rules>]>;
+export const tally = (x: string): string => x;
+export const commit = (x: string): string => x;
+export const submit = (x: string): string => x;
+"#;
+
+fn analyzed_policy(req: &CompileRequest, file: &str) -> PolicyManifest {
+    let result = parity(req);
+    let CompileResponse::Analyzed {
+        analysis,
+        executable: None,
+        ..
+    } = result
+    else {
+        panic!("{result:?}")
+    };
+    analysis[file].exchange.policies["rules"].clone()
+}
+
+#[test]
+fn exchange_identity_follows_the_defining_export_and_its_dependencies() {
+    let mut req = request(
+        r#"
+        import type { Confidential, PolicyOf } from "@commonfabric/pattern-language";
+        import { shared } from "./bridge.ts";
+        export type Secret = Confidential<string, readonly [PolicyOf<typeof shared>]>;
+    "#,
+    );
+    req.modules.insert(
+        "bridge.ts".into(),
+        r#"export { rules as shared } from "./rules.ts";"#.into(),
+    );
+    req.modules.insert(
+        "rules.ts".into(),
+        format!("import './dep.ts';{READER_RULES}"),
+    );
+    req.modules
+        .insert("dep.ts".into(), "export const n = 1;".into());
+    let first = analyzed_policy(&req, "rules.ts");
+    let CompileResponse::Analyzed { analysis, .. } = parity(&req) else {
+        panic!()
+    };
+    let offset = req.modules["main.tsx"].find("PolicyOf<typeof").unwrap() as u32;
+    assert_eq!(
+        analysis["main.tsx"].exchange.references[&offset],
+        PolicyReference {
+            module: "rules.ts".into(),
+            symbol: "rules".into(),
+            policy_digest: first.policy_digest,
+        }
+    );
+    assert_eq!(first.manifest["symbol"], "rules");
+    let rule = &first.manifest["template"]["exchangeRules"][0];
+    assert_eq!(rule["name"], "release");
+    assert_eq!(
+        rule["preCondition"]["integrity"][0]["space"]["thisPolicyField"],
+        "subject"
+    );
+    assert_eq!(
+        rule["postCondition"]["confidentiality"][0]["subject"]["var"],
+        "who"
+    );
+    req.modules
+        .get_mut("main.tsx")
+        .unwrap()
+        .push_str("// consumer edit");
+    assert_eq!(first, analyzed_policy(&req, "rules.ts"));
+    req.modules
+        .get_mut("dep.ts")
+        .unwrap()
+        .push_str("// helper edit");
+    let changed = analyzed_policy(&req, "rules.ts");
+    assert_ne!(
+        first.manifest["moduleIdentity"],
+        changed.manifest["moduleIdentity"]
+    );
+    assert_ne!(first.policy_digest, changed.policy_digest);
+}
+
+#[test]
+fn exchange_preserves_witness_order_and_binds_the_manifest_digest() {
+    let policy = analyzed_policy(&request(WITNESSED_RULES), "main.tsx");
+    let rule = &policy.manifest["template"]["exchangeRules"][0];
+    let tally = &rule["preCondition"]["integrity"][0];
+    assert_eq!(tally["identity"]["symbol"], "tally");
+    assert_eq!(tally["inputWitness"]["identity"]["symbol"], "commit");
+    assert_eq!(
+        tally["inputWitness"]["inputWitness"]["identity"]["symbol"],
+        "submit"
+    );
+    assert_eq!(
+        rule["postCondition"]["confidentiality"],
+        serde_json::json!([])
+    );
+    // hashStringOf({ domain: "cfc/policy-manifest/v1", manifest }) in @commonfabric/data-model.
+    assert_eq!(
+        policy.policy_digest,
+        [
+            28, 90, 203, 32, 80, 129, 157, 47, 152, 78, 110, 14, 218, 182, 63, 19, 65, 58, 42, 90,
+            197, 241, 99, 105, 14, 120, 13, 134, 34, 21, 244, 34
+        ]
+    );
+}
+
+#[test]
+fn exchange_refuses_ambiguous_ownership_unbound_variables_and_forged_witnesses() {
+    for src in [
+        READER_RULES.replace("export const release", "const release"),
+        READER_RULES
+            .replace("export const rules = exchangeRules([release]);", "")
+            .replace(
+                "export const release",
+                "export const rules = exchangeRules([release]); export const release",
+            ),
+        WITNESSED_RULES.replace("dropClause: true", "dropClause: true as string"),
+        READER_RULES.replace("export const rules", "export let rules"),
+        READER_RULES.replace("[release]", "[release, release]"),
+        format!("{READER_RULES} export const other = exchangeRules([release]);"),
+        READER_RULES
+            .split("export const rules")
+            .next()
+            .unwrap()
+            .into(),
+        READER_RULES.replace("user(v(\"who\"))", "user(v(\"other\"))"),
+        READER_RULES.replace("THIS_POLICY.subject", "\"space\""),
+        READER_RULES.replace("appliesTo: THIS_POLICY", "appliesTo: {thisPolicy:true}"),
+        READER_RULES.replace("appliesTo:", "guard: {}, appliesTo:"),
+        READER_RULES.replace("pre:", "pre: {}, pre:"),
+        READER_RULES.replace("integrity:", "[\"integrity\"]:"),
+        WITNESSED_RULES.replace("export const submit", "const submit"),
+        WITNESSED_RULES.replace("THIS_POLICY.moduleIdentity", "\"pretend\""),
+        WITNESSED_RULES.replace("inputWitness:", "unknownWitness:"),
+        WITNESSED_RULES.replace("symbol: \"commit\"", "symbol: \"unlisted\""),
+        WITNESSED_RULES.replace("typeof rules", "typeof release"),
+        WITNESSED_RULES.replace("typeof rules", "typeof tally"),
+        WITNESSED_RULES.replace("dropClause: true", "dropClause: false"),
+    ] {
+        let result = check_types(&request(&src));
+        assert!(
+            matches!(&result, CompileResponse::Rejected(errors) if errors[0].rule == "LANG-27"),
+            "{result:?} for {src}"
+        );
+    }
+}
+
+#[test]
+fn exchange_seal_is_a_builtin_input_witness_and_the_only_recipient() {
+    let (start, _) = WITNESSED_RULES.split_once("inputWitness:").unwrap();
+    let src = format!(
+        r#"{start}inputWitness: {{
+        type: "https://commonfabric.org/cfc/atom/TransformedBy",
+        identity: {{kind: "builtin", builtinId: "cfc-custody-seal"}}
+    }} }}] }},
+    post: {{addAlternatives: [{{type: "https://commonfabric.org/cfc/atom/Builtin",name: "cfc-custody-seal"}}]}}
+    }});
+    export const rules = exchangeRules([release]);
+    export function tally(x: string): string {{ return x; }}
+    "#
+    );
+    let policy = analyzed_policy(&request(&src), "main.tsx");
+    let rule = &policy.manifest["template"]["exchangeRules"][0];
+    assert_eq!(
+        rule["preCondition"]["integrity"][0]["inputWitness"]["identity"]["builtinId"],
+        "cfc-custody-seal"
+    );
+    assert_eq!(
+        rule["postCondition"]["confidentiality"],
+        serde_json::json!([{
+            "type":"https://commonfabric.org/cfc/atom/Builtin","name":"cfc-custody-seal"
+        }])
+    );
+    for src in [
+        src.replace("builtinId: \"cfc-custody-seal\"", "builtinId: \"fake\""),
+        src.replace("name: \"cfc-custody-seal\"", "name: \"fake\""),
+        src.replace(
+            "exchangeRules([release]);",
+            "exchangeRules([release]) satisfies number;",
+        ),
+    ] {
+        assert!(matches!(
+            check_types(&request(&src)),
+            CompileResponse::Rejected(_)
+        ));
+    }
+}
+
+#[test]
+fn exchange_sets_cannot_take_ownership_of_imported_rules() {
+    let mut req = request(
+        r#"
+        import { exchangeRules } from "@commonfabric/pattern-language";
+        import { release } from "./policy.ts";
+        export const rules = exchangeRules([release]);
+    "#,
+    );
+    req.modules.insert("policy.ts".into(), READER_RULES.into());
+    assert!(matches!(parity(&req), CompileResponse::Rejected(errors)
+        if errors[0].rule == "LANG-27" && errors[0].message.contains("local owner")));
+}
+
+#[test]
+fn exchange_keeps_both_reader_and_transformation_rules_in_declared_order() {
+    let reader = READER_RULES
+        .split_once("export const rules")
+        .unwrap()
+        .0
+        .replace("exchangeRule as rule, exchangeRules, THIS_POLICY,", "")
+        .replace("release = rule(", "read = exchangeRule(");
+    let transformer = WITNESSED_RULES
+        .replace("exchangeRules([release])", "exchangeRules([release, read])")
+        .replace(
+            "export const submit = (x: string): string => x;",
+            r#"
+            import {handler} from "@commonfabric/pattern-language";
+            type State = {item: string};
+            export const submit = handler<string,State>((event,s) => {s.item = event;});
+        "#,
+        );
+    let src = format!("{reader}{transformer}");
+    let policy = analyzed_policy(&request(&src), "main.tsx");
+    let rules = policy.manifest["template"]["exchangeRules"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules[0]["name"], "release");
+    assert_eq!(rules[1]["name"], "read");
+    let other = analyzed_policy(
+        &request(&src.replace("[release, read]", "[read, release]")),
+        "main.tsx",
+    );
+    assert_ne!(policy.policy_digest, other.policy_digest);
+    assert_eq!(other.manifest["template"]["exchangeRules"][0], rules[1]);
+}
