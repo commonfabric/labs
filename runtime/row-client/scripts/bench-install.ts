@@ -8,7 +8,7 @@ import {
   parsePlanLock,
 } from "@commonfabric/pattern-compiler";
 
-import { run, withServer } from "../integration/browser.ts";
+import { root, run } from "../integration/browser.ts";
 import { createSpace, instantiate, receive } from "../integration/directory.ts";
 import { buildShell } from "../src/boot/assets.ts";
 import { assetPath, buildManifest } from "../src/boot/manifest.ts";
@@ -26,6 +26,11 @@ import {
   spaceReviewSigningBytes,
   spaceVerbs,
 } from "../src/protocol/mod.ts";
+import {
+  directorySizes,
+  rssBytes,
+  type ServerMemory,
+} from "./bench-resources.ts";
 import { buildFixture } from "./native-fixture.ts";
 import { spaceDatabase } from "./space-path.ts";
 
@@ -280,6 +285,15 @@ async function grant(
   }
 }
 
+/** Signals only the spawned process, which can exit during a failed visit. */
+function stop(child: Deno.ChildProcess) {
+  try {
+    child.kill("SIGTERM");
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
+}
+
 /** Keeps each parked directory immutable while a measured server owns its copy. */
 export async function install(
   base: string,
@@ -306,28 +320,64 @@ export async function install(
   );
   const listen = "127.0.0.1:" + port;
   const url = "http://" + listen;
-  const host = async (dir: string, visit: (url: string) => Promise<void>) => {
+  const servers: ServerMemory[] = [];
+
+  /** Owns the native PID from startup through the last live observation. */
+  async function host(
+    dir: string,
+    phase: string,
+    visit: (url: string) => Promise<void>,
+    measureSize = false,
+  ) {
     const config = join(base, "server.json");
     await Deno.writeTextFile(
       config,
       JSON.stringify({ listen, static_dir: build.assets, data_dir: dir }),
     );
-    await withServer(
-      server,
-      ["--compile-mode", "in-process", config],
-      async (address) => {
-        if (address !== listen) {
-          throw new Error(
-            "Unexpected address " + address,
-          );
-        }
-        await visit(url);
-      },
-      { CF_ROW_SIGNING_SEED_FILE: seed },
+    const child = new Deno.Command(server, {
+      cwd: root,
+      args: ["--compile-mode", "in-process", config],
+      env: { CF_ROW_SIGNING_SEED_FILE: seed },
+      stdout: "null",
+      stderr: "piped",
+    }).spawn();
+    const ready = Promise.withResolvers<string>();
+    let log = "";
+    const drain = child.stderr.pipeThrough(new TextDecoderStream()).pipeTo(
+      new WritableStream({
+        write(chunk) {
+          log = (log + chunk).slice(-8192);
+          const match =
+            /^Compiled-row server listening on (127\.0\.0\.1:\d+)\n/m.exec(log);
+          if (match) ready.resolve(match[1]);
+        },
+        close() {
+          ready.reject(new Error("Server exited before listening\n" + log));
+        },
+        abort: ready.reject,
+      }),
     );
-  };
+    try {
+      if (await ready.promise !== listen) {
+        throw new Error("Unexpected server address");
+      }
+      const startRssBytes = await rssBytes(child.pid);
+      await visit(url);
+      const endRssBytes = await rssBytes(child.pid);
+      servers.push({ phase, startRssBytes, endRssBytes });
+      // SQLite can checkpoint and remove sidecars at shutdown.
+      if (measureSize) return await directorySizes(dir);
+    } catch (error) {
+      console.error(log);
+      throw error;
+    } finally {
+      stop(child);
+      await Promise.all([child.status, drain]);
+    }
+  }
+
   let space = "";
-  await host(source, async (url) => {
+  await host(source, "create", async (url) => {
     const created = await createSpace(
       url,
       identity,
@@ -350,7 +400,7 @@ export async function install(
     ]);
   const inputs = JSON.parse(await load(null));
   if (inputs !== null) {
-    await host(source, async (url) => {
+    await host(source, "instantiate", async (url) => {
       const driver = await RowDriver.connectDirectory(
         url,
         keys[0],
@@ -393,15 +443,23 @@ export async function install(
     handlers: app.lock.handlers.active,
     credentials: (viewer: number) =>
       JSON.stringify({ seed: secrets[viewer].toHex(), identity, space }),
-    seed: (visit: (url: string) => Promise<void>) => host(source, visit),
-    async serve(visit: (url: string) => Promise<void>) {
+    servers,
+    async seed(visit: (url: string) => Promise<void>) {
+      await host(source, "seed", visit);
+      return await directorySizes(source);
+    },
+    async serve(
+      layer: string,
+      last: boolean,
+      visit: (url: string) => Promise<void>,
+    ) {
       try {
         await run("cp", [
           Deno.build.os === "darwin" ? "-cR" : "-R",
           source,
           data,
         ]);
-        await host(data, visit);
+        return await host(data, layer, visit, last);
       } finally {
         await Deno.remove(data, { recursive: true });
       }

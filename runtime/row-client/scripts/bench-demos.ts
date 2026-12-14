@@ -4,13 +4,20 @@ import { parseArgs } from "@std/cli/parse-args";
 import { join, resolve } from "@std/path";
 
 import { chrome, run } from "../integration/browser.ts";
-import { browserSample, calibrate, type Network } from "./bench-chrome.ts";
 import { chatLayout } from "./bench-chat.ts";
+import { browserSample, calibrate, type Network } from "./bench-chrome.ts";
 import { core, prepare } from "./bench-fixtures.ts";
+import {
+  fixtureResources,
+  type Fixtures,
+  resourceTable,
+  runResources,
+} from "./bench-resources.ts";
 import {
   aggregate,
   appendHistory,
   compare,
+  formatTable,
   outsideSnapshots,
   previous,
   readHistory,
@@ -160,18 +167,10 @@ function report(
       ]);
     }
   }
-  const widths = lines[0].map((_, i) =>
-    lines.reduce((width, line) => Math.max(width, line[i].length), 0)
-  );
   console.log(
     "Diagnostic milliseconds. Module 01 budgets are references. WARN indicates missing budget or p95.",
   );
-  console.log(
-    lines.map((line) =>
-      line.map((v, i) => i === 0 ? v.padEnd(widths[i]) : v.padStart(widths[i]))
-        .join("  ")
-    ).join("\n"),
-  );
+  console.log(formatTable(lines));
   return { regressions, targetChecks };
 }
 
@@ -188,12 +187,14 @@ async function demos(config: ReturnType<typeof options>, release: string) {
       config.suite,
       config.rebuild,
     );
+    const fixtures: Fixtures = {};
     const referenceRefusals: Record<
       string,
       { reason: "budget"; samples: number }
     > = {};
     const sample = async (
       layer: string,
+      finalLayer: boolean,
       visit: (
         demo: typeof demos[number],
         url: string,
@@ -206,7 +207,8 @@ async function demos(config: ReturnType<typeof options>, release: string) {
         const samples: Samples = {};
         for (const demo of demos) {
           console.error("Sampling", demo.key);
-          await demo.serve(async (url) => {
+          const last = finalLayer && i === config.iterations;
+          const sampled = await demo.serve(layer, last, async (url) => {
             const refused = () => {
               if (!i) return;
               const key = layer + "." + demo.key + ".reference";
@@ -218,6 +220,13 @@ async function demos(config: ReturnType<typeof options>, release: string) {
             };
             Object.assign(samples, await visit(demo, url, i, refused));
           });
+          if (sampled) {
+            fixtures[demo.key] = fixtureResources(
+              demo.prepared,
+              demo.servers,
+              sampled,
+            );
+          }
         }
         if (i) runs.push(samples);
         console.error(i ? "Iteration " + i : "Warmup", "complete");
@@ -226,7 +235,7 @@ async function demos(config: ReturnType<typeof options>, release: string) {
     };
     const direct = config.only === "browser"
       ? {}
-      : await sample("server", wire);
+      : await sample("server", config.only === "server", wire);
     const browser: Metrics = {};
     const network: Network[] = [];
     let chromeVersion;
@@ -240,6 +249,7 @@ async function demos(config: ReturnType<typeof options>, release: string) {
           console.error("Chrome", chromeVersion, "RTT", net);
           const metrics = await sample(
             "browser." + rtt + "ms",
+            rtt === config.rtts.at(-1),
             (demo, url, i, refused) =>
               browserSample(driver, demo, url, net, i, refused),
           );
@@ -251,6 +261,7 @@ async function demos(config: ReturnType<typeof options>, release: string) {
     }
     return {
       direct,
+      resources: runResources(fixtures),
       referenceRefusals,
       browser,
       network,
@@ -311,6 +322,7 @@ async function main() {
   if (native.status === "rejected") throw native.reason;
   const {
     direct,
+    resources,
     referenceRefusals,
     browser,
     network,
@@ -358,10 +370,12 @@ async function main() {
       ).map(([name, m]) => [name, { committed: m.samples, rollbacks: 0 }]),
     ),
     snapshot,
+    resources,
     server,
     browser,
     ...checks,
   };
+  console.log(resourceTable(record, history));
   if (!config["no-record"]) await appendHistory(config.history, record);
   if (config["fail-on-regression"] && checks.regressions.length) {
     Deno.exitCode = 1;

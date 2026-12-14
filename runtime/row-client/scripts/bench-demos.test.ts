@@ -5,7 +5,15 @@ import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { type FrameMessage, FrameWriter } from "../src/protocol/mod.ts";
-import { messages } from "./bench-chat.ts";
+import { chatLayout, messages } from "./bench-chat.ts";
+import {
+  directorySizes,
+  fixtureResources,
+  parseRss,
+  resourceTable,
+  rssBytes,
+  runResources,
+} from "./bench-resources.ts";
 import {
   aggregate,
   appendHistory,
@@ -58,6 +66,253 @@ describe("bench-demos", () => {
 
     it("keeps the entire 60-message quick fixture in the active timeline", () => {
       checkRoom(60, [["bodies", "messages", 60]]);
+    });
+  });
+
+  describe("directorySizes()", { ignore: !canWrite }, () => {
+    it("returns zero counts for an empty tree", async () => {
+      const dir = await Deno.makeTempDir();
+      try {
+        await Deno.mkdir(resolve(dir, "empty"));
+        expect(await directorySizes(dir)).toEqual({
+          dbBytes: 0,
+          walBytes: 0,
+          totalDirBytes: 0,
+          fileCount: 0,
+        });
+      } finally {
+        await Deno.remove(dir, { recursive: true });
+      }
+    });
+
+    it("counts nested databases and sidecars once and skips symbolic links", async () => {
+      const dir = await Deno.makeTempDir();
+      try {
+        const shard = "spaces/data/ab/cd/";
+        await Deno.mkdir(resolve(dir, shard), { recursive: true });
+        const files = {
+          "index.db": 1,
+          "catalog.sqlite3": 2,
+          [shard + "space.sqlite"]: 4,
+          [shard + "space.sqlite-wal"]: 8,
+          [shard + "space.sqlite-shm"]: 16,
+          "index.db-wal": 32,
+          "records.log": 64,
+          "archive.db.bak": 128,
+          "empty": 0,
+        };
+        for (const [name, length] of Object.entries(files)) {
+          await Deno.writeFile(resolve(dir, name), new Uint8Array(length));
+        }
+        await Deno.symlink(dir, resolve(dir, "loop"));
+        await Deno.symlink(resolve(dir, "index.db"), resolve(dir, "alias.db"));
+        expect(await directorySizes(dir)).toEqual({
+          dbBytes: 7,
+          walBytes: 56,
+          totalDirBytes: 255,
+          fileCount: 9,
+        });
+      } finally {
+        await Deno.remove(dir, { recursive: true });
+      }
+    });
+  });
+
+  describe("parseRss()", () => {
+    it("converts one whitespace-padded KiB count to bytes", () => {
+      expect(parseRss("   12345\n")).toBe(12345 * 1024);
+      expect(parseRss("1")).toBe(1024);
+    });
+
+    it("returns `null` for missing, invalid or ambiguous samples", () => {
+      for (
+        const value of [
+          "",
+          "  ",
+          "0",
+          "-1",
+          "1.5",
+          "42 KB",
+          "1\n2",
+          "1e4",
+          "99999999999999",
+        ]
+      ) {
+        expect(parseRss(value)).toBeNull();
+      }
+    });
+  });
+
+  const canRun =
+    Deno.permissions.querySync({ name: "run" }).state === "granted";
+  describe("rssBytes()", {
+    ignore: !canRun || !["darwin", "linux"].includes(Deno.build.os),
+  }, () => {
+    it("reads a live PID and returns `null` for a reaped child", async () => {
+      expect(await rssBytes(Deno.pid)).toBeGreaterThan(0);
+      const child = new Deno.Command("true").spawn();
+      await child.status;
+      expect(await rssBytes(child.pid)).toBeNull();
+    });
+  });
+
+  describe("runResources()", () => {
+    const MiB = 1024 ** 2;
+    const prepared = {
+      dbBytes: MiB,
+      walBytes: 0,
+      totalDirBytes: MiB + 10,
+      fileCount: 2,
+    };
+    const sampled = {
+      dbBytes: MiB,
+      walBytes: 1024,
+      totalDirBytes: MiB + 1034,
+      fileCount: 3,
+    };
+    const servers = [
+      { phase: "seed", startRssBytes: 2 * MiB, endRssBytes: null },
+      { phase: "server", startRssBytes: 3 * MiB, endRssBytes: 9 * MiB },
+      { phase: "browser.0ms", startRssBytes: null, endRssBytes: 4 * MiB },
+    ];
+    const home = fixtureResources(prepared, servers, sampled);
+    const full = {
+      schemaVersion: 1,
+      layers: "both",
+      quick: false,
+      snapshot: { digest: "a", count: 4222 },
+      rttMs: 0,
+      resources: runResources({ home }),
+    };
+
+    it("takes the maximum across restarts and counts each fixture once", () => {
+      const chat = fixtureResources(prepared, [{
+        phase: "server",
+        startRssBytes: 12 * MiB,
+        endRssBytes: 5 * MiB,
+      }], prepared);
+      const run = runResources({ home, "chat.scale.10000": chat });
+      expect(run.fixtures.home).toEqual({
+        prepared,
+        ...sampled,
+        servers,
+        startRssBytes: 2 * MiB,
+        peakRssBytes: 9 * MiB,
+        endRssBytes: 4 * MiB,
+      });
+      expect(run.totals).toEqual({
+        peakRssBytes: 12 * MiB,
+        prepared: {
+          dbBytes: 2 * MiB,
+          walBytes: 0,
+          totalDirBytes: 2 * MiB + 20,
+          fileCount: 4,
+        },
+        dbBytes: 2 * MiB,
+        walBytes: 1024,
+        totalDirBytes: 2 * MiB + 1044,
+        fileCount: 5,
+      });
+    });
+
+    it("prints unavailable memory and zero WAL distinctly", () => {
+      const note = fixtureResources(prepared, [{
+        phase: "server",
+        startRssBytes: null,
+        endRssBytes: null,
+      }], prepared);
+      const resources = runResources({ note });
+      expect(resources.totals.peakRssBytes).toBeNull();
+      const table = resourceTable({ ...full, resources }, []);
+      expect(table).toContain("Memory & Database Size");
+      expect(table).toContain("Peak RSS (MiB)");
+      expect(table).toContain("End RSS (MiB)");
+      expect(table).toMatch(/note +- +- +1.00 MiB +0 B +1.00 MiB/);
+    });
+
+    it("prints signed size changes only against matching runs", () => {
+      const old = {
+        ...home,
+        peakRssBytes: 8 * MiB,
+        endRssBytes: 6 * MiB,
+        ...prepared,
+      };
+      const prior = { ...full, resources: runResources({ home: old }) };
+      const table = resourceTable(full, [
+        { ...full, quick: true },
+        { ...full, layers: "server" },
+        { ...full, rttMs: [0, 50] },
+        { ...full, resources: undefined },
+        prior,
+      ]);
+      expect(table).toContain("9.00 (+1.00 MiB)");
+      expect(table).toContain("4.00 (-2.00 MiB)");
+      expect(table).toContain("1.00 MiB (0 B)");
+      expect(table).toContain("1.0 KiB (+1.0 KiB)");
+      expect(table).toMatch(/Overall +9.00 \(\+1.00 MiB\)/);
+    });
+
+    it("matches generated boards independently and keeps partial totals separate", () => {
+      const generated = "topics.scale.100";
+      const current = {
+        ...full,
+        resources: runResources({
+          topics: home,
+          [generated]: home,
+          "chat.scale.10000": home,
+        }),
+      };
+      const old = { ...home, peakRssBytes: MiB };
+      const prior = {
+        ...full,
+        snapshot: { digest: "b", count: 4222 },
+        resources: runResources({
+          topics: old,
+          [generated]: old,
+          "chat.scale.10000": old,
+        }),
+      };
+      const table = resourceTable(current, [prior]);
+      expect(table.match(/\+8.00 MiB/g)).toHaveLength(1);
+      expect(table).toMatch(/topics\.scale\.100 +9.00 \(\+8.00 MiB\)/);
+      const partial = {
+        ...full,
+        chatScale10000: chatLayout,
+        resources: runResources({ "chat.scale.10000": old }),
+      };
+      expect(resourceTable(current, [partial]).match(/\+8.00 MiB/g))
+        .toHaveLength(1);
+    });
+
+    it("round-trips resources alongside timing-only JSONL records", {
+      ignore: !canWrite,
+    }, async () => {
+      const path = await Deno.makeTempFile();
+      try {
+        const timing = { medianMs: 10, p95Ms: 20 };
+        const legacy = {
+          schemaVersion: 1,
+          quick: false,
+          layers: "both",
+          rttMs: 0,
+          server: { "home.read": timing },
+        };
+        await appendHistory(path, legacy);
+        await appendHistory(path, full);
+        const rows = await readHistory(path);
+        expect(rows).toEqual([legacy, full]);
+        expect(resourceTable(full, [rows[0]])).toBe(resourceTable(full, []));
+        const prior = previous(
+          rows.reverse(),
+          "server.home.read",
+          false,
+          full.snapshot,
+        );
+        expect(prior).toEqual(timing);
+        expect(compare("server.home.read", timing, prior).deltaMs).toBe(0);
+      } finally {
+        await Deno.remove(path);
+      }
     });
   });
 
@@ -568,6 +823,43 @@ describe("bench-demos", () => {
   });
 
   describe("readHistory()", () => {
+    it("compares every endpoint in the four timing-only benchmark records", async () => {
+      const history = await readHistory(
+        resolve(
+          import.meta.dirname!,
+          "../../core/workloads/demo-timings.jsonl",
+        ),
+      );
+      const legacy = history.slice(0, 4);
+      expect(legacy).toHaveLength(4);
+      for (const row of legacy) {
+        expect(row.resources).toBeUndefined();
+        const board = row.snapshot;
+        if (
+          !isObjectNotArray(board) || typeof board.digest !== "string" ||
+          typeof board.count !== "number"
+        ) throw new Error("Missing Topics snapshot");
+        const identity = { digest: board.digest, count: board.count };
+        for (const layer of ["server", "browser"]) {
+          const metrics = row[layer];
+          if (!isObjectNotArray(metrics)) throw new Error("Missing metrics");
+          for (const [name, metric] of Object.entries(metrics)) {
+            const key = layer + "." + name;
+            const prior = previous(
+              [row],
+              key,
+              false,
+              identity,
+              row.chatScale10000 ? chatLayout : undefined,
+            );
+            expect(prior).toEqual(metric);
+            if (!prior) throw new Error("Missing timing baseline");
+            expect(compare(key, prior, prior).regression).toBe(false);
+          }
+        }
+      }
+    });
+
     it("returns an empty history for a missing file", async () => {
       expect(await readHistory(crypto.randomUUID() + ".jsonl")).toEqual([]);
     });

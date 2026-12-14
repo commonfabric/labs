@@ -285,7 +285,7 @@ export async function prepare(
     let options: string[] = [];
     let root!: { instanceId: string; rootViewId: number; planHash: string };
     const { dir, hash } = app;
-    await installed.seed(async (url) => {
+    const prepared = await installed.seed(async (url) => {
       const origin = url + "/spaces/" + space;
       if (topics.length) await seed(origin, dir, topics, signers);
       const { socket, metadata } = await connectDirectory(origin, 0, signers);
@@ -304,6 +304,7 @@ export async function prepare(
     });
     return {
       ...installed,
+      prepared,
       name,
       key,
       scenario,
