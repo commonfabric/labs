@@ -1,0 +1,193 @@
+/** Checks Home's owner-only directory and membership views. */
+
+import { button, test } from "@commonfabric/pattern-language/test";
+
+import { Home } from "./main.tsx";
+
+/** Directory names are independent of the membership and identity. */
+export const rename =
+  test("keeps names separate for two spaces sharing a label", (t) => {
+    const owner = t.owner("Owner");
+    const visitor = t.writer("Visitor");
+    const home = Home({
+      owner,
+      spaces: [
+        {
+          did: "did:key:a",
+          name: "Bakery",
+          membershipId: "first",
+          role: "writer",
+        },
+        {
+          did: "did:key:b",
+          name: "Bakery",
+          membershipId: "second",
+          role: "reader",
+        },
+      ],
+    });
+    return [
+      owner.sees(home.spaces, [{
+        did: "did:key:a",
+        name: "Bakery",
+        membershipId: "first",
+        role: "writer",
+      }, {
+        did: "did:key:b",
+        name: "Bakery",
+        membershipId: "second",
+        role: "reader",
+      }]),
+      visitor.sees(home.spaces, []),
+      visitor.sends(home.renameSpace, { did: "did:key:a", name: "Stolen" })
+        .refused("handler"),
+      owner.sees(home.spaces, [{ name: "Bakery" }, { name: "Bakery" }]),
+      owner.sends(home.renameSpace, { did: "did:key:a", name: "Kitchen" }),
+      owner.sees(home.spaces, [{
+        did: "did:key:a",
+        name: "Kitchen",
+        membershipId: "first",
+        role: "writer",
+      }, {
+        did: "did:key:b",
+        name: "Bakery",
+        membershipId: "second",
+        role: "reader",
+      }]),
+    ];
+  });
+
+/** Adoption merges the local label into the existing membership. */
+export const adoption =
+  test("reserves adopting a legacy label for the Home owner", (t) => {
+    const owner = t.owner("Owner");
+    const visitor = t.writer("Visitor");
+    const home = Home({
+      owner,
+      directory: [{ label: "Home" }],
+      spaces: [
+        { did: "", name: "Garden", membershipId: "", role: "" },
+        {
+          did: "did:key:g",
+          name: "Yard",
+          membershipId: "first",
+          role: "writer",
+        },
+      ],
+    });
+    return [
+      visitor.lacks(button("Yard", home)),
+      visitor.sends(home.adoptSpace, { name: "Garden", did: "did:key:g" })
+        .refused("handler"),
+      owner.sees(home.spaces, [{
+        did: "did:key:g",
+        name: "Yard",
+        membershipId: "first",
+        role: "writer",
+      }]),
+      owner.sends(home.adoptSpace, { name: "Garden", did: "did:key:g" }),
+      owner.sees(home.spaces, [{
+        did: "did:key:g",
+        name: "Garden",
+        membershipId: "first",
+        role: "writer",
+      }]),
+      owner.lacks(button("Remove space", home)),
+      owner.presses(button("Garden", home)),
+      owner.presses(button("Close", home)),
+      visitor.sees(home.spaces, []),
+    ];
+  });
+
+/** The favorite holds a link to the original task. */
+export const favorites =
+  test("removes a favorite without deleting the task", (t) => {
+    const owner = t.owner("Owner");
+    const visitor = t.writer("Visitor");
+    const home = Home({
+      owner,
+      directory: [{ label: "Home" }],
+      spaces: [{
+        did: "did:key:a",
+        name: "Bakery",
+        membershipId: "a",
+        role: "writer",
+      }],
+      pieces: [{
+        did: "did:key:a",
+        title: "Bake",
+        summary: "Bread",
+        task: true,
+        done: false,
+      }],
+    });
+    return [
+      owner.presses(button("Bakery", home)),
+      owner.presses(button("Complete", home)),
+      owner.presses(button("Favorite", home)),
+      owner.presses(button("Favorite", home)),
+      owner.presses(button("Favorites", home)),
+      visitor.lacks(button("Remove", home)),
+      owner.presses(button("Remove", home)),
+      owner.lacks(button("Remove", home)),
+      owner.presses(button("Spaces", home)),
+      owner.presses(button("Reopen", home)),
+      owner.presses(button("Favorite", home)),
+      owner.presses(button("Favorites", home)),
+      owner.presses(button("Remove", home)),
+      owner.lacks(button("Remove", home)),
+    ];
+  });
+
+/** Owner binding alone creates no rows or pending membership changes. */
+export const empty =
+  test("starts with an empty directory and refuses unauthorized joins", (t) => {
+    const owner = t.owner("Owner");
+    const visitor = t.writer("Visitor");
+    const home = Home({ owner });
+    return [
+      owner.sees(home.spaces, []),
+      owner.sees(home.pendingRuns, []),
+      owner.sees(home.activeOffers, []),
+      visitor.sends(home.join, {
+        did: "did:key:b",
+        instance: "room",
+        invitationId: "invite",
+        needsSecret: false,
+      }).refused("handler"),
+      owner.sees(home.pendingRuns, []),
+      owner.sends(home.leave, {
+        did: "did:key:b",
+        instance: "room",
+        membershipId: "wrong",
+      }).refused("handler"),
+      owner.sees(home.pendingRuns, []),
+      owner.sees(home.spaces, []),
+    ];
+  });
+
+/** An existing profile belongs to the same owner in both sessions. */
+export const profile =
+  test("shares profile changes across private Home tabs", (t) => {
+    const owner = t.owner("Owner");
+    const second = owner.session("Other tab");
+    const visitor = t.writer("Visitor");
+    const home = Home({
+      owner,
+      directory: [{ label: "Home" }],
+      profiles: [{ name: "Ada", lastUsed: 0, retired: false }],
+    });
+    return [
+      owner.presses(button("Agent runs", home)),
+      owner.presses(button("Chats", home)),
+      owner.presses(button("Profile", home)),
+      visitor.lacks(button("Retire", home)),
+      owner.presses(button("Retire", home)),
+      second.lacks(button("Restore", home)),
+      second.presses(button("Profile", home)),
+      second.presses(button("Restore", home)),
+      owner.presses(button("Set default", home)),
+      second.lacks(button("Retire", home)),
+      second.lacks(button("Set default", home)),
+    ];
+  });
