@@ -375,9 +375,9 @@ a record: archive it to `docs/history/plans/` following the procedure in
   moves an ML-DSA-65 key out of the front of every signature made with it:
   whatever a principal signs names its signer by the key's `did:key`, the
   signature is the ML-DSA-65 signature alone, and every other mention of the
-  principal stays its `did:peer:3`. It gives the rule, what each carrier of a
-  signature costs in both forms, where the tree stands, and the steps, and has
-  a deployment run without the memory router until the router does the same.
+  principal stays its `did:peer:3`. It gives the rule, where the tree stands,
+  and the steps, and has a deployment run without the memory router until the
+  router does the same.
 
 ## Concepts not planned for deployment
 

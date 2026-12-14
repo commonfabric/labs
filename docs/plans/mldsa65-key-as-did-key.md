@@ -42,6 +42,8 @@ signed again.
   The signed things are a delegation, a `session.open` or `connection.auth`
   invocation, a first-party HTTP request, a routed record, and an owner's
   release of a value by intent.
+- A delegation keeps UCAN's form wherever it is presented as a proof: its `iss`
+  is the issuer's `did:key` as text, and its signature is bytes.
 - Where a principal is named and does not sign, the name is its identifier: a
   delegation's `aud` and `sub`, a space, an access-list entry, an invite, and
   whatever a server records about a signer. A reader that compares a signer with
@@ -51,41 +53,6 @@ signed again.
   2,678-character `did:key` exceeds.
 - An Ed25519 principal's `did:key` and its bare signature are unchanged. What an
   Ed25519 principal that has bound an ML-DSA-65 key sends is open.
-
-## What it costs
-
-For an ML-DSA-65 principal:
-
-| What travels                                     | With the key in the signature | With this plan                |
-| ------------------------------------------------ | ----------------------------- | ----------------------------- |
-| A delegation's envelope                          | 5,520 bytes                   | 6,190 bytes                   |
-| That envelope as `FabricBytes` in JSON           | 7,360 characters              | 8,254                         |
-| An invocation's `iss` and signature, in JSON     | 57 + 7,015 = 7,072 characters | 2,678 + 4,412 = 7,090         |
-| A request's two copies of its DID, and its proof | 57 + 61 + 7,015 = 7,133       | 2,678 + 2,682 + 4,412 = 9,772 |
-
-The envelope is measured: one ML-DSA-65 principal's delegation to another, over
-`/memory`, with itself as the subject and no expiry, issued by
-`issueDelegation`, and the same fields encoded by the same codec with the
-issuer's `did:key` as `iss` and the bare signature. The other rows are computed
-from the lengths.
-
-A signature travels as unpadded base64url nearly everywhere, and there the two
-forms differ by 18 characters: an ML-DSA-65 key's `did:key` is 75 characters
-longer than the key in base64url, and the 57-character identifier is no longer
-sent beside it. Three carriers cost more than that:
-
-- A delegation's envelope is binary, with its signature as bytes and its `iss`
-  as text, as UCAN defines it, and the key as base58btc text is the 670 bytes in
-  the table. A delegation keeps that standard form wherever it is presented as a
-  proof. A JSON carrier writes the envelope's bytes as base64url, so there the
-  one copy of the key is under two encodings, base58btc and then base64url over
-  it.
-- A routed statement is binary in the same way, and its principal is text. With
-  the `did:key` there it is 669 bytes longer. No standard fixes how it travels,
-  so its key stays under one encoding, base58btc alone: see "Open".
-- An HTTP request names its signer in two places, `CF-User-DID` and,
-  percent-encoded, the `proof-did` of `CF-Request-Auth`. It carries two copies
-  of the key, each under one encoding.
 
 ## Where it stands
 
@@ -218,11 +185,10 @@ router's own change, and do not have to land before step 2 of the rollout.
   is of identifiers.
 - **How a routed statement travels.** `connection.auth` carries the record as
   base64url in a JSON frame, which would put the key's base58btc text under a
-  second encoding, base64url over base58btc: a record of 6,144 bytes in a frame
-  of 8,255 characters, measured with a deployment name of 17 characters. The key
-  travels under one encoding, so either the record travels as a binary frame, or
-  the frame carries the principal as a string of its own beside the rest of the
-  record.
+  second encoding, base64url over base58btc. No standard fixes how the record
+  travels, and the key travels under one encoding, so either the record travels
+  as a binary frame, or the frame carries the principal as a string of its own
+  beside the rest of the record.
 - **A request's two copies of its DID.** Whether a request sends two copies of
   the `did:key`, or one header carries the identifier. With two, a request's
   headers grow by about 2,600 characters, which matters to a server that limits
