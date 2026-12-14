@@ -673,8 +673,11 @@ describe("LoginView", () => {
       }
 
       it("signs in as the identity a pairing code redeems", async () => {
-        const pkcs8 = await Identity.generateKeyFile();
-        const did = (await Identity.fromKeyFile(pkcs8)).did();
+        const identity = await Identity.fromRaw(
+          crypto.getRandomValues(new Uint8Array(32)),
+        );
+        const pkcs8 = identity.toKeyFile();
+        const did = identity.did();
         const requests = withLoom(() =>
           new Response(
             JSON.stringify({ pkcs8Base64: encodeBase64(pkcs8), did }),

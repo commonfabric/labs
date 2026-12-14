@@ -38,10 +38,13 @@ describe("first-party requests", () => {
   });
 
   const keyfile = async (name: string) => {
-    const pkcs8 = await Identity.generateKeyFile();
+    const identity = await Identity.fromRaw(
+      crypto.getRandomValues(new Uint8Array(32)),
+    );
+    const pkcs8 = identity.toKeyFile();
     const path = `${directory}/${name}`;
     await Deno.writeFile(path, pkcs8);
-    return { path, pkcs8, did: (await Identity.fromKeyFile(pkcs8)).did() };
+    return { path, pkcs8, did: identity.did() };
   };
 
   describe("signedFetch", () => {
@@ -219,7 +222,7 @@ describe("first-party requests", () => {
 
       await expect(
         pairWithService({ service: base, code: "ABCDE12345", keyfile: target }),
-      ).rejects.toThrow(/keeps neither/);
+      ).rejects.toThrow(/a different identity/);
       await expect(Deno.stat(target)).rejects.toThrow(Deno.errors.NotFound);
     });
 
