@@ -2,7 +2,7 @@
 // `deno-web-test`, where `describe()` is not available.
 
 import { expect } from "@std/expect";
-import { hexToBytes } from "@noble/hashes/utils.js";
+import { concatBytes, hexToBytes } from "@noble/hashes/utils.js";
 
 import { FabricKeyPair } from "@commonfabric/data-model/fabric-primitives";
 
@@ -26,7 +26,11 @@ import {
 import type { DIDKey } from "../src/did.ts";
 import { isMldsa65Did } from "../src/principals/mldsa65-principal.ts";
 import { encodeDagCbor } from "../src/dag-cbor.ts";
-import { isNativeEd25519Supported } from "../src/ed25519/utils.ts";
+import {
+  ed25519RawToPkcs8,
+  isNativeEd25519Supported,
+} from "../src/ed25519/utils.ts";
+import { MLDSA65_SEED_LABEL, PKCS8_LABEL, toPEM } from "../src/key-file.ts";
 import {
   keyPairFromRealmValue,
   realmValueFromKeyPair,
@@ -444,6 +448,27 @@ test("Identity.fromKeyPair() refuses an ML-DSA-65 key pair whose public key is n
       ),
     ),
   ).rejects.toThrow("not its seed's");
+});
+
+test("an identity refuses an ML-DSA-65 seed that is not 32 bytes, from a key file or given directly", async () => {
+  const keyFile = (seed: Uint8Array) =>
+    concatBytes(
+      toPEM(PKCS8_LABEL, ed25519RawToPkcs8(SEED)),
+      new TextEncoder().encode("\n"),
+      toPEM(MLDSA65_SEED_LABEL, seed),
+    );
+  for (const length of [0, 31, 33]) {
+    const seed = new Uint8Array(length);
+    const refusal = `An ML-DSA-65 seed is 32 bytes; this one is ${length}.`;
+    await expect(Identity.fromKeyFile(keyFile(seed))).rejects.toThrow(refusal);
+    await expect(Identity.fromRaw(SEED, { mldsa65Seed: seed })).rejects
+      .toThrow(refusal);
+    expect(() => Identity.fromMldsa65Seed(seed)).toThrow(refusal);
+  }
+
+  const read = await Identity.fromKeyFile(keyFile(MLDSA65_SEED));
+  expect((await Identity.fromKeyPair(read.keyPair)).mldsa65Did)
+    .toBe(Identity.fromMldsa65Seed(MLDSA65_SEED).did());
 });
 
 test("generating an Ed25519 principal that binds an ML-DSA-65 key keeps its seed", async () => {
