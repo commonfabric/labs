@@ -4,7 +4,10 @@ use super::*;
 use commonfabric_core_exec::{
     cfc::Session,
     client::views,
-    runtime::{Change, apply_rows},
+    runtime::{
+        Change, apply_rows,
+        collaborative::{Address, TextWrite, durable},
+    },
 };
 use commonfabric_core_kernel::{Clearance, Label};
 use commonfabric_core_store::{
@@ -15,7 +18,7 @@ use commonfabric_core_store::{
         RelationKey,
         outcome::{Outcome as Receipt, Reason},
     },
-    sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer},
+    sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer, text::Field},
 };
 use commonfabric_core_store::{instances::Source, labels::LabelStore};
 
@@ -94,6 +97,75 @@ fn principal_bindings(
         }
     }
     Ok(bindings)
+}
+
+fn text_field(lineage: LineageId, (row, column): &Address) -> Field {
+    Field {
+        relation: RelationKey {
+            lineage,
+            relation: row.relation,
+        },
+        row: *row.id.as_bytes(),
+        field: column.0,
+    }
+}
+
+// The sequencer updates the anchor index independently of the holding rows.
+// Restore their current offsets and labels before running a query or handler.
+fn restore_text(
+    store: &Store,
+    plan: &ExecutablePlan,
+    world: &mut World,
+    labels: &mut LabelDictionary,
+    classes: &LabelStore,
+) -> Result<()> {
+    let mut sources = Vec::new();
+    for (key, row) in &world.rows {
+        let relation = &plan.relations[&key.relation];
+        for (&field, value) in &row.fields {
+            if relation.fields[&field].storage == StorageClass::CollaborativeText
+                && matches!(*value.value, Value::Text(_))
+            {
+                sources.push(text_field(plan.header.lineage, &(key.clone(), field)));
+            }
+        }
+    }
+    if sources.is_empty() {
+        return Ok(());
+    }
+    store
+        .reader()
+        .map_err(debug)?
+        .read(|snapshot| {
+            for source in sources {
+                durable::restore_bound(
+                    world,
+                    snapshot,
+                    source,
+                    labels,
+                    |field| {
+                        if field.relation.lineage != plan.header.lineage {
+                            return Err(binding::Error::Format("Unbound position holder"));
+                        }
+                        Ok((
+                            RowKey {
+                                relation: field.relation.relation,
+                                id: commonfabric_core_ir::identity::Id::from_bytes(field.row),
+                            },
+                            FieldId(field.field),
+                        ))
+                    },
+                    |_, class, dictionary| {
+                        let invalid = || binding::Error::Format("Unresolved text label");
+                        let label = classes.label(class).ok_or_else(invalid)?;
+                        let shape = classes.dictionary().resolve(label).map_err(|_| invalid())?;
+                        dictionary.intern(shape.clone()).map_err(|_| invalid())
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .map_err(debug)
 }
 
 impl Runner<'_> {
@@ -229,6 +301,7 @@ impl Runner<'_> {
         }
         let mut world = client::materialize(&policy, &plan, rows, &mut self.labels, &classes)
             .map_err(|e| format!("policy resolution: {e:?}"))?;
+        restore_text(&self.store, &plan, &mut world, &mut self.labels, &durable)?;
         for (key, SessionRow { row, order }) in instance.sessions.get(&actor).into_iter().flatten()
         {
             world.rows.insert(key.clone(), row.clone());
@@ -320,6 +393,14 @@ impl Runner<'_> {
                     &mut counters,
                 )?;
             }
+            for row in &mut output.rows {
+                value::normalize_fields(
+                    &plan,
+                    plan.views[&id].row_type,
+                    &mut row.record,
+                    &mut self.labels,
+                )?;
+            }
             let packed = views::pack(&evaluator, &snap.display, id, &output, &mut self.labels)?;
             image.insert((id, slot), packed);
             Ok(output.rows)
@@ -371,6 +452,10 @@ impl Runner<'_> {
             Shape::Query(_, r) => r.as_ref(),
             s => s,
         };
+        let TypeDef::Row { fields } = &plan.types[plan.views[&view].row_type.0 as usize] else {
+            return Err("missing view row".into());
+        };
+        let ty = fields[&field].ty;
         let q = &plan.queries[&plan.views[&view].query];
         if let Shape::Array(item) = shape
             && (matches!(q.identity, ElementIdentity::Input { .. }) || output.rows.len() != 1)
@@ -379,12 +464,12 @@ impl Runner<'_> {
                 output
                     .rows
                     .iter()
-                    .map(|row| value::project(row.field(field).map_err(debug)?, item))
+                    .map(|row| value::project(&plan, ty, row.field(field).map_err(debug)?, item))
                     .collect::<Result<_>>()?,
             ));
         }
         let row = output.rows.first().ok_or("missing output row")?;
-        value::project(row.field(field).map_err(debug)?, shape)
+        value::project(&plan, ty, row.field(field).map_err(debug)?, shape)
     }
 
     // Use field IDs from the installed verb. Omitting an optional field
@@ -406,19 +491,22 @@ impl Runner<'_> {
             (&**schema, &plan.types[ty.0 as usize], event)
         else {
             let v = self.eval(actor, event, &mut vec![])?;
-            return value::datum(
+            return value::input_datum(
                 &self.instances[index].plan.verified(),
                 ty,
                 &v,
                 &self.labels.public(),
+                Some(schema),
             );
         };
         let schema = names
-            .keys()
+            .iter()
             .zip(fields)
-            .map(|(name, (&id, f))| {
+            .map(|((name, shape), (&id, f))| {
                 (
                     values.get(name),
+                    shape,
+                    f.optional,
                     id,
                     f.ty,
                     matches!(
@@ -431,17 +519,21 @@ impl Runner<'_> {
             })
             .collect::<Vec<_>>();
         let mut args = PlanTable::new();
-        for (expr, id, ty, reference) in schema {
+        for (expr, shape, optional, id, ty, reference) in schema {
             let Some(expr) = expr else { continue };
             let v = if reference {
                 self.row_argument(actor, index, expr)?
             } else {
                 let v = self.eval(actor, expr, &mut vec![])?;
-                value::datum(
+                if optional && v.is_null() {
+                    continue;
+                }
+                value::input_datum(
                     &self.instances[index].plan.verified(),
                     ty,
                     &v,
                     &self.labels.public(),
+                    Some(shape),
                 )?
             };
             args.insert(id.0, v);
@@ -645,7 +737,27 @@ impl Runner<'_> {
             }
         }
         let mut touched = std::collections::BTreeSet::new();
+        let mut initial_text = Map::new();
         for staged in &changes {
+            // The durable edit consumes the preceding string. Seed the row
+            // with that value even on the first write to a defaulted field.
+            match (&staged.change, &staged.text) {
+                (Change::Create(key, row), _) => {
+                    for (&field, value) in &row.fields {
+                        if plan.relations[&key.relation].fields[&field].storage
+                            == StorageClass::CollaborativeText
+                        {
+                            initial_text.insert((key.clone(), field), value.clone());
+                        }
+                    }
+                }
+                (Change::Set(key, field, _), Some(TextWrite::Edit(_))) => {
+                    if let Some(row) = snap.world.rows.get(key) {
+                        initial_text.insert((key.clone(), *field), row.fields[field].clone());
+                    }
+                }
+                _ => {}
+            }
             let key = match &staged.change {
                 Change::Set(k, ..)
                 | Change::Remove(k)
@@ -697,6 +809,7 @@ impl Runner<'_> {
             if def.scope != Scope::PerSession {
                 let mut fields = Map::new();
                 for (&k, v) in &row.fields {
+                    let v = initial_text.get(&(key.clone(), k)).unwrap_or(v);
                     if matches!(*v.value, Value::Undefined) {
                         continue;
                     }
@@ -740,6 +853,9 @@ impl Runner<'_> {
                     order,
                 }),
             ));
+        }
+        for entry in changes.iter().filter(|entry| entry.text.is_some()) {
+            class(&entry.label)?;
         }
         let mut sequencer = Sequencer::open(&mut self.store, Default::default()).map_err(debug)?;
         if let Disposition::Committed { positions, .. } = &mut disposition {
@@ -793,7 +909,34 @@ impl Runner<'_> {
         let report = sequencer
             .submit(
                 vec![event],
-                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(pending.take().unwrap()),
+                &mut |_: &QueuedEvent, view: &mut OverlayView<'_>| {
+                    let mut overlay = pending.take().unwrap();
+                    for entry in &changes {
+                        let (Change::Set(key, ..) | Change::Create(key, _)) = &entry.change else {
+                            continue;
+                        };
+                        if entry.text.is_none()
+                            || plan.relations[&key.relation].scope == Scope::PerSession
+                            || !snap.world.rows.contains_key(key)
+                        {
+                            continue;
+                        }
+                        durable::stage(
+                            view,
+                            &mut overlay,
+                            entry,
+                            |address| Ok(text_field(plan.header.lineage, address)),
+                            |label| {
+                                self.labels
+                                    .resolve(label)
+                                    .ok()
+                                    .and_then(|shape| classes.find_class(shape))
+                                    .ok_or(binding::Error::Format("Missing text class"))
+                            },
+                        )?;
+                    }
+                    Ok(overlay)
+                },
                 options,
             )
             .map_err(|e| format!("commit: {e:?}"))?;

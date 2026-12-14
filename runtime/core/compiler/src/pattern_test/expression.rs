@@ -3,14 +3,33 @@
 use super::*;
 use Shape as S;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Env {
     slots: Vec<(String, Shape)>,
     read: Option<String>,
 }
 
+impl Env {
+    // The right operand runs only when the left guard permits it. Keep the
+    // narrowed type local to that operand, including chained guards.
+    fn narrow(&mut self, left: &Expr, logical: &str) {
+        let Expr::Binary(op, x, y) = left else { return };
+        if op == logical {
+            self.narrow(x, logical);
+            self.narrow(y, logical);
+        } else if matches!((logical, op.as_str()), ("&&", "!==") | ("||", "==="))
+            && let (Expr::Slot(index), Expr::Undefined) | (Expr::Undefined, Expr::Slot(index)) =
+                (&**x, &**y)
+            && let S::Optional(inner) = &self.slots[*index].1
+        {
+            self.slots[*index].1 = (**inner).clone();
+        }
+    }
+}
+
 fn compatible(actual: &Shape, want: &Shape, partial: bool) -> bool {
     match (actual, want) {
+        (S::Optional(a), S::Optional(b)) => compatible(a, b, partial),
         (_, S::Optional(t)) => *actual == S::Undefined || compatible(actual, t, partial),
         (S::Literal(_), S::String) => true,
         (S::Union(ts), _) => ts.iter().all(|t| compatible(t, want, partial)),
@@ -74,6 +93,17 @@ impl Context<'_> {
             a.span,
             "expected a pure function with one parameter and one result",
         ))
+    }
+
+    // Only creation expressions start with the runner's identity slots.
+    pub(super) fn creation(&self, e: &Expression, want: &Shape) -> Result<Expr> {
+        let mut env = Env::default();
+        env.slots
+            .resize(self.actors.len(), (String::new(), S::Principal));
+        for (name, &index) in &self.actors {
+            env.slots[index].0.clone_from(name);
+        }
+        self.check(e, want, false, &mut env)
     }
 
     pub(super) fn checked<'a>(
@@ -273,9 +303,13 @@ impl Context<'_> {
                 (Expr::Binary(op.into(), Box::new(x), Box::new(y)), ty)
             }
             E::LogicalExpression(b) if matches!(b.operator.as_str(), "&&" | "||") => {
-                let mut arg = |v| self.check(v, &S::Bool, false, env).map(Box::new);
+                let op = b.operator.as_str();
+                let left = self.check(&b.left, &S::Bool, false, env)?;
+                let mut branch = env.clone();
+                branch.narrow(&left, op);
+                let right = self.check(&b.right, &S::Bool, false, &mut branch)?;
                 (
-                    Expr::Binary(b.operator.as_str().into(), arg(&b.left)?, arg(&b.right)?),
+                    Expr::Binary(op.into(), Box::new(left), Box::new(right)),
                     S::Bool,
                 )
             }

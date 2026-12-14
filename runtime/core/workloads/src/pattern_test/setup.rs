@@ -7,7 +7,7 @@ use commonfabric_core_kernel::trusted::{Evidence, SessionCrypto, Values};
 use commonfabric_core_store::{
     binding::{SourceFiles, SourcePlan},
     instances::{Binding, Labeled, Source},
-    schema::outcome::Disposition,
+    schema::{Value as Stored, outcome::Disposition},
 };
 use commonfabric_core_verify::upgrade::{LockScope, LockSnapshot};
 use space::{
@@ -20,7 +20,7 @@ mod memory;
 
 enum Setup {
     Standalone(Box<SpaceInstance>),
-    Linked(Box<Store>),
+    Sequenced(Box<Store>),
 }
 
 pub(super) struct Actor {
@@ -174,7 +174,7 @@ pub(super) fn open<'a>(
         .iter()
         .any(|(path, _)| plan.patterns[path].plans.len() > 1)
     {
-        Setup::Linked(Box::new(space.into_store().map_err(debug)?))
+        Setup::Sequenced(Box::new(space.into_store().map_err(debug)?))
     } else {
         Setup::Standalone(Box::new(space))
     };
@@ -204,10 +204,30 @@ pub(super) fn open<'a>(
         let Shape::Record(input_shapes) = &source.inputs else {
             return Err("expected input record schema".into());
         };
+        let event = derive_child_seed(&seed, &format!("instance/{index}"));
+        let mut collections = Map::new();
         for (name, v) in values.as_object().ok_or("expected input record")? {
             let id =
                 InputId(source.names[&ScopeName::Export][&format!("input:{root_name}.{name}")]);
             let slot = &root.inputs[&id];
+            if v.is_null() && matches!(input_shapes[name], Shape::Optional(_)) {
+                continue;
+            }
+            if let Some(&r) = source.names[&ScopeName::Relation].get(&format!("{root_name}.{name}"))
+            {
+                collections.insert(
+                    id,
+                    Collection::decode(
+                        root,
+                        RelationId(r),
+                        &source.names[&ScopeName::Field(r)],
+                        &input_shapes[name],
+                        v,
+                        &labels.public(),
+                    )?,
+                );
+                continue;
+            }
             let datum =
                 value::input_datum(root, slot.ty, v, &labels.public(), input_shapes.get(name))?;
             let value = client::encode_field(root, slot.ty, &datum).map_err(debug)?;
@@ -223,14 +243,28 @@ pub(super) fn open<'a>(
                 },
             );
         }
-        let event = derive_child_seed(&seed, &format!("instance/{index}"));
+        // A stored collection needs its rows in the creation transaction.
+        // An absent optional has no storage tag for the scalar binding API.
+        let sparse = root.inputs.iter().any(|(id, slot)| {
+            matches!(root.types[slot.ty.0 as usize], TypeDef::Optional { .. })
+                && !bindings.contains_key(id)
+        });
+        if (sparse || !collections.is_empty())
+            && let Setup::Standalone(admin) = space
+        {
+            space = Setup::Sequenced(Box::new(admin.into_store().map_err(debug)?));
+        }
         let position = index as u64 + 1;
         let instance_id = match &mut space {
-            Setup::Linked(store) => memory::instantiate(
+            Setup::Sequenced(store) => memory::instantiate(
                 store,
                 founder.session.principal,
                 root,
-                &bindings,
+                Initial {
+                    bindings,
+                    collections,
+                    public,
+                },
                 &event,
                 position,
             )
@@ -275,7 +309,7 @@ pub(super) fn open<'a>(
     }
     let store = match space {
         Setup::Standalone(space) => space.into_store().map_err(debug)?,
-        Setup::Linked(store) => *store,
+        Setup::Sequenced(store) => *store,
     };
     Ok(Runner {
         actors,
@@ -288,6 +322,64 @@ pub(super) fn open<'a>(
         time: START,
         staged: Map::new(),
     })
+}
+
+struct Initial {
+    bindings: Map<InputId, Binding>,
+    collections: Map<InputId, Collection>,
+    public: u32,
+}
+
+// A top-level list of records is a relation. Its permanent field IDs come
+// from the lock, independently of the spelling order of a supplied record.
+struct Collection {
+    relation: RelationId,
+    rows: Vec<Map<u32, Stored>>,
+}
+
+impl Collection {
+    fn decode(
+        plan: &ExecutablePlan,
+        relation: RelationId,
+        names: &Map<String, u32>,
+        shape: &Shape,
+        values: &Json,
+        label: &TimedLabel,
+    ) -> Result<Self> {
+        let shape = match shape {
+            Shape::Optional(t) => t.as_ref(),
+            t => t,
+        };
+        let Shape::Array(item) = shape else {
+            return Err("expected collection input".into());
+        };
+        let Shape::Record(fields) = &**item else {
+            return Err("expected record elements".into());
+        };
+        let def = &plan.relations[&relation];
+        if def.scope != Scope::PerSpace || def.owner_column.is_some() {
+            return Err("expected an ordinary space collection".into());
+        }
+        let mut rows = vec![];
+        for item in values.as_array().ok_or("expected an array")? {
+            let mut data = Map::new();
+            for (name, shape) in fields {
+                let col = *names.get(name).ok_or("unknown collection field")?;
+                let field = &def.fields[&FieldId(col)].ty;
+                let value = item.get(name).unwrap_or(&Json::Null);
+                if value.is_null() && field.optional {
+                    continue;
+                }
+                let datum = value::input_datum(plan, field.ty, value, label, Some(shape))?;
+                data.insert(
+                    col,
+                    client::encode_field(plan, field.ty, &datum).map_err(debug)?,
+                );
+            }
+            rows.push(data);
+        }
+        Ok(Self { relation, rows })
+    }
 }
 
 fn seeded_store(path: Option<&Path>, seed: &[u8; 32]) -> Result<Store> {
@@ -353,7 +445,7 @@ fn save(
         })
         .collect::<Result<Vec<_>>>()?;
     let space = match space {
-        Setup::Linked(store) => {
+        Setup::Sequenced(store) => {
             return memory::save(store, session.principal, &plans, &files).map_err(debug);
         }
         Setup::Standalone(space) => space,
