@@ -156,15 +156,16 @@ check covers every instance.
 ## Offline Topics rehearsal
 
 ```sh
-deno run -A --frozen runtime/transition/rehearsal.ts \
+deno run -A --frozen --config deno.jsonc runtime/transition/rehearsal.ts \
   --snapshot "$copy" --target-dir "$scratch" --full --require-actual-carry --json
 ```
 
-Use a copy named after its space DID with extension `.sqlite` or `.sqlite.gz`.
-The scratch parent must already exist outside the archive. Use `--limit N`
-instead of `--full` for a bounded selection. Strict mode requires at least one
-committed entity of each kind unless one is explicitly exempted with
-`--allow-empty-kind`.
+Run from the repository root with the explicit root configuration so Deno
+resolves the workspace imports. Use a copy named after its space DID with
+extension `.sqlite` or `.sqlite.gz`. The scratch parent must already exist
+outside the archive. Use `--limit N` instead of `--full` for a bounded
+selection. Strict mode requires at least one committed entity of each kind
+unless one is explicitly exempted with `--allow-empty-kind`.
 
 The rehearsal hashes the input and opens only a private immutable copy. It scans
 the full board, requires an ACL with an owner and copies current documents,
@@ -174,5 +175,5 @@ carry and view parity with test membership. It establishes no authority for the
 archived members. The runner removes scratch databases and the target on exit.
 See the [measured results](REHEARSAL-REPORT.md).
 
-Run `deno test -A --frozen runtime/transition/` from the repository root for the
-signed directory and inspector tests.
+Run `deno test -A --frozen runtime/transition/test/` from the repository root
+for the signed directory and inspector tests.
