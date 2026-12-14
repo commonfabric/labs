@@ -154,6 +154,9 @@ fn build(
     }
     let mut decl = Declarations::default();
     let mut patterns = declarations(&mut graph, &reachable, &mut decl)?;
+    if graph.facts.public_boundary {
+        decl.policies.push("render:public".into());
+    }
     if patterns.is_empty() {
         return Ok(None);
     }

@@ -980,7 +980,8 @@ impl<'a> Lower<'a, '_> {
             };
             let key = id.name.as_str();
             let key = match key {
-                "$value" if tag == "cf-code-editor" => "value",
+                "$value" if tag == "cf-code-editor" || tag.starts_with("cf-cfc-") => "value",
+                "$author" | "$terms" | "$policy" | "$output" => &key[1..],
                 "$cell" | "$profile" | "$messages" | "$previewMessage" => &key[1..],
                 "className" => "class",
                 "strokeWidth" => "stroke-width",
@@ -990,6 +991,13 @@ impl<'a> Lower<'a, '_> {
                 _ => key,
             };
             let value = match &a.value {
+                _ if tag == "cf-cfc-render-boundary" && key == "maxConfidentiality" => {
+                    let element = self.ty(TypeDef::String);
+                    let ty = self.ty(TypeDef::Array { element });
+                    Attribute::Constant {
+                        value: self.constant(ty, Literal::Array { elements: vec![] }),
+                    }
+                }
                 Some(JSXAttributeValue::ExpressionContainer(c)) => {
                     let e = c
                         .expression
@@ -1067,7 +1075,17 @@ impl<'a> Lower<'a, '_> {
                 return Err(f.fail("duplicate attribute"));
             }
         }
+        let first_child = HoleId(p.holes.len() as u32);
         let children = self.children(f, p, &x.children)?;
+        if tag == "cf-cfc-render-boundary" {
+            let policy = PolicyId(self.lock.policies.active["render:public"]);
+            self.plan.policies.insert(policy, schema::empty_policy());
+            for (_, hole) in p.holes.range_mut(first_child..) {
+                if hole.sink == SinkClass::Text {
+                    hole.sink = SinkClass::Trusted { policy };
+                }
+            }
+        }
         Ok(if component {
             TemplateNode::Component {
                 component: tag.into(),

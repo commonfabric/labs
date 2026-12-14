@@ -665,7 +665,14 @@ pub fn language() -> Table {
     for (name, element, attributes) in [
         ("cf-theme", "CFTheme", vec![("theme", "?theme")]),
         ("cf-screen", "CFScreen", vec![("scrollable", "?boolean")]),
-        ("cf-card", "CFCard", vec![("clickable", "?boolean")]),
+        (
+            "cf-card",
+            "CFCard",
+            vec![
+                ("clickable", "?boolean"),
+                ("data-authorship-card", "?string"),
+            ],
+        ),
         (
             "cf-badge",
             "CFBadge",
@@ -806,6 +813,52 @@ pub fn language() -> Table {
                 ("author", "?string | CellLike<string>"),
                 ("destinationName", "?string | CellLike<string>"),
                 ("disabled", "?boolean | CellLike<boolean>"),
+            ],
+        ),
+        (
+            "cf-cfc-label",
+            "CFCFCLabel",
+            vec![
+                ("$value", "CfcBinding"),
+                ("data-cfc-label-surface", "?string"),
+                ("atom", "?string"),
+                ("kind", "?string"),
+                ("variant", r#"?"full" | "badge""#),
+                ("text", "?string"),
+            ],
+        ),
+        (
+            "cf-cfc-render-boundary",
+            "CFCFCRenderBoundary",
+            vec![
+                ("$value", "?CfcBinding"),
+                ("maxConfidentiality", "PublicCeiling"),
+            ],
+        ),
+        (
+            "cf-cfc-authorship",
+            "CFCFCAuthorship",
+            vec![
+                ("$value", "CfcBinding"),
+                ("author", "?CfcBinding"),
+                ("$author", "?CfcBinding"),
+                ("authorName", "?string"),
+                ("avatar", "?string"),
+                ("badgePlacement", r#"?"start" | "end""#),
+                ("data-badge-placement", r#"?"start" | "end""#),
+                ("data-authorship-surface", "?string"),
+                ("verifyTextIntegrity", "?boolean"),
+                ("allowLiteralText", "?boolean"),
+                ("requiredTextIntegrity", "?AuthorshipClaim"),
+            ],
+        ),
+        (
+            "cf-custody-answer",
+            "CFCustodyAnswer",
+            vec![
+                ("$terms", "CfcBinding"),
+                ("$policy", "CfcBinding"),
+                ("$output", "CfcBinding"),
             ],
         ),
         (

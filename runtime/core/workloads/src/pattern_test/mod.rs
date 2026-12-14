@@ -314,17 +314,35 @@ impl Runner<'_> {
                 self.expect(*actor, actual, expected)
             }
             Action::Send(actor, target, event, outcome, review) => {
-                let instance = &self.instances[target.instance];
-                let verified = instance.plan.verified();
-                let verb = verified
-                    .interface
-                    .verbs
-                    .values()
-                    .find(|v| text(&v.name.current) == target.name)
-                    .ok_or("missing verb")?;
-                let (handler, ty) = (verb.handler, verb.argument_row_type);
-                let arg = self.event(*actor, target, ty, event)?;
-                let result = self.send(*actor, target.instance, handler, arg, review.as_ref())?;
+                let result = if target.name == "[UI]" {
+                    let Expr::Record(selector) = event else {
+                        return Err("missing control selector".into());
+                    };
+                    let (Some(Expr::String(role)), Some(Expr::String(name))) =
+                        (selector.get("role"), selector.get("name"))
+                    else {
+                        return Err("missing control name".into());
+                    };
+                    let control = Control {
+                        instance: target.instance,
+                        role: role.clone(),
+                        name: name.clone(),
+                    };
+                    self.activate(*actor, &control, &Activation::Press, review.as_ref())?
+                        .ok_or("missing press outcome")?
+                } else {
+                    let instance = &self.instances[target.instance];
+                    let verified = instance.plan.verified();
+                    let verb = verified
+                        .interface
+                        .verbs
+                        .values()
+                        .find(|v| text(&v.name.current) == target.name)
+                        .ok_or("missing verb")?;
+                    let (handler, ty) = (verb.handler, verb.argument_row_type);
+                    let arg = self.event(*actor, target, ty, event)?;
+                    self.send(*actor, target.instance, handler, arg, review.as_ref())?
+                };
                 match (outcome, &result) {
                     (Outcome::Refused(want), Disposition::Refused { reason })
                         if reason.class().name() == want =>
@@ -347,7 +365,12 @@ impl Runner<'_> {
                     _ => Err(describe(&result)),
                 }
             }
-            Action::Activate(actor, target, action) => self.activate(*actor, target, action),
+            Action::Activate(actor, target, action) => {
+                match self.activate(*actor, target, action, None)? {
+                    None | Some(Disposition::Committed { .. }) => Ok(()),
+                    Some(other) => Err(describe(&other)),
+                }
+            }
         }
     }
 }

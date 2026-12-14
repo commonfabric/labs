@@ -304,6 +304,16 @@ impl<'a> Checker<'a, '_> {
                     {
                         return Err(c.error(a.span, "use literal trusted surface metadata"));
                     }
+                    if tag == "cf-cfc-render-boundary" && k == "maxConfidentiality" {
+                        if !matches!(&a.value, Some(JSXAttributeValue::ExpressionContainer(e))
+                            if matches!(e.expression.as_expression(),Some(Expression::ArrayExpression(list)) if list.elements.is_empty()))
+                        {
+                            return Err(c.error(a.span, "use a static public ceiling []"));
+                        }
+                        c.facts.public_boundary = true;
+                        supplied.insert(k.into());
+                        continue;
+                    }
                     let want = props.get(k).map(|f| &f.ty);
                     let actual = match &a.value {
                         None => T::Bool,
@@ -320,7 +330,15 @@ impl<'a> Checker<'a, '_> {
                                 }
                                 continue;
                             }
-                            c.expr(expr, want)?
+                            if special.get(k) == Some(&"AuthorshipClaim") {
+                                let claim = T::record([
+                                    ("kind", T::Literal("authored-by".into())),
+                                    ("subject", T::Union(vec![T::String, T::Principal].into())),
+                                ]);
+                                c.expr(expr, Some(&claim))?
+                            } else {
+                                c.expr(expr, want)?
+                            }
                         }
                         Some(JSXAttributeValue::StringLiteral(l)) => {
                             T::Literal(crate::frontend::jsx_attribute(l))
@@ -358,6 +376,13 @@ impl<'a> Checker<'a, '_> {
                     if let Some(w) = want {
                         c.require(&actual, w, a.span)?
                     } else if !match special.get(k) {
+                        Some(&"CfcBinding") => matches!(&a.value, Some(JSXAttributeValue::ExpressionContainer(_)))
+                            && matches!(actual.wide(), T::String | T::Principal | T::Number | T::Bool | T::Record(_) | T::Row(..)),
+                        Some(&"AuthorshipClaim") => actual.policy_fields().is_some_and(|fields| {
+                            fields.len() == 2
+                                && matches!(fields.get("kind").map(|v| &v.ty), Some(T::Literal(k)) if k.index_key() == b"authored-by")
+                                && fields.get("subject").is_some_and(|v| matches!(v.ty.wide(), T::String | T::Principal))
+                        }),
                         Some(&"style") => {
                             matches!(actual.present().wide(), T::String | T::Record(_))
                         }
@@ -391,6 +416,10 @@ impl<'a> Checker<'a, '_> {
                     supplied.insert(k.into());
                 }
             }
+        }
+        if tag == "cf-cfc-authorship" && supplied.contains("author") == supplied.contains("$author")
+        {
+            return Err(c.error(open.span, "supply one author claim"));
         }
         if choices > 1 {
             // One binary region per internal node of the binding tree.

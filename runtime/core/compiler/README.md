@@ -66,7 +66,20 @@ values. A preview URL must also pass the HTTP or HTTPS destination check.
 Component registration does not add a browser control implementation or extend
 the event payload types the verifier accepts.
 
+The CFC components accept public bindings. `cf-cfc-label` observes `$value`.
+`cf-cfc-authorship` takes `$value`, one of `author` or `$author` and an optional
+`requiredTextIntegrity` claim. A claim requests a check. Only the runtime
+supplies integrity evidence. `cf-cfc-render-boundary` takes a static
+`maxConfidentiality={[]}` and allows static markup and public text holes.
+`cf-custody-answer` accepts `$terms`, `$policy` and `$output`. These bindings
+confer no authority to release a value or publish an answer.
+
 ## Testing rendered controls
+
+A test in `patterns-row` can also import and re-export files in
+`patterns-row/system/cfc/trusted-surfaces/`. The test loader checks the resolved
+paths and symlink destinations against the test directory and this shared
+directory.
 
 In a native pattern test, reference `rendered-controls.d.ts` with a relative
 TypeScript triple-slash path directive. Import `control`, `field` and `button`
@@ -87,6 +100,21 @@ windows. They cannot observe styles from a stylesheet or browser layout. For
 binding receives that session's draft as `message`. A successful send consumes
 the draft. The binding can forward the event with
 `oncf-send={(event) => submit(event.detail)}`.
+
+Import `controlTest` from the test module to type a test with reviewed buttons.
+It declares a native `test` with two additional step forms.
+
+- `ada.presses(button("Save")).refused("policy")` checks that the unsigned press
+  is refused. An unqualified press still requires a commit.
+- `ada.reviews(button("Save"), "Save", "Review", ["Review"])` signs an
+  activation with Ada's test identity. The selected button must be enabled, have
+  a matching static `data-ui-action` and bind the reviewed handler on the
+  singleton row. The handler contract must match the action, trusted surface and
+  required event integrity.
+
+For a principal claim, `.authorshipState` compares the delivered value's
+authorship evidence with the author. With `verifyTextIntegrity`, the test runner
+also checks the structured claim and descendant text bindings.
 
 ## Linked patterns
 
