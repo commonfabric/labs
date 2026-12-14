@@ -84,7 +84,7 @@ interface Unadopted {
  * `revision`, is made under, so that the manager records its outcome once for
  * each revision of the entry, and an entry whose adoption the manager
  * refused is not tried again until the entry changes or the manager discards
- * the refusal, which it keeps for fifteen days. The manager tells these ids
+ * the refusal, which it keeps for five days. The manager tells these ids
  * apart by their form, against the catalog's entries (`marksAdoption()` in
  * `patterns/system/fabrichat/manager.tsx`), and keeps their outcomes out of
  * the count it caps the rest at.

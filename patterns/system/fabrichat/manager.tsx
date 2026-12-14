@@ -218,16 +218,16 @@ export type NoticesCell = Writable<ChatManagerNotice[] | Default<[]>>;
 
 /**
  * How long the manager keeps a decided request's outcome once it has dated
- * it, in nanoseconds: fifteen days.
+ * it, in nanoseconds: five days.
  */
-export const OUTCOME_RETENTION_NSEC = 15n * 24n * 60n * 60n * 1_000_000_000n;
+export const OUTCOME_RETENTION_NSEC = 5n * 24n * 60n * 60n * 1_000_000_000n;
 
 /**
  * The most decided outcomes the manager keeps, other than those marking a
  * catalog entry's adoption (`marksAdoption()`): past it, the earliest dated
  * are discarded.
  */
-export const OUTCOME_COUNT_CAP = 200;
+export const OUTCOME_COUNT_CAP = 100;
 
 /**
  * Whether `id` is the request id the host's adoption of an entry `entries`
