@@ -27,6 +27,7 @@ struct Client {
 }
 
 pub(super) struct Engine {
+    id: SpaceId,
     queue: Arc<Queue>,
     clients: BTreeMap<SpaceId, Client>,
     core: ExecSpaceCore,
@@ -140,12 +141,17 @@ impl Live {
                     *ceiling,
                 );
             }
-            core.route_roots(id, Default::default(), Default::default());
+            core.route_roots(
+                id,
+                commonfabric_core_exec::roles::SpaceRoles::new(store.members()),
+                self.application.homes.clone(),
+            );
             let running =
                 Running::from_store(store, &config, &mut core, &queue, Some(self.generation))?;
             let (writer, paused) = running.pause()?;
             store = writer;
             self.engine = Some(Engine {
+                id,
                 queue,
                 core,
                 paused: Some(paused),
@@ -161,6 +167,7 @@ impl Live {
                 .upgrade()
                 .is_some_and(|p| p.active() && !p.closed.is_cancelled());
             if !live {
+                engine.core.authorities().remove(&c.session.acting.id);
                 queue.disconnect(&c.session);
             }
             live
@@ -177,6 +184,10 @@ impl Live {
                 policy.configure(&mut self.core);
                 return Ok(self);
             };
+            engine
+                .core
+                .authorities()
+                .insert(session.acting.id, peer.verified.clone());
             slot.insert(Client {
                 peer: Arc::downgrade(peer),
                 session,
@@ -192,12 +203,48 @@ impl Live {
             }
             _ => {}
         }
-        let mut running = engine.paused.take().unwrap().resume(store);
+
         let size = message.encode()?.len();
         if matches!(message, ClientMessage::Event(_)) {
             engine.clients[&peer.id].session.expect_reply();
         }
         queue.request(engine.clients[&peer.id].session.clone(), message, size)?;
+        self.core = Self::pump(engine, store, policy, self.generation)?;
+        if writing {
+            self.publish_response(*root.id.as_bytes())?;
+        }
+        Ok(self)
+    }
+
+    pub(super) fn refresh_home(
+        mut self,
+        home: SpaceId,
+        policy: &CreationPolicy,
+    ) -> HostResult<Self> {
+        if let Some(engine) = &mut self.engine {
+            for c in engine.clients.values() {
+                if c.peer
+                    .upgrade()
+                    .is_some_and(|p| p.active() && p.uses_home(home))
+                {
+                    engine.queue.source_changed(c.session.acting.id);
+                }
+            }
+            let store = self.core.into_store()?;
+            self.core = Self::pump(engine, store, policy, self.generation)?;
+        }
+        self.publish_home(home)?;
+        Ok(self)
+    }
+
+    fn pump(
+        engine: &mut Engine,
+        store: commonfabric_core_store::binding::Store,
+        policy: &CreationPolicy,
+        generation: u64,
+    ) -> HostResult<SpaceInstance> {
+        let queue = &engine.queue;
+        let mut running = engine.paused.take().unwrap().resume(store);
         loop {
             while let Some(step) = queue.take_step() {
                 running.step(queue, &mut engine.core, &mut Worlds::default(), step)?;
@@ -214,7 +261,7 @@ impl Live {
                 while let Ok(wake) = client.output.try_recv() {
                     if let Some(bytes) = client.session.next_write(Some(wake)) {
                         if let Ok(message) = crate::protocol::ServerMessage::decode(&bytes) {
-                            peer.ids.lock().unwrap().delivery(id, &message);
+                            peer.ids.lock().unwrap().delivery(engine.id, &message);
                         }
                         if matches!(
                             crate::protocol::ServerMessage::decode(&bytes),
@@ -222,7 +269,7 @@ impl Live {
                         ) {
                             peer.send(bytes);
                         } else {
-                            peer.send(with_generation(bytes, self.generation)?);
+                            peer.send(with_generation(bytes, generation)?);
                         }
                     }
                 }
@@ -237,11 +284,8 @@ impl Live {
         }
         let (store, paused) = running.pause()?;
         engine.paused = Some(paused);
-        self.core = SpaceInstance::open(store, policy.sender_role)?;
-        policy.configure(&mut self.core);
-        if writing {
-            self.publish_response(*root.id.as_bytes())?;
-        }
-        Ok(self)
+        let mut core = SpaceInstance::open(store, policy.sender_role)?;
+        policy.configure(&mut core);
+        Ok(core)
     }
 }

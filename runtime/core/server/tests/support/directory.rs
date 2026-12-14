@@ -54,6 +54,7 @@ impl Server {
             SessionConfig {
                 delegations: Some(Policy {
                     represents_ms: 120000,
+                    reads_for_ms: 120_000,
                     acts_for_ms: 60000,
                     revocations: Arc::new(Records::default()),
                 }),

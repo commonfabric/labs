@@ -29,6 +29,11 @@ mod native {
         static_dir: PathBuf,
         data_dir: PathBuf,
         server: Option<String>,
+        max_sessions: Option<u32>,
+        lifetime_ms: Option<u64>,
+        represents_ms: Option<u64>,
+        acts_for_ms: Option<u64>,
+        reads_for_ms: Option<u64>,
         #[serde(default)]
         dev_origins: Vec<String>,
         #[serde(default)]
@@ -84,14 +89,19 @@ mod native {
         let path = config.ok_or(USAGE)?;
         let mut config = Config::read(&path)?;
         let public = config.static_dir.canonicalize()?;
-        let auth = Auth::provision(
-            &public,
-            SessionConfig {
-                authority: env::var("CF_ROW_AUTHORITY").ok(),
-                features: config.features,
-                ..Default::default()
-            },
-        )?;
+        let mut settings = SessionConfig {
+            authority: env::var("CF_ROW_AUTHORITY").ok(),
+            features: config.features,
+            ..Default::default()
+        };
+        settings.max_sessions = config.max_sessions.unwrap_or(settings.max_sessions);
+        settings.lifetime_ms = config.lifetime_ms.unwrap_or(settings.lifetime_ms);
+        if let Some(policy) = &mut settings.delegations {
+            policy.represents_ms = config.represents_ms.unwrap_or(policy.represents_ms);
+            policy.acts_for_ms = config.acts_for_ms.unwrap_or(policy.acts_for_ms);
+            policy.reads_for_ms = config.reads_for_ms.unwrap_or(policy.reads_for_ms);
+        }
+        let auth = Auth::provision(&public, settings)?;
         if config.server.is_some_and(|id| id != auth.identity()) {
             return Err("Deployment signer does not match server DID".into());
         }

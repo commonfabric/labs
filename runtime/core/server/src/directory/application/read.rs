@@ -65,7 +65,7 @@ impl Read {
     }
 
     pub fn current(&self, live: &Live, peer: &Peer, branch: Option<u64>) -> Option<InstancePlan> {
-        if !peer.access(live)?.can_read() {
+        if !peer.read_access(live)?.can_read() {
             return None;
         }
         live.instance_plan(peer, self.instance, branch)

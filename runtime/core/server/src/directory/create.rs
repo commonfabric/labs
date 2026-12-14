@@ -140,6 +140,10 @@ impl SpaceSlot {
         }
     }
 
+    pub(super) fn home(&self, id: SpaceId) -> bool {
+        matches!(self.record,Registration::Active{owner,..} if owner==id)
+    }
+
     pub(super) fn fence(&mut self) {
         self.record = Registration::Fenced;
         self.live = None;
@@ -367,6 +371,10 @@ impl Drop for Directory {
 }
 
 pub(crate) struct Shared {
+    pub(super) homes: crate::exec_core::roots::Homes,
+    pub(super) watchers: Mutex<super::routing::Watchers>,
+    pub(super) authority: std::sync::RwLock<()>,
+    pub(crate) revoked: Vec<commonfabric_core_identity::Revocation>,
     pub(super) effects: Arc<Effects>,
     pub(super) stop: tokio_util::sync::CancellationToken,
     pub(super) deliveries: Arc<tokio::sync::Semaphore>,
@@ -486,7 +494,9 @@ impl Directory {
         }
 
         let mut ingress = BTreeMap::new();
-        let resume = reconcile(&root, &policy, &effects, &mut slots)?;
+        let homes = crate::exec_core::roots::Homes::default();
+        let resume = reconcile(&root, &policy, &effects, &mut slots, &homes)?;
+        let mut revoked = Vec::new();
         for (id, mut slot) in slots {
             if let Registration::Active {
                 owner, instance, ..
@@ -499,6 +509,16 @@ impl Directory {
                         .unwrap_or_else(|| super::routing::Ingress::new(instance, &policy)),
                 );
                 *registry.counts.entry(owner).or_default() += 1;
+            }
+            let journal = root.join("restore").join(hex(&id));
+            if journal.try_exists()? {
+                for bytes in read_restore(&journal)?.revocations {
+                    let proof = commonfabric_core_identity::Revocation::decode(&bytes)?;
+                    if proof.issuer.digest() != id {
+                        return Err("Invalid revocation issuer".into());
+                    }
+                    revoked.push(proof);
+                }
             }
             registry.slots.insert(id, Arc::new(SpaceMutex::new(slot)));
         }
@@ -516,6 +536,10 @@ impl Directory {
         let registry = Arc::new(Mutex::new(registry));
         let sweeper = Sweeper::start(&root, registry.clone())?;
         let shared = Arc::new(Shared {
+            homes,
+            watchers: Default::default(),
+            authority: Default::default(),
+            revoked,
             effects,
             stop: Default::default(),
             deliveries: Arc::new(tokio::sync::Semaphore::new(8)),
@@ -584,6 +608,7 @@ fn reconcile(
     policy: &CreationPolicy,
     effects: &Effects,
     slots: &mut [(SpaceId, SpaceSlot)],
+    homes: &crate::exec_core::roots::Homes,
 ) -> HostResult<Vec<SpaceId>> {
     let range = |chunk: &mut [(SpaceId, SpaceSlot)]| -> HostResult<Vec<SpaceId>> {
         let mut resume = Vec::new();
@@ -592,6 +617,12 @@ fn reconcile(
                 continue;
             }
             if let Some(live) = slot.open(root, policy, *id, effects)? {
+                if matches!(slot.record,Registration::Active{owner,..} if owner==*id) {
+                    homes.load(live.core.store(), *id)?;
+                }
+                if !live.core.store().revocations(PrincipalId(*id))?.is_empty() {
+                    checkpoint(root, *id, live.core.store())?;
+                }
                 if live.application.pending {
                     resume.push(*id);
                 }
@@ -639,6 +670,12 @@ pub(super) fn checkpoint(root: &Path, id: SpaceId, store: &Store) -> HostResult<
         Restore::default()
     };
     state.authority = store.authority_records()?;
+    for proof in store.revocations(PrincipalId(id))? {
+        let bytes = proof.encode()?;
+        if !state.revocations.contains(&bytes) {
+            state.revocations.push(bytes);
+        }
+    }
     replace(&path, &serde_json::to_vec(&state)?)
 }
 
@@ -898,7 +935,7 @@ impl Shared {
     ) -> Option<serde_json::Value> {
         turn.slot.wake(self, turn.id).ok()?;
         let live = turn.slot.live.as_ref()?;
-        if !peer.access(live)?.can_read() || !peer.verified.unrestricted() {
+        if !peer.read_access(live)?.can_read() || !peer.verified.unrestricted() {
             return None;
         }
         let root = live

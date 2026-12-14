@@ -24,7 +24,7 @@ use axum::{
     serve::Listener,
 };
 use commonfabric_core_abi::{
-    session::{ClientKind, Closing, Control, CoreSupport},
+    session::{ClientKind, CoreSupport},
     source::{SaveResult, SourceMessage, SourceResult},
 };
 use commonfabric_core_ir::plan::{
@@ -714,6 +714,11 @@ pub async fn serve(
     if !static_dir.is_dir() {
         return Err("Expected a public directory".into());
     }
+    if let Some(policy) = &auth.deployment.config.delegations {
+        for proof in &directory.shared.revoked {
+            policy.revocations.record(&proof.issuer, &proof.target)?;
+        }
+    }
     let builds = Builds::load(&static_dir, &mut auth)?;
     let compile_frame = compile.max_frame_bytes;
     let slots = compile
@@ -936,11 +941,8 @@ async fn compile_once(
     authority: String,
     slot: tokio::sync::OwnedSemaphorePermit,
 ) {
-    let mut socket = WebSocket {
-        inner: socket,
-        kind: None,
-    };
-    let (lease, (session, _), welcome) =
+    let mut socket = socket;
+    let (lease, (session, _, _), welcome) =
         match socket::handshake(&state.auth, &authority, &mut socket).await {
             Ok(value) => value,
             Err(refusal) => {
@@ -980,45 +982,8 @@ async fn compile_once(
     let _ = timeout(WRITE_DEADLINE, socket.send(message)).await;
 }
 
-struct WebSocket {
-    inner: RawSocket,
-    kind: Option<ClientKind>,
-}
+type WebSocket = RawSocket;
 
-impl WebSocket {
-    async fn recv(&mut self) -> Option<Result<Message, axum::Error>> {
-        let message = self.inner.recv().await?;
-        if self.kind.is_none()
-            && let Ok(Message::Binary(bytes)) = &message
-            && let Some(Control::Open(open)) = Control::decode(bytes)
-        {
-            self.kind = Some(open.kind);
-        }
-        Some(message)
-    }
-
-    async fn send(&mut self, message: Message) -> Result<(), ()> {
-        if let Some(ClientKind::Engine(core)) = &self.kind
-            && let Message::Binary(bytes) = &message
-            && matches!(bytes.get(5), Some(4 | 5))
-            && !supports_delivery(core, bytes)
-        {
-            let closing = Control::Closing {
-                reason: Closing::Features,
-                retry_after_ms: None,
-            };
-            let bytes = closing.encode().expect("closing message");
-            self.inner
-                .send(Message::Binary(bytes.into()))
-                .await
-                .map_err(|_| ())?;
-            // End the exchange and release its lease without writing the delivery.
-            let _ = self.inner.send(Message::Close(None)).await;
-            return Err(());
-        }
-        self.inner.send(message).await.map_err(|_| ())
-    }
-}
 fn supports_delivery(core: &CoreSupport, bytes: &[u8]) -> bool {
     use crate::protocol::ServerMessage;
     use commonfabric_core_ir::plan::decode_hashed_executable;

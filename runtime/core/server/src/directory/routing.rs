@@ -88,6 +88,26 @@ impl Peer {
         )
     }
 
+    pub(super) fn uses_home(&self, id: SpaceId) -> bool {
+        self.session.principal.0 == id || self.verified.read_home().is_some_and(|p| p.0 == id)
+    }
+
+    pub(super) fn reader(
+        &self,
+        live: &Live,
+    ) -> Option<commonfabric_core_store::events::PrincipalId> {
+        if !self.active() {
+            return None;
+        }
+        let person = self.verified.reader(&live.core.space_id())?;
+        live.core.role(person)?.can_read().then_some(person)
+    }
+
+    pub(super) fn read_access(&self, live: &Live) -> Option<Role> {
+        self.access(live)
+            .max(self.reader(live).map(|_| Role::Reader))
+    }
+
     pub(super) fn active(&self) -> bool {
         self.registry.principal(&self.token).is_some()
     }
@@ -120,6 +140,8 @@ impl Peer {
                         | SpaceVerbId::Recover
                         | SpaceVerbId::Invite
                         | SpaceVerbId::Withdraw
+                        | SpaceVerbId::RecordDelegation
+                        | SpaceVerbId::RevokeDelegation
                         | SpaceVerbId::Redeem
                 ))
     }
@@ -160,6 +182,8 @@ impl Peer {
         }
     }
 }
+
+pub(super) type Watchers = BTreeMap<SpaceId, BTreeMap<(SpaceId, SpaceId), Weak<Peer>>>;
 
 pub(super) struct Subscriber {
     peer: Weak<Peer>,
@@ -243,6 +267,52 @@ impl Shared {
             return Ok(());
         }
         slot.wake(self, id)?;
+        let home = slot.home(id);
+        let write = match &request {
+            Request::View(ClientMessage::Event(event), _) => !slot
+                .live
+                .as_ref()
+                .is_some_and(|l| event.instance == l.instance && matches!(event.handler, 19 | 20)),
+            Request::Source(commonfabric_core_abi::source::SourceMessage::SavePattern {
+                ..
+            }) => true,
+            _ => false,
+        };
+        let revoke = matches!(&request,Request::View(ClientMessage::Event(m),_) if m.handler==SpaceVerbId::RevokeDelegation as u32 && slot.live.as_ref().is_some_and(|l|m.instance==l.instance));
+        // Order cross-space uses with the commit and publication of a revocation.
+        let _exclusive = revoke.then(|| self.authority.write().expect("revocation turn"));
+        let _use = (!revoke
+            && (!peer.verified.chain().is_empty() || peer.verified.has_read_grant()))
+        .then(|| self.authority.read().expect("authority turn"));
+        if let Some(live) = slot.live.as_mut() {
+            live.application.homes = self.homes.clone();
+        }
+        if let Request::View(ClientMessage::Subscribe(m), options) = &request
+            && !options.once
+            && extensions.branch.is_none()
+            && let Some(live) = slot.live.as_ref()
+            && let Ok(instance) = m.instance.as_slice().try_into()
+            && instance != live.instance
+            && live.instance_plan(peer, instance, None).is_some_and(|p| {
+                p.plan.inputs.values().any(|i| {
+                    i.wish
+                        .as_ref()
+                        .is_some_and(|w| w.source == commonfabric_core_ir::plan::WishSource::Home)
+                })
+            })
+        {
+            let mut watchers = self.watchers.lock().unwrap();
+            for source in [Some(peer.session.principal), peer.verified.read_home()]
+                .into_iter()
+                .flatten()
+            {
+                if source.0 != id {
+                    let targets = watchers.entry(source.0).or_default();
+                    targets.retain(|_, p| p.strong_count() > 0);
+                    targets.insert((id, peer.id), Arc::downgrade(peer));
+                }
+            }
+        }
         let result = self.serve(
             slot,
             peer,
@@ -251,11 +321,63 @@ impl Shared {
             compiler,
             admission.presented,
         );
+        if home && write {
+            if let Some(live) = slot.live.as_ref() {
+                if live.engine.is_none() {
+                    self.homes.load(live.core.store(), id)?;
+                }
+            } else {
+                self.homes.remove(id);
+            }
+            self.invalidate_home(id);
+        }
         slot.last_activity = std::time::Instant::now();
         if slot.live.as_ref().is_some_and(|l| l.application.pending) {
             self.deliver(turn);
         }
         result
+    }
+
+    fn invalidate_home(self: &Arc<Self>, home: SpaceId) {
+        let targets = {
+            let mut watchers = self.watchers.lock().unwrap();
+            let Some(entries) = watchers.get_mut(&home) else {
+                return;
+            };
+            entries.retain(|(space, _), weak| {
+                weak.upgrade().is_some_and(|p| {
+                    p.active() && p.subs.lock().unwrap().values().any(|v| v == space)
+                })
+            });
+            entries
+                .keys()
+                .map(|(space, _)| *space)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        for id in targets {
+            let directory = self.clone();
+            tokio::spawn(async move {
+                let Some(mut turn) = directory.turn(id, false).await else {
+                    return;
+                };
+                let permit = tokio::select! {
+                    _ = directory.stop.cancelled() => return,
+                    permit = directory.deliveries.clone().acquire_owned() => permit.expect("delivery pool"),
+                };
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    if turn.slot.live.is_some()
+                        && let Err(e) = turn
+                            .slot
+                            .update(|live| live.refresh_home(home, &directory.policy))
+                    {
+                        eprintln!("Home refresh failed: {e}");
+                    }
+                })
+                .await
+                .ok();
+            });
+        }
     }
 
     // The dispatcher takes over the exclusive writer until all outstanding
@@ -311,7 +433,17 @@ impl Shared {
         let id = live.core.space_id();
 
         let branch = extensions.branch;
-        let membership = peer.access(live);
+        let membership = match &request {
+            Request::Describe(_)
+            | Request::Resolve(..)
+            | Request::View(
+                ClientMessage::Subscribe(_)
+                | ClientMessage::Window(_)
+                | ClientMessage::Unsubscribe(_),
+                _,
+            ) if branch.is_none() => peer.read_access(live),
+            _ => peer.access(live),
+        };
         let invitation = matches!(&request,Request::View(ClientMessage::Subscribe(m),o) if m.instance == live.instance && m.view==5 && o.once)
             || matches!(&request,Request::View(ClientMessage::Event(m),_) if m.instance == live.instance && m.handler==SpaceVerbId::Redeem as u32);
         if peer.registry.principal(&peer.token).is_none()
@@ -335,6 +467,15 @@ impl Shared {
         }
         if let Request::View(ClientMessage::Event(m), _) = &request {
             let now = crate::lifecycle::now() as f64;
+            if peer.verified.live(now as u64 / 1000 * 1000).is_err() {
+                let mut batch = frame();
+                batch.outcomes.push(EventOutcome {
+                    client_event_id: m.client_event_id.clone(),
+                    kind: crate::queue::rejected(crate::protocol::ReasonClass::Policy),
+                });
+                peer.send(batch.encode_batch(live.generation, &[])?);
+                return Ok(());
+            }
             if !m.created_at_ms.is_finite()
                 || m.created_at_ms
                     < now
@@ -496,7 +637,7 @@ impl Shared {
                     .encode()
                 }),
             Request::Describe(m) if m.instance == live.instance => {
-                let mut description = views::describe(m.request_id, access, peer);
+                let mut description = views::describe(m.request_id, access, peer, id);
                 if let Some(merge) = description.exports.iter_mut().find(|e| e.name == "merge") {
                     merge.result = Some(super::admin::merge_result());
                 }
@@ -654,7 +795,11 @@ impl Shared {
                     peer.refuse(&request);
                     return Ok(());
                 };
-                if !peer.permits(verb)
+                if matches!(
+                    verb,
+                    SpaceVerbId::RecordDelegation | SpaceVerbId::RevokeDelegation
+                ) && (actor.0 != id || branch.is_some())
+                    || !peer.permits(verb)
                     || access < views::required_role(verb)
                     || (peer.session.acts_for && m.evidence.is_some())
                 {
@@ -695,13 +840,19 @@ impl Shared {
                     }
                 };
                 let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
+                if committed && verb == SpaceVerbId::RevokeDelegation {
+                    for record in live.core.store().revocations(actor)? {
+                        peer.verified.publish(&record)?;
+                    }
+                    peer.registry.refresh_authority();
+                }
                 if invitation && !committed {
                     peer.refuse(&request);
                     return Ok(());
                 }
                 if committed
                     && live.position > previous
-                    && matches!(m.handler, 1..=3 | 5 | 7 | 8)
+                    && matches!(m.handler, 1..=3 | 5 | 7 | 8 | 20)
                     && let Err(error) = super::create::checkpoint(&self.root, id, live.core.store())
                 {
                     slot.fence();
@@ -726,6 +877,10 @@ impl Shared {
                     peer.ids.lock().unwrap().sent(id, instance);
                 }
                 if changed
+                    && !matches!(
+                        verb,
+                        SpaceVerbId::RecordDelegation | SpaceVerbId::RevokeDelegation
+                    )
                     && branch.is_none()
                     && let Some(engine) = live.engine.take()
                 {
@@ -750,7 +905,7 @@ impl Shared {
                         Publication::Rebind(id.as_slice().try_into()?)
                     } else if m.handler == SpaceVerbId::Merge as u32 && live.position > previous {
                         Publication::Merge
-                    } else if matches!(m.handler, 5 | 7) {
+                    } else if matches!(m.handler, 5 | 7 | 19 | 20) {
                         Publication::Private
                     } else {
                         Publication::Space
@@ -773,7 +928,7 @@ impl Shared {
                     };
                     if peer.retries.lock().unwrap().contains(&key)
                         && let crate::protocol::SettledState::Found(receipt) =
-                            live.application.receipts.query(key)?
+                            live.application.receipts.query(key, &peer.verified)?
                     {
                         let outcome = EventOutcome {
                             client_event_id: m.client_event_id.clone(),
@@ -828,13 +983,13 @@ impl Shared {
                     Ok(live)
                 });
             }
-            Request::Outcome(m) if !peer.verified.bounded() => {
+            Request::Outcome(m) => {
                 let key = Retry {
                     principal: actor.0,
                     target: m.target,
                     event: m.client_event_id,
                 };
-                let state = live.lookup(key)?;
+                let state = live.lookup(key, peer)?;
                 if matches!(state, crate::protocol::SettledState::Found(_)) {
                     peer.retries.lock().unwrap().insert(key);
                 }
@@ -857,6 +1012,7 @@ impl Shared {
 }
 
 enum Publication {
+    Home(SpaceId),
     Merge,
     Space,
     Private,
@@ -894,6 +1050,10 @@ impl Live {
             pos.space = view.event_count as u64;
         }
         pos
+    }
+
+    pub(super) fn publish_home(&mut self, id: SpaceId) -> HostResult<()> {
+        self.release(None, true, None, Publication::Home(id))
     }
 
     pub(super) fn publish_response(&mut self, instance: SpaceId) -> HostResult<()> {
@@ -939,6 +1099,12 @@ impl Live {
                     // A membership or plan change can end an application read
                     // without changing any of its rows.
                     match (&demand.application, &publication) {
+                        (Some(read), Publication::Home(home))
+                            if peer.uses_home(*home)
+                                && read.current(self, &peer, demand.branch).is_some_and(|p| {
+                                    p.plan.inputs.values().any(|i| i.wish.is_some())
+                                }) => {}
+                        (_, Publication::Home(_)) => return true,
                         (Some(read), Publication::Application(instance)) => {
                             if read.instance() != *instance || branch != demand.branch {
                                 return true;

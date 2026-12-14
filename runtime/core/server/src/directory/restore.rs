@@ -19,6 +19,7 @@ use std::{
 pub(super) struct Restore {
     pub ingress: u64,
     pub authority: Vec<AuthorityRecord>,
+    pub revocations: Vec<Vec<u8>>,
     attempts: Vec<Attempt>,
 }
 

@@ -11,7 +11,7 @@ use std::{
 
 use commonfabric_core_abi::session::{ClientKind, Closing, Control, Limits, Nonce, Open, Refused};
 
-use commonfabric_core_identity::{Revocation, SigningKey, verify_principal_signature};
+use commonfabric_core_identity::{SigningKey, verify_principal_signature};
 use commonfabric_core_store::events::{AdmissionConfig, PrincipalId};
 use commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE;
 use serde::Serialize;
@@ -73,6 +73,7 @@ pub struct SessionConfig {
     /// Delegated sessions require explicit caps and a home-space provider.
     pub delegations: Option<chain::Policy>,
     pub authority: Option<String>,
+    pub max_sessions: u32,
     pub lifetime_ms: u64,
     pub valid_for_ms: u64,
     pub features: Features,
@@ -86,6 +87,7 @@ impl Default for SessionConfig {
         Self {
             authority: None,
             delegations: Some(chain::Policy::local()),
+            max_sessions: 8,
             lifetime_ms: 3_600_000,
             valid_for_ms: 60_000,
             features: Features::default(),
@@ -167,17 +169,6 @@ impl Sessions {
 
     pub fn active(&self) -> usize {
         self.0.lock().expect("sessions").sessions.len()
-    }
-
-    /// RULING-PENDING(IDENT-18) Appends through the authenticated session.
-    pub fn revoke(&self, token: &[u8; 32], record: &Revocation) -> HostResult<()> {
-        let mut registry = self.0.lock().expect("sessions");
-        let time = now();
-        let session = registry.sessions.get(token).ok_or("Unknown session")?;
-        session.live(time).map_err(|_| "Session ended")?;
-        session.verified.revoke(record, time)?;
-        registry.refresh_authority(now());
-        Ok(())
     }
 
     /// RULING-PENDING(IDENT-20) The home-space writer calls this after
@@ -274,7 +265,8 @@ pub fn description_bytes(authority: &str, body: &Value) -> Vec<u8> {
 
 impl Deployment {
     pub fn new(key: SigningKey, config: SessionConfig) -> HostResult<Self> {
-        if config.lifetime_ms == 0
+        if config.max_sessions == 0
+            || config.lifetime_ms == 0
             || config.lifetime_ms > u32::MAX as u64
             || config.valid_for_ms == 0
         {
@@ -338,10 +330,12 @@ impl Deployment {
         nonce: &Nonce,
         authority: &str,
         m: Open,
+        reads_for: Option<&[u8]>,
     ) -> Result<(Lease, Control), Box<Control>> {
         let invalid = || Box::new(refuse(Refused::Authentication, vec![]));
-        let verified = chain::verify_open(
+        let verified = chain::verify_session(
             &m,
+            reads_for,
             &open_bytes(nonce, self.key.did().as_str(), authority),
             self.config.delegations.as_ref(),
             now(),

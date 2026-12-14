@@ -35,6 +35,7 @@ pub(super) use read::Read;
 use std::collections::BTreeMap;
 
 pub(super) struct Worker {
+    pub homes: crate::exec_core::roots::Homes,
     identity: SpaceIdentity,
     admission: ReadAdmission,
     public: u32,
@@ -66,6 +67,7 @@ impl Worker {
         // needs no new ingress, and other writers may advance the bound.
         let (config, _) = reservations(store)?;
         Ok(Self {
+            homes: Default::default(),
             identity: store.space_identity()?,
             receipts,
             pending: false,
@@ -80,6 +82,7 @@ struct Projection {
     policy: BrowserPolicy,
     session: BrowserSession,
     world: World,
+    home_inputs: BTreeMap<InputId, commonfabric_core_exec::Datum>,
     labels: LabelDictionary,
     classes: LabelStore,
     positions: Positions,
@@ -87,7 +90,7 @@ struct Projection {
 
 // The short partition selects a user clock. Check the full principal and
 // instance together for row ownership, including on partition collisions.
-fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u8; 32] {
+pub(crate) fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u8; 32] {
     if scope == Scope::PerUser {
         commonfabric_core_ir::bundle::content_hash(&[instance, principal].concat())
     } else {
@@ -155,6 +158,11 @@ impl Execution<'_> {
         skip: bool,
     ) -> Option<Projection> {
         let plan = &installed.plan;
+        let delegated = peer.filter(|_| installed.branch.is_none()).and_then(|p| {
+            let core = self.core?;
+            let person = p.verified.reader(&core.space_id())?;
+            core.role(person)?.can_read().then_some(person)
+        });
         let principal = actor.0;
         let partition = u32::from_le_bytes(principal[..4].try_into().ok()?).max(1);
         let mut reader = self.reader.borrow_mut();
@@ -289,7 +297,11 @@ impl Execution<'_> {
                     .dictionary()
                     .resolve(store.label(row.row.labels.existence)?)
                     .ok()?;
-                if !plan.relations[&row.relation].allow_skip || clearance.allows(class) {
+                if !plan.relations[&row.relation].allow_skip
+                    || clearance.allows(class)
+                    || delegated
+                        .is_some_and(|p| crate::describe::clearance(p, &store).allows(class))
+                {
                     visible.push(row);
                 }
             }
@@ -304,7 +316,8 @@ impl Execution<'_> {
             }
         }
         bind_inputs(
-            installed,
+            plan,
+            installed.lock.as_deref(),
             &mut policy,
             &bindings,
             &mut rows,
@@ -337,16 +350,59 @@ impl Execution<'_> {
                 }
             }
         }
-        let world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
+        let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
+        if let Some(id) = self.core.map(|c| c.space_id()) {
+            world.wishes.reset(id);
+        }
+        let session = BrowserSession {
+            principal: did(&principal),
+            id: peer.map_or_else(Vec::new, |p| p.id.to_vec()),
+        };
+        let homes = &self.application.homes;
+        let fallback = homes.attach(actor, peer.map(|p| &p.verified), plan, &mut world);
+        let home_inputs = if fallback.profile.is_some() {
+            let (caller, _) = policy.session(&session, 0, &labels).ok()?;
+            let verified = commonfabric_core_verify::verify_plan(plan).ok()?;
+            fallback
+                .bind(
+                    &verified,
+                    &mut world,
+                    &caller,
+                    &self.application.identity,
+                    &mut labels,
+                )
+                .ok()?
+        } else {
+            BTreeMap::new()
+        };
+        if let Some(person) = delegated.or(fallback.person) {
+            let permitted = crate::describe::clearance(person, &store);
+            for value in classes.values() {
+                let shape = labels.resolve(value).ok()?;
+                if !clearance.allows(shape)
+                    && (delegated != Some(person)
+                        || !permitted.allows(shape)
+                        || !peer?
+                            .verified
+                            .admits_read_label(&commonfabric_core_kernel::Label {
+                                confidentiality: shape.confidentiality().to_vec(),
+                                integrity: shape.integrity().to_vec(),
+                            }))
+                {
+                    return None;
+                }
+            }
+            let fact = commonfabric_core_kernel::Atom::User(did(&person.0));
+            policy.access.facts.push(fact.clone());
+            policy.access.display.push(fact);
+        }
         Some(Projection {
             policy,
             world,
             labels,
             classes: store,
-            session: BrowserSession {
-                principal: did(&principal),
-                id: peer.map_or_else(Vec::new, |p| p.id.to_vec()),
-            },
+            session,
+            home_inputs,
             positions,
         })
     }
@@ -354,18 +410,18 @@ impl Execution<'_> {
 
 /// Resolves the compiler's paired value and writable slots to the same
 /// singleton column. The evaluator reads these through `World::inputs`.
-fn bind_inputs(
-    installed: &InstancePlan,
+pub(crate) fn bind_inputs(
+    plan: &ExecutablePlan,
+    lock: Option<&[u8]>,
     policy: &mut BrowserPolicy,
     bindings: &BTreeMap<InputId, Binding>,
     rows: &mut Vec<ConfirmedRow>,
     public: &commonfabric_core_kernel::TimedLabel,
 ) -> Option<()> {
-    let plan = &installed.plan;
     // Configured plans can expose parameter-only views without a source
     // lock. Leave their singleton inputs unresolved until a use needs them.
     if bindings.is_empty()
-        && ((installed.lock.is_none()
+        && ((lock.is_none()
             && plan
                 .rules
                 .values()
@@ -381,7 +437,7 @@ fn bind_inputs(
     {
         return Some(());
     }
-    let lock = PlanLock::parse(std::str::from_utf8(installed.lock.as_ref()?).ok()?).ok()?;
+    let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
     let mut resolved = 0;
     for (path, &number) in &lock.relations.active {
         let relation = RelationId(number);
@@ -414,9 +470,12 @@ fn bind_inputs(
             {
                 return None;
             }
-            for id in [input, writable] {
-                policy.inputs.insert(id, FieldUse { relation, field });
+            // An unbound wish reads the designated root. A synthetic
+            // singleton containing undefined would shadow that lookup.
+            if plan.inputs.get(&input)?.wish.is_none() || bindings.contains_key(&input) {
+                policy.inputs.insert(input, FieldUse { relation, field });
             }
+            policy.inputs.insert(writable, FieldUse { relation, field });
             if let Some(binding) = bindings.get(&input) {
                 let Source::Value(value) = &binding.source else {
                     return None;

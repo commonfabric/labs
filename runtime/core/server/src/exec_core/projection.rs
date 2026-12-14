@@ -167,11 +167,13 @@ impl Read<'_> {
             demand.position = self.policy.position;
         }
         let plan = verified.executable();
+        self.roots
+            .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
-        self.roots.attach(self.actor, world);
+        let homes = self.roots.attach(self.actor, plan, world);
         if plan.inputs.values().any(|input| input.wish.is_some()) {
             demand.cache.park();
         }
@@ -194,6 +196,7 @@ impl Read<'_> {
                 row.fields.insert(field.field, value);
             }
             let (session, display) = checked(self.policy.session(self.session, 0, dictionary))?;
+            homes.bind(verified, world, &session, self.identity, dictionary)?;
             let bindings = BTreeMap::new();
             let authority = BTreeMap::new();
             let request = &demand.subscription.clone();
@@ -325,6 +328,9 @@ impl Read<'_> {
                                 &mut packed,
                                 dictionary,
                             )?;
+                        }
+                        if !demand.member_interfaces.is_empty() {
+                            provider.resolve_handles(id, &mut packed);
                         }
                         Ok(packed)
                     };
