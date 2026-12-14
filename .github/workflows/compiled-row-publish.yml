@@ -1,0 +1,148 @@
+# Builds the compiled-row server (cf-row, with the browser build embedded)
+# for watershed, the compiled-row runtime's staging host, from each push to
+# compiled-row/v2. Watershed runs builds of this branch under a time-bounded
+# exception to infra's main-only deployment rule (commonfabric/infra
+# CLAUDE.md), which requires a workflow on the branch to build and publish
+# what it runs. A run is deployable when it succeeds: `build` made the
+# binary, `test` ran the shell and harness against the native server, and
+# `publish` attested the binary's provenance. infra's
+# releases/watershed.json selects one run and the binary's SHA-256, and
+# ansible/playbooks/compiled_row_release.yml there installs it.
+name: Compiled row publish
+
+on:
+  push:
+    branches: [compiled-row/v2]
+    paths:
+      - "runtime/core/**"
+      - "runtime/row-client/**"
+      - "runtime/shell/**"
+      - "runtime/lib-shell/**"
+      - "runtime/ui/**"
+      - "patterns-row/**"
+      - "base/pattern-language/**"
+      - "base/pattern-compiler/**"
+      - "deno.jsonc"
+      - "deno.lock"
+      - ".github/workflows/compiled-row-publish.yml"
+  workflow_dispatch:
+
+# A newer push supersedes a build that has not finished.
+concurrency:
+  group: compiled-row-publish-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - &checkout
+        name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - &deno
+        name: 🔧 Set up Deno
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: "false"
+
+      - &toolchain
+        name: 🔧 Install the workspace toolchain and browser build tools
+        working-directory: runtime/core
+        run: |
+          rustup show
+          npm install --ignore-scripts --no-save --prefix "$RUNNER_TEMP/row-binaryen" binaryen@132.0.0
+          echo "$RUNNER_TEMP/row-binaryen/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - &assets
+        name: 🏗️ Build the browser assets
+        run: deno task row-assets
+
+      - name: 🏗️ Build cf-row with the browser build embedded
+        working-directory: runtime/core
+        run: cargo build --locked --release -p commonfabric-core-cf-row --features embed-assets
+
+      - name: Record the binary and its source
+        run: |
+          mkdir -p "$RUNNER_TEMP/publication"
+          cp runtime/core/target/release/cf-row "$RUNNER_TEMP/publication/cf-row"
+          cd "$RUNNER_TEMP/publication"
+          sha256sum cf-row
+          printf '%s\n' "$GITHUB_SHA" > SOURCE_COMMIT
+
+      - name: Upload the binary
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: cf-row
+          path: ${{ runner.temp }}/publication/
+          if-no-files-found: error
+
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - *deno
+      - *toolchain
+
+      - name: 🔧 Verify Playwright and its stable Chrome channel
+        working-directory: runtime/row-client
+        run: |
+          deno run -A --frozen playwright-core --version
+          if ! test -x /opt/google/chrome/chrome; then
+            deno run -A --frozen playwright-core install --with-deps chrome
+          fi
+          test -x /opt/google/chrome/chrome
+
+      - name: 🏗️ Build the signed server, CLI and compiler
+        working-directory: runtime/core
+        run: cargo build --locked --bin commonfabric-row-server --bin cf-row --bin commonfabric-compiler
+
+      - *assets
+
+      - name: 🧪 Run the shell against the native server and packaged assets
+        run: |
+          deno test -A --frozen --shuffle=$(deno task -q test-seed) \
+            runtime/shell/test/row-shell-browser.test.ts \
+            runtime/shell/test/row-assets.test.ts \
+            runtime/shell/test/row-entry.test.ts
+
+      - name: 🧪 Run the harness row adapter
+        run: deno test -A --frozen runtime/cf-harness/src/row-adapter/ --shuffle=$(deno task -q test-seed)
+
+  # Only this job can mint a token: the jobs that compile and run the source
+  # have none.
+  publish:
+    needs: [build, test]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download the binary
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: cf-row
+          path: publication
+
+      - name: Attest the binary's provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: publication/cf-row
+
+      - name: Name the publication for infra's releases/watershed.json
+        run: |
+          {
+            echo "### cf-row for watershed"
+            echo
+            echo '```json'
+            jq -n --arg sha "$GITHUB_SHA" --arg run "$GITHUB_RUN_ID" \
+              --arg sha256 "$(sha256sum publication/cf-row | cut -d' ' -f1)" \
+              '{labs: {repository: "https://github.com/commonfabric/labs", ref: "refs/heads/compiled-row/v2", sha: $sha, run_id: ($run | tonumber), binary_sha256: $sha256}}'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
