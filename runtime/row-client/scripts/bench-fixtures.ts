@@ -170,6 +170,28 @@ async function windowedChat(temp: string, partitioned: boolean) {
   return entry;
 }
 
+/** Chooses a new edge available through the first page and title picker. */
+function reference(topics: SnapshotTopic[]) {
+  const first = topics.slice(0, 50);
+  const source = first.find((t) => !t.mentions.length) ?? first[0];
+  for (const candidate of first) {
+    const term = candidate.title.match(/[\p{L}\p{N}]+/u)?.[0];
+    if (!term) continue;
+    const hits = searchText(topics, term, {
+      fields: (row) => [row.title],
+      weights: [1],
+      prefix: true,
+    });
+    const target = hits.slice(0, 10).find(({ row }) =>
+      row.numericId !== source.numericId && !source.mentions.includes(row.id)
+    )?.row;
+    if (target) {
+      return { from: source.numericId, to: target.numericId, term };
+    }
+  }
+  throw new Error("No new reference available in the Topics picker");
+}
+
 /** Computes the independent ordered search result for each board. */
 function search(topics: SnapshotTopic[]) {
   const term = topics.some((t) => /sqlite/i.test(t.body + " " + t.title))
@@ -292,21 +314,21 @@ export async function prepare(
       linked: new Set(
         topics.filter((t) => t.mentions.length).map((t) => t.numericId),
       ),
-      referenceTerms: topics.slice(0, 2).map((topic) =>
-        topic.title.match(/[\p{L}\p{N}]+/u)?.[0] ?? "topics"
-      ),
+      topicRelation: topics.length ? app.relation("topics") : 0,
+      topicViews: app.lock.views.active,
+      reference: topics.length ? reference(topics) : undefined,
       ...search(topics),
     };
   }
   const demos = [];
-  if (suite !== "stress") {
+  if (suite !== "stress" && suite !== "topics") {
     for (const name of ["home", "chat", "poll", "note"] as const) {
       demos.push(await create(name, { kind: "core" }));
     }
   }
-  // Both suites exercise the real board. A combined run samples it once.
+  // All suites exercise the real board. A combined run samples it once.
   demos.push(await create("topics", { kind: "core" }));
-  if (suite !== "core") {
+  if (suite !== "core" && suite !== "topics") {
     const n = quick ? 2 : 10;
     demos.push(await create("poll", { kind: "burst", users: n, rounds: n }));
     for (const votes of quick ? [14] : [74, 296, 1184]) {
@@ -318,6 +340,8 @@ export async function prepare(
     for (const size of quick ? [60] : [10, 30, 100, 300, 10000]) {
       demos.push(await create("chat", { kind: "scale", size }));
     }
+  }
+  if (suite !== "core") {
     for (const size of quick ? [100] : [100, 1000, 10000]) {
       demos.push(await create("topics", { kind: "scale", size }));
     }

@@ -4,6 +4,7 @@ import { receive } from "../integration/directory.ts";
 import { browserSupport } from "../src/boot/manifest.ts";
 import { authenticateSocket, sessionSocket } from "../src/host/transport.ts";
 import {
+  type Bytes,
   decodeServerMessage,
   encodeMessage,
   type EventMessage,
@@ -12,8 +13,9 @@ import {
   type SubscribeMessage,
 } from "../src/protocol/mod.ts";
 import type { Demo } from "./bench-fixtures.ts";
-import { burst, checkVotes } from "./bench-stress.ts";
 import type { Samples } from "./bench-stats.ts";
+import { burst, checkVotes } from "./bench-stress.ts";
+import { checkTopic, referenceLimit, topicRows } from "./bench-topics.ts";
 
 const text = (value: string): ResultValue => ({ kind: "text", value });
 const detail = (value: string): ResultValue => ({
@@ -22,7 +24,12 @@ const detail = (value: string): ResultValue => ({
 });
 
 /** Reads the root twice, then submits the pattern's own handler with its compiled field order. */
-export async function wire(demo: Demo, url: string, index: number) {
+export async function wire(
+  demo: Demo,
+  url: string,
+  index: number,
+  refused: () => void,
+) {
   const { signers, space, handlers, root, name } = demo;
   if (demo.scenario.kind === "burst") return await burst(demo, url);
   const socket = await sessionSocket(url, signers.identity);
@@ -48,11 +55,12 @@ export async function wire(demo: Demo, url: string, index: number) {
     const exchange = async (
       key: string,
       request: SubscribeMessage | EventMessage,
+      connection = socket,
     ) => {
       const bytes = encodeMessage(request);
-      const response = receive(socket);
+      const response = receive(connection);
       const start = performance.now();
-      socket.send(bytes);
+      connection.send(bytes);
       const reply = await response;
       const ms = performance.now() - start;
       const result = decodeServerMessage(reply);
@@ -62,11 +70,19 @@ export async function wire(demo: Demo, url: string, index: number) {
           !result.rows.length
         ) throw new Error("Missing first view " + name + " " + result.kind);
       } else {
-        const outcome = result.kind === "frame"
+        const outcome = result.kind === "frame" && result.outcomes.length === 1
           ? result.outcomes.find((o) =>
             o.clientEventId === request.clientEventId
           )
           : undefined;
+        if (
+          key === "reference" && outcome &&
+          referenceLimit(demo.topicCount, outcome)
+        ) {
+          console.error(demo.key, "wire mention refused", outcome);
+          refused();
+          return;
+        }
         if (outcome?.kind !== "committed") {
           throw new Error(
             "Failed " + name + " " + key + " " +
@@ -85,6 +101,7 @@ export async function wire(demo: Demo, url: string, index: number) {
           payloadBytes: bytes.length + reply.length,
         };
       }
+      return result;
     };
     await exchange("wake", sub);
     await exchange("read", {
@@ -94,7 +111,12 @@ export async function wire(demo: Demo, url: string, index: number) {
       heldPlanHashes: [root.planHash],
     });
     socket.send(encodeMessage({ kind: "unsubscribe", subId: 2 }));
-    const event = (key: string, handler: string, ...args: ResultValue[]) => {
+    const submit = (
+      key: string,
+      handler: string,
+      args: Bytes,
+      connection = socket,
+    ) => {
       if (!Object.hasOwn(handlers, handler)) {
         throw new Error("Missing handler " + handler);
       }
@@ -106,11 +128,17 @@ export async function wire(demo: Demo, url: string, index: number) {
         planHash: root.planHash,
         space,
         createdAtMs: Date.now(),
-        arguments: spaceArguments(new Map(args.map((value, i) => [i, value]))),
+        arguments: args,
         sessionValues: new Uint8Array(),
         dependencies: [],
-      });
+      }, connection);
     };
+    const event = (key: string, handler: string, ...args: ResultValue[]) =>
+      submit(
+        key,
+        handler,
+        spaceArguments(new Map(args.map((value, i) => [i, value]))),
+      );
     const title = "Wire " + index;
     switch (name) {
       case "home":
@@ -142,9 +170,99 @@ export async function wire(demo: Demo, url: string, index: number) {
       case "note":
         await event("commit", "entry#appendLine", text(title));
         break;
-      case "topics":
+      case "topics": {
         await event("search", "board.ts#search", detail(demo.term));
+        if (!demo.reference) throw new Error("Missing Topics reference");
+        const { from, to } = demo.reference;
+        const number = (value: number): ResultValue => ({
+          kind: "number",
+          value,
+        });
+        const list = (index: number) =>
+          demo.topicViews["entry#Topics.[UI]/list/" + index];
+        const select = async (topic: number, connection = socket) => {
+          const frame = await submit(
+            "",
+            "board.ts#select",
+            spaceArguments(new Map([[0, number(topic)]])),
+            connection,
+          );
+          if (frame?.kind !== "frame") {
+            throw new Error("Missing topic selection");
+          }
+          return frame;
+        };
+        const write = async (key: string, handler: string, values: Bytes) => {
+          const frame = await submit(key, "board.ts#" + handler, values);
+          if (!frame) return;
+          const outcome = frame.kind === "frame" && frame.outcomes[0];
+          if (
+            frame.kind !== "frame" || !outcome ||
+            outcome.kind !== "committed" || outcome.minted.length !== 1
+          ) {
+            throw new Error("Expected one new Topics row for " + key);
+          }
+          return { frame, id: outcome.minted[0].id };
+        };
+
+        // Probe the original size before filing increases the scan length.
+        await select(from);
+        const edge = await write(
+          "reference",
+          "mention",
+          spaceArguments(
+            new Map<number, ResultValue>([
+              [0, { kind: "bool", value: true }],
+              [1, number(to)],
+              [2, number(from)],
+            ]),
+          ),
+        );
+        if (edge) {
+          checkTopic(edge.frame, list(9), edge.id, { 1: to, 3: from });
+          checkTopic(await select(to), list(8), edge.id, { 1: from });
+          const peer = await sessionSocket(url, signers.identity);
+          try {
+            await authenticateSocket(peer, {
+              identity: signers.identity,
+              key: signers.keys[1],
+              core: browserSupport,
+            });
+            await exchange("", sub, peer);
+            checkTopic(await select(from, peer), list(9), edge.id, {
+              1: to,
+              3: from,
+            });
+            checkTopic(await select(to, peer), list(8), edge.id, { 1: from });
+          } finally {
+            peer.close();
+          }
+        }
+        await select(0);
+        // A matching board search keeps the card visible across tied timestamps.
+        const heading = "WireTopic" + index;
+        await event("", "board.ts#search", detail(heading));
+        const added = await write("add", "file", topicRows(heading));
+        if (!added) throw new Error("Missing topic");
+        const topic = demo.topicCount + 1;
+        checkTopic(added.frame, list(1), added.id, { 0: topic, 1: heading });
+        await select(topic);
+        const comment = await write(
+          "comment",
+          "comment",
+          topicRows(title, { relation: demo.topicRelation, id: added.id }),
+        );
+        if (!comment) throw new Error("Missing comment");
+        checkTopic(
+          comment.frame,
+          list(2),
+          added.id,
+          { 10: "1 comment" },
+          "update",
+        );
+        checkTopic(comment.frame, list(6), comment.id, { 9: title });
         break;
+      }
     }
     return samples;
   } finally {

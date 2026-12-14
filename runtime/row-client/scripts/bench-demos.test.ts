@@ -3,6 +3,8 @@ import { resolve } from "@std/path";
 
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { describe, it } from "@commonfabric/test-support/test";
+
+import { type FrameMessage, FrameWriter } from "../src/protocol/mod.ts";
 import { messages } from "./bench-chat.ts";
 import {
   aggregate,
@@ -13,6 +15,7 @@ import {
   summarize,
   targetFor,
 } from "./bench-stats.ts";
+import { checkTopic, referenceLimit } from "./bench-topics.ts";
 
 const canWrite = (await Deno.permissions.query({ name: "write" })).state ===
   "granted";
@@ -163,6 +166,81 @@ describe("bench-demos", () => {
     });
   });
 
+  describe("referenceLimit()", () => {
+    it("accepts only budget refusals beyond the scan limit", () => {
+      const refused = {
+        kind: "refused",
+        reason: { class: "budget" },
+        generation: 0n,
+        clientEventId: "a",
+      } as const;
+      expect(referenceLimit(4096, refused)).toBe(false);
+      expect(referenceLimit(4097, refused)).toBe(true);
+      expect(referenceLimit(4222, { ...refused, reason: { class: "handler" } }))
+        .toBe(false);
+      expect(referenceLimit(10000, { ...refused, kind: "rejected" })).toBe(
+        false,
+      );
+    });
+  });
+
+  describe("checkTopic()", () => {
+    it("requires the same minted reference in the expected direction", () => {
+      const id = "a1".repeat(32);
+
+      /** Encodes a list placement and a single backlink field. */
+      function delivery(mode: "insert" | "remove" | "support"): FrameMessage {
+        const w = new FrameWriter("payload");
+        w.u32(1);
+        w.u8(3);
+        w.u32(1);
+        w.u32(8);
+        w.u32(1);
+        w.u32(mode === "remove" ? 3 : 2);
+        w.u8(1);
+        w.bytes(Uint8Array.fromHex(id));
+        w.u32(0);
+        w.u8(mode === "support" ? 4 : 2);
+        w.bytes(Uint8Array.fromHex(id));
+        if (mode === "support") w.u32(7);
+        w.bool(false);
+        w.u32(1);
+        w.u32(1);
+        w.bool(true);
+        w.bool(false);
+        w.bool(true);
+        w.u8(3);
+        w.f64(17);
+        w.u32(0);
+        w.u32(0);
+        if (mode === "remove") {
+          w.u8(0);
+          w.bytes(Uint8Array.fromHex(id));
+        }
+        return {
+          kind: "frame",
+          seq: 2n,
+          plans: new Uint8Array(),
+          identifiers: new Uint8Array(),
+          labels: new Uint8Array(),
+          outcomes: [],
+          deltas: [{ subId: 1, positions: { space: 1n }, delta: w.finish() }],
+        };
+      }
+
+      const frame = delivery("insert");
+      checkTopic(frame, 8, id, { 1: 17 });
+      for (const mode of ["remove", "support"] as const) {
+        expect(() => checkTopic(delivery(mode), 8, id, { 1: 17 })).toThrow();
+      }
+      expect(() => checkTopic(frame, 9, id, { 1: 17 })).toThrow();
+      expect(() => checkTopic(frame, 8, "b2".repeat(32), { 1: 17 })).toThrow();
+      expect(() => checkTopic(frame, 8, id, { 1: 18 })).toThrow();
+      expect(() => checkTopic({ ...frame, deltas: [] }, 8, id, { 1: 17 }))
+        .toThrow();
+    });
+  });
+
   describe("previous()", () => {
     const snapshot = { digest: "a", count: 4222 };
     const full = { schemaVersion: 1, quick: false, snapshot };
@@ -253,6 +331,46 @@ describe("bench-demos", () => {
         previous([initial], "server.chat.scale.10000.read", false, identity),
       )
         .toBeUndefined();
+    });
+
+    it("keeps navigation distinct from new references across the two legacy runs", async () => {
+      const [initial, stress] = await readHistory(
+        resolve(
+          import.meta.dirname!,
+          "../../core/workloads/demo-timings.jsonl",
+        ),
+      );
+      const history = [stress, initial];
+      const board = stress.snapshot;
+      if (
+        !isObjectNotArray(board) || typeof board.digest !== "string" ||
+        typeof board.count !== "number"
+      ) {
+        throw new Error("Missing stress snapshot");
+      }
+      const identity = { digest: board.digest, count: board.count };
+      for (
+        const endpoint of [
+          "crossref",
+          "backlink",
+          "comment.peer",
+          "scale.1000.search",
+        ]
+      ) {
+        expect(
+          previous(history, "browser.0ms.topics." + endpoint, false, identity),
+        ).toBeDefined();
+      }
+      for (
+        const key of [
+          "server.topics.add",
+          "server.topics.comment",
+          "server.topics.scale.100.reference",
+          "browser.0ms.topics.reference.ack",
+        ]
+      ) {
+        expect(previous(history, key, false, identity)).toBeUndefined();
+      }
     });
 
     it("matches generated Topics boards by size independently of the snapshot", () => {
@@ -349,6 +467,52 @@ describe("bench-demos", () => {
       for (const [key, medianMs, p95Ms] of budgets) {
         expect(targetFor(key)).toEqual({ medianMs, p95Ms });
       }
+    });
+
+    it("checks both budget points for each Topics write and viewer", () => {
+      for (
+        const board of [
+          "topics",
+          "topics.scale.100",
+          "topics.scale.1000",
+          "topics.scale.10000",
+        ]
+      ) {
+        for (const verb of ["add", "comment", "reference"]) {
+          const name = board + "." + verb;
+          const endpoints: [string, number, number][] = [[
+            "server." + name,
+            1.5,
+            4,
+          ]];
+          for (const rtt of ["0ms", "50ms"]) {
+            const prefix = "browser." + rtt + "." + name + ".";
+            endpoints.push([prefix + "local", 1000 / 60, 50], [
+              prefix + "ack",
+              100,
+              200,
+            ], [prefix + "peer", 100, 250]);
+          }
+          for (const [key, medianMs, p95Ms] of endpoints) {
+            const limit = { medianMs, p95Ms };
+            expect(targetFor(key)).toEqual(limit);
+            expect(compare(key, limit).status).toBe("PASS");
+            expect(
+              compare(key, { medianMs: medianMs + 0.01, p95Ms }, limit)
+                .regression,
+            ).toBe(true);
+            expect(
+              compare(key, { medianMs, p95Ms: p95Ms + 0.01 }, limit).status,
+            ).toBe("OVER");
+          }
+        }
+      }
+      expect(targetFor("server.rust.board.rows.1000.1.add")).toEqual({
+        medianMs: 2,
+        p95Ms: 5,
+      });
+      expect(targetFor("browser.0ms.topics.crossref")).toBeUndefined();
+      expect(targetFor("browser.0ms.topics.backlink")).toBeUndefined();
     });
 
     it("returns `undefined` for an unrecognized endpoint", () => {

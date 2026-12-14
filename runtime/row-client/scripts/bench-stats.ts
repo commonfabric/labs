@@ -76,6 +76,11 @@ const targets: Record<string, Timing> = {
 
 /** Selects a reference budget. Warm navigations and UI-only switches have none. */
 export function targetFor(key: string): Timing | undefined {
+  if (
+    /^server\.topics\.(?:scale\.\d+\.)?(?:add|comment|reference)$/.test(key)
+  ) {
+    return commit;
+  }
   const [layer, , ...parts] = key.split(".");
   const end = parts.at(-1);
   if (!end || !Object.hasOwn(targets, end)) return;
