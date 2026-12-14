@@ -791,7 +791,7 @@ impl InstructionCheck<'_, '_, '_> {
                     fields.get(&i).is_some_and(|f| {
                         !f.optional
                             && f.requires_integrity.is_none()
-                            && self.schema().ty(f.ty) == Ok(&TypeDef::Number)
+                            && matches!(self.schema().ty(f.ty), Ok(TypeDef::Number))
                     })
                 }),
             ResultType,
