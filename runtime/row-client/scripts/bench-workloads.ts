@@ -10,7 +10,12 @@ import type { Timing } from "./bench-stats.ts";
 import { outsideSnapshots, writableDestination } from "./bench-stats.ts";
 
 /** Uses Cargo's manifest to select the hashed integration test and verify each profile. */
-export async function buildRelease(refresh: boolean, rebuild: boolean) {
+export async function buildRelease(
+  refresh: boolean,
+  rebuild: boolean,
+  skip: boolean,
+  quick: boolean,
+) {
   const release = resolve(
     Deno.env.get("CF_ROW_RELEASE_DIR") ?? join(core, "target/release"),
   );
@@ -21,7 +26,44 @@ export async function buildRelease(refresh: boolean, rebuild: boolean) {
   await outsideSnapshots(target);
   await outsideSnapshots(release);
   const names = ["cf-row", "commonfabric-row-server", "commonfabric-compiler"];
-  const tests = ["topics-figures", ...(refresh ? ["gate-a-parked"] : [])];
+  const tests = skip || quick
+    ? []
+    : ["topics-figures", ...(refresh ? ["gate-a-parked"] : [])];
+  if (Deno.env.has("CF_ROW_RELEASE_DIR") && !rebuild) {
+    const binaries: Record<string, string> = {};
+    const directory = await Deno.realPath(release);
+    const requireBinary = async (name: string, path: string) => {
+      const file = await Deno.realPath(path);
+      if (
+        !file.startsWith(directory + "/") ||
+        file.split("/").includes("debug") || !(await Deno.stat(file)).isFile
+      ) throw new Error("Expected a release binary for " + name);
+      binaries[name] = file;
+    };
+    for (const name of names) await requireBinary(name, join(release, name));
+    if (!skip) {
+      await requireBinary("gate-a", join(release, "examples/gate-a"));
+      for (const name of tests) {
+        const matches = [];
+        for await (const file of Deno.readDir(join(release, "deps"))) {
+          if (
+            file.isFile &&
+            new RegExp("^" + name.replaceAll("-", "_") + "-[a-f0-9]+$").test(
+              file.name,
+            )
+          ) matches.push(file.name);
+        }
+        if (matches.length !== 1) {
+          throw new Error(
+            "Expected one release " + name +
+              ". Use --skip-rust-workloads or --rebuild.",
+          );
+        }
+        await requireBinary(name, join(release, "deps", matches[0]));
+      }
+    }
+    return { release, binaries };
+  }
   const args = [
     "build",
     "--locked",
@@ -30,13 +72,12 @@ export async function buildRelease(refresh: boolean, rebuild: boolean) {
     target,
     "--message-format=json-render-diagnostics",
     ...names.flatMap((name) => ["--bin", name]),
-    "--example",
-    "gate-a",
+    ...(skip ? [] : ["--example", "gate-a"]),
     ...tests.flatMap((name) => ["--test", name]),
   ];
   // A separate package selection forces Cargo to check the three shipped
   // executables independently of the example's feature set on rebuild.
-  if (rebuild) {
+  if (rebuild && !skip) {
     await run(
       "cargo",
       args.slice(0, args.indexOf("--example")),
@@ -60,7 +101,7 @@ export async function buildRelease(refresh: boolean, rebuild: boolean) {
     ) throw new Error("Refusing non-release executable " + file);
     binaries[artifact.target.name] = file;
   }
-  for (const name of [...names, ...tests, "gate-a"]) {
+  for (const name of [...names, ...tests, ...(skip ? [] : ["gate-a"])]) {
     if (!binaries[name]) throw new Error("Missing release target " + name);
   }
   return { release, binaries };

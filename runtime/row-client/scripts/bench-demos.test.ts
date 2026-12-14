@@ -1,6 +1,9 @@
 import { expect } from "@std/expect";
+import { resolve } from "@std/path";
 
+import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { describe, it } from "@commonfabric/test-support/test";
+import { messages } from "./bench-chat.ts";
 import {
   aggregate,
   appendHistory,
@@ -15,6 +18,46 @@ const canWrite = (await Deno.permissions.query({ name: "write" })).state ===
   "granted";
 
 describe("bench-demos", () => {
+  describe("messages()", () => {
+    /** Checks both sides of each reference against the expected room sequence. */
+    function checkRoom(
+      size: number,
+      partitions: [string, string, number][],
+    ) {
+      const rows = messages(size);
+      expect(rows.length).toBe(size * 2);
+      let index = 0;
+      for (const [bodyRelation, messageRelation, end] of partitions) {
+        for (; index < end; index++) {
+          const body = rows[index * 2];
+          const message = rows[index * 2 + 1];
+          const id = "body" + index;
+          expect(body.relation).toBe(bodyRelation);
+          expect(body.id).toBe(id);
+          expect(body.fields.text).toBe("Message " + (index + 1));
+          expect(message.relation).toBe(messageRelation);
+          expect(message.fields.sent).toBe(index);
+          expect(message.fields.room).toBe("studio");
+          expect(message.fields.body).toEqual({ ref: id });
+        }
+      }
+      expect(index).toBe(size);
+    }
+
+    it("keeps 9,000 archived and 1,000 recent messages in one room", () => {
+      checkRoom(10000, [
+        ["oldBodies0", "history0", 3000],
+        ["oldBodies1", "history1", 6000],
+        ["oldBodies2", "history2", 9000],
+        ["bodies", "messages", 10000],
+      ]);
+    });
+
+    it("keeps the entire 60-message quick fixture in the active timeline", () => {
+      checkRoom(60, [["bodies", "messages", 60]]);
+    });
+  });
+
   describe("summarize()", () => {
     it("uses numeric order and keeps repeated observations", () => {
       expect(summarize([11, 2, 2, 0, 9])).toEqual({ medianMs: 2, p95Ms: 11 });
@@ -38,6 +81,48 @@ describe("bench-demos", () => {
   });
 
   describe("aggregate()", () => {
+    const sample = (ms: number) => ({
+      ms,
+      sentBytes: 2,
+      payloadBytes: 10 + ms,
+    });
+
+    it("counts whole bursts separately from their individual durable commits", () => {
+      const result = aggregate([
+        { settle: sample(30), commit: [1, 1, 28].map(sample) },
+        { settle: sample(80), commit: [3, 18, 59].map(sample) },
+      ]);
+      expect(result.settle).toEqual({
+        samples: 2,
+        medianMs: 55,
+        p95Ms: 80,
+        sentBytes: 2,
+        payloadBytes: 65,
+      });
+      expect(result.commit).toEqual({
+        samples: 6,
+        medianMs: 10.5,
+        p95Ms: 59,
+        sentBytes: 2,
+        payloadBytes: 20.5,
+      });
+    });
+
+    it("throws on empty bursts or mismatched event counts", () => {
+      const one = { commit: [sample(1)] };
+      const two = { commit: [sample(2), sample(3)] };
+      expect(() => aggregate([{ commit: [] }])).toThrow();
+      expect(() => aggregate([one, two])).toThrow();
+      expect(() => aggregate([two, one])).toThrow();
+    });
+
+    it("throws when an endpoint is missing from either iteration", () => {
+      const settle = sample(4);
+      const burst = { settle, commit: [sample(1), sample(3)] };
+      expect(() => aggregate([{ settle }, burst])).toThrow();
+      expect(() => aggregate([burst, { settle }])).toThrow();
+    });
+
     it("computes independent medians for time, sent bytes and transfers", () => {
       const result = aggregate([
         {
@@ -82,6 +167,112 @@ describe("bench-demos", () => {
     const snapshot = { digest: "a", count: 4222 };
     const full = { schemaVersion: 1, quick: false, snapshot };
     const timing = { medianMs: 20, p95Ms: 35 };
+
+    it("matches the 10,000-message timeline only when its partitions agree", () => {
+      const layout = { history: [3000, 3000, 3000], recent: 1000 };
+      const row = {
+        ...full,
+        server: {
+          "chat.scale.10000.read": timing,
+          "chat.scale.300.read": timing,
+        },
+        browser: { "0ms.chat.scale.10000.send.ack": timing },
+      };
+      const matching = {
+        ...row,
+        chatScale10000: { recent: 1000, history: [3000, 3000, 3000] },
+      };
+      const other = [
+        row,
+        { ...row, chatScale10000: { history: [3000, 3000], recent: 4000 } },
+        {
+          ...row,
+          chatScale10000: { history: [2500, 3500, 3000], recent: 1000 },
+        },
+        {
+          ...row,
+          chatScale10000: { history: [3000, 3000, 3000], recent: 999 },
+        },
+      ];
+      for (
+        const key of [
+          "server.chat.scale.10000.read",
+          "browser.0ms.chat.scale.10000.send.ack",
+        ]
+      ) {
+        expect(previous(other, key, false, snapshot, layout)).toBeUndefined();
+        expect(previous([matching], key, false, snapshot)).toBeUndefined();
+        expect(previous([...other, matching], key, false, snapshot, layout))
+          .toEqual(
+            timing,
+          );
+      }
+      expect(
+        previous([row], "server.chat.scale.300.read", false, snapshot, layout),
+      )
+        .toEqual(timing);
+    });
+
+    it("finds every endpoint in the initial demo record across a partial stress run", async () => {
+      const [initial] = await readHistory(
+        resolve(
+          import.meta.dirname!,
+          "../../core/workloads/demo-timings.jsonl",
+        ),
+      );
+      const board = initial.snapshot;
+      if (
+        !isObjectNotArray(board) || typeof board.digest !== "string" ||
+        typeof board.count !== "number"
+      ) throw new Error("Missing initial Topics snapshot");
+      const identity = { digest: board.digest, count: board.count };
+      const stress = { ...full, server: { "chat.scale.10000.read": timing } };
+      for (const layer of ["server", "browser"]) {
+        const metrics = initial[layer];
+        if (!isObjectNotArray(metrics)) {
+          throw new Error("Missing initial metrics");
+        }
+        expect(Object.keys(metrics).length).toBeGreaterThan(0);
+        for (const [name, value] of Object.entries(metrics)) {
+          const key = layer + "." + name;
+          const prior = previous([stress, initial], key, false, identity);
+          expect(prior).toEqual(value);
+          if (!isObjectNotArray(value) || typeof value.medianMs !== "number") {
+            throw new Error("Missing median in the initial demo record");
+          }
+          const slower = value.medianMs * 2 + 30;
+          const result = compare(
+            key,
+            { medianMs: slower, p95Ms: slower },
+            prior,
+          );
+          expect(result.regression).toBe(true);
+        }
+      }
+      expect(
+        previous([initial], "server.chat.scale.10000.read", false, identity),
+      )
+        .toBeUndefined();
+    });
+
+    it("matches generated Topics boards by size independently of the snapshot", () => {
+      const row = {
+        ...full,
+        server: { "topics.scale.10000.search": timing },
+        browser: { "0ms.topics.scale.10000.cold": timing },
+      };
+      const other = { digest: "b", count: 100 };
+      for (
+        const key of [
+          "server.topics.scale.10000.search",
+          "browser.0ms.topics.scale.10000.cold",
+        ]
+      ) {
+        expect(previous([row], key, false, other)).toEqual(timing);
+        expect(previous([row], key.replace("10000", "100"), false, other))
+          .toBeUndefined();
+      }
+    });
 
     it("requires both the snapshot digest and row count for Topics", () => {
       const row = {
@@ -136,6 +327,24 @@ describe("bench-demos", () => {
         ["server.topics.read", 0.1, 0.4],
         ["server.topics.search", 8, 20],
         ["server.home.commit", 1.5, 4],
+        ["server.poll.burst.10x10.settle", 25, 60],
+        ["server.poll.burst.10x10.commit", 1.5, 4],
+        ["server.poll.readScale.74.wake", 15, 40],
+        ["server.poll.readScale.296.read", 0.1, 0.4],
+        ["browser.0ms.poll.readScale.1184.cold", 250, 500],
+        ["browser.0ms.poll.burst.10x10.peer", 100, 250],
+        ["server.chat.burst.4x2.settle", 25, 60],
+        ["server.chat.scale.10000.commit", 1.5, 4],
+        ["server.chat.scale.10000.read", 0.1, 0.4],
+        ["browser.0ms.chat.scale.10000.send.local", 1000 / 60, 50],
+        ["browser.50ms.chat.scale.10000.send.ack", 100, 200],
+        ["browser.50ms.chat.scale.10000.send.peer", 100, 250],
+        ["server.topics.scale.10000.wake", 15, 40],
+        ["server.topics.scale.10000.search", 8, 20],
+        ["browser.0ms.topics.scale.10000.cold", 250, 500],
+        ["browser.0ms.topics.comment.local", 1000 / 60, 50],
+        ["browser.0ms.topics.comment.ack", 100, 200],
+        ["browser.0ms.topics.comment.peer", 100, 250],
       ];
       for (const [key, medianMs, p95Ms] of budgets) {
         expect(targetFor(key)).toEqual({ medianMs, p95Ms });

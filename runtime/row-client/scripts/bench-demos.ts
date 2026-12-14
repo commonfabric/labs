@@ -5,6 +5,7 @@ import { join, resolve } from "@std/path";
 
 import { chrome, run } from "../integration/browser.ts";
 import { browserSample, calibrate, type Network } from "./bench-chrome.ts";
+import { chatLayout } from "./bench-chat.ts";
 import { core, prepare } from "./bench-fixtures.ts";
 import {
   aggregate,
@@ -20,11 +21,15 @@ import {
 import { wire } from "./bench-wire.ts";
 import { buildRelease, type Metrics, workloads } from "./bench-workloads.ts";
 
-const usage = `deno task bench-row-demos [--only server|browser] [--port 8340]
+const usage = `deno task bench-row-demos [--only server|browser] [--port 8360]
+  [--suite core|stress|all] [--skip-rust-workloads]
   [--iterations 7] [--rtt-ms 0 | --with-rtt] [--topics-snapshot FILE]
   [--history FILE] [--no-record] [--fail-on-regression] [--rebuild]
   [--quick | --refresh-figures]
-Full mode runs the 300-sample Rust workloads concurrently with the demo suite.
+Default mode runs core and stress. --suite stress omits the Rust workloads.
+CF_ROW_RELEASE_DIR reuses release binaries, ../browser/commonfabric_core_wasm.wasm
+and the demo fixture loader (CF_ROW_FIXTURE or RELEASE_DIR/fixture) without builds.
+Use --skip-rust-workloads when only demo executables are available.
 Allow 15 minutes or more. --rebuild also builds the binaries independently.
 Quick mode uses two demo samples, Gate A smoke and up to 100 local topics.
 An explicit snapshot always uses the entire board. One demo warmup is discarded.
@@ -34,6 +39,7 @@ An explicit snapshot always uses the entire board. One demo warmup is discarded.
 function options() {
   const flags = parseArgs(Deno.args, {
     string: [
+      "suite",
       "iterations",
       "rtt-ms",
       "only",
@@ -42,6 +48,7 @@ function options() {
       "history",
     ],
     boolean: [
+      "skip-rust-workloads",
       "help",
       "quick",
       "with-rtt",
@@ -58,12 +65,14 @@ function options() {
     console.log(usage);
     Deno.exit(0);
   }
-  const port = Number(flags.port ?? 8340),
+  const port = Number(flags.port ?? 8360),
     iterations = Number(flags.iterations ?? (flags.quick ? 2 : 7)),
     rtt = Number(flags["rtt-ms"] ?? 0);
   if (
-    !Number.isSafeInteger(port) || port < 1024 || port > 65535 ||
-    [8090, 8091, 8099].includes(port) ||
+    !Number.isSafeInteger(port) || port < 8360 || port > 65535 ||
+    !["core", "stress", "all"].includes(flags.suite ?? "all") ||
+    (flags["refresh-figures"] &&
+      (flags["skip-rust-workloads"] || flags.suite === "stress")) ||
     !Number.isSafeInteger(iterations) || iterations < 1 ||
     !Number.isSafeInteger(rtt) || rtt < 0 ||
     (flags.only !== undefined && !["server", "browser"].includes(flags.only)) ||
@@ -73,6 +82,7 @@ function options() {
   ) throw new Error(usage);
   return {
     ...flags,
+    suite: flags.suite ?? "all",
     port,
     iterations,
     rtts: flags["with-rtt"] ? [0, 50] : [rtt],
@@ -94,12 +104,13 @@ function report(
   history: Record<string, unknown>[],
   quick: boolean,
   snapshot: { digest: string; count: number },
+  iterations: number,
 ) {
   const regressions: string[] = [];
   const targetChecks: Record<string, unknown> = {};
   const lines = [[
     "Endpoint",
-    "n/warm",
+    "samples/warmups",
     "median",
     "p95",
     "WS B",
@@ -115,7 +126,7 @@ function report(
   for (const [layer, metrics] of Object.entries({ server, browser })) {
     for (const [name, metric] of Object.entries(metrics)) {
       const key = layer + "." + name;
-      const old = previous(history, key, quick, snapshot);
+      const old = previous(history, key, quick, snapshot, chatLayout);
       const target = targetFor(key);
       const result = compare(key, metric, old);
       if (result.regression) regressions.push(key);
@@ -126,7 +137,12 @@ function report(
       };
       lines.push([
         key,
-        metric.samples + "/" + (name.startsWith("rust.") ? "0" : "1"),
+        metric.samples + "/" +
+        (name.startsWith("rust.")
+          ? 0
+          : name.endsWith(".commit") && name.includes(".burst.")
+          ? metric.samples / iterations
+          : 1),
         format(metric.medianMs),
         format(metric.p95Ms),
         String(metric.payloadBytes ?? "-"),
@@ -166,6 +182,8 @@ async function demos(config: ReturnType<typeof options>, release: string) {
       config.port,
       config["topics-snapshot"],
       config.quick,
+      config.suite,
+      config.rebuild,
     );
     const sample = async (
       visit: (
@@ -178,6 +196,7 @@ async function demos(config: ReturnType<typeof options>, release: string) {
       for (let i = 0; i <= config.iterations; i++) {
         const samples: Samples = {};
         for (const demo of demos) {
+          console.error("Sampling", demo.key);
           await demo.serve(async (url) => {
             Object.assign(samples, await visit(demo, url, i));
           });
@@ -249,11 +268,16 @@ async function main() {
     load: Deno.loadavg(),
   };
   const refresh = config["refresh-figures"];
-  const { release, binaries } = await buildRelease(refresh, config.rebuild);
+  const skip = config.only === "browser" || config.suite === "stress" ||
+    config["skip-rust-workloads"];
+  const { release, binaries } = await buildRelease(
+    refresh,
+    config.rebuild,
+    skip,
+    config.quick,
+  );
   const [native, measurements] = await Promise.allSettled([
-    config.only === "browser"
-      ? {}
-      : workloads(binaries, config.quick, refresh, gitSha),
+    skip ? {} : workloads(binaries, config.quick, refresh, gitSha),
     demos(config, release).catch((error) => {
       console.error(error);
       throw error;
@@ -271,12 +295,19 @@ async function main() {
     wasmBytes,
   } = measurements.value;
   const server: Metrics = { ...direct, ...native.value };
+  const partitioned = config.suite !== "core" && !config.quick;
+  if (partitioned) {
+    console.log(
+      "FabriChat 10k uses 3 × 3,000 history rows plus a 1,000-message live timeline. All four partitions contribute to the room count.",
+    );
+  }
   const checks = report(
     server,
     browser,
     history,
     config.quick,
     snapshot,
+    config.iterations,
   );
   const record = {
     schemaVersion: 1,
@@ -290,7 +321,15 @@ async function main() {
     iterations: config.iterations,
     warmup: 1,
     quick: config.quick,
+    suite: config.suite,
+    chatScale10000: partitioned ? chatLayout : undefined,
+    rustWorkloads: !skip,
     layers: config.only ?? "both",
+    burstOutcomes: Object.fromEntries(
+      Object.entries(server).filter(([name]) =>
+        name.includes(".burst.") && name.endsWith(".commit")
+      ).map(([name, m]) => [name, { committed: m.samples, rollbacks: 0 }]),
+    ),
     snapshot,
     server,
     browser,

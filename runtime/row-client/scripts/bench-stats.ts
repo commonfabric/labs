@@ -40,6 +40,8 @@ const targets: Record<string, Timing> = {
   cold_open: wake,
   handler: budget(0.2, 0.8),
   batch: budget(25, 60),
+  settle: budget(25, 60),
+  setup: commit,
   join: budget(0.4, 1),
   cfc: budget(0.1, 0.3),
   current: budget(0.02, 0.1),
@@ -118,11 +120,24 @@ export function previous(
   key: string,
   quick: boolean,
   snapshot: { digest: string; count: number },
+  layout?: { history: number[]; recent: number },
 ): Timing | undefined {
   for (const row of history) {
     if (row.schemaVersion !== 1 || row.quick !== quick) continue;
+    if (key.includes(".chat.scale.10000.")) {
+      const recorded = row.chatScale10000;
+      if (layout) {
+        if (
+          !recorded || typeof recorded !== "object" ||
+          Reflect.get(recorded, "recent") !== layout.recent ||
+          JSON.stringify(Reflect.get(recorded, "history")) !==
+            JSON.stringify(layout.history)
+        ) continue;
+      } else if (recorded !== undefined) continue;
+    }
     if (
-      key.includes(".topics.") && !key.startsWith("server.rust.") &&
+      key.includes(".topics.") && !key.includes(".topics.scale.") &&
+      !key.startsWith("server.rust.") &&
       (!row.snapshot || typeof row.snapshot !== "object" ||
         Reflect.get(row.snapshot, "digest") !== snapshot.digest ||
         Reflect.get(row.snapshot, "count") !== snapshot.count)
@@ -233,13 +248,26 @@ export interface Sample {
 }
 
 /** All endpoints observed during one iteration. */
-export type Samples = Record<string, Sample>;
+export type Samples = Record<string, Sample | Sample[]>;
 
 /** Aggregates matched samples with separate transfer medians. */
 export function aggregate(runs: Samples[]) {
+  const keys = Object.keys(runs[0]);
+  if (runs.some((run) => Object.keys(run).length !== keys.length)) {
+    throw new Error("Mismatched benchmark endpoints");
+  }
   return Object.fromEntries(
-    Object.keys(runs[0]).map((key) => {
-      const samples = runs.map((run) => run[key]);
+    keys.map((key) => {
+      const first = runs[0][key];
+      const samples = runs.flatMap((run) => {
+        const value = run[key];
+        if (
+          !value || Array.isArray(value) !== Array.isArray(first) ||
+          (Array.isArray(value) && Array.isArray(first) &&
+            value.length !== first.length)
+        ) throw new Error("Inconsistent sample count for " + key);
+        return value;
+      });
       const median = (fn: (sample: Sample) => number) =>
         summarize(samples.map(fn)).medianMs;
       return [key, {

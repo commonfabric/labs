@@ -9,6 +9,7 @@ import {
 } from "../src/protocol/mod.ts";
 import { transfers } from "./browser-transfers.ts";
 import type { Demo } from "./bench-fixtures.ts";
+import { burst, tally } from "./bench-stress.ts";
 import type { Samples } from "./bench-stats.ts";
 
 declare global {
@@ -130,13 +131,20 @@ export async function calibrate(browser: Browser, port: number, rtt: number) {
 export type Network = Awaited<ReturnType<typeof calibrate>>;
 
 /** Arms the observer before the gesture. Only the matching DOM can release it. */
-function arm({ selector, expected, event, mark, firstHit }: {
-  selector: string;
-  expected?: string;
-  event?: string;
-  mark?: string;
-  firstHit?: number;
-}) {
+function arm(
+  { selector, expected, event, mark, firstHit, exact, count, topic, noSearch }:
+    {
+      selector: string;
+      expected?: string;
+      event?: string;
+      mark?: string;
+      firstHit?: number;
+      exact?: string[];
+      count?: number;
+      topic?: number;
+      noSearch?: boolean;
+    },
+) {
   const now = () => performance.timeOrigin + performance.now();
   if (!document.rowBench) {
     document.rowBench = { received: [], paint: Promise.resolve(0), start: 0 };
@@ -157,6 +165,31 @@ function arm({ selector, expected, event, mark, firstHit }: {
           !expected || node.textContent?.includes(expected)
         );
       if (!matches) return;
+      if (
+        noSearch &&
+        Array.from(document.querySelectorAll("p")).some((node) =>
+          node.textContent?.includes("Matches by relevance")
+        )
+      ) return;
+      if (
+        count !== undefined &&
+        document.querySelectorAll("article").length !== count
+      ) return;
+      if (
+        topic !== undefined &&
+        Number(document.querySelector("article div > span")?.textContent) !==
+          topic
+      ) return;
+      if (exact) {
+        const values = Array.from(
+          document.querySelectorAll(selector),
+          (node) => node.textContent?.trim(),
+        );
+        if (
+          values.length !== exact.length ||
+          exact.some((value) => !values.includes(value))
+        ) return;
+      }
       if (
         firstHit &&
         Number(document.querySelector("article > span")?.textContent) !==
@@ -215,6 +248,21 @@ async function viewer(
     note: { selector: "cf-code-editor[data-version]" },
     topics: { selector: "article:nth-of-type(50) button" },
   };
+  const scenario = demo.scenario;
+  if (
+    scenario.kind === "readScale" ||
+    (demo.name === "poll" && scenario.kind === "burst")
+  ) {
+    ready.poll = {
+      selector: "ol li",
+      exact: scenario.kind === "readScale"
+        ? tally(14, scenario.votes)
+        : tally(scenario.rounds, 0),
+    };
+  }
+  if (demo.name === "chat" && scenario.kind === "scale") {
+    ready.chat = { ...ready.chat, count: Math.min(50, scenario.size) };
+  }
   await page.addInitScript(arm, ready[demo.name]);
   let sent = 0, incoming = 0;
   let handler: number;
@@ -281,6 +329,39 @@ async function viewer(
           demo.topicCount + " topics",
         )
       ) throw new Error("Unexpected board size");
+      if (demo.name === "poll" && scenario.kind === "burst") {
+        const roster = await page.locator("ul li").allTextContents();
+        if (roster.length !== scenario.users) {
+          throw new Error("Unexpected voter count");
+        }
+        for (const [index, key] of demo.signers.keys.entries()) {
+          if (!roster.includes(key.did)) {
+            throw new Error("Missing Voter " + (index + 1));
+          }
+        }
+      }
+      if (demo.name === "chat" && scenario.kind === "scale") {
+        if (
+          scenario.size === 10000 &&
+          (await page.locator("nav small").first().textContent())?.trim() !==
+            "10000 messages"
+        ) {
+          throw new Error("Missing room history");
+        }
+        const window = await page.locator("article cf-markdown")
+          .allTextContents();
+        const count = Math.min(50, scenario.size);
+        if (
+          window.length !== count ||
+          window.some((body, i) =>
+            body.trim() !== "Message " + (scenario.size - count + i + 1)
+          )
+        ) {
+          throw new Error(
+            "Unexpected room window at " + demo.key + " " + window.slice(-3),
+          );
+        }
+      }
       return { ms, sentBytes: sent, payloadBytes: sent + incoming, http };
     },
     async ack(key: string) {
@@ -289,7 +370,12 @@ async function viewer(
         vote: demo.handlers["entry#cast"],
         add: demo.handlers["entry#addOption"],
         edit: textHandler,
-        comment: demo.handlers["entry#addComment"],
+        comment: demo
+          .handlers[
+            demo.name === "topics" ? "board.ts#comment" : "entry#addComment"
+          ],
+        react: demo.handlers["entry#react"],
+        setup: demo.handlers["entry#createGroup"],
       };
       handler = expected[key];
       if (!Number.isInteger(handler)) {
@@ -317,11 +403,11 @@ export async function browserSample(
   const failed = Promise.withResolvers<never>();
   const deadline = AbortSignal.timeout(120000);
   const timeout = () =>
-    failed.reject(new Error(demo.name + " did not reach " + stage));
+    failed.reject(new Error(demo.key + " did not reach " + stage));
   let stage = "navigation";
   deadline.addEventListener("abort", timeout);
   const samples: Samples = {};
-  const prefix = demo.name + ".";
+  const prefix = demo.key + ".";
   const pages: Page[] = [];
   const open = async (i: number) => {
     const tab = await viewer(browser, demo, url, i, net, failed.reject);
@@ -329,13 +415,17 @@ export async function browserSample(
     return tab;
   };
   async function exercise() {
-    const alice = await open(0);
+    const scenario = demo.scenario;
+    const author = scenario.kind === "readScale"
+      ? demo.signers.keys.length - 1
+      : 0;
+    const alice = await open(author);
     const page = alice.page;
     samples[prefix + "cold"] = await alice.open();
     stage = "reload";
     samples[prefix + "reload"] = await alice.open(true);
     const shared = ["chat", "poll", "note"].includes(demo.name);
-    const bob = shared ? await open(1) : undefined;
+    let bob = shared ? await open(author ? 0 : 1) : undefined;
     if (bob) {
       stage = "peer navigation";
       await bob.open();
@@ -351,18 +441,22 @@ export async function browserSample(
       event = "click",
     ) => {
       stage = key;
+      const peerTab =
+        key === "thread" || (demo.name === "topics" && key !== "comment")
+          ? undefined
+          : bob;
       await page.evaluate(arm, { ...target, event });
-      if (bob) await bob.page.evaluate(arm, target);
+      if (peerTab) await peerTab.page.evaluate(arm, target);
       const before = alice.bytes();
-      const peerBefore = bob?.bytes();
-      const ack = bob ? alice.ack(key) : undefined;
+      const peerBefore = peerTab?.bytes();
+      const ack = peerTab ? alice.ack(key) : undefined;
       await act();
       const [local, peer, confirmed] = await Promise.all([
         page.evaluate(async () => ({
           paint: await document.rowBench.paint,
           start: document.rowBench.start,
         })),
-        bob?.page.evaluate(() => document.rowBench.paint),
+        peerTab?.page.evaluate(() => document.rowBench.paint),
         ack,
       ]);
       const after = alice.bytes();
@@ -378,19 +472,65 @@ export async function browserSample(
           sentBytes: end.sentBytes - start.sentBytes,
         };
       };
-      record(bob ? ".local" : "", local.paint);
+      record(peerTab ? ".local" : "", local.paint);
       if (!Number.isFinite(local.start)) {
         throw new Error("Missing gesture timestamp for " + key);
       }
-      if (bob && peerBefore && peer !== undefined && confirmed !== undefined) {
+      if (
+        peerTab && peerBefore && peer !== undefined && confirmed !== undefined
+      ) {
         record(".ack", confirmed);
-        record(".peer", peer, peerBefore, bob.bytes());
+        record(".peer", peer, peerBefore, peerTab.bytes());
       }
     };
     const button = (name: string) =>
       page.getByRole("button", { name, exact: true });
     const token = "Bench " + String(index).padStart(4, "0");
     stage = "gesture setup";
+    if (scenario.kind === "burst" && bob) {
+      const peer = bob;
+      const poll = demo.name === "poll";
+      if (!poll) {
+        const group = page.locator('cf-input[aria-label="New group"] input');
+        await group.fill("Bench group");
+        await measure(
+          "setup",
+          { selector: "nav button", expected: "Bench group" },
+          () => group.press("Enter"),
+          "keydown",
+        );
+      }
+      stage = "observer convergence";
+      const observed = await burst(demo, url, async (expected) => {
+        const watch = async (selector: string, exact: string[]) => {
+          await peer.page.evaluate(arm, { selector, exact });
+        };
+        const joined = Array.from(
+          { length: scenario.users },
+          (_, i) => "Joined " + i,
+        );
+        if (!poll) {
+          await watch("article cf-markdown", joined);
+          await peer.page.evaluate(() => document.rowBench.paint);
+        }
+        const before = peer.bytes();
+        await watch(
+          poll ? "ol li" : "article cf-markdown",
+          poll ? expected : [...joined, ...expected],
+        );
+        return async () => {
+          const ms = await peer.page.evaluate(() => document.rowBench.paint);
+          const after = peer.bytes();
+          return {
+            ms,
+            sentBytes: after.sentBytes - before.sentBytes,
+            payloadBytes: after.payloadBytes - before.payloadBytes,
+          };
+        };
+      });
+      samples[prefix + "peer"] = observed[prefix + "peer"];
+      return;
+    }
     switch (demo.name) {
       case "home":
         await measure("switch", {
@@ -405,9 +545,30 @@ export async function browserSample(
           { selector: "article", expected: token },
           () => button("Send").click(),
         );
+        if (scenario.kind === "core") {
+          await measure("react", {
+            selector: "section button",
+            expected: "👍 1",
+          }, () => button("👍 0").first().click());
+          await measure("thread", {
+            selector: "aside article",
+            expected: "Sunday at noon.",
+          }, () => button("1 reply").click());
+        }
         break;
       }
       case "poll": {
+        if (scenario.kind === "readScale") {
+          await measure(
+            "vote",
+            { selector: "ol li", exact: tally(14, scenario.votes, true) },
+            () =>
+              page.locator("article").first().getByText("green", {
+                exact: true,
+              }).click(),
+          );
+          break;
+        }
         await button("Join poll").click();
         const input = page.locator('cf-input[aria-label="Option title"] input');
         await input.fill(token);
@@ -481,6 +642,9 @@ export async function browserSample(
           await button("← Topics").click();
           await page.evaluate(() => document.rowBench.paint);
         }
+        const firstCard = Number(
+          await card.locator(":scope > span").textContent(),
+        );
         const search = page.locator('cf-input[aria-label="Search"] input');
         await measure(
           "search",
@@ -499,6 +663,89 @@ export async function browserSample(
             "Unexpected search results. Expected " + demo.matches.join() +
               " got " + ids.join(),
           );
+        }
+        if (scenario.kind === "core") {
+          stage = "comment setup";
+          await page.evaluate(arm, {
+            selector: "article:nth-of-type(50) button",
+            firstHit: firstCard,
+            noSearch: true,
+          });
+          await search.fill("");
+          await page.evaluate(() => document.rowBench.paint);
+          // Board activity can reorder tied topics between imports. Prefer a
+          // visible existing edge over creating a new one on the measured board.
+          const visible =
+            (await page.locator("article > span").allTextContents()).map(
+              Number,
+            );
+          const position = Math.max(
+            0,
+            visible.findIndex((n) => demo.linked.has(n)),
+          );
+          const selectedTitle = await page.locator("article").nth(position)
+            .locator("strong").textContent();
+          if (!selectedTitle) throw new Error("Missing linked topic");
+          bob = await open(1);
+          await bob.open();
+          const openFirst = async (tab: Page) => {
+            await tab.evaluate(arm, {
+              selector: "article h2",
+              expected: selectedTitle,
+            });
+            await tab.locator("article").nth(position).getByRole("button", {
+              name: "Open",
+            }).click();
+            await tab.evaluate(() => document.rowBench.paint);
+          };
+          await Promise.all([openFirst(page), openFirst(bob.page)]);
+          const comment = "Comment " + token;
+          await page.locator('cf-textarea[aria-label="Comment"] textarea').fill(
+            comment,
+          );
+          await measure("comment", {
+            selector: "cf-markdown",
+            expected: comment,
+          }, () => button("Send").click());
+          stage = "cross-reference setup";
+          const from = Number(
+            await page.locator("article div > span").first().textContent(),
+          );
+          const link = page.getByRole("button", { name: /^#\d+ / }).first();
+          if (!await link.count()) {
+            await page.locator('cf-input[aria-label="Find topic"] input').fill(
+              demo.referenceTerms[from === 1 ? 1 : 0],
+            );
+            await page.getByRole("button", {
+              name: new RegExp("^Mention #(?!" + from + " )[0-9]+ "),
+            }).first().click();
+          }
+          const label = await link.innerText();
+          const to = Number(label.match(/^#(\d+)/)?.[1]);
+          if (!from || !to || from === to) throw new Error("Invalid reference");
+          const incoming = await link.evaluate((node) =>
+            node.parentElement?.tagName === "SECTION"
+          );
+          await measure(
+            incoming ? "backlink" : "crossref",
+            { selector: "article h2", topic: to },
+            () => link.click(),
+          );
+          const reverse = page.locator(
+            incoming ? "section > div > button" : "section > button",
+          ).filter({
+            hasText: new RegExp("^#" + from + " "),
+          }).first();
+          await measure(
+            incoming ? "crossref" : "backlink",
+            { selector: "article h2", topic: from },
+            () => reverse.click(),
+          );
+          await page.evaluate(arm, {
+            selector: "article:nth-of-type(50) button",
+          });
+          await button("← Topics").click();
+          await page.evaluate(() => document.rowBench.paint);
         }
         break;
       }
