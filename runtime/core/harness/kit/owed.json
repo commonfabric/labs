@@ -326,7 +326,7 @@
       "T-AGENT-12",
       "T-RUN-5"
     ],
-    "rest": "A tool call in flight at a kill, a read among them. The kit's endpoint cannot hold the response of a call, and a restart is keyed on a held step of the gateway."
+    "rest": "A repeatable call is sent again only while the time its descriptor states for repeating has not passed, and a resume refuses a configuration that differs from the snapshot and a log that is incomplete. No action of a scenario makes the kit's endpoint forget a call, and none edits a stored snapshot or log."
   },
   {
     "id": "AGENT-48",

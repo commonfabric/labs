@@ -138,6 +138,7 @@ pub struct Options {
 struct Acting<'a> {
     session: Box<dyn Session>,
     gateway: &'a Gateway,
+    endpoints: &'a [Endpoint],
     resumes: bool,
     restarts: usize,
 }
@@ -145,15 +146,25 @@ struct Acting<'a> {
 impl Acting<'_> {
     /// Starts the harness again when its process ended itself, and returns
     /// whether it had. A request that was in flight at a held step of the
-    /// gateway's script is expected a second time.
+    /// gateway's script is expected a second time, and a call an endpoint
+    /// held is abandoned.
     fn revive(&mut self) -> Result<bool, DriverError> {
         if !self.resumes || !self.session.halted()? {
             return Ok(false);
         }
         self.gateway.abandon_held();
+        self.abandon_calls();
         self.session.start_again()?;
         self.restarts += 1;
         Ok(true)
+    }
+
+    /// Abandons each call an endpoint holds, for a harness whose process
+    /// has ended.
+    fn abandon_calls(&self) {
+        for endpoint in self.endpoints {
+            endpoint.abandon_held();
+        }
     }
 
     fn count(&mut self, kind: &str) -> Result<usize, DriverError> {
@@ -309,13 +320,38 @@ fn await_step(session: &mut Acting<'_>, step: usize) -> Result<bool, DriverError
     Ok(true)
 }
 
+/// Waits until call `call` of `endpoint`, counted from 1, has arrived.
+/// Returns whether it did. Every call to the endpoint is an arrival, and the
+/// wait ends on one. A run that has ended sends no call, so the wait also
+/// looks, at a short interval, for the end of the run, and a scenario that
+/// fails here fails at once.
+fn await_call(
+    session: &mut Acting<'_>,
+    endpoint: &Endpoint,
+    call: usize,
+) -> Result<bool, DriverError> {
+    let deadline = Instant::now() + WAIT_LIMIT;
+    while !endpoint.wait_for_calls(call, RUN_END_INTERVAL) {
+        if Instant::now() >= deadline || session.await_run_end(Duration::ZERO)? {
+            return Ok(endpoint.calls().len() >= call);
+        }
+    }
+    Ok(true)
+}
+
 fn act(
     scenario: &Scenario,
     session: &mut Acting<'_>,
-    endpoints: &[Endpoint],
     failures: &mut Vec<String>,
 ) -> Result<(), DriverError> {
     let gateway = session.gateway;
+    let endpoint_named = |name: &str| {
+        session
+            .endpoints
+            .iter()
+            .find(|served| served.name() == name)
+            .expect("a scenario's actions name its own endpoints")
+    };
     for action in &scenario.actions {
         match action {
             Action::Turn(parts) => {
@@ -364,35 +400,34 @@ fn act(
                 }
                 session.session.kill()?;
                 gateway.abandon(step - 1);
+                session.abandon_calls();
                 session.session.start_again()?;
             }
             Action::Kill(_) => {
                 session.session.kill()?;
+                session.abandon_calls();
                 session.session.start_again()?;
             }
+            Action::AwaitCall(CallRef { endpoint, call }) => {
+                let endpoint = endpoint_named(endpoint);
+                if !await_call(session, endpoint, *call)? {
+                    failures.push(format!(
+                        "call {call} of the endpoint `{}` did not arrive",
+                        endpoint.name()
+                    ));
+                    return Ok(());
+                }
+            }
             Action::Resolve(CallRef { endpoint, call }) => {
-                let endpoint = endpoints
-                    .iter()
-                    .find(|served| served.name() == endpoint)
-                    .expect("a scenario's actions name its own endpoints");
+                let endpoint = endpoint_named(endpoint);
                 // The call's request has to have arrived before it can be
-                // resolved. Every request to the endpoint is an arrival, and
-                // the wait ends on one. A run that has ended sends no call,
-                // so the wait also looks, at a short interval, for the end
-                // of the run, and a scenario that fails here fails at once.
-                let deadline = Instant::now() + WAIT_LIMIT;
-                while endpoint.calls().len() < *call {
-                    let count = endpoint.received().len() + 1;
-                    let arrived = endpoint.wait_for_requests(count, RUN_END_INTERVAL);
-                    let over = !arrived
-                        && (Instant::now() >= deadline || session.await_run_end(Duration::ZERO)?);
-                    if over && endpoint.calls().len() < *call {
-                        failures.push(format!(
-                            "call {call} of the endpoint `{}` did not arrive",
-                            endpoint.name()
-                        ));
-                        return Ok(());
-                    }
+                // resolved.
+                if !await_call(session, endpoint, *call)? {
+                    failures.push(format!(
+                        "call {call} of the endpoint `{}` did not arrive",
+                        endpoint.name()
+                    ));
+                    return Ok(());
                 }
                 if !endpoint.resolve(&endpoint.calls()[call - 1]) {
                     failures.push(format!(
@@ -587,10 +622,11 @@ pub fn run_world_with(
     let mut session = Acting {
         session,
         gateway: &gateway,
+        endpoints: &endpoints,
         resumes: options.halt_after_events.is_some(),
         restarts: 0,
     };
-    let acted = act(scenario, &mut session, &endpoints, &mut failures);
+    let acted = act(scenario, &mut session, &mut failures);
     let acted_until = clock::now();
     let events = session.request(|session| session.events());
     let export = if options.export

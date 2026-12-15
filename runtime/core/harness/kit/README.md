@@ -167,10 +167,14 @@ turn an expectation off.
   as `base64`; and `rows`, the fixture of the row server, which no driver can be
   given yet. Each child profile the session's profile names has to be among
   `profiles`. An outcome with `"repeats_input": true` has the call's input, as
-  JSON, added to the end of its text. For each endpoint the kit writes the
-  address and the secret into the provider entry of the same name. The secret
-  reaches the endpoint in an `Authorization` header of the `Bearer` scheme
-  (TOOL-41).
+  JSON, added to the end of its text. An outcome with `"hold": true` is not
+  given to the first request of its call: the endpoint holds that request with
+  no outcome decided until the harness's process ends, and then closes its
+  connection. The call took no effect, the endpoint holds nothing under its
+  identifier, and a request of the call that arrives afterwards gets the
+  outcome. For each endpoint the kit writes the address and the secret into the
+  provider entry of the same name. The secret reaches the endpoint in an
+  `Authorization` header of the `Bearer` scheme (TOOL-41).
 - **`gateway`** is the script: the wire format the session's configuration
   states, and one step for each request, in turn. A step responds with a
   `message` (text, tool calls, and usage, written in the request's format), a
@@ -187,21 +191,22 @@ turn an expectation off.
   turn and wait for the end of its run), `start`, `message`, `cancel`, `close`,
   `await_request`, `await_run_end`, `await_close` (wait until the harness has
   closed the connection of the request a held step received), `release`,
-  `restart`, `kill`, and `resolve`. A fault is an action:
-  `{ "restart": { "step": 2 } }` waits until the request of the held step 2 is
-  in flight, kills the harness, expects that request a second time, and starts
-  the harness again over the same store. `{ "kill": {} }` kills the harness and
-  starts it again at once, with no request expected a second time. A prompt part
-  has a `role`, a `text` or an `image`, an optional `label`, and optional
-  `evidence`. An image is `{ "media_type": "image/png", "file": "loaf.png" }`,
-  where `file` is a path of the sandbox fixture (AGENT-50).
-  `{ "kit": { "subject": "..." } }` asks the kit to bind the part as the surface
-  the session's configuration names. Each bound part is a capture of its own
-  (AGENT-50). Two parts that state the same `capture` name in their evidence
-  present one capture, which is how a scenario states a capture that is
-  presented a second time. A part that states the role of a direct command and
-  has no evidence is sent as it is (HTEST-10). `"refused": true` on a prompt
-  expects the harness to refuse it, with a class.
+  `restart`, `kill`, `resolve`, and `await_call` (wait until a call of an
+  endpoint has arrived). A fault is an action: `{ "restart": { "step": 2 } }`
+  waits until the request of the held step 2 is in flight, kills the harness,
+  expects that request a second time, and starts the harness again over the same
+  store. `{ "kill": {} }` kills the harness and starts it again at once, with no
+  request expected a second time; after an `await_call` of a call whose outcome
+  holds it, the call is in flight at the kill. A prompt part has a `role`, a
+  `text` or an `image`, an optional `label`, and optional `evidence`. An image
+  is `{ "media_type": "image/png", "file": "loaf.png" }`, where `file` is a path
+  of the sandbox fixture (AGENT-50). `{ "kit": { "subject": "..." } }` asks the
+  kit to bind the part as the surface the session's configuration names. Each
+  bound part is a capture of its own (AGENT-50). Two parts that state the same
+  `capture` name in their evidence present one capture, which is how a scenario
+  states a capture that is presented a second time. A part that states the role
+  of a direct command and has no evidence is sent as it is (HTEST-10).
+  `"refused": true` on a prompt expects the harness to refuse it, with a class.
 - **`expect`** is the list of expectations, described below.
 
 Every wait ends on the event it waits for: a request arriving at the gateway, a
@@ -227,7 +232,7 @@ the script's calls and to the requests it reads.
 | `every_request` | The same conditions, for each request                                                                                                                                                  |
 | `events`        | Events the harness sent, in order, by `kind` and JSON Pointer conditions, events it did not send, and the `last` event                                                                 |
 | `run`           | How a run ended: `state`, `message`, `limit`, `class`                                                                                                                                  |
-| `endpoint`      | What an endpoint received: `effects` for each tool, `calls`, `all_authorized`, `lacks_text`                                                                                            |
+| `endpoint`      | What an endpoint received: `effects` for each tool, `calls`, `sends` (how many requests of each call arrived), `all_authorized`, `lacks_text`                                          |
 | `export`        | Files of the export, and texts it holds or lacks                                                                                                                                       |
 | `cursor`        | That a read of the events `after` the first N returns each later event once, in order                                                                                                  |
 

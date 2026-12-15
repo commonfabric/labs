@@ -226,6 +226,10 @@ pub enum Action {
     Kill(Nothing),
     /// Give a pending call of a tool endpoint its outcome.
     Resolve(CallRef),
+    /// Wait until a call has arrived at a tool endpoint. A call whose entry
+    /// the endpoint holds is in flight once it has arrived, and a `kill`
+    /// after this action ends the harness's process while it is.
+    AwaitCall(CallRef),
 }
 
 /// A file a scenario places in the sandbox's workspace.
@@ -600,7 +604,8 @@ impl Scenario {
                         ));
                     }
                 }
-                Action::Resolve(CallRef { endpoint, call }) => {
+                Action::Resolve(CallRef { endpoint, call })
+                | Action::AwaitCall(CallRef { endpoint, call }) => {
                     if !self
                         .fixtures
                         .endpoints

@@ -388,6 +388,10 @@ pub struct EndpointMatch {
     /// the one before it. A condition's pointer is into the call request.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<Vec<Where>>,
+    /// How many call requests the endpoint received under each identifier:
+    /// one number for each call, in the order its first request arrived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sends: Option<Vec<usize>>,
     /// Whether every request carried the endpoint's secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub all_authorized: Option<bool>,
@@ -760,6 +764,22 @@ fn check_endpoint(wanted: &EndpointMatch, observed: &Observed, failures: &mut Ve
         .filter(|request| request.method == "POST" && request.target == "/calls")
         .filter_map(|request| serde_json::from_slice(&request.body).ok())
         .collect();
+    if let Some(sends) = &wanted.sends {
+        let mut found: Vec<(&Value, usize)> = Vec::new();
+        for id in calls.iter().map(|call| &call["context"]["call"]) {
+            match found.iter_mut().find(|(seen, _)| *seen == id) {
+                Some((_, count)) => *count += 1,
+                None => found.push((id, 1)),
+            }
+        }
+        let found: Vec<usize> = found.into_iter().map(|(_, count)| count).collect();
+        if &found != sends {
+            failures.push(format!(
+                "the endpoint `{name}` received its calls' requests {found:?} times, one \
+                 number for each call, not {sends:?}"
+            ));
+        }
+    }
     let found = holds_in_order(&wanted.calls, &calls, |conditions, call| {
         all_match(conditions, call)
     });

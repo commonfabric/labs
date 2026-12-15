@@ -6,7 +6,7 @@
 //! `Authorization` header of the `Bearer` scheme, as TOOL-41 states.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     sync::{Arc, Condvar, Mutex, MutexGuard},
     time::{Duration, Instant},
@@ -54,6 +54,15 @@ pub struct ScriptedOutcome {
     /// sent (AGENT-32).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub repeats_input: bool,
+    /// Whether the endpoint holds the first request of the call this entry
+    /// is given to and decides no outcome for it, until the harness's
+    /// process ends and the kit abandons the request
+    /// ([`Endpoint::abandon_held`]): a call in flight at a kill. An
+    /// abandoned call took no effect, and the endpoint holds nothing under
+    /// its identifier. A request of the call that arrives afterwards is
+    /// given this entry's outcome.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold: bool,
 }
 
 /// A scenario's statement of one tool endpoint: its tools, and the outcome
@@ -144,6 +153,13 @@ struct State {
     /// How many calls of each tool have been given an outcome, which is how
     /// many times the tool took effect.
     served: BTreeMap<ToolName, usize>,
+    /// The calls whose first request the endpoint held. A later request of
+    /// one is not held again.
+    held: BTreeSet<CallId>,
+    /// The requests, by their place in `received`, that the endpoint holds.
+    waiting: BTreeSet<usize>,
+    /// The held requests whose connection closes with no response.
+    abandoned: BTreeSet<usize>,
     tool_lists: usize,
     /// How many responses have been decided and are still being written.
     writing: usize,
@@ -203,21 +219,32 @@ fn is_pending(outcome: &ToolOutcome) -> bool {
     matches!(outcome.disposition, Disposition::Pending { .. })
 }
 
+/// What the endpoint does with a call request.
+enum Started {
+    /// It answers at once.
+    Answered(Response),
+    /// It holds the request, with no outcome decided.
+    Held,
+}
+
 impl Shared {
-    fn start_call(&self, state: &mut State, request: &Request) -> Response {
+    fn start_call(&self, state: &mut State, request: &Request) -> Started {
         let call: CallRequest = match serde_json::from_slice(&request.body) {
             Ok(call) => call,
             Err(error) => {
                 let problem = format!("a call request does not decode: {error}");
                 state.problems.push(problem.clone());
-                return refusal(400, "invalid", &problem);
+                return Started::Answered(refusal(400, "invalid", &problem));
             }
         };
         let id = call.context.call.clone();
+        if !state.order.contains(&id) {
+            state.order.push(id.clone());
+        }
         if let Some(held) = state.calls.get(&id) {
             // The same identifier again is the same call: its effect has
             // happened once, and its outcome is the one held (TOOL-2).
-            return body(&held.outcome);
+            return Started::Answered(body(&held.outcome));
         }
         let entries: Vec<&ScriptedOutcome> = self
             .script
@@ -233,8 +260,11 @@ impl Shared {
                 call.tool.as_str()
             );
             state.problems.push(problem.clone());
-            return refusal(404, "not-found", &problem);
+            return Started::Answered(refusal(404, "not-found", &problem));
         };
+        if entry.hold && state.held.insert(id.clone()) {
+            return Started::Held;
+        }
         *served += 1;
         let mut outcome = entry.outcome.clone();
         if entry.repeats_input {
@@ -245,17 +275,14 @@ impl Shared {
                 .push(Span::Text(call.input.to_string()));
         }
         state.calls.insert(
-            id.clone(),
+            id,
             Call {
                 outcome: outcome.clone(),
                 then: entry.then.clone(),
                 canceled: false,
             },
         );
-        if !state.order.contains(&id) {
-            state.order.push(id);
-        }
-        body(&outcome)
+        Started::Answered(body(&outcome))
     }
 }
 
@@ -300,7 +327,32 @@ impl Handler for Shared {
                     reachable: true,
                     detail: None,
                 })),
-                ("POST", "/calls", _) => self.start_call(&mut state, &request),
+                ("POST", "/calls", _) => match self.start_call(&mut state, &request) {
+                    Started::Answered(response) => response,
+                    Started::Held => {
+                        // The request waits until the kit abandons it.
+                        // Between two looks at that, the handler looks at
+                        // whether the harness is still there.
+                        state.waiting.insert(index);
+                        self.changed.notify_all();
+                        while !state.abandoned.contains(&index) {
+                            state = self
+                                .changed
+                                .wait_timeout(state, CLOSED_INTERVAL)
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .0;
+                            if state.received[index].closed.is_none() && peer.closed() {
+                                state.received[index].closed = Some(clock::now());
+                                self.changed.notify_all();
+                            }
+                        }
+                        state.waiting.remove(&index);
+                        state.abandoned.remove(&index);
+                        state.received[index].dropped = Some(clock::now());
+                        self.changed.notify_all();
+                        return Reply::Drop;
+                    }
+                },
                 ("GET", _, Some(id)) => {
                     // The request waits while the call is pending, for at
                     // most `PENDING_WAIT`. Between two looks at the call,
@@ -469,6 +521,28 @@ impl Endpoint {
         resolved
     }
 
+    /// Closes the connection of each call request the endpoint holds, with
+    /// no response, as the kit does when the harness's process has ended
+    /// while the calls were in flight.
+    pub fn abandon_held(&self) {
+        let mut state = self.shared.lock();
+        let waiting = state.waiting.clone();
+        state.abandoned.extend(waiting);
+        self.shared.changed.notify_all();
+    }
+
+    /// Waits until `count` calls have arrived. Returns whether they did
+    /// before `limit` passed.
+    pub fn wait_for_calls(&self, count: usize, limit: Duration) -> bool {
+        let state = self.shared.lock();
+        let (_state, waited) = self
+            .shared
+            .changed
+            .wait_timeout_while(state, limit, |state| state.order.len() < count)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !waited.timed_out()
+    }
+
     /// Forgets every call the endpoint holds that has an outcome other than
     /// `pending`, as an endpoint whose time for repeating a call has passed
     /// does. A pending call is held until it has another outcome (TOOL-12).
@@ -544,12 +618,14 @@ mod tests {
                     outcome: ok("rye"),
                     then: None,
                     repeats_input: false,
+                    hold: false,
                 },
                 ScriptedOutcome {
                     tool: ToolName::new("list_flavors").unwrap(),
                     outcome: ok("spelt"),
                     then: None,
                     repeats_input: false,
+                    hold: false,
                 },
                 ScriptedOutcome {
                     tool: ToolName::new("confirm_order").unwrap(),
@@ -558,6 +634,7 @@ mod tests {
                     ),
                     then: Some(ok("confirmed")),
                     repeats_input: false,
+                    hold: false,
                 },
             ],
         }
@@ -741,6 +818,43 @@ mod tests {
         let waits = endpoint.waits();
         assert!(waits[0].from >= before && waits[0].to.unwrap() <= closed.arrived);
         assert!(endpoint.resolve(&CallId("c1".into())));
+    }
+
+    #[test]
+    fn a_held_call_takes_no_effect_and_is_answered_when_it_is_sent_again() {
+        let mut script = script();
+        script.calls[0].hold = true;
+        let endpoint = Arc::new(Endpoint::start(script, Bind::Loopback).unwrap());
+        let held = std::thread::spawn({
+            let endpoint = endpoint.clone();
+            move || {
+                send(
+                    endpoint.address(),
+                    "POST",
+                    "/calls",
+                    &[(SECRET_HEADER, "Bearer kit-secret")],
+                    &call("c1", "list_flavors"),
+                )
+            }
+        });
+        assert!(endpoint.wait_for_calls(1, LIMIT));
+        assert_eq!(endpoint.effects("list_flavors"), 0);
+        endpoint.abandon_held();
+        assert!(held.join().unwrap().is_err());
+        // The endpoint holds nothing under the identifier.
+        assert_eq!(ask(&endpoint, "GET", "/calls/c1", b"").status, 404);
+        let abandoned = &endpoint.received()[0];
+        assert_eq!(abandoned.wait().to, abandoned.dropped);
+        // The call sent again is not held, and gets the entry's outcome.
+        let again: ToolOutcome = read(&ask(
+            &endpoint,
+            "POST",
+            "/calls",
+            &call("c1", "list_flavors"),
+        ));
+        assert_eq!(again, ok("rye"));
+        assert_eq!(endpoint.effects("list_flavors"), 1);
+        assert_eq!(endpoint.calls(), [CallId("c1".into())]);
     }
 
     #[test]

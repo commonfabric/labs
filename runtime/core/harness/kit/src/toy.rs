@@ -11,8 +11,14 @@
 //!
 //! Its store is a log: each event is stored together with the state the
 //! event stands for, and a run goes on from the log after the process was
-//! killed. It can be told to end its process once the log holds a number of
-//! events (HTEST-15). It can be built with one behavior broken, so that a
+//! killed. The store also notes each call it sends to an endpoint before
+//! it sends it. A call that was sent and has no outcome when a process
+//! starts over the store is resumed as AGENT-47 says: the toy asks the
+//! endpoint for its outcome, and where the endpoint holds none, sends a
+//! read or a repeatable call again under its identifier and marks any other
+//! call as interrupted. It takes no account of the time a descriptor states
+//! for repeating. It can be told to end its process once the log holds a
+//! number of events (HTEST-15). It can be built with one behavior broken, so that a
 //! test can show that the runner fails a scenario when the behavior the
 //! scenario states is absent.
 
@@ -77,6 +83,12 @@ pub enum Broken {
     /// A process that starts after a request to cancel was accepted goes on
     /// with the run.
     CancelLostOnResume,
+    /// A process that starts over a store sends again each call that was
+    /// sent and that the endpoint holds no outcome for, whatever its effect.
+    EveryCallSentAgainOnResume,
+    /// A process that starts over a store marks each call that was sent and
+    /// that the endpoint holds no outcome for as interrupted, a read too.
+    NoCallSentAgainOnResume,
 }
 
 static MINTED: AtomicU64 = AtomicU64::new(0);
@@ -129,6 +141,8 @@ struct Store {
     even_output: bool,
     /// Whether the process started over a store.
     resumed: bool,
+    /// Each call of an endpoint the toy has sent, noted before it was sent.
+    sent: BTreeSet<String>,
 
     /// How many times the process ended: by a kill, or by itself.
     killed: u64,
@@ -158,6 +172,10 @@ struct ToolEndpoint {
     secret: String,
     caller: Option<Value>,
     tools: Vec<String>,
+    /// The tools the endpoint described when the session opened, each
+    /// with whether a call of it may be sent again (AGENT-47): a read, or
+    /// a tool the descriptor states a time for repeating.
+    repeatable: BTreeMap<String, bool>,
 }
 
 struct Shared {
@@ -308,7 +326,50 @@ impl Shared {
         tool: &str,
         input: &Value,
     ) -> Option<(Value, String)> {
-        let mut response = self.post_call(endpoint, call, tool, input);
+        self.lock().sent.insert(call.to_owned());
+        let response = self.post_call(endpoint, call, tool, input);
+        self.follow(generation, endpoint, call, response)
+    }
+
+    /// Resumes a call that was sent and has no outcome (AGENT-47): asks the
+    /// endpoint for the call's outcome by its identifier, and where the
+    /// endpoint holds none, sends a call that may be sent again and marks
+    /// any other call as interrupted.
+    fn resume_call(
+        &self,
+        generation: u64,
+        endpoint: &ToolEndpoint,
+        call: &str,
+        tool: &str,
+        input: &Value,
+    ) -> Option<(Value, String)> {
+        let held = self.to_endpoint(endpoint, "GET", &format!("/calls/{call}"), b"");
+        if !matches!(&held, Ok(response) if response.status == 404) {
+            return self.follow(generation, endpoint, call, held);
+        }
+        let again = match self.broken {
+            Broken::EveryCallSentAgainOnResume => true,
+            Broken::NoCallSentAgainOnResume => false,
+            _ => endpoint.repeatable.get(tool).copied().unwrap_or(false),
+        };
+        if again {
+            return self.call_endpoint(generation, endpoint, call, tool, input);
+        }
+        Some((
+            json!({ "state": "failed", "class": "interrupted", "correctable": false }),
+            "The call was interrupted, and its effect is unknown.".to_owned(),
+        ))
+    }
+
+    /// Reads the outcome of a call from the endpoint's response, and waits
+    /// while the call is pending.
+    fn follow(
+        &self,
+        generation: u64,
+        endpoint: &ToolEndpoint,
+        call: &str,
+        mut response: std::io::Result<Response>,
+    ) -> Option<(Value, String)> {
         loop {
             let outcome: Value = match &response {
                 Ok(response) if response.status == 200 => {
@@ -428,7 +489,13 @@ impl Shared {
             }
             _ => match self.endpoint_of(tool) {
                 Some(endpoint) => {
-                    match self.call_endpoint(generation, endpoint, &call, tool, &arguments) {
+                    let resumed = self.lock().sent.contains(&call);
+                    let outcome = if resumed {
+                        self.resume_call(generation, endpoint, &call, tool, &arguments)
+                    } else {
+                        self.call_endpoint(generation, endpoint, &call, tool, &arguments)
+                    };
+                    match outcome {
                         Some(outcome) => outcome,
                         None => return false,
                     }
@@ -604,6 +671,30 @@ impl ToySession {
     }
 }
 
+/// Each tool an endpoint describes, with whether a call of it may be sent
+/// again (AGENT-47). An endpoint that does not answer describes nothing.
+fn described(broken: Broken, endpoint: &ToolEndpoint) -> BTreeMap<String, bool> {
+    let secret = format!("{SECRET_SCHEME}{}", endpoint.secret);
+    let headers: &[(&str, &str)] = match broken {
+        Broken::SecretOmitted => &[],
+        _ => &[(SECRET_HEADER, &secret)],
+    };
+    let Ok(response) = send(&endpoint.address, "GET", "/tools", headers, b"") else {
+        return BTreeMap::new();
+    };
+    let list: Value = serde_json::from_slice(&response.bytes()).unwrap_or(Value::Null);
+    list["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| {
+            let name = tool["name"].as_str()?.to_owned();
+            let repeatable = tool["effect"] == "read" || tool["repeatable_for_ms"].is_u64();
+            Some((name, repeatable))
+        })
+        .collect()
+}
+
 impl Driver for Toy {
     fn name(&self) -> &'static str {
         "the kit's toy harness"
@@ -652,15 +743,15 @@ impl Driver for Toy {
                 .iter()
                 .map(|tool| tool.as_str().to_owned())
                 .collect();
-            endpoints.push((
-                ToolEndpoint {
-                    address: Address::Loopback(address),
-                    secret: endpoint.secret.value.clone(),
-                    caller: endpoint.caller.clone().map(Value::Object),
-                    tools: tools.clone(),
-                },
-                tools,
-            ));
+            let mut served = ToolEndpoint {
+                address: Address::Loopback(address),
+                secret: endpoint.secret.value.clone(),
+                caller: endpoint.caller.clone().map(Value::Object),
+                tools: tools.clone(),
+                repeatable: BTreeMap::new(),
+            };
+            served.repeatable = described(self.broken, &served);
+            endpoints.push((served, tools));
         }
         let shared = Arc::new(Shared {
             broken: self.broken,

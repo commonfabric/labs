@@ -16,7 +16,7 @@ use harness_kit::{
     expect::Export,
     names::NameTable,
     run::{Options, Places, Verdict, run, run_world, run_world_with},
-    scenario::{Loaded, Part, parse, scenarios_directory},
+    scenario::{Loaded, Part, load_all, parse, scenarios_directory},
     sweep::{sweep, sweep_loaded},
     temp::TempDir,
     toy::{Broken, Toy},
@@ -909,6 +909,40 @@ fn htest_1_each_command_of_the_runsc_wrappers_record_is_a_wait() {
         ran.failures[0].starts_with("the `runsc` wrapper's record"),
         "{:?}",
         ran.failures
+    );
+}
+
+/// The scenario file of this name.
+fn scenario_file(name: &str) -> Loaded {
+    load_all(&scenarios_directory())
+        .unwrap()
+        .into_iter()
+        .find(|loaded| loaded.scenario.name == name)
+        .unwrap()
+}
+
+#[test]
+fn agent_47_a_call_in_flight_at_a_kill_is_sent_again_only_where_it_may_be() {
+    let in_flight = scenario_file("tool-call-in-flight-at-a-kill-is-resumed");
+    assert_eq!(run(&in_flight, &Toy::default()), Verdict::Passed);
+
+    // A harness that sends the change again makes the order twice.
+    let again = Toy {
+        broken: Broken::EveryCallSentAgainOnResume,
+    };
+    let found = failures(run(&in_flight, &again));
+    assert!(
+        found.iter().any(|failure| failure.contains("[2, 2] times")),
+        "{found:#?}"
+    );
+    // A harness that marks the read as interrupted does not send it again.
+    let never = Toy {
+        broken: Broken::NoCallSentAgainOnResume,
+    };
+    let found = failures(run(&in_flight, &never));
+    assert!(
+        found.iter().any(|failure| failure.contains("[1, 1] times")),
+        "{found:#?}"
     );
 }
 
