@@ -84,6 +84,9 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     viewer === state.owner && !state.choices.some((c) => c.delivery === row)
   );
   return {
+    profile: viewer === state.owner && state.defaultProfile !== ""
+      ? { principal: viewer, name: state.defaultProfile }
+      : undefined,
     spaces: state.spaces.filter((row) =>
       viewer === state.owner && row.membershipId !== ""
     ).map((row) => ({

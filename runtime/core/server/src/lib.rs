@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod plans;
+#[cfg(not(target_arch = "wasm32"))]
 pub use commonfabric_core_protocol::protocol;
 #[cfg(not(target_arch = "wasm32"))]
 const _: () =

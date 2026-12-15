@@ -1,6 +1,11 @@
 /** Checks Home's owner-only directory and membership views. */
 
-import { button, control, test } from "@commonfabric/pattern-language/test";
+import {
+  button,
+  control,
+  field,
+  test,
+} from "@commonfabric/pattern-language/test";
 
 import { Home } from "./main.tsx";
 
@@ -183,6 +188,7 @@ export const profile =
       owner.lacks(button("Retire", home)),
       owner.presses(control("tab", "Profile", home)),
       visitor.lacks(button("Retire", home)),
+      owner.sees(home.profile, undefined),
       owner.presses(button("Retire", home)),
       second.lacks(button("Restore", home)),
       second.presses(control("tab", "Profile", home)),
@@ -190,5 +196,31 @@ export const profile =
       owner.presses(button("Set default", home)),
       second.lacks(button("Retire", home)),
       second.lacks(button("Set default", home)),
+      second.sees(home.profile, { name: "Ada" }),
+      visitor.sees(home.profile, undefined),
+    ];
+  });
+
+/** The first profile becomes the default until the owner selects another. */
+export const selection =
+  test("exports only the owner's active profile", (t) => {
+    const owner = t.owner("Owner");
+    const visitor = t.writer("Visitor");
+    const home = Home({ owner, directory: [{ label: "Home" }] });
+    return [
+      owner.sees(home.profile, undefined),
+      owner.presses(control("tab", "Profile", home)),
+      owner.fills(field("Profile name", home), "Ada"),
+      owner.presses(button("Create profile", home)),
+      owner.sees(home.profile, { name: "Ada" }),
+      owner.fills(field("Profile name", home), "Bea"),
+      owner.presses(button("Create profile", home)),
+      owner.sees(home.profile, { name: "Ada" }),
+      owner.presses(button("Set default", home)),
+      owner.sees(home.profile, { name: "Bea" }),
+      owner.fills(field("Profile name", home), "Bess"),
+      owner.presses(button("Rename Bea", home)),
+      owner.sees(home.profile, { name: "Bess" }),
+      visitor.sees(home.profile, undefined),
     ];
   });

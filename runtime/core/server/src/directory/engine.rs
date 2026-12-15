@@ -80,8 +80,9 @@ pub(super) fn handles(live: &Live, peer: &Peer, message: &ClientMessage) -> bool
         ClientMessage::Unsubscribe(m) if directory(m.sub_id) => return false,
         _ => {}
     }
-    // The engine owns one configured installation per lineage. Instances
-    // with independent directory bindings use the application writer.
+    // The engine owns one configured installation per lineage. Directory
+    // instances keep their own bindings and row ownership, even when the
+    // owner designates one as the space's landing page.
     if let Some(id) = match message {
         ClientMessage::Subscribe(m) => Some(&m.instance),
         ClientMessage::Event(m) => Some(&m.instance),
@@ -89,33 +90,31 @@ pub(super) fn handles(live: &Live, peer: &Peer, message: &ClientMessage) -> bool
     } && id != &live.instance
         && let Ok(instance) = id.as_slice().try_into()
         && let Some(plan) = live.instance_plan(peer, instance, None)
-        && (super::application::inputs::uses_roles(&plan.plan)
-            || !plan.plan.interface.requires.is_empty()
-            || plan.plan.inputs.values().any(|i| {
-                matches!(
-                    plan.plan.types[i.ty.0 as usize],
-                    commonfabric_core_ir::plan::TypeDef::Reference {
-                        kind: commonfabric_core_ir::plan::RefKind::Collection { .. }
-                    }
-                )
-            }))
         && install::configured(live.core.store(), plan.plan.header.lineage)
             .is_ok_and(|configured| configured.is_none_or(|c| c.id.as_bytes() != &instance))
         && live
             .reader
             .borrow_mut()
-            .read(|s| s.bindings(commonfabric_core_ir::identity::Id::from_bytes(instance)))
-            .is_ok_and(|b| {
-                !b.is_empty()
+            .read(|s| {
+                let Some(root) = s.root_instance()? else {
+                    return Ok(true);
+                };
+                // A scalar-bound root can lazily acquire its installation on first open.
+                Ok(root.id.as_bytes() != &instance
+                    || s.has_root_event()?
+                    || super::application::inputs::uses_roles(&plan.plan)
+                    || !plan.plan.interface.requires.is_empty()
                     || plan.plan.inputs.values().any(|i| {
                         matches!(
                             plan.plan.types[i.ty.0 as usize],
                             commonfabric_core_ir::plan::TypeDef::Reference {
-                                kind: commonfabric_core_ir::plan::RefKind::Members { .. }
+                                kind: commonfabric_core_ir::plan::RefKind::Collection { .. }
+                                    | commonfabric_core_ir::plan::RefKind::Members { .. }
                             }
                         )
-                    })
+                    }))
             })
+            .unwrap_or(false)
     {
         return false;
     }
@@ -126,7 +125,7 @@ pub(super) fn handles(live: &Live, peer: &Peer, message: &ClientMessage) -> bool
             .engine
             .as_ref()
             .is_some_and(|e| e.clients.contains_key(&peer.id)),
-        ClientMessage::DesignateRoot { .. } => true,
+        ClientMessage::DesignateRoot { .. } => false,
     }
 }
 

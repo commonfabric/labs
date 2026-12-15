@@ -291,6 +291,7 @@ impl Shared {
                 .live
                 .as_ref()
                 .is_some_and(|l| event.instance == l.instance && matches!(event.handler, 19 | 20)),
+            Request::View(ClientMessage::DesignateRoot { .. }, _) => true,
             Request::Source(commonfabric_core_abi::source::SourceMessage::SavePattern {
                 ..
             }) => true,
@@ -540,6 +541,43 @@ impl Shared {
                 return Ok(());
             }
         }
+        if let Request::View(
+            ClientMessage::DesignateRoot {
+                client_event_id,
+                instance,
+                ..
+            },
+            _,
+        ) = &request
+        {
+            let target = instance
+                .as_deref()
+                .and_then(|bytes| SpaceId::try_from(bytes).ok());
+            if branch.is_none()
+                && access.is_owner()
+                && peer.verified.unrestricted()
+                && !peer.session.acts_for
+                && peer.verified.live(crate::lifecycle::now()).is_ok()
+                && let Some(target) = target
+                && live.inspect_plan(peer, target, |_, _| ()).is_some()
+                && live.core.designate_root(
+                    actor,
+                    client_event_id,
+                    commonfabric_core_ir::identity::Id::from_bytes(target),
+                )?
+            {
+                let reply = EventOutcome {
+                    client_event_id: client_event_id.clone(),
+                    kind: crate::protocol::Outcome::Committed {
+                        allocations: vec![],
+                    },
+                };
+                live.publish(peer, Some(reply), true, None, Publication::Merge)?;
+            } else {
+                peer.refuse(&request);
+            }
+            return Ok(());
+        }
         if let Request::Editor(control) = &request {
             if peer.engine
                 && branch.is_none()
@@ -558,11 +596,7 @@ impl Shared {
             && !matches!(message,ClientMessage::Event(m) if access==Role::Sender || m.evidence.is_some() || self.policy.reviewed_actions.iter().any(|a|a.verb==m.handler))
             && super::engine::handles(live, peer, message)
         {
-            if !access.can_read()
-                || !peer.verified.unrestricted()
-                || peer.session.acts_for
-                || matches!(message, ClientMessage::DesignateRoot { .. })
-            {
+            if !access.can_read() || !peer.verified.unrestricted() || peer.session.acts_for {
                 peer.refuse(&request);
                 return Ok(());
             }
@@ -601,6 +635,18 @@ impl Shared {
             }
             return slot.update(|live| live.engine_turn(peer, message, &self.policy));
         }
+        if peer.engine
+            && branch.is_none()
+            && access.can_read()
+            && peer.verified.unrestricted()
+            && !peer.session.acts_for
+            && let Request::View(ClientMessage::Subscribe(m), _) = &request
+            && m.instance != live.instance
+            && let Ok(instance) = m.instance.as_slice().try_into()
+        {
+            slot.update(|live| live.prepare_view(peer, instance, &self.policy))?;
+        }
+        let live = slot.live.as_mut().expect("live directory entry");
         let response = match &request {
             Request::PatternReview(m, instance) if branch.is_none() => {
                 live.review_pattern(peer, m, *instance, &self.policy.reviewed_actions)

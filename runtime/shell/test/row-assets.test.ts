@@ -9,6 +9,7 @@ import {
   type BuildManifest,
   decodeServerMessage,
 } from "@commonfabric/row-client";
+import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { withStuckNet } from "@commonfabric/test-support/stuck-net";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -122,29 +123,289 @@ async function checkAssets(origin: string, manifest: BuildManifest) {
   }
 }
 
+/** Pins a disposable build of the shell and its native executables. */
+async function build(dir: string) {
+  const assets = join(dir, "public");
+  const result = await runDenoCommandWithTemporaryLock({
+    root: fromFileUrl(root),
+    args: (
+      lock,
+    ) => [
+      "run",
+      "-A",
+      "--frozen",
+      "--lock",
+      lock,
+      "runtime/shell/scripts/row-assets.ts",
+      "--out",
+      assets,
+    ],
+  });
+  expect(result.success, new TextDecoder().decode(result.stderr)).toBe(true);
+  const core = new URL("runtime/core/", root);
+  await run("cargo", [
+    "build",
+    "--locked",
+    "--bin",
+    "cf-row",
+    "--bin",
+    "commonfabric-row-server",
+    "--bin",
+    "commonfabric-compiler",
+  ], core);
+  const binary = (name: string) =>
+    fromFileUrl(new URL("target/debug/" + name, core));
+  return { assets, binary };
+}
+
+type Page = Parameters<Parameters<typeof chrome>[0]>[0];
+
+function connectCli(binary: string, host: string, dir: string, key: string) {
+  return async (...args: string[]) =>
+    JSON.parse(
+      await run(binary, [
+        "--server",
+        "ws://" + host,
+        "--key",
+        key,
+        "--journal-dir",
+        join(dir, "journal"),
+        ...args,
+      ]),
+    );
+}
+
+interface Deployment {
+  page: Page;
+  cli: ReturnType<typeof connectCli>;
+  install(
+    source: string,
+    mode: "root" | "designate" | "rootless",
+    bindings?: string,
+  ): Promise<string>;
+  open(address: string): Promise<void>;
+}
+
+/** Starts a fresh directory before the owner has a Home or a device. */
+async function withPatterns(visit: (deployment: Deployment) => Promise<void>) {
+  const dir = await Deno.makeTempDir();
+  try {
+    const { assets, binary } = await build(dir);
+    const cli = binary("cf-row");
+    const key = join(dir, "owner.key");
+    await run(cli, ["keygen", key]);
+    await run(cli, [
+      "init",
+      dir,
+      "--listen",
+      "127.0.0.1:0",
+      "--creator-key",
+      key,
+    ]);
+    await withServer(
+      cli,
+      ["serve", dir, "--assets", assets],
+      (host) =>
+        chrome(async (page) => {
+          const base = new URL("http://" + host);
+          let linked = false;
+          const command = connectCli(cli, host, dir, key);
+          await visit({
+            page,
+            cli: command,
+            async install(source, mode, bindings = "{}") {
+              const lockDir = await Deno.makeTempDir({ dir });
+              await run(binary("commonfabric-compiler"), [
+                "--compile",
+                source,
+                "--out-dir",
+                lockDir,
+              ]);
+              const lock = join(lockDir, "root.lock");
+              const { lineage } = JSON.parse(await Deno.readTextFile(lock));
+              const { address } = mode === "rootless"
+                ? await command("create")
+                : await command("create", "--root", lineage);
+              await command("save", address, source, "--first", "--lock", lock);
+              const args = mode === "root" ? ["--root"] : [];
+              const { instance } = await command(
+                "instantiate",
+                address,
+                lineage,
+                "--bindings",
+                bindings,
+                ...args,
+              );
+              if (mode === "designate") {
+                await command("set-root", address, instance);
+              }
+              return mode === "rootless" ? instance : address + "/~root";
+            },
+            async open(address) {
+              await page.goto(
+                rowLocation(base, { address, embed: false }).href,
+              );
+              if (!linked) {
+                await page.getByLabel("Identity key file").setInputFiles(key);
+                linked = true;
+              }
+            },
+          });
+        }),
+    );
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+}
+
+function settled(page: Page) {
+  return withStuckNet(
+    page.evaluate(() =>
+      (globalThis as MountedRowPage).commonfabric.viewSettled()
+    ),
+    "pattern action receipt and render",
+  );
+}
+
+function input(page: Page, name: string) {
+  return page.locator(`cf-input[aria-label="${name}"] input`);
+}
+
+const title = "First topic on watershed";
+
+async function typeTitle(page: Page, label: string, method: "press" | "type") {
+  const field = input(page, label);
+  await field.click();
+  if (method === "press") {
+    // A separate round trip per key lets earlier frames arrive mid-word.
+    for (const key of title) await page.keyboard.press(key, { delay: 0 });
+  } else {
+    await page.keyboard.type(title, { delay: 0 });
+  }
+  expect(await field.inputValue()).toBe(title);
+  await settled(page);
+  expect(await field.inputValue()).toBe(title);
+}
+
 describe("row-assets", () => {
+  it("files the full title at zero key delay in a rootless Topics instance", () =>
+    withPatterns(async ({ page, cli, open }) => {
+      const { address } = await cli("create");
+      const { lineage } = await cli(
+        "save",
+        address,
+        "patterns-row/apps/topics/ui.tsx",
+        "--first",
+      );
+      const { instance } = await cli("instantiate", address, lineage);
+      await open(instance);
+      await page.getByText("New Topic", { exact: true }).click();
+      await typeTitle(page, "Title", "press");
+      await page.getByRole("button", { name: "File Topic" }).click();
+      await settled(page);
+      await page.reload();
+      await page.getByRole("button", {
+        name: "#1 " + title + " · 0 comments",
+        exact: true,
+      }).waitFor();
+      await open(address + "/~root");
+      await page.getByRole("heading", { name: /no root instance/i }).waitFor();
+    }));
+
+  it("opens the designated root and renders both Battleship boards without renderer issues", () =>
+    withPatterns(async ({ page, install, open }) => {
+      const game = await install(
+        "patterns-row/showcase/battleship/pass-and-play/main.tsx",
+        "designate",
+      );
+      const diagnostics: string[] = [];
+      page.on("console", (message) => {
+        if (/Pattern rendering issues|sink-violation/.test(message.text())) {
+          diagnostics.push(message.text());
+        }
+      });
+      await open(game);
+      await page.getByRole("button", { name: "I'm Player 1 - Ready!" }).click();
+      await settled(page);
+      await page.getByRole("heading", { name: "Enemy Waters" }).waitFor();
+      expect(
+        await page.getByRole("heading", { name: "Your Fleet" }).isVisible(),
+      ).toBe(true);
+      expect(await page.locator("body").innerText()).not.toMatch(
+        /sink-violation|\[\{"kind":/,
+      );
+      expect(diagnostics).toEqual([]);
+    }));
+
+  for (const mode of ["root", "rootless"] as const) {
+    it(`uses the Home profile for FabriChat and Lunch Poll and clears a submitted draft (${mode})`, () =>
+      withPatterns(async ({ page, cli, install, open }) => {
+        const chat = await install(
+          "patterns-row/system/fabrichat/main.tsx",
+          mode,
+          '{"attachments":[]}',
+        );
+        const poll = await install(
+          "patterns-row/apps/lunch-poll/main.tsx",
+          mode,
+        );
+        const prompt = page.getByText(
+          "Set a display name in your home profile to send messages.",
+        );
+        await open(chat);
+        await prompt.waitFor();
+        const home = await cli("home", "setup", entry);
+        await open(chat);
+        await prompt.waitFor();
+        await open(poll);
+        const joinPoll = page.getByRole("button", { name: "Join poll" });
+        await joinPoll.click();
+        await settled(page);
+        const alert = page.getByRole("alert");
+        expect(await alert.isVisible()).toBe(true);
+        expect(await alert.innerText()).toBe(
+          "Set a display name in Home to join.",
+        );
+        expect(await joinPoll.isVisible()).toBe(true);
+        await open(home.instance);
+        await page.getByRole("button", { name: "Profile", exact: true })
+          .click();
+        const name = "Sam";
+        await input(page, "Profile name").fill(name);
+        await settled(page);
+        await page.getByRole("button", { name: "Create profile" }).click();
+        await settled(page);
+        await page.getByText("default", { exact: true }).waitFor();
+        await open(chat);
+        await page.getByText(name, { exact: true }).waitFor();
+        await open(poll);
+        await joinPoll.click();
+        await settled(page);
+        await page.getByRole("listitem").filter({ hasText: name }).waitFor();
+        expect(await alert.count()).toBe(0);
+        await typeTitle(page, "Option title", "type");
+        await input(page, "Option title").press("Enter");
+        await settled(page);
+        expect(await input(page, "Option title").inputValue()).toBe("");
+        // A refused duplicate must leave the editor available for correction.
+        await input(page, "Option title").fill(title);
+        await input(page, "Option title").press("Enter");
+        await settled(page);
+        expect(await alert.innerText()).toBe("Option already listed.");
+        expect(await input(page, "Option title").inputValue()).toBe(title);
+        await page.reload();
+        await page.getByRole("heading", { name: title, exact: true }).waitFor();
+      }));
+  }
+
   it("runs the compiled Home in Chrome and retains its build across a live publication", async () => {
     const dir = await Deno.makeTempDir();
     try {
-      const assets = join(dir, "public");
-      await run(Deno.execPath(), ["task", "row-assets", "--out", assets]);
+      const { assets, binary } = await build(dir);
       const manifest: BuildManifest = JSON.parse(
         await Deno.readTextFile(join(assets, "build-manifest.json")),
       );
       const compiled = await compileRust(entry, dir);
-      const core = new URL("runtime/core/", root);
-      await run("cargo", [
-        "build",
-        "--locked",
-        "--bin",
-        "cf-row",
-        "--bin",
-        "commonfabric-row-server",
-        "--bin",
-        "commonfabric-compiler",
-      ], core);
-      const binary = (name: string) =>
-        fromFileUrl(new URL("target/debug/" + name, core));
       const key = join(dir, "owner.key");
       const { did } = JSON.parse(await run(binary("cf-row"), ["keygen", key]));
       const config = join(dir, "server.json");
@@ -184,18 +445,7 @@ describe("row-assets", () => {
           "index.html": new TextEncoder().encode("<main>Updated</main>"),
         });
       await serve(false, async (host) => {
-        const cli = async (...args: string[]) =>
-          JSON.parse(
-            await run(binary("cf-row"), [
-              "--server",
-              "ws://" + host,
-              "--key",
-              key,
-              "--journal-dir",
-              join(dir, "journal"),
-              ...args,
-            ]),
-          );
+        const cli = connectCli(binary("cf-row"), host, dir, key);
         const { lineage } = compiled.lock;
         const { address } = await cli("create", "--home", "--root", lineage);
         const saved = await cli("save", address, entry, "--first");

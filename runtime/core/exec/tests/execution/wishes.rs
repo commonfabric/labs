@@ -212,7 +212,26 @@ fn t_data_24_space_wish_tracks_root_and_binding_and_distinguishes_empty() {
         *read(&plan, &data, &mut labels).unwrap().value,
         Value::Undefined
     );
+    data.wishes.designate(local, source("other", None));
+    assert_eq!(
+        *read(&plan, &data, &mut labels).unwrap().value,
+        Value::Undefined
+    );
+    let private = Label {
+        confidentiality: vec![vec![Atom::User("Alice".into())]],
+        ..Default::default()
+    };
+    data.wishes
+        .designate(local, source("count", Some((7, private))));
+    assert_eq!(
+        *read(&plan, &data, &mut labels).unwrap().value,
+        Value::Undefined
+    );
     let plan = reader(WishSource::Space, INT);
+    assert_eq!(
+        read(&plan, &data, &mut labels).unwrap_err(),
+        Unavailable::Refused
+    );
     for n in [2, 5] {
         data.wishes
             .designate(local, source("count", Some((n, Label::default()))));

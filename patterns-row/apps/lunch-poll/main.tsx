@@ -16,10 +16,9 @@ import {
   type PerUser,
   type Principal,
   type RepresentsCurrentUser,
-  type RequiresIntegrity,
-  type Statement,
   UI,
   type Verb,
+  type Wish,
   type WriteAuthorizedBy,
 } from "@commonfabric/pattern-language";
 
@@ -31,22 +30,17 @@ type Private<T> = Confidential<
     subject: CurrentPrincipal;
   }]
 >;
-type SelectedProfile = RequiresIntegrity<
-  Profile,
-  readonly [{
-    kind: "represents-principal";
-    subject: CurrentPrincipal;
-  }]
->;
 
-interface Profile {
+/** Public name from the viewer's Home. */
+interface SelectedProfile {
   principal: Principal;
-  name?: string;
+  name: string;
 }
 
-interface Participant extends Statement {
-  profile: RepresentsCurrentUser<Profile>;
-  joinedName: string;
+/** The issuer identifies the ballot even after a profile change. */
+interface Participant {
+  principal: RepresentsCurrentUser<Principal>;
+  joinedName: AuthoredByCurrentUser<string>;
 }
 
 interface Option {
@@ -56,7 +50,7 @@ interface Option {
 }
 
 interface Vote {
-  voter: WriteAuthorizedBy<Profile, typeof cast>;
+  voter: WriteAuthorizedBy<Participant, typeof cast>;
   option: WriteAuthorizedBy<Option, typeof cast>;
   mark: WriteAuthorizedBy<
     AuthoredByCurrentUser<{ color: Color; at: number; day: number }>,
@@ -68,13 +62,13 @@ interface Visit {
   title: string;
   loggedBy: Principal;
   loggedAt: number;
-  votes: { voter: Profile; name: string; option: string; color: Color }[];
+  votes: { voter: Participant; name: string; option: string; color: Color }[];
 }
 
 interface Poll {
   question: Default<string, "Where should we eat?">;
-  profile?: PerUser<SelectedProfile>;
-  host?: PerSpace<Profile>;
+  profile?: Wish<SelectedProfile, "home", "profile">;
+  host?: PerSpace<Participant>;
   people: PerSpace<WriteAuthorizedBy<Default<Participant[], []>, typeof join>>;
   options: PerSpace<Default<Option[], []>>;
   votes: PerSpace<Default<Vote[], []>>;
@@ -84,50 +78,51 @@ interface Poll {
   confirmReset: PerSession<Private<Default<boolean, false>>>;
 }
 
-type Ballot = Pick<Poll, "profile" | "people" | "options" | "votes">;
-type Administration = Pick<Poll, "profile" | "host">;
+type Ballot = Pick<Poll, "people" | "options" | "votes">;
+type Administration = Pick<Poll, "host">;
 
 /** Resolves the bound profile for this principal. */
 function selectedProfile(
   profile: Poll["profile"],
   principal: Principal,
-): Profile | undefined {
+): SelectedProfile | undefined {
   return profile !== undefined && profile.principal === principal
     ? profile
     : undefined;
 }
 
-/** Requires the actor's selected profile to be the current host. */
+/** Only the principal recorded as host can change the poll. */
 function requireHost(state: Administration, issuer: Principal): void {
-  const profile = selectedProfile(state.profile, issuer);
-  if (profile === undefined || state.host !== profile) {
+  if (state.host?.principal !== issuer) {
     throw new Error("Only the host can change the poll.");
   }
 }
 
-const join: (state: Pick<Poll, "host" | "profile" | "people">) => Verb<void> =
-  handler<void, Pick<Poll, "host" | "profile" | "people">>(
-    (_, state, { issuer }) => {
-      const profile = selectedProfile(state.profile, issuer);
-      if (profile === undefined) {
-        throw new Error("Your profile is unavailable.");
-      }
-      const name = (profile.name ?? "").trim();
-      if (name === "") throw new Error("Set a display name to join.");
-      if (state.people.some((person) => person.profile === profile)) return;
-      if (state.people.length === 0) state.host = profile;
-      state.people.push({ profile, joinedName: name });
-    },
-  );
+type Roster = Pick<Poll, "host" | "people">;
 
-const claimHost = handler<void, Pick<Poll, "host" | "profile" | "people">>(
+/** The gesture supplies a display name. Only the issuer identifies the voter. */
+const join: (state: Roster) => Verb<{ name: string }> = handler<
+  { name: string },
+  Roster
+>(
+  ({ name }, state, { issuer }) => {
+    const joinedName = name.trim();
+    if (joinedName === "") {
+      throw new Error("Set a display name in Home to join.");
+    }
+    if (state.people.some((person) => person.principal === issuer)) return;
+    state.people.push({ principal: issuer, joinedName });
+    if (state.people.length === 1) state.host = state.people.at(0);
+  },
+);
+
+const claimHost = handler<void, Roster>(
   (_, state, { issuer }) => {
-    const profile = selectedProfile(state.profile, issuer);
-    if (
-      profile === undefined ||
-      !state.people.some((person) => person.profile === profile)
-    ) throw new Error("Join the poll to claim host.");
-    state.host = profile;
+    const person = state.people.find((p) => p.principal === issuer);
+    if (person === undefined) {
+      throw new Error("Join the poll to claim host.");
+    }
+    state.host = person;
   },
 );
 
@@ -136,20 +131,19 @@ const cast: (state: Ballot) => Verb<{ option: Option; color: Color }> = handler<
   Ballot
 >(
   ({ option, color }, state, { issuer, time, utcDay }) => {
-    const profile = selectedProfile(state.profile, issuer);
-    if (
-      profile === undefined ||
-      !state.people.some((person) => person.profile === profile)
-    ) throw new Error("Join the poll before voting.");
+    const person = state.people.find((p) => p.principal === issuer);
+    if (person === undefined) {
+      throw new Error("Join the poll before voting.");
+    }
     if (!state.options.includes(option)) throw new Error("Option unavailable.");
 
     const previous = state.votes.find((vote) =>
-      vote.option === option && vote.voter === profile
+      vote.option === option && vote.voter === person
     );
     if (previous === undefined) {
       state.votes.push({
         option,
-        voter: profile,
+        voter: person,
         mark: { color, at: time, day: utcDay },
       });
     } else if (previous.mark.color === color && previous.mark.day === utcDay) {
@@ -160,12 +154,10 @@ const cast: (state: Ballot) => Verb<{ option: Option; color: Color }> = handler<
   },
 );
 
-const clear = handler<{ option: Option }, Pick<Poll, "profile" | "votes">>(
-  ({ option }, { profile, votes }, { issuer }) => {
-    const own = selectedProfile(profile, issuer);
-    if (own === undefined) throw new Error("Your profile is unavailable.");
+const clear = handler<{ option: Option }, Pick<Poll, "votes">>(
+  ({ option }, { votes }, { issuer }) => {
     const vote = votes.find((row) =>
-      row.option === option && row.voter === own
+      row.option === option && row.voter.principal === issuer
     );
     if (vote !== undefined) votes.remove(vote);
   },
@@ -282,10 +274,9 @@ function snapshot(
   return state.votes.filter((vote) =>
     vote.mark.day === utcDay && state.options.includes(vote.option)
   ).map((vote) => {
-    const participant = state.people.find((row) => row.profile === vote.voter);
     return {
       voter: vote.voter,
-      name: participant === undefined ? "" : participant.joinedName,
+      name: vote.voter.joinedName,
       option: vote.option.title,
       color: vote.mark.color,
     };
@@ -361,9 +352,9 @@ export const LunchPoll = pattern(
   (state: PatternState<Poll>, { viewer, utcDay }) => {
     const { question, people, options, votes, host, profile, visits } = state;
     const own = selectedProfile(profile, viewer);
-    const joined = own !== undefined &&
-      people.some((person) => person.profile === own);
-    const isHost = own !== undefined && host === own;
+    const name = own === undefined ? "" : own.name;
+    const joined = people.some((person) => person.principal === viewer);
+    const isHost = host?.principal === viewer;
     const today = votes.filter((vote) => vote.mark.day === utcDay);
     const tallies = options.map((option) => {
       const marks = today.filter((vote) => vote.option === option);
@@ -448,11 +439,13 @@ export const LunchPoll = pattern(
           )}
           {joined
             ? <button type="button" onClick={claimHere}>Claim host</button>
-            : <button type="button" onClick={joinHere}>Join poll</button>}
+            : (
+              <button type="button" onClick={() => joinHere({ name })}>
+                Join poll
+              </button>
+            )}
           <ul>
-            {people.map((person) => (
-              <li>{person.profile.name ?? person.joinedName}</li>
-            ))}
+            {people.map((person) => <li>{person.joinedName}</li>)}
           </ul>
           <ol>
             {ranked.map(({ option, green, yellow, red }) => (
@@ -471,7 +464,8 @@ export const LunchPoll = pattern(
                   <button
                     type="button"
                     aria-pressed={marks.some((vote) =>
-                      vote.voter === own && vote.mark.color === color
+                      vote.voter.principal === viewer &&
+                      vote.mark.color === color
                     )}
                     onClick={() => castHere({ option, color })}
                   >

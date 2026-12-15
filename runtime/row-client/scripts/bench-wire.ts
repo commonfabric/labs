@@ -164,7 +164,7 @@ export async function wire(
           await checkVotes(demo, url, demo.voteView, demo.scenario.votes);
           break;
         }
-        await event("", "entry#join");
+        await event("", "entry#join", text("Voter 1"));
         await event("commit", "entry#addOption", detail(title));
         break;
       case "note":

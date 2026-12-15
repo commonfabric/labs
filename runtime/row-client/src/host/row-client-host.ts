@@ -40,6 +40,7 @@ import {
   type RenderEvent,
   type RenderIssue,
 } from "../render/mod.ts";
+import { trackEditReply } from "../render/renderer.ts";
 import type {
   CoreBridge,
   CoreEntry,
@@ -378,6 +379,7 @@ export class RowClientHost {
           if (!this.#subscriptions.has(result.subId)) return;
           this.#pending.add(result.subId, result.event);
         }
+        trackEditReply(event, result.changes);
         this.#apply(result);
         this.#flushEvents();
       });

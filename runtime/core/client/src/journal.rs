@@ -218,9 +218,10 @@ impl Client {
         let Ok((ClientMessage::Event(event), _, branch)) =
             ClientMessage::decode_scoped(&hex::decode(&entry.request)?)
         else {
-            return Err(
-                usage("Only verb calls support outcome. Use replay for save or create.").into(),
-            );
+            return Err(usage(
+                "Only verb calls support outcome. Use replay for save, create or set-root.",
+            )
+            .into());
         };
         let address = parse_lenient(&entry.target, None)?;
         let mut result = self
@@ -318,22 +319,37 @@ impl Client {
     async fn transmit(&mut self, entry: &Entry, bytes: Vec<u8>) -> Result<LabeledOutcome> {
         let address = parse_lenient(&entry.target, None)?;
         let id = fixed::<32>(&entry.client_event_id)?;
-        let event = match ClientMessage::decode_scoped(&bytes) {
+        let space_id = space(&address)?;
+        let (event, designation) = match ClientMessage::decode_scoped(&bytes) {
             Ok((ClientMessage::Event(m), _, branch))
                 if m.client_event_id == id
-                    && m.space == space(&address)?
+                    && m.space == space_id
                     && matches!(address.entity(), Some(Entity::Row(row)) if m.instance == *row)
                     && branch == entry.branch =>
             {
-                Some(m)
+                (Some(m), false)
             }
-            _ => None,
+            Ok((
+                ClientMessage::DesignateRoot {
+                    client_event_id,
+                    space,
+                    instance: Some(instance),
+                },
+                _,
+                None,
+            )) if client_event_id == id
+                && space == space_id
+                && entry.branch.is_none()
+                && matches!(address.entity(), Some(Entity::Row(row)) if instance == *row) =>
+            {
+                (None, true)
+            }
+            _ => (None, false),
         };
-        let space_id = space(&address)?;
         let create = Create::decode(&bytes).is_some_and(|c| {
             c.genesis.space_id == space_id && c.genesis.first_owner == self.principal.digest()
         });
-        if event.is_none() && !create {
+        if event.is_none() && !create && !designation {
             let Some((SourceMessage::SavePattern { space, .. }, options)) =
                 SourceMessage::decode_with(&bytes)
             else {
@@ -367,7 +383,7 @@ impl Client {
             }
             Err(e) => return Err(e),
         };
-        let mut result = if let Some(event) = event {
+        let mut result = if event.is_some() || designation {
             let (frame, _) = FrameMessage::decode_batch(&reply)?;
             self.sequence(frame.seq)?;
             let item = frame
@@ -376,7 +392,13 @@ impl Client {
                 .find(|m| m.client_event_id == id)
                 .ok_or("Missing event reply")?;
             let mut result = values::outcome(&item.kind, &address)?;
-            result["outcome_target"] = json!(hex::encode(query_target(&event, entry.branch)?));
+            if let Some(event) = event {
+                result["outcome_target"] = json!(hex::encode(query_target(&event, entry.branch)?));
+            } else if result["status"] == "rejected" {
+                result["message"] = json!(
+                    "An owner must select an existing instance of the root lineage specified at creation."
+                );
+            }
             match &item.kind {
                 Outcome::Receipt(receipt) => LabeledOutcome::from_receipt(result, receipt),
                 _ => LabeledOutcome {

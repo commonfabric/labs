@@ -295,7 +295,7 @@ describe("parity-browser", { ignore: unitOnly }, () => {
       const message = async (page: Page, author: string) => {
         const article = page.locator("article");
         await article.getByText(text, exact).waitFor();
-        await article.getByText(author, exact).waitFor();
+        expect(await article.locator("strong").innerText()).toBe(author);
       };
       await message(bob.page, alice.identity);
       await message(alice.page, "You");
@@ -318,6 +318,7 @@ describe("parity-browser", { ignore: unitOnly }, () => {
       { relation: "directory", fields: { label } },
     ];
     await exercise("system/home/main.tsx", rows, async (owner, visitor) => {
+      const openProfile = () => owner.page.getByText("Profile", exact).click();
       const spaces = () =>
         owner.page.getByRole("heading", { name: "My Spaces" }).waitFor();
       const unavailable = async () => {
@@ -328,19 +329,19 @@ describe("parity-browser", { ignore: unitOnly }, () => {
       await spaces();
       await owner.page.getByText(label, exact).waitFor();
       await unavailable();
-      await owner.click("Profile");
+      await openProfile();
       await owner.page.getByText("No profiles yet.", exact).waitFor();
       await owner.input("Profile name").fill(name);
       await owner.click("Create profile");
       const profile = async () => {
         const summary = owner.page.locator("#home-profile-summary");
         await summary.getByText(name, exact).waitFor();
-        await summary.getByText("Default", exact).waitFor();
+        await summary.getByText("default", exact).waitFor();
       };
       await profile();
       await owner.reload();
       await spaces();
-      await owner.click("Profile");
+      await openProfile();
       await profile();
       await unavailable();
       await visitor.reload();

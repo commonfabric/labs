@@ -18,6 +18,7 @@ import {
   firstTransport,
   FrameReader,
   openWorkerCore,
+  type Reason,
   RowClientHost,
   type ViewSubscription,
   WebSocketRowTransport,
@@ -167,6 +168,16 @@ export async function mountPattern(
       new URL(assets.wasm, location.origin),
       new URL(assets.worker, location.origin),
     );
+    const alert = document.createElement("p");
+    alert.setAttribute("role", "alert");
+    const refused = (reason: Reason) => {
+      alert.textContent = reason.class === "handler" && reason.detail
+        ? reason.detail
+        : reason.class === "policy"
+        ? "This action is not allowed by the space’s policy."
+        : "The action could not be completed (" + reason.class + ").";
+      root.prepend(alert);
+    };
     const host = new RowClientHost({
       document,
       root,
@@ -174,7 +185,14 @@ export async function mountPattern(
       core: worker.core,
       releaseCore: worker.close,
       codec: browserCoreCodec,
-      renderer: { components: componentBindings },
+      renderer: {
+        components: componentBindings,
+        // Reconciled events carry only a rollback marker in the render
+        // stream. Their caller-visible reason arrives in the receipt.
+        onRefused: ({ event, reason }) => {
+          if (event === undefined) refused(reason);
+        },
+      },
       entryCounter: {
         count(entry) {
           performance.clearMarks("row-" + entry);
@@ -198,9 +216,17 @@ export async function mountPattern(
         },
       },
       hasPendingReplay: () => session.pending.length > 0,
-      onOutcome: (outcome) => session.settle(outcome),
+      onOutcome(outcome) {
+        session.settle(outcome);
+        if (outcome.kind === "refused" || outcome.kind === "rejected") {
+          refused(outcome.reason);
+        } else if (outcome.kind === "committed") {
+          alert.remove();
+        }
+      },
       onError: report,
-      onRenderIssues: (issues) => report(new Error(JSON.stringify(issues))),
+      onRenderIssues: (issues) =>
+        console.warn("Pattern rendering issues", issues),
       onSubscriptionRefused: () =>
         report(new Error("Pattern subscription refused")),
     });
