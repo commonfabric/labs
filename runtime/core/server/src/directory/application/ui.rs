@@ -205,6 +205,55 @@ type Key = ([u8; 32], u64, [u8; 32], PlanHash);
 pub(super) type Controls = BTreeMap<FieldUse, views::Field>;
 type State = Arc<Mutex<Controls>>;
 
+pub(super) fn is_directory(installed: &InstancePlan) -> bool {
+    installed.branch.is_none() && !installed.ui.as_ref().is_some_and(Ui::configured)
+}
+
+pub(super) fn collection(
+    live: &Live,
+    installed: &InstancePlan,
+    labels: &LabelDictionary,
+) -> Option<Option<crate::exec_core::composition::Collection>> {
+    if !is_directory(installed) {
+        return Some(None);
+    }
+    let Some(input) = inputs::member_input(&installed.plan) else {
+        return Some(None);
+    };
+    let program = compose::Program::load(live.core.store(), installed)?;
+    Some(Some(
+        crate::exec_core::composition::Collection::new(
+            &program.declaration(),
+            input,
+            labels.public(),
+        )
+        .ok()?,
+    ))
+}
+
+type Defaults = BTreeMap<FieldUse, (views::Field, commonfabric_core_exec::Datum)>;
+
+/// CLIENT-90 binds a review to the same session-scoped controls used to
+/// project the mounted template, including conditionally visible actions.
+pub(super) fn apply_controls(
+    controls: &State,
+    plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
+    world: &mut World,
+    labels: &mut LabelDictionary,
+) -> Option<Defaults> {
+    let mut saved = BTreeMap::new();
+    for (field, packed) in controls.lock().ok()?.iter() {
+        let key = client::session_key(policy.instance, field.relation, policy.partition);
+        let ty = &plan.relations[&field.relation].fields[&field.field].ty;
+        let value = packed.restore(plan, ty, labels).ok()?;
+        if let Some(default) = world.rows.get_mut(&key)?.fields.insert(field.field, value) {
+            saved.insert(field.clone(), (packed.clone(), default));
+        }
+    }
+    Some(saved)
+}
+
 /// A live subscription owns the only strong reference to its controls.
 #[derive(Default)]
 pub(super) struct Mounts(BTreeMap<Key, Weak<Mutex<Controls>>>);
@@ -316,15 +365,7 @@ impl Browser {
         };
         let labels = &mut projection.labels;
         let world = &mut projection.world;
-        let mut saved = BTreeMap::new();
-        for (field, packed) in self.controls.lock().ok()?.iter() {
-            let key = client::session_key(policy.instance, field.relation, policy.partition);
-            let ty = &plan.relations[&field.relation].fields[&field.field].ty;
-            let value = packed.restore(plan, ty, labels).ok()?;
-            if let Some(default) = world.rows.get_mut(&key)?.fields.insert(field.field, value) {
-                saved.insert(field.clone(), (packed.clone(), default));
-            }
-        }
+        let saved = apply_controls(&self.controls, plan, policy, world, labels)?;
         let (caller, display) = policy.session(session, 0, labels).ok()?;
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
@@ -336,27 +377,10 @@ impl Browser {
             &bindings,
             &authority,
         );
-        let directory =
-            installed.branch.is_none() && !installed.ui.as_ref().is_some_and(Ui::configured);
-        let members;
-        if directory
-            && let Some((&input, _)) = plan.inputs.iter().find(|(_, def)| {
-                matches!(
-                    plan.types[def.ty.0 as usize],
-                    TypeDef::Reference {
-                        kind: RefKind::Members { .. }
-                    }
-                )
-            })
-        {
-            let program = compose::Program::load(live.core.store(), installed)?;
-            members = crate::exec_core::composition::Collection::new(
-                &program.declaration(),
-                input,
-                labels.public(),
-            )
-            .ok()?;
-            eval.query_bindings = Some(&members);
+        let directory = is_directory(installed);
+        let members = collection(live, installed, labels)?;
+        if let Some(members) = &members {
+            eval.query_bindings = Some(members);
         }
         let mut image = view_image(plan, &request, &eval, &display, labels, directory)?;
         let mut windows = windows::Windows::default();

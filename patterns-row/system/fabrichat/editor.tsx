@@ -13,10 +13,14 @@ import {
 import { choose, clear, detach, earlier, input, keepReply } from "./main.tsx";
 import type { Chat } from "./rows.tsx";
 
-type Editor = Pick<
-  Chat,
-  "current" | "cards" | "picked" | "count" | "draft" | "replyDraft"
->;
+import type { EditorSlot } from "./adapter.tsx";
+
+type Editor =
+  & Pick<
+    Chat,
+    "current" | "cards" | "picked" | "count" | "draft" | "replyDraft"
+  >
+  & { editor?: EditorSlot };
 
 /** Lets a reader prepare a post and a reply without publishing either. */
 export const RoomEditor = pattern((s: PatternState<Editor>) => {
@@ -45,11 +49,13 @@ export const RoomEditor = pattern((s: PatternState<Editor>) => {
             Show earlier messages
           </button>
         )}
-        <textarea
-          aria-label="Message"
-          value={s.draft}
-          onInput={writeDraft(s)}
-        />
+        {s.editor ? <s.editor label="Message" /> : (
+          <textarea
+            aria-label="Message"
+            value={s.draft}
+            onInput={writeDraft(s)}
+          />
+        )}
         <button type="button" onClick={clear(s)}>Clear</button>
         <textarea
           aria-label="Thread reply"

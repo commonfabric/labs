@@ -8,6 +8,10 @@ use std::{fs, io};
 
 #[path = "local-editors.rs"]
 mod editors;
+#[path = "reviewed-actions.rs"]
+mod reviews;
+#[path = "source-bundle.rs"]
+mod source;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let lock = PlanLock::parse(&fs::read_to_string("root.lock")?).map_err(|e| format!("{e:?}"))?;
@@ -102,31 +106,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "inputs": inputs,
             "wishes": wishes,
             "collections": collections,
+            "reviewedActions": reviews::reviewed_actions(plan),
             "localEditors": editors::local_editors(&verified, &lock)
         }));
         installed.push(executable);
     }
     let path = std::path::PathBuf::from(std::env::args_os().nth(1).ok_or("Missing entry")?);
-    let root = path.parent().ok_or("Missing parent")?.canonicalize()?;
-    let entry = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or("Invalid entry")?;
-    let modules = commonfabric_core_compiler::collect_modules(entry, |name| {
-        let file = root.join(name);
-        if !file.is_file() {
-            return Ok(None);
-        }
-        let file = file.canonicalize()?;
-        if !file.starts_with(&root) {
-            return Err(io::Error::other("Outside source directory"));
-        }
-        fs::read_to_string(file).map(Some)
-    })
-    .map_err(|d| format!("{d:?}"))?;
-    println!(
-        "{}",
-        json!({"metadata":metadata,"source":{"entry":entry,"modules":modules}})
-    );
+    let source = source::source_bundle(
+        path,
+        std::env::args_os().nth(2).map(std::path::PathBuf::from),
+    )?;
+    println!("{}", json!({"metadata":metadata,"source":source}));
     Ok(())
 }

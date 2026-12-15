@@ -103,6 +103,7 @@ impl Worker {
 }
 
 struct Projection {
+    configured: bool,
     origins: BTreeMap<SubPlanUseId, pattern::Origin>,
     borrowed: std::collections::BTreeSet<RelationId>,
     external_fields: std::collections::BTreeSet<FieldUse>,
@@ -270,7 +271,18 @@ impl Execution<'_> {
             .ok()?;
         let mut store = store.ok()?;
         let mut rows = vec![];
-        let configured = installed.ui.as_ref().is_some_and(Ui::configured);
+        // Headless verbs address the same storage as the mounted template.
+        // Looking up its bindings here does not give the verb UI evidence.
+        let root = if installed.ui.is_none()
+            && installed.branch.is_none()
+            && let Some(core) = self.core
+        {
+            Some(Ui::load(core.store(), plan, instance)?).filter(Ui::configured)
+        } else {
+            None
+        };
+        let ui = installed.ui.as_ref().or(root.as_ref());
+        let configured = ui.is_some_and(Ui::configured);
         let owns = |relation: RelationId, id| {
             let scope = plan.relations[&relation].scope;
             if configured {
@@ -617,7 +629,7 @@ impl Execution<'_> {
         }
         if !configured && inputs::uses_roles(plan) {
             inputs::bind_roles(plan, &bindings, &mut policy, &store, actor)?;
-        } else if let Some(ui) = &installed.ui {
+        } else if let Some(ui) = ui {
             ui.bind(plan, &mut policy, &store, actor)?;
         } else if inputs::uses_principal(plan)
             || plan
@@ -640,6 +652,17 @@ impl Execution<'_> {
                 &mut rows,
                 &labels.public(),
             )?;
+        }
+        if configured {
+            crate::exec_core::user_singletons(
+                &self.application.identity,
+                plan,
+                &policy,
+                actor,
+                &store,
+                &mut rows,
+            )
+            .ok()?;
         }
         let mut external_fields = std::collections::BTreeSet::new();
         for input in external {
@@ -839,6 +862,7 @@ impl Execution<'_> {
             policy.access.display.push(fact);
         }
         Some(Projection {
+            configured,
             origins,
             borrowed,
             external_fields,

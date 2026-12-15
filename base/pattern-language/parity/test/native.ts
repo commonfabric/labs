@@ -109,10 +109,16 @@ export async function build(dir: string) {
   await Deno.writeTextFile(join(support, "renderer.ts"), staged);
   // Include the browser fixture in a module so the harness can install
   // ordered rows with the same type checks and occurrence IDs as the demo.
-  const rows = await Deno.readTextFile(
-    new URL("../row-client/demo/fixtures.rs", core),
+  const fixture = new URL("../row-client/demo/fixtures.rs", core);
+  const rows = await Deno.readTextFile(fixture);
+  // The staged include lives outside the demo. Resolve its Rust modules
+  // relative to the fixture, just as rustc does for the standalone program.
+  const included = rows.replace(/^\/\/!/, "//").replaceAll(
+    /#\[path = "([^"]+)"\]/g,
+    (_, path: string) =>
+      `#[path = ${JSON.stringify(fromFileUrl(new URL(path, fixture)))}]`,
   );
-  await Deno.writeTextFile(join(dir, "rows.rs"), rows.replace(/^\/\/!/, "//"));
+  await Deno.writeTextFile(join(dir, "rows.rs"), included);
   const members = fromFileUrl(
     new URL("../../fidelity/fabrichat/members.rs", import.meta.url),
   );

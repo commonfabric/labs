@@ -708,6 +708,7 @@ impl Execution<'_> {
             ),
         };
         let Projection {
+            configured,
             origins,
             policy,
             session,
@@ -1362,7 +1363,6 @@ impl Execution<'_> {
                 Scope::PerSession => return Err(ReasonClass::Policy),
             };
             let id = *k.id.as_bytes();
-            let configured = installed.ui.as_ref().is_some_and(Ui::configured);
             let owner = if configured {
                 actor.0
             } else {

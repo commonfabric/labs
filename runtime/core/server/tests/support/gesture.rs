@@ -392,8 +392,8 @@ impl Harness {
         let title = contract.outputs.first_key_value().unwrap().0.0;
         let input = plan.updated_lock.exports.active[&format!("input:{}.items", plan.root)];
         let mut inputs = bundle::singleton_inputs(&plan.updated_lock);
-        let member_relation = inputs.iter().find(|v| v[0] == input).unwrap()[1];
-        inputs.retain(|v| v[1] != member_relation);
+        let [_, relation, field] = *inputs.iter().find(|v| v[0] == input).unwrap();
+        inputs.retain(|v| (v[1], v[2]) != (relation, field));
         installed::create(path, SPACE, &key(signers[0]), &reader);
         let mut paths = vec![path.join("reader.plan")];
         fs::write(&paths[0], &plan.plan_bytes).unwrap();

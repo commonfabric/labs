@@ -398,6 +398,21 @@ export const App=pattern((state:PatternState<State>)=>({create:create(state)}));
     ).toEqual(expect.arrayContaining(["PatternBind", "InstanceCreateRef"]));
     await runNativePlan({ plan: result.planBytes.toHex(), runs: [] });
   });
+  it("retains the original field IDs on a partially bound reference", async () => {
+    const result = compile(
+      `import {pattern,handler,type PatternRef,type PatternState} from "@commonfabric/pattern-language";
+interface State{kind:PatternRef<{text:string,value:string},{title:string}>}
+const create=handler<void,State>((_,state)=>{const x=state.kind.bind({text:"a"});x({value:"b"});});
+export const App=pattern((state:PatternState<State>)=>({create:create(state)}));`,
+    );
+    const { plan } = result;
+    const target = plan.subPlans.get(0)!.target;
+    if (target.variant !== "Reference") throw new Error("Expected a reference");
+    const remaining = plan.interface.requires.get(target.interface)!;
+    expect([...remaining.inputs].map(([id, input]) => [id, input.name.current]))
+      .toEqual([[1, "value"]]);
+    await runNativePlan({ plan: result.planBytes.toHex(), runs: [] });
+  });
   it("exports a parameterized query", async () => {
     const result = compile(
       `import {pattern,handler,UI,hasIntegrity,type PatternRef,type PatternState,type Members,type Default} from "@commonfabric/pattern-language";
@@ -430,6 +445,13 @@ interface Row{kind:PatternRef<{text:string},{title:string}>;text:string}; export
         q.nodes.some((n) => n.operator.variant === "PerRowRef")
       ),
     ).toBe(true);
+    const item = [...plan.templates.values()].find(
+      (t) => t.root.variant === "Application",
+    )!;
+    expect(plan.subPlans.get(0)!.mode).toEqual({
+      variant: "PerRow",
+      query: plan.views.get(item.view)!.query,
+    });
     await runNativePlan({ plan: result.planBytes.toHex(), runs: [] });
   });
   it("guards integrity with a declared policy", async () => {

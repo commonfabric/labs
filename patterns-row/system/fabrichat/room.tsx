@@ -11,12 +11,14 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
+import type { EditorSlot } from "./adapter.tsx";
 import { isInMain, isRoot } from "./logic.ts";
 import { bodyText, threadTitleOf } from "./message-row.tsx";
 import { commitWindow, type RoomRecords } from "./room-records.tsx";
 import type { VisibleMessage } from "./schemas.tsx";
 
 interface Input extends RoomRecords {
+  editor?: EditorSlot;
   thread?: PerUser<VisibleMessage>;
 }
 
@@ -56,10 +58,12 @@ const closeThread = handler<void, Pick<Input, "thread">>((_, s) => {
 export const Room = pattern((s: PatternState<Input>) => {
   const main = s.messages.filter((m) => isInMain(m.replyTo));
   const root = s.thread;
-  const thread = s.messages.filter((m) =>
-    root !== undefined &&
-    (m === root || (m.replyTo !== undefined && m.replyTo.thread === root.key))
-  );
+  const roots = s.messages.filter((m) => m === root);
+  const tail = s.messages.filter((m) =>
+    root !== undefined && m.replyTo !== undefined &&
+    m.replyTo.thread === root.key
+  ).slice(-100);
+  const thread = roots.concat(tail);
   const legacyReplies = s.messages.filter((m) =>
     m.replyTo !== undefined && m.replyTo.thread === undefined &&
     m.replyTo.quotes === undefined
@@ -132,6 +136,7 @@ export const Room = pattern((s: PatternState<Input>) => {
     window: commitWindow(s),
     [UI]: (
       <section>
+        {s.editor && <s.editor label="Message" />}
         <p style={{ display }}>{warning}</p>
         {main.slice(-100).map((m) => (
           <article>

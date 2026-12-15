@@ -66,6 +66,8 @@ export interface PatternBinding {
   readonly subPlan: SubPlanUseId;
   readonly type: TypeId;
   readonly inputs: ReadonlyMap<string, FieldBinding>;
+  /** Interns the residual contract without renumbering the remaining inputs. */
+  bind?(bindings: ReadonlyMap<number, number>): TypeId;
 }
 
 /**
@@ -105,7 +107,7 @@ export interface ExpressionLowerContext {
   ): PatternBinding | undefined;
   addPerRowRef?(
     element: ts.JsxElement | ts.JsxSelfClosingElement,
-    owner: QueryId,
+    owner: QueryDef,
     site: SiteId,
     reference: FieldBinding,
   ): { readonly subPlan: SubPlanUseId; readonly rowType: TypeId };

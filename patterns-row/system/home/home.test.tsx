@@ -265,3 +265,30 @@ export const roomCreation =
       owner.sees(home.pendingSpaceActs, []),
     ];
   });
+
+/** The public name is independent of private profiles and requires the owner. */
+export const chatProfile =
+  test("shares only the name explicitly entered for FabriChat", (t) => {
+    const owner = t.owner("Ada");
+    const second = owner.session("Laptop");
+    const visitor = t.writer("Bea");
+    const home = Home({ owner });
+    return [
+      owner.presses(control("tab", "Profile", home)),
+      owner.fills(field("Profile name", home), "Private"),
+      owner.presses(button("Create profile", home)),
+      owner.sees(home.chatProfile, undefined),
+      visitor.sends(home.publishChatProfile, { name: "Ada" }).refused("policy"),
+      owner.sends(home.publishChatProfile, { name: " " }).refused("handler"),
+      owner.fills(field("Chat display name", home), " Ada "),
+      owner.presses(button("Share name in chats", home)),
+      second.sees(home.chatProfile, { name: "Ada" }),
+      visitor.sees(home.chatProfile, undefined),
+      visitor.sends(home.withdrawChatProfile, undefined).refused("policy"),
+      owner.sends(home.publishChatProfile, { name: "Ada L." }),
+      second.sees(home.chatProfile, { name: "Ada L." }),
+      owner.presses(button("Stop sharing in new messages", home)),
+      second.sees(home.chatProfile, undefined),
+      owner.sees(home.profile, { name: "Private" }),
+    ];
+  });

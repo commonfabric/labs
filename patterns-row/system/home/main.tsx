@@ -18,6 +18,7 @@ import {
   createPiece,
   createProfile,
   dismissOffer,
+  editChatName,
   editProfileName,
   editQuery,
   editSpaceLabel,
@@ -34,6 +35,7 @@ import {
   offer,
   openSpace,
   pin,
+  publishChatProfile,
   recordSpace,
   registerSharedSpace,
   removeFavorite,
@@ -48,6 +50,7 @@ import {
   setUrl,
   startSpaceAct,
   toggleTask,
+  withdrawChatProfile,
 } from "./model.ts";
 
 /** The owner sees the manager. Other viewers receive only an unavailable message. */
@@ -64,6 +67,8 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
   const archive = changeMembership(state);
   const status = filterMembership(state);
   const kind = filterKind(state);
+  const publish = publishChatProfile(state);
+  const withdraw = withdrawChatProfile(state);
   const newProfile = createProfile(state);
   const rename = renameProfile(state);
   const selectProfile = chooseProfile(state);
@@ -93,7 +98,13 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     : first === undefined
     ? ""
     : first.name;
+  const shared = viewer === state.owner ? state.chatProfiles.at(0) : undefined;
   return {
+    chatProfile: shared === undefined
+      ? undefined
+      : { principal: shared.principal, name: shared.name },
+    publishChatProfile: publish,
+    withdrawChatProfile: withdraw,
     profile: viewer === state.owner && profileName !== ""
       ? { principal: viewer, name: profileName }
       : undefined,
@@ -453,7 +464,41 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                 {state.tab === "profile" && (
                   <section id="profile-picker" style="padding:20px 24px">
                     <h2 style="font-size:19px;margin:0 0 16px">Profile</h2>
+                    <section style="border:1px solid #c8e6dd;border-radius:12px;padding:16px;margin-bottom:20px">
+                      <h3 style="font-size:15px;margin:0">FabriChat</h3>
+                      <p style="font-size:13px;color:#455c57">
+                        People in your chats can see this name alongside your
+                        address. Earlier messages keep the name you used.
+                      </p>
+                      {shared !== undefined && (
+                        <div>
+                          <strong>Chat display name · {shared.name}</strong>
+                          <button
+                            type="button"
+                            style="cursor:pointer;font-family:inherit;font-size:13px;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
+                            onClick={withdraw}
+                          >
+                            Stop sharing in new messages
+                          </button>
+                        </div>
+                      )}
+                      <cf-input
+                        aria-label="Chat display name"
+                        placeholder="Name for chats"
+                        value={state.chatName}
+                        oncf-input={editChatName(state)}
+                      />
+                      <button
+                        type="button"
+                        style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#fff;background-color:#16594f;border:1px solid #16594f;border-radius:8px;padding:7px 12px;margin:4px"
+                        onClick={() =>
+                          publish({ name: state.chatName })}
+                      >
+                        Share name in chats
+                      </button>
+                    </section>
                     <div id="home-profile-summary">
+                      <h3 style="font-size:15px">Private profiles</h3>
                       {state.profiles.length === 0 && <p>No profiles yet.</p>}
                       {state.profiles.map(
                         (profile) => (

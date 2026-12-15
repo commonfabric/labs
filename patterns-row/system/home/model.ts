@@ -11,6 +11,7 @@ import {
   type PerSpace,
   type PerUser,
   type Principal,
+  type RepresentsCurrentUser,
   type RequiresOwner,
 } from "@commonfabric/pattern-language";
 
@@ -46,6 +47,15 @@ interface Space {
   did: string;
 }
 
+/** The public identity the Home owner has chosen for conversations. */
+interface ChatProfile {
+  /** The core attests the identity on creation (LANG-123). */
+  principal: RepresentsCurrentUser<Principal>;
+
+  /** Display name entered for sharing with chat participants. */
+  name: string;
+}
+
 interface Profile {
   name: string;
   retired: boolean;
@@ -77,6 +87,11 @@ interface HomeInput {
   kind: Draft;
   query: Draft;
   profileName: Draft;
+  chatName: PerSession<Default<string, "">>;
+
+  /** At most one explicitly published profile. Private names stay in profiles. */
+  chatProfiles: MaxConfidentiality<Default<ChatProfile[], []>, readonly []>;
+
   thought: Draft;
   tag: Draft;
 
@@ -613,6 +628,34 @@ const editTagDraft = handler<Edit, Pick<HomeInput, "owner" | "tag">>(
   },
 );
 
+const editChatName = handler<Edit, Pick<HomeInput, "owner" | "chatName">>(
+  ({ detail }, state, { issuer }) => {
+    requireOwner(state.owner, issuer);
+    state.chatName = detail.value;
+  },
+);
+
+/** Publishes only the name supplied for chat, independently of the private picker. */
+const publishChatProfile = handler<
+  RequiresOwner<{ name: string }>,
+  Pick<HomeInput, "owner" | "chatProfiles" | "chatName">
+>(({ name }, state, { issuer }) => {
+  requireOwner(state.owner, issuer);
+  const label = name.trim();
+  if (label === "") throw new Error("Enter a chat display name.");
+  for (const profile of state.chatProfiles) state.chatProfiles.remove(profile);
+  state.chatProfiles.push({ principal: issuer, name: label });
+  state.chatName = "";
+});
+
+const withdrawChatProfile = handler<
+  RequiresOwner<void>,
+  Pick<HomeInput, "owner" | "chatProfiles">
+>((_, state, { issuer }) => {
+  requireOwner(state.owner, issuer);
+  for (const profile of state.chatProfiles) state.chatProfiles.remove(profile);
+});
+
 const editProfileName = handler<Edit, Pick<HomeInput, "owner" | "profileName">>(
   ({ detail }, state, { issuer }) => {
     requireOwner(state.owner, issuer);
@@ -640,6 +683,7 @@ export {
   createPiece,
   createProfile,
   dismissOffer,
+  editChatName,
   editProfileName,
   editQuery,
   editSpaceLabel,
@@ -654,6 +698,7 @@ export {
   offer,
   openSpace,
   pin,
+  publishChatProfile,
   recordSpace,
   registerSharedSpace,
   removeFavorite,
@@ -668,4 +713,5 @@ export {
   setUrl,
   startSpaceAct,
   toggleTask,
+  withdrawChatProfile,
 };

@@ -2,7 +2,7 @@
 
 import { test } from "@commonfabric/pattern-language/test";
 
-import { RoomDirectory } from "./manager.tsx";
+import { RoomDirectory } from "./directory.tsx";
 
 /** The record keeps the full counterpart even when its label is abbreviated. */
 export const labels =
