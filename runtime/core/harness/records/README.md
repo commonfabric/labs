@@ -151,6 +151,7 @@ agree with each other:
 - A snapshot describes every tool it offers, and offers the tools its profile
   allows of the providers that opened.
 - A tool outcome names every referent it lists.
+- A call request holds the caller's object of its tool endpoint.
 - The totals of a usage ledger are those of its records.
 - Every address is one the address parser of `commonfabric-core-address` reads.
 

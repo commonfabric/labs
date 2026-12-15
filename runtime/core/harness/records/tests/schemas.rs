@@ -2020,3 +2020,28 @@ fn t_run_8_a_message_with_a_member_that_names_another_message_is_read_as_its_own
     }
     assert!(!admitted(&validator, "Message", &json!({ "id": "req_1" })));
 }
+
+#[test]
+fn t_run_8_an_example_call_request_holds_its_endpoints_caller() {
+    // The caller's object of a tool endpoint is sent with every call to it
+    // (TOOL-46).
+    let profile = example("Profile.assistant.json");
+    let requests = documents("CallRequest");
+    assert!(requests.len() >= 2);
+    for (file, request) in requests {
+        let endpoint = profile["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| {
+                entry["tools"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&request["tool"])
+            })
+            .unwrap_or_else(|| panic!("{file}: no provider of the profile has the tool"));
+        let caller = &endpoint["source"]["tool_endpoint"]["caller"];
+        assert!(caller.is_object(), "{file}");
+        assert_eq!(&request["caller"], caller, "{file}");
+    }
+}
