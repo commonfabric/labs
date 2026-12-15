@@ -1170,6 +1170,11 @@ impl Schema<'_> {
                 }
             }
             require(expected == event.session_reads, EventSessionReads)?;
+            require(
+                event.prediction == Prediction::ConfirmedOnly
+                    || !effects.context.contains(&ContextValue::SessionKey),
+                EventPrediction,
+            )?;
             match &event.prediction {
                 Prediction::ConfirmedOnly => {}
                 Prediction::Predict { holes } => {

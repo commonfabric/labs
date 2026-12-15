@@ -72,10 +72,8 @@ impl Live {
             || queue.is_some_and(|q| {
                 branch.is_some()
                     || installed.hash != REQUESTS.hash()
-                    // RUN-15. A signing key cannot claim as a different
-                    // issuer or inherit a second worker's lease.
-                    || actor.0 != peer.session.session_signing_key
-                    || !q.workers.contains(&actor.0)
+                    // RULING-PENDING(IDENT-4) The worker signs for the requester.
+                    || !q.workers.contains(&peer.session.session_signing_key)
             })
         {
             return Ok((self, rejected(ReasonClass::Policy), false));
@@ -219,11 +217,11 @@ impl Live {
             }
             if direct_prompt || !certificates.is_empty() || bound.is_some() {
                 LabelStore::open(&store)?.write(&mut store, |tx| {
-                    if let Some(floor) = bound {
+                    if let Some(floor) = &bound {
                         argument_class = tx.intern_class(floor.clone())?;
                         if ui.is_some() {
                             let mut capture = authored(actor);
-                            capture.confidentiality = floor.confidentiality;
+                            capture.confidentiality = floor.confidentiality.clone();
                             capture_class = Some(tx.intern_class(capture)?);
                         }
                     }
@@ -303,16 +301,20 @@ impl Live {
                     self.application.reserved()?.release(&entry);
                     return Ok((self, rejected(ReasonClass::Policy), false));
                 }
-                if queue.is_some()
-                    && !registry.open_request(
+                let mut execution = self.execution();
+                if queue.is_some() {
+                    execution.request = registry.open_request(
                         self.core.store(),
+                        actor,
+                        bound.as_ref(),
                         instance,
                         message.handler,
                         &message.arguments,
-                    )?
-                {
-                    self.application.reserved()?.release(&entry);
-                    return Ok((self, rejected(ReasonClass::Policy), false));
+                    )?;
+                    if execution.request.is_none() {
+                        self.application.reserved()?.release(&entry);
+                        return Ok((self, rejected(ReasonClass::Policy), false));
+                    }
                 }
                 let mut arguments = vec![LoggedArgument {
                     value: message.arguments.clone(),
@@ -347,7 +349,7 @@ impl Live {
                 } else if branch.is_some() && (surface.is_some() || message.evidence.is_some()) {
                     Err(ReasonClass::Evidence)
                 } else {
-                    self.execution().run(
+                    execution.run(
                         Input::Verb(peer, message, required, surface),
                         &installed,
                         instance,
@@ -710,12 +712,17 @@ impl Execution<'_> {
             mut contextual,
             ..
         } = match (self.live, peer) {
-            (Some(live), Some(peer)) if installed.branch.is_none() => {
+            (Some(live), Some(peer)) if installed.branch.is_none() && self.request.is_none() => {
                 live.projection(peer, instance, installed, false)
             }
             _ => self.project_for(actor, peer, instance, installed, false),
         }
         .ok_or(ReasonClass::NotFound)?;
+        if let Some(request) = &self.request {
+            request
+                .bind(&mut world, &mut labels)
+                .ok_or(ReasonClass::Policy)?;
+        }
         let binding = |id: EffectId| {
             registry
                 .binding(installed.hash, id, &plan.effects[&id].sink)
@@ -749,6 +756,7 @@ impl Execution<'_> {
         let mut claim = None;
         if let Input::Verb(peer, message, _, surface) = input {
             use commonfabric_core_exec::cfc::ReviewTarget;
+            caller.bind_session_key(did(&peer.session.session_signing_key).as_str().into());
             let target = if plan
                 .policies
                 .values()
@@ -936,6 +944,14 @@ impl Execution<'_> {
                 return Ok(prepared);
             }
         };
+        if let Some(request) = &self.request
+            && run
+                .changes
+                .iter()
+                .any(|entry| !matches!(&entry.change, Change::Set(key, ..) if key == &request.row))
+        {
+            return Err(ReasonClass::Policy);
+        }
         if let Some(ui) = &installed.ui {
             if run.observations.fields.keys().any(|key| {
                 plan.relations[&key.0.relation].scope == Scope::PerSession
@@ -1012,6 +1028,9 @@ impl Execution<'_> {
                 .composed(peer, id, forwarded, false, labels, 0)
                 .ok_or(ReasonClass::Policy)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
+            frame
+                .session
+                .bind_session_key(peer.verified.signer().as_str().into());
             labels = recipient.labels;
             external_fields = recipient.external_fields;
             borrowed = recipient.borrowed;
@@ -2051,6 +2070,7 @@ impl super::Worker {
             event.random_seed,
         );
         let execution = Execution {
+            request: None,
             live: None,
             core: None,
             reader: &reader,

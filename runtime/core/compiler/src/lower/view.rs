@@ -180,6 +180,7 @@ impl<'a> Lower<'a, '_> {
         };
         let writes = &effects.writes_through_parameters;
         let local = !external
+            && !effects.context.contains(&ContextValue::SessionKey)
             && !effects.context.contains(&ContextValue::Time)
             && !effects.context.contains(&ContextValue::Random)
             && effects.reads.queries.is_empty()

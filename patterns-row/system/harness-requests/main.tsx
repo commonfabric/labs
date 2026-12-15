@@ -14,7 +14,9 @@ import {
 
 interface Request {
   requestId: string;
+  requester: Principal;
   prompt: string;
+  claimants: { claimant: Principal; at: number }[];
   status: string;
   claimant?: Principal;
   leaseUntil: number;
@@ -32,7 +34,7 @@ interface Lease {
 }
 
 const claim = handler<Lease, Queue>(
-  ({ requestId, leaseMs }, state, { issuer, time }) => {
+  ({ requestId, leaseMs }, state, { sessionKey, time }) => {
     const row = state.requests.find((r) => r.requestId === requestId);
     const lease = (leaseMs ?? 30000) / 1000;
     if (
@@ -41,29 +43,31 @@ const claim = handler<Lease, Queue>(
         !(row.status === "claimed" && time >= row.leaseUntil))
     ) throw new Error("Request unavailable");
     row.status = "claimed";
-    row.claimant = issuer;
+    row.claimant = sessionKey;
+    row.claimants = [...row.claimants, { claimant: sessionKey, at: time }];
     row.claimedAt = time;
     row.leaseUntil = time + lease;
   },
 );
 
 const renew = handler<Lease, Queue>(
-  ({ requestId, leaseMs }, state, { issuer, time }) => {
+  ({ requestId, leaseMs }, state, { sessionKey, time }) => {
     const row = state.requests.find((r) => r.requestId === requestId);
     const lease = (leaseMs ?? 30000) / 1000;
     if (
       row === undefined || row.status !== "claimed" ||
-      row.claimant !== issuer || time >= row.leaseUntil || lease <= 0
+      row.claimant !== sessionKey || time >= row.leaseUntil || lease <= 0
     ) throw new Error("Active claim required");
     row.leaseUntil = time + lease;
   },
 );
 
 const recordResult = handler<{ requestId: string; result: string }, Queue>(
-  ({ requestId, result }, state, { issuer }) => {
+  ({ requestId, result }, state, { sessionKey }) => {
     const row = state.requests.find((r) => r.requestId === requestId);
     if (
-      row === undefined || row.status !== "claimed" || row.claimant !== issuer
+      row === undefined || row.status !== "claimed" ||
+      row.claimant !== sessionKey
     ) throw new Error("Claim required");
     row.result = result;
     row.status = "completed";
@@ -74,7 +78,9 @@ const recordResult = handler<{ requestId: string; result: string }, Queue>(
 export const HarnessRequests = pattern((state: PatternState<Queue>) => ({
   requests: state.requests.map((r) => ({
     requestId: r.requestId,
+    requester: r.requester,
     prompt: r.prompt,
+    claimants: r.claimants,
     status: r.status,
     claimant: r.claimant,
     leaseUntil: r.leaseUntil,

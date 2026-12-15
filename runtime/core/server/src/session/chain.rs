@@ -118,6 +118,7 @@ pub struct Verified {
     redaction: [u8; 32],
     stated_reads: bool,
     entries: Arc<std::sync::Mutex<std::collections::BTreeMap<Label, u32>>>,
+    signer: MlDsa65Did,
     authority: Authority,
     read: Option<(ReadDelegation, ReadAuthority)>,
     links: Vec<Delegation>,
@@ -127,12 +128,13 @@ pub struct Verified {
 /// Verifies the challenge before doing any work on the presented chain.
 /// RULING-PENDING(IDENT-4) RULING-PENDING(IDENT-17) RULING-PENDING(IDENT-23)
 pub fn verify_open(
+    host: &commonfabric_core_identity::SigningKey,
     open: &Open,
     challenge: &[u8],
     policy: Option<&Policy>,
     time: u64,
 ) -> Result<Verified, Refused> {
-    verify_session(open, None, challenge, policy, time, *LOCAL_KEY)
+    verify_session(open, None, challenge, policy, time, *host.redaction_key())
 }
 
 pub(super) fn verify_session(
@@ -197,6 +199,7 @@ pub(super) fn verify_session(
         redaction,
         stated_reads: stated.is_some_and(|s| s.reads.is_some()),
         entries: Default::default(),
+        signer,
         authority,
         read,
         links,
@@ -204,14 +207,8 @@ pub(super) fn verify_session(
     })
 }
 
-// Standalone cores without a deployment share a process-local namespace.
-static LOCAL_KEY: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(|| {
-    let mut key = [0; 32];
-    getrandom::fill(&mut key).expect("host redaction key");
-    key
-});
-
-/// CLIENT-20, CLIENT-89. Serialize only after authorization. Kernel atom
+/// RULING-PENDING(CLIENT-20) RULING-PENDING(CLIENT-89) The issuer scopes
+/// comparisons across devices and delegated sessions. Kernel atom
 /// variants have fixed field order and contain no unordered maps.
 pub(crate) fn redact_for_viewer(
     mut label: Label,
@@ -231,7 +228,10 @@ pub(crate) fn redact_for_viewer(
             _ => {}
         }
         let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret).expect("fixed key");
-        mac.update(b"cf-redacted-atom-v1\0");
+        mac.update(b"cf-redacted-atom-v2\0");
+        mac.update(&(viewer.len() as u64).to_be_bytes());
+        mac.update(viewer.as_bytes());
+        mac.update(&[0]);
         mac.update(&serde_json::to_vec(atom).expect("serializable kernel atom"));
         *atom = Atom::Redacted {
             digest: mac.finalize().into_bytes().into(),
@@ -252,17 +252,11 @@ pub(crate) fn redact_for_viewer(
     label
 }
 
-pub(crate) fn projection<'a>(
-    authority: Option<&'a Verified>,
-    viewer: &'a str,
-) -> impl Fn(&Label) -> Label + 'a {
-    move |label| match authority {
-        Some(auth) => auth.redact(label.clone()),
-        None => redact_for_viewer(label.clone(), viewer, None, &LOCAL_KEY),
-    }
-}
-
 impl Verified {
+    pub(crate) fn signer(&self) -> &MlDsa65Did {
+        &self.signer
+    }
+
     pub(crate) fn redact(&self, label: Label) -> Label {
         // The verified reads-for issuer is already known to the grantee,
         // including on a fallback read from the issuer's home.

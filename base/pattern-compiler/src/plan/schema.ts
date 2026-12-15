@@ -581,6 +581,7 @@ const contextValue = tagged({
   Time: [1],
   Random: [2],
   Owner: [3],
+  SessionKey: [4],
 });
 
 /** Context value. */

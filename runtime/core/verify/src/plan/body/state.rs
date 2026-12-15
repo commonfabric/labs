@@ -525,7 +525,9 @@ impl InstructionCheck<'_, '_, '_> {
                 self.handler_only()?;
                 require(effects.context.contains(value), UndeclaredContext)?;
                 match value {
-                    ContextValue::Principal => self.result_kind(kind::PRINCIPAL)?,
+                    ContextValue::Principal | ContextValue::SessionKey => {
+                        self.result_kind(kind::PRINCIPAL)?
+                    }
                     ContextValue::Time => self.result_kind(kind::TIME)?,
                     ContextValue::Random => self.result_kind(kind::NUMBER)?,
                     ContextValue::Owner => require(
