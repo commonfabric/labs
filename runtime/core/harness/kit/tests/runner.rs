@@ -458,6 +458,28 @@ fn a_scenarios_endpoint_serves_the_harness_and_records_what_it_received() {
 }
 
 #[test]
+fn an_endpoint_expectation_states_the_requests_it_received_in_order() {
+    let mut loaded = with_read();
+    let expect = |requests: Value| {
+        serde_json::from_value(json!({ "endpoint": { "name": "bakery", "requests": requests } }))
+            .unwrap()
+    };
+    // The toy asks for the endpoint's tools when the session opens.
+    loaded.scenario.expect = vec![expect(json!(["GET /tools", "POST /calls"]))];
+    assert_eq!(run(&loaded, &Toy::default()), Verdict::Passed);
+    // It does not ask for the endpoint's health, and a request found once
+    // is not found again after it.
+    for requests in [json!(["GET /health"]), json!(["POST /calls", "GET /tools"])] {
+        loaded.scenario.expect = vec![expect(requests)];
+        let found = failures(run(&loaded, &Toy::default()));
+        assert!(
+            found[0].starts_with("the endpoint `bakery` received no request"),
+            "{found:#?}"
+        );
+    }
+}
+
+#[test]
 fn a_harness_that_sends_an_endpoint_no_secret_fails_the_scenario() {
     let broken = Toy {
         broken: Broken::SecretOmitted,
@@ -714,7 +736,12 @@ fn a_read_of_the_events_from_a_position_returns_each_later_event_once() {
         failures[0].starts_with("a read of the events after the first 2 returned"),
         "{failures:#?}"
     );
-    // A position after the last event reads nothing, which states nothing.
+    // The position after the last event reads nothing. A position past it
+    // is no position of the session.
+    assert_eq!(
+        run(&read_from_a_position(5), &Toy::default()),
+        Verdict::Passed
+    );
     let failures = failures_of(&read_from_a_position(40));
     assert!(
         failures[0].contains("the session has 5 events"),

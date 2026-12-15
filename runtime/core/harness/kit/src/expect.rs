@@ -388,6 +388,10 @@ pub struct EndpointMatch {
     /// the one before it. A condition's pointer is into the call request.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<Vec<Where>>,
+    /// Requests the endpoint received, each as its method and target, as
+    /// `GET /health`, and each found after the one before it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<String>,
     /// How many call requests the endpoint received under each identifier:
     /// one number for each call, in the order its first request arrived.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -764,6 +768,21 @@ fn check_endpoint(wanted: &EndpointMatch, observed: &Observed, failures: &mut Ve
         .filter(|request| request.method == "POST" && request.target == "/calls")
         .filter_map(|request| serde_json::from_slice(&request.body).ok())
         .collect();
+    let requests: Vec<String> = endpoint
+        .received
+        .iter()
+        .map(|request| format!("{} {}", request.method, request.target))
+        .collect();
+    let found = holds_in_order(&wanted.requests, &requests, |wanted, request| {
+        wanted == request
+    });
+    if found < wanted.requests.len() {
+        failures.push(format!(
+            "the endpoint `{name}` received no request `{}` after the requests before it; its \
+             requests are {requests:?}",
+            wanted.requests[found]
+        ));
+    }
     if let Some(sends) = &wanted.sends {
         let mut found: Vec<(&Value, usize)> = Vec::new();
         for id in calls.iter().map(|call| &call["context"]["call"]) {
@@ -829,7 +848,7 @@ pub fn check(expectations: &[Expectation], observed: &Observed) -> Vec<String> {
                     None => failures.push(format!(
                         "the events after the first {after} were not read from the harness"
                     )),
-                    Some(_) if *after >= all.len() => failures.push(format!(
+                    Some(_) if *after > all.len() => failures.push(format!(
                         "the session has {} events, and an expectation reads those after the \
                          first {after}",
                         all.len()

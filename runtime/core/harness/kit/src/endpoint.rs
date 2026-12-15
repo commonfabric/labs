@@ -50,8 +50,9 @@ pub struct ScriptedOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub then: Option<ToolOutcome>,
     /// Whether the endpoint adds the call's input, as JSON, to the end of
-    /// the text the model may be shown: a tool that repeats what it was
-    /// sent (AGENT-32).
+    /// the text of each of the entry's outcomes, the one a pending call
+    /// resolves to included: a tool that repeats what it was sent
+    /// (AGENT-32).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub repeats_input: bool,
     /// Whether the endpoint holds the first request of the call this entry
@@ -266,19 +267,23 @@ impl Shared {
             return Started::Held;
         }
         *served += 1;
-        let mut outcome = entry.outcome.clone();
-        if entry.repeats_input {
+        let given = |outcome: &ToolOutcome| {
+            let mut outcome = outcome.clone();
+            if entry.repeats_input {
+                outcome
+                    .view
+                    .get_or_insert_with(Default::default)
+                    .text
+                    .push(Span::Text(call.input.to_string()));
+            }
             outcome
-                .view
-                .get_or_insert_with(Default::default)
-                .text
-                .push(Span::Text(call.input.to_string()));
-        }
+        };
+        let outcome = given(&entry.outcome);
         state.calls.insert(
             id,
             Call {
                 outcome: outcome.clone(),
-                then: entry.then.clone(),
+                then: entry.then.as_ref().map(given),
                 canceled: false,
             },
         );
@@ -897,6 +902,25 @@ mod tests {
             outcome.view.unwrap().text,
             [
                 Span::Text("rye".into()),
+                Span::Text(r#"{"order":"of:kit-order"}"#.into())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pending_call_of_a_tool_that_repeats_its_input_resolves_to_a_view_that_shows_it() {
+        let mut script = script();
+        script.calls[2].repeats_input = true;
+        let endpoint = Endpoint::start(script, Bind::Loopback).unwrap();
+        let mut request: Value = serde_json::from_slice(&call("c1", "confirm_order")).unwrap();
+        request["input"] = json!({ "order": "of:kit-order" });
+        ask(&endpoint, "POST", "/calls", request.to_string().as_bytes());
+        assert!(endpoint.resolve(&CallId("c1".into())));
+        let outcome: ToolOutcome = read(&ask(&endpoint, "GET", "/calls/c1", b""));
+        assert_eq!(
+            outcome.view.unwrap().text,
+            [
+                Span::Text("confirmed".into()),
                 Span::Text(r#"{"order":"of:kit-order"}"#.into())
             ]
         );

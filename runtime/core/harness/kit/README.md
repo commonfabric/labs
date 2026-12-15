@@ -232,9 +232,9 @@ the script's calls and to the requests it reads.
 | `every_request` | The same conditions, for each request                                                                                                                                                  |
 | `events`        | Events the harness sent, in order, by `kind` and JSON Pointer conditions, events it did not send, and the `last` event                                                                 |
 | `run`           | How a run ended: `state`, `message`, `limit`, `class`                                                                                                                                  |
-| `endpoint`      | What an endpoint received: `effects` for each tool, `calls`, `sends` (how many requests of each call arrived), `all_authorized`, `lacks_text`                                          |
+| `endpoint`      | What an endpoint received: `effects` for each tool, `requests` in order, as `GET /health`, `calls`, `sends` (how many requests of each call arrived), `all_authorized`, `lacks_text`   |
 | `export`        | Files of the export, and texts it holds or lacks                                                                                                                                       |
-| `cursor`        | That a read of the events `after` the first N returns each later event once, in order                                                                                                  |
+| `cursor`        | That a read of the events `after` the first N returns each later event once, in order: none, where N is the number of events                                                           |
 
 A message item states its `role`, its text (`equals`, `contains`, `lacks`), and
 its `images`, each as the URL the request holds: for an image sent with the
