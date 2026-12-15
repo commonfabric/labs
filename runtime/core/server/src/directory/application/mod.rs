@@ -55,7 +55,7 @@ pub(super) struct Worker {
     mounts: std::cell::RefCell<ui::Mounts>,
     pub homes: crate::exec_core::roots::Homes,
     identity: SpaceIdentity,
-    admission: ReadAdmission,
+    admission: Option<ReadAdmission>,
     public: u32,
     pub effects: std::sync::Arc<crate::connectors::Registry>,
     pub receipts: Receipts,
@@ -64,6 +64,12 @@ pub(super) struct Worker {
 }
 
 impl Worker {
+    fn reserved(&mut self) -> HostResult<&mut ReadAdmission> {
+        self.admission
+            .as_mut()
+            .ok_or_else(|| "Missing ingress reservation".into())
+    }
+
     pub fn new(store: &mut Store, policy: &CreationPolicy) -> HostResult<Self> {
         // The directory owns the reader for the lifetime of the space.
         let mut core = ExecSpaceCore::new(Default::default(), vec![], Default::default());
@@ -79,7 +85,7 @@ impl Worker {
             LabelStore::open(store)?.write(store, |tx| tx.intern_class(Default::default()))?;
         // Reconcile both durable bounds before exposing the space. A read
         // needs no new ingress, and other writers may advance the bound.
-        let (config, _) = reservations(store)?;
+        reservations(store)?;
         Ok(Self {
             mounts: Default::default(),
             homes: Default::default(),
@@ -88,7 +94,8 @@ impl Worker {
             pending: false,
             composition: policy.composition,
             effects: Default::default(),
-            admission: ReadAdmission::open(store, config, Default::default())?,
+            // Do not hold a retry reader for an empty ingress block.
+            admission: None,
             public,
         })
     }
@@ -180,9 +187,14 @@ impl Live {
 
     /// Reserves the first application ingress under the exclusive space turn.
     fn with_ingress(mut self, settings: &CreationPolicy) -> HostResult<Self> {
-        if self.application.admission.needs_ingress() {
+        if self
+            .application
+            .admission
+            .as_ref()
+            .is_none_or(ReadAdmission::needs_ingress)
+        {
             let mut store = self.core.into_store()?;
-            self.application.admission = admission(&mut store)?;
+            self.application.admission = Some(admission(&mut store)?);
             self.core = commonfabric_core_exec::space_instance::SpaceInstance::open(
                 store,
                 settings.sender_role,
@@ -538,7 +550,7 @@ impl Execution<'_> {
                 let stored = reader.read(|s| s.get(key, &edge.row)).ok()??;
                 if stored.owner != edge.instance
                     || stored.partition != 0
-                    || stored.expiry.is_some_and(|t| t <= policy.time as i64)
+                    || stored.expiry.is_some_and(|t| t.0 <= policy.time as i64)
                 {
                     return None;
                 }

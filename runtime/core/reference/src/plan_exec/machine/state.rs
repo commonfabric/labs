@@ -331,8 +331,17 @@ impl Machine<'_, '_, '_> {
         label: TimedLabel,
         creating: bool,
     ) -> Step<TimedLabel> {
-        let column = &self.plan.relations[&key.relation].fields[&field];
-        let Some(policy) = column.floor.map(|id| &self.plan.policies[&id]) else {
+        let column = self
+            .plan
+            .relations
+            .get(&key.relation)
+            .and_then(|r| r.fields.get(&field))
+            .ok_or(RunFault::InvalidPlan)?;
+        let Some(policy) = column
+            .floor
+            .map(|id| self.plan.policies.get(&id).ok_or(RunFault::InvalidPlan))
+            .transpose()?
+        else {
             return Ok(label);
         };
         let mut evidence = Vec::new();
@@ -375,7 +384,7 @@ impl Machine<'_, '_, '_> {
                     .values()
                     .any(|fields| fields.contains(&field))
             };
-            if !declared || !self.writer_allowed(&Destination::Field(key.relation, field)) {
+            if !declared || !self.writer_allowed(&Destination::Field(key.relation, field))? {
                 return Err(RunFault::PolicyUnavailable.into());
             }
             let claim = if kind == atom_kind::AUTHORED_BY {
@@ -396,7 +405,9 @@ impl Machine<'_, '_, '_> {
             if !creating
                 && column
                     .write_ceiling
-                    .and_then(|id| self.plan.policies[&id].authorized_writers.as_ref())
+                    .map(|id| self.plan.policies.get(&id).ok_or(RunFault::InvalidPlan))
+                    .transpose()?
+                    .and_then(|p| p.authorized_writers.as_ref())
                     .is_none()
             {
                 return Err(RunFault::PolicyUnavailable.into());
@@ -420,22 +431,34 @@ impl Machine<'_, '_, '_> {
         Ok(self.labels.intern(value)?)
     }
 
-    fn writer_allowed(&self, destination: &Destination) -> bool {
+    fn writer_allowed(&self, destination: &Destination) -> Step<bool> {
         let policy = match destination {
             Destination::Field(relation, field) => {
-                self.plan.relations[relation].fields[field].write_ceiling
+                self.plan
+                    .relations
+                    .get(relation)
+                    .and_then(|r| r.fields.get(field))
+                    .ok_or(RunFault::InvalidPlan)?
+                    .write_ceiling
             }
             Destination::Membership(relation) => {
-                self.plan.relations[relation].policies.authorized_writers
+                self.plan
+                    .relations
+                    .get(relation)
+                    .ok_or(RunFault::InvalidPlan)?
+                    .policies
+                    .authorized_writers
             }
             _ => None,
         };
-        let Some(writers) =
-            policy.and_then(|id| self.plan.policies[&id].authorized_writers.as_ref())
+        let Some(writers) = policy
+            .map(|id| self.plan.policies.get(&id).ok_or(RunFault::InvalidPlan))
+            .transpose()?
+            .and_then(|p| p.authorized_writers.as_ref())
         else {
-            return true;
+            return Ok(true);
         };
-        writers.clauses.iter().all(|clause| {
+        Ok(writers.clauses.iter().all(|clause| {
             clause.alternatives.iter().any(|atom| {
                 let [AtomParameter::Int { value }] = atom.parameters.as_slice() else {
                     return false;
@@ -443,7 +466,7 @@ impl Machine<'_, '_, '_> {
                 atom.kind == atom_kind::HANDLER
                     && self.handler.is_some_and(|id| i64::from(id.0) == *value)
             })
-        })
+        }))
     }
 
     /// Turns a withheld guard operand into the corresponding reason.
@@ -492,7 +515,14 @@ impl Machine<'_, '_, '_> {
         destination: Destination,
         change: Change,
     ) -> Step<()> {
-        if self.plan.functions[frame.function.0 as usize].kind != FunctionKind::Handler {
+        if self
+            .plan
+            .functions
+            .get(frame.function.0 as usize)
+            .ok_or(RunFault::InvalidPlan)?
+            .kind
+            != FunctionKind::Handler
+        {
             return Err(RunFault::InvalidPlan.into());
         }
         if let Change::MoveAfter(key, _) = &change {
@@ -517,7 +547,11 @@ impl Machine<'_, '_, '_> {
         | Change::Remove(key)
         | Change::MoveAfter(key, ..) = &change
         {
-            let relation = &self.plan.relations[&key.relation];
+            let relation = self
+                .plan
+                .relations
+                .get(&key.relation)
+                .ok_or(RunFault::InvalidPlan)?;
             if let RowKind::Statement { .. } = relation.kind {
                 let owner = relation.owner_column.ok_or(RunFault::InvalidPlan)?;
                 let row = match &change {
@@ -566,7 +600,7 @@ impl Machine<'_, '_, '_> {
             }
             _ => None,
         };
-        let allowed = self.writer_allowed(destination)
+        let allowed = self.writer_allowed(destination)?
             && (match existence_ceiling {
                 Some(ceiling) => self.labels.can_write_ids(label, ceiling)?,
                 None => true,
@@ -783,14 +817,13 @@ impl Machine<'_, '_, '_> {
         };
         let mut values = std::collections::BTreeMap::new();
         let existence = self.operation_label()?;
+        let owner = matches!(definition.kind, RowKind::Statement { .. })
+            .then_some(definition.owner_column)
+            .flatten();
         for (field, definition) in &definition.fields {
             self.charge(1)?;
             let mut value = match (fields.get(&field.0), definition.default) {
-                _ if matches!(
-                    self.plan.relations[&relation].kind,
-                    RowKind::Statement { .. }
-                ) && self.plan.relations[&relation].owner_column == Some(*field) =>
-                {
+                _ if owner == Some(*field) => {
                     Datum::new(Value::Principal(self.principal()?), self.operation_label()?)
                 }
                 (Some(value), _) => value.clone(),

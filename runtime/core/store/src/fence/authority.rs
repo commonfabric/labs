@@ -154,7 +154,7 @@ fn check_snapshot(
     store: &Store,
     snapshot: &Snapshot<'_>,
     request: &FenceDependency,
-    now: u64,
+    now_ms: u64,
     mut until: u64,
 ) -> Result<(u64, u64, u64), FenceRefusal> {
     let generation = snapshot.db().identity()?.generation;
@@ -172,8 +172,8 @@ fn check_snapshot(
         for id in &request.required_grants {
             let grant = labels.grant(id).ok_or_else(changed)?;
             if let Some(deadline) = grant.deadline {
-                let deadline = deadline.saturating_mul(1000);
-                if now >= deadline {
+                let deadline = deadline.millis();
+                if now_ms >= deadline {
                     return Err(changed());
                 }
                 until = until.min(deadline);
@@ -194,10 +194,8 @@ fn check_snapshot(
         let row = snapshot.get(relation, &id)?.ok_or_else(changed)?;
         check_moves |= row.partition != 0;
         if let Some(expiry) = row.expiry {
-            let deadline = u64::try_from(expiry)
-                .unwrap_or_default()
-                .saturating_mul(1000);
-            if deadline <= now {
+            let deadline = expiry.millis();
+            if deadline <= now_ms {
                 return Err(changed());
             }
             until = until.min(deadline);

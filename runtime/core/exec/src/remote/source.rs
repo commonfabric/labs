@@ -229,8 +229,12 @@ impl Stage<'_> {
         let mut expires_at_ms = now_ms
             .checked_add(policy.lifetime_ms)
             .ok_or(Failure::Refusal)?;
-        for deadline in grant.deadline.into_iter().chain(expiry.map(|t| t as u64)) {
-            expires_at_ms = expires_at_ms.min(deadline.saturating_mul(1000));
+        for deadline in grant
+            .deadline
+            .into_iter()
+            .chain(expiry.map(|t| commonfabric_core_store::TimestampSecs(t as u64)))
+        {
+            expires_at_ms = expires_at_ms.min(deadline.millis());
         }
         if expires_at_ms <= now_ms {
             return Err(Failure::Unavailable(Missing::Lease));

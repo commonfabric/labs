@@ -55,7 +55,7 @@ impl Schema<'_> {
             };
             self.sub_bindings(sub, &sub.bindings, row, &mut bound)?;
         }
-        for template in self.plan.templates.values() {
+        for (&template_id, template) in &self.plan.templates {
             let view = self.view(template.view)?;
             for hole in template.holes.values() {
                 let ty = self.row_field(view.row_type, hole.field)?;
@@ -65,7 +65,7 @@ impl Schema<'_> {
                 }
             }
             self.template_node(
-                template,
+                (template_id, template),
                 &template.root,
                 view.row_type,
                 &mut editors,
@@ -768,7 +768,7 @@ impl Schema<'_> {
 
     fn template_node(
         &self,
-        template: &TemplateDef,
+        (template_id, template): (TemplateId, &TemplateDef),
         node: &TemplateNode,
         row: TypeId,
         editors: &mut editors::Editors,
@@ -937,7 +937,7 @@ impl Schema<'_> {
                                     ty = *value;
                                 }
                                 editors.record(
-                                    hole,
+                                    (template_id, id),
                                     editor.filter(|_| {
                                         self.plan.types[ty.0 as usize] == TypeDef::String
                                     }),
@@ -950,12 +950,26 @@ impl Schema<'_> {
                     }
                 }
                 for child in children {
-                    self.template_node(template, child, row, editors, bound, attributes_by_hole)?;
+                    self.template_node(
+                        (template_id, template),
+                        child,
+                        row,
+                        editors,
+                        bound,
+                        attributes_by_hole,
+                    )?;
                 }
             }
             TemplateNode::Fragment { children } => {
                 for child in children {
-                    self.template_node(template, child, row, editors, bound, attributes_by_hole)?;
+                    self.template_node(
+                        (template_id, template),
+                        child,
+                        row,
+                        editors,
+                        bound,
+                        attributes_by_hole,
+                    )?;
                 }
             }
             TemplateNode::Text { .. } => {}

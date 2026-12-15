@@ -2104,10 +2104,12 @@ impl Evaluator<'_> {
         fuel: u64,
         counters: &mut EvalCounters,
     ) -> Result<QueryOutput, Refusal> {
-        if let Some(delivered) = self.delivered
-            && !delivered.is_empty()
-            && let Some(rows) =
-                delivered.get(&(query, crate::client::views::window_id(self.plan(), window)?))
+        if self.delivered.is_some()
+            && let Some(rows) = self.delivered_slot(
+                query,
+                crate::client::views::window_id(self.plan(), window)?,
+                caller,
+            )
         {
             return Ok(rows.clone());
         }

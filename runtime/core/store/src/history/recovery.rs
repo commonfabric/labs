@@ -79,7 +79,9 @@ fn prepare(
         };
         let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
         for (relation, rows) in state {
-            let expired = |row: &crate::binding::Row| row.expiry.is_some_and(|t| t <= input.now_ms);
+            let expired = |row: &crate::binding::Row| {
+                row.expiry.is_some_and(|t| t.expired_at_ms(input.now_ms))
+            };
             for live in snapshot.scan_relation(relation)? {
                 if rows.get(&live.id).is_none_or(expired) {
                     policy.delete(relation, &live, &author(input))?;

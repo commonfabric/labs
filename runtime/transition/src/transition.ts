@@ -286,10 +286,13 @@ async function publishDirectory(
     view: "spaces",
   });
   for (const { result, list } of jobs) {
-    if (!result.address) continue;
+    if (!result.created) continue;
+    const space = result.created.did;
     for (
       const address of [
-        result.address,
+        ...Object.values(result.installations).map(({ instance }) =>
+          instanceAddress(authority, space, instance)
+        ),
         ...result.additionalBoards.map((b) => b.address),
       ]
     ) {

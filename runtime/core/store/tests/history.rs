@@ -366,7 +366,7 @@ fn grant(id: u8) -> Grant {
         kind: "send".into(),
         resource: [8; 32],
         grantee: Atom::User("member".into()),
-        deadline: Some(200),
+        deadline: Some(commonfabric_core_store::TimestampSecs(200)),
     }
 }
 
@@ -428,7 +428,14 @@ fn branch_snapshot_and_live_authority() {
         b.allows(&s, WRITER, grantee, &grant(1), 10, Some(&CLAIM))
             .unwrap()
     );
-    assert!(!b.allows(&s, WRITER, grantee, &grant(1), 200, None).unwrap());
+    assert!(
+        b.allows(&s, WRITER, grantee, &grant(1), 199_999, None)
+            .unwrap()
+    );
+    assert!(
+        !b.allows(&s, WRITER, grantee, &grant(1), 200_000, None)
+            .unwrap()
+    );
     LabelStore::open(&s)
         .unwrap()
         .write(&mut s, |tx| tx.record_consumed_claim(CLAIM))
@@ -583,7 +590,7 @@ fn recovery_refuses_all_failing_fields() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = setup(&dir.path().join("test"));
     let mut expired = row(3, 3);
-    expired.expiry = Some(100);
+    expired.expiry = Some(commonfabric_core_store::TimestampSecs(0));
     let mut passing = row(4, 4);
     passing.fields.clear();
     let old = LabelStore::open(&s)
@@ -703,7 +710,7 @@ fn authority_and_egress_survive_both_restores() {
     let path = dir.path().join("test");
     let mut s = setup(&path);
     let mut expired = row(2, 2);
-    expired.expiry = Some(100);
+    expired.expiry = Some(commonfabric_core_store::TimestampSecs(0));
     submit(&mut s, 1, writes(vec![row(1, 1), expired], &[]));
     let mut overlay = writes(vec![row(1, 10), row(3, 3)], &[]);
     overlay.outbox.push(effect());
@@ -739,9 +746,12 @@ fn authority_and_egress_survive_both_restores() {
     })
     .unwrap();
     let mut queue = outbox(s);
-    queue
-        .reserve(&queue.request(key).unwrap().unwrap(), 11)
-        .unwrap();
+    let pending = queue.request(key).unwrap().unwrap();
+    queue.reserve(&pending, 11).unwrap();
+    assert!(matches!(
+        queue.reserve(&pending, 11),
+        Err(commonfabric_core_store::binding::Error::Format(_))
+    ));
     let sent = Egress {
         response: OutboxResponse::Ok(vec![22]),
         recorded_at_ms: 12,
@@ -855,4 +865,19 @@ fn failed_commit_rolls_back_policy_and_rows() {
     let labels = LabelStore::open(&s).unwrap();
     assert_eq!(labels.policies()[&P], declaration(&[], None));
     assert!(labels.class_shape(1).is_none());
+}
+
+#[test]
+fn recovery_observes_the_exact_expiry_millisecond() {
+    for (now_ms, expired) in [(199_999, false), (200_000, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = setup(&dir.path().join("history"));
+        let mut timed = row(1, 1);
+        timed.expiry = Some(commonfabric_core_store::TimestampSecs(200));
+        submit(&mut s, 1, writes(vec![timed], &[]));
+        submit(&mut s, 2, writes(vec![], &[1]));
+        let report = recover(&mut s, 1, Input { now_ms, ..input(3) }).unwrap();
+        assert_eq!(report.expired.len(), usize::from(expired));
+        assert_eq!(report.restored, if expired { 0 } else { 1 });
+    }
 }

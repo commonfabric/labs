@@ -155,6 +155,20 @@ impl<'a> Engine<'a> {
             limit,
             needs_reopen: false,
         };
+        for id in engine.spaces.keys().copied().collect::<Vec<_>>() {
+            for receipt in engine.space(id).receipts()? {
+                let ticket = receipt.ticket;
+                if let Some(source) = engine.spaces.get(&ticket.source)
+                    && source.acknowledged(id, &receipt)?
+                {
+                    engine
+                        .spaces
+                        .get_mut(&id)
+                        .ok_or(Error::Format("Missing handoff destination"))?
+                        .release_receipt(ticket, receipt.principal, &receipt.target)?;
+                }
+            }
+        }
         let pending = engine
             .spaces
             .values()
@@ -233,18 +247,23 @@ impl<'a> Engine<'a> {
                 self.queue.push(Waiting { firing: h, event });
             }
             Admission::Redelivery { outcome, .. } => {
-                self.ack(h.ticket, &EventOutcome::decode(&outcome)?)?;
+                self.ack(&h, &EventOutcome::decode(&outcome)?)?;
             }
             _ => return Err(Error::Format("Cannot admit pending firing")),
         }
         Ok(())
     }
 
-    fn ack(&mut self, ticket: Ticket, outcome: &EventOutcome) -> Result<()> {
+    fn ack(&mut self, h: &Handoff, outcome: &EventOutcome) -> Result<()> {
+        let ticket = h.ticket;
         self.spaces
             .get_mut(&ticket.source)
             .ok_or(Error::Format("Missing handoff source"))?
-            .acknowledge(ticket, outcome)
+            .acknowledge(ticket, outcome)?;
+        self.spaces
+            .get_mut(&h.destination)
+            .ok_or(Error::Format("Missing handoff destination"))?
+            .release_receipt(ticket, h.principal, &h.target.encode())
     }
 
     /// Allocates every external ingress from the same durable reservation as retries.
@@ -345,7 +364,7 @@ impl<'a> Engine<'a> {
             )?;
             self.queue.remove(index);
             self.needs_reopen = true;
-            self.ack(h.ticket, &report.outcomes[0].1)?;
+            self.ack(&h, &report.outcomes[0].1)?;
             self.needs_reopen = false;
             return Ok(Some(report));
         }

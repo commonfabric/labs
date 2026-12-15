@@ -286,6 +286,15 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
             SinkKind::Property,
             "![image](https://example.org/private)",
         ),
+        (
+            "cf-card",
+            "content",
+            SinkClass::ComponentProperty {
+                property: "content".into(),
+            },
+            SinkKind::Property,
+            "private",
+        ),
     ] {
         let (mut plan, relation) = display_plan(tag, name, sink);
         if tag == "img" {

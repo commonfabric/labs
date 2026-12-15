@@ -373,13 +373,18 @@ impl Browser {
             for ((view, _), output) in &mut image {
                 // Conditional regions share the enclosing view's columns.
                 // Their editors can first appear after a successful action.
-                for hole in plan
+                for (template_id, hole_id, hole) in plan
                     .templates
-                    .values()
-                    .filter(|template| template.view == *view)
-                    .flat_map(|template| template.holes.values())
+                    .iter()
+                    .filter(|(_, template)| template.view == *view)
+                    .flat_map(|(&id, template)| {
+                        template
+                            .holes
+                            .iter()
+                            .map(move |(&key, hole)| (id, key, hole))
+                    })
                 {
-                    if let Some(editor) = verified.text_editor(hole)
+                    if let Some(editor) = verified.text_editor(template_id, hole_id)
                         && let Some(field) = policy.inputs.get(&editor.input)
                         && field.field == editor.field
                         && let Some((control, default)) = saved.get(field)

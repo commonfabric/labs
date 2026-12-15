@@ -237,8 +237,11 @@ impl Client {
         if !credentials.chain.is_empty() || credentials.scope.is_some() {
             return Err(usage("Use a direct operator key without a session scope").into());
         }
-        timeout(TIMEOUT, async {
-            let (uri, _, deployment, _) = discover_endpoint(endpoint, credentials).await?;
+        let (uri, _, deployment, _) =
+            timeout(TIMEOUT, discover_endpoint(endpoint, credentials)).await??;
+        // The operator waits for all destinations, including any paged
+        // migrations interleaved with live writers.
+        timeout(Duration::from_secs(300), async {
             let authority = uri
                 .authority()
                 .ok_or("Missing deployment authority")?

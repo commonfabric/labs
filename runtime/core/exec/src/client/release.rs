@@ -535,7 +535,7 @@ impl Release<'_> {
                 &bindings,
                 &authority,
             );
-            evaluator.delivered = Some(&delivered);
+            evaluator.delivered = Some((&delivered, &sub.parameters));
             crate::subs::check_projection(&evaluator, &sub, &mut dictionary, BUDGET)
         };
         check(&world)?;

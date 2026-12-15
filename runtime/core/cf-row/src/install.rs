@@ -130,7 +130,17 @@ pub async fn save(client: &mut Client, cli: &Cli, args: &Install) -> Result<Valu
             println!("{result}");
             std::io::stdout().flush()?;
         }
-        events.recv().await.ok_or("File watcher stopped")??;
+        // FSEvents can coalesce or drop a source edit. Recheck the reachable
+        // modules after a quiet interval. Unchanged bundles never submit.
+        #[cfg(target_os = "macos")]
+        let event =
+            match tokio::time::timeout(std::time::Duration::from_secs(2), events.recv()).await {
+                Ok(event) => event,
+                Err(_) => continue,
+            };
+        #[cfg(not(target_os = "macos"))]
+        let event = events.recv().await;
+        event.ok_or("File watcher stopped")??;
     }
 }
 
@@ -298,20 +308,14 @@ async fn home_root(client: &mut Client, entry: &Path, path: Option<&Path>) -> Re
     }
     let bindings =
         crate::source::instance_bindings(client, &base, lineage, json!({}), true).await?;
-    let mut args = json!({"lineage":lock.lineage,"bindings":bindings,"root":true});
-    if let Some(&relation) = lock
-        .relations
-        .active
-        .get(&format!("{}.directory", plan.root))
-        && let Some(&field) = lock
-            .fields
-            .get(&relation)
-            .and_then(|f| f.active.get("label"))
-    {
-        args["initial"] = json!(hex::encode(serde_json::to_vec(&json!([[
-            relation, field, "My home"
-        ]]))?));
-    }
+    // An explicit empty seed asks the server to materialize the authenticated
+    // principal bindings. The pattern supplies its own collection defaults.
+    let args = json!({
+        "lineage": lock.lineage,
+        "bindings": bindings,
+        "root": true,
+        "initial": hex::encode(b"[]"),
+    });
     let verb = at(&base, Entity::SpaceInstance, vec!["instantiate".into()])?;
     let result = committed(
         client

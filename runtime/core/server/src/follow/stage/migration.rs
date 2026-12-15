@@ -25,7 +25,7 @@ impl Destination<'_> {
         if let Self::Automatic(turn) = self {
             let id = turn.take().ok_or("Missing migration turn")?.id;
             let result = work();
-            *turn = Some(dir.following.runtime().handle.block_on(dir.turn(id)));
+            *turn = Some(acquire_turn(dir, id)?);
             return Ok(result);
         }
         Ok(work())

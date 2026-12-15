@@ -939,7 +939,7 @@ pub async fn serve(
         return Err("Expected a public directory".into());
     }
     if let Some(policy) = &mut auth.deployment.config.delegations {
-        directory.install_revocations(policy);
+        directory.install_revocations(policy)?;
     }
     if auth.dev_reload && !listener.local_addr()?.ip().is_loopback() {
         return Err("Development reload requires a loopback listener".into());

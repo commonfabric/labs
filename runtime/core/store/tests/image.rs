@@ -909,7 +909,7 @@ mod server {
                 existence: CLASS,
                 link: 9,
             },
-            expiry: Some(530),
+            expiry: Some(commonfabric_core_store::TimestampSecs(530)),
             version,
             occurrence: Some(vec![0, 41, 0]),
             fields: BTreeMap::from([

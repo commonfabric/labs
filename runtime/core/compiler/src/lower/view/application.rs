@@ -171,7 +171,9 @@ impl<'a> Lower<'a, '_> {
         else {
             return None;
         };
-        self.instances.contains_key(&c.span.start).then_some(c)
+        self.instances
+            .contains_key(&(f.file.clone(), c.span.start))
+            .then_some(c)
     }
 
     // A provider has one instance per owning singleton. The consumer gets
@@ -185,7 +187,7 @@ impl<'a> Lower<'a, '_> {
         let start = c.span.start;
         let provider = self
             .applications
-            .remove(&start)
+            .remove(&(f.file.clone(), start))
             .ok_or_else(|| f.fail("expected a named provider"))?;
         let key = &self.graph.facts.applications[&(f.file.clone(), start)];
         let Some(Expression::CallExpression(decl)) = self.graph.initializer(key) else {
@@ -251,7 +253,11 @@ impl<'a> Lower<'a, '_> {
         else {
             return Err(f.fail("expected an instance input"));
         };
-        let array = self.instances[&start].clone();
+        let array = self
+            .instances
+            .get(&(f.file.clone(), start))
+            .ok_or_else(|| f.fail("missing provider instance"))?
+            .clone();
         let index = self.literal(f, TypeDef::Int, Literal::Int { value: 0 });
         let handle = f.push(
             ty,
@@ -349,14 +355,17 @@ impl<'a> Lower<'a, '_> {
         span: Span,
         args: Vec<(String, ArgumentValue<'a>)>,
     ) -> Result<TemplateNode> {
-        let app = self.applications.remove(&span.start).ok_or_else(|| {
-            self.graph.error(
-                &f.file,
-                span,
-                "PLAN-4",
-                "use a statically resolved child pattern once per site",
-            )
-        })?;
+        let app = self
+            .applications
+            .remove(&(f.file.clone(), span.start))
+            .ok_or_else(|| {
+                self.graph.error(
+                    &f.file,
+                    span,
+                    "PLAN-4",
+                    "use a statically resolved child pattern once per site",
+                )
+            })?;
         if !app.has_view {
             return Err(f.fail("a mounted child must export a view"));
         }

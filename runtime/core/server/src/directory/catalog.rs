@@ -12,7 +12,8 @@ use crate::{HostResult, auth::decode_hex};
 use commonfabric_core_identity::{DelegationId, MlDsa65Did, Revocation, Target};
 use commonfabric_core_ir::plan::LineageId;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, RwLock};
 use std::{
     fs,
     path::Path,
@@ -155,11 +156,20 @@ impl Catalog {
         Ok(())
     }
 
-    pub fn provider(self: &Arc<Self>, external: Arc<dyn Revocations>) -> Arc<dyn Revocations> {
-        Arc::new(IndexedRevocations {
+    pub fn provider(
+        self: &Arc<Self>,
+        external: Arc<dyn Revocations>,
+    ) -> HostResult<Arc<dyn Revocations>> {
+        let db = self.db();
+        let mut query = db.prepare("SELECT issuer,target FROM revocations")?;
+        let local = query
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Arc::new(IndexedRevocations {
             catalog: self.clone(),
+            local: RwLock::new(local),
             external,
-        })
+        }))
     }
 
     pub fn schedule(&self, id: SpaceId, next: Option<SystemTime>) -> HostResult<()> {
@@ -333,6 +343,7 @@ fn entries(tree: &Path) -> HostResult<Vec<SpaceId>> {
 /// The two target domains have distinct widths (16-byte delegation ID or
 /// 32-byte delegate digest). Queries also check the deployment provider.
 struct IndexedRevocations {
+    local: RwLock<BTreeSet<(SpaceId, Vec<u8>)>>,
     catalog: Arc<Catalog>,
     external: Arc<dyn Revocations>,
 }
@@ -344,23 +355,29 @@ impl Revocations for IndexedRevocations {
         id: DelegationId,
         delegate: &MlDsa65Did,
     ) -> Option<bool> {
-        let local = self
-            .catalog
-            .db()
-            .prepare_cached("SELECT 1 FROM revocations WHERE issuer=? AND target IN (?,?)")
-            .ok()?
-            .exists(params![issuer.digest(), id, delegate.digest()])
-            .ok()?;
-        if local {
+        let local = self.local.read().ok()?;
+        if local.contains(&(issuer.digest(), id.to_vec()))
+            || local.contains(&(issuer.digest(), delegate.digest().to_vec()))
+        {
             Some(true)
         } else {
+            drop(local);
             self.external.revoked(issuer, id, delegate)
         }
     }
 
     fn record(&self, issuer: &MlDsa65Did, target: &Target) -> HostResult<()> {
         self.external.record(issuer, target)?;
-        index_target(&self.catalog.db(), issuer.digest(), target)
+        index_target(&self.catalog.db(), issuer.digest(), target)?;
+        let bytes = match target {
+            Target::Id(link) => link.to_vec(),
+            Target::Delegate(key) => key.digest().to_vec(),
+        };
+        self.local
+            .write()
+            .expect("revocation index")
+            .insert((issuer.digest(), bytes));
+        Ok(())
     }
 }
 

@@ -240,7 +240,7 @@ impl Live {
             settings.configure(&mut self.core);
         }
         self = self.with_ingress(settings)?;
-        let Some(decision) = self.application.admission.admit(
+        let Some(decision) = self.application.reserved()?.admit(
             actor,
             target,
             branch.is_none().then(|| message.client_event_id.clone()),
@@ -288,7 +288,7 @@ impl Live {
                 let message = match &resolved {
                     Ok(message) => message,
                     Err(class) => {
-                        self.application.admission.release(&entry);
+                        self.application.reserved()?.release(&entry);
                         return Ok((self, rejected(*class), false));
                     }
                 };
@@ -300,7 +300,7 @@ impl Live {
                             &did(&peer.session.session_signing_key).as_str().into(),
                         ))
                 {
-                    self.application.admission.release(&entry);
+                    self.application.reserved()?.release(&entry);
                     return Ok((self, rejected(ReasonClass::Policy), false));
                 }
                 if queue.is_some()
@@ -311,7 +311,7 @@ impl Live {
                         &message.arguments,
                     )?
                 {
-                    self.application.admission.release(&entry);
+                    self.application.reserved()?.release(&entry);
                     return Ok((self, rejected(ReasonClass::Policy), false));
                 }
                 let mut arguments = vec![LoggedArgument {
@@ -322,7 +322,7 @@ impl Live {
                 // The last argument in either form holds overlay candidate keys.
                 if let Some(ui) = ui {
                     let Some(label) = ui.supplied(self.core.store(), actor) else {
-                        self.application.admission.release(&entry);
+                        self.application.reserved()?.release(&entry);
                         return Ok((self, rejected(ReasonClass::Policy), false));
                     };
                     arguments.push(LoggedArgument {
@@ -444,7 +444,7 @@ impl Live {
                         (store, Outcome::Receipt(receipt))
                     }
                 };
-                self.application.admission = admission(&mut store)?;
+                self.application.admission = Some(admission(&mut store)?);
                 self.core = SpaceInstance::open(store, settings.sender_role)?;
                 settings.configure(&mut self.core);
                 if branch.is_none()
@@ -1487,9 +1487,9 @@ impl Execution<'_> {
                     grant.kind == "send"
                         && grant.resource == request.sink_id
                         && grant.grantee == commonfabric_core_kernel::Atom::User(did(&actor.0))
-                        && grant
-                            .deadline
-                            .is_none_or(|end| (event.admitted_at_ms as u64) < end)
+                        && grant.deadline.is_none_or(|end| {
+                            u64::try_from(event.admitted_at_ms).is_ok_and(|t| t < end.millis())
+                        })
                 }) {
                     return declined(Disposition::Refused {
                         reason: call::Reason::new(ReasonClass::Policy),
@@ -2004,12 +2004,20 @@ impl super::Worker {
             handler: verb,
             owning_row,
         };
-        if self.admission.needs_ingress() {
-            self.admission = admission(store)
-                .map_err(|_| binding::Error::Format("Cannot reserve replay ingress"))?;
+        if self
+            .admission
+            .as_ref()
+            .is_none_or(super::ReadAdmission::needs_ingress)
+        {
+            self.admission = Some(
+                admission(store)
+                    .map_err(|_| binding::Error::Format("Cannot reserve replay ingress"))?,
+            );
         }
         let entry = match self
             .admission
+            .as_mut()
+            .ok_or(binding::Error::Format("Missing replay admission"))?
             .admit(actor, target, Some(key.clone()), time, time)?
         {
             Some(Admission::New(entry)) => entry,
@@ -2081,8 +2089,10 @@ impl super::Worker {
             Some((peer, &message, generation)),
         )?;
         self.pending |= !report.outbox.is_empty();
-        self.admission = admission(store)
-            .map_err(|_| binding::Error::Format("Cannot reserve ingress after replay"))?;
+        self.admission = Some(
+            admission(store)
+                .map_err(|_| binding::Error::Format("Cannot reserve ingress after replay"))?,
+        );
         Ok(report
             .outcomes
             .into_iter()

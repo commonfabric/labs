@@ -987,6 +987,21 @@ describe("lowerDeclarations", () => {
     encode(result);
   });
 
+  it("allows either handler in a writer union", () => {
+    const result = lower(`
+      const first = handler<void, {}>(() => {});
+      const second = handler<void, {}>(() => {});
+      type Output = { text: WriteAuthorizedBy<string, typeof first | typeof second> };
+      export const App = pattern<{}, Output>(() => ({ text: "" }));
+    `);
+    expect(result.diagnostics).toEqual([]);
+    const [policy] = result.policies.values();
+    const clauses = [...policy.authorizedWriters!.clauses];
+    expect(clauses).toHaveLength(1);
+    expect(clauses[0].alternatives.size).toBe(2);
+    encode(result);
+  });
+
   it("diagnoses an unresolved writer at its type query", () => {
     const source = `
       declare const write: Verb<void>;

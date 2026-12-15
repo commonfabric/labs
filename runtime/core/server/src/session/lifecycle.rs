@@ -134,10 +134,27 @@ impl Sessions {
     }
 
     pub(crate) fn principal(&self, token: &[u8; 32]) -> Option<PrincipalId> {
+        let (verified, end, expires) = {
+            let registry = self.0.lock().ok()?;
+            let session = registry.sessions.get(token)?;
+            (
+                session.verified.clone(),
+                session.end.clone(),
+                session.expires,
+            )
+        };
+        let time = now();
+        if end.borrow().is_some() || time >= expires {
+            return None;
+        }
+        if let Err(reason) = verified.live(time) {
+            end.send_replace(Some(reason));
+            return None;
+        }
         let registry = self.0.lock().ok()?;
-        let session = registry.sessions.get(token)?;
-        session.live(now()).ok()?;
-        Some(PrincipalId(session.verified.principal().digest()))
+        let current = registry.sessions.get(token)?;
+        (current.end.same_channel(&end) && end.borrow().is_none() && now() < current.expires)
+            .then(|| PrincipalId(verified.principal().digest()))
     }
 }
 

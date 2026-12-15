@@ -89,9 +89,7 @@ impl<'p> Machine<'p, '_, '_> {
         }
 
         let end = query.output.node.0 as usize;
-        if end >= query.nodes.len() {
-            return Err(RunFault::InvalidPlan.into());
-        }
+        let output = query.nodes.get(end).ok_or(RunFault::InvalidPlan)?;
         self.charge((end + 1) as u64)?;
         self.allocate((end + 1).saturating_mul(32))?;
         let mut needed = vec![false; end + 1];
@@ -99,17 +97,17 @@ impl<'p> Machine<'p, '_, '_> {
         let mut windowed = vec![true; end + 1];
         windowed[end] = false;
         needed[end] = true;
-        for index in (0..=end).rev() {
+        for (index, node) in query.nodes.iter().take(end + 1).enumerate().rev() {
             if needed[index] {
-                for edge in inputs(&query.nodes[index].operator) {
+                for edge in inputs(&node.operator) {
                     let source = edge.node.0 as usize;
                     if source >= index {
                         return Err(RunFault::InvalidPlan.into());
                     }
                     needed[source] = true;
                     uses[source] += 1;
-                    windowed[source] &= windowed[index]
-                        || matches!(query.nodes[index].operator, Operator::Window { .. });
+                    windowed[source] &=
+                        windowed[index] || matches!(node.operator, Operator::Window { .. });
                 }
             }
         }
@@ -120,8 +118,12 @@ impl<'p> Machine<'p, '_, '_> {
             if let Operator::Window { from, spec } = &node.operator {
                 let source = from.node.0 as usize;
                 if needed[i]
-                    && uses[source] == 1
-                    && let Operator::Sort { from, compare } = &query.nodes[source].operator
+                    && *uses.get(source).ok_or(RunFault::InvalidPlan)? == 1
+                    && let Operator::Sort { from, compare } = &query
+                        .nodes
+                        .get(source)
+                        .ok_or(RunFault::InvalidPlan)?
+                        .operator
                     && let Some(key) =
                         commonfabric_core_verify::numeric_window_sort(self.plan, *compare, spec)
                 {
@@ -136,7 +138,13 @@ impl<'p> Machine<'p, '_, '_> {
                     unreachable!()
                 };
                 self.charge(2)?;
-                self.window(&nodes[source], spec, &parameters, calls, Some(key))?
+                self.window(
+                    nodes.get(source).ok_or(RunFault::InvalidPlan)?,
+                    spec,
+                    &parameters,
+                    calls,
+                    Some(key),
+                )?
             } else if needed {
                 self.charge(1)?;
                 self.query_node(node, &query.nodes, &nodes, &parameters, calls)?
@@ -154,7 +162,7 @@ impl<'p> Machine<'p, '_, '_> {
         self.use_read_label(&label)?;
         for row in &mut rows {
             row.record.label = self.labels.join_ids(&label, &row.record.label)?;
-            if let Operator::Window { spec, .. } = &query.nodes[end].operator {
+            if let Operator::Window { spec, .. } = &output.operator {
                 row.record.query_cursor = Some(self.capture_window_cursor(row, spec)?);
             }
         }
@@ -225,7 +233,10 @@ impl<'p> Machine<'p, '_, '_> {
             Operator::Scan { relation } => self.scan(
                 *relation,
                 matches!(
-                    self.plan.types[node.row_type.0 as usize],
+                    self.plan
+                        .types
+                        .get(node.row_type.0 as usize)
+                        .ok_or(RunFault::InvalidPlan)?,
                     TypeDef::Reference {
                         kind: RefKind::RowRef { .. }
                     }
@@ -882,7 +893,7 @@ impl<'p> Machine<'p, '_, '_> {
         self.charge_sort(rows.len())?;
         if let Some(positions) = self.staged_positions(relation)? {
             for row in &mut rows {
-                let occurrence = Some(positions[&row.id]);
+                let occurrence = Some(*positions.get(&row.id).ok_or(RunFault::InvalidPlan)?);
                 row.order = self.query_order(QueryOrder::Scan {
                     occurrence,
                     id: row.id,

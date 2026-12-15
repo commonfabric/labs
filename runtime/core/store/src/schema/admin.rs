@@ -5,7 +5,7 @@ use commonfabric_core_ir::bundle::content_hash;
 use serde::{Deserialize, Serialize};
 
 /// The acting principal assigned by the server from the client's session.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 pub struct PrincipalId(pub [u8; 32]);
 
@@ -31,7 +31,7 @@ impl EventTarget {
     }
 }
 /// The empty key names everyone. Every principal key has exactly 32 bytes.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 pub enum Subject {
     Principal(PrincipalId),

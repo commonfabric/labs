@@ -1061,6 +1061,16 @@ fn linked(req: &CompileRequest) -> (Box<CompiledPlan>, ExecutablePlan) {
 }
 
 #[test]
+fn unknown_child_input_produces_a_diagnostic() {
+    let mut request = composites::home();
+    let source = request.modules.get_mut("main.tsx").unwrap();
+    *source = source.replace("Summary({items:", "Summary({unknown:");
+    assert!(
+        matches!(compile_in_process(&request), CompileResponse::Rejected(errors) if !errors.is_empty())
+    );
+}
+
+#[test]
 fn home_links_calls_and_imported_row_slots_under_one_lock() {
     use commonfabric_core_ir::plan::*;
     let mut req = composites::home();

@@ -78,7 +78,7 @@ impl Target {
         let plan = evaluator.plan();
         let def = &plan.templates[&template];
         let hole = &def.holes[&id];
-        let editor = plan.text_editor(hole);
+        let editor = plan.text_editor(template, id);
         let sink = if self.style {
             &SinkClass::Style
         } else if editor.is_some_and(|e| bound_text(e, evaluator, datum, labels)) {

@@ -112,6 +112,9 @@ impl Service {
         let Some(rt) = self.runtime.get() else {
             return Ok(());
         };
+        let Some(directory) = rt.host.upgrade() else {
+            return Ok(());
+        };
         let host = rt.host.clone();
         live.core
             .set_reference_publisher(Arc::new(move |source, lineage, issuer| {
@@ -148,7 +151,11 @@ impl Service {
                     completed: watch::channel(0).0,
                 });
                 *entry = Arc::downgrade(&m);
-                rt.handle.spawn(consume(rt.host.clone(), m.clone()));
+                if !directory.stop.is_cancelled() {
+                    directory
+                        .tasks
+                        .spawn_on(consume(rt.host.clone(), m.clone()), &rt.handle);
+                }
                 m
             });
             mirror.spaces.lock().unwrap().insert(id);
@@ -197,14 +204,10 @@ async fn consume(host: Weak<Shared>, mirror: Arc<Mirror>) {
                 return;
             }
         }
-        let Ok(permit) = directory
-            .following
-            .runtime()
-            .workers
-            .clone()
-            .acquire_owned()
-            .await
-        else {
+        let Ok(permit) = (tokio::select! {
+            _=stop.cancelled()=>return,
+            permit=directory.following.runtime().workers.clone().acquire_owned()=>permit
+        }) else {
             return;
         };
         let ticket = mirror.requested.load(std::sync::atomic::Ordering::Acquire);
@@ -261,34 +264,46 @@ impl Shared {
 
     pub(crate) async fn wake_publication(self: &Arc<Self>, body: &[u8]) -> HostResult<usize> {
         let (source, lineage) = self.following.runtime().operator(body)?;
-        let ids = self.catalog.followers(source, LineageId(lineage))?;
+        let directory = self.clone();
+        let ids = self
+            .tasks
+            .spawn_blocking(move || directory.catalog.followers(source, LineageId(lineage)))
+            .await??;
         let mut count = 0;
         for id in ids {
-            let mut turn = self.turn(id).await;
+            let mut turn = tokio::select! {
+                _ = self.stop.cancelled() => return Err("Directory stopped".into()),
+                turn = self.turn(id) => turn,
+            };
             let directory = self.clone();
-            let waits = tokio::task::spawn_blocking(move || {
-                turn.slot.wake(&directory, id)?;
-                let mut waits = vec![];
-                if let Some(live) = turn.slot.live.as_ref() {
-                    for Subscription(m, _) in &live.consumers {
-                        if m.key.source == source && m.key.lineage == lineage {
-                            let ticket = m
-                                .requested
-                                .fetch_add(1, std::sync::atomic::Ordering::Release)
-                                + 1;
-                            waits.push((m.completed.subscribe(), ticket));
-                            m.changed.notify_one();
+            let waits = self
+                .tasks
+                .spawn_blocking(move || {
+                    turn.slot.wake(&directory, id)?;
+                    let mut waits = vec![];
+                    if let Some(live) = turn.slot.live.as_ref() {
+                        for Subscription(m, _) in &live.consumers {
+                            if m.key.source == source && m.key.lineage == lineage {
+                                let ticket = m
+                                    .requested
+                                    .fetch_add(1, std::sync::atomic::Ordering::Release)
+                                    + 1;
+                                waits.push((m.completed.subscribe(), ticket));
+                                m.changed.notify_one();
+                            }
                         }
                     }
-                }
-                HostResult::Ok(waits)
-            })
-            .await??;
+                    HostResult::Ok(waits)
+                })
+                .await??;
             if !waits.is_empty() {
                 count += 1;
             }
             for (mut wait, ticket) in waits {
-                wait.wait_for(|n| *n >= ticket).await?;
+                tokio::select! {
+                    _=self.stop.cancelled()=>return Err("Directory stopped".into()),
+                    result=wait.wait_for(|n| *n >= ticket)=>{ result?; }
+                }
             }
         }
         Ok(count)

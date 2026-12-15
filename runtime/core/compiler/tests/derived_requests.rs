@@ -176,3 +176,26 @@ fn identical_requests_at_two_sites_have_distinct_locked_identities() {
     assert_eq!(sites.len(), 2);
     assert_eq!(p.effects.len(), 2);
 }
+
+#[test]
+fn malformed_request_options_produce_diagnostics() {
+    for request in [
+        r#"fetch({ method: "POST" })"#,
+        "fetch(...args)",
+        "generateText(...args)",
+        "llmDialog(...args)",
+    ] {
+        let source = format!(
+            r#"import {{ pattern, fetch, generateText, llmDialog }} from "@commonfabric/pattern-language";
+export const App = pattern<{{}}, {{ ok: boolean }}>(() => {{
+    const args = [{{}}];
+    const answer = {request};
+    return {{ ok: true }};
+}});"#
+        );
+        assert!(
+            matches!(compile(&source), CompileResponse::Rejected(errors) if !errors.is_empty()),
+            "{request}"
+        );
+    }
+}

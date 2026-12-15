@@ -46,7 +46,7 @@ import {
 import { inspectCompiledRowSpace } from "../../state-inspector/row/reader.ts";
 import { buildDecoder } from "../../state-inspector/row/native.ts";
 import { directory } from "../src/directory.ts";
-import { encodeArguments } from "../src/maps.ts";
+import { carryMaps, encodeArguments } from "../src/maps.ts";
 import { buildServer, serveDirectory, serveNative } from "../src/native.ts";
 import { compareViews } from "../src/verify.ts";
 import { snapshot } from "../src/source.ts";
@@ -453,6 +453,16 @@ function inspect(target: string, space: string, decoder: string) {
   return inspectCompiledRowSpace(path, undefined, decoder);
 }
 
+it("keeps surrogate pairs intact at consecutive continuation boundaries", () => {
+  const topic = carryMaps.find((map) => map.kind === "topics")!;
+  const prefix = "x".repeat(32767);
+  const middle = "🌿" + "y".repeat(32765);
+  expect(
+    topic.arguments({ author: "Pat", body: prefix + middle + "🌿", title }),
+  )
+    .toEqual([[{ record: ["Pat", prefix, [middle, "🌿"], title] }]]);
+});
+
 describe("runTransition()", () => {
   let decoder: string;
   let dir: string;
@@ -559,7 +569,7 @@ describe("runTransition()", () => {
       expect(report.viewers.flatMap((v) => v.differences)).toEqual([]);
       expect(
         report.viewers.slice(0, 4).map((v) => [v.matches, v.unchecked.length]),
-      ).toEqual([[19, 2], [19, 2], [19, 2], [6, 2]]);
+      ).toEqual([[21, 0], [21, 0], [21, 0], [8, 0]]);
       expect(report.viewers.every((v) => v.viewer !== v.represents)).toBe(true);
       await reopen(options, report, async (url) => {
         const server = { url, server: report.server };
@@ -629,13 +639,27 @@ describe("runTransition()", () => {
             const addresses = visible(
               await readView(client, index.created!.space, listing),
             ).flat().sort();
-            expect(addresses).toEqual(
-              person === owner
-                ? [board.address, privateSpace.address].sort()
-                : person === member
-                ? [board.address]
-                : [],
+            const spaces = person === owner
+              ? [board, privateSpace]
+              : person === member
+              ? [board]
+              : [];
+            expect(addresses).toHaveLength(
+              spaces.reduce(
+                (n, s) => n + Object.keys(s.installations).length,
+                0,
+              ),
             );
+            for (const space of spaces) {
+              expect(addresses).toContain(space.address);
+              for (const { instance } of Object.values(space.installations)) {
+                expect(
+                  addresses.some((a) =>
+                    typeof a === "string" && a.includes(instance)
+                  ),
+                ).toBe(true);
+              }
+            }
             if (person === options.key) {
               await expect(readView(client, board.created!.space, notes))
                 .rejects.toThrow("refused");
@@ -1009,6 +1033,11 @@ describe("runTransition()", () => {
             topic: "z-board",
           },
         };
+        const note = current.rows.find((r) => r.id === "note")!;
+        note.document = {
+          ...note.document!,
+          value: { name: "Pat", text: "Changed" },
+        };
         const result = await compareViews(
           server,
           board.created!.space,
@@ -1030,6 +1059,18 @@ describe("runTransition()", () => {
           field: "author",
           expected: "Changed",
           actual: "Lee",
+        }, {
+          file: "board.sqlite",
+          id: "note",
+          field: "note",
+          expected: "matching name and text",
+          actual: "missing",
+        }, {
+          file: "board.sqlite",
+          id: "notes",
+          field: "visibility",
+          expected: "only matching notes",
+          actual: "unexpected notes",
         }]);
       });
     }, "x".repeat(32767) + "🌿");

@@ -98,11 +98,25 @@ impl Peer {
     /// Open a mutually authenticated session. Provision an independent random
     /// 32-byte secret privately to this pair of principals before connecting.
     pub fn open(
+        stream: TcpStream,
+        key: Arc<SigningKey>,
+        remote: MlDsa65Did,
+        shared_secret: &Key,
+        timeout: Duration,
+    ) -> Outcome<(Self, mpsc::Receiver<Incoming>)> {
+        Self::open_tracked(stream, key, remote, shared_secret, timeout, None)
+    }
+
+    pub(crate) fn open_tracked(
         mut stream: TcpStream,
         key: Arc<SigningKey>,
         remote: MlDsa65Did,
         shared_secret: &Key,
         timeout: Duration,
+        reader: Option<(
+            tokio_util::task::task_tracker::TaskTrackerToken,
+            tokio::sync::oneshot::Sender<()>,
+        )>,
     ) -> Outcome<(Self, mpsc::Receiver<Incoming>)> {
         stream.set_nodelay(true).map_err(disconnected)?;
         stream
@@ -128,6 +142,7 @@ impl Peer {
         let weak = Arc::downgrade(&peer.0);
         thread::Builder::new()
             .spawn(move || {
+                let _reader = reader;
                 let result = Self::receive(&mut stream, &mut receive, &weak, send, timeout);
                 let _ = stream.shutdown(Shutdown::Both);
                 if let Some(link) = weak.upgrade()

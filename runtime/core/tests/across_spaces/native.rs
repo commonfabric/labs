@@ -1035,6 +1035,7 @@ fn two_commit_crash_matrix() {
         let mut e = files.engine(vec![rule(RuleMode::EveryOccurrence)], 3);
         assert!(drain(&mut e, &host, 1).is_empty());
         assert_eq!(e.space(B).durable().batch, batch);
+        assert!(e.space(B).receipts().unwrap().is_empty());
         let rows = direct(e.space(B));
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, id(7));

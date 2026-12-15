@@ -33,6 +33,28 @@ struct Link {
     sources: BTreeSet<String>,
 }
 
+// Interrupt both the synchronous handshake and subsequent reads. The
+// reader drops the sender on normal exit so the watcher releases its fd.
+fn interrupt_on_stop(
+    socket: &TcpStream,
+    tasks: &tokio_util::task::TaskTracker,
+    stop: tokio_util::sync::CancellationToken,
+    handle: &tokio::runtime::Handle,
+) -> Option<tokio::sync::oneshot::Sender<()>> {
+    let cancel = socket.try_clone().ok()?;
+    let (done, finished) = tokio::sync::oneshot::channel();
+    tasks.spawn_on(
+        async move {
+            tokio::select! {
+                _ = stop.cancelled() => { let _ = cancel.shutdown(std::net::Shutdown::Both); }
+                _ = finished => {}
+            }
+        },
+        handle,
+    );
+    Some(done)
+}
+
 impl Config {
     pub fn open(shared: &Arc<Shared>, key: Arc<SigningKey>) -> HostResult<Self> {
         let path = shared.root.join("follow.json");
@@ -48,7 +70,7 @@ impl Config {
             return Err("Invalid follow policy".into());
         }
         let mut sources = BTreeSet::new();
-        for link in &config.peers {
+        for link in &mut config.peers {
             let remote = parse_did(&link.server).ok_or("Unknown peer")?;
             let secret = decode_hex::<32>(&link.secret).ok_or("Invalid peer secret")?;
             if link
@@ -60,13 +82,15 @@ impl Config {
             }
             let Some(address) = link.listen else { continue };
             let listener = std::net::TcpListener::bind(address)?;
+            link.listen = Some(listener.local_addr()?);
             listener.set_nonblocking(true)?;
             let listener = tokio::net::TcpListener::from_std(listener)?;
             let key = key.clone();
             let stop = shared.stop.clone();
             let directory = Arc::downgrade(shared);
             let slots = Arc::new(Semaphore::new(config.workers));
-            tokio::spawn(async move {
+            let tasks = shared.tasks.clone();
+            shared.tasks.spawn(async move {
                 loop {
                     let socket = tokio::select! {
                         _=stop.cancelled()=>break,
@@ -77,19 +101,38 @@ impl Config {
                         continue;
                     };
                     let (key, directory, remote) = (key.clone(), directory.clone(), remote.clone());
-                    tokio::task::spawn_blocking(move || {
+                    let Ok(socket) = socket.into_std() else {
+                        continue;
+                    };
+                    let stop = stop.clone();
+                    let Some(done) = interrupt_on_stop(
+                        &socket,
+                        &tasks,
+                        stop.clone(),
+                        &tokio::runtime::Handle::current(),
+                    ) else {
+                        continue;
+                    };
+                    let reader = (tasks.token(), done);
+                    tasks.spawn_blocking(move || {
                         let _slot = slot;
-                        let Ok(socket) = socket.into_std() else {
+                        if stop.is_cancelled() {
                             return;
-                        };
+                        }
                         if socket.set_nonblocking(false).is_err() {
                             return;
                         }
-                        let Ok((_link, calls)) = Peer::open(socket, key, remote, &secret, TIMEOUT)
+                        let Ok((_link, calls)) =
+                            Peer::open_tracked(socket, key, remote, &secret, TIMEOUT, Some(reader))
                         else {
                             return;
                         };
-                        while let Ok(call) = calls.recv_timeout(TIMEOUT) {
+                        while !stop.is_cancelled()
+                            && let Ok(call) = calls.recv_timeout(TIMEOUT)
+                        {
+                            if stop.is_cancelled() {
+                                break;
+                            }
                             let Some(dir) = directory.upgrade() else {
                                 break;
                             };
@@ -333,6 +376,9 @@ impl<'a> Source<'a> {
     /// RULING-PENDING(FOLLOW-43). Public reads name only the peer and
     /// publication. A members-only retry requires the issuer's proof.
     pub fn open(dir: &'a Shared, key: Key) -> Option<Self> {
+        if dir.stop.is_cancelled() {
+            return None;
+        }
         let rt = dir.following.runtime();
         let source = MlDsa65Did::from_digest(key.source);
         let mut proof = vec![];
@@ -343,13 +389,23 @@ impl<'a> Source<'a> {
             .iter()
             .find(|l| l.sources.contains(source.as_str()))
         {
-            let socket = TcpStream::connect_timeout(&link.connect?, TIMEOUT).ok()?;
-            let (peer, _) = Peer::open(
+            let address = link.connect?;
+            let socket = rt.handle.block_on(async {
+                tokio::select! {
+                    _ = dir.stop.cancelled() => None,
+                    result = tokio::time::timeout(TIMEOUT, tokio::net::TcpStream::connect(address)) =>
+                        result.ok()?.ok()?.into_std().ok(),
+                }
+            })?;
+            socket.set_nonblocking(false).ok()?;
+            let done = interrupt_on_stop(&socket, &dir.tasks, dir.stop.clone(), &rt.handle)?;
+            let (peer, _) = Peer::open_tracked(
                 socket,
                 rt.key.clone(),
                 parse_did(&link.server)?,
                 &decode_hex(&link.secret)?,
                 TIMEOUT,
+                Some((dir.tasks.token(), done)),
             )
             .ok()?;
             expires = now().checked_add(5000)?;
@@ -389,6 +445,9 @@ impl<'a> Source<'a> {
     }
 
     pub fn read(&self, hash: Hash) -> Option<Vec<u8>> {
+        if self.directory.stop.is_cancelled() {
+            return None;
+        }
         let Key {
             source,
             lineage,
@@ -415,4 +474,32 @@ impl<'a> Source<'a> {
             .1
         }
     }
+}
+
+#[tokio::test]
+async fn directory_shutdown_interrupts_a_stalled_peer_handshake() {
+    use tokio::io::AsyncReadExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let keys = SigningKey::from_seed(&[1; 32]);
+    let remote = SigningKey::from_seed(&[2; 32]);
+    let config = serde_json::json!({
+        "peers": [{
+            "listen": "127.0.0.1:0",
+            "server": remote.did().as_str(),
+            "secret": "ab".repeat(32)
+        }]
+    });
+    std::fs::write(root.path().join("follow.json"), config.to_string()).unwrap();
+    let directory = crate::directory::Directory::open(root.path(), Default::default()).unwrap();
+    let shared = &directory.shared;
+    shared.following.start(shared, Arc::new(keys)).unwrap();
+    let address = shared.following.runtime().config.peers[0].listen.unwrap();
+    let mut peer = tokio::net::TcpStream::connect(address).await.unwrap();
+    // The worker has sent its hello and is waiting for this peer to answer.
+    peer.read_exact(&mut [0; 4]).await.unwrap();
+    assert!(!shared.tasks.is_empty());
+    directory.shutdown().await;
+    assert!(shared.tasks.is_empty());
+    assert!(tokio::net::TcpStream::connect(address).await.is_err());
 }

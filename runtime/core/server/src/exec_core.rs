@@ -2979,7 +2979,7 @@ impl RowAccess<'_> {
 
         let now = crate::lifecycle::now() / 1000;
         if plan.header.lineage != key.lineage
-            || row.expiry.is_some_and(|t| t < 0 || (t as u64) < now)
+            || row.expiry.is_some_and(|t| t.0 < 0 || (t.0 as u64) < now)
         {
             return None;
         }
@@ -3102,7 +3102,7 @@ fn check_delivery(
                 grant.kind == "read"
                     && grant.resource == target
                     && grant.grantee == Atom::User(name.clone())
-                    && grant.deadline.is_none_or(|deadline| now < deadline)
+                    && grant.deadline.is_none_or(|deadline| now < deadline.0)
             })
         });
         granted

@@ -66,6 +66,7 @@ impl LocalCollection {
 #[derive(Default)]
 pub(super) struct CollectionIndex {
     pub positions: PlanTable<ScalarKey, usize>,
+    pub scanned: usize,
     heights: [u16; commonfabric_core_oplib::collections::MAX_DEPTH],
     aliases: usize,
 }

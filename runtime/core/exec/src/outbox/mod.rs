@@ -137,7 +137,7 @@ impl OutboxCheck<'_> {
         principal: PrincipalId,
         sink: SinkId,
         grant: GrantId,
-        now: i64,
+        now_ms: i64,
     ) -> bool {
         role(principal, roles).is_some_and(Role::can_write)
             && labels.grant(&grant).is_some_and(|g| {
@@ -145,7 +145,7 @@ impl OutboxCheck<'_> {
                     && g.resource == sink
                     && g.grantee == Atom::User((self.subject)(&principal.0))
                     && g.deadline
-                        .is_none_or(|end| u64::try_from(now).is_ok_and(|t| t < end))
+                        .is_none_or(|end| u64::try_from(now_ms).is_ok_and(|t| t < end.millis()))
             })
     }
 
@@ -171,8 +171,10 @@ impl OutboxCheck<'_> {
             .checked_add(1)
             .ok_or(Error::Format("Batch limit reached"))?;
         let bindings = RefCell::new(Vec::new());
+        let staged = RefCell::new(Vec::new());
         let invalid = std::cell::Cell::new(false);
         let mut handler = |event: &QueuedEvent, view: &mut OverlayView<'_>| {
+            staged.borrow_mut().clear();
             let (mut overlay, requests) = run(event, view)?;
             invalid.set(!overlay.outbox.is_empty());
             for request in requests {
@@ -215,7 +217,7 @@ impl OutboxCheck<'_> {
                     principal: event.principal,
                     expires_at_ms: request.expires_at_ms,
                 });
-                bindings.borrow_mut().push((
+                staged.borrow_mut().push((
                     key,
                     event.admitted_at_ms,
                     sink.repeatable,
@@ -238,10 +240,11 @@ impl OutboxCheck<'_> {
             if let Some(other) = options.check.as_deref_mut() {
                 other.check(event, view, overlay)?;
             }
+            bindings.borrow_mut().extend(staged.take());
             Ok(())
         };
         let plane = options.write_plane.take();
-        let staged = &bindings;
+        let committed = &bindings;
         sequencer.submit(
             events,
             &mut handler,
@@ -253,7 +256,7 @@ impl OutboxCheck<'_> {
                     } else if !records.is_empty() {
                         return Err(Error::Format("Missing plane writer"));
                     }
-                    for (key, time, repeatable, binding) in staged.take() {
+                    for (key, time, repeatable, binding) in committed.take() {
                         bind(writer, batch, key, time, repeatable, &binding)?;
                     }
                     Ok(())
@@ -273,12 +276,12 @@ impl OutboxCheck<'_> {
         &self,
         store: &Store,
         request: &Request,
-        now: i64,
+        now_ms: i64,
     ) -> std::result::Result<&SinkSpec, Failure> {
         if request.canceled {
             return Err(Failure::Canceled);
         }
-        if now >= request.expires_at_ms {
+        if now_ms >= request.expires_at_ms {
             return Err(Failure::Expired);
         }
         if !request.digest_matches() {
@@ -301,7 +304,7 @@ impl OutboxCheck<'_> {
                 request.principal,
                 request.sink_id,
                 request.binding.grant,
-                now,
+                now_ms,
             )
         {
             return Err(Failure::Denied);

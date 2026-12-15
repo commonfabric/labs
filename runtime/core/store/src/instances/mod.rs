@@ -436,6 +436,7 @@ impl Writer<'_> {
                     db.execute("DELETE FROM captured_verbs WHERE child=?", [child])?;
                     db.execute("DELETE FROM bindings WHERE instance=?", [child])?;
                     db.execute("DELETE FROM instance_labels WHERE instance=?", [child])?;
+                    db.execute("DELETE FROM linked_instances WHERE id=?", [child])?;
                     db.execute("DELETE FROM instances WHERE id=?", [child])?;
                     pending.push(Id::from_bytes(child));
                 }

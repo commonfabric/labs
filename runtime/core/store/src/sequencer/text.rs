@@ -373,14 +373,20 @@ pub(super) fn write(db: &Database, batch: i64, op: &Operation) -> Result<()> {
                 "INSERT OR REPLACE INTO text_heads VALUES (?,?,?)",
                 params![key, row_key(field.relation, field.row), version],
             )?;
-            if let Some(first) = edit.changes().first() {
-                for mut a in positions(db, *field, first.from)? {
+            for mut a in positions(db, *field, 0)? {
+                if edit
+                    .changes()
+                    .first()
+                    .is_some_and(|first| a.offset >= first.from)
+                {
                     a.offset = edit
                         .position(a.offset, a.right)
                         .map_err(|_| Error::Format("Inconsistent anchor"))?;
-                    a.field_label = *label;
-                    save(db, *field, a)?;
+                } else if a.field_label == *label {
+                    continue;
                 }
+                a.field_label = *label;
+                save(db, *field, a)?;
             }
         }
         Operation::Anchor { field, anchor } => save(db, *field, *anchor)?,
@@ -402,6 +408,10 @@ pub(crate) fn remove(db: &Database, relation: RelationKey, row: RowId) -> Result
     let id = row_key(relation, row);
     db.execute(
         "DELETE FROM text_anchors WHERE owner=?1 OR source=?1",
+        [&id],
+    )?;
+    db.execute(
+        "DELETE FROM text_ops WHERE field IN (SELECT field FROM text_heads WHERE source=?)",
         [&id],
     )?;
     db.execute("DELETE FROM text_heads WHERE source=?", [id])?;

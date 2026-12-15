@@ -61,9 +61,9 @@ interface Journal {
   timestamp: number;
 }
 
-/** The host supplies the owner, one private directory header and its rows. */
+/** The owner's private directory and activity. */
 interface HomeInput {
-  /** The first header mounts the owner view even when all its lists are empty. */
+  /** Optional custom heading for the owner's directory. */
   directory: PerSpace<Private<Default<{ label: string }[], []>>>;
 
   shared: PerSpace<Private<Default<SharedSpace[], []>>>;

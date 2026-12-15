@@ -19,7 +19,7 @@ pub struct Grant {
     pub kind: String,
     pub resource: [u8; 32],
     pub grantee: Atom,
-    pub deadline: Option<u64>,
+    pub deadline: Option<crate::TimestampSecs<u64>>,
 }
 
 /// Identifies a used approval or capability in its confidentiality class.

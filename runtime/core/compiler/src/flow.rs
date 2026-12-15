@@ -470,8 +470,12 @@ pub(crate) fn derive(
                             // A resolved local handle has no parameter number. Its
                             // stored fields are covered by the callee's relation
                             // effects. Keep possible parameter origins as for RowGet.
-                            if (arg.0 as usize) < block.parameters.len() {
-                                to.entry(ParameterId(arg.0)).or_default().extend(fields);
+                            if (arg.0 as usize) < b.parameters.len()
+                                && (origin(*arg).0 as usize) < block.parameters.len()
+                            {
+                                to.entry(ParameterId(origin(*arg).0))
+                                    .or_default()
+                                    .extend(fields);
                             } else {
                                 for (i, &ty) in block.parameters.iter().enumerate() {
                                     if ty == types[arg.0 as usize] {

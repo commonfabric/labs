@@ -301,3 +301,36 @@ fn legacy_head_validates_partitions_untouched_by_the_last_batch() {
     drop(db);
     reject();
 }
+
+#[test]
+fn torn_uncommitted_tail_and_zero_stop_marker_reopen_twice() {
+    let directory = tempfile::tempdir().unwrap();
+    let (source, wal, size) = committed_files(directory.path());
+    for (index, offset) in [0, 8, 24].into_iter().enumerate() {
+        let target = directory.path().join(format!("tail-{index}"));
+        let mut damaged = wal.clone();
+        let mut frame = wal[32..32 + size].to_vec();
+        frame[4..8].fill(0);
+        if offset == 0 {
+            frame[..4].fill(0);
+        } else {
+            frame[offset] ^= 0x80;
+        }
+        damaged.extend(frame);
+        copy_without_index(&source, &target, &damaged);
+        for _ in 0..2 {
+            let mut space = lifecycle(&target, 16);
+            assert_eq!(wake(&mut space, &target).unwrap().durable().batch, 4);
+        }
+    }
+}
+
+#[test]
+fn zero_wal_magic_discards_the_unsynced_cycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("empty");
+    drop(Store::open(&path).unwrap());
+    fs::write(sidecar(&path, "-wal"), [0; 64]).unwrap();
+    drop(Store::open(&path).unwrap());
+    Store::open(&path).unwrap();
+}

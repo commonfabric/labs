@@ -193,7 +193,7 @@ fn grant(id: u8, kind: &str, viewer: &str, deadline: Option<u64>) -> Grant {
         kind: kind.into(),
         resource: RESOURCE,
         grantee: user(viewer),
-        deadline,
+        deadline: deadline.map(commonfabric_core_store::TimestampSecs),
     }
 }
 
@@ -339,7 +339,7 @@ fn t_label_3_reopens_exact_atoms_clauses_and_row_label_components() {
                     link,
                 },
             );
-            row.expiry = Some(55);
+            row.expiry = Some(commonfabric_core_store::TimestampSecs(55));
             tx.upsert_row(RELATION, &row)?;
             Ok([0, rich_class, ttl_class, timed_class, link])
         })
@@ -442,7 +442,7 @@ fn t_label_3_reopens_exact_atoms_clauses_and_row_label_components() {
                 }
             );
             assert_eq!(row.field_labels[&10], ids[1]);
-            assert_eq!(verdicts(&mut labels, row.expiry.unwrap() as u64), before);
+            assert_eq!(verdicts(&mut labels, row.expiry.unwrap().0 as u64), before);
             Ok(())
         })
         .unwrap();
@@ -526,7 +526,7 @@ fn decision_matrix(
                     grant.kind == kind
                         && grant.resource == RESOURCE
                         && grant.grantee == facts[0]
-                        && grant.deadline.is_none_or(|deadline| time <= deadline)
+                        && grant.deadline.is_none_or(|deadline| time <= deadline.0)
                 })
             };
             let released = grant_for(1, "release")
@@ -1379,7 +1379,7 @@ fn reopens_independent_exchange_deadlines_with_the_same_class_id() {
             ..Default::default()
         },
     );
-    rewritten.expiry = Some(20);
+    rewritten.expiry = Some(commonfabric_core_store::TimestampSecs(20));
     assert!(matches!(
         labels.write(&mut store, |tx| tx.upsert_row(RELATION, &rewritten)),
         Err(Error::Write(
@@ -1432,7 +1432,7 @@ fn equal_classes_keep_independent_deadlines_at_each_row_position() {
                 },
             );
             row.field_labels.insert(10, class);
-            row.expiry = Some(30);
+            row.expiry = Some(commonfabric_core_store::TimestampSecs(30));
             tx.upsert_row_with_deadlines(
                 RELATION,
                 &row,
@@ -1486,7 +1486,7 @@ fn shared_row_writes_clear_exact_deadlines_on_delete_and_replace() {
                     ..Default::default()
                 },
             );
-            row.expiry = Some(20);
+            row.expiry = Some(commonfabric_core_store::TimestampSecs(20));
             tx.upsert_row_with_deadlines(
                 RELATION,
                 &row,
@@ -1553,7 +1553,7 @@ fn opening_the_old_deadline_layout_preserves_class_wide_bindings() {
                     ..Default::default()
                 },
             );
-            row.expiry = Some(20);
+            row.expiry = Some(commonfabric_core_store::TimestampSecs(20));
             row.field_labels.insert(10, class);
             tx.upsert_row_with_deadlines(
                 RELATION,

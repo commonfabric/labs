@@ -261,12 +261,12 @@ impl<'a> Lower<'a, '_> {
                     .active
                     .iter()
                     .find(|(_, v)| **v == id.0)
-                    .unwrap()
+                    .ok_or_else(|| Error::error("", "PLAN-45", "missing handler owner"))?
                     .0
                     .clone();
                 let floor = self
                     .policy(&format!("{owner}.{name}"), field, "Confidential")?
-                    .unwrap();
+                    .ok_or_else(|| Error::error("", "PLAN-45", "missing event policy"))?;
                 self.plan
                     .interface
                     .event_floors
@@ -432,7 +432,10 @@ impl<'a> Lower<'a, '_> {
                         if slot.writable.is_none()
                             && self
                                 .applications
-                                .range(body.body.span.start..body.body.span.end)
+                                .range(
+                                    (f.file.clone(), body.body.span.start)
+                                        ..(f.file.clone(), body.body.span.end),
+                                )
                                 .next()
                                 .is_some()
                             && matches!(
@@ -1993,7 +1996,9 @@ impl<'a> Lower<'a, '_> {
                         && output
                             .fields()
                             .is_some_and(|fields| fields.contains_key("[UI]"))
-                        && self.applications.contains_key(&c.span.start)
+                        && self
+                            .applications
+                            .contains_key(&(f.file.clone(), c.span.start))
                     {
                         continue;
                     }

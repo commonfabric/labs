@@ -29,6 +29,7 @@ pub(crate) fn validate(path: &Path) -> Result<u64> {
     if len < HEADER as u64 {
         if len != 0 {
             file.set_len(0)?;
+            file.sync_all()?;
         }
         return Ok(0);
     }
@@ -37,6 +38,11 @@ pub(crate) fn validate(path: &Path) -> Result<u64> {
     let error = |offset| Error::WalCorrupt { offset };
     let mut checksum = Checksum {
         big_endian: match be(&header[..4]) {
+            0 => {
+                file.set_len(0)?;
+                file.sync_all()?;
+                return Ok(HEADER as u64);
+            }
             0x377f_0682 => false,
             0x377f_0683 => true,
             _ => return Err(error(0)),
@@ -63,21 +69,24 @@ pub(crate) fn validate(path: &Path) -> Result<u64> {
     // frame, including when the WAL holds only a header and a partial frame.
     let mut reader = BufReader::new(file.by_ref().take(frames * frame_size));
     let mut committed_end = HEADER as u64;
+    let mut damaged = None;
     for item in 0..frames {
         let offset = HEADER as u64 + item * frame_size;
         reader.read_exact(&mut frame)?;
-        // The VFS removes old frames before publishing a new WAL header.
-        // The frame checksum excludes its salts, so a mismatch is ambiguous
-        // even when the checksum is valid.
-        if frame[8..16] != header[16..24] || be(&frame[..4]) == 0 {
-            return Err(error(offset));
+        // The VFS can invalidate the entire unsynced suffix with one zero page number.
+        if be(&frame[..4]) == 0 {
+            break;
         }
         checksum.add(&frame[..8]);
         checksum.add(&frame[FRAME_HEADER..]);
-        if !checksum.matches(&frame[16..24]) {
-            return Err(error(offset));
+        if frame[8..16] != header[16..24] || !checksum.matches(&frame[16..24]) {
+            damaged.get_or_insert(offset);
         }
+        // A later commit marker makes damage in its transaction fatal.
         if be(&frame[4..8]) != 0 {
+            if let Some(offset) = damaged {
+                return Err(error(offset));
+            }
             committed_end = offset + frame_size;
         }
     }
@@ -86,6 +95,7 @@ pub(crate) fn validate(path: &Path) -> Result<u64> {
     let bytes_read = file.stream_position()?;
     if committed_end < len {
         file.set_len(committed_end)?;
+        file.sync_all()?;
     }
     Ok(bytes_read)
 }
