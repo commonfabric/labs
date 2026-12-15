@@ -2,8 +2,8 @@
  * Joining a FabriChat room. A room in a space of its own is that space's root,
  * and keeps the space's participants itself: anyone added through
  * `addParticipant` is listed before they write anything, once. A space's own
- * chat lists its space's participants, of which `#default` resolves none here,
- * then those who joined the chat itself.
+ * chat keeps no roster: it lists its space's root's participants, and an add
+ * goes to that root, of which there is none here, so it lands nowhere.
  */
 import {
   action,
@@ -51,9 +51,10 @@ export default pattern(() => {
     alice.addParticipant.send({ profile: bobProfile })
   );
 
-  // A space's own chat, which has no `about`.
+  // A space's own chat, which has no `about`, and no container here.
+  const chatRecords = freshRecords();
   const chat = FabriChatRoomCore(
-    { myProfile: aliceProfile, ...freshRecords() } as RoomArg,
+    { myProfile: aliceProfile, ...chatRecords } as RoomArg,
   );
   const action_add_bob_to_chat = action(() =>
     chat.addParticipant.send({ profile: bobProfile })
@@ -61,7 +62,7 @@ export default pattern(() => {
 
   return {
     [TESTS]: [
-      { assertion: assert(() => alice.participants.length === 0) },
+      { assertion: assert(() => (alice.participants ?? []).length === 0) },
       // Anyone may add a profile, which is listed once however often it is
       // added, in the order each was first added.
       { action: action_add_alice },
@@ -69,19 +70,20 @@ export default pattern(() => {
       { action: action_add_bob },
       {
         assertion: assert(() =>
-          alice.participants.length === 2 &&
-          equals(alice.participants[0], aliceProfile) &&
-          equals(alice.participants[1], bobProfile)
+          (alice.participants ?? []).length === 2 &&
+          equals((alice.participants ?? [])[0], aliceProfile) &&
+          equals((alice.participants ?? [])[1], bobProfile)
         ),
       },
 
-      // A space's own chat lists whoever joined it.
-      { assertion: assert(() => chat.participants.length === 0) },
+      // A space's own chat with no root to join lists no one, and an add
+      // to it writes nothing into the roster it holds.
+      { assertion: assert(() => (chat.participants ?? []).length === 0) },
       { action: action_add_bob_to_chat },
       {
         assertion: assert(() =>
-          chat.participants.length === 1 &&
-          equals(chat.participants[0], bobProfile)
+          (chat.participants ?? []).length === 0 &&
+          chatRecords.roster.get().items === undefined
         ),
       },
     ],

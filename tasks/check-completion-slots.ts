@@ -58,6 +58,10 @@ export const NO_CANDIDATES = new Map<string, string>([
     "a version number from the index's owner-only history (cf pattern history)",
   ],
   [
+    "pattern delete:version",
+    "a version number from the index's owner-only history (cf pattern history)",
+  ],
+  [
     "space invite redeem:invite-id",
     "an opaque invitation ID supplied with the code",
   ],
@@ -133,6 +137,10 @@ export const NO_CANDIDATES = new Map<string, string>([
 export const NO_OPTION_CANDIDATES = new Map<string, string>([
   ["fetch:method", "any HTTP method the route takes"],
   [
+    "pattern delete:lineage",
+    "an opaque lineage id from cf pattern history --json",
+  ],
+  [
     "pattern link:number",
     "a shared version number, which cf pattern history lists",
   ],
@@ -155,6 +163,18 @@ export const NO_OPTION_CANDIDATES = new Map<string, string>([
   [
     "piece follow:expect-revision",
     "the revision head the caller inspected, or none",
+  ],
+  [
+    "piece setsrc:expect",
+    "the pattern the caller read the piece running",
+  ],
+  [
+    "piece setsrc:expect-revision",
+    "the revision head the caller read, or none",
+  ],
+  [
+    "piece setsrc:revision-id",
+    "an id the caller mints for the revision the update appends",
   ],
   [
     "piece setsrc:origin",
@@ -330,7 +350,6 @@ export const NO_OPTION_CANDIDATES = new Map<string, string>([
     "main-export",
     "an export name inside a pattern file, which needs the file compiled",
   ],
-  ["filename", "a display name for what `cf view` is rendering"],
   // The commands where an option a provider answers elsewhere means something
   // else. `--from` and `--to` bound a range of commits here, where on
   // `space clone` they name a snapshot file and a destination directory.

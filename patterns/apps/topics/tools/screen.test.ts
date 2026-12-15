@@ -1,6 +1,6 @@
 import { expect } from "@std/expect";
 import { unicodeWidth } from "@std/cli/unicode-width";
-import { stripAnsi } from "@commonfabric/cli/view/ansi";
+import { stripAnsi } from "@commonfabric/cli/tui/ansi";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import type { TopicEvent } from "./events.ts";

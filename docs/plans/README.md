@@ -44,11 +44,12 @@ a record: archive it to `docs/history/plans/` following the procedure in
   accepted review fully covers keeps the delegating run's binding. Only the
   reviewed bytes are cleared: what the run reads while it works stays treated
   as injectable.
-- [Joining a Loom lists you in it](social-space-join-as-viewer.md) is a
-  stopgap so that a browser host's guests are named on a Loom's roster: the
-  host lists its guest through the existing `addParticipant`, and then the Loom
-  root exports `joinAsViewer`. READ link guests, people with several profiles,
-  rooms and older roots stay as the plan's accepted limits.
+- [Joining a social space lists you in it](social-space-join-as-viewer.md) is
+  a stopgap so that a browser host's guests are named on a Loom's roster: the
+  host lists its guest through the existing `addParticipant`, and then every
+  social-space root, the Loom root, the default app and the FabriChat room,
+  exports one `joinAsViewer`. READ link guests, people with several profiles
+  and older roots stay as the plan's accepted limits.
 - [CFC spec correspondence process](cfc-spec-correspondence-process.md)
   gives agents the procedure for changing Contextual Flow Control here: read
   the specification first, classify the change as host arrangement, conforming
@@ -159,7 +160,7 @@ a record: archive it to `docs/history/plans/` following the procedure in
   roughly twenty clicks, which is waiting rather than compute.
 - [One way to render Markdown](markdown-rendering.md) brings the three modules
   that render `marked` tokens — the `<cf-markdown>` component, the harness
-  console, and the `cf` pager — onto one character reference decoder and one URL
+  console, and CLI terminal UIs — onto one character reference decoder and one URL
   policy, and asks whether the two Lit renderers should share their token walk.
 - [Cast-free patterns](cast-free-patterns.md) sequences shared type and API
   repairs, migration of authored patterns and their tests, and enforcement
@@ -175,9 +176,6 @@ a record: archive it to `docs/history/plans/` following the procedure in
   exemplar board — a naming library, a member namespace the CLI and the shell
   resolve as `top/42`, and `#42` in the editor — proven against the Topics
   shape by a test-only board, and grafted onto Topics once, at the end.
-- [`cf view` language and syntax coverage](cf-view-language-coverage.md)
-  orders the remaining language, data, build, and configuration formats needed
-  for honest coverage of the active organization repositories.
 - [cf-harness Codex subscription authentication](cf-harness-codex-subscription-auth.md)
   tracks the remaining shipping gates after the core implementation.
 - [CFC exchange-rule authoring](cfc-exchange-rule-authoring.md) tracks the

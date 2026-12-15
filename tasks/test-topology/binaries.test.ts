@@ -1,7 +1,7 @@
 import { expect } from "@std/expect";
 import { serverExecutionCiLane } from "../server-execution-ci.ts";
 import { loadBinarySuites } from "./binaries.ts";
-import type { Suite } from "./suite.ts";
+import type { Suite } from "@commonfabric/ci/suite";
 import { describe, it } from "@commonfabric/test-support/test";
 
 const suites = loadBinarySuites();
@@ -57,9 +57,15 @@ describe("the binary build suites", () => {
       { root: "/repo", outputDir: "/out", spoolDir: "/spool" },
     );
     return invocations.then((made) => {
-      expect(made.length).toBe(2);
-      expect(made[0]!.command).toContain("build-binary cf");
-      expect(made[1]!.command).toContain("build-binary toolshed");
+      expect(made.map((invocation) => invocation.exitStatus)).toEqual([
+        { k: "gate", s: "repo", n: "build-binary cf" },
+        { k: "gate", s: "repo", n: "build-binary toolshed" },
+      ]);
+      expect(made[0]!.command.slice(1)).toEqual([
+        "task",
+        "build-binaries",
+        "cf",
+      ]);
     });
   });
 

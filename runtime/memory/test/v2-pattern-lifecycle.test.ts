@@ -250,6 +250,20 @@ describe("pattern.lifecycle", () => {
           ?.patternLifecycleScopes,
       ).toBe(false);
     });
+
+    it("advertises that `setsrc` takes a revision pin and a revision id, and parses an older server's silence as `false`", async () => {
+      const server = serverWith();
+      server.setPatternLifecycleHandler(recording().handler);
+      expect((await greet(server)).hello.flags.patternLifecycleRevisions)
+        .toBe(true);
+      expect(
+        parseMemoryProtocolFlags({
+          patternLifecycle: true,
+          patternLifecycleOrigins: true,
+          patternLifecycleScopes: true,
+        })?.patternLifecycleRevisions,
+      ).toBe(false);
+    });
   });
 
   describe("request", () => {
@@ -662,6 +676,60 @@ describe("pattern.lifecycle", () => {
         expect(calls).toEqual([]);
       } finally {
         await client.close();
+      }
+    });
+
+    it("refuses a request without sending on a connection whose server did not advertise a flag it requires, and sends it on one that did", async () => {
+      const server = testServer();
+      const { calls, handler } = recording();
+      server.setPatternLifecycleHandler(handler);
+      // The same server, with the flag left out of the `hello` its
+      // connection answers, as a server built before the flag answers.
+      const older = {
+        connect: (
+          send: (message: ServerMessage, payload?: string) => void,
+          ...rest: unknown[]
+        ) =>
+          (server.connect as (...args: unknown[]) => {
+            receive(payload: string): Promise<void>;
+            close(): void;
+          })((message: ServerMessage, payload?: string) => {
+            if (message.type !== "hello.ok") return send(message, payload);
+            const { patternLifecycleRevisions: _, ...flags } = message.flags;
+            send({ ...message, flags } as ServerMessage);
+          }, ...rest),
+      };
+      const requires = [{
+        flag: "patternLifecycleRevisions" as const,
+        code: "revision-unsupported",
+        message: "not on this connection",
+      }];
+      const current = await mounted(server);
+      const client = await connect({ transport: loopback(older) });
+      try {
+        const session = await client.mount(
+          SPACE,
+          {},
+          testSessionOpenAuthFactory,
+        );
+        const refused = await session.runPatternLifecycle("setsrc", {
+          piece: "p",
+        }, { requires }).then(
+          () => undefined,
+          (error: Error & { code?: string }) => error,
+        );
+        expect(refused?.name).toBe("PatternLifecycleRefusal");
+        expect(refused?.code).toBe("revision-unsupported");
+        expect(refused?.message).toBe("not on this connection");
+        expect(calls).toEqual([]);
+
+        await current.session.runPatternLifecycle("setsrc", { piece: "p" }, {
+          requires,
+        });
+        expect(calls).toHaveLength(1);
+      } finally {
+        await client.close();
+        await current.client.close();
       }
     });
 

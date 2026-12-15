@@ -9,7 +9,7 @@ reason: "Point-in-time measurements of the shipped cf view CSS path, its coverag
 
 This report records what the `cf view` CSS language costs, measured against
 the operating maximums in the
-[`cf view` language coverage plan](../../../plans/cf-view-language-coverage.md),
+[`cf view` language coverage plan](../../plans/cf-view-language-coverage.md),
 how well it covers the CSS files in the organization's repositories, and how
 the Lezer CSS parser that the UI package pins compares. CSS runs on the shared
 Tree-sitter adapter with the official grammar from `tree-sitter-css` 0.25.0. It

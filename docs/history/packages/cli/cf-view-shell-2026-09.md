@@ -9,7 +9,7 @@ reason: "Point-in-time measurements of the shipped cf view shell path, and of le
 
 This report records what the `cf view` shell language costs, measured against
 the operating maximums in the
-[`cf view` language coverage plan](../../../plans/cf-view-language-coverage.md),
+[`cf view` language coverage plan](../../plans/cf-view-language-coverage.md),
 and how well it covers the shell scripts in the organization's repositories.
 Shell runs on the shared Tree-sitter adapter with the official Bash grammar,
 `tree-sitter-bash` 0.25.1, which also parses POSIX shell.

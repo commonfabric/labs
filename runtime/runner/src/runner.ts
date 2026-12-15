@@ -2140,7 +2140,10 @@ export class PatternSetupPostCommitError extends Error {
 
 /** Options which constrain and annotate an atomic pattern setup. */
 export interface RunSyncedOptions {
-  /** Pattern pointer which must still be current inside the transaction. */
+  /**
+   * Pattern pointer which must still be current inside the transaction; a
+   * setup that finds another throws {@link PIECE_SOURCE_MOVED}.
+   */
   expectedPatternIdentity?: { identity: string; symbol: string };
   /** Invariant over the argument stored before setup changes it. */
   validateCurrentArgument?: (argumentCell: Cell<unknown>) => void;
@@ -11109,9 +11112,7 @@ export class Runner {
         current === undefined ||
         patternIdentityKey(current) !== patternIdentityKey(expected)
       ) {
-        throw new Error(
-          "piece pattern changed while the source update was compiling",
-        );
+        throw new PieceSourceMovedError();
       }
     };
     if (givenTx) {
@@ -19381,14 +19382,57 @@ export function normalizePieceSourceOrigin(
 /**
  * What a source transition throws when the piece is no longer on the state
  * the transition was prepared against — checked before the write and again
- * inside the transaction that commits it.
- *
- * Exported because a caller that pinned an expected reference has to tell
- * this apart from an operational failure, and matching on a copy of the text
- * is how the two silently drift.
+ * inside the transaction that commits it — and what a setup throws when the
+ * piece is no longer on the pattern its `expectedPatternIdentity` names. Both
+ * are the same fact to a caller: something else moved the piece's source
+ * after this write read it. It is the message of {@link PieceSourceMovedError},
+ * the error both throw, which is what a caller tells the refusal by.
  */
 export const PIECE_SOURCE_MOVED =
   "piece source changed while the source transition was being prepared";
+
+/**
+ * The error a source transition or a setup throws for
+ * {@link PIECE_SOURCE_MOVED}, whose message it carries. A caller tells it
+ * from every other failure with {@link isPieceSourceMoved}, by what threw it,
+ * never by its text: a compiler diagnostic or a schema message can quote the
+ * text too.
+ */
+export class PieceSourceMovedError extends Error {
+  /** Constructs the refusal; its message is {@link PIECE_SOURCE_MOVED}. */
+  constructor() {
+    super(PIECE_SOURCE_MOVED);
+    this.name = "PieceSourceMovedError";
+  }
+}
+
+/**
+ * Whether `error`, or an error its `cause` chain holds, is a
+ * {@link PieceSourceMovedError}: the transaction it came from was refused
+ * because something else moved the piece's source after it read it.
+ */
+export function isPieceSourceMoved(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  for (
+    let current: unknown = error;
+    current instanceof Error && !seen.has(current);
+    current = current.cause
+  ) {
+    if (current instanceof PieceSourceMovedError) return true;
+    seen.add(current);
+  }
+  return false;
+}
+
+/**
+ * What a source transition throws when the piece's source log already holds
+ * the revision id the transition would append, which a caller that chose the
+ * id (`PatternUpdateOptions.revisionId`) reads as its own earlier write, or
+ * another's, holding that id. That caller learns whether the id is held from
+ * the log itself, not from this text, which a diagnostic can quote.
+ */
+export const PIECE_SOURCE_REVISION_EXISTS =
+  "piece source revision ID already exists";
 
 /**
  * The reason a transition marked `requireLaterRelease` is refused: by the time
@@ -19402,6 +19446,37 @@ export const PIECE_SOURCE_MOVED =
 export const PIECE_RELEASE_OVERTAKEN =
   "the piece's source was confirmed at a later release while the update was " +
   "being prepared";
+
+/**
+ * The error a transition marked `requireLaterRelease` throws for
+ * {@link PIECE_RELEASE_OVERTAKEN}, whose message it carries. The caller that
+ * set the requirement tells it from every other failure with
+ * {@link isPieceReleaseOvertaken}, by what threw it, never by its text.
+ */
+export class PieceReleaseOvertakenError extends Error {
+  /** Constructs the refusal; its message is {@link PIECE_RELEASE_OVERTAKEN}. */
+  constructor() {
+    super(PIECE_RELEASE_OVERTAKEN);
+    this.name = "PieceReleaseOvertakenError";
+  }
+}
+
+/**
+ * Whether `error`, or an error its `cause` chain holds, is a
+ * {@link PieceReleaseOvertakenError}.
+ */
+export function isPieceReleaseOvertaken(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  for (
+    let current: unknown = error;
+    current instanceof Error && !seen.has(current);
+    current = current.cause
+  ) {
+    if (current instanceof PieceReleaseOvertakenError) return true;
+    seen.add(current);
+  }
+  return false;
+}
 
 /**
  * The latest release time known for the source `resultCell` runs, `running`:
@@ -19487,7 +19562,7 @@ export async function preparePieceSourceTransitionBaseline(
     current === undefined ||
     !samePieceSourceSnapshot(current, expected)
   ) {
-    throw new Error(PIECE_SOURCE_MOVED);
+    throw new PieceSourceMovedError();
   }
   const baseline = {
     kind: "retain" as const,
@@ -19545,7 +19620,7 @@ export function applyPieceSourceTransition(
     current === undefined ||
     !samePieceSourceSnapshot(current, transition.expected)
   ) {
-    throw new Error(PIECE_SOURCE_MOVED);
+    throw new PieceSourceMovedError();
   }
   // Read before anything below writes: the reconciliation record this
   // transition clears may be the only place the latest time is kept.
@@ -19555,15 +19630,14 @@ export function applyPieceSourceTransition(
     (transition.releasedAt === undefined || knownReleasedAt === undefined ||
       knownReleasedAt >= transition.releasedAt)
   ) {
-    throw new Error(PIECE_RELEASE_OVERTAKEN);
+    throw new PieceReleaseOvertakenError();
   }
   const history = getPieceSourceRevisions(candidate);
   if (
     history.some((revision) => revision.revisionId === transition.revisionId)
   ) {
     throw new Error(
-      `piece source revision ID already exists: ` +
-        `\`${transition.revisionId}\``,
+      `${PIECE_SOURCE_REVISION_EXISTS}: \`${transition.revisionId}\``,
     );
   }
 
@@ -19654,7 +19728,7 @@ export function applyPieceSourceTransition(
         recorded,
       )
     ) {
-      throw new Error(PIECE_SOURCE_MOVED);
+      throw new PieceSourceMovedError();
     }
     next = runtime.patternManager.stageSourceUpdate(
       options.sourceUpdate,

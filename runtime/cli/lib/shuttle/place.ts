@@ -30,7 +30,7 @@
 import type { CellScope, LinkScope, ReferenceMember } from "@commonfabric/api";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import type { MemorySpace } from "@commonfabric/memory/interface";
-import { glyphFor } from "../view/display.ts";
+import { glyphFor } from "../tui/display.ts";
 import {
   CELL_SCOPE_VALUES,
   encodeJsonPointer,
@@ -420,7 +420,7 @@ export function holdsControlCharacter(text: string): boolean {
  * inert: every character survives, and the ones a terminal would act on
  * survive as the picture of themselves.
  *
- * The glyph is `lib/view/display.ts`'s, which is this package's answer to the
+ * The glyph is `lib/tui/display.ts`'s, which is this package's answer to the
  * question already and draws exactly this class — C0 as `U+2400` plus the
  * code, `DEL` as its own picture, and C1 as the substitute. A glyph is what a
  * message wants and an escape is what a value wants;

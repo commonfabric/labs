@@ -920,16 +920,47 @@ describe("recent-commits", () => {
         // request, and the arrow to the pull request that landed the commit.
         const key = `labs-${"3".repeat(40)}`;
         expect(rowsOf(view.extra)[0]).toContain(
-          `<span class="evtxt"><a data-focus-key="title-${key}-0" href="https://github.com/${REPO}/actions/runs/3" target="_blank" rel="noopener">labs · green · labs c </a><a class="pr" data-focus-key="title-${key}-1" href="https://github.com/${REPO}/pull/3" target="_blank" rel="noopener">(#3)</a></span>`,
+          `<span class="evtxt"><a data-focus-key="title-${key}-0" href="https://github.com/${REPO}/actions/runs/3" target="_blank" rel="noopener">labs · labs c </a><a class="pr" data-focus-key="title-${key}-1" href="https://github.com/${REPO}/pull/3" target="_blank" rel="noopener">(#3)</a></span>`,
         );
         expect(rowsOf(view.extra)[0]).toContain(
           `<a class="evarrow" data-focus-key="pr-arrow-${key}" href="https://github.com/${REPO}/pull/3" target="_blank" rel="noopener" aria-label="Open landed change on GitHub">↗</a>`,
         );
-        expect(rowsOf(view.extra)[2]).toContain("weaver · green · ");
-        // The list's scroll position carries over live updates.
-        expect(view.extra).toContain(
-          '<div class="evscroll" data-focus-key="commits">',
+        expect(rowsOf(view.extra)[2]).toContain("weaver · weaver b ");
+        // The dot alone says how the run went, in its shape and color and,
+        // for a pointer or a screen reader, in words; the text does not.
+        expect(rowsOf(view.extra)[0]).toContain(
+          `<span class="dot green" role="img" aria-label="green" title="green"></span>`,
         );
+        expect(view.extra).not.toContain("· green ·");
+      });
+
+      it("names a failed run and a running one in their dots, and in no row's text", async () => {
+        const view = await createRecentCommits().collect(
+          ctx((repo) =>
+            repo === REPO
+              ? [
+                run({
+                  id: 2,
+                  head_sha: "b".repeat(40),
+                  created_at: "2026-09-30T11:00:00Z",
+                  status: "in_progress",
+                  conclusion: null,
+                  run_attempt: 2,
+                }),
+                run({ conclusion: "timed_out" }),
+              ]
+              : []
+          ),
+        );
+        const [going, failed] = rowsOf(view.extra);
+        expect(going).toContain(
+          `<span class="dot run" role="img" aria-label="running · attempt 2" title="running · attempt 2"></span>`,
+        );
+        expect(failed).toContain(
+          `<span class="dot red" role="img" aria-label="timed_out" title="timed_out"></span>`,
+        );
+        expect(view.extra).not.toContain("· running");
+        expect(view.extra).not.toContain("· timed_out");
       });
 
       it("dates a row, with a UTC fallback and a viewer-local marker", async () => {
@@ -1095,7 +1126,7 @@ describe("recent-commits", () => {
         expect(labs).toContain(
           `<time class="t" datetime="2026-09-30T12:00:00Z"`,
         );
-        expect(labs).toContain("labs · green · labs ");
+        expect(labs).toContain("labs · labs ");
         expect(rowsOf(after.extra).length).toBe(2);
         // The second collection comes within the refresh interval, so it
         // reads nothing.

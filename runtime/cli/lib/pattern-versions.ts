@@ -10,6 +10,12 @@
  * their sharing setting says to. The deploy's line says which.
  * `cf pattern share` shares one at once.
  *
+ * A version is kept with every file its pattern reads with `dataFile()`. One
+ * holding a data file that may be the person's own data
+ * (`personalDataFiles`) is never shared by the setting: the index is asked to
+ * keep it private, and `cf pattern share`, which runs the privacy check over
+ * every file, is how it is shared.
+ *
  * The index is never in the deploy's way. The version is recorded after the
  * deploy commits, a failure is reported in one line and never changes the
  * deploy's outcome, and a machine that never joined an index makes no index
@@ -38,6 +44,7 @@ import {
   type PatternIndexLineage,
   type PatternIndexPublishResponse,
 } from "@commonfabric/pattern-index/client";
+import { personalDataFiles } from "@commonfabric/pattern-index/privacy";
 import {
   normalizeHashtags,
   patternDocMetadata,
@@ -234,6 +241,15 @@ export type VersionOutcome =
     created: boolean;
 
     response: PatternIndexPublishResponse;
+
+    /** How many data files the version was sent with. */
+    dataFileCount: number;
+
+    /**
+     * The data files the index was asked to keep the version private for
+     * (`personalDataFiles`), by their names in the program; empty for none.
+     */
+    personalDataFiles: string[];
   }
   | {
     status: "not-joined";
@@ -348,6 +364,7 @@ export async function recordDeployedVersion(
         ? {}
         : { description: deployed.description }),
     };
+    const personal = personalDataFiles(deployed.program);
     const response = await client.publishPattern({
       ...publishRequestFor({
         patternId,
@@ -362,9 +379,17 @@ export async function recordDeployedVersion(
       slot,
       origin: deployed.versionOrigin ?? "self",
       deployedTo,
-      ...(deployed.keepPrivate === true ? { keepPrivate: true } : {}),
+      ...(deployed.keepPrivate === true || personal.length > 0
+        ? { keepPrivate: true }
+        : {}),
     });
-    return { status: "recorded", created: response.created, response };
+    return {
+      status: "recorded",
+      created: response.created,
+      response,
+      dataFileCount: deployed.program.dataFiles?.length ?? 0,
+      personalDataFiles: personal,
+    };
   } catch (error) {
     return { status: "failed", reason: failureReason(error) };
   }
@@ -451,18 +476,57 @@ export function versionLine(outcome: VersionOutcome): string | undefined {
     case "failed":
       return `Version not kept: ${outcome.reason}. The deploy itself succeeded.`;
     case "recorded": {
-      const { response } = outcome;
+      const { response, dataFileCount, personalDataFiles: personal } = outcome;
+      const files = dataFileCount === 0
+        ? ""
+        : ` (with ${dataFileCount} data file${dataFileCount === 1 ? "" : "s"})`;
       const kept = outcome.created
         ? `Kept as private version ${
           response.seq ?? "?"
-        }; cf pattern history lists them.`
+        }${files}; cf pattern history lists them.`
         : "No new version: your newest one already has this source.";
-      return response.autoShare === "when_used"
-        ? `${kept} Your sharing setting shares it anonymously once you have used it in a loom for a day with no newer version.`
-        : kept;
+      // What the index says it will do, never what it was asked to.
+      switch (response.autoShare) {
+        case "kept_private":
+          return personal.length === 0
+            ? `${kept} It is not shared automatically; cf pattern share shares it.`
+            : `${kept} It is not shared automatically, since ${
+              someOf(personal)
+            } may hold your own data; cf pattern share runs the privacy check and shares it.`;
+        case "already_shared":
+          return personal.length === 0
+            ? kept
+            : `${kept} This source is already shared, ${
+              someOf(personal)
+            } included, and stays readable by anyone holding its id.`;
+        case "when_used":
+          return `${kept} Your sharing setting shares it anonymously once you have used it in a loom for a day with no newer version.`;
+        default:
+          return kept;
+      }
     }
   }
 }
+
+/** How many data files {@link versionLine} names before it counts the rest. */
+const NAMED_DATA_FILES = 3;
+
+/**
+ * Helper for {@link versionLine}, which returns `names`, program file names,
+ * as a phrase naming the first few, with control characters taken out of
+ * what is printed.
+ */
+const someOf = (names: readonly string[]): string => {
+  const shown = names.slice(0, NAMED_DATA_FILES).map((name) =>
+    // deno-lint-ignore no-control-regex
+    name.replace(/^\//, "").replace(/[\x00-\x1f\x7f]/g, "?")
+  );
+  const rest = names.length - shown.length;
+  if (rest > 0) return `${shown.join(", ")} and ${rest} more`;
+  return shown.length === 1
+    ? shown[0]
+    : `${shown.slice(0, -1).join(", ")} and ${shown[shown.length - 1]}`;
+};
 
 /** A version outcome as a `--json` report carries it. */
 export function versionJson(outcome: VersionOutcome): Record<string, unknown> {
@@ -478,6 +542,12 @@ export function versionJson(outcome: VersionOutcome): Record<string, unknown> {
         ...(response.autoShare === undefined
           ? {}
           : { autoShare: response.autoShare }),
+        ...(outcome.dataFileCount === 0
+          ? {}
+          : { dataFileCount: outcome.dataFileCount }),
+        ...(outcome.personalDataFiles.length === 0
+          ? {}
+          : { personalDataFiles: outcome.personalDataFiles }),
       };
     }
     case "not-joined":

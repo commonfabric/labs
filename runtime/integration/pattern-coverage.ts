@@ -14,7 +14,7 @@
  * See docs/development/COVERAGE.md.
  */
 
-import { fromFileUrl, join, resolve } from "@std/path";
+import { dirname, fromFileUrl, join, resolve } from "@std/path";
 import {
   PATTERN_COVERAGE_INTEGRATION_TEST_NAME,
   PatternCoverageCollector,
@@ -35,6 +35,12 @@ import "../shell/src/globals.ts";
 export const PATTERNS_ROOT: string = fromFileUrl(
   new URL("../../patterns", import.meta.url),
 );
+
+/**
+ * The checkout the patterns root lies in, which every report written here
+ * names its files within, as a lane requires of a runner's report.
+ */
+export const CHECKOUT_ROOT: string = dirname(PATTERNS_ROOT);
 
 /**
  * The URL prefix Toolshed serves patterns under (PATTERNS_ROUTE_PREFIX in
@@ -222,35 +228,7 @@ async function writeMergedPatternCoverage(dir: string): Promise<void> {
   renamed.ingest(withRepositoryFileNames(collector.toData()));
   await writePatternCoverageLcov(renamed, outputPath(dir), {
     root: PATTERNS_ROOT,
+    checkoutRoot: CHECKOUT_ROOT,
     testName: PATTERN_COVERAGE_INTEGRATION_TEST_NAME,
   });
-  await warnOnUnmappedRecords(outputPath(dir));
-}
-
-/**
- * Report any record whose source path does not exist in the checkout. The gate
- * matches records to files it walked, so such a record is not wrong-looking —
- * it simply matches nothing, and the coverage it carries is dropped silently.
- * Synthetic `cf-mount/` paths name a mounted module by identity and have no
- * file to find, so they are not checked.
- */
-async function warnOnUnmappedRecords(lcovPath: string): Promise<void> {
-  const paths = (await Deno.readTextFile(lcovPath))
-    .split("\n")
-    .filter((line) => line.startsWith("SF:"))
-    .map((line) => line.slice(3))
-    .filter((path) => path.startsWith("/"));
-
-  const missing: string[] = [];
-  for (const path of paths) {
-    if (!await Deno.stat(path).then((s) => s.isFile).catch(() => false)) {
-      missing.push(path);
-    }
-  }
-  if (missing.length === 0) return;
-  console.warn(
-    `[pattern-coverage] ${missing.length} record(s) name a file that is not ` +
-      `in this checkout, so the gate will not credit their coverage:\n` +
-      missing.map((path) => `  ${path}`).join("\n"),
-  );
 }

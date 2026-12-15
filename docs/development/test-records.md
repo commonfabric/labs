@@ -39,7 +39,7 @@ Records carry only public-repository material: names, hashes, durations. No
 usernames, hostnames, tokens, or log text — that discipline is what makes
 the store publicly readable, and the schema validators drop anything else
 at every read boundary. Publicly readable means the whole internet:
-branch names, agent labels, and repository-relative test file paths in
+branch names, agent labels, and test file paths relative to the run's root in
 records are world-visible, the same as the repository itself. A branch
 whose name should not be public should not report from a workstation.
 
@@ -51,7 +51,10 @@ named after the test file that holds the test: a rename in
 `link-utils.test.ts.jsonl`, and a test file with no alias file yet gets a
 new one. Only the last path segment names the file,
 so test files of one name share one, and a test file that moves keeps the
-one it has. A line mapping a whole scope, for a package rename, goes in
+one it has. An identity no test file holds, such as a gate, takes the name of
+the file that names it: a coverage gate's line is in `coverage-gates.ts.jsonl`,
+after the module that builds the gates' identities. A line mapping a whole
+scope, for a package rename, goes in
 `whole-scope.jsonl`. A line mapping a moved directory or file to its new path
 goes in `moved-paths.jsonl`. It renames every identity whose name holds that
 path, such as a pattern test's file or an item that `deno task cfcheck` reports.
@@ -85,20 +88,40 @@ that is when none is named. The same rename applies to every variant.
   each batch execution a spool of its own in the lane's working directory; local
   entry points set it themselves when they own a run. Never point two concurrent
   runs at one directory by hand — each run owns its own spool.
-- `CF_TEST_RECORDS_KEY_FILE` — a personal reporting key (see below), put in
-  the shell's profile and in each agent harness's configuration by `deno
-  task test-records-key setup`. Its presence is the local opt-in: with it,
-  `deno task test`, `deno task integration`, and `deno task run-recorded`
-  stamp a spool, ship it when the run ends, and sweep any orphaned spools a
-  killed run left behind. It has to reach shells nobody is typing into,
-  since that is what an agent's run is, so the export goes in `.zshenv`
-  rather than `.zshrc`. A harness that runs its commands through no shell at
-  all is covered by its own configuration instead, which the setup command
-  writes; the harnesses it knows are listed in
-  `tasks/test-records-agent-config.ts`, and one whose directory is not
-  there is left alone. Anything else — a bash workstation whose agents run
-  non-interactive shells, a harness nothing here knows — puts the variable
-  in whatever starts the agent.
+- `CF_TEST_ROOT` — the absolute path of the root of the working tree the run
+  tests, with every symbolic link resolved. Whatever sets `CF_TEST_RECORDS_DIR`
+  or `CF_TEST_SKIP_LIST` for a test process sets it beside them: a CI job to its
+  workspace's real path, `$(pwd -P)`, in the step that names its spool, since
+  an expression cannot resolve a link; the lane to its own root; and a local
+  entry point that owns a run (`deno task run-recorded`, `records-local`),
+  `deno task test` for each package, and `deno task integration` to the
+  directory they run in, whichever directory the commands they run start in;
+  for a task of the root manifest, that is the repository's root, whichever
+  member directory it was typed in. The test module,
+  `@commonfabric/test-support/test`, the pattern runner behind `cf test` and the
+  browser harness `deno-web-test` each name a test file relative to it, never by
+  climbing to a `.git`, so a repository that runs them from another checkout,
+  such as a vendored copy of this one, records its own files under their own
+  names. Each compares the paths as written, reading nothing of the root, and
+  each asked to record (or, for the test module, to skip) with no root, or given
+  a test file the root does not hold as written, refuses to run. Each package's
+  test task lets its tests read it, as it does the other two.
+- `CF_TEST_RECORDS_KEY_FILE` — the path of a personal reporting key (see
+  below). Unset, it defaults to the key `deno task test-records-key setup`
+  installs, `~/.config/commonfabric/test-records-key.json` (or under
+  `$XDG_CONFIG_HOME/commonfabric/` when that variable is set and not
+  empty), so nothing
+  needs to set it. Set, it replaces that default: a run uses the file it
+  names, and records nothing, with a warning, when that file is missing.
+  The key a run finds is the local opt-in: with one, `deno task test`,
+  `deno task integration`, and `deno task run-recorded` stamp a spool,
+  ship it when the run ends, and sweep any orphaned spools a killed run
+  left behind. Because the
+  default is a file rather than a variable, it reaches every run on the
+  workstation, an agent's included, however the run was started, as long
+  as the run sees the same `XDG_CONFIG_HOME` that setup did. Set the
+  variable to the empty string to turn recording off while a key is
+  installed. One key file serves every repository that records local runs.
 - `CF_TEST_SKIP_LIST` — a file naming the tests this invocation is not to run,
   keyed by test file and by name. The test module,
   `@commonfabric/test-support/test`, reads it as each test file loads and
@@ -116,9 +139,10 @@ that is when none is named. The same rename applies to every variant.
   built runs. A list that cannot be read, or that is not a skip list, stops the
   test file from loading, since running everything is not what was asked.
 - `CF_TEST_RECORDS_VARIANT` — the variant the CLI's shell scripts mark their
-  records with. `deno task integration` sets it for the packages it runs, empty
-  for the default configuration. The `test-records-ship` action reads the same
-  name as its fallback, in a job's environment.
+  records with, and the test module its results. `deno task integration` sets
+  it for the packages it runs, empty for the default configuration. The
+  `test-records-ship` action reads the same name as its fallback, in a job's
+  environment.
 - `CF_TEST_AGENT` — an opaque label for the operating agent, recorded
   verbatim in the run context. Set it to tell one agent from another, or
   one checkout of a fleet from the next; it is never required. Left
@@ -131,10 +155,27 @@ that is when none is named. The same rename applies to every variant.
   is otherwise under the user cache directory
   (`~/.cache/common-fabric/test-records`). The root is deliberately not in
   the temporary directory: a spool must survive a reboot to be swept.
-- `TEST_RECORDS_BUCKET` / `TEST_RECORDS_PREFIX` — the store coordinates,
-  defaulting to the infra-managed `cf-ci-metadata` bucket and this
-  repository's `labs/test-records` dataset. The workflows read them from
-  Actions variables managed by the infra repository.
+
+Where records go is not read from the environment. Every repository's record
+store is the `store` of its `Repository` value. A repository of the
+`commonfabric` organization builds it with `commonfabricStore()` in
+`base/ci/src/record-store.ts`, the organization's shared store: a repository
+named `commonfabric/<key>` keeps its records in the `<key>/test-records` dataset
+area of the `cf-ci-metadata` bucket, and its manifests in the
+`<key>/test-selection` area beside it. This repository's name is `REPO` in
+`tasks/test-records-config.ts`, so its areas are `labs/test-records` and
+`labs/test-selection` (`LABS_STORE` there), and a workflow and a workstation
+both write and read there.
+
+The machinery that moves and reads records in continuous integration, the lanes,
+the relay, the compactor, the report and the test-selection publisher among it,
+is the workspace package `@commonfabric/ci` (`base/ci`), and so are a local
+run's lifecycle (`./records-local`) and the key tool (`./records-key`). A
+repository describes itself to it with one `Repository` value
+(`base/ci/src/repository.ts`), and this repository's is `LABS` in
+`tasks/ci-repository.ts`, which its entry scripts under `tasks/` hand the
+package. [The test-selection guide](test-selection.md#where-the-machinery-lives)
+says what that value holds.
 
 ## Getting a key
 
@@ -160,31 +201,40 @@ deno task test-records-key setup
 ```
 
 generates a delivery identity, dispatches the minting workflow, watches
-until the run delivers, installs the key file with owner-only
-permissions, and puts `CF_TEST_RECORDS_KEY_FILE` where the things that
-run tests will find it: the shell's profile, and the configuration of
-every agent harness installed here, since an agent that runs its
-commands without a shell is reached only by telling its harness to
-carry the variable. Every shell opened after that records, and so does
-every agent. A profile that
-already sets the variable is reported and left alone, whether it points
-somewhere else or sets it without exporting it, and so is a login
-profile that does not exist yet, since creating one is what stops a
-login shell reading the file it falls back to. Rerun the command and it
-takes up whatever run is already minting for you rather than starting a
-second one, which is what makes an interrupted setup resume.
+until the run delivers, and installs the key file with owner-only
+permissions where test runs look for it. Every test run started after
+that records, an agent's included. The command writes no shell profile
+or agent configuration, beyond keeping pointed at the key the lines an
+earlier version of it wrote there. When `CF_TEST_RECORDS_KEY_FILE` is set in the
+environment the command runs in and names another file, the command
+says so, since test runs use what the variable names. Rerun the command,
+with `--rotate` or without, and it takes up whatever run is already
+minting for you rather than starting a second one, which is what makes
+an interrupted setup resume.
 
-The dispatch is the authorization check, which is why it takes
-repository write access.
+The command signs in to GitHub with the first token that works of
+those in `GH_TOKEN`, in `GITHUB_TOKEN`, and stored by the `gh` command
+line for github.com, so a stale token left in a variable does not hide
+a working `gh` sign-in. When none works, it names each token GitHub
+refused and the status it answered with.
+
+The workflow the command dispatches belongs to the key broker its
+repository names, which for labs and every repository that reports is labs'
+own `test-records-mint.yml` (`LABS_KEY_BROKER` in
+`tasks/test-records-config.ts`), so the command and the key it installs are
+the same from any of their checkouts. The dispatch is the authorization
+check, which is why it takes write access to labs.
 With a token that can only read, the command prints the workflow page to
-open in a browser and the recipient string to paste into it, then keeps
+open in a browser, and the recipient string and what to revoke to paste
+into it, then keeps
 watching for the run that click starts. The wait has no bound, since a
-run takes as long as it takes; Ctrl-C stops watching and running the
-command again picks up where it left off. Run it on a workstation that
-already holds a key and it re-checks the shell profile rather than
-minting a second one — unless a run is already minting for you, which it
-takes up, because the key that run delivers is the one replacing what is
-installed.
+run takes as long as it takes; Ctrl-C stops watching, and `deno task
+test-records-key setup` picks up where it left off, whatever flags
+started it. Run it on a workstation that
+already holds a key and it says which key test runs use rather than
+minting a second one — unless it has already asked for a key to replace
+it, which it takes up, whatever became of that run, because the key that
+run delivers is the one replacing what is installed.
 
 The key file and the delivery identity live in `~/.config/commonfabric/`
 (or `$XDG_CONFIG_HOME/commonfabric/` when that variable is set). A
@@ -197,17 +247,21 @@ and the old directory is removed once it is empty. A shell started
 before the move still names the old path, and the uploader follows that
 path to the key's new place. A file that already exists in the new
 directory is kept, and its counterpart in the old directory is reported
-and left in place until `uninstall` removes both.
+and left in place until `uninstall` removes both. A delivery identity an
+earlier version kept beside an installed key is removed, since it
+delivered that key.
 
 Starting the workflow takes write access, so for someone without commit
 access a team member starts it for them. The person signs in with `gh auth login`
 (setup needs a GitHub login before it does anything else), runs `deno
 task test-records-key setup`, and sends a team member their GitHub login
-and the `cfr1...` recipient string the command prints. The string is a
-public key, so any channel will do. The team member opens the workflow
-page, chooses "Run workflow", and fills in the recipient string and, as
-the username, the person's login. Minting revokes every key that login
-already holds, so the team member checks the login before running it.
+and the `cfr1...` recipient string and revoke value the command prints.
+The string is a public key and the value names at most a key id, so any
+channel will do. The team member opens the workflow page, chooses "Run
+workflow", and fills in the recipient string, the revoke value, and, as
+the username, the person's login. A revoke field left at its default of
+`all` revokes every key that login holds, so the team member checks the
+login before running it.
 The person's waiting command finds the run by the recipient in its name,
 checks that the key was minted for their own login, and installs it. The
 dispatch log records who minted for whom.
@@ -225,8 +279,8 @@ deno task test-records-key collect
 The key travels sealed. The delivery identity is an X25519 key pair whose
 public half is the `cfr1...` recipient string the tool prints and the
 workflow takes as its input; the private half stays in
-`~/.config/commonfabric/test-records-identity.json` and never leaves the
-workstation. The workflow seals the minted key to that recipient —
+`~/.config/commonfabric/test-records-pending-identity.json` until the key
+is installed, and never leaves the workstation. The workflow seals the minted key to that recipient —
 ephemeral-sender X25519, HKDF-SHA256, AES-256-GCM, with both public keys
 bound into the derivation — and publishes the box as a workflow artifact
 named by the recipient's fingerprint. Everyone who can read the
@@ -236,22 +290,51 @@ against the collector's own GitHub login, so a key minted for one person
 does not install for another.
 
 Keys stay valid while you stay active: a daily janitor disables the
-accounts of people with no pull-request activity for a month and
-re-enables them when they return — the same key file simply starts
-working again.
+accounts of people with no pull-request activity for a month, in any
+repository that reports test records, and re-enables them when they
+return — the same key file simply starts working again.
 
-You hold one live key: minting revokes the previous ones before it
-creates the new one, so `deno task test-records-key setup --rotate` is
-how a lost or leaked key is rotated, and a second machine gets the
-existing key file copied to it rather than a fresh mint that would kill
-the first machine's. A mint that fails after the revocation leaves you
-with no key rather than two; the next run says so, and running setup
-again mints one.
+One key reports to every repository that records tests (this one and
+cfs). A key gets its folder in each of them when it is minted, so a key
+minted before a repository joined cannot write there; `deno task
+test-records-key setup --rotate` mints one that can.
+
+Each machine holds a key of its own, so a second machine runs setup the
+same way the first did. Before a mint creates the new key it revokes the
+one it replaces: the key installed on the machine that asked for it,
+which `deno task test-records-key setup --rotate` replaces, and none on
+a machine with no key yet. The keys of the person's other machines go on
+working. After a leak, `deno task test-records-key setup --everywhere`
+revokes every key of that login; each other machine then runs setup
+again to get a new key. A delivery identity serves one key: installing
+the key deletes it, so the mint that later replaces that key is sealed
+to a new identity, since the old one sat beside the key and whatever
+exposed the one may have exposed the other. Until then the identity is
+kept, with what its mint was asked to revoke, so any of the commands
+takes up the same mint, except a rotation everywhere, which always
+starts a new one, since an earlier one cannot have revoked a key made
+since.
+The workflow runs one login's mints one at a time, in the order they
+were asked for, so a revocation of every key is not overtaken by a mint
+still going. A leaked key that nobody knows about lives until its machine
+rotates, a rotation everywhere, or the ten-key limit; a team member can
+mint a key for someone without revoking theirs, which only the dispatch
+log records. A key file copied from another
+machine is that machine's key, so a rotation on either one revokes it on
+both, and setup on the other then mints it a key of its own. An account
+holds at most ten keys, so a mint into a full account also revokes the
+oldest, by when it was made: usually a machine no longer in use, and
+otherwise one whose next setup notices and mints again. A key file that
+does not say which key it is cannot be told apart from the others, so a
+mint replacing it revokes them all. A mint that fails after the
+revocation leaves the machine with no key rather than two; the next run
+says so, and running setup again mints one.
 
 A key file on disk is not the same thing as a key that works, so setup
 asks whether the one installed here is still accepted before it stands
-down. A key that has been revoked — by a rotation from another machine,
-or by a mint that failed after revoking the key it was replacing — is
+down. A key that has been revoked — by a rotation everywhere, by the
+ten-key limit, or by a mint that failed after revoking the key it was
+replacing — is
 replaced rather than mistaken for a working one, and no flag is needed
 to recover. Where the question cannot be put at all, setup says so and
 leaves the key alone.
@@ -262,27 +345,32 @@ leaves the key alone.
 deno task test-records-key uninstall
 ```
 
-removes what setup put there — the key file, the delivery identity, the
-export it added, and the entry in each harness's configuration —
-leaving any line or value a person set themselves alone.
+removes what setup put there: the key file and the delivery identity.
+Earlier versions of setup also exported the key from the shell's
+profiles and from each agent harness's configuration; uninstall takes
+out those lines and entries too. A profile line a person wrote is left
+alone; a harness entry naming the key file comes out whoever wrote it,
+since the key file it names goes with it. Whichever key tool command
+runs first on such a workstation keeps them pointing at the key's
+current place, as the legacy-directory move above describes.
 
-Both commands write a profile the way a profile should be written. A
-profile that is a symbolic link, which is what a dotfiles repository
-leaves behind, is followed: the link stays a link and the file it points
-at is what changes. A file's permissions carry over, so one kept
-readable only by its owner comes back that way, and a file either of
-them creates is readable only by its owner. Each replacement happens in
-one step, because a shell startup file left half written is a shell that
-will not start. And a file whose state cannot be read — permissions
-withdrawn, a directory closed off — is reported and left alone rather
-than guessed at.
+Changing those lines writes a profile the way a profile should be
+written. A profile that is a symbolic link, which is what a dotfiles
+repository leaves behind, is followed: the link stays a link and the
+file it points at is what changes. A file's permissions carry over, so
+one kept readable only by its owner comes back that way. Each
+replacement happens in one step, because a shell startup file left half
+written is a shell that will not start. And a profile that cannot be
+read or rewritten is left alone; uninstall names it and keeps the key,
+which that profile may still export.
 Records that were spooled and never shipped stay where they are, since a
 later key ships them; the command says where they sit and what removing
 them would throw away.
 
 Two things it deliberately does not do. The service account and its key
-still exist, so a key that has leaked is made useless by minting a
-replacement, from this machine or any other, and not by uninstalling.
+still exist, so a key that has leaked is made useless by `deno task
+test-records-key setup --everywhere`, from this machine or any other,
+and not by uninstalling.
 And records already in the store stay there: they carry no personal
 material, and no key this tool installs can change or remove anything
 that is already stored.
@@ -293,7 +381,11 @@ Locally, the entry point that owns the run stamps the spool with the
 context at start (commit, branch, dirty flag, machine, agent label), holds
 an advisory file lock the kernel releases on any process death, and ships
 one gzipped object at the end — exactly one attempt, warning and moving on
-if it fails. Every opted-in run also sweeps the spool root and ships any
+if it fails. A line on standard error names the repository and the store
+each run shipped went to. An entry point that wraps one command
+(`run-recorded`, `records-local`) passes a signal asking it to stop on to
+that command, and ships the run once the command has ended. Every opted-in
+run also sweeps the spool root and ships any
 spool whose owner's lock is free. Object names are deterministic, so
 shipping twice collides on create rather than writing a second copy. The CI
 area holds some second copies from before the relay dated each attempt by its
@@ -312,9 +404,10 @@ workflow — the only CI principal that can write to the store — runs once per
 attempt, composes each of that attempt's artifacts' context from the
 trusted event payload, and creates one object per artifact, dated by that
 attempt's start.
-Same-repository runs always ship. A fork run ships only when its actor is on the
-infra-managed team member list, which is what lets team members' personal-fork
-pull requests report while the store accepts nothing authored by anyone else;
+Same-repository runs always ship. A fork run ships only when both the account
+that owns the fork and the run's actor are on the infra-managed team member
+list, which is what lets team members' personal-fork pull requests report while
+the store accepts nothing authored by anyone else;
 other fork runs still run their tests normally and ship no records. Re-running
 the relay, or dispatching it with a run id and an attempt number, re-ships that
 attempt idempotently; a dispatch naming no attempt re-ships the run's latest.
@@ -346,7 +439,7 @@ Objects are gzip-encoded NDJSON served with transcoding, so a plain fetch
 receives text. `base/test-support/src/records/store-reader.ts` is the
 validating reader; the readers built on it:
 
-- `tasks/test-records-report.ts` — collisions, high-churn identity
+- `tasks/ci.ts records-report` — collisions, high-churn identity
   families, and the over-sixty-seconds list (`--gate` turns that list into
   the ratchet's exit status). A single day holds tens of thousands of
   objects, so it reads them several at a time, and a day it cannot list or
@@ -360,7 +453,7 @@ validating reader; the readers built on it:
   for a window read in part, which is a ratchet that could not check
   rather than one that failed. It is run by hand: no workflow and no
   `deno task` entry invokes it.
-- `tasks/test-records-compact.ts` — rewrites each closed day of raw
+- `tasks/ci.ts records-compact` — rewrites each closed day of raw
   records as a manifest and a few tens of rollup shards under
   `aggregated/`, sized so that a shard is a string a reader can hold;
   `--plan` reads the listing alone and shows what it would do without
@@ -378,9 +471,11 @@ validating reader; the readers built on it:
 - `dashboard/test-records-history.ts` — the dashboard's collector:
   cached per-identity daily series shaped for `trend.ts`.
 
-Readers that join history across renames apply the alias file through
-`loadAliasResolver` in `@commonfabric/test-support/records`, which the
-report tool and the dashboard collector already do. A duration a consumer
+Readers that join history across renames apply the alias files through
+`loadAliasResolver` in `@commonfabric/test-support/records`, handed the
+repository's alias directory (`ALIAS_DIRECTORY` in
+`tasks/test-records-config.ts` here), as the report tool and the dashboard
+collector do. A duration a consumer
 reports or fits comes from passing records alone, for the reason the
 specification gives; run, failure and skip counts come from every record.
 
@@ -405,7 +500,7 @@ uncovered lines, and three things read them back: the test-selection
 publisher's coverage baselines, the dashboard's coverage debt tile, and the
 report a `main` run posts on its pull request. ["Coverage figures in the
 record store"](COVERAGE.md#coverage-figures-in-the-record-store) says how.
-`tasks/lane-measurement.ts` composes the lane's names this recognizes. The
+`base/ci/src/lane-measurement.ts` composes the lane's names this recognizes. The
 normative account is ["Recording" in the
 specification](../specs/test-records.md#recording).
 
@@ -415,15 +510,17 @@ everything stored was authored under the write-access group's trust —
 `ci.fork` marks a team member's fork run — so the only distinction left
 for a decision consumer is code provenance, not author trust:
 pull-request runs execute unmerged code, and failure-rate or duration
-baselines come from runs of the head of `main` — `ci.event` `"push"`,
-`"schedule"`, `"workflow_dispatch"` or `"workflow_run"` — whose code the
-tree itself carries. `isMainRun` in `@commonfabric/test-support/records` is
-that rule. Both fields are stamped from the trusted event payload. A fork
-run and a same-repository run of a pull request are therefore read
-alike, and what `ci.fork` keeps a run out of is a baseline rather than
-the data. It is set for a payload that did not name both repositories as
-well, so a run the relay could not place is never taken for one of this
-repository's own pushes.
+baselines come from runs of the head of the default branch — `ci.event`
+`"push"`, `"schedule"`, `"workflow_dispatch"` or `"workflow_run"` — whose
+code the tree itself carries. `isMainRun` in
+`@commonfabric/test-support/records` is that rule, given the default branch
+of the repository the records are of, which a repository's `Repository`
+value names as `defaultBranch` (`main` in this one). Both fields are
+stamped from the trusted event payload. A fork run and a same-repository run of
+a pull request are therefore read alike, and what `ci.fork` keeps a run out of
+is a baseline rather than the data. It is set for a payload that did not name
+both repositories as well, so a run the relay could not place is never taken for
+one of this repository's own pushes.
 
 Two attribution facts worth knowing when reading `local/` prefixes: the
 minting workflow takes a username input, so anyone with repository write
@@ -451,11 +548,12 @@ one a topology suite knows as its unit. The `cf-test/registration` lint rule
 reports a test registered any other way, since a lane could neither skip nor
 record it.
 
-Recording needs permissions. Reading `CF_TEST_RECORDS_DIR` and
+Recording needs permissions. Reading `CF_TEST_RECORDS_DIR`, `CF_TEST_ROOT` and
 `CF_TEST_SKIP_LIST` needs `--allow-env`, and that one the test task grants:
-a task naming a restricted list of variables names those two among them —
-`readEnv` swallows the refusal, so a task that leaves them out records
-nothing and skips nothing, silently.
+a task naming a restricted list of variables names those three among them —
+`readEnv` swallows the refusal, so a task that leaves out the first two
+records nothing and skips nothing, silently, and one that leaves out the root
+refuses to load its test files.
 
 The rest the task cannot grant, because it cannot name the paths. The test
 module reads the skip list and writes its results into the spool, and each
@@ -486,7 +584,7 @@ Three callers go through `recordingArguments()`. `tasks/workspace-tests.ts`
 appends its result to each member's `deno task test`, with the member's own
 records directory as the spool and a `CF_TEST_SKIP_LIST` the run inherits
 resolved to an absolute path. The two topology suites — `fileSuite` in
-`tasks/test-topology/suite.ts` and `unitSuite` in
+`base/ci/src/test-topology/suite.ts` and `unitSuite` in
 `tasks/test-topology/unit.ts` — reach it through `denoTestCommand()`,
 which builds every `deno test` command line they run and is handed the
 skip list `writeBatchSkipList()` wrote into the batch's own directory.
@@ -499,24 +597,48 @@ appends them to the run's spool where the run records. `tasks/integration.ts`
 has each package's tests write into the run's spool, or into a scratch
 directory of its own where the run has no spool. It reads each package's
 summary from the results files that appeared while the package ran. Where it
-owns the run, it appends those results to the spool as records; where it
+owns the run, it appends those results to the spool as records, under the
+server-execution variant only it knows, and removes the results files; where it
 joined another run, such as a lane's, it leaves them for that run to read.
+
+A run that owns its spool turns the results files still in it into records when
+it ships it, and so does a sweep shipping an orphan, so a test command wrapped
+by `deno task run-recorded` records its tests as a lane running them would.
+Each test file's results take the kind, scope and file qualification that the
+command of the suite holding the file as a unit declares for them, and that
+suite's variant, the
+suite being the one whose variant the results carry, or one with none for
+results that carry none; the results of a file no such command declares are
+left out with a warning.
+The owner reads the topology of the checkout it started in for that, through
+`LABS_LOCAL` in `tasks/local-recording.ts`, which loads the topology only for a
+spool that holds results.
 
 A harness with per-result callbacks
 appends records through `FragmentWriter` (see the hooks in
 `runtime/cli/lib/test-runner.ts` and `runtime/deno-web-test/runner.ts`).
-Anything else wraps its command:
+A command that is itself the check, such as a formatter, a linter, a
+repository gate or a binary's build, is recorded from its exit status, and that
+is the one way a lane records a command's exit: the suite that runs it names the
+identity in the invocation's `exitStatus` (`@commonfabric/ci/suite`), and the
+lane records it passing or failing with the time it took. A suite
+`commandSuite()` builds does this for each of its checks, as the gates in
+`tasks/test-topology/gates.ts` do; the pattern gates there and the builds in
+`tasks/test-topology/binaries.ts` name the identity themselves. A person running
+such a command outside a lane wraps it:
 
 ```
 deno task run-recorded <kind> <scope> <name> -- <command...>
 ```
 
-A wrapped command runs in a suite of the test topology, never in a workflow
-step. The lanes run every test and gate the topology declares, so a step that
-records by hand either records a check a suite already runs a second time
-against one commit, or records one no lane will ever run or select. `deno task
-check-test-topology` fails every such step, and says which of the two it is, on
-the pull request that adds it. A command with no suite to register it under is
+No workflow step wraps a command. The lanes run every test and gate the
+topology declares, so a step that records by hand either records a check a
+suite already runs a second time against one commit, or records one no lane
+will ever run or select. `deno task check-test-topology` fails every such step,
+and says which of the two it is, on the pull request that adds it. It finds
+them through the repository's `recordedByHand()`, which here is
+`workflowRecords` in `tasks/ci-repository.ts`:
+every step under `.github` that wraps a command in `deno task run-recorded`. A command with no suite to register it under is
 one to leave unwrapped: ["Recording" in the
 specification](../specs/test-records.md#recording) says that a check no lane can
 be asked to run is not recorded.
@@ -539,17 +661,17 @@ does that for the `cf` children whose files it times itself, and
 `runtime/deno-web-test/test/utils.ts` for the fixture projects it runs the
 browser harness over. `runDenoCommandWithTemporaryLock` from
 `@commonfabric/test-support/isolated-deno`, which a test starting Deno uses,
-hands every child an empty `CF_TEST_RECORDS_DIR` and `CF_TEST_SKIP_LIST`
-unless the caller names them.
+hands every child an empty `CF_TEST_RECORDS_DIR`, `CF_TEST_SKIP_LIST` and
+`CF_TEST_ROOT` unless the caller names them.
 
 Two narrower checks back the rule up. The test module, the pattern runner and
-the browser harness record nothing for a test file that no repository holds, which is
-what a fixture in a temporary directory is, whatever spool the run
+the browser harness refuse to record a test file the run's root does not hold,
+which is what a fixture in a temporary directory is, whatever spool the run
 inherited. And the record parser every reader shares drops a record whose
-`file`, or whose pattern test name, is absolute or climbs above the
-repository root. The parser cannot tell every fixture's record from a real
-one: a run whose working directory is the fixture's own directory names its
-files without climbing at all. Neither check reaches a fixture kept inside
+`file`, or whose pattern test name, is absolute or climbs above the root.
+The parser cannot tell every fixture's record from a real one: a run given
+the fixture's own directory as its root names its files inside that root.
+Neither check reaches a fixture kept inside
 the repository, such as those under `runtime/cli/test/fixtures`. For those,
 the caller's decision not to record is the only thing that keeps them out of
 the store.
@@ -571,8 +693,10 @@ is the work queue for that. The list is built from passing executions, so
 a failure that a wait's safety net ended at its bound does not put a test
 on it.
 
-A suite names the setup it needs in `needs`, from the capabilities in
-`tasks/ci-capabilities.ts`. A lane opens the union of what its batches need,
+A suite names the setup it needs in `needs`, from the capabilities of its
+repository. This repository's are `CAPABILITIES` in `tasks/ci-capabilities.ts`,
+which joins the common capabilities `@commonfabric/ci/capabilities` exports,
+such as `deno` and `browser`, to this repository's own. A lane opens the union of what its batches need,
 each capability once, and every capability is idempotent. Several ways of
 providing one thing are separate capabilities, and a suite names the one it
 needs. `toolshed` runs a server from source, which serves the API and no shell,

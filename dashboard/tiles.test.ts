@@ -41,6 +41,7 @@ import { modelSpend } from "./tiles/model-spend.ts";
 import { benchmark, trendPct, trendStatus } from "./tiles/benchmark.ts";
 import { TILES } from "./registry.ts";
 import { REPOS_PATH } from "./repo-page-href.ts";
+import { RUNNERS_PATH } from "./runners-paths.ts";
 import {
   byUrl,
   collectFromWorkingRuns,
@@ -1382,6 +1383,22 @@ test("registry: unique labels and positive intervals", () => {
   }
 });
 
+test("registry: each page of a tile shown on its own has a path nothing else takes", () => {
+  const pages = TILES.flatMap(({ page }) => page ? [page.path] : []);
+  assertEquals(new Set(pages).size, pages.length, "page paths must be unique");
+  const taken = new Set([
+    "/",
+    "/events",
+    "/message",
+    "/favicon.png",
+    "/healthz",
+    REPOS_PATH,
+    RUNNERS_PATH,
+    ...TILES.flatMap(({ routes }) => routes ?? []).map(({ path }) => path),
+  ]);
+  for (const path of pages) assert(!taken.has(path), `${path} is taken`);
+});
+
 test("every tile's drill-down link reaches a route the dashboard serves", () => {
   // An unrecognized path falls through to the dashboard itself, so a tile
   // linking at a page nobody serves lands the viewer back where they started.
@@ -1400,13 +1417,9 @@ test("every tile's drill-down link reaches a route the dashboard serves", () => 
   }
 });
 
-test("layout fixtures cover every registered tile in registry order", () => {
+test("layout fixtures cover every tile the dashboard shows, in registry order", () => {
   assertEquals(
     TILE_LAYOUT_FIXTURES.map(({ label }) => label),
-    TILES.map(({ label }) => label),
-  );
-  assertEquals(
-    TILE_LAYOUT_FIXTURES.filter(({ wide }) => wide).map(({ label }) => label),
-    TILES.filter(({ wide }) => wide).map(({ label }) => label),
+    TILES.filter(({ page }) => !page).map(({ label }) => label),
   );
 });

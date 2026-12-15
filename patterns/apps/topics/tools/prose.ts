@@ -1,6 +1,6 @@
 /**
  * The Markdown a Topic holds, drawn for a terminal view of the board: laid
- * out by `cf view`'s Markdown renderer, so that both draw it alike, then
+ * out by the CLI TUI's Markdown renderer, then
  * reflowed to the view's width. A paragraph's lines are joined and wrapped at
  * word boundaries, a list item's or a quote's further rows hang at its
  * indent, a code block's lines are cut into rows rather than reflowed, and
@@ -9,10 +9,10 @@
  * Topic.
  */
 
-import { renderMarkdownLines } from "@commonfabric/cli/view/markdown";
+import { renderMarkdownLines } from "@commonfabric/cli/tui/markdown";
 import { maxOf } from "@commonfabric/collections/math";
-import type { Line, TableRow } from "@commonfabric/cli/view/model";
-import { palette as C, styleFor } from "@commonfabric/cli/view/theme";
+import type { Line, TableRow } from "@commonfabric/cli/tui/model";
+import { palette as C, styleFor } from "@commonfabric/cli/tui/theme";
 
 import {
   charColumns,
@@ -102,7 +102,7 @@ interface Block {
 
 /**
  * The lines of `lines` with each paragraph's lines joined into one, and the
- * renderer's spans styled as `cf view` styles them, a Topic cited outside
+ * renderer's spans styled with the CLI TUI theme, a Topic cited outside
  * code linking to `topicHref` of its number.
  */
 function blocks(
@@ -158,7 +158,7 @@ function expandTabs(text: string, column: number): string {
 }
 
 /**
- * The spans of `line` styled as `cf view` styles them, bold too when
+ * The spans of `line` styled with the CLI TUI theme, bold too when
  * `bold`, a Topic cited outside code linking to `topicHref` of its number.
  */
 function styled(

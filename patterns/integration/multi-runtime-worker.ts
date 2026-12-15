@@ -40,6 +40,7 @@ import {
   type FabricKeyPair,
 } from "@commonfabric/data-model/fabric-primitives";
 import type { JSONSchema } from "@commonfabric/api";
+import type { ACL } from "@commonfabric/memory/acl";
 import type {
   Cell,
   MemorySpace,
@@ -79,6 +80,7 @@ import {
 import {
   ensurePrivateInboxOf,
   inboxPieceLinkSchema,
+  offerSocialSpace,
   requestPrivateInboxOf,
   type ShareIntake,
   startShareIntakeOf,
@@ -1138,19 +1140,19 @@ const handlers: Record<
 
   /**
    * Mint a profile of this session's own, holding `name`, in a space created
-   * for it that admits this session's identity alone, and answer with the
-   * link that reaches it. Its label attests this identity with
-   * `represents-principal`, as a Fabric profile's does, so a session the
+   * for it that admits this session's identity, and whoever `grants` names,
+   * and answer with the link that reaches it. Its label attests this identity
+   * with `represents-principal`, as a Fabric profile's does, so a session the
    * space refuses can't read whom it attests.
    */
-  async createOwnProfile({ name }) {
+  async createOwnProfile({ name, grants }) {
     if (typeof name !== "string") {
       throw new TypeError("createOwnProfile takes a string name.");
     }
     const runtime = controller().runtime;
     const profile = await writeOwnProfile(
       runtime,
-      await runtime.createSpace(),
+      await runtime.createSpace({ grants: grants as ACL }),
       "own profile",
       name,
     );
@@ -1170,6 +1172,62 @@ const handlers: Record<
       throw new TypeError("retrySpaceAccess takes a space DID.");
     }
     await controller().runtime.retrySpaceAccess(space as MemorySpace);
+    await idle();
+    return {};
+  },
+
+  /**
+   * Offers `space` to `principal` through the profile at `profile`, an
+   * address as `link` returns one, as an OWNER of it, by the space-level offer
+   * the shell's people panel and a service's share verbs make
+   * (`offerSocialSpace()`): grants them OWNER, lists the profile on the root's
+   * roster and delivers an offer to the person, keyed `id` and titled
+   * `title`, to the inbox the profile points at. Returns the outcome, without
+   * the inbox it names.
+   */
+  async offerSpace({ space, principal, profile, id, title }) {
+    const address = profile as
+      | { id?: unknown; space?: unknown; path?: unknown }
+      | undefined;
+    if (
+      typeof space !== "string" || typeof principal !== "string" ||
+      typeof address?.id !== "string" || typeof address.space !== "string" ||
+      !Array.isArray(address.path) || typeof id !== "string" ||
+      typeof title !== "string"
+    ) {
+      throw new TypeError(
+        "offerSpace takes a space DID, a principal, a profile's address, an id and a title.",
+      );
+    }
+    const { runtime } = controller();
+    const cell = runtime.getCellFromLink({
+      id: address.id as `${string}:${string}`,
+      space: address.space as MemorySpace,
+      path: address.path as string[],
+      type: "application/json",
+    } as never);
+    const { inbox: _inbox, ...outcome } = await offerSocialSpace(
+      runtime,
+      space as DID,
+      { access: "OWNER", id, title },
+      // An offer to the person, naming none of their profiles, as a sender
+      // who knows them by principal makes: a Home stand-in's catalog records
+      // no offer that names a profile.
+      { principal: principal as DID, profile: cell, toProfile: null },
+    );
+    await idle();
+    return outcome;
+  },
+
+  /** Grants `user` OWNER of `space`, as an OWNER of it. */
+  async grantOwner({ space, user }) {
+    if (typeof space !== "string" || typeof user !== "string") {
+      throw new TypeError(
+        "grantOwner takes a space DID and a principal's DID.",
+      );
+    }
+    const { runtime } = controller();
+    await new ACLManager(runtime, space as DID).set(user as DID, "OWNER");
     await idle();
     return {};
   },

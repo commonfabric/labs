@@ -27,6 +27,7 @@ import {
   type PatternIndexPublishResponse,
   type PatternIndexVersionSummary,
 } from "@commonfabric/pattern-index/client";
+import { keepPrivateFor } from "@commonfabric/pattern-index/privacy";
 import { decodeDataFile, encodeDataFile } from "@commonfabric/text/data-file";
 import { lineageForEntry, type SlotSources } from "./pattern-versions.ts";
 import { shellWord } from "./shell-quote.ts";
@@ -426,9 +427,12 @@ export async function rollbackEntry(
     await deps.writeFile(path, bytes[i]);
     written.push(relative(Deno.cwd(), path));
   }
+  // The index keeps the new head private when the version it restores was;
+  // one kept before data files were a reason to is restored private too.
   const version = target.head ? undefined : await client.rollback({
     lineageId: lineage.lineageId,
     toVersionId: target.versionId,
+    ...keepPrivateFor(restored.program),
   });
   return {
     restored: target.seq,
@@ -453,6 +457,211 @@ export const rollbackLines = (
     shellWord(entry)
   } deploys it.`,
 ];
+
+/**
+ * The lineage `cf pattern delete` deletes from: an entry file's, or one named
+ * by the id the index gave it, for a pattern with no entry file here (an
+ * agent's, or one whose file moved).
+ */
+export type DeleteLineage = { entry: string } | { lineageId: string };
+
+/** What `cf pattern delete` deletes: one version of a lineage, or all of it. */
+export type DeleteRequest =
+  & { lineage: DeleteLineage }
+  & ({ version: string } | { all: true });
+
+/** What `cf pattern delete` reaches. */
+export interface DeleteDeps {
+  /** The index, as the lineages' owner. */
+  client: Pick<
+    PatternIndexClient,
+    "listLineages" | "listVersions" | "deleteVersion" | "deleteLineage"
+  >;
+
+  /** What an entry file's lineage slot is computed from. */
+  sources: SlotSources;
+}
+
+/** What `cf pattern delete` did. */
+export type DeleteReport =
+  | {
+    /** One version was deleted. */
+    deleted: "version";
+
+    /** The id the index knew it by. */
+    versionId: string;
+
+    /** Its number in the lineage. */
+    seq: number;
+
+    /** Whether it was the lineage's last version, which takes the lineage. */
+    lineageDeleted: boolean;
+
+    /** Whether a share still being checked was dropped with it. */
+    droppedShare: boolean;
+
+    /** Whether it had been shared, so that copy stays readable by its id. */
+    shared: boolean;
+
+    /**
+     * The number of the version that is the lineage's newest now, when the
+     * one deleted was: the sharing setting covers it from here on.
+     */
+    newest?: number;
+  }
+  | {
+    /** A whole lineage was deleted. */
+    deleted: "lineage";
+
+    /** The id the index knew it by. */
+    lineageId: string;
+
+    /** How many versions it had. */
+    versions: number;
+
+    /** How many of them had been shared, and so stay readable by id. */
+    sharedVersions: number;
+
+    /** How many shares still being checked were dropped with it. */
+    droppedShares: number;
+  };
+
+/**
+ * Helper for {@link deleteKept}, which returns the caller's lineage `named`
+ * names.
+ *
+ * @throws PatternHistoryError when the entry has no lineage, or the caller
+ *   has no lineage of that id.
+ */
+const lineageToDelete = async (
+  named: DeleteLineage,
+  { client, sources }: DeleteDeps,
+): Promise<PatternIndexLineage> => {
+  if ("entry" in named) {
+    const lineage = await lineageForEntry(client, named.entry, sources);
+    if (lineage === undefined) {
+      throw new PatternHistoryError(
+        `No versions are kept for a file at ${named.entry}; nothing was deleted. For a pattern whose file moved, or that has no file here, cf pattern history --json lists each pattern's lineageId, which --lineage takes.`,
+      );
+    }
+    return lineage;
+  }
+  const { lineages } = await client.listLineages();
+  const lineage = lineages.find((one) => one.lineageId === named.lineageId);
+  if (lineage === undefined) {
+    throw new PatternHistoryError(
+      "No pattern of yours has that id; cf pattern history --json lists them. Nothing was deleted.",
+    );
+  }
+  return lineage;
+};
+
+/**
+ * Helper for {@link deleteKept}, which rethrows a deletion's failure, as a
+ * refusal in words when the index says the lineage changed meanwhile (409:
+ * it got a version or lost one) or that what was named is gone (404: another
+ * deletion took it).
+ */
+const changedMeanwhile = (error: unknown): never => {
+  if (
+    error instanceof PatternIndexError &&
+    (error.status === 409 || error.status === 404)
+  ) {
+    throw new PatternHistoryError(
+      "The pattern's versions changed while this ran, so nothing was deleted; cf pattern history lists them as they are now.",
+    );
+  }
+  throw error;
+};
+
+/**
+ * Deletes what `request` names from the index, for good. The files on disk
+ * and running pieces are left as they are.
+ *
+ * @throws PatternHistoryError when the caller has no such lineage, the
+ *   lineage has no such version, or the lineage's versions changed while
+ *   this ran, in which case nothing was deleted.
+ */
+export async function deleteKept(
+  request: DeleteRequest,
+  deps: DeleteDeps,
+): Promise<DeleteReport> {
+  const { client } = deps;
+  const lineage = await lineageToDelete(request.lineage, deps);
+  if ("all" in request) {
+    const gone = await client.deleteLineage({ lineageId: lineage.lineageId })
+      .catch(changedMeanwhile);
+    return {
+      deleted: "lineage",
+      lineageId: gone.lineageId,
+      versions: lineage.versions,
+      sharedVersions: lineage.sharedVersions,
+      droppedShares: gone.droppedShares,
+    };
+  }
+  const { versions } = await client.listVersions({
+    lineageId: lineage.lineageId,
+  });
+  const target = findVersion(versions, request.version);
+  const gone = await client.deleteVersion({ versionId: target.versionId })
+    .catch(changedMeanwhile);
+  const newest = gone.head === undefined
+    ? undefined
+    : versions.find((version) => version.versionId === gone.head)?.seq;
+  return {
+    deleted: "version",
+    versionId: gone.versionId,
+    seq: target.seq,
+    lineageDeleted: gone.lineageDeleted,
+    droppedShare: gone.droppedShare,
+    shared: target.visibility !== "private",
+    ...(newest === undefined ? {} : { newest }),
+  };
+}
+
+/** The deletion as lines for a person. */
+export const deleteLines = (report: DeleteReport): string[] => {
+  const untouched =
+    "Your files and running pieces are as they were, and deploys go on keeping versions unless they say --no-index-version.";
+  if (report.deleted === "lineage") {
+    return [
+      `Deleted the pattern's ${report.versions} version${
+        report.versions === 1 ? "" : "s"
+      } from the index.${
+        report.sharedVersions === 0
+          ? ""
+          : ` ${report.sharedVersions} had been shared: what was shared is no longer listed, and stays readable by anyone holding its id.`
+      }${
+        report.droppedShares === 0
+          ? ""
+          : ` ${report.droppedShares} still being checked to share ${
+            report.droppedShares === 1 ? "was" : "were"
+          } not shared.`
+      }`,
+      untouched,
+    ];
+  }
+  return [
+    `Deleted v${report.seq} from the index.${
+      report.lineageDeleted
+        ? " It was the pattern's last version, so its history is gone too."
+        : ""
+    }${
+      report.droppedShare
+        ? " It was still being checked to share, and was not shared."
+        : ""
+    }${
+      report.shared
+        ? " It had been shared: that copy stays readable by anyone holding its id."
+        : ""
+    }${
+      report.newest === undefined
+        ? ""
+        : ` v${report.newest} is the newest version now, and your sharing setting covers it: unless it was kept private, it is shared once you have used it in a loom for a day.`
+    }`,
+    untouched,
+  ];
+};
 
 /** What `cf pattern stable` did. */
 export type StableReport =

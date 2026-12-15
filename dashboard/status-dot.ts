@@ -2,9 +2,10 @@
  * The status dot every surface of the dashboard marks a good, warning, bad, or
  * unknown thing with. Its shape says what its color says without using color:
  * a circle when all is well, a triangle to warn, a diamond when something needs
- * a person, and a hollow ring when nothing could be read. A reader who cannot
- * tell the three colors apart reads the three shapes instead, so every page
- * that shows a dot takes these rules rather than coloring a circle of its own.
+ * a person, and a hollow ring when nothing could be read. A run still going is
+ * a ring half filled. A reader who cannot tell the colors apart reads the
+ * shapes instead, so every page that shows a dot takes these rules rather than
+ * coloring a circle of its own.
  */
 
 import { STATUS_DOT } from "./tile-render-values.ts";
@@ -35,5 +36,5 @@ export function statusDotRules(size = 10): string {
       }}`
     ).join("\n  ")
   }
-  .dot.run::before{border-radius:50%;background:var(--running)}`;
+  .dot.run::before{border-radius:50%;border:2px solid var(--running);background:linear-gradient(90deg,var(--running) 50%,transparent 50%)}`;
 }

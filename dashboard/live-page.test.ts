@@ -197,6 +197,32 @@ describe("livePages()", () => {
     await page.close();
   });
 
+  it("renders an open page for a change at once, even while a rendering never finishes", async () => {
+    const { state, route } = counter();
+    let hold = false;
+    const slow: Route = {
+      ...route,
+      handler: (req, url) =>
+        hold ? new Promise<Response>(() => {}) : route.handler(req, url),
+    };
+    const pages = livePages([slow], "v1");
+    const page = watch(pages, "/counted");
+    await page.next();
+    await page.markup();
+
+    state.markup = "two";
+    void pages.render();
+    expect(await page.markup()).toBe("<main>two</main>");
+
+    hold = true;
+    void pages.render();
+    hold = false;
+    state.markup = "three";
+    void pages.render();
+    expect(await page.markup()).toBe("<main>three</main>");
+    await page.close();
+  });
+
   it("keeps a page's stream open through a rendering that throws", async () => {
     const { state, route } = counter();
     let fail = false;

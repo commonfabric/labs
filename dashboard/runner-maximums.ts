@@ -2,7 +2,9 @@
  * How many jobs some kinds of runner can run at once, for the kinds whose
  * number GitHub's API does not say. The runners page shows every kind of
  * runner it finds, whether it is named here or not, and prefers a number
- * that GitHub's API gives.
+ * that GitHub's API gives. It shows a pool of runners that come and go named
+ * here even while none of its runners exists, so a pool of autoscaled
+ * runners is named here for as long as it is configured.
  *
  * Each name is the heading of a pool on the runners page, or, ending in `*`,
  * the start of a label that some of GitHub's own runners have, which share

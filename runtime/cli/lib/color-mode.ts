@@ -51,9 +51,6 @@ export function extractNoColor(
  * under `NO_COLOR=1 FORCE_COLOR=1`), but it does not know CLICOLOR_FORCE. Left
  * unchecked, the two force vars would rank inconsistently against NO_COLOR;
  * reading the raw var keeps NO_COLOR winning over both.
- *
- * Note `cf view` keeps its own `--color always|auto|never` flag; "always"
- * bypasses this policy because the pager writes raw SGR sequences itself.
  */
 export function resolveColorEnabled(opts: {
   noColorFlag: boolean;

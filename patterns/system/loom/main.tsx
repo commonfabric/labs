@@ -18,7 +18,9 @@ import {
 } from "commonfabric";
 import FabriChatRoom from "../fabrichat/room.tsx";
 import { ensureFileStore } from "../fabrifile/store.tsx";
+import { joinAsViewer } from "../social-space/join-as-viewer.ts";
 import { memberSet, type SpaceMember } from "../social-space/member-set.ts";
+import { participantsLink } from "../social-space/participants.ts";
 import {
   admitPanel,
   assertRemovable,
@@ -45,11 +47,7 @@ import type {
   PrivatePanel,
   ViewerState,
 } from "./schemas.tsx";
-import {
-  addParticipant,
-  joinAsViewer,
-  rosterProfiles,
-} from "./participants.tsx";
+import { addParticipant, rosterProfiles } from "./participants.tsx";
 
 type State = {
   panels: Writable<Writable<Panel>[]>;
@@ -906,7 +904,7 @@ export default pattern<LoomInput, LoomOutput>(
       movePanel: move,
       duplicatePanel: duplicate,
       setPresentation: present,
-      participants: roster,
+      participants: participantsLink(participants),
       members: membersForUser,
       addParticipant: join,
       joinAsViewer: joinAsViewer({ join, profile: viewerProfile.result }),

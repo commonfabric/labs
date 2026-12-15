@@ -271,9 +271,6 @@ export interface MainOutput {
   /** Creates a group room from the person's manager. */
   createGroup: Stream<ManagerStreamEvent>;
 
-  /** Offers a room of the person's to a member added to it. */
-  offerRoom: Stream<ManagerStreamEvent>;
-
   /** The outcome of each of the manager's requests. */
   requests: Record<string, ChatRequestOutcome>;
 
@@ -296,7 +293,6 @@ export default pattern<MainInput, MainOutput>((
 ) => {
   const profile = firstProfileOf(profiles);
   const chats = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog,
     direct,
@@ -314,7 +310,6 @@ export default pattern<MainInput, MainOutput>((
     pointInbox: pointInbox({ privateInbox, profiles }),
     openDirect: chats.openDirect,
     createGroup: chats.createGroup,
-    offerRoom: chats.offerRoom,
     requests: chats.requests,
     outgoingNotices: chats.outgoingNotices,
     chatManager: chats,

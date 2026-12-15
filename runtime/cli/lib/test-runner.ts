@@ -34,7 +34,8 @@ import { basename } from "@std/path";
 
 import {
   FragmentWriter,
-  repositoryRelativePath,
+  recordingTestRoot,
+  rootRelativePath,
 } from "@commonfabric/test-support/records";
 import {
   shuffledPaths,
@@ -338,6 +339,13 @@ export interface NavigationEvent {
 export interface TestRunResult {
   path: string;
   results: TestResult[];
+
+  /**
+   * How many steps ran and how many `skip` left out, over every participant
+   * of a multi-user test. The `label` and `await` markers count as neither.
+   * Absent where the run did not get through its steps.
+   */
+  steps?: { ran: number; skipped: number };
   totalDurationMs: number;
   error?: string;
 
@@ -451,8 +459,9 @@ export interface TestRunnerOptions {
   continuousUI?: boolean;
 
   /**
-   * Spool one test record per file run, named by the file's
-   * repository-relative path.
+   * Spool one test record per file run, named by the file's path relative
+   * to the root `CF_TEST_ROOT` names, which a run that records must name and
+   * which must hold every file.
    *
    * The `cf test` command sets this: the files it was pointed at are the
    * tests of a run. A caller inside another test leaves it unset, because
@@ -2070,6 +2079,7 @@ export async function runTestPattern(
         });
       }
     }
+    const steps = { ran: 0, skipped: 0 };
     let lastActionIndex: number | null = null;
     let assertionCount = 0;
     let actionCount = 0;
@@ -2109,6 +2119,8 @@ export async function runTestPattern(
       // A multi-user marker in a single-user run: inert, and transparent to
       // the reported results.
       if (isMarker) continue;
+      if (stepValue.skip) steps.skipped++;
+      else steps.ran++;
       const stepBudget = readBudgetForStep(
         readBudgets,
         stepValue.readBudget,
@@ -2493,6 +2505,7 @@ export async function runTestPattern(
     return {
       path: testPath,
       results,
+      steps,
       totalDurationMs: performance.now() - startTime,
       navigations,
       runtimeErrors: errorMessages,
@@ -2577,10 +2590,11 @@ export async function runTestPattern(
       await withPhase(
         ["runTestPattern", "coverage", "write"],
         () =>
+          // The working directory is the checkout a lane runs `cf test` from.
           writePatternCoverageLcov(
             patternCoverage,
             patternCoverageOutputPath(options.patternCoverageDir!, testPath),
-            { root },
+            { root, checkoutRoot: Deno.cwd() },
           ),
       ).catch((error) => {
         console.error(
@@ -2672,6 +2686,15 @@ export async function runTests(
   results: TestRunResult[];
 }> {
   const paths = Array.isArray(pathOrPaths) ? pathOrPaths : [pathOrPaths];
+  // A run that records names each file relative to the root of the working
+  // tree it tests, and refuses before running anything where it was given no
+  // root, or a file lies outside it.
+  const root = options.recordResults === true ? recordingTestRoot() : undefined;
+  const names = new Map(
+    root === undefined
+      ? []
+      : paths.map((path) => [path, rootRelativePath(path, root)]),
+  );
   // Emission is process-global, so a run that turns it on owes the process its
   // previous state back — otherwise a later `runTests()` without the option
   // keeps emitting into a buffer nobody will read.
@@ -2695,17 +2718,16 @@ export async function runTests(
   // not just the assertion results. Written only for a caller that asked
   // for records, and inert unless CF_TEST_RECORDS_DIR is set; the
   // integration orchestrator clears that variable for its cf children and
-  // records from its own clock instead. A file inside no repository is no
-  // test of one and records nothing.
-  const recordsFragment = options.recordResults === true
-    ? FragmentWriter.openForRun()
-    : undefined;
+  // records from its own clock instead.
+  const recordsFragment = root === undefined
+    ? undefined
+    : FragmentWriter.openForRun();
   const recordFile = (
     testPath: string,
     failed: boolean,
     durationMs: number,
   ) => {
-    const name = repositoryRelativePath(testPath);
+    const name = names.get(testPath);
     if (name === undefined) return;
     recordsFragment?.append({
       line: "record",
@@ -2768,6 +2790,22 @@ export async function runTests(
         console.log(`  ${status} ${test.name}${suffix}${skipLabel}`);
         if (!test.passed && !test.skipped && test.error) {
           console.log(indentLines(test.error, "    "));
+        }
+      }
+
+      // A file whose every step is marked `skip` was left out on purpose. One
+      // with no step at all would pass whatever its pattern did. The list also
+      // reads as empty where the setup that builds it failed, and the errors
+      // printed below say why.
+      if (result.steps?.ran === 0) {
+        if (result.steps.skipped > 0) {
+          console.log("  ⊘ ran no steps: every one is marked `skip`");
+        } else {
+          totalFailed++;
+          console.log(
+            "  ✗ ran no steps: either `[TESTS]` holds none to run, or the " +
+              "setup that builds it failed",
+          );
         }
       }
 

@@ -1,8 +1,9 @@
 /**
  * Writes the pattern that wraps an iframe-first guest, from the contract that
  * declares its data, and the guest's files beside it: the bundle of the
- * guest's source as `guest.js`, and, unless `--html` names the guest's own
- * document, a default one as `guest.html`. The wrapper reads both, and any
+ * guest's source as `guest.js`, built as `tasks/iframe-guest-bundles.ts` builds
+ * every guest bundle, and, unless `--html` names the guest's own document, a
+ * default one as `guest.html`. The wrapper reads both, and any
  * assets the contract names, with `dataFile()`, whose strings a piece's result
  * document links to rather than holds a copy of
  * (`docs/specs/iframe-static-assets.md`, parts 1 and 6).
@@ -17,13 +18,14 @@ import {
   toFileUrl,
 } from "@std/path";
 
-import { build } from "@commonfabric/felt";
 import { isPlainObject } from "@commonfabric/js-values/types";
 import {
   dataFileAssets,
   dataFileMediaType,
   isAssetName,
 } from "@commonfabric/text/data-file";
+
+import { bundleIframeGuest } from "../tasks/iframe-guest-bundles.ts";
 
 const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const RESERVED_RESOURCES = new Set(["input", "state", "output"]);
@@ -74,7 +76,6 @@ type Options = {
   html?: string;
   force: boolean;
   help: boolean;
-  react: boolean;
 };
 
 function usage(): string {
@@ -92,24 +93,23 @@ Options:
   --html <path>      The guest's document, which the wrapper reads in place;
                      without it, a default document is written to
                      ${GUEST_HTML_FILE} beside --out
-  --react            Compile TSX with the React instance imported by the guest
   --force            Replace existing output files
   --help             Show this help
 
 The wrapper reads the document and ${GUEST_SCRIPT_FILE} with dataFile(). cf-iframe
 runs ${GUEST_SCRIPT_FILE} as the document's last module script, so the document
-holds no <script> for it.
+holds no <script> for it. ${GUEST_SCRIPT_FILE} is what "deno bundle --platform browser
+--minify" writes from the guest, so a React guest.tsx names React's JSX factory
+in pragmas at its top, as the iframe pattern guides show.
 `;
 }
 
 function parseArgs(args: string[]): Options {
-  const options: Options = { force: false, help: false, react: false };
+  const options: Options = { force: false, help: false };
   for (let index = 0; index < args.length; index++) {
     const argument = args[index];
     if (argument === "--force") {
       options.force = true;
-    } else if (argument === "--react") {
-      options.react = true;
     } else if (argument === "--help" || argument === "-h") {
       options.help = true;
     } else if (
@@ -690,12 +690,21 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
-async function replaceFile(path: string, contents: string): Promise<void> {
+async function replaceFile(
+  path: string,
+  contents: string | Uint8Array,
+): Promise<void> {
   await Deno.mkdir(dirname(path), { recursive: true });
   const temporary = `${path}.${crypto.randomUUID()}.tmp`;
   let present = false;
   try {
-    await Deno.writeTextFile(temporary, contents, { createNew: true });
+    await Deno.writeFile(
+      temporary,
+      typeof contents === "string"
+        ? new TextEncoder().encode(contents)
+        : contents,
+      { createNew: true },
+    );
     present = true;
     // Replacing the directory entry rather than truncating `path` prevents a
     // forced regeneration from following an output symlink or hard link into
@@ -865,27 +874,7 @@ async function main(): Promise<void> {
     ? undefined
     : await wrapperAssets(config.assets, contractPath, outPath);
 
-  const result = await build({
-    entryPoints: [guestPath],
-    ...(options.react
-      ? {
-        jsx: "transform" as const,
-        jsxFactory: "React.createElement",
-        jsxFragment: "React.Fragment",
-      }
-      : {}),
-    minify: true,
-    sourcemap: false,
-    target: ["es2022"],
-    write: false,
-  });
-  if (!result.outputFiles || result.outputFiles.length !== 1) {
-    throw new Error(
-      "The guest build did not produce one self-contained script.",
-    );
-  }
-
-  await replaceFile(scriptPath, result.outputFiles[0].text);
+  await replaceFile(scriptPath, await bundleIframeGuest(guestPath));
   if (htmlPath === undefined) {
     await replaceFile(documentPath, defaultGuestHtml(config.displayName));
   }

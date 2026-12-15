@@ -1,0 +1,3 @@
+{"line": "registered", "file": "tests/tools/test_parse.py", "names": [["test_empty"]]}
+{"line": "result", "file": "tests/tools/test_broken.py", "name": ["tests/tools/test_broken.py"], "outcome": "fail", "durationMs": 0, "container": true, "failure": "ModuleNotFoundError: No module named 'missing'"}
+{"line": "result", "file": "tests/tools/test_parse.py", "name": ["test_empty"], "outcome": "pass", "durationMs": 4}

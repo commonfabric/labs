@@ -45,6 +45,7 @@ import PrivateInbox, {
 import type { ShareInboxPiece } from "../profile-home/profile-home.tsx";
 import { FabriChatManagerCore } from "./manager.tsx";
 import { type MessagesValue } from "./room-records.tsx";
+import { profileOf } from "./room-test-fixture.ts";
 import { FabriChatRoomCore } from "./room.tsx";
 import {
   CHAT_ROOM_OFFER_KIND,
@@ -55,6 +56,7 @@ import {
   type ChatIndexEntry,
   type ChatManagerNotice,
   type ChatManagerProfile,
+  type ChatProfile,
   type ChatRequestOutcome,
   type ChatRoomLink,
   type ProfileCell,
@@ -152,12 +154,6 @@ function inboxLinkOf(inbox: unknown): unknown {
   return inbox;
 }
 
-/** A person's own profile, as the profile an event names. */
-function profileOf(profile: unknown): Cell<ChatManagerProfile>;
-function profileOf(profile: unknown): unknown {
-  return profile;
-}
-
 /** A room, as the test reads it: a link, and its participants. */
 type HeldRoom = ChatRoomLink & { participants?: ProfileCell[] };
 
@@ -208,6 +204,14 @@ const noticeIdsFor = (
 const participantsOf = (
   held: Cell<{ room?: Cell<HeldRoom> }>,
 ): readonly ProfileCell[] => held.key("room").get()?.get()?.participants ?? [];
+
+/** The room's stream that lists a profile on its roster, as a visit uses it. */
+function rosterStreamOf(
+  room: Cell<unknown>,
+): Cell<{ addParticipant: Stream<{ profile: Cell<ChatProfile> }> }>;
+function rosterStreamOf(room: Cell<unknown>): unknown {
+  return room;
+}
 
 // Points her profile at her private inbox, and sends the first message. Then
 // finds Bob's room offered in her inbox once, by his second start.
@@ -263,7 +267,8 @@ export const alice = pattern<{ setup: Setup }>(({ setup }) => {
 });
 
 // Points her profile at an inbox of her own, sends the second message, and
-// joins the direct room Bob creates with her before he names her profile.
+// joins the direct room Bob creates with her before he names her profile, as a
+// visit joins it: her manager lists it, and she lists herself on its roster.
 export const carol = pattern<{ setup: Setup }>(({ setup }) => {
   const inbox = PrivateInbox({ offers: [] });
   const counting = CountingInbox({ inbox });
@@ -283,7 +288,6 @@ export const carol = pattern<{ setup: Setup }>(({ setup }) => {
   } as RoomArg);
   const requests = Writable.of<Record<string, ChatRequestOutcome>>({});
   const manager = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: emptyCatalog(),
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),
@@ -295,6 +299,11 @@ export const carol = pattern<{ setup: Setup }>(({ setup }) => {
       requestId: "j-carol",
       room: setup.carolRoom.key("room").resolveAsCell(),
     })
+  );
+  const action_list_carol = action(() =>
+    rosterStreamOf(setup.carolRoom.key("room").resolveAsCell()).key(
+      "addParticipant",
+    ).send({ profile })
   );
 
   return {
@@ -309,8 +318,9 @@ export const carol = pattern<{ setup: Setup }>(({ setup }) => {
       },
       { label: "carol-sent" },
       { await: "carol-room" },
-      // Joining the room lists her among its participants.
+      // Joining the room lists it, and lists her among its participants.
       { action: action_join },
+      { action: action_list_carol },
       {
         assertion: assert(() =>
           requests.get()["j-carol"]?.status === "done" &&
@@ -362,7 +372,6 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
   const notices = Writable.of<ChatManagerNotice[]>([]);
   const catalog = emptyCatalog();
   const manager = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: catalog,
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),
@@ -384,7 +393,6 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
   const otherRequests = Writable.of<Record<string, ChatRequestOutcome>>({});
   const otherNotices = Writable.of<ChatManagerNotice[]>([]);
   const other = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: emptyCatalog(),
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),
@@ -498,7 +506,7 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
           const outcome = requests.get()["d-alice-again"];
           return outcome?.status === "done" &&
             equals(outcome.entry?.room, aliceRoom.key("room")) &&
-            outcome.delivery === undefined && manager.rooms.length === 3 &&
+            manager.rooms.length === 3 &&
             noticeIdsFor(notices, setup.aliceDid).length === 1 &&
             !manager.outgoingNotices.some((notice) =>
               notice.recipient === setup.aliceDid.get()

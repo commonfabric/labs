@@ -59,7 +59,6 @@ const listedLabels = (root: unknown): string[] =>
 export default pattern(() => {
   const profile = Writable.of<TestProfile>({ name: "Tester" });
   const manager = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: Writable.of<SharedSpaceCatalogStorage>({
       entries: {},

@@ -1,8 +1,8 @@
 /**
  * What adopting the rooms a person's catalog lists with no membership leaves
- * running on the client that adopts them: the room pieces adoption starts,
- * each stopped once the room is joined, unless the client opened the room
- * itself. Such a catalog is one kept before the manager recorded memberships.
+ * running on the client that adopts them: no room's piece, since adopting a
+ * room sends it no event, unless the client opened the room itself. Such a
+ * catalog is one kept before the manager recorded memberships.
  *
  * Each scenario has a fresh person keep rooms of their own, and is set up when
  * the first of its tests reads it.
@@ -47,7 +47,7 @@ describe("fabrichat-room-list-adoption", () => {
       const client = await fabric.bootClient({ adopt: false, person });
       const runningBefore = runningOn(client);
       const roomNodesBefore = roomNodesOn(client);
-      const stopped = await client.controller.adoptCatalogRooms();
+      await client.controller.adoptCatalogRooms();
       await fabric.settle(client.controller);
       const outcomes = await adoptedRooms(client, [...rooms, noRoom]);
       return {
@@ -56,22 +56,11 @@ describe("fabrichat-room-list-adoption", () => {
         client,
         runningBefore,
         roomNodesBefore,
-        stopped,
         outcomes,
       };
     });
 
     afterAll(() => fabric.disposeClients());
-
-    it("stops the piece of each room it joins", async () => {
-      // Under server execution a client starts a room's piece only where its
-      // own echo of the join reaches the room, which it does for some of the
-      // rooms and not others from run to run; each piece it does start is
-      // stopped, and none is left running, as the next case says.
-      if (serving) return;
-      const { rooms, stopped } = await adopting();
-      expect(stopped).toBe(rooms.length);
-    });
 
     it("leaves no room's piece running, and no node of the room pattern", async () => {
       const { rooms, client, roomNodesBefore, outcomes } = await adopting();
@@ -115,16 +104,15 @@ describe("fabrichat-room-list-adoption", () => {
       const booting = once(async () => {
         const { person, rooms } = await adopting();
         const second = await fabric.bootClient({ adopt: false, person });
-        const secondStopped = await second.controller.adoptCatalogRooms();
+        await second.controller.adoptCatalogRooms();
         await fabric.settle(second.controller);
         // The documents each room's space delivered to it while it adopted.
         const arrivedWhileAdopting = arrivedIn(second, rooms);
-        return { rooms, secondStopped, arrivedWhileAdopting };
+        return { rooms, arrivedWhileAdopting };
       });
 
-      it("adopts nothing, and receives no document from any room's space", async () => {
-        const { rooms, secondStopped, arrivedWhileAdopting } = await booting();
-        expect(secondStopped).toBe(0);
+      it("receives no document from any room's space", async () => {
+        const { rooms, arrivedWhileAdopting } = await booting();
         expect(arrivedWhileAdopting).toEqual(rooms.map(() => 0));
       });
     });
@@ -150,30 +138,27 @@ describe("fabrichat-room-list-adoption", () => {
         if (room === undefined || opening !== undefined) return;
         opening = client.controller.startPiece(room).then(opened.resolve);
       });
-      let stopped: number;
       try {
-        stopped = await client.controller.adoptCatalogRooms();
+        await client.controller.adoptCatalogRooms();
         await opened.promise;
       } finally {
         cancel();
       }
       await fabric.settle(client.controller);
       const outcomes = await adoptedRooms(client, rooms);
-      return { client, stopped, outcomes };
+      return { client, outcomes };
     });
 
     afterAll(() => fabric.disposeClients());
 
-    it("leaves the opened room's piece running, and stops the other's", async () => {
-      const { client, stopped, outcomes } = await adopting();
+    it("leaves the opened room's piece running, and starts the other's not at all", async () => {
+      const { client, outcomes } = await adopting();
       expect(
         outcomes.map(({ room }) =>
           room !== undefined &&
           client.controller.runtime.runner.isRunning(room)
         ),
       ).toEqual([true, false]);
-      // As above: under server execution the count varies from run to run.
-      if (!serving) expect(stopped).toBe(1);
     });
   });
 });

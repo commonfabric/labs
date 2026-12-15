@@ -25,7 +25,7 @@ import type { PromptTerminal } from "../lib/shuttle/prompt.ts";
 import { runShuttle, type ShuttleDeps } from "../lib/shuttle/run.ts";
 import { runLine } from "../lib/shuttle/verbs.ts";
 import type { VerbDeps } from "../lib/shuttle/vocabulary.ts";
-import type { Key } from "../lib/view/keys.ts";
+import type { Key } from "../lib/tui/keys.ts";
 import { moved } from "./shuttle-place-helpers.ts";
 
 const SPACE = "did:key:z6MkConnectedSpace" as MemorySpace;

@@ -459,7 +459,8 @@ const rehearse = (
           storedSlots(runtime, each.getArgumentCell<unknown>()!)
         ),
       ),
-      // Kept per user, outside the room's argument.
+      // Kept per user, outside the room's argument, and offered by the
+      // deployed release alone.
       addRequests: await room.key("addRequests").pull(),
       bodies: await Promise.all(
         (await latest()).map((message) => message.key("body").pull()),
@@ -832,7 +833,7 @@ const rehearse = (
       }
     });
 
-    it("reads back every stored slot and per-user outcome the deployed release wrote", () => {
+    it("reads back every stored slot the deployed release wrote, and offers none of its adds' outcomes", () => {
       // The update may add slots, each with its default; every slot the
       // deployed release stored has to read back as it was.
       expect(
@@ -845,7 +846,9 @@ const rehearse = (
           `Room ${index}'s stored slots changed`,
         ).toEqual(before.rooms[index])
       );
-      expect(after.addRequests).toEqual(before.addRequests);
+      // The room offers no add of its own, so it no longer offers the
+      // outcomes of the adds the deployed release made.
+      expect(after.addRequests).toBeUndefined();
       expect(after.bodies).toEqual(before.bodies);
     });
 
@@ -931,7 +934,7 @@ const rehearse = (
         manager,
         "createGroup",
         trusted(
-          { requestId: "group since", title: "Since", members: [member] },
+          { requestId: "group since", title: "Since", members: [] },
           "ChatStartSurface",
           "ChatStart",
         ),
@@ -942,8 +945,9 @@ const rehearse = (
       expect(await views()).toMatchObject({
         rooms: ["direct", "group", "group"],
         viewedRooms: ["direct", "group", "group"],
-        notices: [added, counterpart, member, member].sort(),
-        viewedNotices: [added, counterpart, member, member].sort(),
+        // A group is created with its creator alone, so it queues no notice.
+        notices: [added, counterpart, member].sort(),
+        viewedNotices: [added, counterpart, member].sort(),
         canSend: true,
         viewedCanSend: true,
       });
@@ -974,6 +978,35 @@ const rehearse = (
         Record<string, unknown>
       >({ type: "object" }).pull();
       expect(Object.keys(direct)).toEqual([counterpart]);
+    });
+
+    it("lists another profile on a roster the deployed release stored", async () => {
+      // The deployed release's `addParticipant` listed the owner, so the
+      // roster names its module as its writer. The updated one writes it
+      // through the authority the release hands its module. The direct room
+      // takes the write, since the group room's members are held to the
+      // owner's one profile.
+      const roster = () =>
+        directRoom.key("participants").asSchema<Cell<unknown>[]>(asCells)
+          .pull();
+      expect(await roster()).toHaveLength(1);
+      await send(
+        home,
+        "createProfile",
+        trusted(
+          { target: { value: "Rehearsal owner, again" } },
+          "ProfileCreateSurface",
+          "CreateProfile",
+        ),
+      );
+      const profiles = await home.key("profiles").asSchema<Cell<unknown>[]>(
+        asCells,
+      ).pull();
+      expect(profiles).toHaveLength(2);
+      await send(directRoom, "addParticipant", { profile: profiles[1] });
+      const listed = await roster();
+      expect(listed).toHaveLength(2);
+      expect(listed[1].equalLinks(profiles[1].resolveAsCell())).toBe(true);
     });
 
     it("writes as many documents in a later session's scope of the updated group room however many messages it holds", async () => {
@@ -1054,22 +1087,6 @@ const rehearse = (
 
         expect(stampedBefore).toBe(true);
         expect(stampedAfter).toBe(false);
-      });
-
-      it("commits the outcome of an add made after the update", async () => {
-        await send(
-          room,
-          "addMember",
-          trusted(
-            { requestId: "add after the update", target: { value: added } },
-            "ChatAddMemberSurface",
-            "ChatAddMember",
-          ),
-        );
-        await runtime.idle();
-        expect(
-          await room.key("addRequests").key("add after the update").pull(),
-        ).toMatchObject({ status: "done" });
       });
     }
   });

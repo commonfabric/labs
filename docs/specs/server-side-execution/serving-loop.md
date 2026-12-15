@@ -879,7 +879,10 @@ it holds through two things: each space's owner, and the lease.
   route, so everything that activates a space reaches its owner, a space is
   served only by its owner, and two processes never contend for one space. The
   route never moves a space between running processes: a change to
-  the set of processes behind it drains and restarts them all. With the lease
+  the set of processes behind it drains and restarts them all. A space its
+  owner's site table places on their own toolshed is reached there instead of
+  through the route, for reads alone
+  ([below](#a-space-hosted-by-the-owners-own-toolshed)). With the lease
   in memory, nothing stored stops an old owner from serving a space a new owner
   starts to serve, so this is what the invariant rests on across processes.
 - Each memory server keeps a map from space to holder in memory, and no more
@@ -1134,6 +1137,130 @@ successor tenure could have it admitted.
 
 The serving loop does all of this. A cross-space replica's session is revoked
 with the reason `deleted` as every session on the space is.
+
+### A space hosted by the owner's own toolshed
+
+A user may keep some of their spaces on a toolshed of their own, outside the
+deployment: one with a store of its own, which the deployment's route does not
+reach. That toolshed counts the deployment's serving identities as peers that
+only read (memory-v2
+[04-protocol.md §4.3.13](../memory-v2/04-protocol.md)). A serving loop reads
+such a space at that toolshed, and writes nothing into it.
+
+- **Where the space lives.** The user's home space site table
+  (`siteTableSchema` in `base/home-schemas/spaces.ts`, the document at
+  `siteTableCause(userDid)` in the home) records each space's host, the same
+  table a browser's runtime reads to find a space. For each space the last row
+  that names an HTTP or HTTPS origin decides. Whoever the home's access list
+  lets write may write it: the user, and code running as the user. That code
+  can steer where a space is read is an open problem the table's own
+  documentation records; here a row reaches only the owner's own spaces' reads,
+  at an allowed origin whose toolshed answers as the owner.
+- **Whose table counts.** At the start of each tenure, before anything runs,
+  the serving runtime reads the site table in the home of its space's owner,
+  the owner the space's access list resolves (`resolveSpaceOwner`). It reads no
+  other home, so a row in someone else's home redirects nothing of this
+  space's. A space with no owner, or one that owns itself, whose own site table
+  its members may write, reads none. A table that cannot be read fails the
+  tenure, as any failed activation does, rather than sending the space's reads
+  through the route. A change to the table takes effect at the space's next
+  tenure: a tenure that read a space at the owner's own toolshed keeps no
+  runtime across an idle park, and one that finds a newly placed space already
+  opened by a runtime it took up fails its activation. A row placing the
+  owner's home itself is passed over, since the table is read there first.
+- **What the deployment allows.** `SERVER_EXECUTION_SPACE_HOST_ORIGINS` lists
+  the origins at which the serving loop reads a space, each exact or with a
+  first label of `*`; unset, no table is read. A space whose deciding row names
+  any other origin, the deployment's own or another deployment's, is read where
+  it would be without the row, through the route. The setting requires owner
+  routing.
+- **Reads.** Every session the serving runtime opens in a space at an allowed
+  origin, other than in the space it serves, dials the toolshed there instead
+  of the route, signed as the serving identity with `actingAs: "space-owner"`,
+  as a routed session opens. The first dial is made once; a connection that
+  drops later reconnects as any memory client's does. Cell reads, watches and
+  SQLite queries ride that session, a query carrying its reader as any served
+  foreign query does
+  ([sqlite-builtin 04](../sqlite-builtin/04-server-execution-and-transactions.md)).
+  A toolshed that cannot be reached fails the open, and a query on it fails
+  with that reason. A cell read stays absent, which a pattern cannot tell from
+  an empty document.
+- **The toolshed answers as the owner.** A session open names as its audience
+  the identity of the server that sent its challenge, which a server at a
+  recorded origin could take from another server it relays to. The serving
+  runtime signs such an open only when that audience is the DID of the owner
+  whose home records it, so the toolshed hosting a user's spaces runs under
+  that user's own identity, and a relay can reach no toolshed but the owner's
+  own.
+- **No writes, no store.** The tenure's routed scope refuses every foreign
+  wave batch, event append, access-list change and watch in such a space, as
+  an owner's `refused` answer, before it leaves the process; neither the
+  owner's toolshed nor the route is sent one. Since no session in such a space
+  reaches the route, the deployment creates no store for it, and the owner's
+  toolshed refuses a peer that only reads an open of a space it does not keep.
+- **What the deployment trusts.** Nothing about the owner's toolshed: what it
+  returns is the owner's own statement about the space, which reaches the
+  runtimes serving the owner's spaces, and the members of those spaces, and no
+  one else's. The toolshed learns which of its spaces are read, the queries run
+  there, and the reader each carries.
+- **What this does not do.** It writes nothing into such a space, reads no
+  scoped instance there (the grant-scoped read of
+  [protocol.md §2](protocol.md) resolves on the reading process's own server),
+  serves no social space a member reads through another member's table, and
+  leaves the route and the memory router as they are. The route with a
+  registry of space hosts is the end state, and replaces only how the origin
+  is found.
+
+### A space at a host the launch names
+
+A process's own key may own spaces another server holds: a person's own
+toolshed runs under that person's key, and the deployment the person also uses
+holds their home. The toolshed's route is its own memory, which does not hold
+the home, so a served piece reading the home through it would read an empty
+one, and a write would make a copy of the home on the toolshed.
+
+- **Where the space lives.** `SERVER_EXECUTION_SPACE_HOSTS` names such spaces,
+  each a well-formed space DID, `=`, and an HTTPS origin, or an HTTP one on
+  this machine, since the process signs its sessions there with its own key;
+  unset, it names none.
+  The operator sets it when the process starts, as it sets the route, since
+  the process's own key already speaks for these spaces. Every serving
+  runtime's storage manager seeds its `spaceHostMap` with them, and these
+  are its seeded spaces ([pattern-imports](../pattern-imports/README.md), "Cross-host references").
+  The setting requires owner routing.
+- **Reads.** Every session the serving runtime opens in such a space dials
+  that host, and is an ordinary
+  authenticated session signed by the process's own key, with no `actingAs`.
+  That binding is admitted only for the host's delegating class (OW31,
+  [protocol.md](protocol.md)), and a person's toolshed is in no other
+  server's class (memory-v2 [04-protocol.md §4.3.13](../memory-v2/04-protocol.md)).
+  The host's own access list decides what the key reads. A host that cannot
+  be reached is not dialed again by that session. A scoped read
+  there is refused, since this process holds no access list of the space to
+  resolve its grant on, and an instance that read such a space is stale when
+  its space activates again, since its head is not in this process's store.
+- **A failed host fails the load, not the tenure.** A host that refuses the
+  process's key, or cannot be reached, fails each load of a document there
+  with that reason (`documentLoad()`), which a wish into the space reports as
+  its error, so a pattern that finds the person's data through a wish can say
+  that it cannot be reached. A document the reached host does not hold loads
+  as absent. The tenure runs either way, and pieces that read no such space
+  are unaffected. A cell read that waits on no load stays absent, as in a
+  space at the owner's own toolshed. A runtime kept from an earlier tenure
+  asks a host that failed it again. A process does not serve such a space
+  itself: its activation fails rather than serve a copy of its own.
+- **No writes, no store.** The tenure's routed scope refuses every foreign
+  wave batch, event append, access-list change and watch in such a space, as
+  an owner's `refused` answer, before it leaves the process. A served write
+  crosses only from the host's delegating class
+  ([04-protocol.md §4.3.12](../memory-v2/04-protocol.md)), and no session in
+  such a space reaches the route, so the process makes no copy of it, and a
+  stale copy it kept from before is written no more.
+- **What this does not do.** It is right only where the process's key owns
+  the spaces it names, as a person's own toolshed's does; on a deployment
+  serving many people the sessions would read as the service identity. It
+  writes nothing into such a space. A registry of space hosts, once the route has one, replaces
+  this setting.
 
 ## 3. The loop, normatively
 
@@ -2559,6 +2686,28 @@ The batch carries no confirmed reads, so a value pin is how a
 contribution brings a document it read and did not write into the wave's
 concurrency check.
 
+A refusal naming nothing the commit step can resolve per owner (no
+conflicted document, failed precondition or stale read, and no refused
+operation whose writer is a served event) is isolated rather than
+retried whole. The commit step groups the surviving contributions into
+units, an event with its same-wave cascade as one unit and every other
+run as one of its own, withdraws the later half of the units in seal
+order, and attempts the rest again: a withdrawn event requeues, and any
+other withdrawn run drops and is rearmed after rollback, as a database
+deferral's is. Each attempt withdraws at least one unit, so the halving
+ends in a commit of what survives or in one unit the store refuses on
+its own. The wave then withdraws everything, as for any refused wave,
+and reports that unit's served event, which the serving loop holds to
+the failed-state budget of events.md §5 as a `commit-finalization`
+failure of class `unknown` rather than replaying it in every wave. A
+foreign provisioning batch the sink refuses is isolated the same way
+among the units whose writes it carries, and a batch that has landed is
+not sent again. Once the refused batch carries one unit's writes, that
+unit withdraws whole, its home writes included, and the rest of the wave
+goes on to the home commit: its served event is held to the failed-state
+budget the same way, or ends at once when the refusal is a deterministic
+one naming its operation, as a home refusal does.
+
 A home wave commit writes at most one physical SQLite database. After
 conflict resolution, the databases the surviving contributions write take
 turns: the one that has waited longest goes first, or the first one sealed
@@ -2790,8 +2939,9 @@ refuses a commit carrying such an operation (protocol.md §2), and the
 sink refuses a foreign batch carrying one, each naming the operation.
 The wave attributes a named refusal of its home batch to the one event
 that wrote it, as it does a row-label refusal; a foreign batch's
-refusal takes the ordinary foreign-failure path (home withheld, every
-event requeued). A served `.inSpace()` target's genesis is untouched by
+refusal is isolated to the event whose crossing it refuses, which
+withdraws whole and ends as the home refusal's event does, while the
+rest of the wave commits. A served `.inSpace()` target's genesis is untouched by
 all of this: `Runtime.createSpace` signs it as the new space's own key
 over an ordinary session of its own, which reaches the space's owner
 where the host has a route (protocol.md §2b), never through a wave.

@@ -19,6 +19,7 @@ import {
   FabricDurationNsec,
   FabricEpochNsec,
   isWellFormedDID,
+  type Stream,
 } from "commonfabric";
 import type { FileEntry } from "../fabrifile/schemas.tsx";
 import type { FileStoreRecord } from "../fabrifile/store.tsx";
@@ -69,12 +70,6 @@ export const CHAT_START_SURFACE = "ChatStartSurface";
 
 /** The reviewed action starting a conversation is, on `CHAT_START_SURFACE`. */
 export const CHAT_START_ACTION = "ChatStart";
-
-/** The reviewed surface a member is added to a room from. */
-export const CHAT_ADD_MEMBER_SURFACE = "ChatAddMemberSurface";
-
-/** The reviewed action adding a member is, on `CHAT_ADD_MEMBER_SURFACE`. */
-export const CHAT_ADD_MEMBER_ACTION = "ChatAddMember";
 
 /** The reviewed surface a room is retitled from. */
 export const CHAT_RETITLE_SURFACE = "ChatRetitleSurface";
@@ -468,8 +463,9 @@ export interface ChatRoomActivity {
  * costs little to read: what the room says about itself, how many messages it
  * holds and when the newest was sent, which the room derives from its
  * messages alone, and its roster, which the room stores. It leaves out the
- * rest of the room's data face. Its `participants` lists every author beside
- * those the roster holds, so deriving it reads every message. A room's
+ * rest of the room's data face. Its `participants` is the roster for a room
+ * that is its space's root, and for any other room also reads the
+ * participants that root lists, so the link carries the roster alone. A room's
  * `canSend` is decided per reader, from their own profile, and its
  * `messages.windows` are each session's own, so both reach documents of a
  * member's own, as the room's rendering does. Its `messages.latest` is
@@ -487,19 +483,31 @@ export interface ChatRoomLink {
   messages?: ChatRoomActivity;
 
   /**
-   * The profiles of those who joined the room, in the order they joined, as a
-   * manager reads them: each a link, whose profile is read only through it.
+   * The room's space's participants, in the order they joined, as a manager
+   * reads them: each a link, whose profile is read only through it.
    */
+  participants?: ManagerProfileCell[];
+
+  /**
+   * Declared and never read: a room offers no `roster`. It is kept only for
+   * the compatibility of the manager's stream schemas: the streams take events
+   * whose rooms this types, so removing it changes the event shapes the
+   * manager's contract, and Home's through it, accept.
+   */
+  // TODO(chat-room-link-roster): Remove once the manager's and Home's
+  // contracts take a declared break at these event paths, which for Home, a
+  // required pattern, needs a named override.
   roster?: ManagerProfileCell[];
 }
 
 /**
- * A container's explicit declaration of the conversation it holds, and where
- * it keeps the store of its space's files, which a room in its space that
- * isn't its root uses as its own. It offers the record rather than a stream
- * to create the store with: a stream declared here reads as present whether or
- * not the container has one, and an event sent to one it lacks is dropped, so
- * only a value can say whether the container keeps a store.
+ * A container's explicit declaration of the conversation it holds, where it
+ * keeps the store of its space's files, and its space's participants, which a
+ * room in its space that isn't its root uses as its own. It offers the store's
+ * record rather than a stream to create the store with: a stream declared here
+ * reads as present whether or not the container has one, and an event sent to
+ * one it lacks is dropped, so only a value can say whether the container
+ * keeps a store.
  */
 export interface ChatContainer {
   /** The declared conversation, wherever its room lives. */
@@ -507,6 +515,15 @@ export interface ChatContainer {
 
   /** Where the container keeps its space's file store. */
   fileStoreRecord?: FileStoreRecord;
+
+  /** The space's participants, as the space's root offers them. */
+  participants?: ProfileCell[];
+
+  /**
+   * Adds a profile to the space's participants, once; an event sent where the
+   * container offers none is dropped.
+   */
+  addParticipant?: Stream<{ profile: ProfileCell }>;
 }
 
 /**
@@ -578,11 +595,14 @@ export type ChatRequestOutcome =
     /** The request finished. */
     status: "done";
 
-    /** The entry it produced; absent for `forget` and `offerRoom`. */
+    /**
+     * The entry it produced; absent for `forget` and a `joinRoom` marked
+     * `ifListed`.
+     */
     entry?: ChatIndexEntry;
 
-    /** How `offerRoom` told the member of the room; absent for the others. */
-    delivery?: ChatOfferDelivery;
+    /** When the manager recorded the outcome, where it has dated it. */
+    at?: FabricEpochNsec;
   }
   | {
     /** The request was refused. */
@@ -596,7 +616,19 @@ export type ChatRequestOutcome =
      * take; absent for the others.
      */
     code?: ChatRefusalCode;
+
+    /** When the manager recorded the outcome, where it has dated it. */
+    at?: FabricEpochNsec;
   };
+
+/** The outcome of one of a session's starts, under the start's `requestId`. */
+export interface ChatStartOutcome {
+  /** The `requestId` the start was sent under. */
+  requestId: string;
+
+  /** The start's outcome, as `requests` records it. */
+  outcome: ChatRequestOutcome;
+}
 
 /**
  * A refusal a client can act on, which stays the same whatever its `reason`
@@ -607,60 +639,6 @@ export type ChatRequestOutcome =
  * outcome may carry.
  */
 export type ChatRefusalCode = "space-own-chat" | "shared-inbox";
-
-/**
- * How a manager told a member of a room it offered them: `offered`, sent to
- * at least one share inbox a profile of theirs points at, which says nothing
- * of whether it arrived; `noticed`, queued as a notice for a client to
- * deliver, since no profile of theirs it knows points at an inbox.
- */
-export type ChatOfferDelivery = "offered" | "noticed";
-
-/**
- * How an added member was told of the room: as their adder's manager told
- * them, or `access-only`, not told at all, because the adder had no manager to
- * tell them when they added them, or theirs refused to.
- */
-export type AddMemberDelivery = ChatOfferDelivery | "access-only";
-
-/** The outcome of an add to a room's space, by its `requestId`. */
-export type AddMemberOutcome =
-  | {
-    /** The person was admitted, or held the access already. */
-    status: "done";
-
-    /**
-     * How they were told of the room; absent until the adder's manager has
-     * decided.
-     */
-    delivery?: AddMemberDelivery;
-
-    /**
-     * Why the adder's manager refused to tell them of the room, where it did,
-     * which makes `delivery` `access-only`.
-     */
-    deliveryRefusal?: string;
-  }
-  | {
-    /** The add was refused, and nothing was granted. */
-    status: "refused";
-
-    /** Why, for a person to read. */
-    reason: string;
-
-    /**
-     * Which refusal it is, for a client to act on, where a client has one to
-     * take; absent for the others.
-     */
-    code?: AddMemberRefusalCode;
-  };
-
-/**
- * A refusal of an add a client can act on, which stays the same whatever its
- * `reason` says. `direct-room`: the room is a direct room, whose space keeps
- * its two members.
- */
-export type AddMemberRefusalCode = "direct-room";
 
 /** The outcome of a retitle of a room, by its `requestId`. */
 export type SetTitleOutcome =
@@ -719,16 +697,6 @@ export type SetThreadTitleRefusalCode =
   | "not-member"
   | "invalid-title"
   | "not-a-root";
-
-/**
- * The `requestId` under which an add to the room in `space` asks the adder's
- * manager to offer the room, given the add's own `requestId`, which the offer
- * carries as its `id`. It names the room as well as the add, so adds to two
- * rooms under one `requestId` neither share an outcome in the manager nor
- * replace each other's offer in a share inbox.
- */
-export const addMemberOfferId = (space: string, requestId: string): string =>
-  JSON.stringify(["addMember", space, requestId]);
 
 /**
  * The `kind` of a room's own space, as the space declares it, and as an offer

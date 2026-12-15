@@ -114,7 +114,7 @@ neither the calibration's position nor any other file's can be arranged from
 here.
 
 Benchmark results are not gated, and neither is CI wall time. The counts CI
-gates on include the measured-set coverage gate (`tasks/coverage-gate.ts`, a step
+gates on include the measured-set coverage gate (`tasks/ci.ts coverage-gate`, a step
 of `Status`), the read limits of the headless lunch-poll render fixtures
 ([below](#headless-render-read-limits), tests of the `pattern-unit` suite), and
 the limit on how many documents one Topics topic's row in its board's
@@ -1062,15 +1062,17 @@ brought up by `ensureDefaultPattern()` and a profile created through Home's
 `createProfile` under its reviewed action. That profile is the root of a space
 of its own and carries the `represents-principal` label, as one created in the
 browser does. The starter creates the room from their manager's `createGroup`,
-naming every other member by address, and the members write in it with trusted
-`ChatSend` events. Writing is what joins a member to the room's roster. In a
-room of fewer messages than members, a member left with nothing to write joins
-the way a visit joins them in the shell, through `joinVisitedRoomOf()` and their
-manager's `joinRoom`, so every room has all of its members on the roster
-whatever its size.
+which admits the starter alone, and the fixture then has the starter grant
+every other member OWNER of its space, as offering them the space does. Every
+other member joins the room as the shell joins them when they open its page, by
+a visit (`joinVisitedSpaceOf()`), which lists the room in their Home and puts
+them on its roster, and then writes in it with trusted `ChatSend` events; a
+member left with nothing to write, in a room of fewer messages than members,
+only visits. So every room has all of its members on the roster whatever its
+size.
 
 The profiles are the reason the fixture goes through Home rather than a
-stand-in. Every participant chip and every author badge reads a profile in
+stand-in. Every member chip and every author badge reads a profile in
 another space, so a room of twelve members opens thirteen spaces besides its
 own, and a stand-in profile would leave all of those reads out.
 

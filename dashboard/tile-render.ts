@@ -25,7 +25,8 @@ export function newTab(href: string): string {
  * `hint` as the link's tooltip and description. The box is that link, unless
  * `chart` holds links of its own: an anchor cannot hold another, so the link
  * then wraps the texture and `head`, and `chart` follows it. The texture
- * covers the box, so all of the box but `chart` is still the link.
+ * covers the box, up to MAX_TILE_ASPECT times as tall as it is wide
+ * (texture.ts), so all of such a box but `chart` is still the link.
  */
 export function linkedBox(
   attributes: string,
@@ -47,11 +48,18 @@ export function linkedBox(
     : `<a ${attributes} ${target}>${texture}${head}${chart}</a>`;
 }
 
-export function renderTile(label: string, v: TileView, wide = false): string {
-  const cls = `tile ${v.status}${v.href ? " link" : ""}${wide ? " wide" : ""}${
+/**
+ * The markup of the tile `label` showing `v`. A grid arrangement can show a
+ * tile in more than one cell; each copy after the first carries its number,
+ * and is inert, since it repeats the first for the eye alone.
+ */
+export function renderTile(label: string, v: TileView, copy = 0): string {
+  const cls = `tile ${v.status}${v.href ? " link" : ""}${
     v.alignChartBottom ? " bottom-chart" : ""
   }`;
-  const attributes = `class="${cls}" data-tile-label="${escapeHtml(label)}"`;
+  const attributes = `class="${cls}" data-tile-label="${escapeHtml(label)}"${
+    copy > 0 ? ` data-tile-copy="${copy}" inert` : ""
+  }`;
   const dot = `<span class="dot ${STATUS_DOT[v.status]}"></span>`;
   const hint = v.hint
     ? `<span class="drill" title="${escapeHtml(v.hint)}" aria-hidden="true">↗</span>`

@@ -40,12 +40,13 @@ interface ChatIndexEntry {
   whatever the rooms hold. A reader that reads the room reads it through a link
   that declares what it reads, under the reader's own access. A manager's own
   readers declare `about`; `messages.count` and `messages.newestAt`; and
-  `roster`, from which the manager draws its `people`. A client subscribing to
-  entries declares `room` the same way, as `{ type: "unknown", asCell: ["cell"]
-  }`, which delivers the room's link and loads nothing in its space. A
-  declaration without `asCell`, such as `{ type: "object", properties: {
-  about: {} } }`, reads the room in place instead, and makes every read of the
-  entry load the room's documents.
+  `participants`, from which the manager learns whether a notice's recipient
+  has joined, and which profile of a direct room's counterpart to record. A
+  client subscribing to entries declares `room` the same way, as
+  `{ type: "unknown", asCell: ["cell"] }`, which delivers the room's link and
+  loads nothing in its space. A declaration without `asCell`, such as
+  `{ type: "object", properties: { about: {} } }`, reads the room in place
+  instead, and makes every read of the entry load the room's documents.
 - **`kind`** is the room's own `about.kind`
   ([`ChatRoomAbout`](ChatRoomAbout.md)) as the handler that recorded the entry
   read it, so a client can list and filter rooms without reading each one. An

@@ -192,6 +192,20 @@ than descending into them (Section 2.3).
 > results (`"undefined"`, `"boolean"`, `"number"`, `"string"`, `"bigint"`,
 > `"object"`) have unconditional `FabricValue` arms.
 
+> **Reserved kinds.** The interchange specifications reserve the forms of two
+> kinds of value that this implementation does not produce, so that no later
+> change contradicts them. Neither is an arm of `FabricValue`.
+>
+> - A **message** is the name of a method and the arguments to call it with,
+>   as data. It hashes with `TAG_MESSAGE` (`2-hash-byte-format.md` Section
+>   4.23), and its FVJ1 form is `Message@1` (`3-json-encoding.md` Section 3).
+>   This implementation decodes that form as an `UnknownValue` (Section 3),
+>   whose hash is not the message's.
+> - A **unit-and-number value** pairs a unit string with a `bigint` or a
+>   `number`. It hashes with `TAG_QUANT`, or as the matching temporal type for
+>   four units (`2-hash-byte-format.md` Section 4.22). It has no FVJ1 form
+>   apart from those four types.
+
 #### `FabricConvertibleJsObject`
 
 A separate type — **outside** the `FabricValue` hierarchy — defines the raw
@@ -3909,6 +3923,16 @@ The encoding act's walk processes the `FabricValue` tree:
    `3-json-encoding.md`.
 
 Circular references are detected via a `Set<object>` tracked during the walk.
+
+Every refusal the walk makes, and every refusal a codec's `encode()` makes of a
+value whose present state the format cannot write down, throws an
+`UnencodableValueError` (`codec-common/`). Its `kind` names what was refused —
+`cycle`, `no-codec`, `reserved-record-key`, `record-key-too-long`, or
+`unwritable-state` — and its `name` is `UnencodableValueError`. The value
+itself is not kept on the error. A refusal is a property of the value and the
+format, so encoding the same value again is refused again, which is what lets a
+caller tell it from a transient failure. Unlike a decode, an encode has no
+lenient setting: the value is a local caller's own, not data off a channel.
 
 #### The decode walk (`decodeValue()`)
 

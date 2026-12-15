@@ -11,35 +11,70 @@
 import type { FabricPlainObject } from "@commonfabric/api";
 import type { MemorySpace } from "@commonfabric/memory/interface";
 import type { PatternLifecycleVerb } from "@commonfabric/memory/v2";
+import type { PatternLifecycleRequirement } from "@commonfabric/memory/v2/client";
 import type { RuntimeProgram } from "@commonfabric/runner";
 
 /** How a verb reaches the serving side. */
 export interface LifecycleClientConfig {
   /**
    * Sends a verb, with its arguments but without `space`, on the memory
-   * session of `space`, as `IStorageManager.runPatternLifecycle()` does.
+   * session of `space`, as `IStorageManager.runPatternLifecycle()` does,
+   * refusing it unsent for each of `requires` the connection it would go out
+   * on does not advertise.
    */
   session: (
     space: MemorySpace,
     verb: PatternLifecycleVerb,
     body: FabricPlainObject,
+    requires?: readonly PatternLifecycleRequirement[],
   ) => Promise<FabricPlainObject>;
 
   /**
-   * Whether the lifecycle verbs of the deployment serving `space` take an
-   * origin, as its memory server advertises (`patternLifecycleOrigins`);
-   * `undefined` where the connection cannot ask, and a verb that carries an
-   * origin is then sent regardless.
+   * What the deployment serving `space` says its lifecycle verbs take, as
+   * its memory server advertises, read once: every early refusal of one
+   * verb judges this one answer, so two connections negotiated differently
+   * cannot each decide a different refusal of the same command. Absent where
+   * the connection cannot ask. What decides whether a verb carrying a field
+   * is sent is the connection it goes out on (`session`'s `requires`).
    */
-  takesOrigins?: (space: MemorySpace) => Promise<boolean | undefined>;
+  lifecycleFlags?: (space: MemorySpace) => Promise<LifecycleFlags>;
+}
+
+/**
+ * One read of what a deployment's lifecycle verbs take
+ * ({@link LifecycleClientConfig.lifecycleFlags}). Each field is taken only
+ * beside `patternLifecycle` (`patternLifecycleTakes`), so a server that
+ * serves no verb answers `false` for all three, whatever its own flags say.
+ */
+export interface LifecycleFlags {
+  /**
+   * Whether the verbs take an origin (`patternLifecycleOrigins`);
+   * `undefined` where the connection cannot ask. Only a `false` refuses
+   * early.
+   */
+  takesOrigins?: boolean;
 
   /**
-   * Whether the `setsrc` and `follow` verbs of the deployment serving `space`
-   * take a scope, as its memory server advertises (`patternLifecycleScopes`).
-   * A verb addressed at a scope is sent only when this answers `true`: a
-   * server that takes none changes the piece's space instance instead.
+   * Whether `setsrc` and `follow` take a scope (`patternLifecycleScopes`).
+   * A verb addressed at a scope is sent only when this is `true`: a server
+   * that takes none changes the piece's space instance instead.
    */
-  takesScopes?: (space: MemorySpace) => Promise<boolean | undefined>;
+  takesScopes?: boolean;
+
+  /**
+   * Whether `setsrc` takes a revision pin and a revision id
+   * (`patternLifecycleRevisions`). A `setsrc` carrying either is sent only
+   * when this is `true`: a server that takes neither drops them, and would
+   * write unpinned under an id of its own.
+   */
+  takesRevisions?: boolean;
+
+  /**
+   * Whether the server serves the lifecycle verbs at all
+   * (`patternLifecycle`); `undefined` where the connection cannot ask. Only
+   * a `false` refuses early.
+   */
+  servesLifecycle?: boolean;
 }
 
 /** The scope a served verb names a piece's requester instance at. */
@@ -78,6 +113,8 @@ const REFUSED_CODES: ReadonlySet<string> = new Set([
   "payload-too-large",
   "pattern-not-found",
   "piece-not-found",
+  "revision-exists",
+  "revision-unsupported",
   "scope-unsupported",
   "server-execution-off",
   "setup-failed",
@@ -151,12 +188,15 @@ async function call<T>(
   config: LifecycleClientConfig,
   verb: PatternLifecycleVerb,
   { space, ...payload }: Record<string, unknown> & { space: MemorySpace },
+  requires: readonly PatternLifecycleRequirement[] = [],
 ): Promise<T> {
   // Through JSON, so the arguments are plain data: what JSON decodes an
   // object to is a plain fabric object.
   const body: FabricPlainObject = JSON.parse(JSON.stringify(payload));
   try {
-    return await config.session(space, verb, body) as T;
+    return await (requires.length === 0
+      ? config.session(space, verb, body)
+      : config.session(space, verb, body, requires)) as T;
   } catch (error) {
     const code = error instanceof Error &&
         error.name === "PatternLifecycleRefusal"
@@ -170,37 +210,123 @@ async function call<T>(
 }
 
 /**
- * Refuses, as `origin-unsupported` and before anything is sent, a verb that
- * carries an origin to a deployment whose lifecycle verbs take none: such a
- * server refuses `follow` unread and drops a `setsrc` origin, detaching the
- * piece.
+ * What a verb carrying an origin needs of the connection it goes out on: a
+ * server whose lifecycle verbs take none refuses `follow` unread and drops a
+ * `setsrc` origin, detaching the piece.
  */
-async function refuseUntakenOrigin(
-  config: LifecycleClientConfig,
-  space: MemorySpace,
-  refusal: string,
-): Promise<void> {
-  if (await config.takesOrigins?.(space) === false) {
-    throw new ServedLifecycleError("origin-unsupported", refusal);
+const originRequirement = (refusal: string): PatternLifecycleRequirement => ({
+  flag: "patternLifecycleOrigins",
+  code: "origin-unsupported",
+  message: refusal,
+});
+
+/**
+ * What a verb addressed at a scope needs of the connection it goes out on: a
+ * server whose verbs take none reads past `scope` and changes the piece's
+ * space instance.
+ */
+const scopeRequirement = (
+  verb: "setsrc" | "follow",
+): PatternLifecycleRequirement => ({
+  flag: "patternLifecycleScopes",
+  code: "scope-unsupported",
+  message: `This deployment serves \`${verb}\` for a piece's space instance ` +
+    "only, and this piece is addressed at a scope, so the change was " +
+    "not sent.",
+});
+
+/**
+ * What a `setsrc` carrying a revision pin or a revision id needs of the
+ * connection it goes out on: a server whose `setsrc` takes neither reads past
+ * both, so the update would land unpinned on the revision, under an id the
+ * caller did not choose. `consequence` ends the refusal's message.
+ */
+const revisionsRequirement = (
+  consequence = "so the update was not sent.",
+): PatternLifecycleRequirement => ({
+  flag: "patternLifecycleRevisions",
+  code: "revision-unsupported",
+  message: "This deployment's `setsrc` takes neither a revision pin " +
+    "(--expect-revision) nor a revision id (--revision-id), " + consequence,
+});
+
+/**
+ * Refuses, as `origin-unsupported` and before anything is sent, a verb that
+ * carries an origin to a deployment whose lifecycle verbs take none
+ * ({@link originRequirement}). What decides is the connection the verb goes
+ * out on; this answers early where the deployment says so.
+ */
+function refuseUntakenOrigin(flags: LifecycleFlags, refusal: string): void {
+  if (flags.takesOrigins === false) {
+    const { code, message } = originRequirement(refusal);
+    throw new ServedLifecycleError(code, message);
   }
 }
 
 /**
  * Refuses, as `scope-unsupported` and before anything is sent, a verb
- * addressed at a scope to a deployment that does not say its verbs take one:
- * such a server reads past `scope` and changes the piece's space instance.
+ * addressed at a scope to a deployment that does not say its verbs take one
+ * ({@link scopeRequirement}).
  */
-async function refuseUntakenScope(
+function refuseUntakenScope(
+  flags: LifecycleFlags,
+  verb: "setsrc" | "follow",
+): void {
+  if (flags.takesScopes !== true) {
+    const { code, message } = scopeRequirement(verb);
+    throw new ServedLifecycleError(code, message);
+  }
+}
+
+/**
+ * Refuses, as `revision-unsupported` and before anything is sent, a `setsrc`
+ * that carries a revision pin or a revision id to a deployment that does not
+ * say its `setsrc` takes them ({@link revisionsRequirement}). `setsrc --check`
+ * asks the same, so that it passes only an update the deployment would be
+ * sent; the update itself is refused unsent too when the connection it goes
+ * out on does not advertise them.
+ */
+function refuseUntakenRevisions(
+  flags: LifecycleFlags,
+  consequence?: string,
+): void {
+  if (flags.takesRevisions !== true) {
+    const { code, message } = revisionsRequirement(consequence);
+    throw new ServedLifecycleError(code, message);
+  }
+}
+
+/** What a `setsrc` carrying an origin to a deployment that takes none is told. */
+const SETSRC_ORIGIN_REFUSAL =
+  "This deployment does not record an origin with `setsrc` yet, so the " +
+  "update was not sent.";
+
+/**
+ * Refuses, before anything is sent, a `setsrc` the deployment serving `space`
+ * says it would not take, as {@link setPieceSourceOnServer} sends it with
+ * `fields`: a revision pin or id (`revision-unsupported`), a scope
+ * (`scope-unsupported`), an origin (`origin-unsupported`), in that order, and
+ * then a deployment that says it serves no lifecycle verb
+ * (`lifecycle-unsupported`), the order the connection that sends the update
+ * refuses in. The update runs this, and so does `setsrc --check` with the
+ * fields the update would carry, so a check passes no update this refuses.
+ * `consequence` ends a revision refusal's message.
+ */
+export async function refuseUnsendableSetsrc(
   config: LifecycleClientConfig,
   space: MemorySpace,
-  verb: "setsrc" | "follow",
+  fields: { revisions: boolean; scope: boolean; origin: boolean },
+  consequence?: string,
 ): Promise<void> {
-  if (await config.takesScopes?.(space) !== true) {
+  const flags = await config.lifecycleFlags?.(space) ?? {};
+  if (fields.revisions) refuseUntakenRevisions(flags, consequence);
+  if (fields.scope) refuseUntakenScope(flags, "setsrc");
+  if (fields.origin) refuseUntakenOrigin(flags, SETSRC_ORIGIN_REFUSAL);
+  if (flags.servesLifecycle === false) {
     throw new ServedLifecycleError(
-      "scope-unsupported",
-      `This deployment serves \`${verb}\` for a piece's space instance ` +
-        "only, and this piece is addressed at a scope, so the change was " +
-        "not sent.",
+      "lifecycle-unsupported",
+      "This deployment's memory server serves no lifecycle verb, so the " +
+        "update would not be sent.",
     );
   }
 }
@@ -273,10 +399,19 @@ export async function instantiatePieceOnServer(
  * the serving runtime commits to the store on its own. With `origin`, the
  * piece follows that origin from then on rather than being detached. With
  * `scope`, the change is to the session principal's instance of a piece
- * addressed at that scope. The receipt is that transaction's: the pointer
- * the piece now holds, the revision it appended, the origin it detached, the
- * origin it records, which a server that does not take one leaves out, and
- * the scope it changed. Unless `start` is `false`, the serving loop derives
+ * addressed at that scope. With `expectedPattern`, a piece that is not on
+ * that pattern when the update reads it, or whose source another write moves
+ * before it commits, is refused (`source-moved`); every server that serves
+ * `setsrc` takes the pin, so it is sent without asking. With
+ * `expectedRevision`, a piece whose source log does not end at that revision
+ * (`null`: is not empty) when the update reads it is refused the same way;
+ * with `revisionId`, the revision the update appends gets that id, and a log
+ * that already holds it is refused (`revision-exists`). Either is sent only
+ * to a deployment that advertises it takes them, and refused
+ * (`revision-unsupported`) before anything is sent otherwise. The receipt is that
+ * transaction's: the pointer the piece now holds, the revision it appended,
+ * the origin it detached, the origin it records, which a server that does not
+ * take one leaves out, and the scope it changed. Unless `start` is `false`, the serving loop derives
  * an updated space piece in the cycle after; a scoped one derives when this
  * connection asks for it.
  */
@@ -289,6 +424,9 @@ export async function setPieceSourceOnServer(
     program: RuntimeProgram;
     repository?: string;
     dangerouslyAllowIncompatibleSchema?: boolean;
+    expectedPattern?: PatternRef;
+    expectedRevision?: string | null;
+    revisionId?: string;
     origin?: string;
     start?: boolean;
   },
@@ -301,17 +439,25 @@ export async function setPieceSourceOnServer(
   origin?: string;
   scope?: ServedPieceScope;
 }> {
-  if (input.scope !== undefined) {
-    await refuseUntakenScope(config, input.space, "setsrc");
-  }
-  if (input.origin !== undefined) {
-    await refuseUntakenOrigin(
-      config,
-      input.space,
-      "This deployment does not record an origin with `setsrc` yet, so the " +
-        "update was not sent.",
-    );
-  }
+  const revisions = input.expectedRevision !== undefined ||
+    input.revisionId !== undefined;
+  // `setsrc --check` runs this same refusal with the fields this update
+  // carries, so the two answer alike.
+  await refuseUnsendableSetsrc(config, input.space, {
+    revisions,
+    scope: input.scope !== undefined,
+    origin: input.origin !== undefined,
+  });
+  // And again on the connection the update goes out on, which a mixed
+  // deployment may not have negotiated alike: a field its server does not
+  // take, it reads past.
+  const requires = [
+    ...(revisions ? [revisionsRequirement()] : []),
+    ...(input.scope === undefined ? [] : [scopeRequirement("setsrc")]),
+    ...(input.origin === undefined
+      ? []
+      : [originRequirement(SETSRC_ORIGIN_REFUSAL)]),
+  ];
   return await call(config, "setsrc", {
     space: input.space,
     piece: input.piece,
@@ -319,12 +465,19 @@ export async function setPieceSourceOnServer(
     program: wireProgram(input.program),
     ...(input.repository === undefined ? {} : { repository: input.repository }),
     ...(input.origin === undefined ? {} : { origin: input.origin }),
+    ...(input.expectedPattern === undefined
+      ? {}
+      : { expectedPattern: input.expectedPattern }),
+    ...(input.expectedRevision === undefined
+      ? {}
+      : { expectedRevision: input.expectedRevision }),
+    ...(input.revisionId === undefined ? {} : { revisionId: input.revisionId }),
     ...(input.dangerouslyAllowIncompatibleSchema === undefined ? {} : {
       dangerouslyAllowIncompatibleSchema:
         input.dangerouslyAllowIncompatibleSchema,
     }),
     ...(input.start === undefined ? {} : { start: input.start }),
-  });
+  }, requires);
 }
 
 /**
@@ -364,15 +517,19 @@ export async function followPieceOnServer(
 
   scope?: ServedPieceScope;
 }> {
-  await refuseUntakenOrigin(
-    config,
-    input.space,
+  const flags = await config.lifecycleFlags?.(input.space) ?? {};
+  refuseUntakenOrigin(
+    flags,
     "This deployment serves piece lifecycle verbs, and `follow` is not " +
       "served yet: its memory server does not advertise origins.",
   );
-  if (input.scope !== undefined) {
-    await refuseUntakenScope(config, input.space, "follow");
-  }
+  if (input.scope !== undefined) refuseUntakenScope(flags, "follow");
+  // A scope is checked again on the connection the follow goes out on, as
+  // `setsrc`'s fields are; a server that takes no origin refuses `follow`
+  // unread.
+  const requires = input.scope === undefined
+    ? []
+    : [scopeRequirement("follow")];
   return await call(config, "follow", {
     space: input.space,
     piece: input.piece,
@@ -389,5 +546,5 @@ export async function followPieceOnServer(
         input.dangerouslyAllowIncompatibleSchema,
     }),
     ...(input.start === undefined ? {} : { start: input.start }),
-  });
+  }, requires);
 }

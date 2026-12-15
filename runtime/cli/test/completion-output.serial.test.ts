@@ -13,7 +13,6 @@ import {
   bashCompletionScript,
   zshCompletionScript,
 } from "../lib/completion/script.ts";
-import { languageNames } from "../lib/view/languages/language.ts";
 import { main } from "../commands/main.ts";
 import { test } from "@commonfabric/test-support/test";
 
@@ -113,10 +112,6 @@ test("the inline prefix is attached after the candidates are gathered", () => {
     "error",
     "silent",
   ]);
-});
-
-test("cf view --language completes its accepted names", async () => {
-  assertEquals(await completeFor("cf view --language "), languageNames());
 });
 
 test("candidates are filtered by the typed prefix", async () => {

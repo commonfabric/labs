@@ -1,4 +1,4 @@
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import * as path from "@std/path";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { test } from "@commonfabric/test-support/test";
@@ -54,6 +54,22 @@ test("mergeLcovReports sums line coverage for a file seen in two jobs", () => {
       "end_of_record",
       "",
     ].join("\n"),
+  );
+});
+
+test("mergeLcovReports throws on a record whose test name no producer here writes", () => {
+  const record = (testName: string) =>
+    [`TN:${testName}`, "SF:runtime/a/mod.ts", "DA:1,1", "end_of_record"]
+      .join("\n");
+
+  assertEquals(
+    mergeLcovReports([record("pattern-runtime-integration")]).fileCount,
+    1,
+  );
+  assertThrows(
+    () => mergeLcovReports([record("pattern-runtimes")]),
+    Error,
+    'names the test "pattern-runtimes"',
   );
 });
 

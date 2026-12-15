@@ -367,7 +367,10 @@ is built with the generator, in labs and in Loom, and so are three of Loom's
 foundation patterns.
 
 - It writes the bundle to `guest.js` beside the wrapper, and the wrapper reads
-  it with `dataFile()` and passes it as `script`.
+  it with `dataFile()` and passes it as `script`. The bundle is built by the
+  one command every guest bundle is built with, the guides' `deno bundle`
+  command, held in `tasks/iframe-guest-bundles.ts`, so a React guest names
+  React's JSX factory in pragmas, as a hand-written one does.
 - With `--html`, the wrapper reads that document with `dataFile()` where it
   is, and passes it as `src`; the generator never rewrites it. Without one,
   the generator writes its default document to `guest.html` beside the

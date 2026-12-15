@@ -1,7 +1,8 @@
 /**
  * A browser host for tests: it keeps named sessions as the protocol
- * describes them, records every request it is sent, and answers from what a
- * test told it about each session's page and elements. No browser runs.
+ * describes them, each in the browsing scope its request named, records every
+ * request it is sent, and answers from what a test told it about each
+ * session's page and elements. No browser runs.
  */
 
 import {
@@ -19,6 +20,10 @@ import {
 
 /** What the fake knows of one open session. */
 interface FakeSession {
+  name: string;
+
+  /** The minted scope it was opened in, or `""` for the job's own. */
+  scope: string;
   kind: BrowserHostSessionKind;
   site: string | null;
   url: string;
@@ -64,11 +69,17 @@ export const fakeSiteOf = (url: string): string | null => {
 
 /** See the module header. */
 export class FakeBrowserHost implements HarnessBrowserHost {
+  /** The open sessions, by their scope and name. */
   #sessions = new Map<string, FakeSession>();
   #requests: BrowserHostRequest[] = [];
   #urlRefs = new Map<
     string,
-    { url: string; session: string; kind: BrowserHostSessionKind }
+    {
+      url: string;
+      session: string;
+      scope: string;
+      kind: BrowserHostSessionKind;
+    }
   >();
   #refusals = new Map<string, BrowserHostResult>();
   #touched: boolean;
@@ -87,6 +98,18 @@ export class FakeBrowserHost implements HarnessBrowserHost {
   /** Every request the fake was sent, in order. */
   get requests(): readonly BrowserHostRequest[] {
     return this.#requests;
+  }
+
+  /** Every request the fake was sent in the minted scope `scope`, in order. */
+  requestsIn(scope: string): BrowserHostRequest[] {
+    return this.#requests.filter((request) => request.scope === scope);
+  }
+
+  /** The names of the sessions open in the minted scope `scope`. */
+  sessionsIn(scope: string): string[] {
+    return [...this.#sessions.values()].filter((session) =>
+      session.scope === scope
+    ).map((session) => session.name);
   }
 
   /** The operations sent to the session `name`, in order. */
@@ -194,7 +217,7 @@ export class FakeBrowserHost implements HarnessBrowserHost {
     const result = this.#answer(request);
     const session = request.session === undefined
       ? undefined
-      : this.#sessions.get(request.session);
+      : this.#sessions.get(keyOf(request.scope ?? "", request.session));
     const answer: unknown = session?.kind === "locked-down"
       ? { account: session.account, ...result }
       : result;
@@ -209,6 +232,7 @@ export class FakeBrowserHost implements HarnessBrowserHost {
   /** Helper for {@link perform}, which answers one request. */
   #answer(request: BrowserHostRequest): BrowserHostResult {
     const { session: name, operation } = request;
+    const scope = request.scope ?? "";
     const refusal = this.#refusals.get(operation.action);
     if (refusal !== undefined) {
       this.#refusals.delete(operation.action);
@@ -217,8 +241,10 @@ export class FakeBrowserHost implements HarnessBrowserHost {
     if (operation.action === "session-list") {
       return {
         status: "ok",
-        sessions: [...this.#sessions].map(([listed, session]) => ({
-          name: listed,
+        sessions: [...this.#sessions.values()].filter((session) =>
+          session.scope === scope
+        ).map((session) => ({
+          name: session.name,
           kind: session.kind,
           site: session.site,
           away: session.awayOn !== undefined,
@@ -234,9 +260,16 @@ export class FakeBrowserHost implements HarnessBrowserHost {
     if (name === undefined) {
       return { status: "invalid", message: "this fake has no unnamed session" };
     }
+    const key = keyOf(scope, name);
     if (operation.action === "session-open") {
-      if (this.#sessions.has(name)) {
+      if (this.#sessions.has(key)) {
         return { status: "invalid", message: "that name is open" };
+      }
+      if (scope !== "" && operation.kind !== "locked-down") {
+        return {
+          status: "invalid",
+          message: "a minted scope holds locked-down sessions",
+        };
       }
       let url: string;
       if (typeof operation.url === "string") {
@@ -244,7 +277,7 @@ export class FakeBrowserHost implements HarnessBrowserHost {
       } else {
         // Only a reference a read-only session minted opens a session.
         const minted = this.#urlRefs.get(operation.url.ref);
-        if (minted?.kind !== "read-only") {
+        if (minted?.kind !== "read-only" || minted.scope !== scope) {
           return { status: "invalid", message: "no such URL reference here" };
         }
         url = minted.url;
@@ -253,7 +286,9 @@ export class FakeBrowserHost implements HarnessBrowserHost {
       if (operation.kind === "locked-down" && !site?.startsWith("https:")) {
         return { status: "invalid", message: "no https site" };
       }
-      this.#sessions.set(name, {
+      this.#sessions.set(key, {
+        name,
+        scope,
         kind: operation.kind,
         site,
         url,
@@ -270,12 +305,12 @@ export class FakeBrowserHost implements HarnessBrowserHost {
         session: { kind: operation.kind, site },
       };
     }
-    const session = this.#sessions.get(name);
+    const session = this.#sessions.get(key);
     if (session === undefined) {
       return { status: "session-ended", message: "no such session" };
     }
     if (operation.action === "session-close") {
-      this.#sessions.delete(name);
+      this.#sessions.delete(key);
       return { status: "ok" };
     }
     const away = session.awayOn !== undefined;
@@ -312,7 +347,7 @@ export class FakeBrowserHost implements HarnessBrowserHost {
         } else if (operation.url.kind === "url-ref") {
           const minted = this.#urlRefs.get(operation.url.ref);
           if (
-            minted === undefined ||
+            minted === undefined || minted.scope !== scope ||
             (minted.kind === "locked-down" && minted.session !== name)
           ) {
             return { status: "invalid", message: "no such URL reference here" };
@@ -416,20 +451,25 @@ export class FakeBrowserHost implements HarnessBrowserHost {
   /** Helper for {@link #answer}, which mints a reference to `url`. */
   #mintUrlRef(name: string, url: string): BrowserHostUrlRef {
     const ref = `url-${this.#urlRefs.size + 1}`;
-    this.#urlRefs.set(ref, {
-      url,
-      session: name,
-      kind: this.#session(name).kind,
-    });
+    const { kind, scope } = this.#session(name);
+    this.#urlRefs.set(ref, { url, session: name, scope, kind });
     return { kind: "url-ref", ref };
   }
 
-  /** Helper for the setters, which finds a session a test named. */
+  /**
+   * Helper for the setters, which finds a session a test named, in whichever
+   * scope holds it: the harness's session names are unique across scopes.
+   */
   #session(name: string): FakeSession {
-    const session = this.#sessions.get(name);
+    const session = [...this.#sessions.values()].find((open) =>
+      open.name === name
+    );
     if (session === undefined) {
       throw new Error(`the fake host has no session ${name}`);
     }
     return session;
   }
 }
+
+/** Helper for {@link FakeBrowserHost}, which keys a session by its scope. */
+const keyOf = (scope: string, name: string): string => `${scope}:${name}`;

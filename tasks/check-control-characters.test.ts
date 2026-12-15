@@ -142,7 +142,6 @@ describe("check-control-characters", () => {
         const path of [
           "base/content-hash/test/fixture-frank.txt",
           "runtime/memory/memory.tldr",
-          "runtime/cli/test/fixtures/view-language/make-infra/after.mk",
           "docs/history/specs/pattern-id-retirement.md",
           "base/static/assets/types/es2023.d.ts",
         ]

@@ -193,6 +193,11 @@ assertion is the record `assert()` produces — see
 [Firing a handler the pattern does not export](#firing-a-handler-the-pattern-does-not-export)
 describes, and `docs/specs/PATTERN_TESTING_SPEC.md` lists every kind of step.
 
+A file that has no steps fails with `ran no steps`. The usual cause is a
+pattern that returns them under a plain `tests` key instead of the imported
+`[TESTS]`. To leave a step out on purpose, add `skip: true` to it. A file whose
+every step is skipped does not fail.
+
 ## Walking the Rendered Tree
 
 Both actions and assertions often need to reach into what a pattern rendered.

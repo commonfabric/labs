@@ -24,6 +24,7 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 import { PiecesController } from "../src/ops/pieces-controller.ts";
+import { PATTERN_SCHEMAS_INCOMPATIBLE } from "../src/schema-compatibility.ts";
 
 const signer = await Identity.fromPassphrase("loom meeting contract");
 
@@ -240,7 +241,18 @@ describe("loom meeting", () => {
       expect(nextRef).not.toEqual(getPatternIdentityRef(root));
       const link = root.getAsNormalizedFullLink();
       if (mode === "controller") {
-        await (await pieces.get(link.id)).setPattern(program);
+        // The candidate's `participants` is an optional link where the
+        // fixture's is a required list, a declared break
+        // (docs/history/fabrichat-room-participants-link-break.md). It is the
+        // only issue, so the explicit update takes it with the override.
+        const piece = await pieces.get(link.id);
+        expect((await piece.checkPattern(program)).issues).toEqual({
+          schema: `${PATTERN_SCHEMAS_INCOMPATIBLE}:\n` +
+            "- result.participants: result field is no longer required",
+        });
+        await piece.setPattern(program, {
+          dangerouslyAllowIncompatibleSchema: true,
+        });
       } else {
         const { error } = await runtime.editWithRetry((tx) => {
           root.withTx(tx).setMetaRaw(

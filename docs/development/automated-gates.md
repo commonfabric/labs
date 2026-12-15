@@ -209,6 +209,23 @@ Each of these gates fails CI on its own, and none of them run as part of
   authority, and the marker is what stops the wrong example being copied by
   someone who never found the index. Membership is `tasks/pattern-tiers.ts`, and
   `deno task fix-pattern-tiers` applies or corrects a marker
+- `deno task check-iframe-bundles` — an iframe pattern's committed `guest.js`
+  that differs, by a byte or more, from the bundle its `guest.ts` or
+  `guest.tsx` builds now. A guest bundle is build output the pattern reads as a
+  data file, and it inlines everything the guest imports, the data model's
+  codec and `@commonfabric/iframe-sandbox` among them, so a change to any of
+  those leaves every bundle running the guest as it was, and no other check
+  compiles the bundle again. The gate builds each bundle to `deno bundle`'s
+  standard output, with the lockfile frozen, and writes nothing.
+  `tasks/iframe-guest-bundles.ts` holds the one command every guest bundle is
+  built with, the one the iframe pattern guides give and
+  `scripts/write-iframe-wrapper.ts` runs too, so the gate has one generator to
+  learn. The build is deterministic for a given tree, lockfile and Deno version,
+  so a difference is a stale bundle and never noise; a Deno upgrade that
+  changes the bundler's output fails it as well, and is answered the same way.
+  `deno task bundle-iframe-guests` rebuilds every stale bundle in place. A
+  bundle with no single guest source beside it fails, since nothing can build
+  it
 
 Three of these gates compare the tree with history:
 `check-baselines-append-only`, `check-cause-assignments`, and

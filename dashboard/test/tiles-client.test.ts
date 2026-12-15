@@ -121,12 +121,12 @@ function update(container: FakeElement, ...tiles: FakeElement[]): void {
   );
 }
 
-// A list of recent runs, each with a title link and an arrow link that share
-// an href, as the recent commits tile renders them.
+// A scrolling list of recent runs, each with a title link and an arrow link
+// that share an href, like the rows of the recent commits tile.
 function runList(...titles: string[]): FakeElement {
   return element(
     "div",
-    { class: "evscroll", "data-focus-key": "runs" },
+    { class: "tile-detail-list", "data-focus-key": "runs" },
     ...titles.flatMap((title) => [
       element("a", {
         "data-focus-key": `title-${title}`,

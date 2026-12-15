@@ -13,7 +13,8 @@
  * to the commit. A pull request number in the text links to that pull request.
  * The row's arrow links to the pull request that landed the commit, or to the
  * commit when its title names none. A row whose commit the repository's green
- * branch is or was at opens with a star saying so. The tile is full-width. Its
+ * branch is or was at opens with a star saying so. The tile has a page of its
+ * own, at `/commits`, rather than a place on the dashboard. Its
  * aggregate status is bad when the newest completed run of the followed
  * workflows failed, a warning when one of the RECENT_WINDOW newest did but the
  * newest passed, and good otherwise.
@@ -559,6 +560,27 @@ export function runOutcome(run: Run): { dot: string; text: string } {
   };
 }
 
+/**
+ * Each dot `runOutcome` marks a run with, and what it says of the run, in the
+ * order a legend lists them.
+ */
+export const RUN_OUTCOME_KEYS: readonly (readonly [dot: string, words: string])[] = [
+  ["green", "passed"],
+  ["red", "failed"],
+  ["gray", "retried, or neither passed nor failed"],
+  ["run", "running"],
+];
+
+// The legend at the foot of the tile's page: what each mark a row opens with
+// says.
+const LEGEND = [
+  ...RUN_OUTCOME_KEYS.map(([dot, words]) =>
+    `<span class="key"><span class="dot ${dot}"></span>${words}</span>`
+  ),
+  `<span class="key"><span class="green-star">★</span>the green branch is at the commit</span>`,
+  `<span class="key"><span class="green-star">☆</span>the green branch was at it</span>`,
+].join("");
+
 function runDuration(run: Run): string | null {
   const ran = runDurationMs(run);
   return ran === undefined ? null : humanDuration(ran);
@@ -634,10 +656,14 @@ function rowHtml({ commit, run }: CommitRow, runs: readonly Run[]): string {
   return `<div class="ev"><time class="t" datetime="${at}" data-viewer-time>${
     escapeHtml(utcFallback(commit.at))
   }</time><span class="dot${
-    outcome ? ` ${outcome.dot}` : ""
+    outcome
+      ? ` ${outcome.dot}" role="img" aria-label="${
+        escapeHtml(outcome.text)
+      }" title="${escapeHtml(outcome.text)}`
+      : ""
   }"></span><span class="evtxt">${greenStar(run?.green)}${
     pullRequestLinks(
-      outcome ? `${short} · ${outcome.text} · ${title}` : `${short} · ${title}`,
+      `${short} · ${title}`,
       commit.repo,
       run?.html_url ?? `https://github.com/${commit.repo}/commit/${commit.sha}`,
       `title-${key}`,
@@ -731,7 +757,12 @@ export function createRecentCommits(
   return {
     label: "recent commits",
     intervalMs: 30_000,
-    wide: true,
+    page: {
+      path: "/commits",
+      title: "Recent commits",
+      icon: "≡",
+      note: LEGEND,
+    },
     runSources: sources,
     reading: () => reading ?? Promise.resolve(),
     async collect(ctx): Promise<TileView> {
@@ -777,7 +808,7 @@ export function createRecentCommits(
         status,
         ...(sub === undefined ? {} : { sub }),
         aside: `<span class="hfacet" title="${count}">${count}</span>`,
-        extra: `<div class="evscroll" data-focus-key="commits">${html}</div>`,
+        extra: html,
       };
     },
   };

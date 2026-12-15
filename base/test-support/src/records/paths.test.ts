@@ -4,9 +4,11 @@ import { join } from "@std/path";
 import {
   agentLabel,
   defaultSpoolRoot,
+  recordingTestRoot,
   recordsDir,
-  repositoryRelativePath,
   repositoryRoot,
+  rootRelativePath,
+  testRoot,
   writableSpool,
 } from "./paths.ts";
 import {
@@ -54,24 +56,83 @@ describe("paths", () => {
     });
   });
 
-  describe("repositoryRelativePath()", () => {
-    it("returns the path from the repository root, forward-slashed", () => {
-      expect(repositoryRelativePath(import.meta.filename!)).toBe(
-        "base/test-support/src/records/paths.test.ts",
-      );
+  describe("testRoot()", () => {
+    it("returns the absolute root the run names", () => {
+      expect(testRoot((name) => name === "CF_TEST_ROOT" ? "/tree" : undefined))
+        .toBe("/tree");
     });
 
-    it("returns the path from the nearest .git above the file", async () => {
-      await Deno.mkdir(join(outside, ".git"));
-      expect(repositoryRelativePath(join(outside, "x", "file.ts")))
+    it("throws where the run names no root, or one that is not absolute", () => {
+      for (const value of [undefined, "", "tree"]) {
+        expect(() =>
+          testRoot((name) => name === "CF_TEST_ROOT" ? value : undefined)
+        ).toThrow("recording or skipping tests needs CF_TEST_ROOT");
+      }
+    });
+  });
+
+  describe("recordingTestRoot()", () => {
+    it("returns the root where the run records", () => {
+      const env = (name: string) =>
+        ({ CF_TEST_RECORDS_DIR: "/spool", CF_TEST_ROOT: "/tree" })[name];
+      expect(recordingTestRoot(env)).toBe("/tree");
+    });
+
+    it("returns undefined where the run does not record, root or none", () => {
+      expect(recordingTestRoot(() => undefined)).toBeUndefined();
+      expect(
+        recordingTestRoot((name) =>
+          name === "CF_TEST_ROOT" ? "/tree" : undefined
+        ),
+      ).toBeUndefined();
+    });
+
+    it("throws where the run records and names no root", () => {
+      expect(() =>
+        recordingTestRoot((name) =>
+          name === "CF_TEST_RECORDS_DIR" ? "/spool" : undefined
+        )
+      ).toThrow("CF_TEST_ROOT");
+    });
+  });
+
+  describe("rootRelativePath()", () => {
+    it("returns the path from the root, forward-slashed", () => {
+      expect(rootRelativePath(join(outside, "x", "file.ts"), outside))
         .toBe("x/file.ts");
     });
 
-    it("returns undefined outside any repository", () => {
-      // The temporary tree has no .git above it on the runners this suite
-      // uses.
-      expect(repositoryRelativePath(join(outside, "x", "file.ts")))
-        .toBeUndefined();
+    it("names a file by the root it is given, whatever .git lies nearer it", async () => {
+      // A repository vendoring another holds that one's checkout, `.git`
+      // and all, inside its own tree.
+      await Deno.mkdir(join(outside, "vendor", "labs", ".git"), {
+        recursive: true,
+      });
+      expect(
+        rootRelativePath(join(outside, "vendor", "labs", "a.test.ts"), outside),
+      ).toBe("vendor/labs/a.test.ts");
+    });
+
+    it("throws for a file reached through a symbolic link the root does not name", async () => {
+      // The paths are compared as written: whoever sets the root resolves
+      // its links, so a file named through one is named from elsewhere.
+      await Deno.mkdir(join(outside, "tree", "x"), { recursive: true });
+      await Deno.writeTextFile(join(outside, "tree", "x", "file.ts"), "");
+      await Deno.symlink(join(outside, "tree"), join(outside, "link"));
+      expect(() =>
+        rootRelativePath(
+          join(outside, "link", "x", "file.ts"),
+          join(outside, "tree"),
+        )
+      ).toThrow(/file\.ts is not inside .*CF_TEST_ROOT names/);
+    });
+
+    it("throws for a file the root does not hold", async () => {
+      await Deno.mkdir(join(outside, "tree"));
+      await Deno.writeTextFile(join(outside, "elsewhere.ts"), "");
+      expect(() =>
+        rootRelativePath(join(outside, "elsewhere.ts"), join(outside, "tree"))
+      ).toThrow(/elsewhere\.ts is not inside .*CF_TEST_ROOT names/);
     });
   });
 

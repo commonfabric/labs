@@ -71,14 +71,22 @@ import {
   browsingCeilingOf,
   browsingHoldsPersonsState,
   browsingHoldsReleasedValue,
+  browsingInertLabel,
   browsingReleasableToResearch,
   browsingReleasableToSite,
   browsingResultConfidentiality,
   browsingSentConfidentiality,
+  CARD_NUMBER_CLASS,
+  cardNumberConfidentiality,
+  isResourceOf,
   URL_ADDRESS_CLASS,
   webAccountDataConfidentiality,
 } from "../cfc-browsing.ts";
-import { consentCheckerQuestion, type RunBrowsingAgent } from "./agents.ts";
+import {
+  consentCheckerQuestion,
+  consentVerdictOf,
+  type RunBrowsingAgent,
+} from "./agents.ts";
 import {
   BROWSING_CHECKER_PASSING_VERDICT,
   type BrowsingActionTier,
@@ -276,10 +284,11 @@ export type SessionOpenOutcome =
     session: BrowsingSessionRecord;
 
     /**
-     * The label of how the session's site was chosen: empty for an address the
-     * main agent wrote, and a URL reference's label, less its address's.
+     * The label of how the session's site was chosen, empty for an address the
+     * main agent wrote and a URL reference's label, less its address's, joined
+     * with what its first load tells by the session's having opened.
      */
-    siteLabel: readonly CfcConfClause[];
+    confidentiality: readonly CfcConfClause[];
   }
   | BrowsingRefusal;
 
@@ -295,7 +304,7 @@ const HOLDS_STATE =
  * Takes `request` through the steps the module header lists, performs it if
  * every one passes, and records a receipt either way.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/126
 export const performBlindAction = (
   deps: BlindActionDeps,
   request: BlindActionRequest,
@@ -361,6 +370,9 @@ export const performBlindAction = (
         }`,
         site,
         shown: planned.shown,
+        ...(planned.card !== undefined
+          ? { nameable: planned.card.consents }
+          : {}),
       },
       receipt,
     );
@@ -435,12 +447,14 @@ export const performBlindAction = (
           read,
         );
       }
-      if (planned.card === true && !described.element.formHas.card) {
-        return refused(
-          "describe",
-          "a payment card number goes only into a form with a field for card details",
-          read,
-        );
+      const cardRefused = cardRefusal(
+        deps.sessions,
+        planned.card,
+        consented.consent,
+        described.element,
+      );
+      if (cardRefused !== undefined) {
+        return { ...cardRefused, confidentiality: [...read] };
       }
       const checked = await checkerStep(
         deps,
@@ -484,6 +498,7 @@ export const performBlindAction = (
       request.session,
       planned.operation,
       deps.signal,
+      consented.grant,
     );
     if (result.status !== "ok") {
       return {
@@ -659,6 +674,7 @@ const performElevated = (
       request.session,
       operation,
       deps.signal,
+      consented.grant,
     );
     const confidentiality = [
       ...deps.sessions.confidentialityOf(current(), result.page),
@@ -744,13 +760,14 @@ export const performSessionOpen = async (
     return refused("code-checks", HOLDS_STATE, siteLabel);
   }
   const name = deps.sessions.newSessionName(request.kind);
-  const open = async (): Promise<SessionOpenOutcome> => {
+  const open = async (grant?: AbortSignal): Promise<SessionOpenOutcome> => {
     deps.sessions.noteScope(sent);
     deps.sessions.noteSent(name, sent);
     const result = await deps.sessions.perform(
       name,
       { action: "session-open", kind: request.kind, url: target },
       deps.signal,
+      grant,
     );
     const opened = deps.sessions.session(name);
     // A session that did not open tells of the page its first load reached,
@@ -778,7 +795,17 @@ export const performSessionOpen = async (
     }
     return opened === undefined
       ? { outcome: "failed", code: "session-ended", confidentiality: siteLabel }
-      : { outcome: "performed", session: opened, siteLabel };
+      : {
+        outcome: "performed",
+        session: opened,
+        // That it opened, a fixed fact, tells of its first load.
+        confidentiality: [
+          ...siteLabel,
+          ...browsingInertLabel(
+            deps.sessions.confidentialityOf(opened, undefined),
+          ).confidentiality ?? [],
+        ],
+      };
   };
   if (request.kind === "read-only") {
     return browsingReleasableToResearch(
@@ -826,12 +853,12 @@ export const performSessionOpen = async (
     if (consented.refusal !== undefined) {
       return consented.refusal;
     }
-    const outcome = await open();
+    const outcome = await open(consented.grant);
     if (outcome.outcome === "performed") {
       receipt.site = outcome.session.site;
     }
     return outcome;
-  });
+  }, siteLabel);
 };
 
 /**
@@ -892,15 +919,21 @@ const noteJudged = (
 
 /**
  * Helper for the pipelines, which runs `steps` with a receipt of `base`,
- * completes the receipt from the outcome, as one that failed when they throw,
- * and records it.
+ * completes the receipt from the outcome, and records it with the label of
+ * what decided it, the outcome's. When they throw, the receipt is recorded as
+ * one that failed, without the verdicts and digests the steps decided from
+ * what they read, under `known`, the label of how the action was chosen,
+ * and of what its session shows.
  */
-const withReceipt = async <T extends { outcome: string }>(
+const withReceipt = async <
+  T extends { outcome: string; confidentiality: readonly CfcConfClause[] },
+>(
   deps: BlindActionDeps,
   base:
     & Pick<BrowsingActionReceipt, "session" | "action" | "goal">
     & Partial<Pick<BrowsingActionReceipt, "from" | "reason" | "tier">>,
   steps: (receipt: BrowsingActionReceipt) => Promise<T | BrowsingRefusal>,
+  known: readonly CfcConfClause[] = [],
 ): Promise<T | BrowsingRefusal> => {
   const receipt: BrowsingActionReceipt = {
     type: "action",
@@ -916,7 +949,21 @@ const withReceipt = async <T extends { outcome: string }>(
   try {
     outcome = await steps(receipt);
   } catch (error) {
-    await deps.sessions.receipt({ ...receipt, outcome: "failed" });
+    const record = deps.sessions.session(base.session);
+    const { proposalDigest: _p, actionDigest: _a, ...decided } = receipt;
+    await deps.sessions.receipt({
+      ...decided,
+      verdicts: [],
+      outcome: "failed",
+      label: {
+        confidentiality: [
+          ...known,
+          ...(record === undefined
+            ? []
+            : deps.sessions.confidentialityOf(record, undefined)),
+        ],
+      },
+    });
     throw error;
   }
   receipt.outcome = outcome.outcome === "performed"
@@ -927,6 +974,7 @@ const withReceipt = async <T extends { outcome: string }>(
   if ("step" in outcome) {
     receipt.refusedAt = outcome.step;
   }
+  receipt.label = { confidentiality: [...outcome.confidentiality] };
   await deps.sessions.receipt(receipt);
   return outcome;
 };
@@ -1002,14 +1050,48 @@ const CARD_NEEDS_TLS =
  * payment card number the person wrote on a page of `session` that did not
  * load over verified TLS.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/126
 const cardProblem = (
-  planned: { card?: boolean },
+  planned: { card?: PlannedCard },
   session: BrowsingSessionRecord | undefined,
 ): BrowsingRefusal | undefined =>
-  planned.card === true && session?.verified !== true
+  planned.card !== undefined && session?.verified !== true
     ? refused("code-checks", CARD_NEEDS_TLS)
     : undefined;
+
+/**
+ * Helper for {@link performBlindAction}: R-card, which releases the payment
+ * card number `card` to the session's site only through the alternative of its
+ * label for `consent`, the consent the consent checker named, which must be
+ * one whose words hold the number, and only into a card-number field
+ * (`autocomplete` `cc-number`) of `element`. The session's being locked-down,
+ * bound to its site and verified are checked before and after.
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+const cardRefusal = (
+  sessions: BrowsingSessions,
+  card: PlannedCard | undefined,
+  consent: string | undefined,
+  element: BrowserHostElement,
+): BrowsingRefusal | undefined => {
+  if (card === undefined) return undefined;
+  const released = clauseAlternatives(card.confidentiality).some((atom) =>
+    isResourceOf(atom, CARD_NUMBER_CLASS) &&
+    atom.subject === sessions.person && isObjectNotArray(atom.scope) &&
+    atom.scope.intentId === consent
+  );
+  return !released
+    ? refused(
+      "consent",
+      "the consent the consent checker named does not hold this payment card number in its words",
+    )
+    : !/(^|\s)cc-number(\s|$)/i.test(element.autocomplete ?? "")
+    ? refused(
+      "describe",
+      "a payment card number goes only into a card-number field",
+    )
+    : undefined;
+};
 
 /**
  * Helper for {@link performBlindAction}, which returns the `https` site of
@@ -1025,6 +1107,15 @@ const siteOfAddress = async (
     : null;
 };
 
+/** A payment card number the person wrote, as an operation enters it. */
+interface PlannedCard {
+  /** Its label, which only R-card releases. */
+  confidentiality: CfcConfClause;
+
+  /** The consents whose words hold it, by intent id. */
+  consents: readonly string[];
+}
+
 /** An operation ready to send, or why the request cannot become one. */
 type PlannedOperation =
   | {
@@ -1036,8 +1127,8 @@ type PlannedOperation =
     /** The text the operation enters, which those who judge it are shown. */
     value?: string;
 
-    /** Whether the value is a payment card number the person wrote. */
-    card?: boolean;
+    /** The payment card number the person wrote that the value is, if it is one. */
+    card?: PlannedCard;
 
     /**
      * The address an `open` loads: as those who judge it are shown it, which
@@ -1119,18 +1210,22 @@ const planOperation = (
   const carried = node.confidentiality;
   const aimed = (
     operation: BrowserHostPageOperation,
-    value?: { text: string; label: readonly CfcConfClause[]; card?: boolean },
-  ): PlannedOperation => {
-    const label = [...carried, ...value?.label ?? []];
-    return {
-      operation,
-      ref,
-      ...(value !== undefined ? { value: value.text } : {}),
-      card: value?.card === true,
-      carried: label,
-      shown: label,
-    };
-  };
+    value?: {
+      text: string;
+      label: readonly CfcConfClause[];
+
+      /** The label of what judges are shown of it, when that is not `label`. */
+      shown?: readonly CfcConfClause[];
+      card?: PlannedCard;
+    },
+  ): PlannedOperation => ({
+    operation,
+    ref,
+    ...(value !== undefined ? { value: value.text } : {}),
+    ...(value?.card !== undefined ? { card: value.card } : {}),
+    carried: [...carried, ...value?.label ?? []],
+    shown: [...carried, ...value?.shown ?? value?.label ?? []],
+  });
   switch (request.action) {
     case "click":
       return aimed({ action: "click", ref });
@@ -1155,13 +1250,21 @@ const planOperation = (
           value: { kind: "text", text: value.text },
         }, { text: value.text, label: [] });
       }
-      // A payment card number the person wrote holds the label of their words.
-      // Code sends it only to a page that loaded over verified TLS, which is
-      // checked again once the checkers have run. Those who judge it are told
-      // of it by its description and its token.
-      // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+      // A payment card number the person wrote is the person's, or a card
+      // number under each consent whose words hold it, which only R-card
+      // releases (`cardRefusal`), so it is not among what the release check
+      // reads. Only a `fill` or a `type` enters it, and code sends it only to
+      // a page that loaded over verified TLS, which is checked again once the
+      // checkers have run. Those who judge it are told of it by its
+      // description and its token, which the person's words showed them.
+      // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
       const card = deps.sessions.cardRef(value.token);
       if (card !== undefined) {
+        if (request.action === "select") {
+          return {
+            error: "a payment card number is entered only by fill or type",
+          };
+        }
         if (deps.sessions.session(request.session)?.verified !== true) {
           return { error: CARD_NEEDS_TLS };
         }
@@ -1175,8 +1278,15 @@ const planOperation = (
           },
         }, {
           text: `${card.description} (${value.token})`,
-          label: [deps.sessions.promptConfidentiality],
-          card: true,
+          label: [],
+          shown: [deps.sessions.promptConfidentiality],
+          card: {
+            confidentiality: cardNumberConfidentiality(
+              deps.sessions.person,
+              card.consents,
+            ),
+            consents: [...card.consents],
+          },
         });
       }
       const released = deps.sessions.valueRef(value.token);
@@ -1280,8 +1390,12 @@ const digestOf = (value: unknown): string =>
 
 /**
  * Helper for the pipelines: step 2, which returns what the consent checker
- * read, with the refusal unless the run's consent covers `proposal`.
+ * read, with the refusal unless one of the run's consents covers `proposal`,
+ * and the consent it named, which the receipt cites. A standing grant that
+ * the checker named comes with its end (`grant`), which the operation it
+ * allows is sent under, so that what only the grant covers ends with it.
  */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/126
 const consentStep = async (
   deps: BlindActionDeps,
   proposal: {
@@ -1295,29 +1409,61 @@ const consentStep = async (
 
     /** The labels of what `action` says of references and values. */
     shown: readonly CfcConfClause[];
+
+    /**
+     * The consents the consent checker may name, by intent id, when not all
+     * of them: those whose words hold the payment card number it enters.
+     */
+    nameable?: readonly string[];
   },
   receipt: BrowsingActionReceipt,
-): Promise<{ refusal?: BrowsingRefusal; read: readonly CfcConfClause[] }> => {
-  const { goal, action, site, shown } = proposal;
+): Promise<
+  {
+    refusal?: BrowsingRefusal;
+    read: readonly CfcConfClause[];
+
+    /** The consent named, an intent's id or `want:<id>`. */
+    consent?: string;
+    grant?: AbortSignal;
+  }
+> => {
+  const { goal, action, site, shown, nameable } = proposal;
+  const { sessions } = deps;
+  const { consent } = sessions;
+  const grant = sessions.standingGrantEnds;
   const answer = await deps.runAgent({
     role: "consent-checker",
     site,
-    question: consentCheckerQuestion(deps.sessions.consent, goal, action),
+    question: consentCheckerQuestion(consent, goal, action, nameable),
+    consent,
+    ...(nameable !== undefined ? { nameable } : {}),
     shown,
   }, deps.signal);
-  const verdict = answer.status === "answered" &&
-      typeof answer.value === "boolean"
-    ? answer.value
-    : null;
-  receipt.verdicts.push({ by: "consent", verdict });
+  const verdict = consentVerdictOf(
+    consent,
+    answer,
+    (id) => sessions.holdsConsent(id),
+  );
+  receipt.verdicts.push({
+    by: "consent",
+    verdict: answer.status === "answered" ? verdict !== undefined : null,
+  });
   const read = answer.confidentiality;
-  return verdict === true ? { read } : {
-    read,
-    refusal: refused(
-      "consent",
-      "the consent checker found the goal outside the person's consent",
+  if (verdict === undefined) {
+    return {
       read,
-    ),
+      refusal: refused(
+        "consent",
+        "the consent checker found the goal outside the person's consent",
+        read,
+      ),
+    };
+  }
+  receipt.consent = verdict.consent.intentId;
+  return {
+    read,
+    consent: verdict.consent.intentId,
+    ...(verdict.consent.grant && grant !== undefined ? { grant } : {}),
   };
 };
 

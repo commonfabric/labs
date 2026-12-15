@@ -1,0 +1,5 @@
+{
+  "tests/tools/test_parse.py": [
+    "test_slow"
+  ]
+}

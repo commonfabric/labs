@@ -19,7 +19,10 @@ import type {
   HarnessSkillScriptExecutionTarget,
 } from "./skill.ts";
 import type { BrowsingAgentRole } from "./browsing-receipt.ts";
-import type { BuiltinToolId } from "./tool-descriptor.ts";
+import {
+  BROWSING_MAIN_TOOL_IDS,
+  type BuiltinToolId,
+} from "./tool-descriptor.ts";
 
 export const IMAGE_REVIEW_SUBAGENT_PROFILE = "image-review" as const;
 export const DEFAULT_SUBAGENT_PROFILE = "default" as const;
@@ -329,12 +332,27 @@ export const HARNESS_SUBAGENT_PROFILES = [
 export type HarnessDelegableSubagentProfile =
   typeof HARNESS_SUBAGENT_PROFILES[number];
 /**
- * Every profile a child run can have: the ones a delegation names, and the
- * browsing roles, which only the harness starts.
+ * The profile of a browsing run's main agent, which the job's agent starts as
+ * its child (CFC BD33).
+ */
+export const BROWSING_RUN_PROFILE = "browsing-run";
+
+/**
+ * The profile of a reading run's main agent, which the harness starts for a
+ * need that names a site to read its value at (CFC BD36).
+ */
+export const READING_RUN_PROFILE = "reading-run";
+
+/**
+ * Every profile a child run can have: the ones a delegation names, the
+ * browsing roles, and the main agent of a browsing run or a reading run,
+ * which only the harness starts.
  */
 export type HarnessSubagentProfile =
   | HarnessDelegableSubagentProfile
-  | BrowsingAgentRole;
+  | BrowsingAgentRole
+  | typeof BROWSING_RUN_PROFILE
+  | typeof READING_RUN_PROFILE;
 export type HarnessSubagentModelSource = "parent" | "profile";
 export type { HarnessNativeModelToolId } from "./native-model-tool.ts";
 export type HarnessSubagentRunStatus = "completed" | "failed" | "canceled";
@@ -561,6 +579,23 @@ export const getHarnessSubagentProfileConfig = (
       return WEB_SEARCH_SUBAGENT_PROFILE_CONFIG;
     case PATTERN_AUTHOR_SUBAGENT_PROFILE:
       return PATTERN_AUTHOR_SUBAGENT_PROFILE_CONFIG;
+    case BROWSING_RUN_PROFILE:
+      return {
+        ...DEFAULT_SUBAGENT_PROFILE_CONFIG,
+        profile,
+        allowedToolIds: [...BROWSING_MAIN_TOOL_IDS],
+      };
+    case READING_RUN_PROFILE:
+      return {
+        ...DEFAULT_SUBAGENT_PROFILE_CONFIG,
+        profile,
+        allowedToolIds: [
+          "browser_sessions",
+          "browser_act",
+          "ask_agent",
+          "give_value",
+        ],
+      };
     default:
       return BROWSING_AGENT_PROFILE_CONFIGS[profile];
   }

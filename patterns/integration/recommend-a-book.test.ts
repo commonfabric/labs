@@ -9,6 +9,7 @@ import { entityRefToString } from "@commonfabric/data-model/cell-rep";
 import type { VDomOp } from "@commonfabric/html/vdom-ops";
 import { WorkerReconciler } from "@commonfabric/html/worker";
 import { Identity } from "@commonfabric/identity";
+import { CHECKOUT_ROOT } from "@commonfabric/integration/pattern-coverage";
 import { waitForCellValue } from "@commonfabric/integration/wait-for-cell-value";
 import {
   type Cell,
@@ -364,7 +365,11 @@ describe("personalized book invitation", () => {
             coverageDir,
             "recommend-a-book-integration.pattern-coverage.lcov",
           ),
-          { root: ROOT, testName: PATTERN_COVERAGE_INTEGRATION_TEST_NAME },
+          {
+            root: ROOT,
+            checkoutRoot: CHECKOUT_ROOT,
+            testName: PATTERN_COVERAGE_INTEGRATION_TEST_NAME,
+          },
         );
       }
       await runtime.dispose();

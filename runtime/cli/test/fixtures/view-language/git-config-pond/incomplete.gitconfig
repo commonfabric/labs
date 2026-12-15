@@ -1,4 +1,0 @@
-[submodule "vendor/labs"]
-  path = vendor/labs
-  url = ssh://git@ssh.github.com:443/commonfabric/labs.git
-[submodule "vendor/sp

@@ -19,18 +19,27 @@
  *   the slot held for them when the lane has at least two slots.
  *   `quotedContext` is a JSON object the model receives in a user message
  *   before the task. Harness guidance may follow the snapshot. When present,
- *   `context` is job metadata. Jobs that browse in sessions exclude both
- *   fields from their model input.
+ *   `context` is job metadata. Otherwise the model receives `context`, less
+ *   the command host's ids, in its instructions. The main agent of a browsing
+ *   run that a job starts receives neither field.
  *   A follow-up replaces that snapshot, clearing it if the field is omitted.
+ *   `context.browsingScope`, when present, names the conversation whose
+ *   browsing scope the job's sessions belong to, a nonempty string of at
+ *   most 200 characters; no model is shown it.
  *   `hostMounts` selects profile mounts by `{name, mode?}`; `mode` is
  *   `readonly` or `writable` and may only lower the profile's access.
- *   Omission retains every profile mount; `[]` grants none. Mount selection
+ *   Omission retains every profile mount; `[]` grants none. A profile's
+ *   outbox is selected by the name `outbox`, and only as writable. Mount selection
  *   participates in idempotency and is inherited by follow-ups. An ungranted
  *   name or writable access to a readonly grant is `400 beyond_profile`.
  * - `GET /jobs?limit=n` — the newest matching jobs, with optional `caller`
  *   and `profile` filters. `contextKey` and `contextValue` together match a
- *   top-level context string or a string member of its array. Values may be
- *   empty and have at most 4,096 UTF-16 code units; names and cursor ids
+ *   top-level context string or a string member of its array, as given or
+ *   with each payment card number described as the store writes it, so a value
+ *   shaped like a card number also matches the jobs that hold another ending
+ *   in the same four digits: the store holds a `context` described, since
+ *   one given without `quotedContext` is shown to models. Values
+ *   may be empty and have at most 4,096 UTF-16 code units; names and cursor ids
  *   are nonempty and have at most 200. `nextCursor` is the id of the last
  *   returned job when more match, otherwise null; pass it as
  *   `before` with the same filters to continue. New jobs do not shift pages.
@@ -43,6 +52,20 @@
  *   in sessions mints an intent over it; returns `{message, job}`,
  *   `201` on acceptance or `200` on replay.
  * - `POST /jobs/<id>/cancel` — ask a job to stop.
+ * - `POST /wants/<id>/changed` — exactly `{person, live, grant}`, which the
+ *   command host sends whenever a want that has had a job changes status or
+ *   confirmed stance: `person` a DID, `live` a boolean, and `grant` the words
+ *   the want's standing grant covers now, or `null` when it gives none. It is
+ *   the want's whole state, so sending it again changes nothing. The grant
+ *   holds only while the want is live, and only for those words. Once it does
+ *   not, a running job whose `context.standingGrants` names the want loses its
+ *   grant for good: a request to the person made under it is withdrawn, an
+ *   action judged under it is not sent, and no later check accepts it. A
+ *   queued job starts with the grant unless the latest call for the want
+ *   does not give it for the job's words. When `live` is false, each of the person's browsing scopes
+ *   whose latest job runs the want has ended, with the runner's record of its
+ *   sessions, and a running job in one of them lists and reaches none of its
+ *   locked-down sessions. Answers `200 {ok: true}`.
  * - `GET /jobs/<id>/events?after=<seq>` — the job's events after `seq` as
  *   server-sent events, then each new one as it is appended, ending after
  *   the job's terminal state. `Last-Event-ID` resumes the same way.
@@ -57,9 +80,29 @@
  *   succeeds for a job with no browser host, or one already detached, and
  *   changes nothing there.
  *
+ * The API hands out jobs, messages and events as the store holds them, so no
+ * answer holds a payment card number: the store describes each, by words that
+ * show only its last four digits, in every string and field name it writes
+ * but those that hold ids, tokens, digests, codes and labels (`./store.ts`).
+ * Only the
+ * browser host's stream carries a number the person wrote, into the field it
+ * is entered in.
+ *
  * A schema-less job answers with its final assistant text. The durable event
- * stream includes whole root assistant `text {turn, text}` messages and
- * cumulative `usage {usage, coverage}` after each model call.
+ * stream includes whole root assistant `text {turn, text, label?}` messages
+ * and cumulative `usage {usage, coverage}` after each model call. A `text`,
+ * `step` or `command` event carries `label`, the label of the model context
+ * it was written in, when the run tracks one.
+ *
+ * When the command host that launched the runner declares, with
+ * `--host-sends-wants`, that it sends these calls after every start, the jobs
+ * a starting runner finds queued that read the person's consent wait until it
+ * has sent what it owed:
+ *
+ * - `POST /wants/delivered` — `{}`, which the command host sends when it has
+ *   sent every `POST /wants/<id>/changed` it owed, as it does each time it
+ *   sees a runner start. Those jobs start then; at any other time it changes
+ *   nothing. Answers `200 {ok: true}`.
  *
  * A refusal is `{ok: false, code, error}` with a 4xx status.
  */
@@ -88,6 +131,7 @@ import type {
   LocalJobProfiles,
 } from "./profiles.ts";
 import {
+  BROWSING_SCOPE_KEY,
   directCommandPersonOf,
   LOCAL_JOB_TERMINAL_STATES,
   type LocalJobAttachments,
@@ -95,6 +139,7 @@ import {
   type LocalJobMessageRequest,
   type LocalJobRequest,
   type LocalJobStore,
+  type LocalJobWantChange,
   readsConsent,
 } from "./store.ts";
 
@@ -132,6 +177,9 @@ export interface LocalJobApiOptions {
   /** Asks a job to stop. */
   cancel: (id: string) => unknown;
 
+  /** Takes what the command host says of a want. */
+  wantChanged: (change: LocalJobWantChange) => void;
+
   /**
    * The browser host of a job that declared one. Without one, the stream and
    * result routes answer 409, and a detach succeeds and changes nothing.
@@ -161,6 +209,14 @@ const json = (status: number, body: unknown): Response =>
 /** Helper for answers, which writes a refusal. */
 const refuse = (status: number, code: string, error: string): Response =>
   json(status, { ok: false, code, error });
+
+/**
+ * Whether `field` is a name a request may carry: a nonempty string of at most
+ * {@link MAX_NAME_LENGTH} characters.
+ */
+const isName = (field: unknown): field is string =>
+  typeof field === "string" && field.length > 0 &&
+  field.length <= MAX_NAME_LENGTH;
 
 /** Reads only inline image bytes; a caller can never name a host file. */
 const imagesOf = (
@@ -285,10 +341,7 @@ const enqueueRequestOf = (
     interactive,
     hostMounts,
   } = value as Record<string, unknown>;
-  const name = (field: unknown) =>
-    typeof field === "string" && field.length > 0 &&
-    field.length <= MAX_NAME_LENGTH;
-  if (!name(caller) || !name(profile) || !name(idempotencyKey)) {
+  if (!isName(caller) || !isName(profile) || !isName(idempotencyKey)) {
     return {
       error:
         "`caller`, `profile` and `idempotencyKey` must be nonempty strings.",
@@ -319,6 +372,17 @@ const enqueueRequestOf = (
     return {
       error:
         "`context.directCommand` must be `{ person }`, a DID naming the job's `person`, and `context` may not name an intent.",
+    };
+  }
+  // The browsing scope is the command host's name for the conversation, which
+  // keys the record of its sessions; a malformed one is refused, not ignored.
+  if (
+    isObjectNotArray(context) && BROWSING_SCOPE_KEY in context &&
+    !isName(context[BROWSING_SCOPE_KEY])
+  ) {
+    return {
+      error:
+        "`context.browsingScope` must be a nonempty string of at most 200 characters.",
     };
   }
   if (
@@ -558,10 +622,88 @@ const acceptMessage = async (
   });
 };
 
+/**
+ * Helper for `POST /wants/<id>/changed`, which reads what the command host
+ * says of want `want`, or names what is wrong.
+ */
+const wantChangeOf = (
+  want: string,
+  value: unknown,
+): LocalJobWantChange | { error: string } => {
+  if (!isName(want)) {
+    return { error: "The want's id must be at most 200 characters." };
+  }
+  if (!isObjectNotArray(value)) return { error: "The body must be an object." };
+  const { person, live, grant, ...rest } = value;
+  if (
+    typeof person !== "string" || !person.startsWith("did:") ||
+    typeof live !== "boolean" ||
+    (grant !== null && typeof grant !== "string") ||
+    Object.keys(rest).length > 0
+  ) {
+    return {
+      error:
+        "The body must be exactly `{person, live, grant}`: a DID, a boolean, and the grant's words or null.",
+    };
+  }
+  return { want, person, live, grant };
+};
+
+/**
+ * Helper for `POST /wants/<id>/changed`, which hands on what the command host
+ * says of want `id`.
+ */
+const wantChanged = async (
+  options: LocalJobApiOptions,
+  id: string,
+  request: Request,
+): Promise<Response> => {
+  let text: string | undefined;
+  try {
+    text = await boundedBodyText(request, MAX_ENQUEUE_BYTES);
+  } catch {
+    return refuse(400, "invalid_request", "The body could not be read.");
+  }
+  if (text === undefined) {
+    return refuse(413, "too_large", "The body is too large.");
+  }
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return refuse(400, "invalid_request", "The body must be JSON.");
+  }
+  const change = wantChangeOf(id, body);
+  if ("error" in change) return refuse(400, "invalid_request", change.error);
+  options.wantChanged(change);
+  return json(200, { ok: true });
+};
+
+/**
+ * Helper for `POST /wants/delivered`, which starts the jobs held since the
+ * runner started, now that the command host has sent what it owed.
+ */
+const wantsDelivered = async (
+  options: LocalJobApiOptions,
+  request: Request,
+): Promise<Response> => {
+  let body: unknown;
+  try {
+    body = JSON.parse(await boundedBodyText(request, MAX_NAME_LENGTH) ?? "");
+  } catch {
+    return refuse(400, "invalid_request", "The body must be `{}`.");
+  }
+  if (!isObjectNotArray(body) || Object.keys(body).length > 0) {
+    return refuse(400, "invalid_request", "The body must be `{}`.");
+  }
+  if (options.store.wantsDelivered()) options.kick();
+  return json(200, { ok: true });
+};
+
 /** Helper for the stream, which writes one event as a server-sent event. */
-const sse = (event: LocalJobEvent): string =>
-  `id: ${event.seq}\nevent: ${event.kind}\ndata: ${
-    JSON.stringify({ seq: event.seq, at: event.at, ...event.body })
+const sse = ({ seq, at, kind, body }: LocalJobEvent): string =>
+  `id: ${seq}\nevent: ${kind}\ndata: ${
+    JSON.stringify({ seq, at, ...body })
   }\n\n`;
 
 /** Whether an event ends its job's stream. */
@@ -779,6 +921,14 @@ const browserResult = async (
   }
 };
 
+/**
+ * Whether the runner answers a request for `pathname` while it starts: what
+ * the command host says of its wants, which it sends as soon as a start
+ * writes the token.
+ */
+export const localJobTakenWhileStarting = (pathname: string): boolean =>
+  /^\/wants\/([^/]+\/changed|delivered)$/.test(pathname);
+
 /** Builds the API's request handler. */
 export const createLocalJobApi = (
   options: LocalJobApiOptions,
@@ -799,6 +949,16 @@ async (request: Request): Promise<Response> => {
         lanes: { local: true, fabric: options.fabricLane?.() ?? false },
       },
     );
+  }
+
+  if (
+    parts[0] === "wants" && parts.length === 3 && parts[2] === "changed" &&
+    request.method === "POST"
+  ) {
+    return await wantChanged(options, parts[1], request);
+  }
+  if (url.pathname === "/wants/delivered" && request.method === "POST") {
+    return await wantsDelivered(options, request);
   }
 
   if (parts[0] !== "jobs") {
@@ -870,7 +1030,7 @@ async (request: Request): Promise<Response> => {
       const matches = store.list(limit + 1, of);
       const jobs = matches.slice(0, limit);
       return json(200, {
-        jobs,
+        jobs: jobs,
         nextCursor: matches.length > limit ? jobs[jobs.length - 1].id : null,
       });
     }
@@ -918,7 +1078,9 @@ async (request: Request): Promise<Response> => {
         return refuse(400, enqueued.refusal.code, enqueued.refusal.error);
       }
       if (enqueued.created) options.kick();
-      return json(enqueued.created ? 201 : 200, { job: enqueued.job });
+      return json(enqueued.created ? 201 : 200, {
+        job: enqueued.job,
+      });
     }
     return refuse(405, "method_not_allowed", "Use GET or POST.");
   }
@@ -929,14 +1091,15 @@ async (request: Request): Promise<Response> => {
   ) {
     return await acceptMessage(options, id, request);
   }
-  if (store.get(id) === undefined) {
+  const job = store.get(id);
+  if (job === undefined) {
     return refuse(404, "not_found", `No job \`${id}\`.`);
   }
   if (parts.length === 2 && request.method === "GET") {
     const browser = options.browserHost?.(id);
     return json(200, {
       job: {
-        ...store.get(id),
+        ...job,
         ...(browser !== undefined ? { browser: browser.view() } : {}),
       },
     });
@@ -966,7 +1129,7 @@ async (request: Request): Promise<Response> => {
     parts.length === 3 && parts[2] === "cancel" && request.method === "POST"
   ) {
     options.cancel(id);
-    return json(200, { job: store.get(id) });
+    return json(200, { job: store.get(id) ?? job });
   }
   if (parts.length === 3 && parts[2] === "events" && request.method === "GET") {
     const after = Number(
