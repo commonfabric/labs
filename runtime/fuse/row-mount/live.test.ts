@@ -98,10 +98,15 @@ describe("row mount connections", () => {
           let mount: RowMountVfs | undefined;
           try {
             expect(await rowServer(url)).toBe(identity);
+            await expect(selectRowMount(url, ownerFile, [did], undefined))
+              .rejects.toThrow("EACCES");
+            await expect(selectRowMount(url, ownerFile, [did], did)).rejects
+              .toThrow("EACCES");
             const bounded = await selectRowMount(
               url,
               ownerFile,
               [did],
+              identity,
               "public",
             );
             if (!bounded) throw new Error("Expected a bounded mount");
@@ -111,7 +116,7 @@ describe("row mount connections", () => {
             } finally {
               bounded.close();
             }
-            mount = await selectRowMount(url, ownerFile, [did]);
+            mount = await selectRowMount(url, ownerFile, [did], identity);
             if (!mount) throw new Error("Row server routed to legacy adapter");
             expect(await mount.readdir("/")).toEqual([did]);
             const root = "/" + did + "/~root";
@@ -152,7 +157,7 @@ describe("row mount connections", () => {
             );
             const [id] = interrupted.unsettled;
             interrupted.close();
-            mount = await selectRowMount(url, ownerFile, [did]);
+            mount = await selectRowMount(url, ownerFile, [did], identity);
             if (!mount) throw new Error("Expected a remounted space");
             expect(
               JSON.parse(await mount.read("/" + did + "/~outcomes/" + id)).kind,

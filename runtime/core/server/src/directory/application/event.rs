@@ -397,7 +397,7 @@ impl Live {
                         if ui.is_some() {
                             let edits = super::context::extract(&installed.plan, &mut overlay);
                             queued.arguments.push(LoggedArgument {
-                                value: serde_json::to_vec(&edits)?,
+                                value: crate::persistence::encode(&edits)?,
                                 label: 0,
                             });
                         }
@@ -407,7 +407,7 @@ impl Live {
                             .map(|(key, row)| (row.owner, key.relation.0, row.id))
                             .collect::<Vec<_>>();
                         queued.arguments.push(LoggedArgument {
-                            value: serde_json::to_vec(&candidates)?,
+                            value: crate::persistence::encode(&candidates)?,
                             label: 0,
                         });
                         self.core

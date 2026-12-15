@@ -42,8 +42,8 @@ async function authenticate(device: DeviceIdentity) {
 }
 
 /** Wires the shell session to the renderer's binary transport and Wasm core. */
-function runtime() {
-  const device = DeviceIdentity.restore(localStorage);
+async function runtime() {
+  const device = await DeviceIdentity.restore(localStorage);
   if (!device) throw new Error("Missing linked device");
   const { address } = readLocation(new URL(location.href));
   let session: RowSession;

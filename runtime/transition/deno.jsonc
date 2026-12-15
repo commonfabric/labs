@@ -1,7 +1,8 @@
 {
+  "name": "@commonfabric/transition",
+  "exports": "./mod.ts",
   "tasks": {
-    "test": "deno run --config=../../deno.jsonc --frozen --allow-read --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\" ../../tasks/run-member-tests.ts deno-test",
-    "deno-test": "deno test --config=../../deno.jsonc --shuffle=$(deno task -q test-seed) --no-check -A --frozen test/",
-    "test-seed": "deno task --config=../../deno.jsonc -q test-seed"
+    "test": "deno run --frozen --allow-read --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\" ../../tasks/run-member-tests.ts deno-test",
+    "deno-test": "deno test --shuffle=$(deno task -q test-seed) --no-check -A --frozen test/"
   }
 }

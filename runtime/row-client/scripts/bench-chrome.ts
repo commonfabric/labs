@@ -173,12 +173,19 @@ function arm(
     }, { capture: true, once: true });
   }
   state.paint = new Promise((resolve) => {
+    const content = (node: Element) => {
+      if (node.localName !== "cf-markdown" || !node.shadowRoot) {
+        return node.textContent;
+      }
+      observer.observe(node.shadowRoot, options);
+      return node.shadowRoot.querySelector("[part=content]")?.textContent;
+    };
     const check = () => {
       const editor = document.querySelector("cf-code-editor")?.shadowRoot;
       const matches = selector === "textarea"
         ? editor?.querySelector("textarea")?.value === expected
         : Array.from(document.querySelectorAll(selector)).some((node) =>
-          !expected || node.textContent?.includes(expected)
+          !expected || content(node)?.includes(expected)
         );
       if (!matches) return;
       if (
@@ -209,7 +216,7 @@ function arm(
       if (exact) {
         const values = Array.from(
           document.querySelectorAll(selector),
-          (node) => node.textContent?.trim(),
+          (node) => content(node)?.trim(),
         );
         if (
           values.length !== exact.length ||
@@ -401,7 +408,7 @@ async function viewer(
         ) {
           throw new Error("Missing room history");
         }
-        const window = await page.locator("article cf-markdown")
+        const window = await page.locator("article cf-markdown p")
           .allTextContents();
         const count = Math.min(50, scenario.size);
         if (

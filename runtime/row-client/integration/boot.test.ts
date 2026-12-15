@@ -11,12 +11,28 @@ import {
 import { inventory } from "../scripts/check-ui-replaced-imports.ts";
 
 describe("first screen", () => {
-  it("decodes each session and the complete inline module as one gzip member", async () => {
+  it("serves raw cacheable resources and keeps cold assets outside session JSON", async () => {
     const wasm = new Uint8Array(100_000).fill(255);
     const worker = Uint8Array.of(1, 2);
     const js = new TextEncoder().encode('console.log("</script>")');
-    const shell = prepareShell(wasm, worker, js, false);
-    expect(shell.assets.size).toBe(0);
+    const shell = prepareShell(wasm, worker, js, true);
+    const [wasmUrl, workerUrl, scriptUrl] = shell.assets.keys();
+    for (
+      const [path, expected] of [[wasmUrl, wasm], [workerUrl, worker], [
+        scriptUrl,
+        js,
+      ]] as const
+    ) {
+      const response = shell.assets.get(path)!(
+        new Request("http://localhost" + path),
+      );
+      expect(response.headers.get("cache-control")).toContain("immutable");
+      expect(
+        await new Response(
+          response.body!.pipeThrough(new DecompressionStream("gzip")),
+        ).bytes(),
+      ).toEqual(expected);
+    }
     for (
       const html of [
         "<main>é</main>",
@@ -31,6 +47,21 @@ describe("first screen", () => {
         viewer: 0,
         viewers: ["</script>"],
       };
+      const cold = prepareShell(wasm, worker, js, false);
+      const page = await new Response(
+        cold.response(screen, config).body!.pipeThrough(
+          new DecompressionStream("gzip"),
+        ),
+      ).text();
+      expect(cold.assets.size).toBe(0);
+      expect(page).toContain(
+        '</script><script id="core" type="application/wasm">' + wasm.toBase64(),
+      );
+      expect(page).toContain(
+        '<script id="worker" type="text/plain">' +
+          new TextDecoder().decode(worker),
+      );
+      expect(page).not.toContain('console.log("</script>")');
       const response = shell.response(screen, config);
       expect(response.headers.get("content-encoding")).toBe("gzip");
       expect(response.headers.get("cache-control")).toBe("private, no-store");
@@ -39,12 +70,13 @@ describe("first screen", () => {
         session: screen.session,
         digest: screen.digest,
         ...config,
-        wasm: wasm.toBase64(),
-        worker: worker.toBase64(),
+        wasmUrl,
+        workerUrl,
       }).replaceAll("<", "\\u003c");
       expect(await new Response(body).text()).toBe(
         html + '<script id="boot" type="application/json">' + data +
-          '</script><script id="client" type="module">console.log("<\\/script>")</script>',
+          '</script><script id="client" type="module" src="' + scriptUrl +
+          '"></script>',
       );
     }
   });

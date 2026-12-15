@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 // The owner identifies the instance and, for per-user rows, the principal.
 type Candidate = ([u8; 32], u32, [u8; 32]);
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub(super) struct Version {
     pub lineage: [u8; 32],
     pub hash: [u8; 32],
@@ -89,7 +89,7 @@ impl Image {
         let (bytes, events) = live
             .core
             .branch_image(branch.created_by, branch.branch_id)?;
-        let mut image: Self = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+        let mut image: Self = crate::persistence::decode(&bytes).map_err(|_| INVALID)?;
         for (index, event) in events.iter().enumerate() {
             match event.target.as_slice() {
                 target
@@ -157,14 +157,14 @@ impl Image {
                     {
                         if let [_, _, edits, _] = event.arguments.as_slice() {
                             image.edits.extend(
-                                serde_json::from_slice::<Vec<super::application::Edit>>(
+                                crate::persistence::decode::<Vec<super::application::Edit>>(
                                     &edits.value,
                                 )
                                 .map_err(|_| INVALID)?,
                             );
                         }
                         let keys: Vec<Candidate> =
-                            serde_json::from_slice(&arg.value).map_err(|_| INVALID)?;
+                            crate::persistence::decode(&arg.value).map_err(|_| INVALID)?;
                         image.candidates.extend(keys);
                     }
                     image.position += 1;
@@ -208,5 +208,41 @@ impl Image {
             executable: Some(executable),
         });
         self.position += 1;
+    }
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+    use crate::persistence::{decode, encode};
+
+    #[test]
+    fn branch_round_trip() {
+        let plan = vec![255; 4096];
+        let record = Image {
+            position: 7,
+            versions: vec![Version {
+                lineage: [220; 32],
+                hash: [221; 32],
+                revision: u64::MAX,
+                bundle: Some([222; 32]),
+                succession: vec![1, 2, 3],
+                lock: Some(vec![]),
+                executable: Some(plan.clone()),
+            }],
+            removed: vec![[224; 32]],
+            edits: vec![],
+            candidates: [([225; 32], 3, [226; 32])].into(),
+        };
+        let mut bytes = encode(&record).unwrap();
+        assert!(bytes.windows(plan.len()).any(|w| w == plan));
+        assert!(bytes.windows(32).any(|w| w == [221; 32]));
+        let image: Image = decode(&bytes).unwrap();
+        assert_eq!(image.versions, record.versions);
+        assert_eq!(image.removed, record.removed);
+        assert_eq!(image.position, record.position);
+        assert_eq!(image.candidates, record.candidates);
+        bytes.push(0);
+        assert!(decode::<Image>(&bytes).is_err());
     }
 }

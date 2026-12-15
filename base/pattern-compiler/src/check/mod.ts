@@ -2,6 +2,8 @@
 
 import ts from "typescript";
 
+import { utf8Compare } from "@commonfabric/text/utf8";
+
 import { type CheckDiagnostic, diagnostic, type Report } from "./diagnostic.ts";
 import type { FlowDecider } from "../flow/abi.ts";
 import { checkFlows, type FlowSite } from "../flow/mod.ts";
@@ -120,9 +122,10 @@ export function checkPattern(
     checkFlows(program, [...authored], flowDecider, lineage);
   for (const diagnostic of analysis?.diagnostics ?? []) add(diagnostic);
   const diagnostics = [...reports.values()].sort((left, right) =>
-    compare(left.file, right.file) || left.start.offset - right.start.offset ||
-    left.end.offset - right.end.offset || compare(left.rule, right.rule) ||
-    compare(left.message, right.message)
+    utf8Compare(left.file, right.file) ||
+    left.start.offset - right.start.offset ||
+    left.end.offset - right.end.offset || utf8Compare(left.rule, right.rule) ||
+    utf8Compare(left.message, right.message)
   );
   return {
     accepted: !diagnostics.some((d) => d.severity !== "notice"),
@@ -131,10 +134,6 @@ export function checkPattern(
     flowAnalysis: flowDecider ? "enabled" : "disabled",
     flows: analysis?.flows ?? [],
   };
-}
-
-function compare(left: string, right: string): number {
-  return left < right ? -1 : left > right ? 1 : 0;
 }
 
 function authoredModules(

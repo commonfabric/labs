@@ -1,8 +1,10 @@
 /** Drives the shell's join, leave and build replacement paths against a native directory. */
 
+import { savedDevice } from "../../lib-shell/test/device.fixture.ts";
 import { expect } from "@std/expect";
 import { fromFileUrl, join, resolve } from "@std/path";
 
+import { binaryRecords } from "@commonfabric/row-client/host";
 import { DeviceIdentity, RowSession } from "@commonfabric/lib-shell/row";
 import { deriveProtocolEventId } from "@commonfabric/pattern-language/home-steps";
 import { parseAddressStrict } from "@commonfabric/row-client/address";
@@ -85,6 +87,7 @@ function storage() {
   return {
     data,
     writes,
+    ...binaryRecords(data),
     getItem: (k: string) => data.get(k) ?? null,
     setItem(k: string, v: string) {
       writes.push(k, v);
@@ -108,19 +111,19 @@ async function link(disk: ReturnType<typeof storage>, seed: Bytes) {
       return Promise.resolve();
     },
   );
-  expect(disk.writes).toHaveLength(2);
-  const saved = JSON.parse(disk.writes[1]);
+  expect(disk.writes).toHaveLength(0);
+  const saved = await savedDevice(disk);
   const statement = decodeDelegation(records[0]);
   expect(statement.kind).toBe("represents");
   expect(statement.issuer).toBe(device.principal);
   expect(statement.delegate).not.toBe(device.principal);
-  expect(new SigningKey(Uint8Array.fromHex(saved.deviceSeed)).did).toBe(
+  expect(new SigningKey(saved.deviceSeed).did).toBe(
     statement.delegate,
   );
   expect(saved).toEqual({
     principal: device.principal,
     deviceSeed: saved.deviceSeed,
-    chain: [records[0].toBase64()],
+    chain: records,
   });
   for (const value of disk.writes) {
     expect(value).not.toContain(seed.toHex());
@@ -267,7 +270,7 @@ async function reload(
   // Allow one outstanding frame. Settlement releases the next replay.
   let capacity = 1;
   async function boot(stack: AsyncDisposableStack, original: boolean) {
-    const device = DeviceIdentity.restore(disk)!;
+    const device = (await DeviceIdentity.restore(disk))!;
     const { socket } = stack.use(await connect(deployment));
     let root: Root;
     const session = new RowSession(
@@ -341,7 +344,7 @@ async function reload(
     const end = await open(
       old.socket,
       identity,
-      DeviceIdentity.restore(disk)!,
+      (await DeviceIdentity.restore(disk))!,
       { ...browserSupport, formats: [99] },
     );
     if (end.kind !== "refused" || end.reason !== "update-required") {
@@ -368,7 +371,7 @@ async function reload(
     );
   }
   expect(receipts[0]).toEqual(lost);
-  expect(disk.data.size).toBe(1);
+  expect(disk.data.size).toBe(0);
   const after = await baseline(socket, root, 2);
   expect(new Set(receipts.map((r) => r.minted[0].id)).size).toBe(3);
   expect(sent).toHaveLength(3);
@@ -594,7 +597,7 @@ async function installation(
 async function newDevice(seed: Bytes) {
   const disk = storage();
   const device = await link(disk, seed.slice());
-  const statement = Uint8Array.fromBase64(JSON.parse(disk.writes[1]).chain[0]);
+  const statement = (await savedDevice(disk)).chain[0];
   return { device, delegate: decodeDelegation(statement).delegate };
 }
 

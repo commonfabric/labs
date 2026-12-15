@@ -1,5 +1,6 @@
 /** Boots the production HTML in Chrome against a signed native directory. */
 
+import { readBrowserDevice } from "./row-device.fixture.ts";
 import { expect } from "@std/expect";
 import { dirname } from "@std/path";
 
@@ -37,14 +38,18 @@ async function install(dir: string) {
     "bundle",
     "--platform",
     "browser",
-    "runtime/shell/src/row/entry.ts",
+    "runtime/shell/src/row/start.ts",
   ]);
   const html = await Deno.readTextFile(
     new URL("../public/index.html", import.meta.url),
   );
   const js = encode(source);
   const page = encode(
-    html.replace("/scripts/row.js", assetPath("main.js", sha256(js).toHex())),
+    html.replace(
+      'src="/scripts/bootstrap.js"',
+      'data-worker="" data-wasm="" src="' +
+        assetPath("main.js", sha256(js).toHex()) + '"',
+    ),
   );
   await Deno.mkdir(dir, { recursive: true });
   await Deno.writeFile(dir + "/index.html", page);
@@ -189,9 +194,8 @@ describe("Shipped row shell", () => {
                 expect(await page.evaluate(() => JSON.stringify(localStorage)))
                   .not.toContain(invitation.hash.slice(1));
                 // Reload during the same HTTP Date second as the device link.
-                const statement = await page.evaluate(() =>
-                  JSON.parse(localStorage.getItem("cf.row.device.v1")!).chain[0]
-                );
+                const statement =
+                  (await page.evaluate(readBrowserDevice)).chain[0];
                 const { notBefore } = decodeDelegation(
                   Uint8Array.fromBase64(statement),
                 );

@@ -110,7 +110,8 @@ const MEMORY_CFC_SOURCE: readonly RegExp[] = [
  * paths follow the CFC rule in `.claude/rules/cfc.md`.
  */
 export const GOVERNED_SOURCE: readonly RegExp[] = [
-  /^runtime\/core\/(?:kernel\/src|store\/src\/labels)\/.*\.rs$/,
+  /^(?:base\/pattern-compiler|runtime\/row-client)\/src\/.*\.tsx?$/,
+  /^runtime\/core\/(?:(?:kernel|server|compiler|verify)\/src|store\/src\/labels)\/.*\.rs$/,
   /^runtime\/core\/(?:reference|exec|abi)\/.*\.rs$/,
   /^runtime\/runner\/src\/cfc\/.*\.tsx?$/,
   /^runtime\/runner\/src\/cfc\.ts$/,
@@ -128,10 +129,11 @@ export const GOVERNED_SOURCE: readonly RegExp[] = [
 
 /**
  * The CFC sources whose `§` citations are held to the snapshot: the runner's
- * CFC sources, and the memory package's, which hold the decisions the store
+ * CFC sources, the Rust kernel decisions and the memory package sources the store
  * shares with the runtime.
  */
 export const CITATION_SOURCE: readonly RegExp[] = [
+  RUST_DECISIONS,
   /^runtime\/runner\/src\/cfc\/.*\.tsx?$/,
   /^runtime\/runner\/src\/cfc\.ts$/,
   ...MEMORY_CFC_SOURCE,
@@ -245,7 +247,7 @@ export interface CheckInput {
   /** Rust modules with pinned pure decisions. */
   rustDecisionFiles?: readonly SourceFile[];
 
-  /** Every TypeScript file whose `§` citations are held to the snapshot. */
+  /** Every source file whose `§` citations are held to the snapshot. */
   citationFiles: readonly SourceFile[];
   exemptions: readonly Exemption[];
 

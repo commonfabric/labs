@@ -350,7 +350,7 @@ describe("Rust-compiled browser plans", { ignore: unitOnly }, () => {
           const socket = page.waitForEvent("websocket");
           const response = await page.goto("http://" + local);
           expect(response?.status()).toBe(200);
-          expect(await response!.text()).toContain("<h2>Measurements</h2>");
+          expect(await response!.text()).toContain('content="## Measurements');
           await page.locator('body[data-ready="true"]').waitFor();
           expect(await page.locator("cf-markdown h2").textContent()).toBe(
             "Measurements",

@@ -44,7 +44,7 @@ export async function newestBuild(
 }
 
 /** Handles a terminal session message after the host has paused submissions. */
-export function reloadForUpdate(
+export async function reloadForUpdate(
   message: EndSession,
   store: PendingEventsStore,
   reload: () => void,
@@ -59,7 +59,7 @@ export function reloadForUpdate(
       ? message.reason !== "features"
       : message.reason !== "update-required"
   ) return false;
-  const result = store.persist();
+  const result = await store.persist();
   if (result.saved) reload();
   else {
     let chosen = false;

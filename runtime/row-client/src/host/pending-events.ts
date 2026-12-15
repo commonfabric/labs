@@ -1,5 +1,6 @@
 /** Ordered retention and retransmission of core-produced events. */
 
+import { binaryRecords, recordBytes } from "./records.ts";
 import {
   type Bytes,
   decodeClientMessage,
@@ -314,7 +315,16 @@ export interface UnconfirmedAction {
 }
 
 /** Storage operations needed for an atomic replacement of one tab's queue. */
-type EventStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+export interface EventStorage {
+  read(key: string): unknown;
+  write(
+    key: string,
+    records: ReturnType<PendingEvents["snapshot"]> | undefined,
+  ): unknown;
+}
+
+/** A failed read leaves the session usable but prevents replacing its queue. */
+export class StorageUnavailable extends Error {}
 
 /** Retains the original event bytes across a change of engine build. */
 export class PendingEventsStore {
@@ -323,6 +333,7 @@ export class PendingEventsStore {
   readonly #live = new PendingEvents();
   #restored = new PendingEvents();
   #loaded = false;
+  #loading?: Promise<void>;
   #saved = false;
 
   /** Constructs an instance scoped to one deployment, principal and tab. */
@@ -356,30 +367,52 @@ export class PendingEventsStore {
   }
 
   /** Validates the entire saved queue before making any event replayable. */
-  load(): void {
-    if (this.#loaded) return;
-    const text = (this.#storage ?? globalThis.localStorage).getItem(this.#key);
+  load() {
+    return this.#loading ??= this.#restore();
+  }
+
+  async #restore() {
+    let records: unknown;
+    let text: string | null = null;
+    try {
+      records = await (this.#storage ?? binaryRecords()).read(this.#key);
+      if (!this.#storage) {
+        text = globalThis.localStorage?.getItem(this.#key) ?? null;
+      }
+    } catch (cause) {
+      throw new StorageUnavailable("Event storage unavailable", { cause });
+    }
+    const migrate = records === undefined && text !== null;
+    if (migrate) records = JSON.parse(text!);
     const queue = new PendingEvents();
-    if (text !== null) {
-      const records = JSON.parse(text);
+    if (records !== undefined) {
       if (!Array.isArray(records)) throw new TypeError("Invalid event queue");
       for (const record of records) {
         if (this.#live.spaceFor(record.clientEventId) !== undefined) {
           throw new TypeError("Duplicate stored event");
         }
-        queue.restore(record, Uint8Array.fromBase64(record.bytes));
+        const bytes = migrate
+          ? Uint8Array.fromBase64(record.bytes)
+          : record.bytes;
+        if (!recordBytes(bytes)) throw new TypeError("Invalid event bytes");
+        queue.restore(record, bytes);
       }
     }
+    if (migrate) await this.#write(queue.snapshot());
+    if (text !== null) localStorage.removeItem(this.#key);
     this.#restored = queue;
     this.#loaded = true;
   }
 
   /** Writes an ordered snapshot or returns every action requiring a decision. */
-  persist() {
+  async persist() {
     try {
-      this.load();
-      this.#write([...this.#restored.snapshot(), ...this.#live.snapshot()]);
+      await this.load();
       this.#saved = true;
+      await this.#write([
+        ...this.#restored.snapshot(),
+        ...this.#live.snapshot(),
+      ]);
       return { saved: true } as const;
     } catch (error) {
       return { saved: false, actions: this.actions, error } as const;
@@ -395,16 +428,16 @@ export class PendingEventsStore {
       SettledState | { kind: "rejected"; reason: { class: "not-found" } }
     >,
   ) {
-    this.load();
+    await this.load();
     const queue = this.#restored.spaceFor(id) !== undefined
       ? this.#restored
       : this.#live;
     const attempt = queue.beginQuery(id);
     if (!attempt) return;
     const { event } = attempt;
-    const hold = (held: boolean) => {
+    const hold = async (held: boolean) => {
       queue.hold(id, held);
-      if (queue === this.#restored || this.#saved) this.#saveQueue();
+      if (queue === this.#restored || this.#saved) await this.#saveQueue();
     };
     let state;
     let current;
@@ -417,27 +450,27 @@ export class PendingEventsStore {
     switch (state.kind) {
       case "admitted":
       case "rejected":
-        hold(true);
+        await hold(true);
         return state;
       case "found":
         if (state.outcome.clientEventId !== id) {
           throw new TypeError("Mismatched receipt");
         }
-        this.settle(state.outcome);
+        await this.settle(state.outcome);
         return state.outcome;
       case "not-recorded":
         if (event.createdAtMs > state.trimmedBeforeMs) {
-          hold(false);
+          await hold(false);
           return { kind: "not-applied" } as const;
         }
-        hold(true);
+        await hold(true);
         return { kind: "outside-retry-window" } as const;
     }
   }
 
   /** Sends saved events once per connection and returns the next retry time. */
   replay(send: (bytes: Bytes) => boolean, now = Date.now()) {
-    this.load();
+    if (!this.#loaded) throw new Error("Load the queue before replay");
     return this.#restored.flush(now, new Map(), send);
   }
 
@@ -447,38 +480,28 @@ export class PendingEventsStore {
   }
 
   /** Removes terminal receipts and rejected dependencies, retaining busy events. */
-  settle(outcome: EventOutcome, now = Date.now()): void {
+  async settle(outcome: EventOutcome, now = Date.now()) {
     const id = outcome.clientEventId;
     const restored = this.#restored.spaceFor(id) !== undefined;
     if (!restored && this.#live.spaceFor(id) === undefined) return;
     this.#live.settle([outcome], now);
     this.#restored.settle([outcome], now);
     if (outcome.kind !== "busy" && (restored || this.#saved)) {
-      this.#saveQueue();
+      await this.#saveQueue();
     }
   }
 
   #saveQueue() {
-    this.#write([
+    return this.#write([
       ...this.#restored.snapshot(),
       ...(this.#saved ? this.#live.snapshot() : []),
     ]);
   }
 
   #write(records: ReturnType<PendingEvents["snapshot"]>) {
-    const storage = this.#storage ?? globalThis.localStorage;
-    const text = records.length
-      ? JSON.stringify(
-        records.map(({ bytes, ...action }) => ({
-          ...action,
-          bytes: bytes.toBase64(),
-        })),
-      )
-      : null;
-    if (text === null) storage.removeItem(this.#key);
-    else storage.setItem(this.#key, text);
-    if (storage.getItem(this.#key) !== text) {
-      throw new Error("Event storage failed");
-    }
+    return (this.#storage ?? binaryRecords()).write(
+      this.#key,
+      records.length ? records : undefined,
+    );
   }
 }

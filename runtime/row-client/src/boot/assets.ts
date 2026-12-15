@@ -112,7 +112,7 @@ export function scriptData(value: object) {
 
 /** Splits the boot object between per-session fields and static assets. */
 function prepareResponse(
-  assets: { wasm: string; worker: string } | {
+  assets: undefined | {
     wasmUrl: string;
     workerUrl: string;
   },
@@ -120,7 +120,7 @@ function prepareResponse(
 ) {
   const encoder = new TextEncoder();
   const gzip = gzipWithSuffix(encoder.encode(
-    "," + scriptData(assets).slice(1) + "</script>" + script,
+    (assets ? "," + scriptData(assets).slice(1) : "}") + "</script>" + script,
   ));
   return (screen: Screen, config: Navigation) => {
     const data = scriptData({
@@ -139,24 +139,6 @@ function prepareResponse(
       },
     });
   };
-}
-
-/** Embeds both worker inputs and the main module in the document. */
-function inlineResponse(wasm: string, worker: string, js: string) {
-  return prepareResponse(
-    { wasm, worker },
-    '<script id="client" type="module">' +
-      js.replace(/<\/script/gi, "<\\/script") + "</script>",
-  );
-}
-
-/** Builds a standalone response for a single prefilled screen. */
-export function shellResponse(
-  screen: Screen,
-  { wasm, worker, ...config }: Navigation & { wasm: string; worker: string },
-  js: string,
-) {
-  return inlineResponse(wasm, worker, js)(screen, config);
 }
 
 /** Prepares one build and its optional immutable HTTP resources at startup. */
@@ -194,17 +176,26 @@ export function prepareShell(
     return path;
   }
 
-  const response = cacheAssets
-    ? prepareResponse(
-      { wasmUrl: publish(wasm, "wasm"), workerUrl: publish(worker, "js") },
-      '<script id="client" type="module" src="' + publish(js, "js") +
-        '"></script>',
-    )
-    : inlineResponse(
-      wasm.toBase64(),
-      worker.toBase64(),
-      new TextDecoder().decode(js),
+  // CLIENT-57 needs a single cold response. Keep executable data separate
+  // from session JSON and escape script terminators in both module sources.
+  if (!cacheAssets) {
+    const source = (bytes: Bytes) =>
+      new TextDecoder().decode(bytes).replace(/<\/script/gi, "<\\/script");
+    const response = prepareResponse(
+      undefined,
+      '<script id="core" type="application/wasm">' + wasm.toBase64() +
+        "</script>" +
+        '<script id="worker" type="text/plain">' + source(worker) +
+        "</script>" +
+        '<script id="client" type="module">' + source(js) + "</script>",
     );
+    return { response, assets };
+  }
+  const response = prepareResponse(
+    { wasmUrl: publish(wasm, "wasm"), workerUrl: publish(worker, "js") },
+    '<script id="client" type="module" src="' + publish(js, "js") +
+      '"></script>',
+  );
   return { response, assets };
 }
 

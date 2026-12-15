@@ -9,6 +9,10 @@ import { join, relative } from "@std/path";
 
 const root = join(import.meta.dirname!, "..");
 const crates = [
+  "cf-row",
+  "client",
+  "address",
+  "identity",
   "kernel",
   "ir",
   "oplib",
@@ -48,7 +52,7 @@ const commonRules = [
 // The verifier, evaluator and scalar ABI projection work with instructions
 // directly. Hosts receive handles and must leave function bodies to the core.
 const host =
-  /^runtime\/(?:row-client|(?:lib-)?shell\/src\/row|core\/(?:server|wasm|protocol|abi\/src\/browser))\//;
+  /^runtime\/(?:row-client|(?:lib-)?shell\/src\/row|core\/(?:cf-row|client|address|identity|server|wasm|protocol|abi\/src\/browser))\//;
 const hostRules = [
   ...commonRules,
   /(?:interpret|evaluate|execute)_?plan\b|\bssa\b/i,
@@ -87,9 +91,18 @@ export function checkHostBoundary(sources: Iterable<[string, string]>): number {
     count++;
     // The compiler manifest lists linked artifacts under "links". Match every
     // other occurrence, including a second literal in the same file.
-    const source = path === "runtime/core/compiler/src/cli.rs"
+    let source = path === "runtime/core/compiler/src/cli.rs"
       ? text.replace(/^([ \t]*)"links": links,$/m, "$1links: links,")
       : text;
+    // The CLI locates files under the operating system home directory.
+    if (path.startsWith("runtime/core/cf-row/src/")) {
+      source = source.replaceAll('env::var_os("HOME")', "env::var_os()")
+        .replaceAll('"Missing HOME"', '"Missing environment variable"');
+    }
+    // The wire operation to create a personal space carries a boolean flag.
+    if (path === "runtime/core/client/src/calls.rs") {
+      source = source.replace('"home":home,', "home:home,");
+    }
     const rules = host.test(path) ? hostRules : commonRules;
     for (const rule of rules) {
       const match = rule.exec(source);

@@ -322,7 +322,7 @@ export function deviceLogin(
   /** Starts the delegation lifetime only once the user supplies a signer. */
   async function signIn(record: RecordStatement) {
     try {
-      const current = DeviceIdentity.restore(localStorage, now);
+      const current = await DeviceIdentity.restore(localStorage, now);
       const renewing = !!current && pending.kind === "absent";
       if (renewing && !current.needsRenewal) return current;
       active = identityDialog(true, current?.principal, renewing);
@@ -353,7 +353,7 @@ export function deviceLogin(
       if (clock) now = clock;
       remember = record;
       const device = await signIn(record) ??
-        DeviceIdentity.restore(localStorage, now);
+        await DeviceIdentity.restore(localStorage, now);
       if (!device) throw new Error("Sign-in canceled");
       return device;
     },

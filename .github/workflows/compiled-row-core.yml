@@ -11,7 +11,17 @@ on:
       - "runtime/lib-shell/**"
       - "runtime/ui/**"
       - "runtime/cf-harness/**"
-      - "patterns-row/system/home/**"
+      - "patterns-row/**"
+      - "runtime/transition/**"
+      - "runtime/state-inspector/**"
+      - "runtime/fuse/row-mount/**"
+      - "runtime/runner/bench/server-controls/**"
+      - "patterns/integration/controls/**"
+      - "tasks/check-row-patterns.ts"
+      - "tasks/test-topology/compiled-row.ts"
+      - ".github/row-binaryen/**"
+      - "base/api/cfc-authoring.ts"
+      - "runtime/html/src/jsx.d.ts"
       - "deno.jsonc"
       - "deno.lock"
       - "base/pattern-language/**"
@@ -64,11 +74,15 @@ jobs:
         working-directory: .
         run: |
           if git diff --quiet HEAD^1 HEAD -- runtime/core runtime/row-client \
+            patterns-row runtime/transition runtime/state-inspector runtime/fuse/row-mount \
+            runtime/runner/bench/server-controls patterns/integration/controls \
+            tasks/check-row-patterns.ts tasks/test-topology/compiled-row.ts .github/row-binaryen \
+            base/api/cfc-authoring.ts runtime/html/src/jsx.d.ts 'runtime/ui/src/v2/row-components*.ts' \
             base/pattern-language base/pattern-compiler docs/specs/compiled-row-runtime \
             docs/plans/compiled-row-runtime .github/workflows/compiled-row-core.yml; then
             echo "unchanged=true" >> "$GITHUB_OUTPUT"
             if git diff --quiet HEAD^1 HEAD -- runtime/shell runtime/lib-shell runtime/ui \
-              runtime/cf-harness patterns-row/system/home deno.jsonc deno.lock; then
+              runtime/cf-harness deno.jsonc deno.lock; then
               echo "skip_browser=true" >> "$GITHUB_OUTPUT"
             fi
           fi
@@ -131,8 +145,8 @@ jobs:
         working-directory: runtime/core
         run: |
           rustup show
-          npm install --ignore-scripts --no-save --prefix "$RUNNER_TEMP/row-binaryen" binaryen@132.0.0
-          echo "$RUNNER_TEMP/row-binaryen/node_modules/.bin" >> "$GITHUB_PATH"
+          npm ci --ignore-scripts --prefix "$GITHUB_WORKSPACE/.github/row-binaryen"
+          echo "$GITHUB_WORKSPACE/.github/row-binaryen/node_modules/.bin" >> "$GITHUB_PATH"
 
       - name: 🔧 Verify Playwright and its stable Chrome channel
         if: *browser
@@ -152,6 +166,23 @@ jobs:
       - name: 🏗️ Build the browser assets
         if: *browser
         run: deno task row-assets
+
+      - name: Check and execute compiled row patterns
+        if: *browser
+        run: |
+          deno task check-row-patterns
+          git ls-files -z 'patterns-row/*.test.ts' 'patterns-row/*.test.tsx' |
+            xargs -0 runtime/core/target/debug/cf-row test --seed "$(deno task -q test-seed)"
+
+      - name: Run native client, transition, inspector and control tests
+        if: *browser
+        run: |
+          deno test -A --frozen --shuffle=$(deno task -q test-seed) \
+            runtime/row-client/ runtime/transition/test/ runtime/state-inspector/row/ \
+            runtime/fuse/row-mount/ runtime/runner/bench/server-controls/ \
+            patterns/integration/controls/ runtime/core/kernel/test-vectors/ \
+            runtime/core/workloads/tests/ base/pattern-compiler/test/flow.test.ts \
+            base/pattern-compiler/test/topics.test.ts
 
       - name: 🧪 Run the shell against the native server and packaged assets
         if: *browser
@@ -174,6 +205,10 @@ jobs:
     steps:
       - *checkout
       - *core-changes
+      - uses: ./.github/actions/deno-setup
+        if: *build
+        with:
+          cache: "false"
 
       - name: Install the workspace toolchain
         if: *build
@@ -182,7 +217,12 @@ jobs:
       - name: Enforce the CORE-17 browser startup budget
         if: *build
         run: |
-          npm install --ignore-scripts --no-save --prefix "$RUNNER_TEMP/row-binaryen" binaryen@132.0.0
-          PATH="$RUNNER_TEMP/row-binaryen/node_modules/.bin:$PATH" bash wasm/build-browser.sh "$RUNNER_TEMP/row-browser.wasm"
+          npm ci --ignore-scripts --prefix "$GITHUB_WORKSPACE/.github/row-binaryen"
+          export PATH="$GITHUB_WORKSPACE/.github/row-binaryen/node_modules/.bin:$PATH"
+          bash wasm/build-browser.sh "$RUNNER_TEMP/row-browser.wasm"
+          mv target/browser "$RUNNER_TEMP/first-browser-target"
+          bash wasm/build-browser.sh "$RUNNER_TEMP/rebuilt.wasm"
+          cmp "$RUNNER_TEMP/row-browser.wasm" "$RUNNER_TEMP/rebuilt.wasm" # CORE-18
           ./check-wasm-size.sh --browser-abi target/browser/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           ./check-wasm-size.sh --enforce --browser-abi "$RUNNER_TEMP/row-browser.wasm"
+          deno run --allow-read --frozen wasm/collaborative.test.mjs "$RUNNER_TEMP/row-browser.wasm"

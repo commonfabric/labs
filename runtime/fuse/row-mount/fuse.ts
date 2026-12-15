@@ -16,7 +16,10 @@ import {
   ENOTDIR,
   ERANGE,
   EROFS,
+  type FusePlatform,
 } from "../platform.ts";
+import { MAX_FRAME_BYTES } from "@commonfabric/row-client/protocol";
+import { HandleMap, validateVirtualFileRange } from "../handles.ts";
 import { getMountOwnership } from "../stat.ts";
 import { MountError } from "./peer.ts";
 import type { RowMountVfs } from "./vfs.ts";
@@ -32,7 +35,7 @@ function string(ptr: Pointer) {
 /** Uses a stable inode per path. Direct I/O keeps every read behind the session fence. */
 export function rowHandlers(
   vfs: RowMountVfs,
-  platform: FuseOperationsPlatform,
+  platform: FuseOperationsPlatform & Pick<FusePlatform, "FH_OFFSET">,
   reply: FuseReplySymbols,
 ): FuseOperationHandlers & { shutdown(): Promise<void> } {
   const ownership = getMountOwnership();
@@ -52,7 +55,7 @@ export function rowHandlers(
   const paths = new Map([[1n, "/"]]);
   const inodes = new Map([["/", 1n]]);
   let next = 1n;
-  let handle = 0n;
+  const handles = new HandleMap();
   function path(ino: bigint) {
     const value = paths.get(ino);
     if (value === undefined) throw new MountError("ENOENT");
@@ -97,6 +100,21 @@ export function rowHandlers(
   const ok = (req: Pointer) => {
     reply.fuse_reply_err(req, 0);
   };
+  // One revision guard covers the complete source, even when a multibyte
+  // character straddles two writes. Duplicate flushes share one submission.
+  const saving = new Map<bigint, Promise<number>>();
+  async function flush(ino: bigint, fh: bigint) {
+    const handle = handles.get(fh);
+    if (!handle?.dirty) return await saving.get(fh);
+    handle.dirty = false;
+    const save = vfs.write(path(ino), handle.buffer.slice(), fh);
+    saving.set(fh, save);
+    try {
+      return await save;
+    } finally {
+      saving.delete(fh);
+    }
+  }
   async function stat(ino: bigint, handle = 0n) {
     const value = await vfs.getattr(path(ino), handle);
     return {
@@ -134,25 +152,42 @@ export function rowHandlers(
         reply.fuse_reply_attr(req, pointer(new Uint8Array(b)), 0);
       });
     },
-    open(req, _ino, fi) {
+    open(req, ino, fi) {
       if (!fi) {
         reply.fuse_reply_err(req, EINVAL);
         return;
       }
-      platform.writeFileInfo(fi, ++handle);
+      platform.writeFileInfo(
+        fi,
+        handles.open(ino, platform.readFileInfo(fi).flags),
+      );
       // direct_io is bit zero of FUSE 2's bitfield and bit one of FUSE 3's.
-      const mac = Deno.build.os === "darwin";
+      const mac = platform.FH_OFFSET === 24;
       const flags = new Uint8Array(
         Deno.UnsafePointerView.getArrayBuffer(fi, 1, mac ? 20 : 4),
       );
       flags[0] |= mac ? 1 : 2;
       reply.fuse_reply_open(req, fi);
     },
-    release(req, _ino, fi) {
-      vfs.release(platform.readFileInfo(fi).fh);
-      ok(req);
+    release(req, ino, fi) {
+      const { fh } = platform.readFileInfo(fi);
+      run(req, async () => {
+        try {
+          await flush(ino, fh);
+          ok(req);
+        } finally {
+          handles.close(fh);
+          vfs.release(fh);
+        }
+      });
     },
-    flush: ok,
+    flush(req, ino, fi) {
+      const { fh } = platform.readFileInfo(fi);
+      run(req, async () => {
+        await flush(ino, fh);
+        ok(req);
+      });
+    },
     opendir(req, _ino, fi) {
       reply.fuse_reply_open(req, fi);
     },
@@ -193,23 +228,48 @@ export function rowHandlers(
     },
     read(req, ino, size, offset, fi) {
       run(req, async () => {
-        const data = encoder.encode(
-          await vfs.read(path(ino), platform.readFileInfo(fi).fh),
-        );
+        const { fh } = platform.readFileInfo(fi);
+        const handle = handles.get(fh);
+        const data = handle?.dirty
+          ? handle.buffer
+          : encoder.encode(await vfs.read(path(ino), fh));
         buf(req, data.subarray(Number(offset), Number(offset + size)));
       });
     },
     write(req, ino, data, size, offset, fi) {
       run(req, async () => {
-        if (!data || offset !== 0n) throw new MountError("EINVAL");
+        const { fh } = platform.readFileInfo(fi);
+        const file = path(ino);
+        const handle = handles.get(fh);
+        if (!data || !handle || handle.ino !== ino || offset < 0n) {
+          throw new MountError("EINVAL");
+        }
+        if (saving.has(fh)) throw new MountError("EAGAIN");
+        if (
+          !validateVirtualFileRange(
+            Number(offset),
+            Number(size),
+            MAX_FRAME_BYTES,
+          ).ok
+        ) {
+          handle.dirty = false;
+          throw new MountError("EFBIG");
+        }
         const bytes = new Uint8Array(
           Deno.UnsafePointerView.getArrayBuffer(data, Number(size)),
         ).slice();
-        const count = await vfs.write(
-          path(ino),
-          bytes,
-          platform.readFileInfo(fi).fh,
-        );
+        if (file.split("/")[3] === "~source") {
+          if (offset > BigInt(handle.buffer.length)) {
+            handle.dirty = false;
+            throw new MountError("EINVAL");
+          }
+          if (!offset) handles.truncate(fh, 0);
+          handles.write(fh, bytes, Number(offset));
+          reply.fuse_reply_write(req, size);
+          return;
+        }
+        if (offset !== 0n) throw new MountError("EINVAL");
+        const count = await vfs.write(file, bytes, fh);
         reply.fuse_reply_write(req, BigInt(count));
       });
     },

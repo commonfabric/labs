@@ -30,6 +30,8 @@ pub mod lifecycle;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod peers;
 #[cfg(not(target_arch = "wasm32"))]
+mod persistence;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod queue;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod resolve;
