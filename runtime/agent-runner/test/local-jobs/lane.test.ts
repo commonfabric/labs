@@ -24,7 +24,11 @@ import {
   PROFILE_UNAVAILABLE,
 } from "../../src/local-jobs/lane.ts";
 import { createLocalJobApi } from "../../src/local-jobs/api.ts";
-import { answerReply, scriptedJob } from "../fixtures/scripted-job.ts";
+import {
+  answerReply,
+  scriptedJob,
+  toolReply,
+} from "../fixtures/scripted-job.ts";
 import { browserChild, delegatedBrowse } from "./fixtures/delegated-browse.ts";
 
 import type { LocalJobProfile } from "../../src/local-jobs/profiles.ts";
@@ -2109,6 +2113,108 @@ describe("local-jobs/lane", () => {
           store.close();
           await Deno.remove(workRoot, { recursive: true });
         }
+      });
+
+      /**
+       * Runs a job through the real runner, harness and prompt loop, with
+       * scripted replies: its agent starts a browsing run on the person's
+       * words, then answers with what the run told it. A result schema is
+       * more than the person's words, so the consent checker judges the
+       * start, and answers with `verdict`. Returns the job, what its agent
+       * was told, how often the checker was asked, and whether a browsing
+       * run's model was called.
+       */
+      const browseThrough = async (verdict: string) => {
+        const store = LocalJobStore.open(":memory:");
+        const workRoot = await Deno.makeTempDir();
+        const told: string[] = [];
+        let judged = 0;
+        let ran = false;
+        const script = scriptedJob((request) => {
+          const offered = request.tools.map((tool) => tool.toolId);
+          if (offered.includes("browser_sessions")) {
+            ran = true;
+            return { role: "assistant", content: "Wool socks cost $9." };
+          }
+          if (offered.includes("start_browsing")) {
+            const last = request.transcript.at(-1);
+            if (last?.role !== "tool") {
+              return toolReply("start_browsing", { request: true });
+            }
+            told.push(String(last.content));
+            return answerReply("done");
+          }
+          if (offered.join() === "answer") {
+            judged += 1;
+            return toolReply("answer", { value: verdict });
+          }
+          throw new Error(`unexpected model call offering ${offered}`);
+        });
+        const lane = new LocalJobLane({
+          store,
+          workRoot,
+          profiles: new Map([["ask", {
+            ...ASK,
+            tools: ["read_file"],
+            browserHost: true,
+            model: "scripted",
+          }]]),
+          maxConcurrent: 1,
+          harnessDeps: script.deps,
+        });
+        try {
+          await lane.start();
+          const id = idOf(
+            store.enqueue("cfs:weaver", "ask", "a", {
+              ...DECLARED,
+              task: "Find wool socks.",
+              resultSchema: {
+                type: "object",
+                properties: { answer: { type: "string" } },
+                required: ["answer"],
+              },
+            }),
+          );
+          lane.kick();
+          const job = await reached(store, id, "completed", "failed");
+          return { job, told, judged, ran };
+        } finally {
+          await lane.stop();
+          store.close();
+          await Deno.remove(workRoot, { recursive: true });
+        }
+      };
+
+      it("runs a browsing run its agent starts once the consent checker allows it, and gives the job the run's answer", async () => {
+        const { job, told, judged, ran } = await browseThrough("request 1");
+
+        expect(job.errorDetail).toBeUndefined();
+        expect(job.state).toBe("completed");
+        expect(judged).toBe(1);
+        expect(ran).toBe(true);
+        expect(job.browses).toBe(true);
+        expect(job.receipts?.filter((receipt) => receipt.type === "start"))
+          .toEqual([expect.objectContaining({ outcome: "started" })]);
+        expect(told.map((content) => JSON.parse(content))).toEqual([
+          expect.objectContaining({
+            status: "answered",
+            answer: "Wool socks cost $9.",
+          }),
+        ]);
+      });
+
+      it("starts no browsing run where the consent checker allows nothing, and tells the job's agent the start was refused", async () => {
+        const { job, told, judged, ran } = await browseThrough("none");
+
+        expect(job.state).toBe("completed");
+        expect(judged).toBe(1);
+        expect(ran).toBe(false);
+        expect(job.browses).toBeUndefined();
+        expect(job.receipts?.filter((receipt) => receipt.type === "start"))
+          .toEqual([expect.objectContaining({ outcome: "refused" })]);
+        expect(told.map((content) => JSON.parse(content))).toEqual([
+          expect.objectContaining({ status: "error", code: "refused" }),
+        ]);
       });
 
       const done = {
