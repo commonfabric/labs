@@ -480,18 +480,22 @@ scope partitions, commit attribution, the `principal` column, presence, or
 identity, as it is today. This is the "act as our core identity" half of the
 design, and it is what keeps the runtime at one identity per process.
 
-The server keeps a verified chain only as far as the session needs it: the root
-issuer, the issuers in chain order, and the earliest expiry, held on the session
-in memory and derived again at each open. It writes neither the chain's bytes
-nor its CIDs to the space's store, and nothing of an open reaches the
+Two servers may be involved, the one hosting Home and the one hosting the
+profile space, and the durable copy of the delegation belongs to the first: the
+runtime records it in the Home space ("Where it is stored"). At each open the
+runtime presents the chain to the server hosting the profile space, which
+verifies it and keeps it only as far as the session needs it: the root issuer,
+the issuers in chain order, and the earliest expiry, held on the session in
+memory and derived again at each open. It writes neither the chain's bytes nor
+its CIDs to the profile space's store, and nothing of an open reaches the
 `authorization` table: the protocol defers storing a commit's invocation and
 authorization
 ([`memory-v2/04-protocol.md`](memory-v2/04-protocol.md) §4.2.1). So the
-server sees which core identity a profile delegates to at each open, and keeps
-no copy of the delegation once the session that presented it ends. Storing the
-proofs with what they authorized is not built, and it is what would give the
-audit trail the verifiable-execution spec asks for ("if UCANs are
-present, verify them and ensure consistency with ACL",
+profile's server sees at each open which core identity the profile delegates to,
+and opening a session leaves it no copy of the delegation. Storing the proofs
+with what they authorized is not built, and it is what would give the audit
+trail the verifiable-execution spec asks for ("if UCANs are present, verify them
+and ensure consistency with ACL",
 [`verifiable-execution/05-log-and-authorization.md`](verifiable-execution/05-log-and-authorization.md)
 §9.5).
 

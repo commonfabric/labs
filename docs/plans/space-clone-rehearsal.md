@@ -88,9 +88,10 @@ elides a `space` that matches the base's (the `base` elision in
 argument name their space outright, so a re-key would have to rewrite each of
 them.
 
-Most stored history would survive, because commit rows carry no signature. The engine writes to the `invocation` and `authorization` tables at most one placeholder row each, which names no space
-(`runtime/memory/v2/engine.ts`). Owner-release records are the exception: each stores an Ed25519 signature over bytes that name the space
-(`runtime/memory/v2/cfc-owner-release-by-intent.ts`).
+Most stored history would survive, because commit rows carry no signature. The
+engine writes to the `invocation` and `authorization` tables at most one
+placeholder row each, which names no space (`runtime/memory/v2/engine.ts`).
+Owner-release records are signed, and would not survive; see below.
 
 **What would break.**
 
@@ -109,7 +110,12 @@ Most stored history would survive, because commit rows carry no signature. The e
    grants WRITE to any authenticated principal. That branch is explicitly
    "temporary pre-launch compatibility" and is on its way out. Rehearsing on it
    means rehearsing a different authorization world.
-3. **Cross-space links are unfixed either way.** Links to *other* spaces keep
+3. **Owner-release records sign the space DID.** Each record holds the owner's
+   Ed25519 signature over a request that names the space
+   (`runtime/memory/v2/cfc-owner-release-by-intent.ts`). Left untouched, a
+   record still names the source space. Rewriting the DID in it invalidates the
+   signature, and only the owner can sign another.
+4. **Cross-space links are unfixed either way.** Links to *other* spaces keep
    their DIDs under both schemes, so re-keying buys nothing there.
 
 **The residual same-DID risk is real, and belongs at the endpoint layer.** Two
