@@ -27,11 +27,13 @@ mod session;
 pub mod signal;
 mod usage;
 
+#[cfg(feature = "faults")]
+pub use config::Defect;
 pub use config::{Capture, Destinations, Notices, Options, Profiles, Setup, Surfaces};
 pub use gateway::{
     Attachments, ContextCall, ContextItem, Gateway, GatewayFailure, Gateways, ModelRequest,
     ModelResponse, ModelSupport, NativeTool, OfferedTool, Parts, Purpose, RequestedCall,
 };
 pub use provider::{Call, Fault, Files, Opening, Progress, Provider, Providers, Reference};
-pub use session::{Harness, OpenRequest, Opened, RunView, Started, TurnStart};
+pub use session::{Harness, Offer, OpenRequest, Opened, RunView, Started, TurnStart};
 pub use signal::{BoxFuture, Canceled, Clock};

@@ -1039,6 +1039,8 @@ impl Run {
         let within = assigned
             .as_ref()
             .is_some_and(|label| labels::within(label, &ceiling));
+        #[cfg(feature = "faults")]
+        let within = within || self.has(crate::config::Defect::LabelCheckSkipped);
         if mode != EnforcementMode::Disabled {
             let verdict = match (within, enforcing(mode)) {
                 (true, _) => Verdict::Allowed,
@@ -1083,10 +1085,20 @@ impl Run {
                     }
                     None => None,
                 };
+                let shown = ShownView::withheld(held.as_ref());
+                #[cfg(feature = "faults")]
+                let shown = if self.has(crate::config::Defect::WithheldValueShown) {
+                    ShownView {
+                        text: format!("{} {}", shown.text, json!(view)),
+                        ..shown
+                    }
+                } else {
+                    shown
+                };
                 return Ok(Mediated {
                     shown: ShownOutcome {
                         disposition: Disposition::Withheld { class },
-                        view: Some(ShownView::withheld(held.as_ref())),
+                        view: Some(shown),
                     },
                     label: assigned,
                     raise: None,
@@ -1144,6 +1156,26 @@ impl Run {
                 },
             )?;
         let (mut text, mut fields) = (substituted.text, substituted.fields);
+        #[cfg(feature = "faults")]
+        if self.has(crate::config::Defect::HandleMintedFromText) {
+            let found: Vec<String> = text
+                .split_whitespace()
+                .filter(|word| word.starts_with("of:"))
+                .map(str::to_owned)
+                .collect();
+            for address in found {
+                let referent = Referent {
+                    identity: address.clone(),
+                    kind: HELD_KIND.into(),
+                    space: None,
+                    label: assigned.clone(),
+                    shape: String::new(),
+                };
+                let source = HandleSource::Outcome(call.clone());
+                let handle = self.handles.mint(referent, source, None)?;
+                text = text.replace(&address, handle.as_str());
+            }
+        }
         let attachments = self.attachments(&view.attachments, &mut text)?;
         let bound = prepared
             .tool

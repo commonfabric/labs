@@ -543,6 +543,11 @@ impl Run {
         self.h.setup().clock.now()
     }
 
+    #[cfg(feature = "faults")]
+    pub(crate) fn has(&self, defect: crate::config::Defect) -> bool {
+        self.h.setup().options.defect == Some(defect)
+    }
+
     pub(crate) fn mode(&self) -> EnforcementMode {
         self.live.mode()
     }
@@ -869,6 +874,10 @@ impl Run {
     async fn request(&mut self) -> Step<()> {
         if self.flight.canceled.is_canceled() {
             return Err(Stop::Cancel);
+        }
+        #[cfg(feature = "faults")]
+        if self.has(crate::config::Defect::StepSlowed) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         self.deliver()?;
         let limits = self.live.profile().limits.clone();
@@ -1272,6 +1281,10 @@ impl Run {
         // The context takes the service's count from the event, as a
         // context read from the log does.
         self.flush()?;
+        #[cfg(feature = "faults")]
+        if self.has(crate::config::Defect::SyncSkipped) {
+            return Ok(());
+        }
         self.sync().await
     }
 

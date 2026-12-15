@@ -14,9 +14,12 @@ use harness_records::{
     ToolName, Usage, Verdict,
     usage::{CostTotal, Money, TokenCounts},
 };
-use harness_records::{LoopClass, ProfileChoice, ProfileName};
+use harness_records::{
+    EndpointAddress, LoopClass, ProfileChoice, ProfileName, ProviderSource, SecretValue,
+    ToolEndpoint,
+};
 use serde_json::json;
-use std::sync::atomic::Ordering;
+use std::{collections::BTreeMap, sync::atomic::Ordering};
 use support::*;
 
 /// The parent's profile: it may delegate to the profile `helper`.
@@ -1139,4 +1142,46 @@ async fn agent_39_a_child_profile_the_configuration_widened_after_its_parent_ope
             class: LoopClass::Child.into()
         }
     );
+}
+
+#[tokio::test]
+async fn run_13_a_restore_is_given_a_child_profile_that_holds_a_secret() {
+    let secret = |value: &str| {
+        let mut sent = helper(&["peek"]);
+        sent.working_directory = "/sent".into();
+        sent.providers[0].source = ProviderSource::ToolEndpoint(ToolEndpoint {
+            connect: EndpointAddress::Loopback("127.0.0.1:1".into()),
+            secret: SecretValue {
+                value: value.into(),
+            },
+            spaces: Vec::new(),
+            caller: None,
+        });
+        sent
+    };
+    let mut world = World::new(parent(), kit_tools());
+    let request = inline_request(&world, parent(), secret("one secret"));
+    let session = world.harness.open(request).await.unwrap().session;
+
+    // The child profile given again is the snapshot's, and then another.
+    for (value, started) in [("one secret", true), ("another secret", false)] {
+        world.reconfigure(|config| config.profiles.clear());
+        let given = BTreeMap::from([(ProfileName::from("helper"), secret(value))]);
+        world
+            .harness
+            .restore_with(&session, Some(parent()), &given)
+            .await
+            .unwrap();
+        let before = child_requests(&world).len();
+        world
+            .script
+            .push([delegate("count the files"), says("done")]);
+        if started {
+            world.script.push([says("done")]);
+        }
+        world
+            .turn(&session, vec![part(PromptRole::Context, "go")])
+            .await;
+        assert_eq!(child_requests(&world).len() > before, started, "{value}");
+    }
 }

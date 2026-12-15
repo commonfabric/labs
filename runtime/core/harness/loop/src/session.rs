@@ -79,6 +79,15 @@ pub struct OpenRequest {
     pub child_profiles: BTreeMap<ProfileName, Profile>,
 }
 
+/// What a session would be offered (RUN-2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Offer {
+    /// The profile, with the digest of each secret in the secret's place.
+    pub profile: SnapshotProfile,
+    /// The tools the session's model would be offered, the loop's included.
+    pub tools: Vec<ToolDescriptor>,
+}
+
 /// What became of a request to open a session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Opened {
@@ -417,6 +426,19 @@ impl Harness {
         }
     }
 
+    /// What a session of this request would be offered, without opening it:
+    /// its providers are opened and closed again, nothing is stored, and no
+    /// model request is sent (RUN-2).
+    pub async fn offer(&self, request: OpenRequest) -> Result<Offer, Failure> {
+        let draft = self.draft(request, None).await?;
+        let offer = Offer {
+            profile: draft.digests.clone(),
+            tools: draft.offered().cloned().collect(),
+        };
+        self.abandon(draft).await;
+        Ok(offer)
+    }
+
     /// Closes the providers of a session that is not stored.
     pub(crate) async fn abandon(&self, draft: Draft) {
         for opened in &draft.assembled.providers {
@@ -707,6 +729,20 @@ impl Harness {
         session: &SessionId,
         inline: Option<Profile>,
     ) -> Result<SessionStatus, Failure> {
+        self.restore_with(session, inline, &BTreeMap::new()).await
+    }
+
+    /// Restores a session as [`Harness::restore`] does, with the child
+    /// profiles it was opened with. A child profile that holds a secret
+    /// cannot be made from the snapshot, which holds the secret's digest, so
+    /// the caller gives it again, and one whose digests differ from the
+    /// snapshot's is not taken (RUN-13).
+    pub async fn restore_with(
+        &self,
+        session: &SessionId,
+        inline: Option<Profile>,
+        child_profiles: &BTreeMap<ProfileName, Profile>,
+    ) -> Result<SessionStatus, Failure> {
         if lock(&self.shared.sessions).contains_key(session) {
             return Ok(SessionStatus::Open);
         }
@@ -768,9 +804,49 @@ impl Harness {
                 "The gateway or the credential differs from the session's snapshot.",
             ));
         }
-        let live = self.restored(stored, assembled).map_err(failure::store)?;
+        let expected = self.held_tools(&stored).map_err(failure::store)?;
+        if !same_tools(snapshot, &assembled, &expected) {
+            for opened in &assembled.providers {
+                opened.provider.close().await;
+            }
+            return Err(configuration(
+                "The providers of the session describe other tools than its snapshot holds.",
+            ));
+        }
+        let live = self
+            .restored(stored, assembled, child_profiles)
+            .map_err(failure::store)?;
         lock(&self.shared.sessions).insert(session.clone(), Arc::new(live));
         Ok(SessionStatus::Open)
+    }
+
+    /// The tools a stored session holds from its providers, each as it was
+    /// last described: by the snapshot, or by a later event (TOOL-18).
+    fn held_tools(
+        &self,
+        stored: &StoredSession,
+    ) -> Result<Vec<(ProviderName, ToolDescriptor)>, StoreError> {
+        let mut held: Vec<(ProviderName, ToolDescriptor)> = stored
+            .snapshot
+            .providers
+            .iter()
+            .flat_map(|provider| {
+                provider
+                    .tools
+                    .iter()
+                    .map(|tool| (provider.name.clone(), tool.clone()))
+            })
+            .collect();
+        for event in self.setup().store.described_events(&stored.id)? {
+            if let EventBody::ToolDescribed(described) = event.body
+                && let Some((_, tool)) = held.iter_mut().find(|(provider, tool)| {
+                    provider == &described.provider && tool.name == described.descriptor.name
+                })
+            {
+                *tool = described.descriptor;
+            }
+        }
+        Ok(held)
     }
 
     /// A stored session as this process holds it: its tools as the snapshot
@@ -780,6 +856,7 @@ impl Harness {
         &self,
         stored: StoredSession,
         assembled: Assembled,
+        given: &BTreeMap<ProfileName, Profile>,
     ) -> Result<Live, harness_store::StoreError> {
         let store = &self.setup().store;
         let snapshot = stored.snapshot;
@@ -837,7 +914,13 @@ impl Harness {
         let child_profiles = snapshot
             .child_profiles
             .iter()
-            .filter_map(|(name, held)| Some((name.clone(), without_secrets(held)?)))
+            .filter_map(|(name, held)| {
+                let given = given.get(name).filter(|given| digests(given) == *held);
+                Some((
+                    name.clone(),
+                    given.cloned().or_else(|| without_secrets(held))?,
+                ))
+            })
             .collect();
         Ok(Live {
             child_profiles,
@@ -1398,6 +1481,40 @@ pub(crate) fn digests(profile: &Profile) -> SnapshotProfile {
     })
 }
 
+/// Whether the providers of a session that is restored describe the tools the
+/// session holds: each provider that opened when the session was accepted
+/// opens again, and describes each tool its entry allows as `held` states it.
+/// One that describes other tools refuses the turn, since a session's tools
+/// are fixed (TOOL-1, TOOL-4).
+fn same_tools(
+    snapshot: &Snapshot,
+    assembled: &Assembled,
+    held: &[(ProviderName, ToolDescriptor)],
+) -> bool {
+    snapshot
+        .providers
+        .iter()
+        .zip(&snapshot.profile.providers)
+        .zip(&assembled.states)
+        .filter(|((provider, _), _)| provider.state == ProviderState::Opened)
+        .all(|((provider, entry), (state, described, _))| {
+            let allowed = |name: &harness_records::ToolName| entry.tools.contains(name);
+            let mut now: Vec<&ToolDescriptor> = described
+                .iter()
+                .map(|described| &described.descriptor)
+                .filter(|tool| allowed(&tool.name))
+                .collect();
+            let mut then: Vec<&ToolDescriptor> = held
+                .iter()
+                .filter(|(name, tool)| name == &provider.name && allowed(&tool.name))
+                .map(|(_, tool)| tool)
+                .collect();
+            now.sort_by(|a, b| a.name.cmp(&b.name));
+            then.sort_by(|a, b| a.name.cmp(&b.name));
+            *state == ProviderState::Opened && now == then
+        })
+}
+
 /// Whether the parts of two profiles that bear authority are the same: the
 /// mounts, the policy, the model, and each provider's entry (RUN-5).
 fn same_authority(current: &SnapshotProfile, snapshot: &SnapshotProfile) -> bool {
@@ -1561,7 +1678,9 @@ fn tools(profile: &SnapshotProfile, assembled: &Assembled) -> Result<(Vec<Tool>,
         }
         for described in described {
             let descriptor = &described.descriptor;
-            if !entry.tools.is_empty() && !entry.tools.contains(&descriptor.name) {
+            // The entry lists the tools it allows, and one that lists none
+            // allows none (TOOL-4).
+            if !entry.tools.contains(&descriptor.name) {
                 continue;
             }
             if tools

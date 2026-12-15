@@ -71,12 +71,28 @@ pub struct StoreOptions {
     /// the SQLite file. The writer does it after it has told the sessions
     /// that wait for a sync, so no session waits for it.
     pub checkpoint_pages: u32,
+    /// The faults a test injects.
+    #[cfg(any(test, feature = "faults"))]
+    pub faults: Faults,
+}
+
+/// The faults of a store that a test injects. Only a build with the feature
+/// `faults` has them.
+#[cfg(any(test, feature = "faults"))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Faults {
     /// The number of events at which the writer stops as a killed process
     /// does. An append that would take the store past the number is not
     /// written, in whole or in part, and nothing recorded after it is. It
     /// injects the fault of a kill between two commits, for tests of
     /// resuming a run (AGENT-47).
     pub halt_after_events: Option<u64>,
+    /// Whether the process kills itself where the writer stops, after the
+    /// last commit and before any caller is told of it (HTEST-15).
+    pub halt_ends_process: bool,
+    /// How long each commit waits before it starts, in milliseconds: a
+    /// slow disk. A caller that does not wait for its sync is found by it.
+    pub commit_delay_ms: u64,
 }
 
 impl Default for StoreOptions {
@@ -84,7 +100,8 @@ impl Default for StoreOptions {
         Self {
             sync: true,
             checkpoint_pages: 1000,
-            halt_after_events: None,
+            #[cfg(any(test, feature = "faults"))]
+            faults: Faults::default(),
         }
     }
 }

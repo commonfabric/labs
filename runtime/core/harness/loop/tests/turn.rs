@@ -3702,3 +3702,52 @@ async fn tool_1_a_provider_that_does_not_open_refuses_the_session_or_is_left_out
     // The operator's detail of the fault is not in the snapshot.
     assert!(!format!("{snapshot:?}").contains("operator's detail"));
 }
+
+#[tokio::test]
+async fn tool_4_an_entry_that_lists_no_tool_allows_none() {
+    let world = World::new(profile(), vec![tool("peek", ToolEffect::Read, "seen")]);
+    // The world writes the kit's tools into the entries of its own
+    // configuration, and leaves a profile the request states as it is.
+    let mut request = world.request("one");
+    request.profile = ProfileChoice::Inline(Box::new(profile()));
+    assert!(profile().providers[0].tools.is_empty());
+
+    let offer = world.harness.offer(request).await.unwrap();
+
+    assert!(offer.tools.iter().all(|tool| tool.name.as_str() != "peek"));
+}
+
+#[tokio::test]
+async fn run_2_an_offer_names_the_tools_of_a_session_and_stores_nothing() {
+    let world = World::new(profile(), vec![tool("peek", ToolEffect::Read, "seen")]);
+
+    let offer = world.harness.offer(world.request("one")).await.unwrap();
+
+    assert!(offer.tools.iter().any(|tool| tool.name.as_str() == "peek"));
+    assert!(world.store.sessions().unwrap().is_empty());
+    assert!(world.script.seen().is_empty());
+}
+
+#[tokio::test]
+async fn tool_1_a_provider_that_describes_other_tools_when_it_is_opened_again_refuses_the_restore()
+{
+    let peek = |description: &str| KitTool {
+        descriptor: harness_records::ToolDescriptor {
+            description: description.into(),
+            ..descriptor("peek", ToolEffect::Read)
+        },
+        ..tool("peek", ToolEffect::Read, "seen")
+    };
+    let world = World::new(profile(), vec![peek("Looks.")]);
+    let session = world.open("one").await;
+
+    world.harness.forget(&session).await;
+    *world.kit.tools.lock().unwrap() = vec![peek("Looks, and more.")];
+    let refused = world.harness.restore(&session, None).await.unwrap_err();
+    assert_eq!(refused.class, Class::configuration());
+
+    // A tool the entry does not allow changes nothing the session holds.
+    let other = tool("other", ToolEffect::Read, "other");
+    *world.kit.tools.lock().unwrap() = vec![peek("Looks."), other];
+    world.harness.restore(&session, None).await.unwrap();
+}

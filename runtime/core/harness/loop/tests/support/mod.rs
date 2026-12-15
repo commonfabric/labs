@@ -28,7 +28,7 @@ use harness_records::{
     ToolDescriptor, ToolEffect, ToolName, ToolOutcome, TrustKind, WireFormat,
     profile::ProviderSource,
 };
-use harness_store::{Store, StoreOptions};
+use harness_store::{Faults, Store, StoreOptions};
 use serde_json::{Map, Value, json};
 use tokio::sync::{Notify, watch};
 
@@ -567,6 +567,28 @@ pub struct Config {
     pub options: Options,
 }
 
+impl Config {
+    /// Writes each kit's tools into the entries that list no tool.
+    fn allow_each_kits_tools(&mut self) {
+        for entry in self
+            .profiles
+            .values_mut()
+            .flat_map(|profile| &mut profile.providers)
+            .filter(|entry| entry.tools.is_empty())
+        {
+            if let Some(kit) = self.kits.get(entry.name.as_str()) {
+                entry.tools = kit
+                    .tools
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|tool| tool.descriptor.name.clone())
+                    .collect();
+            }
+        }
+    }
+}
+
 impl Profiles for Config {
     fn profile(&self, name: &ProfileName) -> Option<Profile> {
         self.profiles.get(name).cloned()
@@ -716,7 +738,9 @@ pub fn private_directory() -> tempfile::TempDir {
     builder.tempdir().unwrap()
 }
 
-/// A profile's entry for a kit provider.
+/// A profile's entry for a kit provider. It lists no tool, and a [`World`]
+/// writes the tools of the kit into the entries of its configuration that
+/// list none.
 pub fn entry(name: &str, trust: TrustKind) -> ProviderEntry {
     ProviderEntry {
         name: ProviderName::from(name),
@@ -857,6 +881,7 @@ impl World {
             options: Options::default(),
         };
         change(&mut config);
+        config.allow_each_kits_tools();
         let directory = private_directory();
         let root = directory.path().to_owned();
         let config = Arc::new(config);
@@ -920,6 +945,7 @@ impl World {
             options: self.config.options.clone(),
         };
         change(&mut config);
+        config.allow_each_kits_tools();
         self.config = Arc::new(config);
         self.restart(None);
     }
@@ -1005,7 +1031,10 @@ fn assemble(
         root,
         StoreOptions {
             sync: false,
-            halt_after_events,
+            faults: Faults {
+                halt_after_events,
+                ..Faults::default()
+            },
             ..StoreOptions::default()
         },
     )

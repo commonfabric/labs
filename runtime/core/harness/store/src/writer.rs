@@ -134,6 +134,8 @@ struct Writer {
     checkpoint_bytes: u64,
     /// How many more events the writer writes before it stops.
     events_left: Option<u64>,
+    #[cfg(any(test, feature = "faults"))]
+    faults: crate::Faults,
 }
 
 pub(crate) fn spawn(
@@ -149,7 +151,12 @@ pub(crate) fn spawn(
         log,
         sync: options.sync,
         checkpoint_bytes: u64::from(options.checkpoint_pages).saturating_mul(FRAME_BYTES),
-        events_left: options.halt_after_events,
+        #[cfg(any(test, feature = "faults"))]
+        events_left: options.faults.halt_after_events,
+        #[cfg(not(any(test, feature = "faults")))]
+        events_left: None,
+        #[cfg(any(test, feature = "faults"))]
+        faults: options.faults,
     };
     std::thread::Builder::new()
         .name("harness-store-writer".into())
@@ -175,11 +182,22 @@ impl Writer {
                 // that waits for it that the writer has stopped.
                 continue;
             }
+            #[cfg(any(test, feature = "faults"))]
+            std::thread::sleep(std::time::Duration::from_millis(
+                self.faults.commit_delay_ms,
+            ));
             let mut batch = batch.into_iter();
             let mut owed = Vec::new();
             match self.commit(&mut batch, &mut owed) {
                 Ok(()) => {
                     if self.events_left == Some(0) {
+                        #[cfg(all(any(test, feature = "faults"), unix))]
+                        if self.faults.halt_ends_process {
+                            let _ = rustix::process::kill_process(
+                                rustix::process::getpid(),
+                                rustix::process::Signal::KILL,
+                            );
+                        }
                         self.shared.halted.store(true, Ordering::Release);
                     }
                     self.settle(owed);

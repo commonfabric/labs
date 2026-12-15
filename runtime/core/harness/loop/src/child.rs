@@ -445,7 +445,11 @@ impl Run {
                 .commit(draft, Some(self.parent_ref(prepared)))
                 .await
                 .err(),
-            None => self.h.restore(&session, plan.inline).await.err(),
+            None => self
+                .h
+                .restore_with(&session, plan.inline, &self.live.child_profiles)
+                .await
+                .err(),
         };
         if let Some(failure) = opened {
             if of_store(&failure) {
