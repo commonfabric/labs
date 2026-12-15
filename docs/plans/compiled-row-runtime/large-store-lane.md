@@ -94,11 +94,14 @@ changes the text index after LS.6 has.
       relation, cost the same at every size of every other relation.
 - **Read first.** STORE-38, CORE-104, PLAN-89.
 - **Files owned.** `runtime/core/server/src/directory/application/`.
-- **Rules.** A setting of the server makes it evaluate each read a second
-  time on every relation and stop with both results where the frame it
-  would send differs. The suites of the server and of the command-line
-  client pass with the setting. A request that no summary bounds loads
-  every relation, and each such case has a test that names it.
+- **Rules.** A setting of the server makes it evaluate each read, and run
+  each event's handler, a second time on every relation. The server stops
+  with both results where the frame a read would send, or the changes and
+  the outcome an event would commit, differ between the two. The suites of
+  the server and of the command-line client pass with the setting. Where
+  the inputs of a view, or the effect summary of a handler, do not state
+  every relation the request can read, the request loads every relation,
+  and each such case has a test that names it.
 - **Tests.** T-TGT-3 at the five sizes for a read of a count and for an
   event that reads no collection.
 
