@@ -20,7 +20,9 @@ program built on that library. The debug pattern remains separate from both at
 ## Run it
 
 Create a JSONC configuration. [`example.config.jsonc`](example.config.jsonc) is
-the smallest complete example.
+the smallest complete example. The connector's
+[interface reference](../connector/docs/interfaces.md#antigravity) has a source
+entry for Google's Antigravity CLI.
 
 ```sh
 deno task agents-host \

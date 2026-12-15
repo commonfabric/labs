@@ -856,6 +856,65 @@ running, when the prompt is cancelled before the decision, and when the decision
 selects no option the agent offered. The connector passes an empty MCP server
 list. Child stderr is copied to the connector's error output with an ACP prefix.
 
+#### Antigravity
+
+Google's Antigravity CLI is an ACP agent on stdio, started as `agy acp`. A
+source for it is an ACP source that states the one thing ACP cannot advertise:
+
+```jsonc
+{
+  "id": "antigravity",
+  "driver": "acp",
+  "enabled": true,
+  // The ACP registry entry for Antigravity adds `--process-per-session`, which
+  // serves each session from its own worker process.
+  "command": ["/absolute/path/to/agy", "acp"],
+  "cwd": "/path/to/worktree",
+  // A second `session/prompt` during a turn steers that turn.
+  "acpConcurrentPrompts": true
+}
+```
+
+No automated test runs `agy`; the tests use stand-in agents. The following was
+observed by running this driver by hand against `agy` 1.5.31, signed in, without
+`--process-per-session`:
+
+- The agent advertises `session/list`, `session/load`, resume, close, and fork,
+  so the source reports `inventory` and `read`. It lists the sessions created
+  over ACP. A load replays the session's prompts, tool results, and replies, and
+  replays as one update a message it streamed as several.
+- A start in an empty directory creates a session, and the agent names the
+  session itself once the first turn ends, so the listed title is the agent's
+  and not the start's.
+- A start that names a mode the session does not offer is unsupported, and the
+  driver closes the session, which the agent then does not list.
+- A shell command asks for permission with `Allow` (`allow-once`) and `Deny`
+  (`deny-once`), and the command line in the request's title and input. Allowing
+  runs the command. Denying does not, and the turn ends with `end_turn`.
+- `cancel()` during a turn ends the prompt with the stop reason `cancelled`.
+- A `readSession()` during a prompt, by the start's ID or the agent's, returns
+  the session with the prompt's updates so far.
+- A driver in a new process loads a session an earlier process created and
+  prompts it with `onEvent`.
+- With `acpConcurrentPrompts`, `sendInput()` during a turn succeeds, the agent
+  acts on the input in that turn, and a later read shows both user messages
+  before the reply.
+- `available_commands_update`, `usage_update`, and `session_info_update` updates
+  arrive around a turn and reach `onEvent` with no text preview. `usage_update`
+  counts the session's context, not the account's subscription limits, which
+  `agy usage --json` reports and ACP does not.
+- The agent advertises the authentication methods `oauth-personal`,
+  `gemini-api-key`, and `agent-platform`, and uses the credentials `agy` cached.
+
+Antigravity's documentation adds what those runs did not exercise:
+
+- Without cached credentials the agent answers `Authentication required` with
+  code `-32000`, and a start then fails with `session-new-failed`.
+- The agent does not list the sessions of the Antigravity app. Resuming replays
+  no history.
+- Its sessions offer the modes `default`, `accept-edits`, `auto`, and `plan`,
+  and the configuration options `model`, `thought_level`, and `mode`.
+
 ## Fabric protocol
 
 ### Top-level cell causes
