@@ -110,11 +110,15 @@ def fill(label, f):
 fill("Messages a second, whole store", lambda s: n(int(one(s, "fill.total")[0]["messages_per_s"])))
 fill("MB of text a second, whole store", lambda s: ms(one(s, "fill.total")[0]["text_mb_per_s"]))
 def decile(s, k):
-    d = [r for r in one(s, "fill.decile") if r["decile"] == k]
-    return n(int(d[0]["messages_per_s"])) if d else ""
+    # A store written in fewer than ten transactions has no tenths.
+    d = one(s, "fill.decile")
+    if len(d) != 10:
+        return ""
+    rates = [r["messages_per_s"] for r in d if k is None or r["decile"] == k]
+    return n(int(min(rates)))
 fill("Messages a second, first tenth", lambda s: decile(s, 1))
 fill("Messages a second, last tenth", lambda s: decile(s, 10))
-fill("Messages a second, slowest tenth", lambda s: n(int(min(r["messages_per_s"] for r in one(s, "fill.decile")))))
+fill("Messages a second, slowest tenth", lambda s: decile(s, None))
 
 print("\n### Disk and memory\n")
 head("By messages stored")
