@@ -24,22 +24,19 @@ import {
 } from "@commonfabric/pattern-language";
 
 import type { EditorSlot, LiveRoom } from "./adapter.tsx";
-
-interface Conversation {
-  address: string;
-  title: string;
-  peer?: Principal;
-  deleted: boolean;
-}
-
-interface Proposal {
-  title: string;
-  direct: boolean;
-  recipient?: Principal;
-}
+import {
+  beginStart,
+  type Conversation,
+  created,
+  moveShortcut,
+  outcomes,
+  type Proposal,
+  selection,
+  type Starts,
+} from "./starts.ts";
 
 /** The source instance and lock IDs belong to the same installed room plan. */
-interface Manager {
+interface Manager extends Starts {
   editor?: EditorSlot;
   linked: Members<LiveRoom>;
   root: string;
@@ -51,20 +48,23 @@ interface Manager {
     "activeOffers"
   >;
   profile?: Wish<{ principal: Principal; name: string }, "home", "chatProfile">;
-  name: PerUser<Default<string, "">>;
-  recipient?: PerUser<Principal>;
   prepared: PerUser<Default<boolean, false>>;
   proposals: PerUser<
     TrustedActionWrite<Default<Proposal[], []>, typeof prepare>
   >;
-  rooms: PerUser<Default<Conversation[], []>>;
-  selected?: PerUser<Conversation>;
 }
 
 type Start = { direct: boolean };
 type Draft = Pick<
   Manager,
-  "profile" | "name" | "recipient" | "proposals" | "prepared"
+  | "profile"
+  | "name"
+  | "recipient"
+  | "proposals"
+  | "prepared"
+  | "startSession"
+  | "sessions"
+  | "selected"
 >;
 
 /** Freezes the reviewed proposal before the shell starts a resumable run. */
@@ -78,14 +78,15 @@ const prepare: (s: Draft) => Verb<Start> = handler<RequiresOwner<Start>, Draft>(
       profile.principal !== issuer || profile.name.trim() === ""
     ) throw new Error("Share a chat name from Home first.");
     const title = direct ? "Direct chat" : s.name.trim();
-    const recipient = s.recipient;
+    const recipient = direct ? s.recipient : undefined;
     if (
       title === "" || recipient === issuer ||
       (direct && recipient === undefined)
-    ) throw new Error("Choose a conversation name and recipient.");
+    ) throw new Error("Name the group or choose a direct chat recipient.");
     const old = s.proposals.at(0);
     if (old !== undefined) s.proposals.remove(old);
-    s.proposals.push({ title, direct, recipient });
+    const session = beginStart(s);
+    s.proposals.push({ title, direct, recipient, session });
     s.prepared = true;
   },
 );
@@ -109,43 +110,6 @@ const cancelStart = handler<void, Pick<Manager, "prepared">>((_, s) => {
   s.prepared = false;
 });
 
-interface Created {
-  root: string;
-  subjects: { role: string; subject: Principal }[];
-}
-
-/** A callback stores a navigation address. It confers no authority on the target. */
-const created = handler<
-  RequiresOwner<Created>,
-  Pick<
-    Manager,
-    "proposals" | "rooms" | "selected" | "prepared" | "name" | "recipient"
-  >
->((event, s) => {
-  if (s.rooms.some((r) => r.address === event.root)) return;
-  const proposal = s.proposals.at(0);
-  if (
-    !s.prepared || proposal === undefined || !event.root.startsWith("cf://") ||
-    !event.root.endsWith("/~root")
-  ) throw new Error("Expected a room address.");
-  const peer = proposal.recipient;
-  if (
-    peer === undefined
-      ? event.subjects.length !== 0
-      : event.subjects.length !== 1 || event.subjects.at(0)?.subject !== peer ||
-        event.subjects.at(0)?.role !== "writer"
-  ) throw new Error("Invitation differs from the reviewed proposal.");
-  s.rooms.push({
-    address: event.root,
-    title: proposal.title,
-    peer: proposal.direct ? proposal.recipient : undefined,
-    deleted: false,
-  });
-  s.selected = s.rooms.at(-1);
-  s.name = "";
-  s.recipient = undefined;
-  s.prepared = false;
-});
 const selectRoom = handler<
   { room: Conversation },
   Pick<Manager, "rooms" | "selected">
@@ -154,18 +118,6 @@ const selectRoom = handler<
     throw new Error("Chat unavailable.");
   }
   s.selected = room;
-});
-
-/** Only the room's trusted shell control can delete the space (CLIENT-93).
- * Removing a shortcut is personal and reversible, even after access ends.
- */
-const moveShortcut = handler<
-  { room: Conversation; deleted: boolean },
-  Pick<Manager, "rooms" | "selected">
->(({ room, deleted }, s) => {
-  if (!s.rooms.includes(room)) throw new Error("Chat unavailable.");
-  room.deleted = deleted;
-  if (deleted && s.selected === room) s.selected = undefined;
 });
 
 /** The shell route encodes the entire root address as one path component. */
@@ -182,10 +134,12 @@ export const FabriChatManager = pattern(
       principalOf(profile.principal, "represents-principal") === viewer &&
       profile.name.trim() !== "";
     const title = s.name;
+    const sender = profile?.name ?? "";
     const peer = s.recipient;
     const proposal = s.prepared ? s.proposals.at(0) : undefined;
-    const selected = s.selected;
     const move = moveShortcut(s);
+    const results = outcomes(s.requests, s.startSession);
+    const selected = selection(s.rooms, s.selected, results.at(0));
     const start = prepare(s);
     const open = selectRoom(s);
     const owner = myRole() === "owner";
@@ -194,7 +148,15 @@ export const FabriChatManager = pattern(
       created: created(s),
       prepare: start,
       proposed: proposal?.title,
-      rooms: s.rooms.map((r) => ({ address: r.address, title: r.title })),
+      requests: s.requests.map((r) => ({ root: r.root, at: r.at })),
+      startOutcomes: results.map((r) => ({
+        root: r.root,
+        at: r.at,
+      })),
+      rooms: s.rooms.filter((r) => !r.deleted).map((r) => ({
+        address: r.address,
+        title: r.title,
+      })),
       [UI]: owner
         ? (
           <div style="display:flex;gap:20px;min-height:420px;font-family:system-ui;color:#203049">
@@ -246,7 +208,7 @@ export const FabriChatManager = pattern(
               ))}
             </nav>
             <section>
-              {selected !== undefined && (
+              {selected !== undefined && !selected.deleted && (
                 <div>
                   <h2>{selected.title}</h2>
                   <a href={roomPath(selected.address)}>Open conversation</a>
@@ -272,8 +234,6 @@ export const FabriChatManager = pattern(
                             oncf-input={nameRoom(s)}
                           />
                         )}
-                        <p>Invite by DID</p>
-                        <cf-principal-input oncf-change={choosePeer(s)} />
                         <p>Group · {title}</p>
                         <button
                           type="button"
@@ -282,16 +242,22 @@ export const FabriChatManager = pattern(
                         >
                           Prepare group
                         </button>
+                        <p>
+                          Groups start with you alone. Add people in Members.
+                        </p>
+                        <h4>Direct chat</h4>
+                        <p>Recipient DID</p>
+                        <cf-principal-input oncf-change={choosePeer(s)} />
                         {peer !== undefined && (
                           <div>
                             <cf-principal value={peer} />
                             <button type="button" onClick={clearRecipient(s)}>
                               Remove recipient
                             </button>
-                            Direct chat · {title}
+                            Direct chat as {sender}
                             <button
                               type="button"
-                              discloses={[title]}
+                              discloses={[sender]}
                               onClick={() => start({ direct: true })}
                             >
                               Prepare direct chat
@@ -306,7 +272,7 @@ export const FabriChatManager = pattern(
                         <button type="button" onClick={cancelStart(s)}>
                           Discard proposal
                         </button>
-                        {proposal.recipient !== undefined
+                        {proposal.direct && proposal.recipient !== undefined
                           ? (
                             <cf-space-act
                               act="create"
@@ -317,7 +283,7 @@ export const FabriChatManager = pattern(
                                 value: proposal.title,
                               }, {
                                 id: s.directInput,
-                                value: proposal.direct ? "direct" : "group",
+                                value: "direct",
                               }]}
                               subjects={[{
                                 role: "writer",
