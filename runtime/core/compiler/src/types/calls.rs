@@ -119,6 +119,15 @@ impl<'a> Checker<'a, '_> {
                 return Ok(result);
             }
         }
+        if let Expression::StaticMemberExpression(m) = &call.callee
+            && m.property.name == "stringify"
+            && matches!(&m.object, Expression::Identifier(id) if id.name == "JSON" && self.symbol(id).is_none())
+        {
+            return Err(self.error(
+                s,
+                "JSON.stringify is unavailable. Use cf-principal to display a principal",
+            ));
+        }
         let mut callee = self.expr(&call.callee, None)?;
         let outer = std::mem::take(&mut self.attributes);
         let mut ts = Vec::new();
@@ -238,6 +247,9 @@ impl<'a> Checker<'a, '_> {
                             "BigInt" => T::Int,
                             _ => T::String,
                         })
+                    }
+                    "String" if matches!(t, T::Principal) => {
+                        Err(self.error(s, "use cf-principal to display a principal"))
                     }
                     _ => Err(self.error(s, "invalid scalar conversion")),
                 }
@@ -457,6 +469,17 @@ impl<'a> Checker<'a, '_> {
             ) => {
                 self.expr(x, None)?;
                 T::Bool
+            }
+            ("principalOf", [], [value, kind]) => {
+                self.expr(value, None)?;
+                if !matches!(kind.get_inner_expression(), Expression::StringLiteral(l) if matches!(l.value.as_str(), "authored-by" | "represents-principal"))
+                {
+                    return Err(self.error(
+                        s,
+                        "principalOf expects the literal authored-by or represents-principal",
+                    ));
+                }
+                T::Principal.optional()
             }
             ("listWithSkip", [], [x]) => {
                 let t = self.expr(x, None)?;

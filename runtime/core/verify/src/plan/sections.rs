@@ -799,6 +799,19 @@ impl Schema<'_> {
                 }
                 let native = node.uses_native_properties();
                 require(allowed_tag(tag, native), InvalidTemplate)?;
+                if tag.index_key() == b"cf-principal" {
+                    let [TemplateNode::Hole { hole }] = children.as_slice() else {
+                        return Err(InvalidTemplate);
+                    };
+                    let slot = template.holes.get(hole).ok_or(UnknownHole(*hole))?;
+                    require(
+                        slot.sink == SinkClass::Text && self.ty(slot.ty)? == &TypeDef::Principal,
+                        InvalidTemplate,
+                    )?;
+                }
+                if tag.index_key() == b"cf-principal-input" {
+                    require(children.is_empty(), InvalidTemplate)?;
+                }
                 if tag.index_key() == b"cf-iframe" {
                     require(attributes.is_empty(), InvalidTemplate)?;
                 }
@@ -819,7 +832,16 @@ impl Schema<'_> {
                 }
                 for (name, event) in events {
                     let file_event = name.index_key() == b"cf-files";
-                    self.event_binding(template, event, row, bound, file_event)?;
+                    let principal_input = tag.index_key() == b"cf-principal-input";
+                    if principal_input {
+                        require(
+                            name.index_key() == b"cf-change"
+                                && event.arguments.len() == 1
+                                && self.row(event.argument_row_type)?.len() == 1,
+                            InvalidEventBinding,
+                        )?;
+                    }
+                    self.event_binding(template, event, row, bound, file_event, principal_input)?;
                     if file_event {
                         require(
                             tag.index_key() == b"cf-file"
@@ -978,6 +1000,9 @@ impl Schema<'_> {
                         }
                     }
                 }
+                if tag.index_key() == b"cf-principal" {
+                    return Ok(());
+                }
                 for child in children {
                     self.template_node(
                         (template_id, template),
@@ -1005,7 +1030,8 @@ impl Schema<'_> {
             TemplateNode::Hole { hole } => {
                 let hole = template.holes.get(hole).ok_or(UnknownHole(*hole))?;
                 require(
-                    matches!(hole.sink, SinkClass::Text | SinkClass::Trusted { .. }),
+                    !matches!(self.ty(hole.ty)?, TypeDef::Principal)
+                        && matches!(hole.sink, SinkClass::Text | SinkClass::Trusted { .. }),
                     InvalidTemplate,
                 )?;
             }
@@ -1084,6 +1110,7 @@ impl Schema<'_> {
         row: TypeId,
         bound: &mut PlanKeys<HandlerId>,
         file_event: bool,
+        principal_input: bool,
     ) -> Check {
         let argument = self.row(event.argument_row_type)?;
         let handler = match &event.target {
@@ -1132,6 +1159,14 @@ impl Schema<'_> {
                     !expected.optional
                         && expected.requires_integrity.is_none()
                         && self.file_list(expected.ty)?,
+                    InvalidEventBinding,
+                )?;
+            } else if principal_input {
+                require(
+                    matches!(binding, EventArgument::Payload { name } if name.index_key() == b"value")
+                        && !expected.optional
+                        && expected.requires_integrity.is_none()
+                        && matches!(self.ty(expected.ty)?, TypeDef::Principal),
                     InvalidEventBinding,
                 )?;
             } else {
@@ -1808,6 +1843,7 @@ fn allowed_tag(tag: &Text, native: bool) -> bool {
         cf-cfc-render-boundary cf-checkbox cf-code-editor cf-copy-button cf-custody-answer
         cf-drag-source cf-drop-zone cf-empty-state cf-fab cf-file cf-hstack cf-iframe cf-image-input
         cf-input cf-link-preview cf-markdown cf-message-input cf-pattern-install
+        cf-principal cf-principal-input
         cf-profile-badge cf-render cf-screen cf-select cf-submit-input cf-tab cf-tab-list
         cf-tab-panel cf-tabs cf-tags cf-textarea cf-theme cf-vstack
     ";

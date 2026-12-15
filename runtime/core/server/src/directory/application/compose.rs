@@ -112,8 +112,26 @@ impl Live {
         let mut providers = BTreeMap::new();
         let mut exports = BTreeMap::new();
         for (id, edges) in targets {
-            let target = self.instance_plan(peer, *id.as_bytes(), None)?;
             current.dependencies.insert(*id.as_bytes());
+            let Some(target) = self.instance_plan(peer, *id.as_bytes(), None) else {
+                for (row, field, interface) in edges {
+                    let occurrence = &host.world.rows[&row];
+                    let mark = current
+                        .labels
+                        .join_ids(&occurrence.existence, &occurrence.fields[&field].label)
+                        .ok()?;
+                    let contract = d.plan.interface.requires.get(&interface)?;
+                    for export in
+                        std::iter::once(None).chain(contract.outputs.keys().copied().map(Some))
+                    {
+                        host.world.member_unavailable.insert(
+                            (id, interface, export),
+                            commonfabric_core_exec::Datum::new(Value::Bool(true), mark.clone()),
+                        );
+                    }
+                }
+                continue;
+            };
             if edges.iter().all(|(_, _, interface)| {
                 d.plan
                     .interface
@@ -222,6 +240,9 @@ impl Live {
                         &name,
                         &mut counters,
                     ) else {
+                        host.world
+                            .member_unavailable
+                            .insert((id, interface, Some(export)), flag(true));
                         continue;
                     };
                     if let Some(input) = input {

@@ -10,6 +10,7 @@ import {
 import type {
   PlainEvalIntegrityGuard,
   PlainFieldRead,
+  PlainPrincipalReader,
 } from "@commonfabric/pattern-language/plain-eval";
 
 import { preferUnavailable } from "./evaluate.ts";
@@ -41,6 +42,10 @@ export interface RowReadOptions<Requirement> {
 /** Fixture labels and the kernel comparison used to check them. */
 export interface PlainEvalOptions<Row extends object, Label, Requirement> {
   readonly rowLabels: RowLabelTable<Row, Label>;
+  readonly principals?: (
+    label: Label,
+    kind: Parameters<PlainPrincipalReader>[1],
+  ) => ReturnType<PlainPrincipalReader>;
   readonly meetsIntegrity: (label: Label, requirement: Requirement) => boolean;
 }
 
@@ -63,7 +68,11 @@ export interface PlainEvalContext<Row extends object, Requirement> {
 
 /** Supplies integrity checks and row modes for a fixture's viewer-readable rows. */
 export function createPlainEvalContext<Row extends object, Label, Requirement>(
-  { rowLabels, meetsIntegrity }: PlainEvalOptions<Row, Label, Requirement>,
+  { rowLabels, meetsIntegrity, principals }: PlainEvalOptions<
+    Row,
+    Label,
+    Requirement
+  >,
 ): PlainEvalContext<Row, Requirement> {
   const labels: ReadonlyMap<unknown, ReadonlyMap<string, Label>> = rowLabels;
 
@@ -109,12 +118,23 @@ export function createPlainEvalContext<Row extends object, Label, Requirement>(
   return {
     hasIntegrity,
     integrityGuard(resolve) {
-      return (value, read) => {
+      const guard: PlainEvalIntegrityGuard = (value, read) => {
         const check = resolve(value, read);
         if (check === undefined) return false;
         const origin = read ?? check;
         return hasIntegrity(origin.row, origin.field, check.requirement);
       };
+      if (principals) {
+        guard.principals = function* (value, kind, read) {
+          const target = labels.get(value);
+          const fields = target ?? labels.get(read?.row);
+          if (!fields) return;
+          for (const [name, label] of fields) {
+            if (target || read?.field === name) yield* principals(label, kind);
+          }
+        };
+      }
+      return guard;
     },
     readRows,
   };

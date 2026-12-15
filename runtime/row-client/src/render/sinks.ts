@@ -165,6 +165,8 @@ const componentProperties = new Map<string, readonly string[]>([
       .split(" "),
   ],
   ["cf-link-preview", "url".split(" ")],
+  ["cf-principal", []],
+  ["cf-principal-input", []],
   ["cf-markdown", "compact content streaming variant".split(" ")],
   [
     "cf-message-input",

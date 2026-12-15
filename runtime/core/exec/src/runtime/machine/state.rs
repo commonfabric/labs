@@ -37,6 +37,9 @@ impl Machine<'_, '_, '_> {
     }
 
     pub(super) fn row(&self, key: &RowKey) -> Option<&Row> {
+        if let Some(target) = self.environment.world.references.get(key) {
+            return target.get(self.environment.session).ok();
+        }
         match self.overlay.rows.get(key) {
             Some(row) => row.as_ref(),
             None if self.environment.in_scope(key) => self.environment.world.rows.get(key),
@@ -79,6 +82,11 @@ impl Machine<'_, '_, '_> {
     fn observe_existence(&mut self, key: &RowKey, link: &Datum) -> Step<()> {
         let label = self.link_label(key, link)?;
         self.use_read_label(&label)?;
+        if let Some(target) = self.environment.world.references.get(key) {
+            target
+                .get(self.environment.session)
+                .map_err(|_| Failure::read_refused())?;
+        }
         let last_existence = self
             .row(key)
             .map(|row| &row.existence)
@@ -1027,6 +1035,9 @@ impl Machine<'_, '_, '_> {
             | Change::MoveAfter(key, _) = &entry.change
             {
                 let relation = &self.plan.relations[&key.relation];
+                if world.references.contains_key(key) {
+                    return Err(Failure::read_refused());
+                }
                 self.conditions(key, relation.policies.authorized_writers)?;
                 if relation
                     .policies

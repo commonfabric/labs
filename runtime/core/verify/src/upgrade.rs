@@ -791,12 +791,14 @@ impl MigrationFunction<'_> {
                         | Operation::ReasonOf { .. }
                         | Operation::Context { .. }
                         | Operation::RequireIntegrity { .. }
+                        | Operation::PrincipalOf { .. }
                         | Operation::LabelMeets { .. }
                         | Operation::PatternRef { .. }
                         | Operation::Query { .. }
                         | Operation::RowGet { .. }
                         | Operation::RowExists { .. }
                         | Operation::RowScan { .. }
+                        | Operation::RowProbe { .. }
                         | Operation::RowResolve { .. }
                         | Operation::FieldGet { .. }
                         | Operation::TextSearch { .. }

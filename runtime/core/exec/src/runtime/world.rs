@@ -249,9 +249,34 @@ impl ListingOmission {
     }
 }
 
+/// A read-only projection scoped to one reader and one invocation snapshot.
+#[derive(Clone)]
+pub struct ReferenceRead {
+    reader: Text,
+    outcome: crate::availability::Outcome<Row>,
+}
+
+impl ReferenceRead {
+    pub fn new(reader: Text, outcome: crate::availability::Outcome<Row>) -> Self {
+        Self { reader, outcome }
+    }
+
+    /// A result cannot be reused by a different reader.
+    pub fn get(&self, session: &crate::cfc::Session) -> Result<&Row, UnavailableReason> {
+        if !session.is_reader(&self.reader) {
+            return Err(UnavailableReason::Refused);
+        }
+        self.outcome.as_ref().map_err(|fault| match fault.reason {
+            crate::availability::Reason::Syncing => UnavailableReason::Syncing,
+            _ => UnavailableReason::Refused,
+        })
+    }
+}
+
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
+    pub references: RowTable<ReferenceRead>,
     /// Exact deferred leaves in a strict, query-local member projection.
     /// Projecting such a leaf refuses the read. Nothing is stored at this address.
     #[cfg(not(target_arch = "wasm32"))]

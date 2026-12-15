@@ -143,3 +143,65 @@ describe("shared button", { ignore: unitOnly }, () => {
     });
   }
 });
+
+describe("T-CLIENT-25", { ignore: unitOnly }, () => {
+  it("copies the viewer DID and delivers only a parsed principal", async () => {
+    const dir = await Deno.makeTempDir();
+    try {
+      const args = await build(
+        fromFileUrl(
+          new URL(
+            "../../../base/pattern-language/test/principal.tsx",
+            import.meta.url,
+          ),
+        ),
+        dir,
+        "127.0.0.1:0",
+        undefined,
+        false,
+        undefined,
+        "rust",
+      );
+      await withShell(args, (host) =>
+        chrome(async (page) => {
+          const origin = "http://" + host;
+          const socket = page.waitForEvent("websocket");
+          await page.context().grantPermissions([
+            "clipboard-read",
+            "clipboard-write",
+          ], { origin });
+          const events: string[] = [];
+          page.on(
+            "websocket",
+            (socket) =>
+              socket.on("framesent", ({ payload }) => {
+                if (
+                  typeof payload !== "string" &&
+                  decodeClientMessage(new Uint8Array(payload)).kind === "event"
+                ) events.push("event");
+              }),
+          );
+          await page.goto(origin + "/?viewer=0");
+          await page.locator('body[data-ready="true"]').waitFor();
+          const display = page.locator("cf-principal");
+          const did = await display.textContent();
+          expect(did).toMatch(/^did:peer:3zQm/);
+          await display.getByRole("button", { name: "Copy" }).click();
+          expect(await page.evaluate(() => navigator.clipboard.readText()))
+            .toBe(
+              did,
+            );
+          const input = page.getByRole("textbox", { name: "Principal DID" });
+          await input.fill("invalid");
+          await input.blur();
+          expect(await page.locator("main span").textContent()).toBe("Title");
+          await input.fill(did!);
+          await commitGesture(await socket, () => input.blur());
+          await page.getByText("matched", { exact: true }).waitFor();
+          expect(events).toEqual(["event"]);
+        }));
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  });
+});

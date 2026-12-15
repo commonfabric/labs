@@ -159,10 +159,77 @@ impl<'a> Export<'a> {
     }
 }
 
+/// Source resolution distinguishes an authoritative refusal from an offline host.
+pub enum Source<'a> {
+    Loaded(&'a Space<'a>),
+    Refused,
+    Syncing,
+}
+
 impl Binding<'_> {
     /// Returns the permanent identifiers resolved across the two locks.
     pub fn fields(&self) -> &FieldMap {
         &self.fields
+    }
+
+    /// Projects one stored reference for this reader at the source's durable head.
+    /// The local key is kept out of scans and grants no authority to write.
+    pub fn project_reference(
+        &self,
+        source: Source<'_>,
+        viewer: &Viewer<'_>,
+        target: Id,
+        local: crate::RowKey,
+        world: &mut World,
+        labels: &mut LabelDictionary,
+    ) -> Result<(), Refusal> {
+        if world.rows.contains_key(&local) {
+            return Err(Refusal::InvalidInput);
+        }
+        let refusal = Unavailable {
+            reason: Reason::Refused,
+            label: labels.public(),
+        };
+        let outcome = match source {
+            Source::Refused => Err(refusal),
+            Source::Syncing => Err(Unavailable {
+                reason: Reason::Syncing,
+                label: labels.public(),
+            }),
+            Source::Loaded(space) => self
+                .read_at(
+                    Some(space),
+                    space.durable(),
+                    viewer,
+                    &BTreeMap::new(),
+                    Some(target),
+                    labels,
+                )
+                .and_then(|read| {
+                    let output = read
+                        .output
+                        .rows
+                        .into_iter()
+                        .find(|row| row.id == target)
+                        .ok_or_else(|| refusal.clone())?;
+                    let fields = output
+                        .fields()
+                        .map_err(|_| refusal.clone())?
+                        .iter()
+                        .map(|(&id, v)| (FieldId(id), v.clone()))
+                        .collect();
+                    let header = &read.evidence[&target].header;
+                    let existence = labels
+                        .join_ids(&output.record.label, &header[4])
+                        .map_err(|_| refusal)?;
+                    Ok(crate::Row { fields, existence })
+                }),
+        };
+        world.references.insert(
+            local,
+            crate::runtime::ReferenceRead::new(viewer.user.into(), outcome),
+        );
+        Ok(())
     }
 
     /// Borrows the single writer immutably through the entire snapshot.
@@ -173,6 +240,18 @@ impl Binding<'_> {
         position: &SpacePositions,
         viewer: &Viewer<'_>,
         args: &BTreeMap<ParameterId, Datum>,
+        reader: &mut LabelDictionary,
+    ) -> Outcome<Read> {
+        self.read_at(source, position, viewer, args, None, reader)
+    }
+
+    fn read_at(
+        &self,
+        source: Option<&Space<'_>>,
+        position: &SpacePositions,
+        viewer: &Viewer<'_>,
+        args: &BTreeMap<ParameterId, Datum>,
+        target: Option<Id>,
         reader: &mut LabelDictionary,
     ) -> Outcome<Read> {
         let syncing = Unavailable {
@@ -186,6 +265,28 @@ impl Binding<'_> {
         let source = source
             .filter(|s| s.id() == self.export.space && s.durable() == position)
             .ok_or(syncing.clone())?;
+        let store = source.store();
+        if let Some(genesis) = store.space_genesis().map_err(|_| refused.clone())? {
+            let principal = commonfabric_core_identity::parse_mldsa65_did(viewer.user)
+                .map_err(|_| refused.clone())?;
+            if genesis.space_id != self.export.space
+                || !crate::space_instance::role(
+                    store.members(),
+                    crate::space_instance::PrincipalId(principal),
+                    false,
+                )
+                .is_some_and(|role| role.can_read())
+                || store
+                    .admin_changes(0)
+                    .map_err(|_| refused.clone())?
+                    .iter()
+                    .any(|(_, _, change)| {
+                        matches!(change, commonfabric_core_store::space::AdminChange::Delete)
+                    })
+            {
+                return Err(refused);
+            }
+        }
         source
             .store()
             .check_layout(self.export.plan.executable())
@@ -196,7 +297,7 @@ impl Binding<'_> {
             .map_err(|_| syncing.clone())?;
         let mut connection = source.store().reader().map_err(|_| syncing.clone())?;
         let (output, evidence) = connection
-            .read(|snapshot| Ok(self.execute(snapshot, &identity, viewer, args, reader)))
+            .read(|snapshot| Ok(self.execute(snapshot, &identity, viewer, args, target, reader)))
             .map_err(|_| syncing)?
             .map_err(|_| refused)?;
         Ok(Read {
@@ -212,6 +313,7 @@ impl Binding<'_> {
         identity: &SpaceIdentity,
         viewer: &Viewer<'_>,
         args: &BTreeMap<ParameterId, Datum>,
+        target: Option<Id>,
         reader: &mut LabelDictionary,
     ) -> Result<(QueryOutput, BTreeMap<Id, Evidence>), Refusal> {
         let denied = Refusal::Refused;
@@ -305,37 +407,56 @@ impl Binding<'_> {
         if local.can_access_id(&clearance, &existence) != Ok(true) {
             return Err(denied);
         }
-        let mut matches = Vec::new();
-        for class in snapshot
-            .live_classes(relation, index, now)
-            .map_err(|_| denied)?
-        {
-            let label = class_label(&labels, class, &mut local)?;
-            if local.can_access_id(&clearance, &label) != Ok(true) {
-                if self.shape.allow_skip {
-                    continue;
-                }
+        // A reference observes one target. A strict export over a range
+        // also observes the membership of every class in that range.
+        let selected = if let Some(id) = target {
+            let row = snapshot
+                .get(relation, id.as_bytes())
+                .map_err(|_| denied)?
+                .ok_or(denied)?;
+            let class = *row.visibility.get(&index).ok_or(denied)?;
+            let visibility = class_label(&labels, class, &mut local)?;
+            if local.can_access_id(&clearance, &visibility) != Ok(true) {
                 return Err(denied);
             }
-            existence = local.join_ids(&existence, &label).map_err(|_| denied)?;
-            let window = Window {
-                index,
-                class,
-                prefix: &prefix,
-                reverse: false,
-                limit: u32::MAX,
-            };
-            matches.extend(
-                snapshot
-                    .ordered_page(relation, window, None)
-                    .map_err(|_| denied)?,
-            );
-        }
-        matches.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.id.cmp(&b.2.id)));
+            existence = local
+                .join_ids(&existence, &visibility)
+                .map_err(|_| denied)?;
+            vec![row]
+        } else {
+            let mut matches = Vec::new();
+            for class in snapshot
+                .live_classes(relation, index, now)
+                .map_err(|_| denied)?
+            {
+                let label = class_label(&labels, class, &mut local)?;
+                if local.can_access_id(&clearance, &label) != Ok(true) {
+                    if self.shape.allow_skip {
+                        continue;
+                    }
+                    return Err(denied);
+                }
+                existence = local.join_ids(&existence, &label).map_err(|_| denied)?;
+                let window = Window {
+                    index,
+                    class,
+                    prefix: &prefix,
+                    reverse: false,
+                    limit: u32::MAX,
+                };
+                matches.extend(
+                    snapshot
+                        .ordered_page(relation, window, None)
+                        .map_err(|_| denied)?,
+                );
+            }
+            matches.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.id.cmp(&b.2.id)));
+            matches.into_iter().map(|(_, _, row)| row).collect()
+        };
         let mut rows = Vec::new();
         let mut evidence = BTreeMap::new();
         let existence = translate(&existence, &local, reader)?;
-        for (_, _, row) in matches {
+        for row in selected {
             if row.expiry.is_some_and(|t| t.0 <= now) {
                 continue;
             }

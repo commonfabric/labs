@@ -781,6 +781,7 @@ impl<'a> Lower<'a, '_> {
                 if matches!(
                     self.plan.types[v.ty.0 as usize],
                     TypeDef::Blob
+                        | TypeDef::Principal
                         | TypeDef::Reference { .. }
                         | TypeDef::Record { .. }
                         | TypeDef::Union { .. }
@@ -999,6 +1000,7 @@ impl<'a> Lower<'a, '_> {
         choices: &mut Vec<(Text, &'a Expression<'a>)>,
     ) -> Result<TemplateNode> {
         let open = &x.opening_element;
+        let mut principal = None;
         let component = tag.starts_with("cf-");
         let mut attributes = Map::new();
         let mut events = Map::new();
@@ -1049,6 +1051,12 @@ impl<'a> Lower<'a, '_> {
                         if events.insert(event, binding).is_some() {
                             return Err(f.fail("duplicate event"));
                         }
+                        continue;
+                    }
+                    if tag == "cf-principal" && key == "value" {
+                        p.nodes += 1;
+                        let value = self.expr(f, e)?;
+                        principal = Some(p.hole(self.present(f, value)?, SinkClass::Text));
                         continue;
                     }
                     if key == "style" {
@@ -1112,7 +1120,11 @@ impl<'a> Lower<'a, '_> {
             }
         }
         let first_child = HoleId(p.holes.len() as u32);
-        let children = self.children(f, p, &x.children)?;
+        let children = if let Some(hole) = principal {
+            vec![TemplateNode::Hole { hole }]
+        } else {
+            self.children(f, p, &x.children)?
+        };
         if tag == "cf-cfc-render-boundary" {
             let policy = PolicyId(self.lock.policies.active["render:public"]);
             self.plan.policies.insert(policy, schema::empty_policy());
@@ -1737,6 +1749,7 @@ impl<'a> Lower<'a, '_> {
             let mut site = f.site();
             site.instruction -= if mapped { 1 } else { 2 };
             self.sinks.push(Sink {
+                write: false,
                 destination: Trace::new(),
                 site,
                 at: self.graph.error(file, e.span(), "D18", "output"),
@@ -2255,6 +2268,7 @@ fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<(
         | NumberNegate { value }
         | ArrayLen { array: value }
         | Convert { value, .. }
+        | RowProbe { row: value, .. }
         | RowResolve { row: value, .. }
         | RowGet { row: value, .. }
         | RecordGet { record: value, .. }
@@ -2265,7 +2279,10 @@ fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<(
         | UnionGet { union: value, .. }
         | UnionNew { value, .. }
         | ArrayReverse { array: value } => visit(value),
-        ArrayNew { elements }
+        PrincipalOf {
+            values: elements, ..
+        }
+        | ArrayNew { elements }
         | Library {
             arguments: elements,
             ..

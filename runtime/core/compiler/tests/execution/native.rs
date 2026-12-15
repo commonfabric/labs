@@ -3844,3 +3844,263 @@ fn t_view_25_distinct_collections_and_nested_windows() {
         .collect::<PlanKeys<_>>();
     assert_eq!(keys.len(), 3);
 }
+
+#[test]
+fn t_lang_25_and_t_label_39_profile_projection_and_guarded_admission() {
+    let mut app = Survey::source(
+        r#"
+        import {handler,pattern,principalOf,type PatternState,type Principal} from '@commonfabric/pattern-language';
+        interface Profile { principal:Principal; name:string }
+        interface Message { body:string }
+        type State={profile:Profile;member:Principal;messages:Message[]};
+        const admit=handler<{profile:Profile;value:Principal},State>(({profile,value},s)=>{
+            if(principalOf(profile,"represents-principal")!==value) throw new Error("wrong profile");
+            s.member=value;
+        });
+        export default pattern((s:PatternState<State>)=>({
+            who:principalOf(s.profile,"represents-principal"),
+            authors:s.messages.map(m=>({author:principalOf(m,"authored-by")})),
+            admit:admit(s)
+        }));
+    "#,
+    );
+    app.bind_profile("name", true);
+    let (owner, column) = app.input("profile");
+    let Value::Reference(commonfabric_core_exec::Reference::Row(key)) =
+        &*app.world.rows[&owner].fields[&column].value
+    else {
+        panic!()
+    };
+    let key = key.clone();
+    let message = app.supply("messages", 7, &[("body", app.value(text("same message")))]);
+    let body = app.field(message.relation, "body");
+    for writer in ["alice", "bob"] {
+        let field = app
+            .world
+            .rows
+            .get_mut(&message)
+            .unwrap()
+            .fields
+            .get_mut(&body)
+            .unwrap();
+        field.label = app
+            .labels
+            .intern(Label {
+                confidentiality: vec![],
+                integrity: vec![IntegrityAtom::AuthoredBy {
+                    sender: writer.into(),
+                    message_id: None,
+                }],
+            })
+            .unwrap();
+        let Value::Record(fields) = app.output("authors") else {
+            panic!("expected the projected message")
+        };
+        assert_eq!(
+            unwrap_present((*fields[&0].value).clone()),
+            Value::Principal(writer.into())
+        );
+    }
+    let original = app.world.rows.remove(&key).unwrap();
+    let (view, _) = app
+        .plan
+        .interface
+        .outputs
+        .iter()
+        .find(|(_, v)| v.name.current == Text::from("who"))
+        .unwrap();
+    let query = app.plan.views[view].query;
+    let admit = |app: &mut Survey, who: &str| {
+        app.invoke(
+            "admit",
+            app.record(vec![reference(&key), Value::Principal(who.into())]),
+            app.labels.public(),
+        )
+    };
+    for remote in [false, true] {
+        let set = |app: &mut Survey, subjects: &[&str], reader: Option<&str>| {
+            let mut profile = original.clone();
+            for (name, subject) in ["name", "principal"].into_iter().zip(subjects) {
+                let id = app.field(key.relation, name);
+                profile.fields.get_mut(&id).unwrap().label = app
+                    .labels
+                    .intern(Label {
+                        confidentiality: reader
+                            .map(|u| vec![vec![Atom::User(u.into())]])
+                            .unwrap_or_default(),
+                        integrity: vec![IntegrityAtom::RepresentsPrincipal {
+                            subject: (*subject).into(),
+                        }],
+                    })
+                    .unwrap();
+            }
+            if remote {
+                app.world.references.insert(
+                    key.clone(),
+                    commonfabric_core_exec::runtime::ReferenceRead::new(
+                        "alice".into(),
+                        Ok(profile),
+                    ),
+                );
+            } else {
+                app.world.rows.insert(key.clone(), profile);
+            }
+        };
+        set(&mut app, &[], None);
+        assert_eq!(app.output("who"), Value::Undefined);
+        assert!(admit(&mut app, "alice").is_err());
+        set(&mut app, &["alice"], None);
+        assert_eq!(
+            unwrap_present(app.output("who")),
+            Value::Principal("alice".into())
+        );
+        assert!(admit(&mut app, "bob").is_err());
+        admit(&mut app, "alice").unwrap();
+        set(&mut app, &["alice", "bob"], None);
+        assert_eq!(app.output("who"), Value::Undefined);
+        assert!(admit(&mut app, "alice").is_err());
+        set(&mut app, &["alice"], Some("alice"));
+        assert!(admit(&mut app, "alice").is_err());
+        for subject in ["alice", "bob"] {
+            set(&mut app, &[subject], Some("bob"));
+            assert_eq!(
+                app.query_with_budget(query, &mut EvalCounters::default(), 1_000_000)
+                    .err(),
+                Some(Refusal::Refused)
+            );
+            assert!(admit(&mut app, "alice").is_err());
+        }
+        app.world.rows.remove(&key);
+    }
+    use commonfabric_core_exec::availability::{Reason, Unavailable};
+    let fault = Unavailable {
+        reason: Reason::Syncing,
+        label: app.labels.public(),
+    };
+    app.world.references.insert(
+        key.clone(),
+        commonfabric_core_exec::runtime::ReferenceRead::new("alice".into(), Err(fault)),
+    );
+    assert!(admit(&mut app, "alice").is_err());
+}
+
+#[test]
+fn t_client_25_principal_display_obeys_clearance() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,type PatternState,type Principal,UI} from '@commonfabric/pattern-language';
+        export default pattern((s:PatternState<{member:Principal}>)=>({[UI]:<cf-principal value={s.member}/>}));
+    "#,
+    );
+    app.set_input("member", Value::Principal("bob".into()));
+    app.paint(&mut render::Composition::default());
+    let (key, id) = app.input("member");
+    app.world
+        .rows
+        .get_mut(&key)
+        .unwrap()
+        .fields
+        .get_mut(&id)
+        .unwrap()
+        .label = app
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("bob".into())]],
+            integrity: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        app.try_paint(&mut render::Composition::default()).err(),
+        Some(Refusal::Refused)
+    );
+}
+
+#[test]
+fn t_xspace_15_per_reference_guards_strict_count_and_storing_a_link() {
+    use commonfabric_core_exec::{
+        availability::{Reason, Unavailable},
+        runtime::ReferenceRead,
+    };
+    let mut app = Survey::source(
+        r#"
+        import {pattern,handler,isRefused,isSyncing,type PatternState} from '@commonfabric/pattern-language';
+        interface Room {title:string}
+        interface Entry {room:Room}
+        type State={entries:Entry[];rooms:Room[];selected:Room;saved:Entry[];title:string};
+        const open=handler<void,State>((_,s)=>{s.title=s.selected.title;});
+        const save=handler<void,State>((_,s)=>{s.saved.push({room:s.selected});});
+        export default pattern((s:PatternState<State>)=>({
+            titles:s.entries.map(e=>isRefused(e.room.title)?"refused":isSyncing(e.room.title)?"syncing":e.room.title),
+            count:s.entries.filter(e=>e.room.title!=="").length,
+            open:open(s),save:save(s)
+        }));
+    "#,
+    );
+    let relation = app.relation("rooms");
+    let title = app.field(relation, "title");
+    let key = |n| RowKey {
+        relation,
+        id: Id::from_bytes([n; 32]),
+    };
+    app.set_input("selected", reference(&key(1)));
+    app.set_input("title", text("original"));
+    let titles: Vec<_> = (1..=10).map(|n| text(&format!("Room {n}"))).collect();
+    for (n, name) in (1..=10).zip(&titles) {
+        let row = Row {
+            existence: app.labels.public(),
+            fields: [(title, app.value(name.clone()))].into(),
+        };
+        app.world
+            .references
+            .insert(key(n), ReferenceRead::new("alice".into(), Ok(row)));
+        app.supply("entries", n, &[("room", app.value(reference(&key(n))))]);
+    }
+    assert_eq!(app.outputs("titles"), titles);
+    assert_eq!(app.output("count"), number(10.));
+    for n in 1..=4 {
+        let fault = Unavailable {
+            reason: if n == 4 {
+                Reason::Syncing
+            } else {
+                Reason::Refused
+            },
+            label: app.labels.public(),
+        };
+        app.world
+            .references
+            .insert(key(n), ReferenceRead::new("alice".into(), Err(fault)));
+    }
+    let mut expected = titles;
+    expected[..3].fill(text("refused"));
+    expected[3] = text("syncing");
+    assert_eq!(app.outputs("titles"), expected);
+    let (id, _) = app
+        .plan
+        .interface
+        .outputs
+        .iter()
+        .find(|(_, v)| v.name.current == Text::from("count"))
+        .unwrap();
+    assert_eq!(
+        app.query_with_budget(
+            app.plan.views[id].query,
+            &mut EvalCounters::default(),
+            1_000_000
+        )
+        .err(),
+        Some(Refusal::Refused)
+    );
+    assert!(
+        app.invoke("open", app.record(vec![]), app.labels.public())
+            .is_err()
+    );
+    app.send("save", vec![]);
+    let saved = app.relation("saved");
+    let field = app.field(saved, "room");
+    assert!(
+        app.world
+            .rows
+            .iter()
+            .any(|(k, r)| k.relation == saved && *r.fields[&field].value == reference(&key(1)))
+    );
+}

@@ -4093,3 +4093,62 @@ export default pattern((s: PatternState<State>) => ({
         );
     }
 }
+
+#[test]
+fn t_lang_25_and_t_client_25_principal_labels_and_controls() {
+    use commonfabric_core_ir::plan::*;
+    let src = r#"
+    import {handler,pattern,type PatternState,UI,type Principal,principalOf,type AuthoredByCurrentUser} from '@commonfabric/pattern-language';
+    type State={message:AuthoredByCurrentUser<string>; member:Principal};
+    const admit=handler<{value:Principal},State>(({value},s)=>{
+        if(principalOf(s.message,"authored-by")===value) s.member=value;
+    });
+    export default pattern((s:PatternState<State>,ctx)=>({
+        author:principalOf(s.message,"authored-by"),
+        [UI]:<div><cf-principal value={ctx.viewer}/><cf-principal-input oncf-change={admit(s)}/></div>
+    }));"#;
+    let (_, mut plan) = accepted(&request(src));
+    assert!(plan.functions.iter().any(|f| {
+        f.body
+            .instructions
+            .iter()
+            .any(|i| matches!(i.operation, Operation::PrincipalOf { .. }))
+    }));
+    let hole = plan
+        .templates
+        .values_mut()
+        .flat_map(|t| t.holes.values_mut())
+        .find(|h| plan.types[h.ty.0 as usize] == TypeDef::Principal)
+        .unwrap();
+    assert_eq!(hole.sink, SinkClass::Text);
+    hole.sink = SinkClass::Attribute;
+    assert!(verify_plan(&plan).is_err());
+    for expr in [
+        "String(ctx.viewer)",
+        "`${ctx.viewer}`",
+        "JSON.stringify({member:ctx.viewer})",
+    ] {
+        let bad = src.replace(
+            r#"author:principalOf(s.message,"authored-by")"#,
+            &format!("author:{expr}"),
+        );
+        let CompileResponse::Rejected(ds) = parity(&request(&bad)) else {
+            panic!("{expr}")
+        };
+        assert!(ds[0].message.contains("cf-principal"), "{ds:?}");
+    }
+}
+
+#[test]
+fn t_label_39_confidential_attestation_cannot_be_published() {
+    let source = r#"import {handler,pattern,principalOf,type PatternState,type Principal,type Confidential,type RepresentsCurrentUser} from '@commonfabric/pattern-language';
+    type Team=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+    type State={secret:Confidential<RepresentsCurrentUser<string>,Team>; visible:Principal};
+    const copy=handler<void,State>((_,s)=>{
+        const p=principalOf(s.secret,"represents-principal");
+        if (p!==undefined) s.visible=p;
+    });
+    export default pattern((s:PatternState<State>)=>({copy:copy(s)}));"#;
+    let diagnostic = refused(&request(source), "D18");
+    assert!(diagnostic.message.contains("alice"));
+}

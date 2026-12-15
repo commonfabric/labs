@@ -77,6 +77,18 @@ pub(super) fn arguments(
                 let plan = evaluator.plan().executable();
                 if let TypeDef::Row { fields } = &plan.types[binding.argument_row_type.0 as usize]
                     && let Some(input) = fields.get(&field)
+                    && matches!(plan.types[input.ty.0 as usize], TypeDef::Principal)
+                {
+                    let Value::Text(did) = &*datum.value else {
+                        return Err(Refusal::Refused);
+                    };
+                    let text = String::from_utf16(&did.to_utf16()).map_err(|_| Refusal::Refused)?;
+                    commonfabric_core_identity::parse_mldsa65_did(&text)
+                        .map_err(|_| Refusal::Refused)?;
+                    Datum::new(Value::Principal(did.clone()), labels.public())
+                } else if let TypeDef::Row { fields } =
+                    &plan.types[binding.argument_row_type.0 as usize]
+                    && let Some(input) = fields.get(&field)
                     && let TypeDef::Record { fields } = &plan.types[input.ty.0 as usize]
                     && fields.len() == 1
                 {

@@ -197,6 +197,8 @@ tagged! {
         102 => BlobType { [value: ValueId] },
         103 => BlobSize { [value: ValueId] },
         104 => BlobEq { [left: ValueId, right: ValueId] },
+        105 => PrincipalOf { [kind: u32] values: Vec<ValueId> },
+        106 => RowProbe { [relation: RelationId, row: ValueId, field: FieldId] reason: Option<UnavailableReason> },
     } operands([0u32; 4])
 }
 

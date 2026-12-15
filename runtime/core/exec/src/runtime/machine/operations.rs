@@ -66,7 +66,7 @@ impl Machine<'_, '_, '_> {
                 {
                     Err(Failure::read_refused())
                 }
-                Some(item) => self.select(item.clone()),
+                Some(item) => self.select_field(item),
             },
             Value::Reference(Reference::Row(key)) => self
                 .read_field(key, field, &source)
@@ -453,7 +453,7 @@ impl Machine<'_, '_, '_> {
                             (kind != LibraryOpId::MEMBER_VIEW).then_some(field),
                         ))
                         .cloned()
-                        .ok_or_else(Failure::invalid_value)?;
+                        .ok_or_else(Failure::read_refused)?;
                     self.use_read_label(&value.label)?;
                     if kind != LibraryOpId::MEMBER_VIEW {
                         let output = &self
@@ -513,6 +513,56 @@ impl Machine<'_, '_, '_> {
                 return self.project(frame, *record, FieldId(*field));
             }
             RowScan { relation } => return self.scan_references(*relation).map(Some),
+            RowProbe {
+                relation,
+                row,
+                field,
+                reason,
+            } => {
+                let link = self.arg(frame, *row)?;
+                let key = Self::row_key(&link)?;
+                if key.relation != *relation {
+                    return Err(RunFault::InvalidValue.into());
+                }
+                self.use_read_label(&link.label)?;
+                let unavailable = self
+                    .environment
+                    .world
+                    .references
+                    .get(key)
+                    .and_then(|read| read.get(self.environment.session).err());
+                if unavailable.is_some() && self.handler.is_some() {
+                    return Err(Failure::read_refused());
+                }
+                if unavailable.is_none() {
+                    self.read_field(key, *field, &link)?;
+                }
+                Value::Bool(unavailable.is_some_and(|r| reason.is_none_or(|wanted| wanted == r)))
+            }
+            PrincipalOf { values, kind } => {
+                let fields = self.args(frame, values)?;
+                let observed = self.operation_label()?;
+                let (subject, label) = self.labels.principal_of(
+                    self.environment.session.clearance(),
+                    fields.iter().map(|v| &v.label),
+                    &observed,
+                    *kind == atom_kind::REPRESENTS_PRINCIPAL,
+                )?;
+                let result = if let Some(reason) = fields.iter().find_map(|v| match *v.value {
+                    Value::Reason(r) => Some(r),
+                    _ => None,
+                }) {
+                    Value::Reason(reason)
+                } else if let Some(name) = subject {
+                    let principal = Value::Principal(Text::from(name.as_str()));
+                    self.allocate_value(&principal)?;
+                    Value::Some(Datum::new(principal, label.clone()))
+                } else {
+                    Value::Undefined
+                };
+                self.allocate_value(&result)?;
+                return Ok(Some(Slot::immutable(Datum::new(result, label))));
+            }
             RowResolve { relation, row } => {
                 let link = self.arg(frame, *row)?;
                 let key = Self::row_key(&link)?;

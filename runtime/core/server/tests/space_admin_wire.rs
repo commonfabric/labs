@@ -3037,3 +3037,46 @@ async fn binary_outcome_lookup_reclaims_expired_retries_and_preserves_recent_one
 
 #[path = "support/harness.rs"]
 mod harness;
+
+#[tokio::test]
+async fn t_xspace_15_revoked_unknown_and_deleted_spaces_refuse_in_equal_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let mut reader = server.connect(2).await;
+    commit(
+        &mut owner,
+        target,
+        1,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    subscribe(&mut reader, target, 2).await;
+    commit(&mut owner, target, 2, SpaceVerb::Revoke(person(2))).await;
+    let _ended = receive(&mut reader).await;
+    // Compare the same session sequence number for each first request.
+    let mut reader = server.connect(2).await;
+    let revoked = exchange(&mut reader, subscription(target.0, target.1, 2)).await;
+    assert!(matches!(
+        ServerMessage::decode(&revoked),
+        Ok(ServerMessage::Refusal(_))
+    ));
+    assert_eq!(
+        revoked,
+        exchange(
+            &mut server.connect(2).await,
+            subscription(id(11), target.1, 2)
+        )
+        .await
+    );
+    commit(&mut owner, target, 3, SpaceVerb::Delete(target.0)).await;
+    assert_eq!(
+        revoked,
+        exchange(
+            &mut server.connect(2).await,
+            subscription(target.0, target.1, 2)
+        )
+        .await
+    );
+    server.stop().await;
+}

@@ -724,6 +724,7 @@ impl<'a> Lower<'a, '_> {
             LabelExpr::Dynamic,
         );
         self.sinks.push(Sink {
+            write: true,
             destination: Trace::new(),
             site: site.clone(),
             at: self.graph.error(&f.file, span, "D18", "unknown policy"),
