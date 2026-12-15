@@ -47,6 +47,7 @@ import {
   type Statement,
   type Text,
   type TextRange,
+  type TrustedActionWrite,
   UI,
   type Vector,
   type Verb,
@@ -629,6 +630,35 @@ export function referenceTypeChecks(
   // @ts-expect-error The result does not export a rank.
   const wrong: PatternRef<{ listing: Listing }, { rank: number }> = reference;
   return { views, mounted, wrong };
+}
+
+// T-LANG-24 and T-LABEL-38 share the same draft and reviewed control.
+type DraftRoom = {
+  title: string;
+  editor: PatternRef<{ text: Writable<string> }, { title: string }>;
+  draft: Writable<string>;
+  notes: TrustedActionWrite<{ text: string }[], typeof addNote>;
+};
+
+const addNote: (state: DraftRoom) => Verb<{ text: string }> = handler<
+  { text: string },
+  DraftRoom
+>(
+  ({ text }, room) => {
+    room.notes.push({ text });
+  },
+);
+
+export function composerTypeChecks(room: DraftRoom) {
+  const editor = room.editor({ text: room.draft });
+  return (
+    <div>
+      {room.title}
+      {editor.title}
+      <room.editor text={room.draft} />
+      <cf-submit-input discloses={[room.title]} onSubmit={addNote(room)} />
+    </div>
+  );
 }
 
 export function writeAndVerbTypeChecks(title: Writable<string>) {

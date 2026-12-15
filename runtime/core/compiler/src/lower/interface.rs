@@ -242,6 +242,19 @@ impl<'a> Lower<'a, '_> {
             Ty::Instance(o) => (None, o.as_ref()),
             _ => return Err(fail()),
         };
+        for name in input
+            .and_then(Ty::fields)
+            .into_iter()
+            .flatten()
+            .map(|(n, _)| n)
+        {
+            if let Some(slot) = self.state.get(name) {
+                self.plan
+                    .interface
+                    .ref_inputs
+                    .insert(contract_input(name), slot.input);
+            }
+        }
         let path = contract_path(input, output);
         let id = InterfaceId(*self.lock.exports.active.get(&path).ok_or_else(fail)?);
         if self.plan.interface.provides.contains_key(&id) {

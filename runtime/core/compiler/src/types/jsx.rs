@@ -144,6 +144,25 @@ impl<'a> Checker<'a, '_> {
                 return Err(c.bad(open.span, "unsupported element name"));
             }
         };
+        let path = match &open.name {
+            JSXElementName::IdentifierReference(id) => c.symbol(id).map(|k| (k, None)),
+            JSXElementName::MemberExpression(m) => match &m.object {
+                JSXMemberExpressionObject::IdentifierReference(id) => {
+                    c.symbol(id).map(|k| (k, Some(m.property.name.to_string())))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let narrowed = path
+            .as_ref()
+            .and_then(|(key, field)| {
+                c.flow
+                    .facts
+                    .get(&(key.clone(), field.iter().cloned().collect()))
+            })
+            .cloned();
+        let target = narrowed.or(target);
         let mut props = Fields::new();
         let mut special = Map::new();
         if let Some(t) = target {
@@ -162,6 +181,14 @@ impl<'a> Checker<'a, '_> {
                         }
                     }
                     _ => {}
+                }
+                if !x.children.is_empty() {
+                    return Err(c.error(open.span, "pass child inputs as attributes"));
+                }
+                if let Some(path) = path {
+                    c.facts
+                        .slots
+                        .insert((c.file.clone(), open.span.start), path);
                 }
                 if let T::Record(fields) = c.creation(&input, open.span)? {
                     props = (*fields).clone()
@@ -320,6 +347,28 @@ impl<'a> Checker<'a, '_> {
                         && !matches!(&a.value,Some(JSXAttributeValue::StringLiteral(l)) if !l.value.is_empty())
                     {
                         return Err(c.error(a.span, "use literal trusted surface metadata"));
+                    }
+                    if k == "discloses" && !tag.is_empty() {
+                        let Some(JSXAttributeValue::ExpressionContainer(container)) = &a.value
+                        else {
+                            return Err(c.error(a.span, "expected an array of disclosed values"));
+                        };
+                        let Some(Expression::ArrayExpression(array)) =
+                            container.expression.as_expression()
+                        else {
+                            return Err(c.error(a.span, "expected an array of disclosed values"));
+                        };
+                        if !supplied.insert(k.into()) {
+                            return Err(c.error(a.span, "duplicate disclosure set"));
+                        }
+                        for item in &array.elements {
+                            c.expr(
+                                item.as_expression()
+                                    .ok_or_else(|| c.error(a.span, "expected a disclosed value"))?,
+                                None,
+                            )?;
+                        }
+                        continue;
                     }
                     if tag == "cf-cfc-render-boundary" && k == "maxConfidentiality" {
                         if !matches!(&a.value, Some(JSXAttributeValue::ExpressionContainer(e))

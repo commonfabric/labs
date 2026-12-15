@@ -284,6 +284,62 @@ impl VerifiedPlan<'_> {
         check().map_err(|failure| budget.rejection(failure))
     }
 
+    /// Resolve a selected scalar by export name, never by the provider's local ID.
+    pub fn slot_output(
+        &self,
+        site: SubPlanUseId,
+        provider: &VerifiedPlan<'_>,
+    ) -> Option<(ViewId, FieldId)> {
+        let field = self.interface.ref_outputs.get(&site)?;
+        let SubPlanTarget::Reference { interface } = self.sub_plans.get(&site)?.target else {
+            return None;
+        };
+        let required = self
+            .interface
+            .requires
+            .get(&interface)?
+            .outputs
+            .get(field)?;
+        let mut candidates = provider
+            .interface
+            .outputs
+            .iter()
+            .filter(|(_, o)| o.name.accepts(&required.name));
+        let (&view, output) = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        let column = output.fields.values().find(|v| {
+            v.name.accepts(&required.name) && self.accepts_export(required.ty.ty, provider, v.ty.ty)
+        })?;
+        Some((view, column.field))
+    }
+
+    /// A late-bound slot requires its named scalar exports even when the
+    /// two plans assigned different local IDs to those fields.
+    pub fn accepts_slot(&self, interface: InterfaceId, provider: &VerifiedPlan<'_>) -> bool {
+        let Some(contract) = self.interface.requires.get(&interface) else {
+            return false;
+        };
+        contract.outputs.values().all(|f| {
+            f.ty.optional
+                || matches!(self.types[f.ty.ty.0 as usize], TypeDef::Optional { .. })
+                || provider.interface.outputs.values().any(|out| {
+                    out.name.accepts(&f.name)
+                        && out.fields.values().any(|field| {
+                            field.name.accepts(&f.name)
+                                && self.accepts_export(f.ty.ty, provider, field.ty.ty)
+                        })
+                })
+        }) && contract.verbs.values().all(|v| {
+            provider
+                .interface
+                .verbs
+                .values()
+                .any(|p| p.name.accepts(&v.name))
+        })
+    }
+
     /// Resolves the reader's declared view by name. A provider without
     /// that view uses the reader's minimum (CLIENT-41).
     pub fn member_view(

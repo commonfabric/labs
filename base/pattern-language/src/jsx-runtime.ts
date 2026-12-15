@@ -21,6 +21,7 @@ type NativeProps<Props> =
   & Omit<Props, "key" | "children" | "style">
   & {
     key?: string | number;
+    discloses?: readonly unknown[];
     style?: string | Record<string, string | number>;
   }
   & ("children" extends keyof Props
@@ -59,6 +60,7 @@ export declare namespace JSX {
       NativeIntrinsic,
       | "cf-code-editor"
       | "cf-file"
+      | "cf-submit-input"
       | "img"
       | "audio"
       | "video"
@@ -119,6 +121,9 @@ export declare namespace JSX {
     circle: ShapeProps & Dimensions<"cx" | "cy" | "r">;
     rect: ShapeProps & Dimensions<"x" | "y" | "width" | "height" | "rx" | "ry">;
     line: ShapeProps & Dimensions<"x1" | "y1" | "x2" | "y2">;
+    "cf-submit-input": NativeIntrinsic["cf-submit-input"] & {
+      onSubmit?: (event: { text: string }) => void;
+    };
     form: NativeIntrinsic["form"] & { onSubmit?: () => void };
     textarea: NativeIntrinsic["textarea"] & {
       onInput?: (event: Event) => void;

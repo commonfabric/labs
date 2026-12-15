@@ -2052,12 +2052,13 @@ impl<'a> Lower<'a, '_> {
                         && v.kind == VariableDeclarationKind::Const
                         && let Expression::CallExpression(c) = e
                         && let Ty::Pattern(_, output) = self.graph.operation(&f.file, c)?
-                        && output
-                            .fields()
-                            .is_some_and(|fields| fields.contains_key("[UI]"))
-                        && self
-                            .applications
-                            .contains_key(&(f.file.clone(), c.span.start))
+                        && (self.sites.contains_key(&(f.file.clone(), c.span.start))
+                            || output
+                                .fields()
+                                .is_some_and(|fields| fields.contains_key("[UI]"))
+                                && self
+                                    .applications
+                                    .contains_key(&(f.file.clone(), c.span.start)))
                     {
                         continue;
                     }

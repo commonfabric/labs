@@ -1007,11 +1007,13 @@ impl BrowserCore {
         // As with unbound wishes, only the server can resolve that state.
         let remote = match binding.target {
             EventBindingTarget::Handler { handler }
+            | EventBindingTarget::Reviewed { handler, .. }
                 if projected
                     || gesture
                         .payload
                         .values()
                         .any(|v| matches!(v, GesturePayload::Files(_)))
+                    || matches!(binding.target, EventBindingTarget::Reviewed { .. })
                     || verified.handlers[&handler].state.values().any(|id| {
                         !world.inputs.contains_key(id)
                             && (verified.inputs[id].wish.is_some()
@@ -1222,7 +1224,8 @@ impl BrowserCore {
                 &target,
             );
             let (destination, routed) = match binding.target {
-                EventBindingTarget::Handler { handler } => (handler, None),
+                EventBindingTarget::Handler { handler }
+                | EventBindingTarget::Reviewed { handler, .. } => (handler, None),
                 _ => (
                     match &target {
                         Target::Handler(id, _) => *id,

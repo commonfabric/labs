@@ -179,7 +179,7 @@ pub(super) fn resolve(
 ) -> Result<Target, Refusal> {
     let mut read = |binding: &Binding| captured(binding, row, evaluator, labels, observed);
     match target {
-        EventBindingTarget::Handler { handler } => {
+        EventBindingTarget::Handler { handler } | EventBindingTarget::Reviewed { handler, .. } => {
             let mut values = Vec::new();
             for input in evaluator.plan().handlers[handler].state.values() {
                 values.push(read(&Binding::Input { input: *input })?);

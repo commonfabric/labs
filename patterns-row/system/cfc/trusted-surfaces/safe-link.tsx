@@ -8,7 +8,7 @@ import {
   handler,
   pattern,
   type PatternState,
-  type TrustedActionWrite,
+  type TrustedActionWriteWithIntegrity,
   UI,
   type Verb,
 } from "@commonfabric/pattern-language";
@@ -30,19 +30,21 @@ export type TrustedSafeLinkSurfaceInput = {
   sourceUrl: Default<string, "">;
 
   /** Snapshot committed by `prepareSafeLink`. */
-  preparedSafeLink: TrustedActionWrite<
+  preparedSafeLink: TrustedActionWriteWithIntegrity<
     Default<string, "">,
     typeof prepareTrustedSafeLink,
     typeof PREPARE_SAFE_LINK_ACTION,
-    typeof TRUSTED_SAFE_LINK_SURFACE
+    typeof TRUSTED_SAFE_LINK_SURFACE,
+    [typeof TRUSTED_SAFE_LINK_SURFACE]
   >;
 
   /** Snapshot committed by `releaseSafeLink`. */
-  releasedSafeLink: TrustedActionWrite<
+  releasedSafeLink: TrustedActionWriteWithIntegrity<
     Default<string, "">,
     typeof commitTrustedSafeLink,
     typeof RELEASE_SAFE_LINK_ACTION,
-    typeof TRUSTED_SAFE_LINK_SURFACE
+    typeof TRUSTED_SAFE_LINK_SURFACE,
+    [typeof TRUSTED_SAFE_LINK_SURFACE]
   >;
 };
 

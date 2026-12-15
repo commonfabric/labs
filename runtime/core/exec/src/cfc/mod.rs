@@ -34,6 +34,8 @@ pub struct Session {
     owner: Option<Text>,
     #[cfg(not(target_arch = "wasm32"))]
     review: Option<Rc<ReviewTarget>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    template_review: Option<(ir::PlanHash, ir::HandlerId, u64)>,
     clearance: Clearance,
     partition: Vec<u8>,
     trust_context: Vec<u8>,
@@ -56,6 +58,8 @@ impl Session {
             owner: None,
             #[cfg(not(target_arch = "wasm32"))]
             review: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            template_review: None,
             clearance,
             partition,
             trust_context,

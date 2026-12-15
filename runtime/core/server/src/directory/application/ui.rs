@@ -360,6 +360,7 @@ impl Browser {
         }
         let mut image = view_image(plan, &request, &eval, &display, labels, directory)?;
         let mut windows = windows::Windows::default();
+        windows.origins = projection.origins;
         if directory {
             windows.collect(live, peer, &eval, &request, &display, &image, labels, 0, 0)?;
         }

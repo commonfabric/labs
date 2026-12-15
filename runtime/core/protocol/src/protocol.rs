@@ -221,12 +221,7 @@ fn with_extensions(mut bytes: Vec<u8>, generation: u64, ended: &[(u32, u32)]) ->
     Ok(bytes)
 }
 
-/// Durable positions for a space and the viewer's optional user partition.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Positions {
-    pub space: u64,
-    pub user: Option<u64>,
-}
+pub use crate::space::Positions;
 
 /// An opaque seek cursor and a requested row count.
 #[derive(Clone, Debug, Eq, PartialEq)]

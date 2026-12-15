@@ -660,8 +660,10 @@ impl Lower<'_, '_> {
         };
         let mut alternatives = Set::new();
         for writer in writers {
-            let Ty::Writer(key) = writer else {
-                return Err(fail());
+            let (key, kind) = match writer {
+                Ty::Writer(key) => (key, atom_kind::HANDLER),
+                Ty::ReviewedWriter(key) => (key, atom_kind::REVIEWED_HANDLER),
+                _ => return Err(fail()),
             };
             let Some(Expression::CallExpression(call)) = self.graph.initializer(key) else {
                 return Err(fail());
@@ -670,8 +672,11 @@ impl Lower<'_, '_> {
                 .handlers
                 .get(&(key.0.clone(), call.span.start))
                 .ok_or_else(fail)?;
+            if kind == atom_kind::REVIEWED_HANDLER {
+                self.plan.interface.reviewed_writers.insert(*handler);
+            }
             alternatives.insert(PolicyAtom {
-                kind: atom_kind::HANDLER,
+                kind,
                 parameters: vec![AtomParameter::Int {
                     value: i64::from(handler.0),
                 }],

@@ -8,7 +8,7 @@ import {
   handler,
   pattern,
   type PatternState,
-  type TrustedActionWrite,
+  type TrustedActionWriteWithIntegrity,
   UI,
   type Verb,
 } from "@commonfabric/pattern-language";
@@ -31,11 +31,12 @@ export type TrustedRecipientConfirmSurfaceInput = {
   payloadPreview: Default<string, "">;
 
   /** Snapshot committed by `confirmRecipientRelease`. */
-  confirmedRecipientRelease: TrustedActionWrite<
+  confirmedRecipientRelease: TrustedActionWriteWithIntegrity<
     Default<string, "">,
     typeof confirmTrustedRecipientRelease,
     typeof CONFIRM_RECIPIENT_RELEASE_ACTION,
-    typeof TRUSTED_RECIPIENT_CONFIRM_SURFACE
+    typeof TRUSTED_RECIPIENT_CONFIRM_SURFACE,
+    [typeof TRUSTED_RECIPIENT_CONFIRM_SURFACE]
   >;
 };
 

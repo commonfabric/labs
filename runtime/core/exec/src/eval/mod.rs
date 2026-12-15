@@ -699,7 +699,9 @@ impl<'a> Evaluator<'a> {
             && !matches!(
                 self.plan.types[def.ty.0 as usize],
                 TypeDef::Reference {
-                    kind: RefKind::Instance { .. } | RefKind::Verb { .. }
+                    kind: RefKind::Instance { .. }
+                        | RefKind::Verb { .. }
+                        | RefKind::PatternRef { .. }
                 }
             )
         {

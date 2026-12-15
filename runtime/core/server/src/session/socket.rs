@@ -169,7 +169,11 @@ pub(crate) enum Request {
     Editor(commonfabric_core_abi::collaborative::Request),
     Create(Create),
     Review(Review),
-    PatternReview(Review, [u8; 32]),
+    PatternReview(
+        Review,
+        [u8; 32],
+        Option<commonfabric_core_abi::space::TemplateReview>,
+    ),
     Outcome(OutcomeQuery),
     Resolve(Resolve, Option<Address>),
     Describe(Describe),
@@ -181,7 +185,7 @@ impl Request {
     pub(crate) fn space(&self, subs: &BTreeMap<u32, Vec<u8>>) -> Option<Vec<u8>> {
         Some(match self {
             Self::Editor(m) => subs.get(&m.editor.sub_id)?.clone(),
-            Self::Review(m) | Self::PatternReview(m, _) => m.space_id.to_vec(),
+            Self::Review(m) | Self::PatternReview(m, ..) => m.space_id.to_vec(),
             Self::Outcome(m) => m.space_id.to_vec(),
             Self::Describe(m) => m.space.to_vec(),
             Self::Resolve(_, address) => crate::auth::parse_did(address.as_ref()?.space()?)?
@@ -213,7 +217,7 @@ impl Request {
                 .encode();
             }
             Self::Review(Review { request_id, .. })
-            | Self::PatternReview(Review { request_id, .. }, _)
+            | Self::PatternReview(Review { request_id, .. }, ..)
             | Self::Outcome(OutcomeQuery { request_id, .. })
             | Self::Describe(Describe { request_id, .. }) => {
                 return ServerMessage::Refusal(RefusalMessage {
@@ -374,33 +378,9 @@ impl Routing {
     }
 }
 
-// A pattern review has a fourth field naming the instance. Require the
-// canonical tagged layout so it cannot be confused with a space review.
 fn pattern_review(bytes: &[u8]) -> Option<Request> {
-    if !matches!(bytes.len(), 106 | 115)
-        || &bytes[..5] != b"CRAB\x01"
-        || bytes[5] != REVIEW
-        || (bytes.len() == 115 && bytes[106] != 13)
-        || bytes[10..14] != (if bytes.len() == 106 { 4u32 } else { 5u32 }).to_le_bytes()
-        || bytes[14..19] != [1, 4, 0, 0, 0]
-        || bytes[23..28] != [2, 32, 0, 0, 0]
-        || bytes[60..65] != [3, 4, 0, 0, 0]
-        || bytes[69..74] != [4, 32, 0, 0, 0]
-    {
-        return None;
-    }
-    let request_id = u32::from_le_bytes(bytes[19..23].try_into().ok()?);
-    let verb_id = u32::from_le_bytes(bytes[65..69].try_into().ok()?);
-    let space_id = bytes[28..60].try_into().ok()?;
-    let instance = bytes[74..106].try_into().ok()?;
-    (request_id != 0).then_some(Request::PatternReview(
-        Review {
-            request_id,
-            verb_id,
-            space_id,
-        },
-        instance,
-    ))
+    let (review, instance, action) = Review::decode_pattern(bytes)?;
+    Some(Request::PatternReview(review, instance, action))
 }
 
 enum End {

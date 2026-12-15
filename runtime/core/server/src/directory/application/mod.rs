@@ -13,6 +13,7 @@ pub(super) use member::Members;
 mod read;
 mod ui;
 mod windows;
+pub(super) use windows::Action as TemplateAction;
 
 pub(super) use ui::Ui;
 

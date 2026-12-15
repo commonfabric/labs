@@ -393,7 +393,8 @@ pub(crate) fn describe_plan(
             rows: None,
             event: Some(schema.ty(v.argument_row_type, 0)?),
             result: Some(schema.ty(v.result, 0)?),
-            needs_person: interface.trusted_actions.contains_key(&v.handler)
+            needs_person: interface.reviewed_writers.contains(&v.handler)
+                || interface.trusted_actions.contains_key(&v.handler)
                 || v.caller_requirements
                     .is_some_and(|id| plan.policies[&id].condition(atom_kind::UI_ACTION).is_some())
                 || reviewed

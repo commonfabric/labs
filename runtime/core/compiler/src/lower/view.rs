@@ -13,6 +13,7 @@ struct Projection {
     holes: Map<HoleId, Hole>,
     affected: Map<InputId, Set<HoleId>>,
     nodes: u32,
+    disclosures: Vec<Vec<ValueId>>,
     editors: PlanMap<HoleId, InputId>,
     deferred: Map<FieldId, TypeId>,
 }
@@ -26,6 +27,7 @@ impl Projection {
             holes: Map::new(),
             affected: Map::new(),
             nodes: 0,
+            disclosures: vec![],
             editors: PlanMap::new(),
             deferred: Map::new(),
         }
@@ -154,7 +156,8 @@ impl<'a> Lower<'a, '_> {
     }
 
     fn event_prediction(&self, id: HandlerId, h: &HandlerDef) -> Prediction {
-        if self.plan.interface.trusted_actions.contains_key(&id)
+        if self.plan.interface.reviewed_writers.contains(&id)
+            || self.plan.interface.trusted_actions.contains_key(&id)
             || self.plan.interface.event_floors.contains_key(&id)
             || self.plan.interface.member_requirements.contains_key(&id)
             || h.state.values().any(|id| {
@@ -528,7 +531,80 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
-    fn install_template(&mut self, id: TemplateId, mut root: TemplateNode, p: &mut Projection) {
+    fn install_template(
+        &mut self,
+        frame: Option<&Frame>,
+        id: TemplateId,
+        mut root: TemplateNode,
+        p: &mut Projection,
+    ) -> Result<()> {
+        // Each spelling of item.title may emit another RowResolve and
+        // RowGet. Match the owner parameter and column, never the value.
+        let column = |value: ValueId| {
+            let frame = frame?;
+            let op = |id: ValueId| {
+                frame
+                    .block
+                    .instructions
+                    .get((id.0 as usize).checked_sub(frame.block.parameters.len())?)
+                    .map(|i| &i.operation)
+            };
+            let Operation::RowGet { row, field } = op(value)? else {
+                return None;
+            };
+            let row = match op(*row) {
+                Some(Operation::RowResolve { row, .. }) => *row,
+                _ => *row,
+            };
+            Some((row, *field))
+        };
+        let same = |a, b| a == b || column(a).is_some_and(|v| column(b) == Some(v));
+        let mut pending = vec![&mut root];
+        while let Some(item) = pending.pop() {
+            match item {
+                TemplateNode::Element {
+                    events, children, ..
+                }
+                | TemplateNode::Component {
+                    events, children, ..
+                } => {
+                    for event in events.values_mut() {
+                        let EventBindingTarget::Reviewed {
+                            node, discloses, ..
+                        } = &mut event.target
+                        else {
+                            continue;
+                        };
+                        for value in &p.disclosures[*node as usize] {
+                            let (&id, hole) = p
+                                .holes
+                                .iter()
+                                .find(|(_, hole)| {
+                                    same(p.values[hole.field.0 as usize].1.id, *value)
+                                })
+                                .ok_or_else(|| {
+                                    Error::error(
+                                        "",
+                                        "LANG-122",
+                                        "a disclosed value must fill a hole in the same template",
+                                    )
+                                })?;
+                            discloses.insert(id);
+                            for arg in event.arguments.values_mut() {
+                                if let EventArgument::Column { field } = arg
+                                    && same(p.values[field.0 as usize].1.id, *value)
+                                {
+                                    *field = hole.field;
+                                }
+                            }
+                        }
+                    }
+                    pending.extend(children);
+                }
+                TemplateNode::Fragment { children } => pending.extend(children),
+                _ => {}
+            }
+        }
         for (&id, hole) in &p.holes {
             if matches!(hole.sink, SinkClass::Trusted { .. }) {
                 continue;
@@ -561,6 +637,7 @@ impl<'a> Lower<'a, '_> {
                 LabelExpr::Dynamic,
             );
         }
+        Ok(())
     }
 
     /// Mounts one provider projection behind a parameterless interface row.
@@ -640,7 +717,7 @@ impl<'a> Lower<'a, '_> {
         };
         let mut projection = Projection::new(alias);
         projection.nodes = 1;
-        self.install_template(template, root, &mut projection);
+        self.install_template(None, template, root, &mut projection)?;
         Ok(())
     }
 
@@ -758,7 +835,7 @@ impl<'a> Lower<'a, '_> {
             inner.branch.extend(condition.trace.iter().cloned());
             self.narrow_wish(&mut inner, test, index == 1)?;
             let root = build(self, &mut inner, &mut arm, index)?;
-            self.install_template(id, root, &mut arm);
+            self.install_template(Some(&inner), id, root, &mut arm)?;
             // The renderer refreshes the active arm through its selector,
             // including when only a value inside that arm changes.
             for input in arm.affected.into_keys() {
@@ -862,6 +939,12 @@ impl<'a> Lower<'a, '_> {
                 JSXChild::ExpressionContainer(c) => {
                     if let Some(e) = c.expression.as_expression() {
                         let inner = e.get_inner_expression();
+                        if let Expression::StaticMemberExpression(m) = inner
+                            && let Some(output) = self.slot_output(f, p, m)?
+                        {
+                            nodes.push(output);
+                            continue;
+                        }
                         if matches!(
                             self.graph.checked(&f.file, inner.span())?,
                             Ty::View | Ty::Instance(_)
@@ -1002,6 +1085,7 @@ impl<'a> Lower<'a, '_> {
         let open = &x.opening_element;
         let mut principal = None;
         let component = tag.starts_with("cf-");
+        let mut disclosed = None;
         let mut attributes = Map::new();
         let mut events = Map::new();
         p.nodes += 1;
@@ -1037,6 +1121,24 @@ impl<'a> Lower<'a, '_> {
                         .expression
                         .as_expression()
                         .ok_or_else(|| f.fail("empty JSX expression"))?;
+                    if key == "discloses" {
+                        let Expression::ArrayExpression(array) = e else {
+                            return Err(f.fail("expected a disclosure set"));
+                        };
+                        let mut values = vec![];
+                        for item in &array.elements {
+                            values.push(
+                                self.expr(
+                                    f,
+                                    item.as_expression()
+                                        .ok_or_else(|| f.fail("expected a view value"))?,
+                                )?
+                                .id,
+                            );
+                        }
+                        disclosed = Some(values);
+                        continue;
+                    }
                     if let Some(event) = key.strip_prefix("on") {
                         let event = event.to_ascii_lowercase().as_str().into();
                         let e = e.get_inner_expression();
@@ -1118,6 +1220,24 @@ impl<'a> Lower<'a, '_> {
             if attributes.insert(key.into(), value).is_some() {
                 return Err(f.fail("duplicate attribute"));
             }
+        }
+        let mut reviewed = false;
+        for binding in events.values_mut() {
+            if let EventBindingTarget::Handler { handler } = binding.target
+                && self.plan.interface.reviewed_writers.contains(&handler)
+            {
+                let node = p.disclosures.len() as u32;
+                p.disclosures.push(disclosed.clone().unwrap_or_default());
+                binding.target = EventBindingTarget::Reviewed {
+                    handler,
+                    node,
+                    discloses: Set::new(),
+                };
+                reviewed = true;
+            }
+        }
+        if !reviewed && disclosed.is_some() {
+            return Err(f.fail("discloses requires a reviewed event"));
         }
         let first_child = HoleId(p.holes.len() as u32);
         let children = if let Some(hole) = principal {
@@ -1629,7 +1749,7 @@ impl<'a> Lower<'a, '_> {
                 let root = self.template_root(&mut f, &mut projection, Some(e))?;
                 let tid = TemplateId(self.lock.templates.active[&path]);
                 template = Some(tid);
-                self.install_template(tid, root, &mut projection);
+                self.install_template(Some(&f), tid, root, &mut projection)?;
                 (
                     projection
                         .values

@@ -9,7 +9,7 @@ pub use codec::{
     Bytes, CodecError, Component, DecodeError, FlowCheckLimits, Number, decode_executable,
     decode_executable_located, decode_flow_check, decode_flow_check_with_limits,
     decode_hashed_executable, decode_plan, encode_executable, encode_flow_check, encode_plan,
-    executable_hash, plan_hash, transformation_binding,
+    executable_hash, plan_hash, template_hash, transformation_binding,
 };
 
 // A field can specify a reader that applies a tighter limit to its wire type.
@@ -685,6 +685,14 @@ pub struct InterfaceDef {
     pub member_requirements: PlanMap<HandlerId, PlanMap<FieldId, MemberRequirement>>,
     /// Trusted gestures required for the exact event at handler admission.
     pub trusted_actions: PlanMap<HandlerId, PolicyId>,
+    /// Handlers named by a trusted-action writer clause, including exported verbs.
+    pub reviewed_writers: PlanKeys<HandlerId>,
+    /// Direct reads at a pattern application site.
+    pub ref_sites: PlanMap<SubPlanUseId, Binding>,
+    /// A call can select a named text export instead of mounting the UI.
+    pub ref_outputs: PlanMap<SubPlanUseId, ExportFieldId>,
+    /// Local value inputs for a provider's public pattern input names.
+    pub ref_inputs: PlanMap<ExportFieldId, InputId>,
     /// Write-through dispatch is distinct from a provider's named verbs.
     pub member_setters: PlanMap<InterfaceId, PlanMap<VerbId, MemberSetter>>,
     /// Local rows with listing-only omission permission.
@@ -770,6 +778,16 @@ impl Wire for InterfaceDef {
         } else if !self.transformations.is_empty() {
             return Err(CodecError::InvalidInteger);
         }
+        if !self.reviewed_writers.is_empty()
+            || !self.ref_sites.is_empty()
+            || !self.ref_inputs.is_empty()
+        {
+            writer.tag(0xf9)?;
+            self.reviewed_writers.write(writer)?;
+            self.ref_sites.write(writer)?;
+            self.ref_outputs.write(writer)?;
+            self.ref_inputs.write(writer)?;
+        }
         Ok(())
     }
 
@@ -847,6 +865,19 @@ impl Wire for InterfaceDef {
             interface.module_policies = Wire::read(reader)?;
             interface.transformations = Wire::read(reader)?;
             if interface.module_policies.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xf9) {
+            reader.tag()?;
+            interface.reviewed_writers = Wire::read(reader)?;
+            interface.ref_sites = Wire::read(reader)?;
+            interface.ref_outputs = Wire::read(reader)?;
+            interface.ref_inputs = Wire::read(reader)?;
+            if interface.reviewed_writers.is_empty()
+                && interface.ref_sites.is_empty()
+                && interface.ref_inputs.is_empty()
+            {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
         }

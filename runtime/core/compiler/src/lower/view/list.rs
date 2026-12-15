@@ -1149,7 +1149,7 @@ impl<'a> Lower<'a, '_> {
             projection.item = true;
             f.branch.extend(pipe.trace.iter().cloned());
             let root = self.template_root(&mut f, &mut projection, body.returned())?;
-            self.install_template(template, root, &mut projection);
+            self.install_template(Some(&f), template, root, &mut projection)?;
             let fields = projection
                 .values
                 .iter()

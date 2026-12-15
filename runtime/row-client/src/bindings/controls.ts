@@ -58,9 +58,8 @@ export function linkPath(value: unknown, spaceName: string, page: URL) {
 /** Registers controls that have no cell subscription or runtime dependency. */
 export function registerRowControls() {
   if (
-    ["cf-copy-button", "cf-profile-badge", "cf-cell-link"].every((tag) =>
-      customElements.get(tag)
-    )
+    ["cf-submit-input", "cf-copy-button", "cf-profile-badge", "cf-cell-link"]
+      .every((tag) => customElements.get(tag))
   ) return;
 
   /** Common styling and attribute updates for a template-owned control. */
@@ -119,6 +118,55 @@ export function registerRowControls() {
 
     /** Updates only nodes owned by this control. */
     abstract render(): void;
+  }
+
+  /** Emit one plain text payload for both Enter and the submit button. */
+  class SubmitInput extends Control {
+    readonly #input = document.createElement("input");
+    readonly #button = document.createElement("button");
+
+    constructor() {
+      super(
+        "input {font:inherit;min-width:0;flex:1} form {display:flex;gap:.5em;width:100%}",
+      );
+      const form = document.createElement("form");
+      this.#button.type = "submit";
+      form.append(this.#input, this.#button);
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        if (this.#input.disabled) return;
+        const text = this.#input.value;
+        this.dispatchEvent(
+          new CustomEvent("submit", {
+            bubbles: true,
+            composed: true,
+            cancelable: true,
+            detail: { text, value: text },
+          }),
+        );
+      });
+      this.shadowRoot!.append(form);
+    }
+    get value() {
+      return this.#input.value;
+    }
+    set value(text: string) {
+      this.#input.value = text;
+    }
+    set placeholder(text: string) {
+      this.#input.placeholder = text;
+    }
+    set buttonText(text: string) {
+      this.#button.textContent = text;
+    }
+    set disabled(value: boolean) {
+      this.#input.disabled = value;
+      this.#button.disabled = value;
+    }
+    render() {
+      this.#input.setAttribute("aria-label", this.label || "Message");
+      if (!this.#button.textContent) this.#button.textContent = "Submit";
+    }
   }
 
   /** A single clipboard write with feedback scoped to the bound text. */
@@ -419,6 +467,7 @@ export function registerRowControls() {
 
   for (
     const [tag, type] of Object.entries({
+      "cf-submit-input": SubmitInput,
       "cf-copy-button": CopyButton,
       "cf-profile-badge": ProfileBadge,
       "cf-cell-link": CellLink,

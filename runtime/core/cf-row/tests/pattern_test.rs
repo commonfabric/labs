@@ -720,8 +720,8 @@ fn imports_shared_trusted_surfaces_but_keeps_the_test_bundle_closed() {
 
 #[test]
 fn a_review_signs_only_the_selected_enabled_button_for_the_acting_principal() {
-    let app = r#"import {pattern,handler,type PatternState,type Cfc,type CurrentPrincipal,type TrustedActionWrite,type Default,UI} from "@commonfabric/pattern-language";
-    type State={title:Cfc<TrustedActionWrite<Default<string,"">,typeof save,"Save","Review">,{ownerPrincipal:CurrentPrincipal}>};
+    let app = r#"import {pattern,handler,type PatternState,type Cfc,type CurrentPrincipal,type TrustedActionWriteWithIntegrity,type Default,UI} from "@commonfabric/pattern-language";
+    type State={title:Cfc<TrustedActionWriteWithIntegrity<Default<string,"">,typeof save,"Save","Review",["Review"]>,{ownerPrincipal:CurrentPrincipal}>};
     const save=handler<{},State>((_,s)=>{s.title="saved";});
     export default pattern((s:PatternState<State>)=>({title:s.title,[UI]:<div>
         <cf-button onClick={save(s)}>Plain</cf-button>

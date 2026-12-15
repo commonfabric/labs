@@ -9,7 +9,7 @@ import {
   pattern,
   type PatternState,
   type TrustedActionUiContract,
-  type TrustedActionWrite,
+  type TrustedActionWriteWithIntegrity,
   UI,
 } from "@commonfabric/pattern-language";
 
@@ -29,11 +29,12 @@ export type TrustedSavedDraftTitleUiContract = TrustedActionUiContract<
 >;
 
 /** Writer and gesture for hosts that bind the title to this handler. */
-export type TrustedSavedDraftTitleWrite = TrustedActionWrite<
+export type TrustedSavedDraftTitleWrite = TrustedActionWriteWithIntegrity<
   string,
   typeof saveTrustedDraftSnapshot,
   typeof SAVE_DRAFT_ACTION,
-  typeof TRUSTED_SAVE_DRAFT_SURFACE
+  typeof TRUSTED_SAVE_DRAFT_SURFACE,
+  [typeof TRUSTED_SAVE_DRAFT_SURFACE]
 >;
 
 /** Gesture required to commit the body. */
@@ -44,11 +45,12 @@ export type TrustedSavedDraftBodyUiContract = TrustedActionUiContract<
 >;
 
 /** Writer and gesture for hosts that bind the body to this handler. */
-export type TrustedSavedDraftBodyWrite = TrustedActionWrite<
+export type TrustedSavedDraftBodyWrite = TrustedActionWriteWithIntegrity<
   string,
   typeof saveTrustedDraftSnapshot,
   typeof SAVE_DRAFT_ACTION,
-  typeof TRUSTED_SAVE_DRAFT_SURFACE
+  typeof TRUSTED_SAVE_DRAFT_SURFACE,
+  [typeof TRUSTED_SAVE_DRAFT_SURFACE]
 >;
 
 /** Inputs and stored results for Trusted Save Draft Surface. */
