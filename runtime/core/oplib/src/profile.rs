@@ -109,7 +109,14 @@ impl Operation {
                 collections::run_text(op, args, fuel)
             }
             Execute::Unary(op) => Ok(Data::number(op.apply(number(&args, 0)?, fuel)?)),
-            Execute::Predicate(op) => Ok(boolean(op.test(number(&args, 0)?, fuel)?)),
+            Execute::Predicate(op) => {
+                let value = if args[0] == collections::UNDEFINED {
+                    None
+                } else {
+                    Some(number(&args, 0)?)
+                };
+                Ok(boolean(op.test_optional(value, fuel)?))
+            }
             Execute::Approximation(op) => Ok(Data::number(op.apply(number(&args, 0)?, fuel)?)),
         }
     }
@@ -123,6 +130,7 @@ const ARRAY: Shape = Array(&ITEM);
 const OPTIONAL_ITEM: Shape = Optional(&ITEM);
 const RECORD: Shape = RecordVariable;
 const HOMOGENEOUS_RECORD: Shape = RecordOf(&ITEM);
+const TEST_NUMBER: Shape = Either(&Number, &Optional(&Number));
 const OPTIONAL_STRING: Shape = Optional(&String);
 const STRINGS: Shape = Array(&String);
 #[cfg(feature = "text")]
@@ -268,10 +276,10 @@ profile! {
         Execute::Direct(|args, fuel| Ok(string_value(numeric::to_decimal(number(&args, 0)?, fuel)?)));
     43 => NumberToRadix [Number, Number] [] None, OPTIONAL_STRING, None,
         Execute::Direct(|args, fuel| Ok(maybe_text(numeric::to_radix(number(&args, 0)?, number(&args, 1)?, fuel)?)));
-    44 => NumberIsFinite [Number] [] None, Bool, None, Execute::Predicate(Predicate::Finite);
-    45 => NumberIsInteger [Number] [] None, Bool, None, Execute::Predicate(Predicate::Integer);
-    46 => NumberIsNaN [Number] [] None, Bool, None, Execute::Predicate(Predicate::Nan);
-    47 => NumberIsSafeInteger [Number] [] None, Bool, None, Execute::Predicate(Predicate::SafeInteger);
+    44 => NumberIsFinite [TEST_NUMBER] [] None, Bool, None, Execute::Predicate(Predicate::Finite);
+    45 => NumberIsInteger [TEST_NUMBER] [] None, Bool, None, Execute::Predicate(Predicate::Integer);
+    46 => NumberIsNaN [TEST_NUMBER] [] None, Bool, None, Execute::Predicate(Predicate::Nan);
+    47 => NumberIsSafeInteger [TEST_NUMBER] [] None, Bool, None, Execute::Predicate(Predicate::SafeInteger);
     48 => MathAbs [Number] [] None, Number, None, Execute::Unary(Unary::Abs);
     49 => MathCeil [Number] [] None, Number, None, Execute::Unary(Unary::Ceil);
     50 => MathFloor [Number] [] None, Number, None, Execute::Unary(Unary::Floor);

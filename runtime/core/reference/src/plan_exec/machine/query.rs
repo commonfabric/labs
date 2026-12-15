@@ -404,7 +404,13 @@ impl<'p> Machine<'p, '_, '_> {
             }
             Operator::Union { sources } => {
                 let mut output = Vec::new();
-                for (index, source) in sources.iter().enumerate() {
+                let mut seen = std::collections::BTreeSet::new();
+                let mut branch = 0;
+                for input in union_inputs(definitions, sources, None) {
+                    self.charge(1)?;
+                    let Some(source) = input else { continue };
+                    let index = branch;
+                    branch += 1;
                     let position = self.query_order(QueryOrder::Ordinal(index as u64))?;
                     for row in rows(source)? {
                         let order =
@@ -412,8 +418,18 @@ impl<'p> Machine<'p, '_, '_> {
                         self.push_query_row(
                             &mut output,
                             QueryRow {
+                                id: if seen.insert(row.id) {
+                                    row.id
+                                } else {
+                                    commonfabric_core_ir::identity::union_duplicate(
+                                        self.environment.identity,
+                                        nodes.len(),
+                                        row.id,
+                                        index,
+                                    )
+                                },
                                 order,
-                                ..row.clone()
+                                record: row.record.clone(),
                             },
                         )?;
                     }

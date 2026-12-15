@@ -929,7 +929,7 @@ pub fn language() -> Table {
     let mut standard: Names<Names<Operation>> = Names::new();
     // Positional signatures use n (number), i (bigint), s (string),
     // r (string or regex), k (key), t (element), c (concat input),
-    // f (callback), v (inferred value). A suffix ? or * controls arity.
+    // f (callback), N (number or undefined), v (inferred value). A suffix ? or * controls arity.
     // A missing library ID denotes a compiler intrinsic.
     for (owner, name, signature, writes, op) in [
         ("String", "length", ":number", false, Some(Op::StringLength)),
@@ -1123,28 +1123,28 @@ pub fn language() -> Table {
         (
             "NumberConstructor",
             "isFinite",
-            "v:boolean",
+            "N:boolean",
             false,
             Some(Op::NumberIsFinite),
         ),
         (
             "NumberConstructor",
             "isInteger",
-            "v:boolean",
+            "N:boolean",
             false,
             Some(Op::NumberIsInteger),
         ),
         (
             "NumberConstructor",
             "isNaN",
-            "v:boolean",
+            "N:boolean",
             false,
             Some(Op::NumberIsNaN),
         ),
         (
             "NumberConstructor",
             "isSafeInteger",
-            "v:boolean",
+            "N:boolean",
             false,
             Some(Op::NumberIsSafeInteger),
         ),

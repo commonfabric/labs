@@ -224,6 +224,18 @@ describe("T-LANG-20", () => {
       expect(printed.exports[name].type_only).toBe(false);
     }
     expect(printed.members).toEqual(expected.members);
+    for (
+      const [index, name] of ["isFinite", "isInteger", "isNaN", "isSafeInteger"]
+        .entries()
+    ) {
+      expect(printed.standard.NumberConstructor[name]).toEqual({
+        signature: "N:boolean",
+        writes: false,
+        library: 44 + index,
+      });
+    }
+    expect(printed.standard.Array.concat.signature).toBe("c*:array");
+    expect(printed.standard.RegExp.test.library).toBe(3);
     // Pin the narrower row component declarations separately from the
     // host's cell-aware JSX attributes. All other entries must agree exactly.
     const rowComponents = {
@@ -394,5 +406,53 @@ describe("T-LANG-20", () => {
       "Text.applyChanges",
       "Writable.set",
     ]);
+  });
+});
+
+describe("T-LANG-3", () => {
+  it("checks the JavaScript results for emoji and Unicode set operations", () => {
+    const emoji = /^\p{RGI_Emoji}$/v;
+    expect(["1️⃣", "🇨🇭", "👨‍👩‍👧‍👦", "👍🏾", "😀😀", "🇨", "a"].map(
+      (text) => emoji.test(text),
+    )).toEqual([true, true, true, true, false, false, false]);
+    expect("abcdef".match(/[[a-z]--[aeiou]]/gv)).toEqual(["b", "c", "d", "f"]);
+    expect("abcdef".match(/[[a-z]&&[def]]/gv)).toEqual(["d", "e", "f"]);
+    expect(/[\q{a|ab}]/v.exec("abc")?.[0]).toBe("ab");
+  });
+
+  it("checks JavaScript numeric predicates and signed integer comparisons", () => {
+    const values = [1, 1.5, NaN, Infinity, -Infinity, undefined];
+    expect(
+      values.map((
+        n,
+      ) => [
+        Number.isFinite(n),
+        Number.isInteger(n),
+        Number.isNaN(n),
+        Number.isSafeInteger(n),
+      ]),
+    ).toEqual([
+      [true, true, false, true],
+      [true, false, false, false],
+      [false, false, true, false],
+      [false, false, false, false],
+      [false, false, false, false],
+      [false, false, false, false],
+    ]);
+    expect([9n, 10n, 11n].map((count) => [count < 10n, count === 10n])).toEqual(
+      [[true, false], [false, true], [false, false]],
+    );
+  });
+});
+
+describe("T-VIEW-25", () => {
+  it("retains both occurrences where reply windows overlap", () => {
+    const replies = Array.from({ length: 101 }, (_, id) => ({ id }));
+    const older = replies.slice(0, 2);
+    const latest = replies.slice(-100);
+    const rows = older.concat(latest);
+    expect(rows).toEqual([...older, ...latest]);
+    expect(rows[1]).toBe(rows[2]);
+    expect(rows.length).toBe(102);
   });
 });

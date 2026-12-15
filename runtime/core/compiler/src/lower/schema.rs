@@ -311,14 +311,10 @@ pub(super) fn inventory(
     }
     // A reference shares the relation of its collection even when the
     // referring field comes first. A standalone row owns a separate scope.
-    let mut known = Set::new();
-    for row in rows.values() {
-        if let Some(key) = &row.key
-            && !known.insert(key.clone())
-        {
-            return Err("ambiguous collection for a row type".into());
-        }
-    }
+    let mut known = rows
+        .values()
+        .filter_map(|row| row.key.clone())
+        .collect::<Set<_>>();
     // A named record used only inside another row (for example an audit
     // payload) is inline. Collections and standalone bindings establish
     // identity. References to them share a single durable type.
@@ -1042,6 +1038,11 @@ impl Lower<'_, '_> {
                 }
             }
         }
+        // A row reference names one storage relation. If two collections
+        // share a declaration, only a value from a particular collection
+        // identifies the relation. A bare use of the type is a record.
+        let mut reserved = Map::new();
+        let mut ambiguous = Set::new();
         // Reserve row indices first so recursive edges terminate at a reference.
         for row in &rows {
             if let Some(key) = &row.key {
@@ -1050,8 +1051,18 @@ impl Lower<'_, '_> {
                 self.plan.types.push(TypeDef::FunctionLocal {
                     ty: commonfabric_core_ir::plan::FunctionType::Null,
                 });
-                self.row_types.insert(key.clone(), (id, row.fields.clone()));
+                reserved.insert(row.path.clone(), id);
+                if self
+                    .row_types
+                    .insert(key.clone(), (id, row.fields.clone()))
+                    .is_some()
+                {
+                    ambiguous.insert(key.clone());
+                }
             }
+        }
+        for key in ambiguous {
+            self.row_types.remove(&key);
         }
         // Install referenced schemas before any input that uses them.
         let mut rows = rows;
@@ -1169,8 +1180,7 @@ impl Lower<'_, '_> {
             let definition = TypeDef::Row {
                 fields: fields.iter().map(|(&id, d)| (id, d.ty.clone())).collect(),
             };
-            let row_type = if let Some(key) = &row.key {
-                let id = self.row_types[key].0;
+            let row_type = if let Some(&id) = reserved.get(&row.path) {
                 self.plan.types[id.0 as usize] = definition;
                 id
             } else {

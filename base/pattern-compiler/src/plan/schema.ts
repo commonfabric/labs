@@ -258,6 +258,13 @@ const constant = tagged({
     dotAll: bool,
     unicode: bool,
   }],
+  RegexSets: [2, {
+    source: text,
+    global: bool,
+    ignoreCase: bool,
+    multiline: bool,
+    dotAll: bool,
+  }],
 });
 
 /** Constant. */

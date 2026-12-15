@@ -145,19 +145,91 @@ pub struct UnionElement<T> {
     pub element: Element<T>,
 }
 
-/// Carries changed occurrences into a union without reading unchanged branches.
-pub fn union<T>(
-    branches: impl IntoIterator<Item = (usize, Vec<Change<Element<T>>>)>,
-) -> impl Iterator<Item = Change<UnionElement<T>>> {
-    branches.into_iter().flat_map(|(branch, changes)| {
-        changes.into_iter().map(move |Change { before, after }| {
-            let tag = |element| UnionElement { branch, element };
-            Change {
-                before: before.map(tag),
-                after: after.map(tag),
+/// Stores occurrences by incoming identity. A change in one branch can
+/// promote or demote an unchanged occurrence in a different branch.
+pub struct Union<T>(BTreeMap<Id, BTreeMap<usize, T>>);
+
+impl<T> Default for Union<T> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+
+impl<T: Clone + PartialEq> Union<T> {
+    /// Applies a batch atomically, pairing transitions by output identity.
+    /// The order key is the branch followed by the order carried by T.
+    pub fn update(
+        &mut self,
+        space: &SpaceIdentity,
+        node: usize,
+        branches: impl IntoIterator<Item = (usize, Vec<Change<Element<T>>>)>,
+    ) -> Result<Vec<Change<UnionElement<T>>>, Refusal> {
+        let mut edits = BTreeMap::<Id, BTreeMap<usize, Change<T>>>::new();
+        for (branch, changes) in branches {
+            for change in changes {
+                for (image, item) in [(Image::Before, change.before), (Image::After, change.after)]
+                {
+                    if let Some(row) = item {
+                        edits
+                            .entry(row.id)
+                            .or_default()
+                            .entry(branch)
+                            .or_default()
+                            .set(image, row.value)?;
+                    }
+                }
             }
-        })
-    })
+        }
+        let mut output = BTreeMap::<Id, Change<_>>::new();
+        let mut staged = Vec::new();
+        for (input, changes) in edits {
+            let mut occurrences = self.0.get(&input).cloned().unwrap_or_default();
+            let mut record = |image, rows: &BTreeMap<usize, T>| -> Result<(), Refusal> {
+                for (index, (&branch, value)) in rows.iter().enumerate() {
+                    let id = if index == 0 {
+                        input
+                    } else {
+                        commonfabric_core_ir::identity::union_duplicate(space, node, input, branch)
+                    };
+                    output.entry(id).or_default().set(
+                        image,
+                        UnionElement {
+                            branch,
+                            element: Element {
+                                id,
+                                value: value.clone(),
+                            },
+                        },
+                    )?;
+                }
+                Ok(())
+            };
+            record(Image::Before, &occurrences)?;
+            for (branch, change) in changes {
+                if occurrences.remove(&branch) != change.before {
+                    return Err(Refusal::InvalidInput);
+                }
+                if let Some(value) = change.after {
+                    occurrences.insert(branch, value);
+                }
+            }
+            record(Image::After, &occurrences)?;
+            staged.push((input, occurrences));
+        }
+        for (input, occurrences) in staged {
+            if occurrences.is_empty() {
+                self.0.remove(&input);
+            } else {
+                self.0.insert(input, occurrences);
+            }
+        }
+        let mut changes: Vec<_> = output
+            .into_values()
+            .filter(|change| change.before != change.after)
+            .collect();
+        changes.sort_by_key(|c| c.after.as_ref().or(c.before.as_ref()).unwrap().branch);
+        Ok(changes)
+    }
 }
 
 /// Probes the existing opposite-side equality index in either source image.

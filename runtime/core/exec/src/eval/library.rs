@@ -29,33 +29,17 @@ pub(crate) fn run(
     fuel.charge(1).map_err(fault)?;
     let (pattern, flags);
     let regex = match regex {
-        Some(Constant::Regex {
-            source,
-            global,
-            ignore_case,
-            multiline,
-            dot_all,
-            unicode,
-        }) => {
+        Some(constant) => {
+            let source;
+            (source, flags) = constant.regexp().ok_or(RunFault::InvalidPlan)?;
             fuel.charge(source.index_key().len() as u64)
                 .map_err(fault)?;
             pattern = source.to_utf16();
-            flags = [
-                (b'g', global),
-                (b'i', ignore_case),
-                (b'm', multiline),
-                (b's', dot_all),
-                (b'u', unicode),
-            ]
-            .into_iter()
-            .filter_map(|(flag, on)| on.then_some(flag as u16))
-            .collect::<Vec<_>>();
             Some(RegExp {
                 source: &pattern,
                 flags: &flags,
             })
         }
-        Some(_) => return Err(RunFault::InvalidPlan),
         None => None,
     };
     let data = try_map(args, to_data)?;

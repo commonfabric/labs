@@ -230,6 +230,7 @@ use commonfabric_core_kernel::{IntegrityAtom, TimedLabel};
 /// Owns only authenticated inputs and the admitted snapshot. All mutations and
 /// projections run through the executable decoded from the compiler response.
 struct Survey {
+    children: PlanTable<Id, World>,
     library: Vec<(InstalledPlan, ViewId)>,
     plan: ExecutablePlan,
     lock: PlanLock,
@@ -443,6 +444,7 @@ impl Survey {
             }
         }
         Self {
+            children: Default::default(),
             library,
             plan,
             lock,
@@ -916,6 +918,7 @@ fn topics_dispatches_tagged_actions_and_projects_activity() {
 }
 
 struct Snapshot<'a> {
+    children: &'a PlanTable<Id, World>,
     plan: &'a ExecutablePlan,
     library: &'a [(InstalledPlan, ViewId)],
     world: &'a World,
@@ -988,7 +991,12 @@ impl render::Snapshot for Snapshot<'_> {
         Ok(render::ChildSnapshot {
             installed,
             view: *view,
-            world: self.world,
+            world: match key {
+                render::ChildKey::Application {
+                    owner: Some(owner), ..
+                } => self.children.get(owner).unwrap_or(self.world),
+                _ => self.world,
+            },
             instance,
             provider: None,
         })
@@ -1051,6 +1059,7 @@ impl Survey {
             &authority,
         );
         let snapshot = Snapshot {
+            children: &self.children,
             plan: &self.plan,
             library: &self.library,
             world: &self.world,
@@ -3597,4 +3606,241 @@ fn fixed_precision_uses_binary64_values_and_checks_the_truncated_precision() {
             Err(RunFault::Range)
         );
     }
+}
+
+#[test]
+fn t_lang_3_stored_comparisons_and_computed_number_tests() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern, type PatternState} from '@commonfabric/pattern-language';
+        export const App=pattern((s:PatternState<{count:bigint; n:number; maybe?:number; text:string}>)=>({
+            less:s.count<10n, equal:s.count===10n, minimum:s.count>=-9223372036854775808n,
+            emoji:/^\p{RGI_Emoji}$/v.test(s.text),
+            stored:[Number.isFinite(s.n), Number.isInteger(s.n), Number.isNaN(s.n), Number.isSafeInteger(s.n)],
+            computed:[Number.isFinite(s.n+0), Number.isInteger(s.n+0), Number.isNaN(s.n+0), Number.isSafeInteger(s.n+0)],
+            optional:[Number.isFinite(s.maybe), Number.isInteger(s.maybe), Number.isNaN(s.maybe), Number.isSafeInteger(s.maybe)]
+        }));
+    "#,
+    );
+    for count in [i64::MIN, 9, 10, i64::MAX] {
+        app.set_input("count", Value::Int(count));
+        assert_eq!(app.output("less"), Value::Bool(count < 10));
+        assert_eq!(app.output("equal"), Value::Bool(count == 10));
+        assert_eq!(app.output("minimum"), Value::Bool(true));
+    }
+    for (s, yes) in [
+        ("1️⃣", true),
+        ("🇨🇭", true),
+        ("👨‍👩‍👧‍👦", true),
+        ("👍🏾", true),
+        ("😀😀", false),
+        ("🇨", false),
+        ("x", false),
+    ] {
+        app.set_input("text", text(s));
+        assert_eq!(app.output("emoji"), Value::Bool(yes));
+    }
+    let results = |value: Value| {
+        let Value::Array(values) = value else {
+            panic!()
+        };
+        values
+            .iter()
+            .map(|v| *v.value == Value::Bool(true))
+            .collect::<Vec<_>>()
+    };
+    app.set_input("maybe", Value::Undefined);
+    assert_eq!(results(app.output("optional")), [false; 4]);
+    for (n, expected) in [
+        (1., [true, true, false, true]),
+        (1.5, [true, false, false, false]),
+        (f64::NAN, [false, false, true, false]),
+        (f64::INFINITY, [false; 4]),
+        (f64::NEG_INFINITY, [false; 4]),
+        (9007199254740992., [true, true, false, false]),
+    ] {
+        app.set_input("n", number(n));
+        app.set_input("maybe", number(n));
+        for name in ["stored", "computed", "optional"] {
+            assert_eq!(results(app.output(name)), expected, "{name} {n}");
+        }
+    }
+}
+
+#[test]
+fn t_view_25_thread_windows_keep_keyed_mounts() {
+    for expression in ["older.concat(latest)", "[...older,...latest]"] {
+        let mut app = Survey::source(&format!(
+            r#"
+            import {{pattern, type PatternState, UI}} from '@commonfabric/pattern-language';
+            interface Reply {{ n:number }}
+            export const List=pattern((s:PatternState<{{items:Reply[]; count:number}}>)=>{{
+                const older=s.items.slice(0,s.count);
+                const latest=s.items.slice(-100);
+                return {{replies:{expression},numbers:{expression}.map(r=>r.n),[UI]:<ul>{{{expression}.map(r=><li>{{r.n}}</li>)}}</ul>}};
+            }});
+        "#
+        ));
+        let mut tree = render::Composition::default();
+        let paint = |app: &mut Survey, tree: &mut render::Composition| {
+            app.paint(tree)
+                .into_iter()
+                .filter_map(|cmd| match cmd {
+                    render::Command::Render(change) => Some(change),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        app.set_input("count", number(2.));
+        let mut rows = vec![];
+        for i in 1..=101 {
+            rows.push(
+                app.supply("items", i, &[("n", app.value(number(i.into())))])
+                    .id,
+            );
+        }
+        let items = inserted_items(paint(&mut app, &mut tree));
+        assert_eq!(items.len(), 102);
+        assert_eq!(app.outputs("replies").len(), 102);
+        assert_eq!(
+            app.outputs("numbers"),
+            (1..=2)
+                .chain(2..=101)
+                .map(|n| number(n as f64))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(items[1].0, rows[1]);
+        assert_ne!(items[2].0, rows[1]);
+        assert_ne!(items[1].1, items[2].1);
+        assert_eq!(
+            items[3..].iter().map(|item| item.0).collect::<Vec<_>>(),
+            rows[2..]
+        );
+        rows.push(
+            app.supply("items", 102, &[("n", app.value(number(102.)))])
+                .id,
+        );
+        let changes = paint(&mut app, &mut tree);
+        assert!(
+            changes
+                .iter()
+                .any(|c| matches!(c,render::Change::ListRemove{key,..} if *key==items[2].0))
+        );
+        rows.push(
+            app.supply("items", 103, &[("n", app.value(number(103.)))])
+                .id,
+        );
+        app.set_input("count", number(3.));
+        let changes = paint(&mut app, &mut tree);
+        assert!(!changes.iter().any(|c| matches!(
+            c,
+            render::Change::ListRemove { .. } | render::Change::ListMove { .. }
+        )));
+        app.set_input("count", number(4.));
+        let changes = paint(&mut app, &mut tree);
+        assert!(
+            !changes
+                .iter()
+                .any(|c| matches!(c, render::Change::ListMove { .. }))
+        );
+    }
+}
+
+#[test]
+fn t_view_25_per_session_flag_follows_the_owner() {
+    let mut request = composites::home();
+    request.modules.insert(
+        "main.tsx".into(),
+        r#"
+        import {pattern, type PatternState, UI} from '@commonfabric/pattern-language';
+        import {type Reply, Card} from './index';
+        export const List=pattern((s:PatternState<{items:Reply[]; count:number}>)=>{
+            const older=s.items.slice(0,s.count);
+            const latest=s.items.slice(-100);
+            return {[UI]:<ul>{older.concat(latest).map(r=><li>{r.n}<Card/></li>)}</ul>};
+        });
+    "#
+        .into(),
+    );
+    request.modules.insert("library.tsx".into(),r#"
+        import {pattern, handler,type PatternState,type Default,type PerSession,UI} from '@commonfabric/pattern-language';
+        export interface Reply {n:number}
+        interface S {flag:PerSession<Default<boolean,false>>}
+        const select=handler<void,S>((_,s)=>{s.flag=true;});
+        export const Card=pattern((s:PatternState<S>)=>({
+            select:select(s), [UI]:<button onClick={select(s)}>{s.flag ? "set" : "clear"}</button>
+        }));
+    "#.into());
+    let mut app = Survey::compile(request);
+    app.set_input("count", number(1.));
+    let mut tree = render::Composition::default();
+    for i in 1..=101 {
+        app.supply("items", i, &[("n", app.value(number(i.into())))]);
+    }
+    let owner = Id::from_bytes([2; 32]);
+    let owners = |commands: &[render::Command]| {
+        commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                render::Command::MountSlot {
+                    key:
+                        render::ChildKey::Application {
+                            owner: Some(key), ..
+                        },
+                    instance,
+                    ..
+                } => Some((*key, *instance)),
+                _ => None,
+            })
+            .collect::<PlanTable<_, _>>()
+    };
+    let mounts = owners(&app.paint(&mut tree));
+    let instance = mounts[&owner];
+    let child = app.library[0].0.verified();
+    let handler = *child.executable().handlers.keys().next().unwrap();
+    let hash = child.hash();
+    let original = app.world.clone();
+    app.dispatch(Some(hash), handler, app.record(vec![]), app.labels.public())
+        .unwrap();
+    app.children
+        .insert(owner, std::mem::replace(&mut app.world, original));
+    rendered(&app.paint(&mut tree), text("set"));
+    app.set_input("count", number(2.));
+    let overlap = app.paint(&mut tree);
+    let extra = owners(&overlap);
+    assert_eq!(extra.len(), 1);
+    assert!(!extra.contains_key(&owner));
+    rendered(&overlap, text("clear"));
+    app.supply("items", 102, &[("n", app.value(number(102.)))]);
+    let after = app.paint(&mut tree);
+    assert!(!owners(&after).contains_key(&owner));
+    assert!(!after.iter().any(|cmd|matches!(cmd,render::Command::Render(render::Change::Unmount{instance:render::InstanceRef::Explicit(id)}) if *id==instance)));
+    let refreshed = app.paint(&mut render::Composition::default());
+    rendered(&refreshed, text("set"));
+}
+
+#[test]
+fn t_view_25_distinct_collections_and_nested_windows() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern, type PatternState, UI} from '@commonfabric/pattern-language';
+        interface Reply {n:number}
+        export const List=pattern((s:PatternState<{left:Reply[];right:Reply[]}>)=>({
+            numbers:s.left.concat(s.right).map(r=>r.n),
+            [UI]:<ul>{s.left.concat(s.left).slice(0,2).concat(s.left).map(r=><li>{r.n}</li>)}</ul>
+        }));
+    "#,
+    );
+    app.supply("left", 7, &[("n", app.value(number(7.)))]);
+    app.supply("right", 2, &[("n", app.value(number(2.)))]);
+    assert_eq!(app.outputs("numbers"), vec![number(7.), number(2.)]);
+    let commands = app.paint(&mut render::Composition::default());
+    let keys = commands
+        .iter()
+        .filter_map(|c| match c {
+            render::Command::Render(render::Change::ListInsert { key, .. }) => Some(*key),
+            _ => None,
+        })
+        .collect::<PlanKeys<_>>();
+    assert_eq!(keys.len(), 3);
 }

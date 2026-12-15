@@ -98,6 +98,31 @@ tagged! {
     } operands([const { QueryEdge { node: NodeId(0), row_type: TypeId(0) } }; 2])
 }
 
+/// Walks adjacent unions in source order. Each step visits one graph edge
+/// so callers can charge for shared subgraphs even when the inputs are empty.
+/// A listing boundary consumes the already filtered result.
+pub fn union_inputs<'a>(
+    nodes: &'a [QueryNode],
+    sources: &'a [QueryEdge],
+    listing: Option<NodeId>,
+) -> impl Iterator<Item = Option<&'a QueryEdge>> {
+    let mut stack = vec![sources.iter()];
+    std::iter::from_fn(move || {
+        loop {
+            if let Some(edge) = stack.last_mut()?.next() {
+                if Some(edge.node) != listing
+                    && let Operator::Union { sources } = &nodes[edge.node.0 as usize].operator
+                {
+                    stack.push(sources.iter());
+                    return Some(None);
+                }
+                return Some(Some(edge));
+            }
+            stack.pop();
+        }
+    })
+}
+
 record! {
     IndexedSearchSource {
         from: QueryEdge,
