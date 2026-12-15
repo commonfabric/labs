@@ -2311,3 +2311,31 @@ async fn agent_29_a_tool_described_again_as_a_change_nothing_bounds_is_no_longer
         .count();
     assert_eq!(described, 1);
 }
+
+#[tokio::test]
+async fn tool_1_a_provider_that_does_not_open_refuses_the_session_or_is_left_out() {
+    // A provider the profile requires refuses the session.
+    let world = World::new(profile(), vec![look()]);
+    *world.kit.broken.lock().unwrap() = true;
+    let refused = world.harness.open(world.request("one")).await.unwrap_err();
+    assert_eq!(refused.class, Class::configuration());
+    assert!(world.store.sessions().unwrap().is_empty());
+
+    // One it does not require is left out, and the snapshot says why.
+    let mut optional = profile();
+    optional.providers[0].required = false;
+    let world = World::new(optional, vec![look()]);
+    *world.kit.broken.lock().unwrap() = true;
+    let session = world.open("one").await;
+
+    let snapshot = world.store.session(&session).unwrap().unwrap().snapshot;
+    assert_eq!(
+        snapshot.providers[0].state,
+        harness_records::snapshot::ProviderState::LeftOut {
+            reason: "The kit's provider does not open.".into()
+        }
+    );
+    assert_eq!(snapshot.tools.len(), 1);
+    // The operator's detail of the fault is not in the snapshot.
+    assert!(!format!("{snapshot:?}").contains("operator's detail"));
+}
