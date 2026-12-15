@@ -166,12 +166,13 @@ State is declared by TypeScript types, and by nothing else.
   `string`, a decimal, bytes, `Principal`, a `Vector` (SEARCH-6), a
   reference to an instance typed by an interface it exports (LANG-62), a
   pattern reference (LANG-86), a text field and an anchor (LANG-94), a
-  literal union, a record of fields, an array of values, a tagged union
-  of records, another row type, an array of a row type, or one of these
-  wrapped in a scope, a default, or a policy type. The wrappers nest in
-  one order, from the outside in: a wish (LANG-113), the scope type,
-  `Writable`, the policy types, the default, and the field's own type.
-  Each is optional, and a field has at most one scope and one default.
+  blob reference (LANG-124), a literal union, a record of fields, an
+  array of values, a tagged union of records, another row type, an array
+  of a row type, or one of these wrapped in a scope, a default, or a
+  policy type. The wrappers nest in one order, from the outside in: a
+  wish (LANG-113), the scope type, `Writable`, the policy types, the
+  default, and the field's own type. Each is optional, and a field has
+  at most one scope and one default.
   Another order is a compile error that shows the field's type in this
   order. A row may hold nested records, tagged unions, and arrays of
   values, to any depth, as `address: { street, city }` in a person's
@@ -182,7 +183,11 @@ State is declared by TypeScript types, and by nothing else.
   a profile for a name to show. No expression reads its text, builds one
   from a string, or turns one into a string, so a record such as a
   membership holds who the member is without holding an identifier as text
-  or a copy of a name.
+  or a copy of a name. `String(p)`, a template literal that holds a
+  principal, and a comparison of one with a string are compile errors. A
+  view shows a principal's identifier, and takes one that a person types,
+  through the two controls of CLIENT-91, and neither gives the pattern's
+  code its text.
 - **LANG-10.** A field typed as another row type is a reference to that row.
   A reference is obtained from an input, from a row the code read, or from a
   row the code created. No expression builds one from a string, a number, or
@@ -290,7 +295,10 @@ meanings: `Confidential`, `Integrity`, `RequiresIntegrity`,
 `AnyOf`, `ExactCopy`, and the atom constructors. This module adds no policy
 semantics. What a declaration decides is the CFC specification's, and how it
 is represented and enforced is in
-[Labels and policy](08-labels-and-policy.md#policy-representation).
+[Labels and policy](08-labels-and-policy.md#policy-representation). The
+three types that say who writes a field, `WriteAuthorizedBy`,
+`TrustedActionWrite`, and `WritePolicyAnyOf`, are written as LANG-120 and
+LANG-121 say, and what they decide is §8.15 of that specification.
 
 One wrapper of a handler's event type is not a policy type. `AdmitsSender`
 states that the verb admits a principal whose role is `sender`, and
@@ -326,6 +334,69 @@ states that the verb admits a principal whose role is `sender`, and
   the workload patterns use the restrictive defaults. A default that every
   surveyed pattern overrides is recorded by the survey as a finding against
   the default.
+- **LANG-120.** Who writes a field is declared by type.
+  `WriteAuthorizedBy<T, typeof h>` declares that the handler `h` writes
+  the field and that no other code does (§8.15.1 of the CFC
+  specification). On a field of a row type it governs that field in every
+  row. On a collection it governs adding a row to it, removing one from
+  it, and moving one in it. `WritePolicyAnyOf<T, [P, Q]>` lists several
+  such policies over `unknown`, and a write is admitted when one of them
+  admits it whole. A handler names itself in its own state's types
+  through the written type of its `const` (LANG-102). A write by any
+  other handler is a compile error at the write (LANG-80), and the commit
+  check refuses it in a plan the compiler did not emit (LABEL-103).
+- **LANG-121.** `TrustedActionWrite<T, typeof h>` declares what
+  `WriteAuthorizedBy<T, typeof h>` declares, and also that a write is
+  admitted only in an event that carries evidence of a person's gesture
+  on a reviewed action of `h` (§8.15.9, CLIENT-65). It takes no name for
+  the action or for the surface (LANG-23). The action is an event binding
+  of `h` in a view (LANG-122), and the surface is the template that holds
+  the binding, which a trust statement endorses by its hash (CLIENT-70).
+  An event that another handler sends, a rule's firing, an effect's
+  response, an event from a guest frame, an event to `h` as an exported
+  verb from a tool, and an event from a session with an `acts-for` link
+  carry no such evidence, so none of them writes the field. A pattern
+  writes one handler for each act a person reviews, such as sending,
+  editing, and removing a message, and a field that several acts write
+  lists each under `WritePolicyAnyOf`. `AuthoredByCurrentUser` over such
+  a field then says that the principal's own gesture wrote it. How the
+  type names its surface is proposed, and is a row of
+  [Rulings needed](08-labels-and-policy.md#rulings-needed).
+- **LANG-122.** An event attribute bound to a handler that a
+  `TrustedActionWrite` names is a _reviewed action_. Its element takes
+  the attribute `discloses`, an array of view values, as
+  `discloses={[state.title, member.name]}`. They are the action's
+  disclosure set: what the person has to have seen for the gesture to
+  mean what the surface says. Each disclosed value fills a hole of the
+  same template that shows it, in the same item where the action sits in
+  a list. Each argument of the binding (LANG-56) reads only the rows of
+  the lists the element sits in, values of the disclosure set, where a
+  row counts as disclosed when a field of it is, and the component's own
+  event, which is what the person entered. The state the handler is
+  applied to is bound by reference and is not an argument (LANG-111). A
+  disclosed value with no hole, and an argument that reads anything
+  else, are compile errors. An action with no `discloses` discloses
+  nothing, and its arguments are then the rows of its lists and what the
+  person entered. The rule on arguments is proposed, and is a row of
+  [Rulings needed](08-labels-and-policy.md#rulings-needed).
+
+An invented example: a tasting room where a note is added only by a
+person's own gesture on the room's form.
+
+```text
+const addNote = handler<{ text: string }, Pick<RoomState, "notes">>(
+  ({ text }, state, { issuer }) => {
+    state.notes.push({ taster: issuer, text });
+  },
+);
+
+interface RoomState {
+  title: string;
+  notes: TrustedActionWrite<Note[], typeof addNote>;
+}
+
+<cf-submit-input discloses={[state.title]} onSubmit={addNote(state)} />
+```
 
 ### Handlers
 
@@ -757,11 +828,41 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   LANG-58). Each call makes a new instance. The result is a reference to
   the instance, typed by `Output`, and it is a member like any other of a
   collection typed by that interface (LANG-62).
-- **LANG-89.** In a view, a pattern reference read from a row is applied
-  as an element, as `rows.map((row) => <row.kind flavor={row.flavor} />)`.
-  It is a sub-pattern applied per row (LANG-54): no instance is made, and
-  its state belongs to the row, kept apart for each plan the row has
-  named.
+- **LANG-89.** In a view, a pattern reference is applied as an element.
+  The element is named by the path that reads the reference, as
+  `<state.editor text={draft} />` for an input and
+  `rows.map((row) => <row.kind flavor={row.flavor} />)` for a field of a
+  row, or by a `const` that holds what such a path reads. The reference
+  is an input of the pattern, a field of its state, or a field of a row.
+  The site is a sub-pattern (LANG-54), and no instance is made. Inside a
+  `map` its state belongs to the row. Anywhere else its state belongs to
+  the instance whose view applies it. In both, state is kept apart for
+  each site and for each plan the reference has named there (DATA-77). A
+  pattern function that reads the outputs or the verbs of what it applies
+  calls the reference with its remaining inputs, as
+  `const editor = state.editor({ text: draft })`. That applies it once in
+  the same way, and gives its outputs, its verbs, and its view, as
+  calling a pattern by its name does (LANG-58).
+- **LANG-119.** A site that applies a pattern reference is checked in
+  two parts. When the host is compiled, the site's interface is the
+  reference's type: the attributes are checked against `Input`, and the
+  host reads only what `Output` declares (LANG-109, PLAN-88). A reference
+  whose type includes `undefined` is narrowed before it is applied
+  (LANG-106), so an optional input that nothing binds applies nothing and
+  the host says what is shown in its place. An element with children is a
+  compile error, because a view value is not an input (LANG-52): a host
+  hands content over as a value, a reference, a verb reference
+  (LANG-111), or another pattern reference. When the site first applies a
+  plan, the core checks that plan against the site's interface
+  (DATA-74). A plan that fails leaves that one site unavailable with the
+  reason `error` (VIEW-79) and changes nothing else in the view. Each
+  element and each call is a site of its own, so two sites that read one
+  reference keep separate state. The pattern applied runs under its own
+  plan. Its handlers count that plan in their integrity and not the
+  host's, a write through an input the host passed is decided at commit
+  against what the host's reference requires (LABEL-46, LABEL-47), and
+  applying a reference lends it nothing (DATA-75). What the site shows
+  carries the reference's label in its existence (DATA-76).
 - **LANG-90.** The spellings `PatternRef` and `bind` are placeholders that
   [the language survey](#the-language-survey) settles. A handler applied
   to its state, as `rate({ ratings })`, stays the form for a handler, and
@@ -783,6 +884,56 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   no guard needs none: it waits or propagates, and the view shows nothing
   at that position. A guard is how a view shows "Loading" or an error. The
   spellings are placeholders.
+- **LANG-123.** `principalOf(value, kind)` gives the principal that the
+  label of `value` attests, or `undefined`. `kind` is the literal
+  `"authored-by"` or `"represents-principal"`. The result is the
+  principal `p` for which the value carries the atom of that kind with
+  the subject `p`, as `hasIntegrity` would test it (LANG-91), where one
+  principal and no second does. `value` is a field, a row, or a
+  reference, in this space or in another, and the label is the one the
+  value has at the read (LABEL-92), so a row's label is over the fields
+  that the reader's type names. A value that is unavailable gives a
+  result that is unavailable for the same reason (VIEW-80). A handler and
+  a derived value both call it, and a derived value is computed again
+  when the label changes. It is how a pattern learns whose profile a
+  reference names: a handler compares
+  `principalOf(profile, "represents-principal")` with `issuer`, or with a
+  principal an event names, before it acts on the profile (LANG-34). The
+  core writes these atoms, for the acting principal, on a field declared
+  `AuthoredByCurrentUser` or `RepresentsCurrentUser`, and no code of a
+  pattern supplies a subject. A statement's author is also its `issuer`
+  (LANG-15). The spelling is a placeholder, and this requirement is
+  proposed with LABEL-104.
+- **LANG-124.** `BlobRef` is the type of a blob reference (EFFECT-56): a
+  file's bytes, held outside the row. It is a field's type, an element
+  of an array, an event's argument, and an output. `file.type` is its
+  media type, a `string`, and `file.size` is its size in bytes, a
+  `number`. Two are compared with `===`. No expression reads the hash or
+  the bytes. The event of the file control carries, for each file a
+  person picked, the name the person's device gave it and its `BlobRef`
+  (CLIENT-92), and a handler stores a file as a row with whatever fields
+  the pattern chooses, as `files.push({ name, file })`. An image, an
+  audio or a video element, and a download control take a `BlobRef`
+  where they take a source. The spelling is a placeholder.
+- **LANG-125.** `myRole()` gives the reader's role in the space the
+  instance is in, and `myRole(ref)` gives the reader's role in the space
+  that holds the instance or the row `ref` names. Its type is
+  `"sender" | "reader" | "writer" | "owner"`. A view and a derived value
+  call it, and the reader is the viewer. It is a read of the `me` view of
+  that space's instance
+  ([SPACE-16](21-spaces-and-membership.md#the-space-instance)), so it
+  changes when the role does, and it is evaluated for each viewer as a
+  field of the user scope is. Through a reference into a space where the
+  viewer has no role it is unavailable as `refused` (XSPACE-56). The
+  value is confidential to the viewer, as the row of `me` it reads is
+  given to that principal alone. A call in a handler or in a rule is a
+  compile error. What a principal may send is the role its verb declares
+  ([SHARE-14, SHARE-23](23-sharing-and-invitations.md#sending-without-reading)),
+  and what a handler decides about a person it decides from `issuer` and
+  the pattern's own rows (LANG-30). No expression reads another
+  principal's role, the list of members, or whether a space was deleted
+  (SPACE-21, SPACE-23), and none makes a space or changes its members
+  (CLIENT-93). The spelling is a placeholder.
 - **LANG-64.** A pattern that returns a record built from its inputs, its
   stored fields, and its derived values exports each as an output. A reader
   of an output does not declare whether the field behind it is stored,
@@ -838,6 +989,7 @@ a checker of its own, by the rules of this section.
   | An interface (LANG-8), as the type of a value | `Row` |
   | An array of a row type, in declared state or as an input | `Collection` |
   | `Writable<T>` | `FieldRef` |
+  | `BlobRef` | `Blob` (LANG-124) |
   | `Verb<Event>` | `VerbRef` (LANG-111) |
   | A function type, as the type of an input (LANG-60) | `QueryRef` |
   | `Map<K, V>` and `Set<T>`, local to a function | `Map`, `Set` |
@@ -982,12 +1134,17 @@ a checker of its own, by the rules of this section.
 
 - **LANG-67.** `number` is a JavaScript number. `bigint` is a signed 64-bit
   integer, and an operation whose result leaves that range is a fault. A
-  decimal is a library type with a stated scale and explicit rounding. Each
-  numeric type has one representation.
+  `bigint` literal is written with the suffix `n`, as `10n`, and one
+  outside that range is a compile error. A decimal is a library type with
+  a stated scale and explicit rounding. Each numeric type has one
+  representation.
 - **LANG-68.** An operation that mixes two numeric types is a compile error.
-  A conversion is written: `Number(n)`, `BigInt(x)`, or the decimal type's
-  constructors. A conversion that cannot be exact where exactness is
-  required is a fault.
+  A comparison is such an operation. `<`, `<=`, `>`, `>=`, `===`, and
+  `!==` compare two values of one numeric type, so `count < 10n` compares
+  two `bigint` values, and `count < 10` and `count === 10` over a `bigint`
+  are compile errors that offer `10n`. A conversion is written:
+  `Number(n)`, `BigInt(x)`, or the decimal type's constructors. A
+  conversion that cannot be exact where exactness is required is a fault.
 - **LANG-69.** `any`, a type the checker cannot resolve, a non-null
   assertion, and a type assertion that the checker cannot prove are compile
   errors. `unknown` is permitted only as the type of an opaque value.
@@ -1023,6 +1180,28 @@ a checker of its own, by the rules of this section.
   repository's rule for an order that is the same on every platform. It
   differs from JavaScript's order for one kind of pair: a character outside
   the basic plane against a character from U+E000 to U+FFFF.
+- **LANG-117.** A regular expression literal takes the flag `v` where it
+  would take `u`, and a literal with both is a compile error, as it is in
+  JavaScript. Under `v` a class may hold nested classes, the difference
+  `--` and the intersection `&&` of two classes, strings written
+  `\q{...}`, and a property of strings, each with the syntax and the
+  meaning ECMAScript gives it. The properties of strings are the seven
+  ECMAScript lists: `Basic_Emoji`, `Emoji_Keycap_Sequence`,
+  `RGI_Emoji_Modifier_Sequence`, `RGI_Emoji_Flag_Sequence`,
+  `RGI_Emoji_Tag_Sequence`, `RGI_Emoji_ZWJ_Sequence`, and `RGI_Emoji`.
+  Each is a finite set of strings, taken from the emoji data of the
+  execution profile's Unicode version (CORE-90), and a class that holds
+  strings matches the longest of them that matches at the position. A
+  match is therefore still bounded as CORE-71 bounds it. A handler tests
+  that a reaction is one emoji with `/^\p{RGI_Emoji}$/v.test(text)`.
+- **LANG-118.** `Number.isFinite`, `Number.isInteger`, `Number.isNaN`, and
+  `Number.isSafeInteger` each take one value typed `number` or
+  `number | undefined`. The value is a constant or is computed, in a
+  handler, a derived value, a predicate, and a view alike. Each returns
+  what JavaScript returns, which is `false` for `undefined`. An argument
+  of any other type is a compile error, because the test would have one
+  result for every value. None of them narrows its argument's type
+  (LANG-106).
 
 ### The standard library
 
@@ -1033,8 +1212,8 @@ not in this table is a compile error that names the method.
 | On | Supported | Not supported |
 | --- | --- | --- |
 | `string` | `length`, index, `at`, `charAt`, `charCodeAt`, `codePointAt`, `slice`, `substring`, `indexOf`, `lastIndexOf`, `includes`, `startsWith`, `endsWith`, `trim`, `trimStart`, `trimEnd`, `toLowerCase`, `toUpperCase`, `padStart`, `padEnd`, `repeat`, `concat`, `split`, `replace`, `replaceAll`, `match`, `matchAll`, `search`, `normalize`, iteration and spread by code point, `+`, template literals, comparison with `<` and `>` | `localeCompare`, `toLocaleLowerCase`, `toLocaleUpperCase`, `substr`, `anchor` and the other HTML methods, a `replace` whose replacement is a function that writes |
-| Regular expressions | Literals of the supported subset, with the flags `g`, `i`, `m`, `s`, `u`; `test`, `exec`; use in `match`, `matchAll`, `replace`, `replaceAll`, `split`, `search` | Backreferences, lookbehind, and any construct without a time bound linear in the input; `new RegExp` on a value that is not a constant; `lastIndex` |
-| `number` | Arithmetic, comparison, `Number(x)`, `Number.isFinite`, `Number.isInteger`, `Number.isNaN`, `Number.isSafeInteger`, `Number.parseFloat`, `Number.parseInt` with a radix, `toFixed`, `toString` with an optional radix, `String(n)` | `toLocaleString`, `toPrecision`, `toExponential`, bitwise operators on `number` |
+| Regular expressions | Literals of the supported subset, with the flags `g`, `i`, `m`, `s`, `u`, and `v` (LANG-117); `test`, `exec`; use in `match`, `matchAll`, `replace`, `replaceAll`, `split`, `search` | Backreferences, lookbehind, and any construct without a time bound linear in the input; `new RegExp` on a value that is not a constant; `lastIndex` |
+| `number` | Arithmetic, comparison, `Number(x)`, `Number.isFinite`, `Number.isInteger`, `Number.isNaN`, and `Number.isSafeInteger` (LANG-118), `Number.parseFloat`, `Number.parseInt` with a radix, `toFixed`, `toString` with an optional radix, `String(n)` | `toLocaleString`, `toPrecision`, `toExponential`, bitwise operators on `number` |
 | `Math` | `abs`, `ceil`, `floor`, `round`, `trunc`, `sign`, `min`, `max`, `sqrt`, `pow`, `hypot`, and `log`, `log2`, `log10`, `exp` through the operation library's own implementations | `random`, and any function whose result the operation library does not fix bit for bit |
 | `bigint` | Arithmetic within 64 bits, comparison, `BigInt(x)`, `String(n)`, `BigInt.asIntN(64, n)` | Mixed arithmetic with `number`, shifts beyond 63 bits |
 | `boolean` | `!`, `&&`, `||`, `??`, `Boolean(x)` on a typed value | |
@@ -1160,7 +1339,16 @@ implementation plan sets out.
   result in a JavaScript engine, and each unsupported method has a fixture
   that fails to compile with a diagnostic naming the method. The numeric
   fixtures include a mixed `number` and `bigint` operation, which fails to
-  compile, and `1 + 0.5`, which gives `1.5`.
+  compile, and `1 + 0.5`, which gives `1.5`. They include `count < 10n`
+  and `count === 10n` over a stored `bigint`, a comparison of a `bigint`
+  with `10`, which fails to compile and offers `10n`, and each of the
+  four tests of LANG-118 over a stored `number`, over a computed one,
+  over not-a-number and both infinities, and over `undefined`. The
+  regular-expression fixtures include `/^\p{RGI_Emoji}$/v` over a keycap,
+  a flag, a family joined by zero-width joiners, a skin-tone modifier,
+  two emoji in a row, a lone regional indicator, and a letter, a class
+  difference and an intersection, and a literal with `u` and `v`
+  together, which fails to compile.
 - **T-LANG-4. Typing.** Fixtures for `any`, an unresolved type, an unproved
   cast, a non-null assertion, a captured variable assigned after capture, a
   call that does not resolve, and a derived value that reaches a write
@@ -1234,6 +1422,44 @@ implementation plan sets out.
   pattern whose exports lack a field of `Output` each fail to compile, with
   the input or the field named. A row's reference applied as an element
   has state per row.
+- **T-LANG-24. A slot.** A composer pattern has an input typed
+  `PatternRef<{ text: Writable<string> }, { title: string }>`. It applies
+  the input as an element outside any list and reads `title` from a call
+  of it. Two hosts bind two editor patterns to the input, and the
+  composer's plan is the same bytes for both. Each editor keeps a
+  `PerSession` flag, and two sites that read the one reference keep
+  separate flags. A host changes its binding to the other editor and
+  back, and the first editor's flag is as it was left. An optional slot
+  that nothing binds shows the host's fallback, and applying it with no
+  narrowing fails to compile, as do an attribute the reference's `Input`
+  lacks and an element with children. A reference to a plan that exports
+  no `title` leaves that site unavailable with the reason `error` and the
+  rest of the view drawn. The editor's handler writes `text`, and the
+  write is refused at commit when the host passed the field with a
+  requirement the editor's plan does not carry.
+- **T-LANG-25. Whose profile.** A room's handler takes a profile
+  reference and a principal in its event, and adds the member only where
+  `principalOf(profile, "represents-principal")` is that principal. It
+  refuses a profile that represents another principal, one that
+  represents none, and one whose fields attest two. A profile kept in
+  another person's space is read through its reference with the same
+  results, and while that space cannot be reached the handler is not run.
+  A view that shows `principalOf(message, "authored-by")` beside each
+  message changes when a message is written again by another principal.
+  `String(viewer)`, a template literal that holds a principal, and
+  `JSON.stringify` of a row that holds one each fail to compile, and the
+  diagnostic names the control that shows an identifier. In plain
+  evaluation `principalOf` reads the labels the harness holds and gives
+  the engine's results.
+- **T-LANG-26. The viewer's own role.** A room's view shows a control
+  where `myRole() === "owner"`. An owner and a writer who read one
+  instance are sent different values for it, and the writer's frame holds
+  nothing of the owner's. A grant that raises the writer to `owner` shows
+  the control on the connection that is open. A list of ten rooms in ten
+  spaces shows `myRole(room)` for each, and a room in a space where the
+  viewer has no role reads as `refused`, in equal bytes with a room whose
+  space was deleted. A call in a handler and one in a rule fail to
+  compile. In plain evaluation the harness states the viewer's role.
 - **T-LANG-18. Kept collections.** `Kept` on a `flatMap` and on a join
   compiles, and plain evaluation gives the same values with the type and
   without it. `Kept` on a value that is not a collection, on a stored

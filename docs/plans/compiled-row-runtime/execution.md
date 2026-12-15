@@ -131,12 +131,27 @@ of the specification is named neither by a work package nor here.
 | T-LANG-16 | M11.1, with its parity harness, for the four workloads. M11.7 for each other pattern on the owner's list. |
 | T-LANG-17 | The language lane's L.11 for the compile errors, and M8.2 for the bakery example in a browser |
 | T-LANG-23 | The language lane's L.11 for the compile errors, L.7 for plain evaluation, and M7.6 for the plan's wishes |
+| T-LANG-24 | The language lane's L.11 for the compile errors, M5.11 for a site owned by an instance, M7.6 for the lowering, and M8.2 for the slot in a browser |
 | T-LANG-22 | The language lane's L.11 for the compile errors, M7.6 for the events through an input, and M8.2 for the button in a browser |
+| T-VIEW-25 | M4.7 for the operator, and M7.3 for the lowering of `concat` and of a spread |
 | T-PLAN-23 | M1.1 |
 | T-CORE-17 | M5.1 writes it. M3.3 owns the point read in the executor, and M7.8 the plan's statement of how a handler reads each collection (PLAN-89). |
 | T-CORE-14 | The package that first adds a compiled function. No milestone of this plan adds one, so the test is written with that change. |
 | T-SERVER-12 | M3.6, with the setup tool that seeds the slice |
 | T-LABEL-11 | M8.6 |
+| T-LANG-26 | The language lane's L.11 for the compile errors, the contracts lane's C.8 for the `me` view, and M8.2 for the view in a browser |
+| T-SHARE-13 | The contracts lane's C.10 |
+| T-SHARE-14 | The contracts lane's C.17 for the run and the room's protocols, and M8.6 for the shell's surface |
+| T-CLIENT-27 | M8.6 |
+| T-EFFECT-20 | M9.3, with the blob connector's upload, receipt, and fetch |
+| T-LABEL-40 | M9.3 |
+| T-CLIENT-26 | M8.3 for the controls, after M9.3 |
+| T-LANG-25 | The language lane's L.11 for the compile errors, L.7 for plain evaluation, M5.6 for the read of a label, and M6.2 for a profile in another space |
+| T-LABEL-39 | M5.6, with the paired worlds of M3.4's harness |
+| T-CLIENT-25 | M8.3 |
+| T-XSPACE-15 | M6.2 on one server, and M10 for the server that is stopped |
+| T-LABEL-38 | The language lane's L.8 for the compile error, M7.7 for the verifier, and M8.6 for the commit check |
+| T-CLIENT-24 | M7.5 for the mark and the compile errors, and M8.6 for the nonce and the evidence |
 | T-LABEL-18 | M3.4 for the slice's policies, and M5.1 for the rest, until M12 removes today's runtime |
 | T-STORE-22 | M2, in the package that writes the event record, and M8.6 for evidence of a gesture |
 | T-STORE-23, T-STORE-24 | M2.1 |
