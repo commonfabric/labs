@@ -132,7 +132,8 @@ agent's work
   decision says what was decided and not what it was decided on
   (AGENT-34). A terminal report as a caller is sent it names each resource
   of TOOL-6 by its kind, how long it is kept, and how it is removed, and
-  not how it is found. A session's state as `session.get` returns it holds
+  not how it is found, and it holds a failure's class, boundary, and
+  message and not the operator's detail (AGENT-14). A session's state as `session.get` returns it holds
   the session's ceiling, which the profile states, and no other label.
   Raw records are reached by `export` alone.
 - **RUN-11.** Opening a session may carry a _caller's record_: one JSON
@@ -341,7 +342,8 @@ Each test runs through
   nothing of its content, and the bytes it receives are the same in two
   worlds that differ only in that content. No message of the control
   protocol other than the response to `export` holds an address, how a
-  resource is found, a label a decision compared other than the session's
+  resource is found, the operator's detail of a failure, a label a
+  decision compared other than the session's
   ceiling, or an entry of the handle table.
 - **T-RUN-7. The caller's record.** An object of the caller's is in the
   snapshot and the export, byte for byte. One over 16 KiB refuses the
