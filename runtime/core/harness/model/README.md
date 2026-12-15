@@ -144,12 +144,21 @@ in its turn is not renewed again, and that refusal fails the run (AGENT-17).
 
 Each `send` is one attempt. A failure whose `retry_after_ms` is present may be
 sent again after that many milliseconds, and any other fails the run. Every
-failure has the class `gateway`, with three exceptions. A refused credential has
+failure has the class `gateway`, with four exceptions. A refused credential has
 the class `credential-refused` (`CREDENTIAL_REFUSED`), whether or not the
 request may be sent again after a renewal. A response the service cut at its
 limit of output has the class `output-limit` (`OUTPUT_LIMIT`) and is not sent
 again (AGENT-20). An attachment that cannot be read keeps the class of the fault
 that read it.
+
+A response that repeats the API key, the access token, or the refresh token it
+was sent, in anything the loop would store or show, fails with the class
+`credential-repeated` (`CREDENTIAL_REPEATED`) and is not sent again (RUN-21).
+The end of a stream's text is kept from its followers for as long as it could be
+the start of one of them. A secret shorter than 16 bytes is not looked for in a
+successful response, because a placeholder key such as `dummy` would match
+ordinary text. What a failure says and what a tap is shown is redacted for a
+secret of any length.
 
 A response that names a more specific model than the selected one, such as a
 dated variant, is the selected model's response. The response states the name in

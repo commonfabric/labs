@@ -854,6 +854,200 @@ async fn a_content_type_is_read_without_regard_to_case() {
     assert_eq!(response.text.as_deref(), Some("Done."));
 }
 
+/// A response that holds `secret` in one place of what it hands to the
+/// loop. `None` is a place the format does not have.
+fn repeating(format: WireFormat, stream: bool, place: &str, secret: &str) -> Option<Vec<Act>> {
+    let (text, tool, input) = match place {
+        "text" => (format!("It is {secret}."), "read_file", json!({})),
+        "tool" => ("Hm.".into(), secret, json!({})),
+        "argument" => ("Hm.".into(), "read_file", json!({ "path": [secret] })),
+        "argument name" => ("Hm.".into(), "read_file", json!({ secret: 1 })),
+        _ => ("Hm.".into(), "read_file", json!({})),
+    };
+    // An escape of JSON inside the arguments, which are a JSON text.
+    let escaped = format!("\\u{:04x}{}", u32::from(secret.as_bytes()[0]), &secret[1..]);
+    let arguments = match place {
+        "escaped argument" => format!("{{\"path\":\"{escaped}\"}}"),
+        "broken arguments" => format!("{{\"path\":\"{escaped}"),
+        _ => input.to_string(),
+    };
+    let model = if place == "model" { secret } else { MODEL };
+    let url = if place == "source" {
+        format!("https://example.test/?key={secret}")
+    } else {
+        "https://example.test/".into()
+    };
+    let chat = format == WireFormat::ChatCompletions;
+    if chat && matches!(place, "reasoning" | "search" | "item identifier") {
+        return None;
+    }
+    let id = if place.ends_with("identifier") {
+        secret
+    } else {
+        "call_1"
+    };
+    if chat {
+        let sources = json!([{ "type": "url_citation",
+            "url_citation": { "url": url, "title": "A title" } }]);
+        let calls = json!([{ "index": 0, "id": id, "type": "function",
+            "function": { "name": tool, "arguments": arguments } }]);
+        let usage = json!({ "prompt_tokens": 9, "completion_tokens": 4 });
+        if !stream {
+            return Some(json_response(
+                200,
+                &json!({ "model": model, "usage": usage,
+                "choices": [{ "index": 0, "finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "content": text, "annotations": sources,
+                    "tool_calls": calls } }] }),
+            ));
+        }
+        let mut acts = vec![stream_head()];
+        for letter in text.chars() {
+            acts.push(event(&json!({ "model": model, "choices": [{ "index": 0,
+                "delta": { "content": letter.to_string() } }] })));
+        }
+        acts.push(event(
+            &json!({ "model": model, "usage": usage, "choices": [{ "index": 0,
+            "delta": { "annotations": sources, "tool_calls": calls },
+            "finish_reason": "tool_calls" }] }),
+        ));
+        acts.push(Act::Write(b"data: [DONE]\n\n".to_vec()));
+        return Some(acts);
+    }
+    let encrypted = if place == "reasoning" {
+        secret
+    } else {
+        "ciphertext"
+    };
+    let query = if place == "search" { secret } else { "weather" };
+    let response = json!({ "status": "completed", "model": model,
+        "usage": { "input_tokens": 9, "output_tokens": 4 }, "output": [
+        { "type": "reasoning", "id": "rs_1", "encrypted_content": encrypted },
+        { "type": "web_search_call", "id": "ws_1", "action": { "query": query } },
+        { "type": "message", "role": "assistant", "content": [{ "type": "output_text",
+            "text": text, "annotations": [
+                { "type": "url_citation", "url": url, "title": "A title" }] }] },
+        { "type": "function_call", "call_id": id, "name": tool, "arguments": arguments } ] });
+    if !stream {
+        return Some(json_response(200, &response));
+    }
+    let mut acts = vec![stream_head()];
+    for letter in text.chars() {
+        acts.push(event(
+            &json!({ "type": "response.output_text.delta", "output_index": 2,
+            "delta": letter.to_string() }),
+        ));
+    }
+    acts.push(event(
+        &json!({ "type": "response.completed", "response": response }),
+    ));
+    Some(acts)
+}
+
+const PLACES: [&str; 12] = [
+    "text",
+    "tool",
+    "argument",
+    "argument name",
+    "escaped argument",
+    "broken arguments",
+    "model",
+    "source",
+    "identifier",
+    "item identifier",
+    "reasoning",
+    "search",
+];
+
+#[tokio::test]
+async fn a_response_that_repeats_the_key_fails_and_hands_nothing_on() {
+    for format in FORMATS {
+        for stream in [false, true] {
+            for place in PLACES {
+                let Some(acts) = repeating(format, stream, place, KEY) else {
+                    continue;
+                };
+                let acts = std::sync::Mutex::new(Some(acts));
+                let server = Server::start(move |_, _| acts.lock().unwrap().take().unwrap());
+                let gateway = select(format, &server.url(), json!({ "stream": stream }));
+                let ask = Ask::default();
+                let case = format!("{format:?} {stream} {place}");
+                let failure = ask.send(&*gateway).await.expect_err(&case);
+                assert_eq!(failure.class.as_str(), "credential-repeated", "{case}");
+                assert_eq!(failure.retry_after_ms, None, "{case}");
+                assert_eq!(failure.detail, None, "{case}");
+                assert!(!format!("{failure:?}").contains(KEY), "{case}");
+                // The followers saw what came before the key and no letter
+                // of it.
+                let heard = ask.heard.parts().concat();
+                let before = match (stream, place) {
+                    (false, _) => "",
+                    (true, "text") => "It is ",
+                    (true, _) => "Hm.",
+                };
+                assert_eq!(heard, before, "{case}");
+                // What the attempt used is counted where the response came
+                // to its end.
+                if place != "text" || !stream {
+                    let usage = failure.usage.expect(&case);
+                    assert_eq!(usage.tokens.input, Some(9), "{case}");
+                    assert_eq!(usage.observed_model, None, "{case}");
+                }
+                assert_eq!(server.seen().len(), 1, "{case}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn text_that_is_almost_the_key_is_passed_on_whole_and_in_order() {
+    let near = format!("{}X and {}", &KEY[..KEY.len() - 1], &KEY[..KEY.len() - 1]);
+    for format in FORMATS {
+        for stream in [false, true] {
+            let acts = repeating(format, stream, "text", &near).unwrap();
+            let acts = std::sync::Mutex::new(Some(acts));
+            let server = Server::start(move |_, _| acts.lock().unwrap().take().unwrap());
+            let gateway = select(format, &server.url(), json!({ "stream": stream }));
+            let ask = Ask::default();
+            let response = ask.send(&*gateway).await.unwrap();
+            let text = format!("It is {near}.");
+            assert_eq!(response.text.as_deref(), Some(text.as_str()));
+            if stream {
+                assert_eq!(ask.heard.parts().concat(), text);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_short_key_is_left_alone_in_a_response_and_removed_from_a_failure() {
+    for format in FORMATS {
+        for stream in [false, true] {
+            for place in PLACES {
+                let Some(acts) = repeating(format, stream, place, "dummy") else {
+                    continue;
+                };
+                let refusal = json!({ "error": { "message": "The key dummy is wrong." } });
+                let replies = std::sync::Mutex::new(vec![json_response(400, &refusal), acts]);
+                let server = Server::start(move |_, _| replies.lock().unwrap().pop().unwrap());
+                let environment = std::sync::Arc::new(Env {
+                    variables: [("MODEL_KEY".to_owned(), "dummy".to_owned())].into(),
+                    ..Env::default()
+                });
+                let home = tempfile::tempdir().unwrap();
+                let entry = entry(format, &server.url(), json!({ "stream": stream }));
+                let gateways = gateways_in(home.path(), entry, environment);
+                let gateway = harness_loop::Gateways::gateway(&gateways, &model(), None).unwrap();
+                let response = Ask::default().send(&*gateway).await.unwrap();
+                // Arguments that are not JSON keep the escape of the first letter.
+                assert!(format!("{response:?}").contains("ummy"), "{place}");
+                let failure = Ask::default().send(&*gateway).await.unwrap_err();
+                assert!(!failure_text(&failure).contains("dummy"), "{failure:?}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_tap_is_shown_nothing_of_a_credential_the_gateway_repeats() {
     let (head, tail) = KEY.split_at(9);

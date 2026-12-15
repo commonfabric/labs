@@ -75,6 +75,11 @@ impl Redactor {
         merged
     }
 
+    /// Whether `text` holds a secret.
+    pub(crate) fn finds(&self, text: &str) -> bool {
+        self.0.iter().any(|secret| text.contains(secret.expose()))
+    }
+
     fn redact_bytes(&self, text: &[u8]) -> Vec<u8> {
         let mut redacted = Vec::with_capacity(text.len());
         let mut copied = 0;

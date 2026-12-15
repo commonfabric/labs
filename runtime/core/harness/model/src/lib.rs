@@ -35,6 +35,7 @@ mod gateways;
 mod http;
 pub mod recording;
 mod render;
+mod repeat;
 mod responses;
 mod secret;
 pub mod sign_in;
@@ -47,7 +48,7 @@ pub use config::{
     ModelEntry, NativeToolEntry, PriceTable, Prices, SignInEntry,
 };
 pub use credentials::CredentialFile;
-pub use failure::{CREDENTIAL_REFUSED, OUTPUT_LIMIT};
+pub use failure::{CREDENTIAL_REFUSED, CREDENTIAL_REPEATED, OUTPUT_LIMIT};
 pub use gateway::{Environment, ProcessEnvironment};
 pub use gateways::{CredentialState, ModelGateways};
 pub use harness_records::WireFormat;

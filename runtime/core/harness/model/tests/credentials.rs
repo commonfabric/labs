@@ -854,6 +854,49 @@ async fn a_token_renewed_before_its_request_and_refused_fails_the_run() {
 }
 
 #[tokio::test]
+async fn a_response_may_repeat_neither_token_of_a_sign_in_and_may_name_the_account() {
+    let said = Arc::new(Mutex::new(String::new()));
+    let text = said.clone();
+    let echo = Server::start(move |_, _| {
+        let text = text.lock().unwrap().clone();
+        let mut acts = vec![stream_head()];
+        // The text in pieces of three letters, each in an event.
+        for piece in text.as_bytes().chunks(3) {
+            acts.push(event(&json!({ "type": "response.output_text.delta",
+                "output_index": 0, "delta": String::from_utf8_lossy(piece) })));
+        }
+        acts.push(event(&json!({ "type": "response.completed", "response": {
+            "status": "completed", "output": [{ "type": "message", "content": [
+                { "type": "output_text", "text": text }] }] } })));
+        acts
+    });
+    let service = sign_in_service();
+    let home = tempfile::tempdir().unwrap();
+    let gateways = gateways_in(
+        home.path(),
+        codex_entry(&echo.url(), &service.url(), json!({})),
+        keyed(),
+    );
+    sign_in(&gateways, "alice").await;
+    let gateway = gateways.gateway(&model(), None).unwrap();
+    let secrets = secrets_of(home.path());
+    for token in &secrets[..2] {
+        *said.lock().unwrap() = format!("It is {token}.");
+        let ask = Ask::default();
+        let failure = ask.send(&*gateway).await.unwrap_err();
+        assert_eq!(failure.class.as_str(), "credential-repeated");
+        assert_eq!(failure.retry_after_ms, None);
+        assert_eq!(ask.heard.parts().concat(), "It is ");
+    }
+    let account = format!("The account is {}.", secrets[2]);
+    said.lock().unwrap().clone_from(&account);
+    let ask = Ask::default();
+    let response = ask.send(&*gateway).await.unwrap();
+    assert_eq!(response.text.as_deref(), Some(account.as_str()));
+    assert_eq!(ask.heard.parts().concat(), account);
+}
+
+#[tokio::test]
 async fn a_tap_is_shown_nothing_of_a_sign_in_the_gateway_repeats() {
     // The gateway repeats what it was sent: the token and the account.
     let echo = Server::start(|number, seen| {

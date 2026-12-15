@@ -26,6 +26,7 @@ use crate::{
     http::{self, Client, Header, HttpError},
     recording::{Exchange, SHOWN_RESPONSE_HEADERS, Tap},
     render,
+    repeat::{Guard, Held as HeldParts},
     responses::{self, Dialect, FailedRead, Read, Sent, ServiceReport},
     secret::{Redactor, Secret},
     sign_in::{ORIGINATOR, SignIn, SignInError},
@@ -570,13 +571,15 @@ impl ModelGateway {
         self.format() == WireFormat::CodexResponses || self.entry.config.stream.unwrap_or(true)
     }
 
-    /// The headers of a request, and the secrets they hold.
+    /// The headers of a request, the secrets of the attempt, and those of
+    /// them its response may not repeat: each but the account, which is an
+    /// identifier and lets nobody in.
     async fn headers(
         &self,
         request: &ModelRequest<'_>,
         stream: bool,
         wait: u64,
-    ) -> Result<(Vec<Header>, Vec<Secret>), GatewayFailure> {
+    ) -> Result<(Vec<Header>, Vec<Secret>, Guard), GatewayFailure> {
         let mut headers = vec![
             Header::plain("content-type", "application/json"),
             Header::plain(
@@ -589,6 +592,7 @@ impl ModelGateway {
             ),
         ];
         let mut secrets = Vec::new();
+        let mut guard = Guard::new([]);
         match &self.credential {
             Credential::None => {}
             Credential::Key(key) => {
@@ -597,6 +601,7 @@ impl ModelGateway {
                     format!("Bearer {}", key.expose()),
                 ));
                 secrets.push(key.clone());
+                guard = Guard::new([key.clone()]);
             }
             Credential::SignIn(held) => {
                 let tokens = held.tokens(wait).await?;
@@ -608,6 +613,7 @@ impl ModelGateway {
                     "chatgpt-account-id",
                     tokens.account.expose(),
                 ));
+                guard = Guard::new([tokens.access_token.clone(), tokens.refresh_token.clone()]);
                 secrets.extend([tokens.access_token, tokens.account, tokens.refresh_token]);
             }
         }
@@ -629,14 +635,14 @@ impl ModelGateway {
         } else {
             headers.push(Header::plain("user-agent", ORIGINATOR));
         }
-        Ok((headers, secrets))
+        Ok((headers, secrets, guard))
     }
 
     async fn read(
         &self,
         reply: &mut crate::http::Reply,
         reading: Reading,
-        parts: &dyn Parts,
+        parts: &HeldParts<'_>,
         wait: u64,
         seen: &mut Exchange,
     ) -> Result<Read, Failed> {
@@ -684,7 +690,13 @@ impl ModelGateway {
             }
             events.push(&chunk);
             while let Some(data) = events.next() {
-                reader.event(&data, parts, wait)?;
+                let event = reader.event(&data, parts, wait);
+                // The followers are shown nothing more, and nothing more
+                // is received.
+                if parts.repeated() {
+                    return Err(failure::credential_repeated().into());
+                }
+                event?;
                 // Nothing after the last event is part of the response, so
                 // the connection is not waited on.
                 if reader.ended() {
@@ -704,6 +716,7 @@ impl ModelGateway {
         parts: &dyn Parts,
         wait: u64,
         redactor: &Redactor,
+        guard: &Guard,
     ) -> Result<Read, Failed> {
         let bounds = &self.entry.config.bounds;
         let Outgoing {
@@ -753,7 +766,26 @@ impl ModelGateway {
                 seen.response_body = body;
                 return Err(failed);
             }
-            self.read(&mut reply, reading, parts, wait, &mut seen).await
+            let parts = HeldParts::new(guard, parts);
+            let status = Some(reply.status);
+            let read = self
+                .read(&mut reply, reading, &parts, wait, &mut seen)
+                .await
+                .map_err(|failed| Failed { status, ..failed })?;
+            if guard.repeated(&read) {
+                return Err(Failed {
+                    failure: failure::credential_repeated(),
+                    // What the attempt used is counted. The name of the
+                    // model is the response's text.
+                    reported: Box::new(ServiceReport {
+                        usage: read.usage,
+                        model: None,
+                    }),
+                    status,
+                });
+            }
+            parts.release();
+            Ok(read)
         }
         .await;
         if let Some(tap) = &self.tap {
@@ -800,7 +832,7 @@ impl ModelGateway {
                 Reading::Chat,
             ),
         };
-        let (headers, secrets) = self.headers(&request, stream, wait).await?;
+        let (headers, secrets, guard) = self.headers(&request, stream, wait).await?;
         let sent = secrets.first().cloned();
         *redactor = Redactor::new(secrets);
         let pricing = self.pricing();
@@ -818,6 +850,7 @@ impl ModelGateway {
                 parts,
                 wait,
                 redactor,
+                &guard,
             )
             .await
         {
@@ -825,9 +858,7 @@ impl ModelGateway {
                 if let (Credential::SignIn(held), Some(sent)) = (&self.credential, &sent) {
                     held.accepted(sent);
                 }
-                // The name is written to the usage record, which holds no
-                // credential a service repeats (RUN-21).
-                let model = read.reported_model.map(|model| redactor.redact(&model));
+                let model = read.reported_model;
                 let reported = reported(read.usage.as_ref(), model.as_deref());
                 Ok(ModelResponse {
                     text: read.text,
@@ -851,6 +882,8 @@ impl ModelGateway {
                 failure.detail = failure
                     .detail
                     .map(|detail| failure::bounded(&redactor.redact(&detail)).into());
+                // The name is written to the usage record, which holds no
+                // credential a service repeats (RUN-21).
                 let model = service.model.map(|model| redactor.redact(&model));
                 failure.usage = reported(service.usage.as_ref(), model.as_deref())
                     .map(|reported| Box::new(reported.usage));

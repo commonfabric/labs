@@ -228,6 +228,24 @@ pub(crate) fn credential_refused(detail: Option<String>) -> GatewayFailure {
     }
 }
 
+/// The class of a failure whose response repeated the credential it was
+/// sent.
+pub const CREDENTIAL_REPEATED: &str = "credential-repeated";
+
+/// The failure of an attempt whose response repeated the credential it was
+/// sent. Nothing of the response is in it, and the request is not sent
+/// again (RUN-21).
+pub(crate) fn credential_repeated() -> GatewayFailure {
+    GatewayFailure {
+        // The name has the form of a class, so the fallback is never used.
+        class: Class::new(CREDENTIAL_REPEATED).unwrap_or_else(|_| Class::gateway()),
+        ..fails(
+            "The model gateway's response repeated the credential it was sent, and was not kept.",
+            None,
+        )
+    }
+}
+
 /// The failure of an attempt whose response stopped at the service's limit
 /// of output. The response is not complete, so it is not a message, and
 /// the same request would stop at the same place, so it is not sent again
