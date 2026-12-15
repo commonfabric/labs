@@ -234,6 +234,15 @@ pub struct SignInEntry {
     pub address: String,
     /// The identifier the service knows the harness by.
     pub client_id: String,
+    /// The port on the loopback address that a sign-in in a browser is
+    /// sent back to, or 0 for any free port. Absent, it is the port the
+    /// service knows for the client.
+    #[serde(default = "callback_port")]
+    pub callback_port: u16,
+}
+
+fn callback_port() -> u16 {
+    crate::sign_in::CALLBACK_PORT
 }
 
 /// One gateway of the configuration, which a profile names (RUN-13).
@@ -299,7 +308,7 @@ pub(crate) struct Entry {
     pub(crate) name: String,
     pub(crate) config: GatewayEntry,
     pub(crate) target: Target,
-    pub(crate) sign_in: Option<(Target, String)>,
+    pub(crate) sign_in: Option<(Target, String, u16)>,
 }
 
 fn address(what: &str, text: &str, plaintext: bool) -> Result<Target, String> {
@@ -341,7 +350,7 @@ impl GatewayEntry {
                     return Err("the entry's `sign_in` states no `client_id`".into());
                 }
                 let target = address("the sign-in address", &sign_in.address, self.plaintext)?;
-                Some((target, sign_in.client_id.clone()))
+                Some((target, sign_in.client_id.clone(), sign_in.callback_port))
             }
             (CredentialSource::SignIn { .. }, None) => {
                 return Err("the credential is a sign-in and the entry states no `sign_in`".into());

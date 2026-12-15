@@ -77,9 +77,12 @@ async fn a_sign_in_in_a_browser_ends_with_tokens_in_the_credential_file() {
     let service = sign_in_service();
     let kit = codex(vec![done()]);
     let home = tempfile::tempdir().unwrap();
+    // The bound is how long the listener of the redirect waits for a
+    // connection to send its request.
+    let bounds = json!({ "bounds": { "idle_ms": 300, "retry_delay_ms": 10 } });
     let gateways = gateways_in(
         home.path(),
-        codex_entry(&kit.url(), &service.url(), json!({})),
+        codex_entry(&kit.url(), &service.url(), bounds),
         keyed(),
     );
     assert_eq!(
@@ -91,15 +94,21 @@ async fn a_sign_in_in_a_browser_ends_with_tokens_in_the_credential_file() {
     assert_eq!(fault.class, Class::configuration());
 
     let sign_in = gateways.sign_in(GATEWAY).unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let authorization = sign_in.authorization().await.unwrap();
+    // The listener of the redirect is on the loopback address alone, at a
+    // port the sign-in chose, and the redirect names that port.
+    let address = authorization.address().unwrap();
+    assert!(address.ip().is_loopback(), "{address}");
+    let port = address.port();
     let redirect = format!("http://localhost:{port}/auth/callback");
-    let authorization = sign_in.authorization(&redirect).unwrap();
     assert!(
         authorization
             .url
             .starts_with(&format!("{}/oauth/authorize?", service.url()))
     );
+    assert!(authorization.url.contains(&format!(
+        "redirect_uri=http%3A%2F%2Flocalhost%3A{port}%2Fauth%2Fcallback"
+    )));
     let state = authorization
         .url
         .split('&')
@@ -107,26 +116,68 @@ async fn a_sign_in_in_a_browser_ends_with_tokens_in_the_credential_file() {
         .unwrap()
         .to_owned();
 
-    // The browser comes back: first a request that is not this sign-in's
-    // redirect, then the redirect.
+    // The browser comes back. Before the redirect arrive requests that
+    // are not this sign-in's redirect: each is refused, none ends the
+    // wait, and no response repeats the state.
+    let known = state.clone();
     let browser = std::thread::spawn(move || {
-        let get = |target: &str| {
-            use std::io::{Read as _, Write as _};
+        use std::io::{Read as _, Write as _};
+        let request = |text: String| {
             let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-            write!(stream, "GET {target} HTTP/1.1\r\nhost: localhost\r\n\r\n").unwrap();
+            stream.write_all(text.as_bytes()).unwrap();
             let mut response = String::new();
             stream.read_to_string(&mut response).unwrap();
             response
         };
-        let forged = get("/auth/callback?code=forged-code&state=not-the-state");
-        let real = get(&format!("/auth/callback?code=made-up-code&state={state}"));
-        (forged, real)
+        let get =
+            |target: &str| request(format!("GET {target} HTTP/1.1\r\nhost: localhost\r\n\r\n"));
+        // A connection that sends no request is left, and the wait goes
+        // on.
+        let mut silent = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut left = String::new();
+        silent.read_to_string(&mut left).unwrap();
+        let refused = vec![
+            left,
+            get("/auth/callback?code=forged-code&state=not-the-state"),
+            get("/auth/callback?code=forged-code"),
+            get(&format!("/other?code=forged-code&state={known}")),
+            get(&format!(
+                "/auth/callback/more?code=forged-code&state={known}"
+            )),
+            get(&format!("/?code=forged-code&state={known}")),
+            request(format!(
+                "POST /auth/callback?code=forged-code&state={known} HTTP/1.1\r\nhost: \
+                 localhost\r\ncontent-length: 0\r\n\r\n"
+            )),
+        ];
+        let real = get(&format!("/auth/callback?code=made-up-code&state={known}"));
+        (refused, real)
     });
-    let code = authorization.receive(&listener).await.unwrap();
-    let (forged, real) = browser.join().unwrap();
-    assert!(forged.starts_with("HTTP/1.1 400"), "{forged}");
+    let code = authorization.receive().await.unwrap();
+    let (refused, real) = browser.join().unwrap();
+    let statuses: Vec<&str> = refused
+        .iter()
+        .map(|response| response.get(9..12).unwrap_or_default())
+        .collect();
+    assert_eq!(statuses, ["400", "400", "400", "404", "404", "404", "400"]);
+    for response in refused.iter().chain([&real]) {
+        assert!(!response.contains(&state), "{response}");
+        assert!(!response.contains("forged-code"), "{response}");
+        assert!(response.contains("cache-control: no-store"), "{response}");
+    }
     assert!(real.starts_with("HTTP/1.1 200"), "{real}");
     assert_eq!(code.expose(), "made-up-code");
+
+    // While the sign-in is open, its port is taken: a second sign-in at
+    // the same port does not start.
+    let mut taken: Value = codex_entry(&kit.url(), &service.url(), json!({}));
+    taken["sign_in"]["callback_port"] = port.into();
+    let others = gateways_in(home.path(), taken, keyed());
+    let second = others.sign_in(GATEWAY).unwrap().authorization().await;
+    assert!(
+        matches!(second, Err(SignInError::Callback(_))),
+        "{second:?}"
+    );
 
     let tokens = sign_in.exchange(&authorization, &code).await.unwrap();
     assert!(!format!("{tokens:?}").contains("made-up"));
@@ -207,6 +258,55 @@ async fn a_sign_in_in_a_browser_ends_with_tokens_in_the_credential_file() {
     assert_eq!(body["reasoning"], json!({ "summary": "auto" }));
     // No refresh was needed: the sign-in service saw the exchange alone.
     assert_eq!(service.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn a_redirect_of_the_sign_in_that_carries_no_code_ends_the_wait() {
+    let service = sign_in_service();
+    let kit = codex(Vec::new());
+    let home = tempfile::tempdir().unwrap();
+    let gateways = gateways_in(
+        home.path(),
+        codex_entry(&kit.url(), &service.url(), json!({})),
+        keyed(),
+    );
+    let authorization = gateways
+        .sign_in(GATEWAY)
+        .unwrap()
+        .authorization()
+        .await
+        .unwrap();
+    let port = authorization.address().unwrap().port();
+    let state = authorization
+        .url
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("state="))
+        .unwrap()
+        .to_owned();
+    // The person refused, and the service says so with the state of this
+    // sign-in. A page that does not know the state cannot do the same.
+    let browser = std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        let get = |target: String| {
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(stream, "GET {target} HTTP/1.1\r\nhost: localhost\r\n\r\n").unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        };
+        let forged = get("/auth/callback?error=access_denied&state=not-the-state".into());
+        let real = get(format!("/auth/callback?error=access_denied&state={state}"));
+        (forged, real)
+    });
+    let ended = authorization.receive().await;
+    let (forged, real) = browser.join().unwrap();
+    assert!(forged.starts_with("HTTP/1.1 400"), "{forged}");
+    assert!(real.starts_with("HTTP/1.1 400"), "{real}");
+    assert_eq!(
+        ended.unwrap_err(),
+        SignInError::Callback("the redirect carries no code")
+    );
+    assert!(service.seen().is_empty());
 }
 
 #[tokio::test]

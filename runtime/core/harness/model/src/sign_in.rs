@@ -6,7 +6,11 @@
 //! service wrote other than the code of a refusal, so a token the service
 //! repeats in a response reaches no log line and no record.
 
-use std::fmt;
+use std::{
+    fmt,
+    net::{Ipv4Addr, SocketAddr},
+    time::Duration,
+};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
@@ -28,6 +32,14 @@ const DEVICE_TOKEN_PATH: &str = "/api/accounts/deviceauth/token";
 const DEVICE_PAGE_PATH: &str = "/codex/device";
 const DEVICE_REDIRECT_PATH: &str = "/deviceauth/callback";
 const CALLBACK_PATH: &str = "/auth/callback";
+
+/// The port of the redirect that ends a sign-in in a browser, where the
+/// entry states none. The sign-in service sends a browser back only to an
+/// address it knows for the client, and this is the port of that address.
+pub const CALLBACK_PORT: u16 = 1455;
+
+/// The longest a request to the redirect's listener may take to arrive.
+const CALLBACK_HEAD_WAIT: Duration = Duration::from_secs(5);
 const SCOPE: &str = "openid profile email offline_access";
 
 /// The name the harness gives itself to the Codex service.
@@ -116,15 +128,62 @@ pub struct Tokens {
     pub(crate) account: Option<Secret>,
 }
 
-/// A sign-in in a browser that has started: the page a person opens, and
-/// what the redirect back is checked against.
-#[derive(Clone, Debug)]
+/// A sign-in in a browser that has started: the page a person opens, the
+/// listener the browser is sent back to, and what the redirect is checked
+/// against.
+///
+/// The listener is bound to the loopback address alone, on the port the
+/// sign-in chose, so no other machine can reach it. It reads one path, and
+/// takes a code only from a request that carries the state this sign-in
+/// started with (AGENT-22).
 pub struct Authorization {
     /// The address of the page a person signs in on.
     pub url: String,
-    state: String,
+    state: Secret,
     verifier: Secret,
     redirect: String,
+    listener: TcpListener,
+    head_wait: Duration,
+}
+
+impl fmt::Debug for Authorization {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The page's address holds the state, which is left out.
+        let page = self
+            .url
+            .split_once('?')
+            .map_or(self.url.as_str(), |(page, _)| page);
+        formatter
+            .debug_struct("Authorization")
+            .field("page", &page)
+            .field("redirect", &self.redirect)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a request to the redirect's listener is.
+enum Arrival {
+    /// The redirect of this sign-in, with its code.
+    Code(Secret),
+    /// The redirect of this sign-in with no code: the person or the
+    /// service ended the sign-in.
+    Ended,
+    /// Something other than the redirect of this sign-in.
+    Other {
+        status: &'static str,
+        problem: &'static str,
+    },
+}
+
+/// Whether two texts are the same, in a time that does not depend on
+/// where they differ.
+fn same(left: &str, right: &str) -> bool {
+    left.len() == right.len()
+        && left
+            .bytes()
+            .zip(right.bytes())
+            .fold(0, |difference, (left, right)| difference | (left ^ right))
+            == 0
 }
 
 /// A sign-in with a device code that has started.
@@ -262,6 +321,8 @@ pub struct SignIn {
     pub(crate) client: Client,
     pub(crate) target: Target,
     pub(crate) client_id: String,
+    /// The port of the redirect's listener, or 0 for any free one.
+    pub(crate) callback_port: u16,
 }
 
 impl fmt::Debug for SignIn {
@@ -319,16 +380,27 @@ impl SignIn {
         read_tokens(&body)
     }
 
-    /// Starts a sign-in in a browser. `redirect` is the address the
-    /// service sends the browser back to, where the caller listens.
-    pub fn authorization(&self, redirect: &str) -> Result<Authorization, SignInError> {
+    /// Starts a sign-in in a browser: binds the listener of the redirect
+    /// and returns the page a person opens. The listener is on the
+    /// loopback address, at the port the entry states.
+    pub async fn authorization(&self) -> Result<Authorization, SignInError> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, self.callback_port))
+            .await
+            .map_err(|_| SignInError::Callback("the port of the redirect cannot be listened on"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|_| SignInError::Callback("the listener of the redirect has no address"))?
+            .port();
+        // The service knows the address by this name, which a browser
+        // resolves to the loopback address.
+        let redirect = format!("http://localhost:{port}{CALLBACK_PATH}");
         let verifier = random()?;
         let state = random()?;
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         let query = form(&[
             ("response_type", "code"),
             ("client_id", &self.client_id),
-            ("redirect_uri", redirect),
+            ("redirect_uri", &redirect),
             ("scope", SCOPE),
             ("code_challenge", &challenge),
             ("code_challenge_method", "S256"),
@@ -339,9 +411,11 @@ impl SignIn {
         ]);
         Ok(Authorization {
             url: format!("{}?{query}", self.target.url(AUTHORIZE_PATH)),
-            state,
+            state: Secret::new(state),
             verifier: Secret::new(verifier),
-            redirect: redirect.to_owned(),
+            redirect,
+            listener,
+            head_wait: self.client.idle.min(CALLBACK_HEAD_WAIT),
         })
     }
 
@@ -457,80 +531,122 @@ impl SignIn {
 }
 
 impl Authorization {
-    /// Reads the code from the target of the redirect's request, such as
-    /// `/auth/callback?code=...&state=...`. A redirect that does not carry
-    /// the state this sign-in started with is refused, so a page cannot
-    /// hand the harness a code of another account.
-    pub fn code(&self, target: &str) -> Result<Secret, SignInError> {
+    /// The address the listener of the redirect is bound to.
+    pub fn address(&self) -> Option<SocketAddr> {
+        self.listener.local_addr().ok()
+    }
+
+    fn arrival(&self, target: &str) -> Arrival {
+        let other = |status, problem| Arrival::Other { status, problem };
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         if path != CALLBACK_PATH {
-            return Err(SignInError::Callback("the redirect has another path"));
+            return other("404 Not Found", "the redirect has another path");
         }
         let mut code = None;
         let mut state = None;
         for pair in query.split('&') {
             let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-            let value = percent_decode(value)
-                .ok_or(SignInError::Callback("the redirect's query cannot be read"))?;
+            let Some(value) = percent_decode(value) else {
+                return other("400 Bad Request", "the redirect's query cannot be read");
+            };
             match name {
                 "code" => code = Some(value),
                 "state" => state = Some(value),
                 _ => {}
             }
         }
-        if state.as_deref() != Some(self.state.as_str()) {
-            return Err(SignInError::Callback(
+        // A request without the state this sign-in started with is not its
+        // redirect, so a page cannot hand the harness a code of another
+        // account, and cannot end the sign-in either.
+        if !state.is_some_and(|state| same(&state, self.state.expose())) {
+            return other(
+                "400 Bad Request",
                 "the redirect does not carry the state the sign-in started with",
-            ));
+            );
         }
-        code.filter(|code| !code.is_empty())
-            .map(Secret::new)
-            .ok_or(SignInError::Callback("the redirect carries no code"))
+        match code.filter(|code| !code.is_empty()) {
+            Some(code) => Arrival::Code(Secret::new(code)),
+            None => Arrival::Ended,
+        }
     }
 
-    /// Waits on `listener` for the redirect and returns its code. A request
-    /// that is not the redirect of this sign-in gets a refusal, and the
-    /// wait goes on.
-    pub async fn receive(&self, listener: &TcpListener) -> Result<Secret, SignInError> {
+    /// Reads the code from the target of the redirect's request, such as
+    /// `/auth/callback?code=...&state=...`, for a caller that was handed
+    /// the redirect some other way than through the listener. A redirect
+    /// that does not carry the state this sign-in started with is refused.
+    pub fn code(&self, target: &str) -> Result<Secret, SignInError> {
+        match self.arrival(target) {
+            Arrival::Code(code) => Ok(code),
+            Arrival::Ended => Err(SignInError::Callback("the redirect carries no code")),
+            Arrival::Other { problem, .. } => Err(SignInError::Callback(problem)),
+        }
+    }
+
+    /// Waits on the listener for the redirect and returns its code. A
+    /// request that is not the redirect of this sign-in gets a refusal,
+    /// and the wait goes on. The redirect of this sign-in with no code
+    /// ends the wait with an error. The caller bounds the wait.
+    pub async fn receive(&self) -> Result<Secret, SignInError> {
         const HEAD_BOUND: usize = 16 * 1024;
         loop {
-            let (mut stream, _) = listener
+            let (mut stream, _) = self
+                .listener
                 .accept()
                 .await
                 .map_err(|_| SignInError::Callback("the listener stopped"))?;
             let mut head = Vec::new();
-            let mut buffer = [0u8; 1024];
-            while !head.windows(4).any(|window| window == b"\r\n\r\n") && head.len() < HEAD_BOUND {
-                match stream.read(&mut buffer).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => head.extend_from_slice(&buffer[..read]),
+            // A connection that sends no request is left after a short
+            // time, so it cannot keep the redirect waiting.
+            let read = async {
+                let mut buffer = [0u8; 1024];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n")
+                    && head.len() < HEAD_BOUND
+                {
+                    match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => head.extend_from_slice(&buffer[..read]),
+                    }
                 }
-            }
+            };
+            let _ = tokio::time::timeout(self.head_wait, read).await;
             let head = String::from_utf8_lossy(&head);
             let mut line = head.lines().next().unwrap_or_default().split(' ');
-            let result = match (line.next(), line.next()) {
-                (Some("GET"), Some(target)) => self.code(target),
-                _ => Err(SignInError::Callback("the request is not a redirect")),
+            let arrival = match (line.next(), line.next()) {
+                (Some("GET"), Some(target)) => self.arrival(target),
+                _ => Arrival::Other {
+                    status: "400 Bad Request",
+                    problem: "the request is not a redirect",
+                },
             };
-            let (status, text) = match &result {
-                Ok(_) => (
+            let (status, text) = match &arrival {
+                Arrival::Code(_) => (
                     "200 OK",
                     "The sign-in was received. Return to the harness to finish it.",
                 ),
-                Err(_) => (
+                Arrival::Ended => (
                     "400 Bad Request",
-                    "This is not the redirect of the sign-in.",
+                    "The sign-in ended without a code. Return to the harness.",
                 ),
+                Arrival::Other { status, .. } => {
+                    (*status, "This is not the redirect of the sign-in.")
+                }
             };
+            // The address of the request holds the code, so the page is
+            // not to be kept and names no address it came from.
             let response = format!(
                 "HTTP/1.1 {status}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: \
-                 {}\r\nconnection: close\r\n\r\n{text}",
+                 {}\r\ncache-control: no-store\r\nreferrer-policy: no-referrer\r\nconnection: \
+                 close\r\n\r\n{text}",
                 text.len()
             );
             let _ = stream.write_all(response.as_bytes()).await;
             let _ = stream.shutdown().await;
-            if let Ok(code) = result {
-                return Ok(code);
+            match arrival {
+                Arrival::Code(code) => return Ok(code),
+                Arrival::Ended => {
+                    return Err(SignInError::Callback("the redirect carries no code"));
+                }
+                Arrival::Other { .. } => {}
             }
         }
     }
@@ -549,6 +665,7 @@ mod tests {
             },
             target: Target::parse("https://sign-in.example").unwrap(),
             client_id: "app_made_up".into(),
+            callback_port: 0,
         }
     }
 
@@ -572,11 +689,9 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn an_authorization_states_a_challenge_of_its_verifier_and_a_state() {
-        let authorization = sign_in()
-            .authorization("http://localhost:1455/auth/callback")
-            .unwrap();
+    #[tokio::test]
+    async fn an_authorization_states_a_challenge_of_its_verifier_and_a_state() {
+        let authorization = sign_in().authorization().await.unwrap();
         assert!(
             authorization
                 .url
@@ -584,10 +699,18 @@ mod tests {
         );
         let query = query(&authorization.url);
         assert_eq!(query["client_id"], "app_made_up");
-        assert_eq!(query["redirect_uri"], "http://localhost:1455/auth/callback");
+        // The listener is on the loopback address, and the redirect names
+        // the port it was bound to.
+        let address = authorization.address().unwrap();
+        assert!(address.ip().is_loopback());
+        assert_eq!(
+            query["redirect_uri"],
+            format!("http://localhost:{}/auth/callback", address.port())
+        );
         assert_eq!(query["scope"], SCOPE);
         assert_eq!(query["code_challenge_method"], "S256");
-        assert_eq!(query["state"], authorization.state);
+        assert_eq!(query["state"], authorization.state.expose());
+        assert!(!format!("{authorization:?}").contains(authorization.state.expose()));
         assert_eq!(
             query["code_challenge"],
             URL_SAFE_NO_PAD.encode(Sha256::digest(authorization.verifier.expose().as_bytes()))
@@ -596,25 +719,19 @@ mod tests {
         assert!(!format!("{authorization:?}").contains(authorization.verifier.expose()));
     }
 
-    #[test]
-    fn two_authorizations_share_neither_state_nor_verifier() {
-        let first = sign_in()
-            .authorization("http://localhost:1455/auth/callback")
-            .unwrap();
-        let second = sign_in()
-            .authorization("http://localhost:1455/auth/callback")
-            .unwrap();
+    #[tokio::test]
+    async fn two_authorizations_share_neither_state_nor_verifier() {
+        let first = sign_in().authorization().await.unwrap();
+        let second = sign_in().authorization().await.unwrap();
         assert_ne!(first.state, second.state);
         assert_ne!(first.verifier, second.verifier);
-        assert_eq!(first.state.len(), 43);
+        assert_eq!(first.state.expose().len(), 43);
     }
 
-    #[test]
-    fn a_redirect_is_read_only_with_the_state_of_its_sign_in() {
-        let authorization = sign_in()
-            .authorization("http://localhost:1455/auth/callback")
-            .unwrap();
-        let state = &authorization.state;
+    #[tokio::test]
+    async fn a_redirect_is_read_only_with_the_state_of_its_sign_in() {
+        let authorization = sign_in().authorization().await.unwrap();
+        let state = authorization.state.expose();
         let code = authorization
             .code(&format!("/auth/callback?code=made%2Dup+code&state={state}"))
             .unwrap();

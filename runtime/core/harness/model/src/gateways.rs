@@ -378,7 +378,7 @@ impl ModelGateways {
     /// The sign-in service of a gateway whose credential is a sign-in.
     pub fn sign_in(&self, gateway: &str) -> Result<SignIn, Fault> {
         let entry = self.entry(gateway)?;
-        let Some((target, client_id)) = &entry.sign_in else {
+        let Some((target, client_id, callback_port)) = &entry.sign_in else {
             return Err(configuration(
                 format!("The credential of the gateway `{gateway}` is not a sign-in."),
                 None,
@@ -388,6 +388,7 @@ impl ModelGateways {
             client: self.client(entry),
             target: target.clone(),
             client_id: client_id.clone(),
+            callback_port: *callback_port,
         })
     }
 

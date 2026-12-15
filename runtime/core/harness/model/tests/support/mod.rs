@@ -552,7 +552,7 @@ pub fn codex_entry(url: &str, sign_in: &str, change: Value) -> Value {
     let mut change = change;
     let mut entry = json!({
         "credential": { "kind": "sign-in", "owner": "alice" },
-        "sign_in": { "address": sign_in, "client_id": "app_made_up" },
+        "sign_in": { "address": sign_in, "client_id": "app_made_up", "callback_port": 0 },
     });
     for (name, value) in change
         .as_object_mut()
@@ -569,8 +569,7 @@ pub fn codex_entry(url: &str, sign_in: &str, change: Value) -> Value {
 /// sign-in service returns for the code.
 pub async fn sign_in(gateways: &ModelGateways, owner: &str) {
     let service = gateways.sign_in(GATEWAY).unwrap();
-    let redirect = "http://localhost:1455/auth/callback";
-    let authorization = service.authorization(redirect).unwrap();
+    let authorization = service.authorization().await.unwrap();
     let state = authorization
         .url
         .split('&')
