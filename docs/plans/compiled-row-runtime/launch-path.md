@@ -121,10 +121,12 @@ Whether Deno can be left out entirely depends on the step:
   that lowers standard decorators, and the manifest's writer in Rust. This
   proposal leaves that work for after the cutover, and nothing here waits
   for it.
-- **To run the agent harness and the mount: no.** Both use the TypeScript
-  row client on Deno. D35 records the ruling for the harness and the
-  proposal for the mount. ["The agent harness"](#the-agent-harness) holds the
-  owner's ruling on it.
+- **To run the agent harness: not yet.** The harness is a binary in Rust
+  (D48) that needs no Deno. The program in `runtime/cf-harness` runs on
+  Deno until that binary replaces it
+  (["The agent harness"](#the-agent-harness)).
+- **To run the mount: no.** It uses the TypeScript row client on Deno, as
+  D35 proposes.
 
 ## One command for a developer
 
@@ -209,7 +211,12 @@ so a developer signs in with the key file that `dev` printed.
 The agent harness is a row client with a key of its own, which acts for a
 person under a delegation
 ([the agent harness](../../specs/compiled-row-runtime/24-surfaces.md#the-agent-harness)).
-It runs on Deno with the TypeScript row client (D35).
+It is a binary in Rust, `cf-harness`, on the engine's client library
+([module 26](../../specs/compiled-row-runtime/26-agent-harness.md), D48).
+Until [the harness lane](harness-lane.md)'s gate holds, the program in
+`runtime/cf-harness` is what runs, on Deno with the TypeScript row client.
+Both take the settings below
+([RUN-21](../../specs/compiled-row-runtime/28-harness-runs-and-records.md)).
 
 ### How a run selects this engine
 
@@ -274,23 +281,17 @@ deno task run -- --model-provider NAME --prompt TEXT
 ```
 
 Run the third command from `runtime/cf-harness`. The address selects the
-row client for the ordinary harness run.
+row client for the ordinary harness run. With the binary, the same
+settings start `cf-harness run`
+([RUN-1](../../specs/compiled-row-runtime/28-harness-runs-and-records.md)).
 
-### Deno when the harness runs
+### Deno when the harness and the mount run
 
 The owner's direction is that Deno is used at most to bundle the browser's
-files. The harness is the one program on this path that needs Deno while it
-runs, and the mount is in the same position.
-
-| Option | Cost |
-| --- | --- |
-| The harness stays a Deno program | Deno is installed wherever an agent runs. |
-| The harness is compiled to one file with `deno compile` for a deployment | Deno is still what runs it. A machine that runs agents needs no Deno installed. Not tried. |
-| The harness is rewritten in Rust on the client library | The harness holds the model providers, the sandbox, the console, and its own enforcement of labels. It is a rewrite of a product, and D35 would change. |
-
-**Ruled by the owner on 2026-12-13: the harness stays a Deno program.** The
-direction covers the server, the command line, and what a browser loads. The
-mount has no ruling and stays a Deno program as D35 proposes.
+files (D43). The agent harness is a binary in Rust (D48), so a machine that
+runs agents needs no Deno once that binary runs them. Until then the
+program in `runtime/cf-harness` needs Deno while it runs. The mount has no
+ruling and stays a Deno program as D35 proposes.
 
 ### The file of operations
 
@@ -407,8 +408,9 @@ changes.
 - **D35 and SERVER-51.** The host and isolated compile worker share the
   command line's executable. D36 records independent sessions on one
   connection.
-- **D35 on Deno.** The harness runs on Deno by the owner's ruling of
-  2026-12-13. The mount does so by proposal.
+- **D35 and D48 on Deno.** The mount runs on Deno by proposal. The agent
+  harness is a binary in Rust, and the program it replaces runs on Deno
+  until then.
 - **D43.** Deno may bundle the browser files at build time. The server,
   command line and browser run without it.
 - **CONN-25.** Every shell route serves a listed build's page, which loads
