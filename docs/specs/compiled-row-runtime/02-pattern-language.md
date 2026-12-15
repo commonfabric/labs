@@ -1073,16 +1073,17 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   `participants` likewise, and has neither otherwise. A guest is therefore
   told who is looking, and who is in the space, only where the pattern's
   source says so, and each apart from the other. `self` with no value gives
-  the guest the viewer's identifier and nothing more. `self={record}`, with a
-  profile record of the contract's fields, adds the record's fields where its
-  `principal` is the viewer. `participants` with no value gives the identifier
+  the guest a handle for the viewer and nothing more. `self={record}`, with
+  a profile record of the contract's fields, adds the record's fields where
+  its `principal` is the viewer. `participants` with no value gives a handle
   and the role of each member (LANG-129). `participants={records}`, with a
-  collection of profile records, adds to each member the fields of the record
-  whose `principal` is that member. A guest is given a principal as its
-  identifier, a string
+  collection of profile records, adds to each member the fields of the
+  record whose `principal` is that member. A guest is given a principal as
+  an opaque handle
   ([CLIENT-103](09-client-and-rendering.md#guest-frames)), so that it keys
-  what it keeps about a person by that and never by a name. No expression of
-  the pattern reads that string (LANG-81). The spellings are placeholders.
+  what it keeps about a person by that and never by a name. A principal's
+  identifier is text to a guest's code no more than to a pattern's
+  (LANG-81). The spellings are placeholders.
 
   An invented example:
 

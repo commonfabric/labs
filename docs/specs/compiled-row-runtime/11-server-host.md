@@ -181,8 +181,10 @@ no second way to write.
   core once, for each label and field, whether a published value's label flows
   to the field's (LABEL-5), and it decides nothing about a label itself. It
   removes a session's entries when the session unsubscribes, when the session
-  ends, and when its connection ends, which the transport finds within the
-  time `welcome` states even where no close arrives. A room with no session is
+  ends, and when its connection ends, which is when the transport reports
+  a close or its own keepalive fails. Presence adds no timer to that. A room
+  belongs to the space that holds its field and is held by that space's
+  server, and no server relays a room to another. A room with no session is
   dropped. A process that restarts holds no room, and each client publishes
   again when it reconnects
   ([CONN-15](17-connection-and-compatibility.md#keeping-a-session)). A parked
@@ -498,10 +500,11 @@ relies on are taken outside the code they measure:
   value of each entry and each removal. A session over the rate has its excess
   dropped and its latest value relayed. An entry over a room's bound is not
   relayed, and its session is told. Stopping a client's process without
-  closing its connection removes its entries for the others within the stated
-  time. No byte of a presence value is in the space's file, in its batch log,
-  or in a backup taken during the run. After the server restarts, the clients
-  reconnect and the room fills again with no event.
+  closing its connection removes its entries for the others when the
+  transport's keepalive fails. No byte of a presence value is in the
+  space's file, in its batch log, or in a backup taken during the run. After
+  the server restarts, the clients reconnect and the room fills again with
+  no event.
 - **T-SERVER-16. Compiling.** One bundle compiled in the isolated mode and
   in the in-process mode gives the same bytes. A build of the compiler
   that opens a file, opens a socket, reads an environment variable,

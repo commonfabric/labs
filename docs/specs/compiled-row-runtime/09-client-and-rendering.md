@@ -438,7 +438,9 @@ a [guest frame](#guest-frames) reads and writes the same rooms.
   as long as the host holds the room, and states with it the session's
   principal ([CONN-9](17-connection-and-compatibility.md#opening-a-session)).
   Two sessions of one principal have two entries. An entry names no session:
-  its number means nothing outside its room.
+  its number means nothing outside its room. An entry lasts until its
+  session clears it or leaves the room, and no time removes one: a mark
+  such as "is typing" is cleared by an event of the pattern.
 - **CLIENT-95.** A write of a presence field is applied in the client at once.
   Where the handler that wrote it writes only presence and session-scope
   fields, the client then publishes the value in a `present` message, and
@@ -817,14 +819,14 @@ presence.
 - **CLIENT-100.** A value crosses the bridge by a fixed mapping. A boolean, a
   number, a string, and `undefined` are themselves. A `bigint` is a `BigInt`,
   a decimal is its text, bytes are a `Uint8Array`, and a literal union is its
-  string. A record is an object and an array of values is an array. A
-  `Principal` is its identifier (CLIENT-103). A blob reference is an object
-  with its media type and its size, whose bytes the guest asks for with
-  `asset`. A reference to a row is a _handle_: a string the host makes for one
-  frame, which names the same row for as long as that frame lives and means
-  nothing outside it. A guest keys its own state by handles. The host maps a
-  handle to an identifier the server sent the session (CLIENT-18) and refuses
-  one the frame was not given. A row is an object with its handle and the
+  string. A record is an object and an array of values is an array. A blob
+  reference is an object with its media type and its size, whose bytes the
+  guest asks for with `asset`. A reference to a row is a _handle_: a string
+  the host makes for one frame, which names the same row for as long as that
+  frame lives and means nothing outside it. A guest keys its own state by
+  handles. The host maps a handle to an identifier the server sent the session
+  (CLIENT-18) and refuses one the frame was not given. A `Principal` is a
+  handle as well (CLIENT-103). A row is an object with its handle and the
   fields that the contract's row type names, and a field the contract does not
   name is not sent. A collection is given through a window, as a list is
   (CLIENT-34). `init` holds the rows of the first window, or of the largest
@@ -845,25 +847,32 @@ presence.
   client (CLIENT-24) and is not shown to the guest.
 - **CLIENT-102.** A presence member gives a guest the room of the field it is
   bound to (CLIENT-94). `init` and `update` hold the room's entries, each with
-  its number, the identifier of its principal, whether it is the session's
-  own, and its value. `present` sets or clears the session's own value. A
-  session has one entry in a room whether the template, one guest, or several
-  guests write it, and the last write is its value. The host checks a value
-  against the contract's type and applies and publishes it as CLIENT-95 says,
-  with the frame's label as the value's label (CLIENT-75), within the bounds
-  of [SERVER-59](11-server-host.md#presence). In a frame whose node has no
-  `self`, the session's own entry is given without an identifier, so presence
-  does not tell a guest who is looking.
-- **CLIENT-103.** A principal crosses the bridge as its identifier, in the
-  text format of [IDENT-1](22-identity-and-delegation.md#principals). It is
-  the same string for every viewer, in every frame, and in every session, and
-  it is what a `Principal` is given as wherever one appears: in an input, a
-  row, an entry, or an outcome. A guest keys what it keeps about a person by
-  it, and compares the writer of an entry with a participant by it. A guest
-  gives one back as an argument typed `Principal`, and the host refuses a
-  string the frame was not given. A profile record (LANG-135) crosses as an
-  object with `id`, `displayName`, and the further fields the contract asks
-  for. `self`, where the guest node has it, is the viewer. Its `id` is the
+  its number, the handle of its principal, whether it is the session's own,
+  and its value. `present` sets or clears the session's own value. A session
+  has one entry in a room whether the template, one guest, or several guests
+  write it, and the last write is its value. The host checks a value against
+  the contract's type and applies and publishes it as CLIENT-95 says, with the
+  frame's label as the value's label (CLIENT-75), within the bounds of
+  [SERVER-59](11-server-host.md#presence). In a frame whose node has no
+  `self`, the session's own entry is given with no handle for its principal,
+  so presence does not tell a guest who is looking.
+- **CLIENT-103.** A `Principal` is opaque to a guest, as it is to a pattern's
+  code ([LANG-81](02-pattern-language.md)). It crosses the bridge as a handle,
+  as a row does (CLIENT-100): a string the host makes for one frame. The
+  handle stands for the same principal wherever that principal appears in the
+  frame, in an input, a row, an entry, a profile record, or an outcome. It
+  means nothing in another frame, to another viewer, or after the frame ends.
+  The host keeps the map from handles to principals, and no message gives a
+  guest a principal's identifier. A guest keys what it keeps about a person by
+  the handle, and compares the writer of an entry with a participant by it. It
+  gives one back as an argument typed `Principal`, which the host turns into
+  the principal, and the host refuses a string the frame was not given. A
+  handle sent as an argument of any other type is a string that names nobody.
+  What every viewer has to agree on about a person, such as a color, is
+  therefore a field of a profile record or of a row, and is not computed from
+  a handle. A profile record (LANG-135) crosses as an object with `id`, which
+  is the handle, `displayName`, and the further fields the contract asks for.
+  `self`, where the guest node has it, is the viewer. Its `id` stands for the
   session's principal, which the host states and no value of the pattern
   supplies. Its other fields are those of the bound record where that record's
   `principal` is the viewer, and are `undefined` otherwise. `participants`,
@@ -1182,20 +1191,23 @@ process, with the registered `cf-*` components.
   does not implement mounts nothing and says so.
 - **T-CLIENT-30. Profiles and presence in a guest.** Three members open a
   board whose guest asks for `self` and `participants`, and one of them has no
-  profile record. Each guest's `self.id` is its viewer's identifier and equals
-  the identifier `cf-principal` shows. The three guests are given the same
-  three identifiers with their roles, the member with no record has no
-  `displayName`, and a record field that one viewer may not read is
-  `undefined` for that viewer alone. A pattern that passes another person's
-  record as `self` gives the guest the viewer's `id` and no field of that
-  record. A grant adds a participant in an `update`. The guests publish
+  profile record. In each frame, `self.id` equals the `id` of that viewer
+  among the participants and the handle on that viewer's own presence entry.
+  No message to any frame holds a principal's identifier. The handles of one
+  person in two viewers' frames differ, and a frame that is made again has new
+  ones. Each guest is given three participants with their roles, the member
+  with no record has no `displayName`, and a record field that one viewer may
+  not read is `undefined` for that viewer alone. A pattern that passes another
+  person's record as `self` gives the guest the viewer's `id` and no field of
+  that record. A grant adds a participant in an `update`. The guests publish
   pointers through a presence member: each is given the others' entries with
-  their identifiers, a pointer written by the template and one written by the
-  guest are one entry, and closing a tab removes its entry. A guest whose
-  contract has no `self` is given its own entry with no identifier and is
-  given no participants. A guest sends a participant's `id` as an argument
+  the handles of their writers, a pointer written by the template and one
+  written by the guest are one entry, and closing a tab removes its entry. A
+  guest whose contract has no `self` is given its own entry with no handle and
+  is given no participants. A guest sends a participant's `id` as an argument
   typed `Principal` and the handler is given that principal, and a string the
-  frame was not given is refused.
+  frame was not given is refused. A handle sent as an argument typed `string`
+  is stored as a string that no other frame resolves.
 - **T-CLIENT-22. Source on demand.** One pattern is saved with a bundle of
   1 MiB, and its plan is installed in a second space with no bundle. The
   bytes of the first screen, and of every `frame` of one recorded session,
@@ -1270,23 +1282,15 @@ One further item is open. It is also in that table:
 - **Worker hop and the one-frame target.** A gesture crosses to the worker
   and back before the screen changes. T-CLIENT-18 measures whether that fits
   one frame at the 95th percentile on the reference client.
-- **An entry that lapses by time.** An entry lasts until its session
-  clears it or leaves. A mark that should clear itself, such as "is
-  typing" after some seconds with no key, needs a lifetime on the field
-  that both the client and the host apply. None is specified.
-- **Presence in a space on another server.** A room is held by the server
-  that holds the field's space (SERVER-58). A view that reads a presence
-  field through a reference into a space on another server would need a
-  relay between the two hosts, which is not designed.
 - **The numbers of presence.** The largest value, the rate of
-  publication, the interval of the relay, the entries of a room, and the
-  time within which a lost connection is found are configuration with no
-  default. No target states how soon a write is on another session's
-  screen.
+  publication, the interval of the relay, and the entries of a room are
+  configuration with no default. No target states how soon a write is on
+  another session's screen.
 - **What more a guest frame may be granted.** CLIENT-74 grants a frame
   no permission of the page. Pointer lock, a gamepad, and audio that
-  starts with no gesture are what games ask for, and each is the owner's
-  to allow.
+  starts with no gesture are what games ask for. Whether the engine
+  grants any of them to any guest, and how a pattern's guest declaration
+  would ask for one, is not decided.
 - **A guest's own text for other readers.** A guest draws pixels, and
   nothing states what a reader that draws no frame is given in its
   place: a screen reader, a search index, or a tool that lists a space's
