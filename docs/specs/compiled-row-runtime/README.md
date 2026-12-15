@@ -90,6 +90,10 @@ a review needs.
 | [23 Sharing and invitations](23-sharing-and-invitations.md)                  | Invitations, redemption, sending into a space without reading it, and what a product builds from them                                                                                                       | The products that share spaces between people                                                        |
 | [24 Surfaces](24-surfaces.md)                                                | A coverage matrix: what the command line, the mount, the inspector, the shell, the agent harness, CFS, and the Weavers each need, and which requirement serves it                                           | Whoever owns one of those surfaces                                                                   |
 | [25 Releases and following](25-releases-and-following.md)                    | Publishing a version of a pattern, a space that follows a publisher's releases, which principal an upgrade under a follow acts as, what a release may add without an owner, and what carries to a successor | Pattern updates, capability delegation, and CFC's rules on the acting principal and on trust in code |
+| [26 The agent harness](26-agent-harness.md) | The agent harness as a program in Rust: its layers, the loop that runs a model and its tools, access to models, the ceiling and the conversation's label, handles, child runs, and durability | The agent harness and CFC |
+| [27 Tool providers](27-tool-providers.md) | The interface every tool is behind, who vouches for a result's label, the providers built into the harness, and the protocol by which a program outside the harness supplies tools | The harness's tools, the sandbox, and the products that add tools |
+| [28 Harness runs and records](28-harness-runs-and-records.md) | The harness's commands, sessions, the one protocol a caller drives it by, profiles, the worker that serves requests from patterns, and the records a run leaves | CFS, the Weavers, the console, and operations |
+| [29 Harness targets and conformance](29-harness-targets-and-conformance.md) | The time and memory the harness itself may take, how a figure is taken, and the kit of tests that decides whether a harness conforms | Performance work and testing |
 
 Dependencies run in one direction. 02 and 03 depend on 05. 04 depends on 03. 06,
 07, and 08 depend on 04 and 05. 09 to 12 depend on 06 to 08. 15 depends on 06 to
@@ -101,6 +105,11 @@ on 09 and 11. 18 depends on 05 and 17. 19 and 20 depend on 03, 08, 09, and 18.
 21 depends on 06, 08, and 20. 22 depends on 11, 12, and 21. 23 depends on 21
 and 22. 13 depends on these as well. 25 depends on 08, 12, 13, 21, and 22. 24
 states no requirement and maps each surface's needs onto 09 to 23 and 25.
+
+26 to 29 specify the agent harness as a program. 26 depends on 08, 10, 19,
+20, and 22, and lists what it needs from them that they do not yet state. 27 depends on 26, and on 19, 20, and 22 for the provider that
+reaches the engine. 28 depends on 26 and 27, and on 10 for requests from
+patterns. 29 states what 26 to 28 are held to and depends on 01 and 14.
 
 These documents sit beside the specification:
 
@@ -125,6 +134,10 @@ These documents sit beside the specification:
 - [Ledger F](../../history/development/2026-12-13-pattern-updates-in-the-runtime-being-replaced/ledger-f-pattern-updates.md)
   records how the runtime being replaced brings an instance to a later version
   of its pattern and what fails there, which module 25 had to cover.
+- [Ledger
+  G](../../history/development/2026-12-14-agent-harness-inventory/ledger-g-agent-harness.md)
+  records what the agent harness being replaced does, where its layers are
+  crossed, and how CFS drives it, which modules 26 to 29 had to cover.
 
 ## Decisions
 
@@ -177,6 +190,7 @@ open to review.
 | D41 | A grant carries to a successor by the identifier it names or by a succession statement. A release statement is a succession statement, and a follow names the publisher for its owners' statements.                                                                                                                                                                                                                                              | Proposed                                          |
 | D42 | A deprecation may hold a replacement map. The map of the publisher a space follows takes effect as a release does and carries sink bindings, verbs in delegations, and statements by hash to the pattern that replaces another. No instance and no row moves.                                                                                                                                                                                    | Ruled                                             |
 | D43 | Deno may bundle the browser files at build time. The server, every `cf-row` command and everything a browser loads run without Deno.                                                                                                                                                                                                                                                                                                             | Ruled                                             |
+| D47 | The agent harness is a binary in Rust on the engine's client library and label kernel, in the layers of [module 26](26-agent-harness.md). Its loop names no tool, every tool comes from a provider, and one protocol serves every program that drives it. It replaces `runtime/cf-harness` and `runtime/agent-runner` at the cutover, and CFS changes at the same time, with nothing kept compatible across it. This replaces the last sentence of D35 for the agent harness, and the ruling of 2026-12-13 that the harness stays a Deno program. | Proposed |
 
 ## Conventions
 
@@ -190,8 +204,9 @@ open to review.
   part of the lessons record: `A` holds what the prototype's own documents say,
   `B` what its reviewers found, and `C` what a further review measured. `D`
   holds what reviewers of this specification found, `E` what the runtime being
-  replaced and its clients do that this specification had to cover, and `F` how
-  that runtime updates the instances of a pattern. A module's table of failure
+  replaced and its clients do that this specification had to cover, `F` how
+  that runtime updates the instances of a pattern, and `G` what the agent
+  harness being replaced does. A module's table of failure
   modes says, for each failure, which requirement prevents it, which test finds
   it, and which entries show it happening.
 - **CFC.** No module states a rule about what CFC decides on its own authority.

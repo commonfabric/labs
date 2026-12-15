@@ -261,8 +261,12 @@ code it tests.
 | [Identity and delegation](22-identity-and-delegation.md#tests) | `T-IDENT-1` to `T-IDENT-16` | 16 | The contracts lane: C.1 for vectors, C.9, C.15 for the shell (T-IDENT-9), and C.14 at M10 (T-IDENT-10), with T-IDENT-15 at M11.9 |
 | [Sharing and invitations](23-sharing-and-invitations.md#tests) | `T-SHARE-1` to `T-SHARE-14` | 14 | The contracts lane: C.10, and C.17 for the shipped protocols (T-SHARE-11) |
 | [Releases and following](25-releases-and-following.md#tests) | `T-FOLLOW-1` to `T-FOLLOW-16` | 16 | M11.9, with the statement vectors (T-FOLLOW-1) at C.1 and the commands (T-FOLLOW-16) at C.12 |
+| [The agent harness](26-agent-harness.md#tests) | `T-AGENT-1` to `T-AGENT-20` | 20 | The harness lane: H.3 for the readings of the source, H.5, H.6 and H.8 for the parts that need a sandbox or a space, H.10 for the research profile |
+| [Tool providers](27-tool-providers.md#tests) | `T-TOOL-1` to `T-TOOL-17` | 17 | The harness lane: H.5, H.6, H.7, H.9, H.10, and H.11, each for its provider |
+| [Harness runs and records](28-harness-runs-and-records.md#tests) | `T-RUN-1` to `T-RUN-15` | 15 | The harness lane: H.1 for schemas, H.5, H.8 for the audit, H.13 for the worker, H.14 for the console |
+| [Harness targets and conformance](29-harness-targets-and-conformance.md#tests) | `T-HTEST-1` to `T-HTEST-8` | 8 | The harness lane: H.2 for behavior that is kept, H.4 for the adapters, H.5 for the kit's own tests, H.6, H.15 for the figures |
 
-There are 427 tests in all. The six tests of this module run for every
+There are 487 tests in all. The six tests of this module run for every
 workload from the milestone in which the workload first exists.
 
 ## Interfaces to other modules
