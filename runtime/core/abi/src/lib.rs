@@ -40,99 +40,31 @@ pub use commonfabric_core_protocol::session;
 pub mod space {
     use crate::wire::Writer;
     pub use commonfabric_core_protocol::space::*;
-    /// Encodes a plan-free projection of the reserved views. The core has already
-    /// filtered the entire view by role. Each scalar carries the empty label.
+    /// Encodes an authorized reserved view with the ordinary projection
+    /// dictionary, including row existence and field labels.
     pub fn projection(
         view: u32,
         edits: &[commonfabric_core_exec::client::views::Edit],
         delta: bool,
     ) -> Option<Vec<u8>> {
-        use commonfabric_core_exec::client::views::Edit;
-        if edits.len() > 65536 {
-            return None;
-        }
         let mut w = Writer::payload();
         w.u32(delta.into()).ok()?;
         if delta {
             w.byte(3).ok()?;
         }
-        w.u32(1).ok()?;
-        w.u32(view).ok()?;
-        w.u32(0).ok()?;
-        w.len(edits.len()).ok()?;
-        let mut first = true;
-        let mut label = |w: &mut Writer| -> Option<()> {
-            w.u32(0).ok()?;
-            if first {
-                w.u32(8).ok()?;
-                w.u64(0).ok()?;
-                first = false;
-            }
-            Some(())
-        };
-        for edit in edits {
-            match edit {
-                Edit::Existence(l) if l == &Default::default() => {
-                    w.byte(3).ok()?;
-                    label(&mut w)?;
-                }
-                Edit::Remove(id) => {
-                    w.byte(0).ok()?;
-                    w.bytes(id.as_bytes()).ok()?;
-                }
-                Edit::Place { id, at } => {
-                    w.byte(1).ok()?;
-                    w.bytes(id.as_bytes()).ok()?;
-                    w.u32(*at).ok()?;
-                }
-                Edit::Update {
-                    support: None,
-                    id,
-                    label: row,
-                    fields,
-                } => {
-                    w.byte(2).ok()?;
-                    w.bytes(id.as_bytes()).ok()?;
-                    w.byte(row.is_some().into()).ok()?;
-                    if let Some(l) = row {
-                        if l != &Default::default() {
-                            return None;
-                        }
-                        label(&mut w)?;
-                    }
-                    w.len(fields.len()).ok()?;
-                    for (key, column) in fields {
-                        w.u32(*key).ok()?;
-                        w.byte(column.is_some().into()).ok()?;
-                        let Some(column) = column else { continue };
-                        if column.wrapped
-                            || !column.references.is_empty()
-                            || column.labels != [commonfabric_core_kernel::Label::default()]
-                        {
-                            return None;
-                        }
-                        w.bytes(&[0, 1]).ok()?;
-                        commonfabric_core_protocol::payload::server::values(
-                            &mut w,
-                            column.value.as_ref()?,
-                            0,
-                        )
-                        .ok()?;
-                        w.u32(1).ok()?;
-                        label(&mut w)?;
-                        w.u32(0).ok()?;
-                    }
-                }
-                _ => return None,
-            }
-        }
+        let changes = [(
+            (commonfabric_core_ir::plan::ViewId(view), 0),
+            edits.to_vec(),
+        )]
+        .into();
+        crate::browser::views::write(&mut w, &changes, &Clone::clone).ok()?;
         Some(w.finish())
     }
 }
 use commonfabric_core_protocol::wire;
 
 pub use browser::outcome;
-pub use browser::server::{encode_first, encode_frame};
+pub use browser::server::{encode_first, encode_first_for, encode_frame, encode_frame_for};
 #[cfg(feature = "tooling")]
 pub use browser::source;
 pub use browser::{event_arguments, view_parameters};

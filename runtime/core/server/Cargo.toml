@@ -26,6 +26,7 @@ commonfabric-core-store = { path = "../store" }
 commonfabric-core-verify = { path = "../verify" }
 commonfabric-core-identity = { path = "../identity" }
 getrandom = "0.4"
+hmac = "0.12"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
 percent-encoding = "2"

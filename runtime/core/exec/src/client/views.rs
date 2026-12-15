@@ -95,15 +95,46 @@ pub(super) fn portable(labels: &LabelDictionary, label: &TimedLabel) -> Result<L
 }
 
 impl Field {
-    fn collect(&mut self, value: &Datum, labels: &LabelDictionary) -> Result<(), Refusal> {
+    fn collect(
+        &mut self,
+        plan: &ExecutablePlan,
+        ty: TypeId,
+        value: &Datum,
+        labels: &LabelDictionary,
+    ) -> Result<(), Refusal> {
+        let parent = self.labels.len();
         self.labels.push(portable(labels, &value.label)?);
         if let Value::Reference(Reference::Row(key) | Reference::Field { row: key, .. }) =
             &*value.value
         {
             self.references.insert(*key.id.as_bytes(), key.relation);
         }
+        let definition = &plan.types[ty.0 as usize];
+        if let (TypeDef::Record { fields }, Value::Record(values)) = (definition, &*value.value) {
+            for (id, child) in values {
+                let field = &fields[id];
+                // The wire omits absent optional members. Their absence is
+                // observable on the record, so carry the label there without
+                // shifting the evidence for every subsequent member.
+                if field.optional && matches!(*child.value, Value::Undefined) {
+                    self.labels[parent] = commonfabric_core_kernel::join_labels(
+                        &self.labels[parent],
+                        &portable(labels, &child.label)?,
+                    );
+                } else {
+                    self.collect(plan, field.ty, child, labels)?;
+                }
+            }
+            return Ok(());
+        }
         for child in value.children() {
-            self.collect(child, labels)?;
+            let child_ty = match (definition, &*value.value) {
+                (TypeDef::Array { element }, _) => *element,
+                (TypeDef::Optional { value }, _) => *value,
+                (TypeDef::Union { cases }, Value::Union { tag, .. }) => cases[tag],
+                _ => ty,
+            };
+            self.collect(plan, child_ty, child, labels)?;
         }
         Ok(())
     }
@@ -126,7 +157,7 @@ impl Field {
             labels: vec![],
             references: Default::default(),
         };
-        field.collect(datum, labels)?;
+        field.collect(plan, ty.ty, datum, labels)?;
         Ok(field)
     }
 

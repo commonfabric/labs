@@ -626,3 +626,317 @@ async fn t_client_23_preserves_opaque_alternatives_across_live_descriptions() {
     drop((a, b));
     server.stop().await;
 }
+
+#[tokio::test]
+async fn t_ident_16_and_life_25_bounded_agent_instance_lifecycle() {
+    use commonfabric_core_address::{Address, Entity, parse_strict};
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    commit(
+        &mut owner,
+        target,
+        20,
+        SpaceVerb::Grant(person(3), Role::Owner),
+    )
+    .await;
+    let (saved, _) = save(
+        &mut owner,
+        target,
+        INBOX,
+        None,
+        options(1, Condition::First),
+    )
+    .await;
+    let SaveResult::Accepted { lock, .. } = saved else {
+        panic!()
+    };
+    let lock =
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let public = Inbox::bind(&mut owner, target, &lock).await;
+    let mut bounded = agent(&server, true).await;
+    let mut create = instantiate(target, &lock, [(public.input, principal(1))].into());
+    create.client_event_id = vec![21; 32];
+    let frame = invoke(&mut bounded, create).await;
+    let child = created(&frame);
+    assert_eq!(
+        receipt(&frame).observation.as_ref().unwrap().label,
+        private()
+    );
+    let name = Value::text(&"confidential".into());
+    let bind_name = event(
+        target,
+        22,
+        SpaceVerbId::Name,
+        arguments(&[(1, name.clone()), (2, Value::Bytes(child.to_vec()))].into()).unwrap(),
+        None,
+    );
+    assert_eq!(result(&invoke(&mut bounded, bind_name).await), &Value::Unit);
+    let bind = |n, instance: [u8; 32]| {
+        event(
+            target,
+            n,
+            SpaceVerbId::Bind,
+            arguments(
+                &[
+                    (1, Value::Bytes(instance.to_vec())),
+                    (2, Value::Int(public.input.into())),
+                    (3, principal(1)),
+                ]
+                .into(),
+            )
+            .unwrap(),
+            None,
+        )
+    };
+    assert_eq!(
+        result(&invoke(&mut bounded, bind(23, child)).await),
+        &Value::Unit
+    );
+    let remove = |n, instance| event(target, n, SpaceVerbId::Remove, one(instance), None);
+    for request in [bind(24, public.app.1), remove(25, public.app.1)] {
+        let denied = invoke(&mut bounded, request).await;
+        assert!(
+            matches!(&receipt(&denied).disposition, Disposition::Refused {reason} if reason.class() == ReasonClass::Policy),
+            "{denied:?}"
+        );
+    }
+    server.stop().await;
+
+    let server = Server::start(dir.path(), 99).await;
+    let mut bounded = agent(&server, true).await;
+    let mut other = server.connect(3).await;
+    let description = Describe {
+        request_id: 1,
+        space: target.0,
+        instance: child,
+    }
+    .encode()
+    .unwrap();
+    let disclosed = Described::decode(&exchange(&mut bounded, description.clone()).await).unwrap();
+    assert_eq!(disclosed.existence.unwrap().label, private());
+    let edits =
+        commonfabric_core_abi::decode_projection(&rows(&mut bounded, target, 9, None).await, false)
+            .unwrap();
+    assert!(edits.values().flatten().any(|e| matches!(e, Edit::Update { id: row, label:Some(l), fields,.. }
+        if row.as_bytes()==&child && *l==private() && fields[&7].as_ref().unwrap().value==Some(Value::Bytes(id(2).to_vec())))));
+    assert!(!ids(&rows(&mut other, target, 9, None).await).contains(&child));
+    assert!(ids(&rows(&mut other, target, 12, None).await).is_empty());
+    assert_eq!(ids(&rows(&mut bounded, target, 12, None).await).len(), 1);
+    assert!(matches!(
+        ServerMessage::decode(&exchange(&mut other, description).await),
+        Ok(ServerMessage::Refusal(RefusalMessage {
+            reason: Refusal::NotFound,
+            ..
+        }))
+    ));
+    let view = public.export("items");
+    assert!(matches!(
+        read(&mut other, (target.0, child), view, vec![], None).await,
+        ServerMessage::Refusal(RefusalMessage {
+            reason: Refusal::NotFound,
+            ..
+        })
+    ));
+    for entity in [Entity::Row(child), Entity::Name("confidential".into())] {
+        let address = Address::new(
+            parse_strict(&format!("cf://{}", server.addr))
+                .unwrap()
+                .authority()
+                .clone(),
+            Some(did(&target.0)),
+            Some(entity),
+            vec![],
+        )
+        .unwrap()
+        .to_string();
+        assert!(
+            matches!(lookup_address(&mut bounded,address.clone()).await,Resolved::Found{entity,..} if entity==child)
+        );
+        assert!(matches!(
+            lookup_address(&mut other, address).await,
+            Resolved::NotFound
+        ));
+    }
+    // A private name neither occupies the public slot nor authorizes
+    // deletion of that slot after the private binding is released.
+    let shared = event(
+        target,
+        28,
+        SpaceVerbId::Name,
+        arguments(&[(1, name.clone()), (2, Value::Bytes(public.app.1.to_vec()))].into()).unwrap(),
+        None,
+    );
+    assert_eq!(result(&invoke(&mut other, shared).await), &Value::Unit);
+    let unname = event(
+        target,
+        26,
+        SpaceVerbId::Unname,
+        arguments(&[(1, name)].into()).unwrap(),
+        None,
+    );
+    assert_eq!(
+        result(&invoke(&mut bounded, unname.clone()).await),
+        &Value::Unit
+    );
+    let mut shared = unname;
+    shared.client_event_id = vec![29; 32];
+    let denied = invoke(&mut bounded, shared).await;
+    assert!(matches!(
+        &receipt(&denied).disposition,
+        Disposition::Refused { reason } if reason.class() == ReasonClass::Policy
+    ));
+    assert_eq!(ids(&rows(&mut other, target, 12, None).await).len(), 1);
+    assert_eq!(
+        result(&invoke(&mut bounded, remove(27, child)).await),
+        &Value::Unit
+    );
+    assert!(!ids(&rows(&mut bounded, target, 9, None).await).contains(&child));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn t_client_20_and_23_host_keyed_label_redaction() {
+    use commonfabric_core_kernel::{can_write, join_labels};
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let (lock, _) = install(&mut owner, target).await;
+    let lock =
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let mut request = instantiate(target, &lock, Default::default());
+    let first = created(&invoke(&mut owner, request.clone()).await);
+    request.client_event_id = vec![3; 32];
+    let second = created(&invoke(&mut owner, request.clone()).await);
+    server.stop().await;
+    {
+        let mut store = Store::open(
+            sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite"),
+        )
+        .unwrap();
+        let mut labels = LabelStore::open(&store).unwrap();
+        for (instance, n) in [(first, 2), (second, 3)] {
+            let mut label = private();
+            label.confidentiality[0].push(Atom::User(did(&id(n))));
+            let class = labels
+                .write(&mut store, |tx| tx.intern_class(label))
+                .unwrap();
+            store
+                .write(|w| {
+                    w.label_instance(
+                        commonfabric_core_ir::identity::Id::from_bytes(instance),
+                        class,
+                    )
+                })
+                .unwrap();
+        }
+    }
+    let check_wire = |bytes: &[u8]| {
+        for n in [2, 3] {
+            let hidden = did(&id(n));
+            let wide = hidden
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>();
+            for needle in [hidden.as_bytes(), wide.as_slice()] {
+                assert!(!bytes.windows(needle.len()).any(|b| b == needle));
+            }
+        }
+    };
+    let describe = |instance| {
+        Describe {
+            request_id: 1,
+            space: target.0,
+            instance,
+        }
+        .encode()
+        .unwrap()
+    };
+    let mut previous = None;
+    for host in [99, 99, 98] {
+        let server = Server::start(dir.path(), host).await;
+        let mut a = server.connect(1).await;
+        let mut b = server.connect(1).await;
+        let mut observations = vec![];
+        for (socket, instance) in [(&mut a, first), (&mut b, first)] {
+            let bytes = exchange(socket, describe(instance)).await;
+            check_wire(&bytes);
+            observations.push(Described::decode(&bytes).unwrap().existence.unwrap().label);
+        }
+        let label = &observations[0];
+        assert_eq!(label, &observations[1]);
+        assert!(can_write(&join_labels(label, &observations[1]), label));
+        let clause = &label.confidentiality[0];
+        assert_eq!(clause.len(), 2);
+        assert!(clause.contains(&Atom::User(did(&id(1)))));
+        let digest = clause
+            .iter()
+            .find_map(|a| {
+                if let Atom::Redacted { digest } = a {
+                    Some(*digest)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_ne!(digest, <[u8; 32]>::from(Sha256::digest(did(&id(2)))));
+        if let Some(prior) = previous {
+            assert_eq!(digest == prior, host == 99);
+        }
+        previous = Some(digest);
+        let bytes = exchange(&mut b, describe(second)).await;
+        check_wire(&bytes);
+        assert_ne!(
+            *label,
+            Described::decode(&bytes).unwrap().existence.unwrap().label
+        );
+        let bytes = exchange(&mut a, subscription(target.0, target.1, 9)).await;
+        check_wire(&bytes);
+        let ServerMessage::First(baseline) = ServerMessage::decode(&bytes).unwrap() else {
+            panic!()
+        };
+        let edits = commonfabric_core_abi::decode_projection(&baseline.rows, false).unwrap();
+        assert!(edits.values().flatten().any(
+            |e| matches!(e,Edit::Update{id,label:Some(l),..} if id.as_bytes()==&first && l==label)
+        ));
+        // Move the window past this row and back to force a new Frame
+        // carrying both its existence and its field evidence.
+        for (request_id, cursor) in [(10, first.to_vec()), (11, vec![])] {
+            let window = ClientMessage::Window(WindowMessage {
+                sub_id: 9,
+                request_id,
+                window: ViewWindow { cursor, count: 20 },
+            });
+            let bytes = exchange(&mut a, window.encode().unwrap()).await;
+            check_wire(&bytes);
+            let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
+                panic!()
+            };
+            if request_id == 11 {
+                let edits =
+                    commonfabric_core_abi::decode_projection(&frame.deltas[0].delta, true).unwrap();
+                assert!(edits.values().flatten().any(|e| matches!(
+                    e, Edit::Update { id, label: Some(l), fields, .. }
+                    if id.as_bytes() == &first && l == label
+                        && fields.values().flatten().any(|f| f.labels.contains(label))
+                )));
+            }
+        }
+        let query = OutcomeQuery {
+            request_id: 7,
+            space_id: target.0,
+            target: request.outcome_target().unwrap(),
+            client_event_id: [2; 32],
+        }
+        .encode()
+        .unwrap();
+        let bytes = exchange(&mut b, query).await;
+        check_wire(&bytes);
+        let SettledState::Found(outcome) = Settled::decode(&bytes).unwrap().state else {
+            panic!()
+        };
+        assert_eq!(&outcome.observation.unwrap().label, label);
+        server.stop().await;
+    }
+}

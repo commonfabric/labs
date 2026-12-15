@@ -103,3 +103,38 @@ fn an_unpublished_paint_does_not_consume_child_ids_or_events() {
     assert!(core.submit(gesture, 1.).is_err());
     assert!(core.tick_composed(2.).unwrap().children.is_empty());
 }
+
+#[test]
+fn absent_optional_member_labels_the_record_and_preserves_following_fields() {
+    use commonfabric_core_exec::Datum;
+    use commonfabric_core_ir::plan::{TypeDef, TypeId};
+    use commonfabric_core_kernel::{Atom, Label, LabelDictionary};
+    use fixture::{INT, field};
+
+    let mut plan = fixture::fixture();
+    let record = TypeId(plan.types.len() as u32);
+    let mut optional = field(INT);
+    optional.optional = true;
+    plan.types.push(TypeDef::Record {
+        fields: [(0, optional), (1, field(INT))].into(),
+    });
+    let mut labels = LabelDictionary::new();
+    let private = Label {
+        confidentiality: vec![vec![Atom::User("alice".into())]],
+        ..Default::default()
+    };
+    let absent = Datum::new(Value::Undefined, labels.intern(private.clone()).unwrap());
+    let next = Datum::new(Value::Int(42), labels.public());
+    let datum = Datum::new(
+        Value::Record([(0, absent), (1, next)].into()),
+        labels.public(),
+    );
+    let packed = views::Field::pack(&plan, &field(record), &datum, &labels).unwrap();
+    assert_eq!(packed.labels, [private, Label::default()]);
+    let restored = packed.restore(&plan, &field(record), &mut labels).unwrap();
+    let Value::Record(fields) = &*restored.value else {
+        panic!()
+    };
+    assert!(!fields.contains_key(&0));
+    assert_eq!(*fields[&1].value, Value::Int(42));
+}

@@ -367,10 +367,15 @@ and the server treats its events as it treats any session's.
   A prompt taken directly from a person's authenticated event keeps that
   person's authorship. Generated text gains no such witness. Workers initiate
   their own sessions (RUN-15) and subscribe to `requests`. One authorized
-  signing principal can `claim` a pending row. The claim records that
-  principal and the claim time. Only that signer can `recordResult` on
-  the claimed row. Completion supplies the durable response to the original
-  effect. The server opens no connection to the harness.
+  signing principal can `claim` a pending row or one whose lease has
+  expired. The handler records its authenticated issuer as `claimant`,
+  the claim time as `claimedAt` and the deadline as `leaseUntil`. Only the
+  claimant can `renew` before the deadline. Both verbs take an optional
+  positive `leaseMs` that defaults to 30,000 milliseconds. The handler
+  converts this duration to seconds for the runtime clock. Expiry admits
+  a new claim. Only the current claimant can `recordResult` on the claimed
+  row. Completion supplies the durable response to the original effect.
+  The server opens no connection to the harness.
 
 ### Results that are large
 
@@ -492,8 +497,10 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
 - **T-EFFECT-19. Harness delivery.** A handler enqueues a person's prompt.
   Check the local row's sink and authorship integrity, with no outgoing
   connection. Two worker clients race to claim it. Only the winner
-  can complete it. Reopen the store and check the response, attempt count
-  and delivery to the requesting handler.
+  can renew or complete it. After expiry the other worker claims the
+  request, renews and completes it. The displaced worker can do neither.
+  Reopen the store and check the response, attempt count and delivery to
+  the requesting handler.
 
 ## Interfaces to other modules
 

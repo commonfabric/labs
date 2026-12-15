@@ -426,6 +426,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "hex",
+ "hmac",
  "hyper",
  "hyper-util",
  "percent-encoding",

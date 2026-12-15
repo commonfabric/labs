@@ -261,12 +261,12 @@ async fn t_effect_19() {
         .unwrap();
     let mut a = connect(dir, addr, 2).await;
     let mut b = connect(dir, addr, 3).await;
-    let claim = |n| json!({"requestId":id,"worker":key(n).did().as_str()});
-    let impostor = call(&mut owner, address(addr, instance, "claim"), claim(1), 25).await;
+    let claim = || json!({"requestId":id});
+    let impostor = call(&mut owner, address(addr, instance, "claim"), claim(), 25).await;
     assert_ne!(impostor["status"], "committed");
     let (left, right) = tokio::join!(
-        call(&mut a, address(addr, instance, "claim"), claim(2), 21),
-        call(&mut b, address(addr, instance, "claim"), claim(3), 22)
+        call(&mut a, address(addr, instance, "claim"), claim(), 21),
+        call(&mut b, address(addr, instance, "claim"), claim(), 22)
     );
     assert_ne!(
         left["status"] == "committed",
@@ -280,18 +280,60 @@ async fn t_effect_19() {
             .values()
             .any(|v| v.as_f64().is_some_and(|n| n > 0.0))
     );
-    let (winner, other, n) = if left["status"] == "committed" {
-        (&mut a, &mut b, 2)
+    let (winner, other, successor) = if left["status"] == "committed" {
+        (&mut a, &mut b, 3)
     } else {
-        (&mut b, &mut a, 3)
+        (&mut b, &mut a, 2)
     };
+    let renew = address(addr, instance, "renew");
     let record = address(addr, instance, "recordResult");
-    let args = json!({"requestId":id,"worker":key(n).did().as_str(),"result":"done"});
+    let args = json!({"requestId":id,"result":"done"});
+    assert_ne!(
+        call(other, renew.clone(), claim(), 26).await["status"],
+        "committed"
+    );
     assert_ne!(
         call(other, record.clone(), args.clone(), 23).await["status"],
         "committed"
     );
-    let recorded = call(winner, record, args, 24).await;
+    let renewal = call(
+        winner,
+        renew.clone(),
+        json!({"requestId":id,"leaseMs":1000}),
+        27,
+    )
+    .await;
+    assert_eq!(renewal["status"], "committed", "{renewal}");
+    let renewed = timeout(LIMIT, rx.recv()).await.unwrap().unwrap();
+    let until = fields(&renewed)
+        .values()
+        .filter_map(Json::as_f64)
+        .reduce(f64::max)
+        .unwrap();
+    // Synchronize with the exact lease deadline on the server's coarse clock.
+    let expiry = std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(until);
+    if let Ok(remaining) = expiry.duration_since(std::time::SystemTime::now()) {
+        tokio::time::sleep(remaining).await;
+    }
+    assert_ne!(
+        call(winner, renew.clone(), claim(), 28).await["status"],
+        "committed"
+    );
+    let reclaimed = call(other, address(addr, instance, "claim"), claim(), 29).await;
+    assert_eq!(reclaimed["status"], "committed", "{reclaimed}");
+    let _ = timeout(LIMIT, rx.recv()).await.unwrap().unwrap();
+    assert_ne!(
+        call(winner, renew.clone(), claim(), 30).await["status"],
+        "committed"
+    );
+    assert_ne!(
+        call(winner, record.clone(), args.clone(), 31).await["status"],
+        "committed"
+    );
+    let renewal = call(other, renew, json!({"requestId":id,"leaseMs":45000}), 32).await;
+    assert_eq!(renewal["status"], "committed", "{renewal}");
+    let _ = timeout(LIMIT, rx.recv()).await.unwrap().unwrap();
+    let recorded = call(other, record, args, 24).await;
     assert_eq!(recorded["status"], "committed", "{recorded}");
     let completed: Json = timeout(LIMIT, rx.recv()).await.unwrap().unwrap();
     assert!(fields(&completed).values().any(|v| v == "completed"));
@@ -310,6 +352,7 @@ async fn t_effect_19() {
     );
     let store = Store::open(installed::path(dir, 10)).unwrap();
     let id = commonfabric_core_client::fixed(id).unwrap();
+    let successor = Text::from(key(successor).did().as_str());
     let key = RelationKey {
         lineage: REQUESTS.plan.header.lineage,
         relation: RelationId(
@@ -323,7 +366,12 @@ async fn t_effect_19() {
         .unwrap()
         .unwrap();
     let labels = LabelStore::open(&store).unwrap();
-    let prompt = REQUESTS.compiled.updated_lock.fields[&key.relation.0].active["prompt"];
+    let columns = &REQUESTS.compiled.updated_lock.fields[&key.relation.0].active;
+    assert_eq!(
+        row.fields[&columns["claimant"]],
+        Stored::Opaque(successor.index_key().to_vec())
+    );
+    let prompt = columns["prompt"];
     assert_eq!(
         labels
             .class_shape(row.labels.integrity)

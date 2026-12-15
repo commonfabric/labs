@@ -25,7 +25,7 @@ mod render;
 pub(super) mod server;
 #[cfg(feature = "tooling")]
 pub use commonfabric_core_protocol::payload::source;
-mod views;
+pub(super) mod views;
 use commonfabric_core_protocol::payload::*;
 
 impl Core {

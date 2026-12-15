@@ -644,21 +644,24 @@ export const Page = pattern((s: PatternState<{}>) => ({[UI]: <p>Hello</p>}));`;
           "init",
         );
         expect(saved.value.result.kind).toBe("refused");
-        // IDENT-26: an acts-for session with a non-public read bound cannot
-        // write space-visible ~space/instances entries (unbounded acts-for
-        // instantiation is verified in the first step above).
-        expect(
-          (await client.callTool(
+        // RULING-PENDING(IDENT-26) A bounded agent can create a private
+        // instance but cannot designate the shared root.
+        const create = (root: boolean) =>
+          client.callTool(
             "instantiate",
             {
               lineage: [...new Uint8Array(32).fill(1)],
               bindings: {},
-              root: false,
+              root,
             },
             "create",
-            1,
-          )).status,
-        ).toBe("rejected");
+            root ? 1 : 0,
+          );
+        expect((await create(false)).status).toBe("committed");
+        expect(await create(true)).toMatchObject({
+          status: "refused",
+          reasonClass: "policy",
+        });
         await expect(client.callTool("delete", {}, "create", 2)).rejects
           .toThrow(
             "Unknown row verb",
