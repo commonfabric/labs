@@ -11,17 +11,21 @@ import {
   type SettledState,
 } from "../protocol/mod.ts";
 import {
+  type PendingEvents,
   PendingEventsStore,
   type UnconfirmedAction,
 } from "./pending-events.ts";
 
 function storage() {
-  const data = new Map<string, string>();
+  type Queue = ReturnType<PendingEvents["snapshot"]>;
+  const data = new Map<string, Queue>();
   return {
     data,
-    getItem: (key: string) => data.get(key) ?? null,
-    setItem: (key: string, value: string) => data.set(key, value),
-    removeItem: (key: string) => data.delete(key),
+    read: (key: string) => data.get(key),
+    write(key: string, records: Queue | undefined) {
+      if (records === undefined) data.delete(key);
+      else data.set(key, structuredClone(records));
+    },
   };
 }
 
@@ -52,8 +56,9 @@ function track(store: PendingEventsStore) {
   events().forEach((event, i) => store.track(event, labels[i]));
 }
 
-function sent(store: PendingEventsStore, now = 1) {
+async function sent(store: PendingEventsStore, now = 1) {
   const bytes: Bytes[] = [];
+  await store.load();
   store.replay((message) => {
     bytes.push(message);
     return true;
@@ -63,13 +68,13 @@ function sent(store: PendingEventsStore, now = 1) {
 
 describe("pending-events", () => {
   describe("CALL-18 journal recovery", () => {
-    function restart() {
+    async function restart() {
       const disk = storage();
       const open = () => new PendingEventsStore("server", "actor", "tab", disk);
       const original = open();
       const event = events()[0];
       original.track(event, labels[0]);
-      expect(original.persist().saved).toBe(true);
+      expect((await original.persist()).saved).toBe(true);
       return { open, event, queue: open() };
     }
 
@@ -95,7 +100,7 @@ describe("pending-events", () => {
         ? disposition.kind + " " + disposition.result.kind
         : disposition.kind;
       it("returns and clears " + name + " without retrying", async () => {
-        const { queue, event, open } = restart();
+        const { queue, event, open } = await restart();
         const outcome = {
           ...disposition,
           generation: 1n,
@@ -107,27 +112,27 @@ describe("pending-events", () => {
         });
         expect(result).toEqual(outcome);
         expect(queue.actions).toEqual([]);
-        expect(sent(open())).toEqual([]);
+        expect(await sent(open())).toEqual([]);
       });
     }
 
     it("holds admitted events on reconnect and resumes the same bytes only after a conclusive miss", async () => {
-      const { queue, event, open } = restart();
+      const { queue, event, open } = await restart();
       const lookup = (state: SettledState) =>
         queue.recover(event.clientEventId, () => Promise.resolve(state));
       expect(await lookup({ kind: "admitted" })).toEqual({ kind: "admitted" });
       queue.reconnect();
-      expect(sent(queue)).toEqual([]);
-      expect(sent(open())).toEqual([]);
+      expect(await sent(queue)).toEqual([]);
+      expect(await sent(open())).toEqual([]);
       expect(queue.actions).toHaveLength(1);
       expect(await lookup({ kind: "not-recorded", trimmedBeforeMs: 122n }))
         .toEqual({ kind: "not-applied" });
-      expect(sent(queue)).toEqual([encodeMessage(event)]);
-      expect(sent(open())).toEqual([encodeMessage(event)]);
+      expect(await sent(queue)).toEqual([encodeMessage(event)]);
+      expect(await sent(open())).toEqual([encodeMessage(event)]);
     });
 
     it("keeps a query refusal distinct from an event refusal", async () => {
-      const { queue, event, open } = restart();
+      const { queue, event, open } = await restart();
       const rejection = {
         kind: "rejected",
         reason: { class: "not-found" },
@@ -138,30 +143,33 @@ describe("pending-events", () => {
           () => Promise.resolve(rejection),
         ),
       ).toEqual(rejection);
-      expect(sent(open())).toEqual([]);
+      expect(await sent(open())).toEqual([]);
       expect(queue.actions).toHaveLength(1);
     });
 
     it("does not clear an unrelated entry on a mismatched receipt", async () => {
-      const { queue, event, open } = restart();
+      const { queue, event, open } = await restart();
       await expect(queue.recover(event.clientEventId, () =>
         Promise.resolve({
           kind: "found",
           outcome: { generation: 1n, clientEventId: "ff", kind: "undisclosed" },
         }))).rejects.toThrow("Mismatched receipt");
       const restored = open();
-      expect(sent(restored)).toEqual([encodeMessage(event)]);
+      expect(await sent(restored)).toEqual([encodeMessage(event)]);
       expect(restored.actions).toHaveLength(1);
     });
 
     it("preserves busy deadlines and serializes lookups through a transport failure", async () => {
-      const { queue, event } = restart();
+      const { queue, event } = await restart();
       const id = event.clientEventId;
-      expect(sent(queue, 0)).toEqual([encodeMessage(event)]);
-      queue.settle({ kind: "busy", clientEventId: id, retryAfterMs: 10 }, 1);
+      expect(await sent(queue, 0)).toEqual([encodeMessage(event)]);
+      await queue.settle(
+        { kind: "busy", clientEventId: id, retryAfterMs: 10 },
+        1,
+      );
       const wait = Promise.withResolvers<SettledState>();
       const lookup = queue.recover(id, () => wait.promise);
-      expect(sent(queue, 20)).toEqual([]);
+      expect(await sent(queue, 20)).toEqual([]);
       expect(
         await queue.recover(id, () => {
           throw new Error("duplicate");
@@ -173,13 +181,13 @@ describe("pending-events", () => {
         id,
         () => Promise.resolve({ kind: "not-recorded", trimmedBeforeMs: 0n }),
       );
-      expect(sent(queue, 10)).toEqual([]);
-      expect(sent(queue, 11)).toEqual([encodeMessage(event)]);
+      expect(await sent(queue, 10)).toEqual([]);
+      expect(await sent(queue, 11)).toEqual([encodeMessage(event)]);
     });
 
     for (const trimmedBeforeMs of [123n, 124n]) {
       it("preserves uncertainty at cutoff " + trimmedBeforeMs, async () => {
-        const { queue, event, open } = restart();
+        const { queue, event, open } = await restart();
         expect(
           await queue.recover(
             event.clientEventId,
@@ -187,21 +195,21 @@ describe("pending-events", () => {
           ),
         ).toEqual({ kind: "outside-retry-window" });
         queue.reconnect();
-        expect(sent(queue)).toEqual([]);
-        expect(sent(open())).toEqual([]);
+        expect(await sent(queue)).toEqual([]);
+        expect(await sent(open())).toEqual([]);
         expect(queue.actions).toHaveLength(1);
       });
     }
   });
 
   for (const end of [update, closing]) {
-    it("replays three exact wire images after " + end.reason, () => {
+    it("replays three exact wire images after " + end.reason, async () => {
       const disk = storage();
       const open = () => new PendingEventsStore("server", "actor", "tab", disk);
       const original = open();
       track(original);
       let reloads = 0;
-      reloadForUpdate(end, original, () => {
+      await reloadForUpdate(end, original, () => {
         expect(disk.data.size).toBe(1);
         reloads++;
       }, () => {
@@ -209,8 +217,8 @@ describe("pending-events", () => {
       });
       expect(reloads).toBe(1);
       const after = open();
-      expect(sent(after)).toEqual(events().map(encodeMessage));
-      expect(sent(after)).toEqual([]);
+      expect(await sent(after)).toEqual(events().map(encodeMessage));
+      expect(await sent(after)).toEqual([]);
       expect(after.actions.map((a) => a.label)).toEqual(labels);
       for (const [i, event] of events().entries()) {
         const outcome = {
@@ -221,68 +229,80 @@ describe("pending-events", () => {
           minted: [],
           result: { kind: "withheld" },
         } as const;
-        after.settle(outcome);
-        after.settle(outcome);
-        expect(sent(open())).toEqual(events().slice(i + 1).map(encodeMessage));
+        await after.settle(outcome);
+        await after.settle(outcome);
+        expect(await sent(open())).toEqual(
+          events().slice(i + 1).map(encodeMessage),
+        );
       }
       expect(disk.data.size).toBe(0);
     });
   }
 
-  it("keeps busy attempts, orders dependencies and forgets refused actions", () => {
+  it("keeps busy attempts, orders dependencies and forgets refused actions", async () => {
     const disk = storage();
     const open = () => new PendingEventsStore("server", "actor", "tab", disk);
     const before = open();
     track(before);
-    expect(before.persist().saved).toBe(true);
+    expect((await before.persist()).saved).toBe(true);
     const after = open();
-    sent(after);
-    after.settle({ clientEventId: "01", kind: "busy", retryAfterMs: 20 }, 1);
-    expect(sent(after, 20)).toEqual([]);
-    expect(sent(after, 21)).toEqual(events().slice(0, 2).map(encodeMessage));
-    after.settle({
+    await sent(after);
+    await after.settle(
+      { clientEventId: "01", kind: "busy", retryAfterMs: 20 },
+      1,
+    );
+    expect(await sent(after, 20)).toEqual([]);
+    expect(await sent(after, 21)).toEqual(
+      events().slice(0, 2).map(encodeMessage),
+    );
+    await after.settle({
       clientEventId: "01",
       kind: "rejected",
       reason: { class: "policy" },
     });
     after.reconnect();
-    expect(sent(after)).toEqual([encodeMessage(events()[2])]);
+    expect(await sent(after)).toEqual([encodeMessage(events()[2])]);
     const [text] = disk.data.values();
-    expect(Object.keys(JSON.parse(text)[0]).sort()).toEqual(
+    expect(text[0].bytes).toBeInstanceOf(Uint8Array);
+    expect(Object.keys(text[0]).sort()).toEqual(
       ["bytes", "clientEventId", "instance", "label", "space"],
     );
-    expect(sent(open())).toEqual([encodeMessage(events()[2])]);
+    expect(await sent(open())).toEqual([encodeMessage(events()[2])]);
   });
 
-  it("keeps actions separate across principals, deployments and tabs", () => {
+  it("keeps actions separate across principals, deployments and tabs", async () => {
     const disk = storage();
     const first = new PendingEventsStore("one", "user", "tab", disk);
     track(first);
-    first.persist();
-    expect(sent(new PendingEventsStore("two", "user", "tab", disk))).toEqual(
-      [],
-    );
-    expect(sent(new PendingEventsStore("one", "other", "tab", disk))).toEqual(
-      [],
-    );
-    expect(sent(new PendingEventsStore("one", "user", "next", disk))).toEqual(
-      [],
-    );
-    expect(sent(new PendingEventsStore("one", "user", "tab", disk)))
+    await first.persist();
+    expect(await sent(new PendingEventsStore("two", "user", "tab", disk)))
+      .toEqual(
+        [],
+      );
+    expect(await sent(new PendingEventsStore("one", "other", "tab", disk)))
+      .toEqual(
+        [],
+      );
+    expect(await sent(new PendingEventsStore("one", "user", "next", disk)))
+      .toEqual(
+        [],
+      );
+    expect(await sent(new PendingEventsStore("one", "user", "tab", disk)))
       .toHaveLength(3);
   });
 
-  for (const fault of ["read", "quota", "silent write"]) {
+  for (const fault of ["read", "quota", "abort"]) {
     it(
       "waits for a choice with the full action list on " + fault + " failure",
-      () => {
+      async () => {
         const pending = new PendingEventsStore("origin", "actor", "tab", {
           ...storage(),
-          getItem() {
+          read() {
             if (fault === "read") throw new Error("unavailable");
-            return null;
+            return undefined;
           },
-          setItem() {
+          write() {
+            if (fault === "abort") return Promise.reject(new Error("Aborted"));
             if (fault === "quota") {
               throw new DOMException("Full", "QuotaExceededError");
             }
@@ -292,7 +312,7 @@ describe("pending-events", () => {
         let reloads = 0;
         let choose: (() => void) | undefined;
         let reported: readonly UnconfirmedAction[] = [];
-        reloadForUpdate(
+        await reloadForUpdate(
           update,
           pending,
           () => reloads++,
@@ -318,31 +338,24 @@ describe("pending-events", () => {
     );
   }
 
-  it("preserves the original snapshot when stored routing metadata is inconsistent", () => {
+  it("preserves the original snapshot when stored routing metadata is inconsistent", async () => {
     const disk = storage();
     const open = () => new PendingEventsStore("server", "actor", "tab", disk);
     const first = open();
     track(first);
-    first.persist();
+    await first.persist();
     const [[key, text]] = disk.data;
-    const records = JSON.parse(text);
-    records[2].space = "ee";
-    const corrupt = JSON.stringify(records);
-    disk.setItem(key, corrupt);
+    const corrupt = structuredClone(text);
+    corrupt[2].space = "ee";
+    disk.write(key, corrupt);
     const fresh = open();
-    let sends = 0;
-    expect(() =>
-      fresh.replay(() => {
-        sends++;
-        return true;
-      })
-    ).toThrow();
-    expect(sends).toBe(0);
-    expect(fresh.persist().saved).toBe(false);
-    expect(disk.getItem(key)).toBe(corrupt);
+    await expect(fresh.load()).rejects.toThrow();
+    expect(fresh.actions).toEqual([]);
+    expect((await fresh.persist()).saved).toBe(false);
+    expect(disk.read(key)).toEqual(corrupt);
   });
 
-  it("leaves restart, expiry and other refusals to the session transport", () => {
+  it("leaves restart, expiry and other refusals to the session transport", async () => {
     const disk = storage();
     const store = new PendingEventsStore("server", "actor", "tab", disk);
     track(store);
@@ -354,7 +367,7 @@ describe("pending-events", () => {
       throw new Error("Unexpected reload");
     };
     for (const end of ends) {
-      expect(reloadForUpdate(end, store, fail, fail)).toBe(false);
+      expect(await reloadForUpdate(end, store, fail, fail)).toBe(false);
     }
     expect(disk.data.size).toBe(0);
   });

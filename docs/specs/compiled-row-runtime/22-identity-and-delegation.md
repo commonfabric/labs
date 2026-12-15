@@ -253,6 +253,16 @@ enum Covered<T> { All, Only(Vec<T>) }
   floor. This is a proposal under
   [Rulings needed](08-labels-and-policy.md#rulings-needed).
 
+  RULING-PENDING(IDENT-26) A nonpublic floor can flow to a private
+  non-root instance or name only when the issuer can absorb it in the
+  target space. Creation joins the floor into existence and input labels
+  and preserves the delegate (LIFE-84). A private name occupies only its
+  issuer's namespace. Listing, resolution, description and subscription
+  check visibility. Rebinding or removing an instance and releasing a name
+  require the floor to flow to the existing object's existence label.
+  Rebinding also raises the new input label. Private branch creation and
+  discard follow the same issuer check. Shared metadata stays closed.
+
 ### Ending a delegation
 
 - **IDENT-18.** A _revocation_ names a delegation's identifier, or a

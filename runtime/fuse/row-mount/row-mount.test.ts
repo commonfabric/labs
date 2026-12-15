@@ -22,6 +22,8 @@ import {
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { didFromDigest } from "../../row-client/src/identity/mod.ts";
+import { readCeiling } from "./connection.ts";
+import { O_WRONLY } from "../platform.ts";
 import linuxPlatform from "../platform-linux.ts";
 import {
   MountError,
@@ -506,6 +508,14 @@ describe("RowMountVfs", () => {
     });
   });
 
+  it("accepts only public or distinct principal DIDs for a read bound", () => {
+    expect(readCeiling("public")).toEqual([]);
+    expect(readCeiling(did)).toEqual([did]);
+    for (const bad of ["", "did:bad", did + ",", did + "," + did]) {
+      expect(() => readCeiling(bad)).toThrow("EINVAL");
+    }
+  });
+
   it("recovers from disk by outcome query under the original authority without another event", async () => {
     const journalDirectory = await Deno.makeTempDir();
     try {
@@ -514,6 +524,13 @@ describe("RowMountVfs", () => {
       const original = start();
       const write = original.mount.write(verb, '{"title":"durable"}');
       const event = await original.sent;
+      const [dir] = Array.from(Deno.readDirSync(journalDirectory));
+      const path = journalDirectory + "/" + dir.name + "/" +
+        event.clientEventId + ".crab";
+      const record = new FrameReader(await Deno.readFile(path), "payload");
+      expect(record.text()).toBe(verb);
+      expect(record.blob()).toEqual(encodeMessage(event));
+      record.end();
       original.mount.close();
       await expect(write).rejects.toThrow("EAGAIN");
       expect(start("other").mount.unsettled).toEqual([]);
@@ -725,11 +742,14 @@ describe("RowMountVfs", () => {
     expect(mount.unsettled).toEqual([]);
   });
 
-  it("returns a canonical link and a refused verb through low-level FUSE callbacks", async () => {
-    const { mount, sent, settle } = setup("owner", undefined, { links: true });
+  it("handles links, refused verbs and chunked source writes through FUSE callbacks", async () => {
+    const { mount, sent, settle, saves } = setup("owner", undefined, {
+      links: true,
+      source: true,
+    });
     const link = Promise.withResolvers<string>();
     const replies: number[] = [];
-    const done = Promise.withResolvers<void>();
+    let done = Promise.withResolvers<void>();
     const unused = (): never => {
       throw new Error("Unexpected reply");
     };
@@ -751,7 +771,7 @@ describe("RowMountVfs", () => {
       },
       fuse_reply_attr: unused,
       fuse_reply_buf: unused,
-      fuse_reply_open: unused,
+      fuse_reply_open: () => 0,
       fuse_reply_readlink(_req, target) {
         link.resolve(new TextDecoder().decode(target ?? undefined));
         return 0;
@@ -788,6 +808,10 @@ describe("RowMountVfs", () => {
       "cf://example.test/" + did + "/cfrow1:" + second + "\0",
     );
     const ino = await lookup("add");
+    const info = new Uint8Array(64);
+    info[0] = O_WRONLY;
+    const fi = Deno.UnsafePointer.of(info);
+    handlers.open(null, ino, fi);
     const data = encoder.encode('{"title":"refuse"}');
     handlers.write(
       null,
@@ -795,18 +819,46 @@ describe("RowMountVfs", () => {
       Deno.UnsafePointer.of(data),
       BigInt(data.length),
       0n,
-      null,
+      fi,
     );
     await Promise.race([sent, done.promise]);
     expect(replies).toEqual([]);
     settle({
       kind: "refused",
-      clientEventId: "ab",
+      clientEventId: (await sent).clientEventId,
       generation: 1n,
       reason: { class: "handler" },
     });
     await done.promise;
     expect(replies).toEqual([13]);
+    done = Promise.withResolvers<void>();
+    const file = await lookup("~source", "src", "a.ts");
+    handlers.open(null, file, fi);
+    const bytes = encoder.encode("éclair");
+    for (const offset of [0, 1]) {
+      const chunk = offset ? bytes.subarray(1) : bytes.subarray(0, 1);
+      handlers.write(
+        null,
+        file,
+        Deno.UnsafePointer.of(chunk),
+        BigInt(chunk.length),
+        BigInt(offset),
+        fi,
+      );
+      await done.promise;
+      expect(replies.at(-1)).toBe(-chunk.length);
+      expect(saves).toHaveLength(0);
+      done = Promise.withResolvers<void>();
+    }
+    handlers.flush(null, file, fi);
+    await done.promise;
+    expect(replies.at(-1)).toBe(0);
+    done = Promise.withResolvers<void>();
+    handlers.release(null, file, fi);
+    await done.promise;
+    expect(saves).toHaveLength(1);
+    expect(saves[0].bundle.modules.get("src/a.ts")).toEqual(bytes);
+    await handlers.shutdown();
   });
 
   it("refuses field, output, label and namespace mutations and malformed arguments", async () => {

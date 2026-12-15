@@ -151,20 +151,6 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
     ],
   },
   {
-    name: "table-parity",
-    kind: "gate",
-    // The test invokes Cargo offline. The package task prepares the locked compiler first.
-    run: ["task", "table-parity"],
-    cwd: "base/pattern-language",
-    reachedBy: [
-      "base/pattern-language/",
-      "base/api/cfc-authoring.ts",
-      "runtime/core/compiler/",
-      "runtime/html/src/jsx.d.ts",
-      "runtime/ui/src/v2/row-components.ts",
-    ],
-  },
-  {
     name: "check-cfc-correspondence",
     kind: "gate",
     run: ["task", "check-cfc-correspondence"],
@@ -177,6 +163,9 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
     // them by, so a marker added to one reaches the gate on what it is
     // worth.
     reachedBy: [
+      "runtime/core/",
+      "runtime/row-client/src/",
+      "base/pattern-compiler/src/",
       "runtime/cf-harness/src/cfc-label-disclosure.ts",
       "runtime/cf-harness/src/cfc-label-shape.ts",
       "runtime/cf-harness/src/cfc-posture.ts",

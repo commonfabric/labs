@@ -2,41 +2,13 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <script>
-    // Keep a join fragment only in this closure until the row entry consumes it.
-    if (/^\/(?:\.embed\/)?row\//.test(location.pathname)) {
-      (() => {
-        const initial = location.href;
-        if (/^\/row\/join(?:\/|$)/.test(location.pathname)) {
-          history.replaceState(null, "", "/row/join");
-        }
-        document.addEventListener("DOMContentLoaded", async () => {
-          const { startRowShell } = await import("/scripts/row.js");
-          await startRowShell(initial);
-        }, { once: true });
-      })();
-    }
-    </script>
     <link rel="icon" type="image/svg+xml" href="/assets/cf.svg" />
     <meta
       name="viewport"
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover"
     />
     <meta name="color-scheme" content="light dark" />
-    <script>
-    // Apply saved theme preference before first paint to prevent flash
-    try {
-      const t = localStorage.getItem("cf-theme-preference");
-      if (t === "light" || t === "dark") {
-        document.documentElement.setAttribute("data-theme", t);
-      }
-    } catch (e) {}
-    </script>
     <title>Common Fabric</title>
-    <!-- cf-code-editor loads KaTeX by this name when it first draws math. -->
-    <script type="importmap">
-    { "imports": { "cf-katex-render": "/scripts/katex-render.js" } }
-    </script>
     <link rel="stylesheet" href="/styles/index.css" />
     <link rel="stylesheet" href="/styles/katex-fonts.css" />
     <link rel="manifest" href="/manifest.webmanifest" />
@@ -51,11 +23,6 @@
     />
   </head>
   <body>
-    <x-root-view></x-root-view>
-    <script type="module">
-    if (!/^\/(?:\.embed\/)?row\//.test(location.pathname)) {
-      await import("/scripts/index.js");
-    }
-    </script>
+    <script type="module" src="/scripts/bootstrap.js"></script>
   </body>
 </html>

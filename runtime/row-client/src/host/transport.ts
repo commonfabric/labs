@@ -20,6 +20,9 @@ import {
 export interface SessionOptions {
   key: SigningKey;
   identity: string;
+  /** Requested authority and signed links in issuer order. */
+  scope?: Bytes;
+  chain?: readonly Bytes[];
   core?: CoreSupport;
   understands?: readonly string[];
   requires?: readonly string[];
@@ -138,7 +141,8 @@ export function authenticateSocket(
           ),
           understands: options.understands ?? ["base"],
           requires: options.requires ?? ["base"],
-          chain: [],
+          scope: options.scope,
+          chain: options.chain ? [...options.chain] : [],
           client: options.client,
           ...(options.core
             ? { clientKind: "engine" as const, core: options.core }

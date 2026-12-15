@@ -11,7 +11,7 @@ import {
 
 import { build } from "../scripts/build-browser.ts";
 import { prerenderWindow } from "../../ui/src/v2/test-utils/prerender.ts";
-import { buildShell, shellResponse } from "../src/boot/assets.ts";
+import { buildShell, prepareShell } from "../src/boot/assets.ts";
 import { checkBudget, firstScreen, networkSample } from "../src/boot/mod.ts";
 import {
   decodeServerMessage,
@@ -351,13 +351,13 @@ export async function childSlots() {
       live: "/live",
       viewer: 0,
       viewers: ["reader"],
-      wasm: (await Deno.readFile(wasm)).toBase64(),
-      worker: worker.toBase64(),
     };
+    const shell = prepareShell(await Deno.readFile(wasm), worker, js, false);
     const connected = Promise.withResolvers<WebSocket>();
     await serve((req) => {
       if (new URL(req.url).pathname !== "/live") {
-        return shellResponse(initial, config, new TextDecoder().decode(js));
+        return shell.assets.get(new URL(req.url).pathname)?.(req) ??
+          shell.response(initial, config);
       }
       const { socket, response } = Deno.upgradeWebSocket(req, {
         protocol: "cf-row-v1",

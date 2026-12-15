@@ -27,6 +27,42 @@ impl Live {
         }
     }
 
+    // RULING-PENDING(IDENT-26) Recover the original creation label
+    // for retries and outcome queries, independently of the new session.
+    pub(super) fn space_observation(
+        &self,
+        peer: &Peer,
+        handler: u32,
+        receipt: &mut call::Outcome,
+    ) -> HostResult<()> {
+        let mut label = commonfabric_core_kernel::Label::default();
+        if handler == SpaceVerbId::Instantiate as u32
+            && let call::Disposition::Committed {
+                result: call::Shown::Value(Value::Bytes(bytes)),
+                ..
+            } = &receipt.disposition
+        {
+            let id = Id::from_bytes(bytes.as_slice().try_into()?);
+            if let Some(class) = self.core.store().read(|s| s.instance_label(id))? {
+                let classes = commonfabric_core_store::labels::LabelStore::open(self.core.store())?;
+                let handle = classes.label(class).ok_or("Unknown existence class")?;
+                let shape = classes.dictionary().resolve(handle)?;
+                if !crate::describe::clearance(peer.session.principal, &classes).allows(shape)
+                    || !shape.exchange_units().is_empty()
+                {
+                    receipt.disposition = call::Disposition::Undisclosed;
+                }
+                label.confidentiality = shape.confidentiality().to_vec();
+                label.integrity = shape.integrity().to_vec();
+                if !peer.verified.admits_label(&label) {
+                    receipt.disposition = call::Disposition::Undisclosed;
+                }
+            }
+        }
+        peer.verified.bind_observation(receipt, label);
+        Ok(())
+    }
+
     pub(super) fn lookup(&mut self, key: Retry, peer: &Peer) -> HostResult<SettledState> {
         for handler in SPACE_VERBS.into_iter().map(|(_, v)| v as u32).chain(
             commonfabric_core_exec::space_instance::following::VERBS
@@ -45,12 +81,13 @@ impl Live {
                 if !peer.verified.owner_metadata() {
                     receipt.disposition = call::Disposition::Undisclosed;
                 }
-                peer.verified
-                    .bind_observation(&mut receipt, Default::default());
+                self.space_observation(peer, handler, &mut receipt)?;
                 return Ok(SettledState::Found(receipt));
             }
         }
-        self.application.receipts.query(key, &peer.verified)
+        self.application
+            .receipts
+            .query_in(self.core.store(), key, &peer.verified)
     }
 
     fn branch_receipt(
@@ -272,7 +309,40 @@ impl Live {
                 if args.len() != 1 + usize::from(target.is_some()) {
                     return Err(invalid.into());
                 }
-                Ok(self.core.change_name(actor, role, &name, target, time)?)
+                // RULING-PENDING(IDENT-26) Private names take precedence
+                // for their issuer. A bounded unname cannot fall through
+                // to the shared namespace.
+                let existing = self
+                    .core
+                    .store()
+                    .read(|s| s.private_binding(actor, &name))?
+                    .map(|(_, c)| c);
+                let floor = peer.verified.write_bound();
+                let class = if target.is_none() {
+                    if let Some(floor) = &floor {
+                        let labels =
+                            commonfabric_core_store::labels::LabelStore::open(self.core.store())
+                                .map_err(|_| ReasonClass::Policy)?;
+                        let shape = labels
+                            .class_shape(existing.unwrap_or(0))
+                            .ok_or(ReasonClass::Policy)?;
+                        let label = commonfabric_core_kernel::Label {
+                            confidentiality: shape.confidentiality().to_vec(),
+                            ..Default::default()
+                        };
+                        if !commonfabric_core_kernel::can_write(floor, &label) {
+                            return Err(ReasonClass::Policy.into());
+                        }
+                    }
+                    existing
+                } else if let Some(floor) = floor {
+                    Some(self.core.admin_class(floor)?)
+                } else {
+                    None
+                };
+                Ok(self
+                    .core
+                    .change_name(actor, role, &name, target, class, time)?)
             }
             _ => {
                 self.admin(peer, m, branch, pool)?;

@@ -115,7 +115,7 @@ describe("large-relations", () => {
     );
     const term = "Destination";
     let root!: Demo["root"];
-    await space.seed(async (url) => {
+    const prepared = await space.seed(async (url) => {
       const origin = url + "/spaces/" + space.space;
       if (name === "topics") {
         await seed(
@@ -146,6 +146,7 @@ describe("large-relations", () => {
     });
     return {
       ...space,
+      prepared,
       root,
       name,
       key: name,
@@ -185,7 +186,7 @@ describe("large-relations", () => {
           const opened = page.waitForEvent("websocket");
           await page.goto(url + "/?viewer=0");
           const socket = await opened;
-          const timeline = page.locator("article cf-markdown");
+          const timeline = page.locator("article cf-markdown p");
           const check = async () => {
             await timeline.filter({ hasText: expected.at(-1)! }).waitFor();
             expect(await timeline.allTextContents()).toEqual(expected);

@@ -173,7 +173,6 @@ schemas and label references into a disposable board. A generated owner and
 reader have signed bindings in separate test Homes. This measures real data
 carry and view parity with test membership. It establishes no authority for the
 archived members. The runner removes scratch databases and the target on exit.
-See the [measured results](REHEARSAL-REPORT.md).
 
 Run `deno test -A --frozen runtime/transition/test/` from the repository root
 for the signed directory and inspector tests.

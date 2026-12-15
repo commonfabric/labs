@@ -1,0 +1,28 @@
+/**
+ * Tests run by compiled-row-core.yml with Cargo, the native server and the
+ * browser build available. The Deno-only lanes cannot prepare those inputs.
+ */
+
+const native = [
+  "base/pattern-language/test/table-parity.test.ts",
+  "base/pattern-compiler/test/flow.test.ts",
+  "base/pattern-compiler/test/topics.test.ts",
+  "runtime/row-client/",
+  "runtime/transition/test/",
+  "runtime/state-inspector/row/",
+  "runtime/fuse/row-mount/live.test.ts",
+  "runtime/runner/bench/server-controls/",
+  "patterns/integration/controls/",
+  "runtime/core/kernel/test-vectors/",
+  "runtime/core/workloads/tests/",
+];
+
+/** The native workflow runs Deno files, pattern modules and a Wasm driver. */
+export function compiledRowTest(path: string) {
+  if (path.startsWith("patterns-row/")) return /\.test\.tsx?$/.test(path);
+  return path === "runtime/core/wasm/collaborative.test.mjs" ||
+    /(?:^|[/._])test\.[cm]?[jt]sx?$/.test(path) &&
+      native.some((entry) =>
+        entry.endsWith("/") ? path.startsWith(entry) : path === entry
+      );
+}

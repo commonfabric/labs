@@ -2,12 +2,6 @@
 
 import { parseAddressLenient } from "@commonfabric/row-client/address";
 import {
-  type Bytes,
-  decodeControl,
-  encodeControl,
-} from "@commonfabric/row-client/protocol";
-
-import {
   authenticateSocket,
   sessionSocket,
 } from "../../row-client/src/host/transport.ts";
@@ -49,28 +43,14 @@ export async function rowServer(base: string, request = fetch) {
   return description.identity;
 }
 
-/** Adds the protocol's optional scope only to Open. Renewal and signature
- * verification remain owned by the shared row transport. */
-function scoped(socket: WebSocket, scope: Bytes, chain: readonly Bytes[]) {
-  return new Proxy(socket, {
-    get(target, key) {
-      if (key === "send") {
-        return (bytes: Bytes) => {
-          const control = decodeControl(bytes);
-          target.send(
-            control.kind === "open"
-              ? encodeControl({ ...control, scope, chain })
-              : bytes,
-          );
-        };
-      }
-      const value = Reflect.get(target, key, target);
-      return typeof value === "function" ? value.bind(target) : value;
-    },
-    set(target, key, value) {
-      return Reflect.set(target, key, value, target);
-    },
-  });
+/** Accepts public data or a nonempty conjunction of distinct principals. */
+export function readCeiling(value: string): LabelBound {
+  if (value === "public") return [];
+  const ids = value.split(",").sort();
+  if (ids.some((id, index) => !parseDid(id) || ids[index - 1] === id)) {
+    throw new MountError("EINVAL");
+  }
+  return ids;
 }
 
 /** Signed CRAB links and a narrower sandbox scope, checked by the deployment. */
@@ -116,8 +96,8 @@ export async function openRowPeer(
   const socket = await sessionSocket(base, identity);
   try {
     const welcome = await authenticateSocket(
-      scope ? scoped(socket, scope, chain) : socket,
-      { key, identity },
+      socket,
+      { key, identity, scope, chain },
     );
     let bootstrap: RowPeer["bootstrap"];
     if (!delegation) {
@@ -172,19 +152,21 @@ export async function selectRowMount(
   base: string,
   seedFile: string,
   names: string[],
+  deployment: string | undefined,
   readBound?: string,
   delegationFile?: string,
   journalDirectory = seedFile + ".row-writes",
 ) {
   const identity = await rowServer(base);
-  if (!identity) return;
+  if (!identity && deployment === undefined) return;
+  if (!deployment || deployment !== identity) throw new MountError("EACCES");
   const key = new SigningKey(await Deno.readFile(seedFile));
   const spaces = names.length
     ? names.map((name) => name === "home" ? key.did : name)
     : [key.did];
   if (spaces.some((did) => !parseDid(did))) throw new MountError("EINVAL");
   const authority = parseAddressLenient("cf://" + new URL(base).host).authority;
-  const reads = readBound === "public" ? [] : readBound?.split(",").sort();
+  const reads = readBound === undefined ? undefined : readCeiling(readBound);
   const delegation = delegationFile === undefined
     ? undefined
     : { ...JSON.parse(await Deno.readTextFile(delegationFile)), spaces };

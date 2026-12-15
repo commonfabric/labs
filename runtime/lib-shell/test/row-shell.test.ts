@@ -1,3 +1,6 @@
+import { savedDevice } from "./device.fixture.ts";
+import type { PendingEvents } from "../../row-client/src/host/pending-events.ts";
+import { binaryRecords } from "@commonfabric/row-client/host";
 import { expect } from "@std/expect";
 
 import { sha256 } from "@commonfabric/content-hash";
@@ -38,12 +41,20 @@ const origin = new URL("https://server.invalid/");
 const encoder = new TextEncoder();
 
 /** Records every byte written, including overwritten entries. */
+type Queue = ReturnType<PendingEvents["snapshot"]>;
 function disk() {
+  const queues = new Map<string, Queue>();
   const data = new Map<string, string>();
   const writes: string[] = [];
   return {
     data,
     writes,
+    queues,
+    read: (key: string) => queues.get(key),
+    write(key: string, records: Queue | undefined) {
+      if (records === undefined) queues.delete(key);
+      else queues.set(key, records);
+    },
     getItem: (key: string) => data.get(key) ?? null,
     setItem(key: string, value: string) {
       writes.push(key, value);
@@ -110,7 +121,7 @@ function run(
     actions: readonly UnconfirmedAction[];
     proceed: () => void;
   }[] = [];
-  const snapshots: string[][] = [];
+  const snapshots: Queue[][] = [];
   const peer: RecoveryPeer = {
     connect(principal) {
       order.push("connect " + principal);
@@ -152,7 +163,7 @@ function run(
     },
     replace(build) {
       expect(build.manifest).toEqual(server.manifest);
-      snapshots.push([...storage.data.values()]);
+      snapshots.push([...storage.queues.values()]);
     },
     warn(actions, proceed) {
       prompts.push({ actions, proceed });
@@ -231,9 +242,10 @@ describe("Compiled-row shell", () => {
     );
     expect(linked.needsRenewal).toBe(false);
     now = expires - 3_600_000n;
-    expect(DeviceIdentity.restore(storage, () => now)?.needsRenewal).toBe(true);
+    expect((await DeviceIdentity.restore(storage, () => now))?.needsRenewal)
+      .toBe(true);
     now = expires;
-    expect(DeviceIdentity.restore(storage, () => now)).toBeUndefined();
+    expect(await DeviceIdentity.restore(storage, () => now)).toBeUndefined();
   });
 
   it("stores only a device seed and verified public identity after linking (T-IDENT-9)", async () => {
@@ -256,31 +268,13 @@ describe("Compiled-row shell", () => {
         return Promise.resolve();
       },
     );
-    expect(storage.data.size).toBe(1);
-    expect(storage.writes.length).toBe(2);
-    const [key, text] = storage.writes;
-    const data = JSON.parse(text);
-    expect(Object.keys(data).sort()).toEqual([
-      "chain",
-      "deviceSeed",
-      "principal",
-    ]);
-    expect(data.chain).toEqual([records[0].toBase64()]);
+    expect(storage.data.size).toBe(0);
+    expect(storage.writes).toEqual([]);
+    const data = await savedDevice(storage);
+    expect(data.chain).toEqual(records);
     expect(data.principal).toBe(root.did);
-    for (const value of storage.writes) {
-      for (
-        const bytes of [
-          encoder.encode(value),
-          Uint8Array.fromHex(data.deviceSeed),
-          ...records,
-        ]
-      ) {
-        expect(bytes.toHex().includes(seed.toHex())).toBe(false);
-      }
-      expect(value.includes(seed.toHex()) || value.includes(seed.toBase64()))
-        .toBe(false);
-    }
-    const device = new SigningKey(Uint8Array.fromHex(data.deviceSeed));
+    expect(data.deviceSeed).not.toEqual(seed);
+    const device = new SigningKey(data.deviceSeed);
     const link = decodeDelegation(records[0]);
     expect(link.kind).toBe("represents");
     expect(
@@ -292,7 +286,7 @@ describe("Compiled-row shell", () => {
         () => false,
       ).principal,
     ).toBe(root.did);
-    const restored = DeviceIdentity.restore(storage)!;
+    const restored = (await DeviceIdentity.restore(storage))!;
     const server = new SigningKey();
     const nonce = new Uint8Array(16);
     const handshake = restored.open(origin, server.did, {
@@ -359,11 +353,24 @@ describe("Compiled-row shell", () => {
       return Promise.resolve();
     });
     expect(prompts).toBe(2);
-    storage.data.set(
+    const key = "cf.row.device.v1";
+    await DeviceIdentity.unlink(storage);
+    storage.setItem(
       key,
-      JSON.stringify({ ...data, deviceSeed: seed.toHex() }),
+      JSON.stringify({
+        ...data,
+        deviceSeed: data.deviceSeed.toHex(),
+        chain: [records[0].toBase64()],
+      }),
     );
-    expect(() => DeviceIdentity.restore(storage)).toThrow();
+    expect((await DeviceIdentity.restore(storage))?.principal).toBe(root.did);
+    expect(storage.getItem(key)).toBeNull();
+    expect(await savedDevice(storage)).toEqual(data);
+    await binaryRecords(storage).write(key, { ...data, deviceSeed: seed });
+    await expect(DeviceIdentity.restore(storage)).rejects.toThrow();
+    storage.setItem(key, "unreadable");
+    await DeviceIdentity.unlink(storage);
+    expect(await DeviceIdentity.restore(storage)).toBeUndefined();
   });
 
   it("projects only declared guest data and sends only unreviewed guest events (T-IDENT-9)", () => {
@@ -438,9 +445,7 @@ describe("Compiled-row shell", () => {
         await test.original.end(update);
         expect(test.snapshots).toHaveLength(1);
         expect(
-          JSON.parse(test.snapshots[0][0]).map((r: { bytes: string }) =>
-            Uint8Array.fromBase64(r.bytes)
-          ),
+          test.snapshots[0][0].map((r) => r.bytes),
         ).toEqual(wire);
         expect(() => test.submit()).toThrow("paused");
         const replacement = test.open();
@@ -455,11 +460,11 @@ describe("Compiled-row shell", () => {
         expect(test.sent.slice(3)).toEqual(wire);
         expect(test.commits).toEqual(["e1", "e2", "e3"]);
         for (const receipt of test.receipts.values()) {
-          replacement.settle(receipt);
-          replacement.settle(receipt);
+          await replacement.settle(receipt);
+          await replacement.settle(receipt);
         }
         expect(replacement.pending).toEqual([]);
-        expect(storage.data.size).toBe(0);
+        expect(storage.queues.size).toBe(0);
         await test.open().boot();
         expect(test.sent).toHaveLength(6);
       },
@@ -470,7 +475,7 @@ describe("Compiled-row shell", () => {
         "` (T-CONN-10)",
       async () => {
         const storage = disk();
-        storage.setItem = () => {
+        storage.write = () => {
           throw new Error("quota");
         };
         const test = run(storage);
@@ -507,7 +512,7 @@ describe("Compiled-row shell", () => {
 
   it("retains new actions in memory when private storage throws on read", async () => {
     const storage = disk();
-    storage.getItem = () => {
+    storage.read = () => {
       throw new TypeError("Storage disabled");
     };
     const test = run(storage);

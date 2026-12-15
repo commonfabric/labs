@@ -10,6 +10,7 @@ import {
   type VerifiedBuild,
   verifiedBuild,
 } from "@commonfabric/lib-shell/row";
+import { binaryRecords } from "@commonfabric/row-client/host";
 import {
   type Bytes,
   type EndSession,
@@ -109,9 +110,17 @@ async function browserRuntime(
   let restartDelay: number | undefined;
   const connections = new Map<string, Promise<DeviceConnection>>();
   const statementKey = "cf.row.delegation." + server.identity;
-  const device = await login.authenticate((_verb, bytes) => {
-    localStorage.setItem(statementKey, bytes.toBase64());
-    return Promise.resolve();
+  const statements = binaryRecords();
+  const legacy = localStorage.getItem(statementKey);
+  if (legacy !== null) {
+    await statements.update(
+      statementKey,
+      (prior) => prior ?? Uint8Array.fromBase64(legacy),
+    );
+    localStorage.removeItem(statementKey);
+  }
+  const device = await login.authenticate(async (_verb, bytes) => {
+    await statements.write(statementKey, bytes);
   }, server.now);
   const principal = device.principal;
   if (route === "personal") {
@@ -250,7 +259,11 @@ async function browserRuntime(
           current ? localSpace(current.address) : principal,
         );
         primary.driver.onFrame((frame) => {
-          for (const outcome of frame.outcomes) session.settle(outcome);
+          for (const outcome of frame.outcomes) {
+            session.settle(outcome).catch((error) =>
+              console.error("Cannot update saved actions", error)
+            );
+          }
         });
         primary.socket.addEventListener("close", () => {
           if (!ending && !stopped && current) {
@@ -268,13 +281,19 @@ async function browserRuntime(
         // A directory write can retire an open engine. Record the new
         // device before subscribing to the root on its own socket.
         let pending = false;
-        const statement = localStorage.getItem(statementKey);
-        if (statement) {
+        const statement = await statements.read(statementKey);
+        if (statement instanceof Uint8Array) {
           try {
-            await record("record-delegation", Uint8Array.fromBase64(statement));
-            if (localStorage.getItem(statementKey) === statement) {
-              localStorage.removeItem(statementKey);
-            }
+            await record("record-delegation", statement.slice());
+            await statements.update(
+              statementKey,
+              (current) =>
+                current instanceof Uint8Array &&
+                  current.length === statement.length &&
+                  current.every((byte, i) => byte === statement[i])
+                  ? undefined
+                  : current,
+            );
           } catch {
             pending = true;
           }

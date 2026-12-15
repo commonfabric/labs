@@ -51,8 +51,9 @@ unchecked escape.
   actual rewrite from `patterns-row/` to `createPatternProgram` in
   `base/pattern-compiler/src/lower/source.ts`. The example loads a survey. For
   individual expressions see `base/pattern-compiler/README.md`. Run the focused
-  fixture with `deno test -A --frozen <test-file>`. Plain evaluation exercises
-  logic. The installed plan decides access.
+  fixture with
+  `deno test -A --frozen --shuffle=$(deno task -q test-seed) <test-file>`. Plain
+  evaluation exercises logic. The installed plan decides access.
 - **Parity.** Commit a map beside the rewrite covering every original test with
   its counterpart or an explicit decision and reason for dropping it. Run the
   M11.1 harness command in the pattern brief against the entire map. Each

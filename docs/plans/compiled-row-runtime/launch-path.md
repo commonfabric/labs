@@ -261,11 +261,16 @@ cf-row keygen ~/.cf-row/agent.key
 ```
 
 ```bash
-cf-row delegation issue HOME AGENT_DID --acts-for --expires MS --out ~/.cf-row/agent.link
+cf-row delegation issue HOME AGENT_DID --acts-for --expires MS \
+  --out ~/.cf-row/agent.link
 ```
 
 ```bash
-CF_HARNESS_FABRIC_SPACE=ADDRESS CF_HARNESS_FABRIC_DEPLOYMENT=DID CF_HARNESS_FABRIC_IDENTITY=~/.cf-row/agent.key CF_HARNESS_FABRIC_DELEGATION=~/.cf-row/agent.link deno task run -- --model-provider NAME --prompt TEXT
+CF_HARNESS_FABRIC_SPACE=ADDRESS \
+CF_HARNESS_FABRIC_DEPLOYMENT=DID \
+CF_HARNESS_FABRIC_IDENTITY=~/.cf-row/agent.key \
+CF_HARNESS_FABRIC_DELEGATION=~/.cf-row/agent.link \
+deno task run -- --model-provider NAME --prompt TEXT
 ```
 
 Run the third command from `runtime/cf-harness`. The address selects the

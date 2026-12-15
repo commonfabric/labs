@@ -45,6 +45,30 @@ fn number(v: &Value) -> Result<u32> {
 }
 
 impl Live {
+    // RULING-PENDING(IDENT-26) Preserve the argument's declared class
+    // while raising the confidentiality of each stored scalar or link.
+    fn stamp_binding(
+        &mut self,
+        binding: &mut Binding,
+        floor: &commonfabric_core_kernel::Label,
+    ) -> Result<()> {
+        let class = match &mut binding.source {
+            Source::Value(v) => &mut v.label,
+            Source::Reference(r) => &mut r.label,
+            Source::Instance(edge) => &mut edge.label,
+            _ => return Err(ReasonClass::Policy.into()),
+        };
+        let classes = commonfabric_core_store::labels::LabelStore::open(self.core.store())
+            .map_err(|_| invalid())?;
+        let shape = classes.class_shape(*class).ok_or_else(invalid)?;
+        let mut label = floor.clone();
+        label
+            .confidentiality
+            .extend_from_slice(shape.confidentiality());
+        *class = self.core.admin_class(label)?;
+        Ok(())
+    }
+
     /// Labeled inputs use a value and a label class. A row link also names
     /// the provider, relation, field and structural field mapping.
     fn binding(&self, peer: &Peer, v: &Value) -> Result<Binding> {
@@ -153,6 +177,20 @@ impl Live {
         let first = arg(1)?;
         let n = || Ok::<_, AdminError>(u64::from_le_bytes(fixed(first)?));
         let time = now() as i64;
+        // RULING-PENDING(IDENT-26) Check visibility before ownership
+        // and refuse a write down even for the creator or an owner.
+        let floor = peer.verified.write_bound();
+        if matches!(m.handler, 10 | 11) {
+            let (_, target) = self
+                .visible_instance(peer, Id::from_bytes(fixed(first)?), None)
+                .ok_or(ReasonClass::NotFound)?;
+            if floor
+                .as_ref()
+                .is_some_and(|l| !commonfabric_core_kernel::can_write(l, &target))
+            {
+                return Err(ReasonClass::Policy.into());
+            }
+        }
         if let Some(id) = branch {
             let view = self.branch(peer, id).ok_or(ReasonClass::NotFound)?;
             // Rehearse removal as a private instance tombstone. Only merge
@@ -239,7 +277,7 @@ impl Live {
                 let Value::Bool(root) = arg(3)? else {
                     return Err(invalid());
                 };
-                if *root && !peer.access(self).is_some_and(|r| r.is_owner()) {
+                if *root && (floor.is_some() || !peer.access(self).is_some_and(|r| r.is_owner())) {
                     return Err(ReasonClass::Policy.into());
                 }
                 let lineage = LineageId(fixed(first)?);
@@ -262,6 +300,17 @@ impl Live {
                         .derived
                         .extend(resolved.empty_members.iter().copied());
                 }
+                // RULING-PENDING(IDENT-26) A non-root creation has no
+                // separate declared existence argument on this wire.
+                let existence = if let Some(floor) = &floor {
+                    resolved.floor = Some(floor.clone());
+                    for binding in resolved.bindings.values_mut() {
+                        self.stamp_binding(binding, floor)?;
+                    }
+                    Some(self.core.admin_class(floor.clone())?)
+                } else {
+                    None
+                };
                 let bindings = &resolved.bindings;
                 let initial = if args.len() == 4 {
                     if !*root
@@ -286,6 +335,7 @@ impl Live {
                 let instance = self.core.instantiate_resolved(
                     request,
                     &resolved.derived,
+                    existence,
                     |store, instance| {
                         if initial.is_none()
                             && (!resolved.derived.is_empty() || arguments::uses_roles(&plan))
@@ -319,7 +369,10 @@ impl Live {
                 };
                 let instance = fixed(first)?;
                 let input = InputId((*input).try_into().map_err(|_| invalid())?);
-                let binding = self.binding(peer, arg(3)?)?;
+                let mut binding = self.binding(peer, arg(3)?)?;
+                if let Some(floor) = &floor {
+                    self.stamp_binding(&mut binding, floor)?;
+                }
                 if matches!(&binding.source,Source::Value(v) if arguments::has_reference(&v.value))
                 {
                     return Err(invalid());
@@ -348,7 +401,7 @@ impl Live {
                 let id = self.core.fork(
                     session,
                     n()?,
-                    serde_json::to_vec(&image).map_err(|_| invalid())?,
+                    crate::persistence::encode(&image).map_err(|_| invalid())?,
                     time,
                 )?;
                 return Ok(Value::Bytes(id.to_le_bytes().to_vec()));

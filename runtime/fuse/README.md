@@ -7,21 +7,22 @@ and link pieces together with `ln -s`.
 
 ## Row deployments
 
-For a row server, use `--identity` with a binary seed and `--space` with a space
-DID or `home`. For a sandbox, pass both `--row-delegation FILE` and
-`--read-bound public` or `--read-bound DID,DID`. The JSON file holds a `chain`
-of hex-encoded signed links in issuer order. Its optional `role` defaults to
-`reader` and `verbs` defaults to an empty list. To request verbs, supply pairs
-of lineage hex and verb name, or `"all"` within the delegation. The server must
-accept the requested scope.
+For a row server, pin the deployment DID with `--row-deployment DID`. Use
+`--identity` with a binary seed and `--space` with a space DID or `home`. For a
+sandbox, pass both `--row-delegation FILE` and `--read-bound public` or
+`--read-bound DID,DID`. The JSON file holds a `chain` of hex-encoded signed
+links in issuer order. Its optional `role` defaults to `reader` and `verbs`
+defaults to an empty list. To request verbs, supply pairs of lineage hex and
+verb name, or `"all"` within the delegation. The server must accept the
+requested scope.
 
 Under each space, open `~root`, `~space`, a permanent instance ID, or a bound
-name. Read modules at `<instance>/~source/<path>`. Replace an existing module
-with one complete write at offset zero. The mount saves the bundle against the
-revision read. A stale revision requires a fresh read. Field edits, truncation
-and rename are unsupported. Use `readlink` on `<view>/<row>.links/<field>` for a
-canonical address. If the deployment advertises the row query, read a referenced
-row at `~space/row/cfrow1:<id>`.
+name. Read modules at `<instance>/~source/<path>`. Replace an existing module in
+one or more writes starting at offset zero. On flush the mount saves the
+complete bundle against the revision read. A stale revision requires a fresh
+read. Field edits, truncation and rename are unsupported. Use `readlink` on
+`<view>/<row>.links/<field>` for a canonical address. If the deployment
+advertises the row query, read a referenced row at `~space/row/cfrow1:<id>`.
 
 The private write journal defaults to the identity file's path with
 `.row-writes` appended. Set `--row-journal DIR` to put it elsewhere. On startup

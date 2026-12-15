@@ -1,7 +1,6 @@
 /**
  * KaTeX for prose mode's math, in a module that imports nothing of the
- * editor's. The shell builds it as a script of its own and maps
- * `cf-katex-render` to that script in its page's import map, so the page
+ * editor's. The shell builds it as `/scripts/katex-render.js`. The page
  * loads KaTeX only when an editor first draws math, and the script carries no
  * second copy of CodeMirror. `prose-math.ts` draws with `renderFormula`.
  *

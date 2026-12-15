@@ -264,6 +264,7 @@ impl Deployment {
             &open_bytes(nonce, self.key.did().as_str(), authority),
             self.config.delegations.as_ref(),
             now(),
+            *self.key.redaction_key(),
         )
         .map_err(|_| invalid())?;
         let acting = verified.principal().to_string();

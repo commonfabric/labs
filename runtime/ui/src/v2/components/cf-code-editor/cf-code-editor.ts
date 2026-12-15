@@ -269,14 +269,9 @@ const getLangExtFromMimeType = (mime: MimeType, math: boolean) => {
   return langRegistry.get(mime) ?? defaultLang;
 };
 
-// KaTeX and its layout rules, from `features/katex-render.ts`. They would be a
-// large share of the shell's bundle, and only an editor with `math` set uses
-// them, so the shell builds them as a script of their own, maps
-// `cf-katex-render` to it in its page's import map, and leaves the specifier
-// for the browser to resolve. Everywhere else, `runtime/ui`'s import map
-// resolves it to the module.
+// The shell leaves this URL external. Deno resolves it through the UI import map.
 // deno-lint-ignore cf-imports/no-inline-module-import
-const loadKatex = () => import("cf-katex-render");
+const loadKatex = () => import("/scripts/katex-render.js");
 
 /** The module `loadKatex()` loads. */
 type KatexRender = Awaited<ReturnType<typeof loadKatex>>;
@@ -722,7 +717,7 @@ export class CFCodeEditor extends BaseElement {
 
   /**
    * An editor that loads KaTeX with `importKatex`, by default from
-   * `cf-katex-render`.
+   * `/scripts/katex-render.js`.
    */
   constructor(importKatex: () => Promise<KatexRender> = loadKatex) {
     super();
@@ -3227,7 +3222,7 @@ export class CFCodeEditor extends BaseElement {
    * editor's shadow root, after those already there, CodeMirror's among them.
    * A view gone by then draws nothing more. A load that fails is reported as
    * `cf-error`, and the formulas stay as their TeX: a page that maps no
-   * script to `cf-katex-render` is one where that happens.
+   * script to `/scripts/katex-render.js` is one where that happens.
    */
   #loadKatex(): void {
     if (this.#katexLoad !== undefined) return;

@@ -85,6 +85,20 @@ describe("check-dependency-direction", () => {
       }]);
     });
 
+    it("returns a compiled row pattern's import from a later category", async () => {
+      expect(
+        await violationsIn({
+          "patterns-row/system/home/home.tsx":
+            'import "../../apps/topics/topic.tsx";\n',
+          "patterns-row/apps/topics/topic.tsx": "export {};\n",
+        }),
+      ).toEqual([{
+        from: "patterns-row/system",
+        to: "patterns-row/apps",
+        file: "patterns-row/system/home/home.tsx",
+      }]);
+    });
+
     it("returns nothing for a pattern's import from an earlier category or its own", async () => {
       expect(
         await violationsIn({

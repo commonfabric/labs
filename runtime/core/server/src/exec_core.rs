@@ -1238,8 +1238,14 @@ impl BrowserBindings {
                 projected,
             )
             .map_err(|error| Failure::new("first_views", error))?;
-        let bytes =
-            commonfabric_core_abi::encode_first(&checked_first).ok_or("Invalid first encoding")?;
+        let bytes = commonfabric_core_abi::encode_first_for(
+            &checked_first,
+            &crate::lifecycle::chain::projection(
+                self.roots.sessions.get(&peer.actor.id),
+                &peer.session.principal,
+            ),
+        )
+        .ok_or("Invalid first encoding")?;
         let ServerMessage::First(reply) = ServerMessage::decode(&bytes)? else {
             return Err("Expected first".into());
         };
@@ -1460,8 +1466,14 @@ impl BrowserBindings {
                 projections,
             )
             .map_err(|error| Failure::new("check_views", error))?;
-            let bytes =
-                commonfabric_core_abi::encode_frame(&delivery).ok_or("Invalid frame encoding")?;
+            let bytes = commonfabric_core_abi::encode_frame_for(
+                &delivery,
+                &crate::lifecycle::chain::projection(
+                    self.roots.sessions.get(&peer.actor.id),
+                    &peer.session.principal,
+                ),
+            )
+            .ok_or("Invalid frame encoding")?;
             let ServerMessage::Frame(reply) = ServerMessage::decode(&bytes)? else {
                 return Err("Expected frame".into());
             };
@@ -2771,11 +2783,23 @@ pub(crate) struct Receipts {
     generation: u64,
     policies: BTreeMap<[u8; 32], OutcomePolicy>,
     pending: Admissions,
-    reader: binding::Reader,
+    reader: Option<binding::Reader>,
     index: ReceiptIndex,
 }
 
 impl Receipts {
+    pub(crate) fn detached(store: &Store, core: &ExecSpaceCore) -> HostResult<Self> {
+        let generation = store.read(|s| Ok(s.image_positions()?.generation))?;
+        Ok(Self {
+            generation,
+            index: ReceiptIndex::default(),
+            clock_lead_ms: 60_000,
+            pending: core.receipts.pending.clone(),
+            policies: core.receipts.policies.clone(),
+            reader: None,
+        })
+    }
+
     pub(crate) fn attach(
         store: &Store,
         core: &dyn std::any::Any,
@@ -2796,7 +2820,7 @@ impl Receipts {
                 clock_lead_ms: 60_000,
                 pending: core.receipts.pending.clone(),
                 policies: core.receipts.policies.clone(),
-                reader,
+                reader: Some(reader),
             });
         }
         let generation = slot.as_ref().unwrap().generation;
@@ -2804,8 +2828,18 @@ impl Receipts {
         Ok((generation, handle))
     }
 
-    pub(crate) fn query(
+    pub(crate) fn query_in(
         &mut self,
+        store: &Store,
+        key: Retry,
+        authority: &crate::lifecycle::chain::Verified,
+    ) -> HostResult<crate::protocol::SettledState> {
+        store.read(|s| Ok(self.query_snapshot(s, key, authority)))?
+    }
+
+    fn query_snapshot(
+        &mut self,
+        s: &binding::Snapshot<'_>,
         key: Retry,
         authority: &crate::lifecycle::chain::Verified,
     ) -> HostResult<crate::protocol::SettledState> {
@@ -2815,53 +2849,51 @@ impl Receipts {
             .lock()
             .expect("outcome admissions")
             .contains_key(&key);
-        self.reader.read(|s| {
-            if let Some(event) = self.index.lookup(s, self.generation, key)? {
-                let EventOutcome::Invocation { mut receipt, .. } = event.outcome else {
-                    return Err(binding::Error::Format("Missing invocation receipt"));
-                };
-                let instance = event
-                    .target
-                    .first_chunk()
-                    .ok_or(binding::Error::Format("Invalid event target"))?;
-                let target = commonfabric_core_ir::bundle::content_hash(&event.target);
-                if event.target
-                    == (commonfabric_core_store::events::EventTarget {
-                        instance: *instance,
-                        handler: EDIT,
-                        owning_row: None,
-                    })
-                    .encode()
-                {
-                    hide_version(&mut receipt);
-                }
-                receipt.event = Some(key.event.to_vec());
-                return Ok(check_delivery(
-                    s,
-                    authority,
-                    *instance,
-                    target,
-                    &self.policies,
-                    &mut receipt,
-                )
-                .map(|()| SettledState::Found(*receipt)));
-            }
-            let trimmed_before_ms = if self.index.floor <= 1 {
-                0
-            } else {
-                // CALL-18 speaks in client creation times, which may lead
-                // the server clock by the configured admission tolerance.
-                self.index
-                    .retained_from_ms
-                    .saturating_add_unsigned(self.clock_lead_ms)
-                    .saturating_add(1)
+        if let Some(event) = self.index.lookup(s, self.generation, key)? {
+            let EventOutcome::Invocation { mut receipt, .. } = event.outcome else {
+                return Err(binding::Error::Format("Missing invocation receipt").into());
             };
-            Ok(Ok(if pending {
-                SettledState::Admitted
-            } else {
-                SettledState::NotRecorded { trimmed_before_ms }
-            }))
-        })?
+            let instance = event
+                .target
+                .first_chunk()
+                .ok_or(binding::Error::Format("Invalid event target"))?;
+            let target = commonfabric_core_ir::bundle::content_hash(&event.target);
+            if event.target
+                == (commonfabric_core_store::events::EventTarget {
+                    instance: *instance,
+                    handler: EDIT,
+                    owning_row: None,
+                })
+                .encode()
+            {
+                hide_version(&mut receipt);
+            }
+            receipt.event = Some(key.event.to_vec());
+            return check_delivery(
+                s,
+                authority,
+                *instance,
+                target,
+                &self.policies,
+                &mut receipt,
+            )
+            .map(|()| SettledState::Found(*receipt));
+        }
+        let trimmed_before_ms = if self.index.floor <= 1 {
+            0
+        } else {
+            // CALL-18 speaks in client creation times, which may lead
+            // the server clock by the configured admission tolerance.
+            self.index
+                .retained_from_ms
+                .saturating_add_unsigned(self.clock_lead_ms)
+                .saturating_add(1)
+        };
+        Ok(if pending {
+            SettledState::Admitted
+        } else {
+            SettledState::NotRecorded { trimmed_before_ms }
+        })
     }
 
     pub(crate) fn deliver(
@@ -2871,7 +2903,31 @@ impl Receipts {
         target: [u8; 32],
         receipt: &mut call::Outcome,
     ) -> HostResult<()> {
-        self.reader.read(|s| {
+        let reader = self
+            .reader
+            .as_mut()
+            .ok_or("Missing dedicated receipt reader")?;
+        reader.read(|s| {
+            Ok(check_delivery(
+                s,
+                authority,
+                instance,
+                target,
+                &self.policies,
+                receipt,
+            ))
+        })?
+    }
+
+    pub(crate) fn deliver_in(
+        &self,
+        store: &Store,
+        authority: &crate::lifecycle::chain::Verified,
+        instance: [u8; 32],
+        target: [u8; 32],
+        receipt: &mut call::Outcome,
+    ) -> HostResult<()> {
+        store.read(|s| {
             Ok(check_delivery(
                 s,
                 authority,

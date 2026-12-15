@@ -1,28 +1,34 @@
 /** Supplies the schemas and ordered writes used by the cell renderer. */
 
-import { booleanSchema, stringSchema } from "@commonfabric/runner/schemas";
 import {
-  createBooleanCellController,
+  BooleanCellController,
   createCellController,
-  createStringCellController,
+  StringCellController,
 } from "./cell-controller.ts";
-import type { FieldFactory } from "./field.ts";
+import { booleanSchema, stringSchema } from "@commonfabric/runner/schemas";
+import type { FieldFactory, FieldValue } from "./field.ts";
 
-/** Adapts the text controller to the field contract. */
-export const textField: FieldFactory<string> = (host, options) => {
-  const field = createStringCellController(host, options);
-  const bind = field.bind.bind(field);
-  field.bind = (value) => bind(value, stringSchema);
-  return field;
-};
+/** A text binding reads through the schema used for string edits. */
+class TextField extends StringCellController {
+  override bind(value: FieldValue<string>) {
+    super.bind(value, stringSchema);
+  }
+}
 
-/** Keeps toggles in the cell's update order. */
-export const checkField: FieldFactory<boolean> = (host, options) => {
-  const field = createBooleanCellController(host, options);
-  const bind = field.bind.bind(field);
-  field.bind = (value) => bind(value, booleanSchema);
-  return field;
-};
+/** A toggle reads and writes through the same boolean schema. */
+class CheckField extends BooleanCellController {
+  override bind(value: FieldValue<boolean>) {
+    super.bind(value, booleanSchema);
+  }
+}
+
+/** Creates a schema-bound text field. */
+export const textField: FieldFactory<string> = (host, options) =>
+  new TextField(host, options);
+
+/** Creates a schema-bound toggle. */
+export const checkField: FieldFactory<boolean> = (host, options) =>
+  new CheckField(host, options);
 
 /** A selection's schema is carried on the supplied binding. */
 export const selectField: FieldFactory<unknown> = createCellController;

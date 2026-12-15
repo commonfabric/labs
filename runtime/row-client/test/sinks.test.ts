@@ -555,7 +555,7 @@ describe("sinks", () => {
     }
   });
 
-  it("renders Markdown as text and selected elements with only web links", () => {
+  it("passes Markdown to the component without constructing light DOM", () => {
     const { root, renderer } = fixture();
     renderer.registerTemplate(
       key(1),
@@ -582,18 +582,14 @@ describe("sinks", () => {
     ].join("\n");
     expect(renderer.apply([mount(1, 1), setHole(1, 0, content)])).toEqual([]);
     const markdown = root.elements("cf-markdown")[0];
-    for (const tag of ["h1", "strong", "em", "pre", "ol", "ul", "blockquote"]) {
-      expect(markdown.descendants(tag)).toHaveLength(1);
-    }
-    expect(markdown.descendants("code")).toHaveLength(2);
-    expect(markdown.descendants("li")).toHaveLength(3);
-    expect(markdown.descendants("a").map((node) => node.getAttribute("href")))
-      .toEqual(["https://example.test"]);
+    expect(markdown.getAttribute("content")).toBe(content);
     expect(markdown.descendants("script")).toEqual([]);
     expect(markdown.descendants("img")).toEqual([]);
     expect(renderer.apply([setHole(1, 0, "## New")])).toEqual([]);
-    expect(markdown.textContent).toBe("New");
+    expect(markdown.getAttribute("content")).toBe("## New");
     expect(markdown.descendants("a")).toEqual([]);
+    expect(renderer.apply([setHole(1, 0, 42)])).toHaveLength(1);
+    expect(markdown.getAttribute("content")).toBeNull();
   });
 
   it("decodes CRAB tag 3 after debug and rejects inconsistent succession", () => {

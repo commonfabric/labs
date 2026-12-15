@@ -210,6 +210,18 @@ impl Resolver<'_> {
     }
 
     pub(crate) fn active_owner(&self, store: &Store, owner: Identifier) -> HostResult<bool> {
+        // RULING-PENDING(IDENT-26) Direct row addresses inherit the
+        // containing instance's existence check.
+        if let Some(class) = store.read(|s| s.instance_label(Id::from_bytes(owner)))? {
+            let labels = LabelStore::open(store)?;
+            let Some(label) = labels.label(class) else {
+                return Ok(false);
+            };
+            let shape = labels.dictionary().resolve(label)?;
+            if !shape.exchange_units().is_empty() || !self.clearance(&labels).allows(shape) {
+                return Ok(false);
+            }
+        }
         Ok(!store.admin_changes(0)?.iter().any(|(_,_,c)|matches!(c,commonfabric_core_store::space::AdminChange::Remove(id) if *id==owner)))
     }
 

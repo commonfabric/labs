@@ -42,7 +42,7 @@ describe("reload", { ignore: unitOnly }, () => {
           await page.route("**/.well-known/cf-server", (route) =>
             route.fulfill({ json: { ...description, signature } }));
           const reads: string[] = [];
-          await page.route("**/assets/**", (route) => {
+          await page.route("**/assets/*/*", (route) => {
             const name = new URL(route.request().url()).pathname;
             reads.push(name);
             const file = files.find((f) =>
@@ -67,12 +67,12 @@ describe("reload", { ignore: unitOnly }, () => {
             if (sessionStorage.getItem("attempts")) return;
             const quota = location.search.includes("quota");
             if (quota) {
-              const write = Storage.prototype.setItem;
-              Storage.prototype.setItem = function (key, value) {
-                if (key.startsWith("cf.pending.")) {
+              const write = IDBObjectStore.prototype.put;
+              IDBObjectStore.prototype.put = function (value, key) {
+                if (typeof key === "string" && key.startsWith("cf.pending.")) {
                   throw new DOMException("Full", "QuotaExceededError");
                 }
-                write.call(this, key, value);
+                return write.call(this, value, key);
               };
             }
             const attempts: string[] = [];
@@ -122,9 +122,23 @@ describe("reload", { ignore: unitOnly }, () => {
           );
           expect(
             await page.evaluate(() =>
-              Object.keys(localStorage).filter((key) =>
-                key.startsWith("cf.pending.")
-              )
+              new Promise<string[]>((resolve, reject) => {
+                const open = indexedDB.open("cf.row");
+                open.onerror = () => reject(open.error);
+                open.onsuccess = () => {
+                  const db = open.result;
+                  const keys = db.transaction("records").objectStore("records")
+                    .getAllKeys();
+                  db.close();
+                  keys.onerror = () => reject(keys.error);
+                  keys.onsuccess = () =>
+                    resolve(
+                      keys.result.map(String).filter((key) =>
+                        key.startsWith("cf.pending.")
+                      ),
+                    );
+                };
+              })
             ),
           ).toEqual([]);
           await page.reload();

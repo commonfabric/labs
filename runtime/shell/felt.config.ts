@@ -41,11 +41,7 @@ const config: Config = {
   entries: [
     { in: "src/index.ts", out: "scripts/index" },
     { in: "src/row/entry.ts", out: "scripts/row" },
-    // KaTeX and its layout rules, which cf-code-editor imports as
-    // `cf-katex-render` the first time an editor draws math. The name is left
-    // external below and `public/index.html` maps it to this script, so the
-    // page loads KaTeX only then. integration/katex-script.test.ts holds
-    // the three together.
+    // The editor loads this module when it first draws math.
     {
       in: "../ui/src/v2/components/cf-code-editor/features/katex-render.ts",
       out: "scripts/katex-render",
@@ -95,8 +91,7 @@ const config: Config = {
       "source-map-support",
       "canvas",
       "inspector",
-      // Resolved by the page's import map; see the `katex-render` entry.
-      "cf-katex-render",
+      "/scripts/katex-render.js",
     ],
     define: {
       "$ENVIRONMENT": ENVIRONMENT,

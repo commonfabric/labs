@@ -21,6 +21,10 @@ describe("check-host-boundary", () => {
     );
     expect(roots).toEqual(
       new Set([
+        "runtime/core/address",
+        "runtime/core/cf-row",
+        "runtime/core/client",
+        "runtime/core/identity",
         "runtime/core/kernel",
         "runtime/core/ir",
         "runtime/core/oplib",

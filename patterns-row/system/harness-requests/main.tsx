@@ -8,6 +8,7 @@ import {
   handler,
   pattern,
   type PatternState,
+  type Principal,
   UI,
 } from "@commonfabric/pattern-language";
 
@@ -15,7 +16,8 @@ interface Request {
   requestId: string;
   prompt: string;
   status: string;
-  worker: string;
+  claimant?: Principal;
+  leaseUntil: number;
   claimedAt: number;
   result: string;
 }
@@ -24,26 +26,44 @@ interface Queue {
   requests: Default<Request[], []>;
 }
 
-const claim = handler<{ requestId: string; worker: string }, Queue>(
-  ({ requestId, worker }, state, { time }) => {
+interface Lease {
+  requestId: string;
+  leaseMs?: number;
+}
+
+const claim = handler<Lease, Queue>(
+  ({ requestId, leaseMs }, state, { issuer, time }) => {
     const row = state.requests.find((r) => r.requestId === requestId);
-    if (row === undefined || row.status !== "pending" || worker === "") {
-      throw new Error("Request unavailable");
-    }
+    const lease = (leaseMs ?? 30000) / 1000;
+    if (
+      row === undefined || lease <= 0 ||
+      (row.status !== "pending" &&
+        !(row.status === "claimed" && time >= row.leaseUntil))
+    ) throw new Error("Request unavailable");
     row.status = "claimed";
-    row.worker = worker;
+    row.claimant = issuer;
     row.claimedAt = time;
+    row.leaseUntil = time + lease;
   },
 );
 
-const recordResult = handler<
-  { requestId: string; worker: string; result: string },
-  Queue
->(
-  ({ requestId, worker, result }, state) => {
+const renew = handler<Lease, Queue>(
+  ({ requestId, leaseMs }, state, { issuer, time }) => {
+    const row = state.requests.find((r) => r.requestId === requestId);
+    const lease = (leaseMs ?? 30000) / 1000;
+    if (
+      row === undefined || row.status !== "claimed" ||
+      row.claimant !== issuer || time >= row.leaseUntil || lease <= 0
+    ) throw new Error("Active claim required");
+    row.leaseUntil = time + lease;
+  },
+);
+
+const recordResult = handler<{ requestId: string; result: string }, Queue>(
+  ({ requestId, result }, state, { issuer }) => {
     const row = state.requests.find((r) => r.requestId === requestId);
     if (
-      row === undefined || row.status !== "claimed" || row.worker !== worker
+      row === undefined || row.status !== "claimed" || row.claimant !== issuer
     ) throw new Error("Claim required");
     row.result = result;
     row.status = "completed";
@@ -56,11 +76,13 @@ export const HarnessRequests = pattern((state: PatternState<Queue>) => ({
     requestId: r.requestId,
     prompt: r.prompt,
     status: r.status,
-    worker: r.worker,
+    claimant: r.claimant,
+    leaseUntil: r.leaseUntil,
     claimedAt: r.claimedAt,
     result: r.result,
   })),
   claim: claim(state),
+  renew: renew(state),
   recordResult: recordResult(state),
   [UI]: (
     <section>

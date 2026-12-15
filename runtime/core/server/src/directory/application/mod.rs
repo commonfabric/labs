@@ -73,12 +73,7 @@ impl Worker {
                 *ceiling,
             );
         }
-        let (_, handle) = Receipts::attach(store, &core)?;
-        let mut receipts = handle
-            .lock()
-            .expect("receipt reader")
-            .take()
-            .ok_or("Missing receipt reader")?;
+        let mut receipts = Receipts::detached(store, &core)?;
         receipts.clock_lead_ms = policy.clock_lead_ms.unwrap_or(60_000);
         let public =
             LabelStore::open(store)?.write(store, |tx| tx.intern_class(Default::default()))?;

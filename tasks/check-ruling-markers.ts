@@ -33,7 +33,7 @@ interface Manifest {
 // Sources: docs/specs/compiled-row-runtime/08-labels-and-policy.md (Rulings
 // needed), modules 12 and 13, and the additional proposals in the contracts
 // snapshot at 8fb0510d0e50. The built set comes from the owner register in
-// docs/development/compiled-row-audit-wave46.md §3. Move an ID with its
+// docs/history/development/compiled-row-audit-wave46.md §3. Move an ID with its
 // first implementation or ruling. LABEL-97 concerns the still-open choice
 // of succession statements, distinct from the ruling to support succession.
 const manifest: Manifest = {

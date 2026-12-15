@@ -261,7 +261,7 @@ same time.
 - **Rules.** The compiler lowers `AdmitsSender` into the requirements of
   the plan's interface (SHARE-22). The server evaluates no export of a
   pattern to decide who may call a verb.
-- **Tests.** T-SHARE-1 to T-SHARE-10, T-SHARE-12.
+- **Tests.** T-SHARE-1 to T-SHARE-10, T-SHARE-12, T-SHARE-13.
 
 ### C.11 Administration
 
@@ -368,7 +368,7 @@ same time.
 - **Files owned.** The home pattern under `patterns/system/`.
 - **Rules.** Nothing here adds a relation, a verb, or a route to the
   core or the server (SHARE-2).
-- **Tests.** T-SHARE-11.
+- **Tests.** T-SHARE-11, and T-SHARE-14 with the shell's surface of M8.6.
 
 ### C.18 The conformance kit
 

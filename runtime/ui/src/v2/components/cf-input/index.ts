@@ -1,7 +1,5 @@
-import { textField } from "../../core/legacy-fields.ts";
 import { CFInput, InputType } from "./cf-input.ts";
 
-CFInput.createField = textField;
 if (!customElements.get("cf-input")) {
   customElements.define("cf-input", CFInput);
 }

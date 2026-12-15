@@ -1,7 +1,6 @@
 import { writeStyle } from "./css.ts";
 import type { DomElement, DomNode } from "./dom.ts";
 import type { SinkClass } from "./ir.ts";
-import { renderMarkdown } from "./markdown.ts";
 
 /**
  * A policy-tagged string minted exclusively by the core ABI or boundary
@@ -318,7 +317,12 @@ export function writeAttribute(
     }
   }
   if (element.localName === "cf-markdown" && lower === "content") {
-    return renderMarkdown(element, value, safeUrl);
+    if (typeof value !== "string") {
+      element.removeAttribute("content");
+      return value === undefined;
+    }
+    element.setAttribute("content", value);
+    return true;
   }
   if (lower === "style") {
     return sink !== "Url" && writeStyle(element, lower, value);

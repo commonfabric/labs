@@ -12,8 +12,10 @@ import type {
 } from "@commonfabric/row-client/protocol";
 
 import {
+  type EventStorage,
   PendingEvents,
   PendingEventsStore,
+  StorageUnavailable,
   type UnconfirmedAction,
 } from "../../../row-client/src/host/pending-events.ts";
 import {
@@ -22,9 +24,6 @@ import {
 } from "../../../row-client/src/host/transport.ts";
 
 export { sessionSocket };
-
-/** Distinguishes inaccessible storage from a malformed saved event. */
-class StorageUnavailable extends Error {}
 
 /** Complete verified assets, including the worker and core. */
 export type VerifiedBuild = Awaited<ReturnType<typeof newestBuild>>;
@@ -93,23 +92,17 @@ export class RowSession {
     principal: string,
     tab: string,
     peer: RecoveryPeer,
-    storage?: Pick<Storage, "getItem" | "setItem" | "removeItem">,
+    storage?: EventStorage,
   ) {
     this.#deployment = deployment;
     this.#principal = principal;
     this.#peer = peer;
-    const disk = () => storage ?? globalThis.localStorage;
-    this.#store = new PendingEventsStore(deployment.identity, principal, tab, {
-      getItem(key) {
-        try {
-          return disk().getItem(key);
-        } catch {
-          throw new StorageUnavailable();
-        }
-      },
-      setItem: (key, value) => disk().setItem(key, value),
-      removeItem: (key) => disk().removeItem(key),
-    });
+    this.#store = new PendingEventsStore(
+      deployment.identity,
+      principal,
+      tab,
+      storage,
+    );
   }
 
   /** Actions still waiting for terminal receipts, in submission order. */
@@ -122,7 +115,7 @@ export class RowSession {
     this.#connecting = true;
     try {
       try {
-        this.#store.load();
+        await this.#store.load();
         this.#readable = true;
       } catch (error) {
         if (!(error instanceof StorageUnavailable)) throw error;
@@ -167,8 +160,9 @@ export class RowSession {
   /** Removes a settled invocation from memory and durable storage. */
   settle(outcome: EventOutcome) {
     this.#live.settle([outcome], Date.now());
-    this.#store.settle(outcome);
+    const saved = this.#store.settle(outcome);
     this.flush();
+    return saved;
   }
 
   /** Returns the baseline held for one subscription in this generation. */
@@ -219,7 +213,7 @@ export class RowSession {
         if (image) image.positions = { ...positions };
       }
       for (const refusal of message.refusals ?? []) held?.delete(refusal.subId);
-      for (const outcome of message.outcomes) this.settle(outcome);
+      for (const outcome of message.outcomes) await this.settle(outcome);
     }
     return true;
   }
@@ -236,7 +230,7 @@ export class RowSession {
     clearTimeout(this.#retry);
     try {
       const build = await verifiedBuild(this.#deployment);
-      return reloadForUpdate(
+      return await reloadForUpdate(
         message,
         this.#store,
         () => this.#peer.replace(build),

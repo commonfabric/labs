@@ -514,15 +514,31 @@ export async function gotoRow(page: Page, view: AppView, identity?: Identity) {
   const url = new URL(path, server).href;
   const bindings = page.astralPage.unsafelyGetCelestialBindings();
   // Switching principals drops the prior device before the new document boots.
-  const linked = await page.evaluate((origin: string) => {
-    if (location.origin !== origin) return null;
-    return JSON.parse(localStorage.getItem("cf.row.device.v1") ?? "null")
-      ?.principal ?? null;
-  }, { args: [server.origin] });
+  const principal = () =>
+    page.evaluate(async (origin: string) => {
+      if (
+        location.origin !== origin ||
+        !(await indexedDB.databases()).some((db) => db.name === "cf.row")
+      ) return null;
+      return new Promise<string | null>((resolve, reject) => {
+        const open = indexedDB.open("cf.row");
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const db = open.result;
+          const read = db.transaction("records").objectStore("records").get(
+            "cf.row.device.v1",
+          );
+          db.close();
+          read.onerror = () => reject(read.error);
+          read.onsuccess = () => resolve(read.result?.principal ?? null);
+        };
+      });
+    }, { args: [server.origin] });
+  const linked = await principal();
   if (linked && linked !== did) {
     await bindings.Storage.clearDataForOrigin({
       origin: server.origin,
-      storageTypes: "local_storage",
+      storageTypes: "local_storage,indexeddb",
     });
   }
   await page.goto(url, { waitUntil: "load" });
@@ -556,14 +572,12 @@ export async function gotoRow(page: Page, view: AppView, identity?: Identity) {
     { events: ["change", "load"] },
   );
   const state = await page.evaluate(() => ({
-    principal: JSON.parse(localStorage.getItem("cf.row.device.v1") ?? "null")
-      ?.principal,
     path: location.pathname,
     text: document.querySelector("main")?.innerText.slice(0, 160),
     error: document.querySelector("body > p")?.textContent,
   }));
   if (
-    state.principal !== did || state.path !== path || state.error ||
+    await principal() !== did || state.path !== path || state.error ||
     state.text === undefined
   ) {
     throw new Error(

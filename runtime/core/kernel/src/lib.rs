@@ -14,10 +14,12 @@ mod factored;
 pub mod flows;
 #[cfg(any(target_arch = "wasm32", test))]
 pub mod index;
+#[cfg(not(target_arch = "wasm32"))]
 mod ingest;
 mod integrity;
 #[cfg(any(target_arch = "wasm32", test))]
 mod order;
+#[cfg(not(target_arch = "wasm32"))]
 mod prompt_slot;
 pub mod ref_writes;
 pub mod succession;
@@ -32,12 +34,14 @@ pub use dictionary::{KernelFault, LabelClass, LabelDictionary, LabelId, MemoPosi
 pub use factored::{ExchangeUnit, FactoredLabel};
 pub use flows::{DeclaredPolicy, FlowVerdict, LabelExpr, UnknownPolicy, check_flows};
 // RULING-PENDING(LABEL-102)
+#[cfg(not(target_arch = "wasm32"))]
 pub use ingest::{IngestOrigin, IngestStamp, external_ingest_label};
 pub use integrity::{
     DerivedIntegrity, IntegrityDerivation, IntegrityMatchEnv, IntegrityPattern,
     PinnedSourcePattern, integrity_satisfies_floor,
 };
 // RULING-PENDING(LABEL-101)
+#[cfg(not(target_arch = "wasm32"))]
 pub use prompt_slot::{
     PromptSlotBound, PromptSlotInfluence, PromptSlotRole, verify_prompt_slot_bound,
 };
@@ -176,6 +180,7 @@ pub enum IntegrityAtom {
         subject: String,
     },
     /// RULING-PENDING(LABEL-101) Provenance for one prompt invocation.
+    #[cfg(not(target_arch = "wasm32"))]
     PromptSlotInfluence(Box<PromptSlotInfluence>),
 }
 

@@ -1,5 +1,6 @@
 /** Device credentials and the signing operations available to a row shell. */
 
+import { binaryRecords, recordBytes } from "@commonfabric/row-client/host";
 import { isPlainObject } from "@commonfabric/js-values/types";
 import {
   type Bytes,
@@ -74,7 +75,7 @@ const actions = {
   6: "Recover",
 } as const;
 const utf8 = new TextEncoder();
-type StoragePort = Pick<Storage, "getItem" | "setItem">;
+type StoragePort = Pick<Storage, "getItem" | "removeItem">;
 
 /** Authenticator prompt scoped to a single issuance or revocation. */
 export type RootPrompt = () => Promise<SigningKey>;
@@ -364,42 +365,69 @@ export class DeviceIdentity {
       const statement = encodeDelegation(link);
       const device = new DeviceIdentity(key, statement, link.issuer, now);
       await record("record-delegation", statement.slice());
-      const text = JSON.stringify({
+      await binaryRecords(storage).write(storageKey, {
         principal: link.issuer,
-        deviceSeed: seed.toHex(),
-        chain: [statement.toBase64()],
+        deviceSeed: seed,
+        chain: [statement],
       });
-      storage.setItem(storageKey, text);
-      if (storage.getItem(storageKey) !== text) {
-        throw new Error("Device storage unavailable");
-      }
+      storage.removeItem(storageKey);
       return device;
     } finally {
       seed.fill(0);
     }
   }
 
-  /** Restores a device without opening an authenticator prompt. */
-  static restore(storage: StoragePort, now = () => BigInt(Date.now())) {
+  /** Forgets both copies so a future restore cannot recreate the link. */
+  static async unlink(storage: StoragePort) {
+    storage.removeItem(storageKey);
+    await binaryRecords(storage).write(storageKey, undefined);
+  }
+
+  /** Verifies the signed link before migrating a local storage record. */
+  static async restore(storage: StoragePort, now = () => BigInt(Date.now())) {
+    const records = binaryRecords(storage);
+    const saved = await records.read(storageKey);
     const text = storage.getItem(storageKey);
-    if (text === null) return;
-    const data: unknown = JSON.parse(text);
+    if (saved === undefined && text === null) return;
+    const data: unknown = saved === undefined ? JSON.parse(text!) : saved;
     if (
       !isPlainObject(data) || typeof data.principal !== "string" ||
-      typeof data.deviceSeed !== "string" || !Array.isArray(data.chain) ||
-      data.chain.length !== 1 || typeof data.chain[0] !== "string"
+      !Array.isArray(data.chain) || data.chain.length !== 1
+    ) {
+      throw new Error("Invalid stored device");
+    }
+    const statement = saved === undefined && typeof data.chain[0] === "string"
+      ? Uint8Array.fromBase64(data.chain[0])
+      : data.chain[0];
+    const seed = saved === undefined && typeof data.deviceSeed === "string"
+      ? Uint8Array.fromHex(data.deviceSeed)
+      : data.deviceSeed;
+    if (
+      !recordBytes(seed) || seed.length !== 32 ||
+      !recordBytes(statement)
     ) throw new Error("Invalid stored device");
-    const statement = Uint8Array.fromBase64(data.chain[0]);
-    const { expires } = decodeDelegation(statement);
-    if (expires !== undefined && expires <= now()) return;
-    const seed = Uint8Array.fromHex(data.deviceSeed);
     try {
-      return new DeviceIdentity(
+      const { expires } = decodeDelegation(statement);
+      if (expires !== undefined && expires <= now()) {
+        if (text !== null) storage.removeItem(storageKey);
+        return;
+      }
+      const device = new DeviceIdentity(
         new SigningKey(seed),
         statement,
         data.principal,
         now,
       );
+      if (saved === undefined) {
+        await records.update(storageKey, (current) =>
+          current ?? {
+            principal: data.principal,
+            deviceSeed: seed,
+            chain: [statement],
+          });
+      }
+      if (text !== null) storage.removeItem(storageKey);
+      return device;
     } finally {
       seed.fill(0);
     }

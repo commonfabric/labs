@@ -113,6 +113,7 @@ function declarations(ts: typeof TS) {
     ts.forEachChild(node, register);
   }
   register(registry);
+  register(parse("runtime/ui/src/v2/row-components-with-runtime.ts"));
   // Read the additional controls from their own registrations.
   for (
     const tag of [

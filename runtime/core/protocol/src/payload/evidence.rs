@@ -225,7 +225,9 @@ impl Binary for IntegrityAtom {
     fn write(&self, out: &mut Writer) -> Result<()> {
         match self {
             // RULING-PENDING(LABEL-101) Influence stays inside the trusted harness.
-            Self::PromptSlotInfluence(_) | Self::TransformedBy(_) => Err(Error::Encoding),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::PromptSlotInfluence(_) => Err(Error::Encoding),
+            Self::TransformedBy(_) => Err(Error::Encoding),
             Self::PolicyCertified {
                 policy_id,
                 enforcer,
@@ -259,6 +261,7 @@ impl Binary for IntegrityAtom {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn prompt_influence_is_local_and_origin_receipts_round_trip() {
         let influence = IntegrityAtom::PromptSlotInfluence(Box::new(PromptSlotInfluence {
