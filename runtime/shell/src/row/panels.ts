@@ -34,6 +34,7 @@ import {
 import { type RowLocation, rowLocation } from "./location.ts";
 import { committed, membersPanel } from "./members.ts";
 import { membershipTarget, openDirectory } from "./membership.ts";
+import { proposalsPanel } from "./proposals.ts";
 import { projectedRows } from "./projected-rows.ts";
 
 /** Connects each space under the same device and deployment. */
@@ -208,6 +209,9 @@ export async function displayPanels(
     " ",
   );
   action(sidebar, "Create a space", create);
+  if (!state.embed && did === principal) {
+    await proposalsPanel(sidebar, device, connection);
+  }
   try {
     const personal = await directory();
     for (const run of await personal.pending()) {

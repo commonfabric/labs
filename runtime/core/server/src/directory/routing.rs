@@ -57,6 +57,23 @@ pub(crate) struct Peer {
         Mutex<std::collections::BTreeSet<commonfabric_core_abi::collaborative::Editor>>,
 }
 
+pub(super) fn needs_person(verb: SpaceVerbId) -> bool {
+    reviewed_verb(verb as u32).is_some()
+        || matches!(
+            verb,
+            SpaceVerbId::Grant
+                | SpaceVerbId::Revoke
+                | SpaceVerbId::Delete
+                | SpaceVerbId::Leave
+                | SpaceVerbId::Recover
+                | SpaceVerbId::Invite
+                | SpaceVerbId::Withdraw
+                | SpaceVerbId::RecordDelegation
+                | SpaceVerbId::RevokeDelegation
+                | SpaceVerbId::Redeem
+        )
+}
+
 impl Peer {
     pub fn channel(
         identity: (SpaceId, commonfabric_core_address::Authority),
@@ -144,20 +161,7 @@ impl Peer {
         };
         self.verified.permits(views::LINEAGE.0, name)
             && (self.verified.owner_metadata() || matches!(verb, SpaceVerbId::Leave))
-            && !(self.session.acts_for
-                && matches!(
-                    verb,
-                    SpaceVerbId::Grant
-                        | SpaceVerbId::Revoke
-                        | SpaceVerbId::Delete
-                        | SpaceVerbId::Leave
-                        | SpaceVerbId::Recover
-                        | SpaceVerbId::Invite
-                        | SpaceVerbId::Withdraw
-                        | SpaceVerbId::RecordDelegation
-                        | SpaceVerbId::RevokeDelegation
-                        | SpaceVerbId::Redeem
-                ))
+            && !(self.session.acts_for && needs_person(verb))
     }
 
     pub(super) fn send(&self, bytes: Vec<u8>) {
@@ -401,8 +405,8 @@ impl Shared {
         }
     }
 
-    // The dispatcher takes over the exclusive writer until all outstanding
-    // attempts settle. Sweeps skip this slot while the turn is held.
+    // The dispatcher holds the writer during network attempts. Local
+    // harness work resumes on worker events or at the request deadline.
     pub(super) fn deliver(self: &Arc<Self>, turn: Turn) {
         let shared = self.clone();
         self.tasks.spawn(async move {
@@ -423,18 +427,63 @@ impl Shared {
         });
     }
 
-    fn drain(&self, mut turn: Turn) -> HostResult<()> {
+    fn drain(self: &Arc<Self>, mut turn: Turn) -> HostResult<()> {
         turn.slot.wake(self, turn.id)?;
+        let mut deadline = None;
         while turn
             .slot
             .live
             .as_ref()
             .is_some_and(|l| l.application.pending)
         {
-            turn.slot
-                .update(|live| live.deliver(&self.policy, &self.effects, &self.stop))?;
+            turn.slot.update(|live| {
+                live.deliver(&self.policy, &self.effects, &self.stop, &mut deadline)
+            })?;
+        }
+        // Keep one wake-up per space, including while its writer is parked.
+        // A completed request must not keep either a timer or the writer alive.
+        let id = turn.id;
+        let mut timers = self.worker_timers.lock().expect("worker timers");
+        if let Some(previous) = timers.remove(&id) {
+            previous.abort();
+        }
+        if let Some(at) = deadline {
+            let shared = self.clone();
+            let timer = self.tasks.spawn(async move {
+                let delay = at.saturating_sub(crate::lifecycle::now() as i64).max(0) as u64;
+                let mut turn = tokio::select! {
+                    _ = shared.stop.cancelled() => return,
+                    turn = async {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                        shared.turn(id).await
+                    } => turn,
+                };
+                if let Some(live) = &mut turn.slot.live {
+                    live.application.pending = true;
+                }
+                shared.deliver(turn);
+            });
+            timers.insert(id, timer.abort_handle());
         }
         Ok(())
+    }
+
+    // The directory binds delegates and workers to the signing key.
+    // A browser event for either system pattern needs those same checks.
+    fn system_event(
+        &self,
+        live: &Live,
+        peer: &Peer,
+        event: &crate::protocol::EventMessage,
+    ) -> bool {
+        use commonfabric_core_ir::identity::Id;
+        let Ok(id) = event.instance.as_slice().try_into() else {
+            return false;
+        };
+        self.effects.harness_target(id).is_some()
+            || live
+                .visible_instance(peer, Id::from_bytes(id), None)
+                .is_some_and(|(row, _)| super::system::standalone(row.plan))
     }
 
     fn serve(
@@ -556,6 +605,7 @@ impl Shared {
             && branch.is_none()
             && let Request::View(message, options) = &request
             && !matches!(message,ClientMessage::Event(m) if access==Role::Sender || m.evidence.is_some() || self.policy.reviewed_actions.iter().any(|a|a.verb==m.handler))
+            && !matches!(message, ClientMessage::Event(m) if self.system_event(live,peer,m))
             && super::engine::handles(live, peer, message)
         {
             if !access.can_read()
@@ -705,6 +755,15 @@ impl Shared {
                 .instance_plan(peer, m.instance, branch)
                 .and_then(|p| {
                     let mut d = p.describe(m, access, peer, &live.core)?;
+                    for e in &mut d.exports {
+                        if e.callable.is_some() {
+                            e.needs_person |= self
+                                .policy
+                                .reviewed_actions
+                                .iter()
+                                .any(|s| s.matches(p.hash, e.id));
+                        }
+                    }
                     // RULING-PENDING(LABEL-100) Use the very existence check
                     // that admitted this description, including child instances.
                     d.existence = Some(peer.verified.entry(p.existence)?);

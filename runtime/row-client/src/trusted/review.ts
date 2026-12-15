@@ -15,6 +15,11 @@ export interface Review {
   readonly positions: Record<string, number>;
   readonly disclosed_bindings: Record<string, string>;
   readonly inputs: readonly string[];
+  /** Shell-owned decisions show the exact fixed inputs and the selected row. */
+  readonly decision?: {
+    readonly values: Record<string, string>;
+    readonly proposal: Record<string, string>;
+  };
   readonly nonce: string;
 }
 
@@ -48,6 +53,7 @@ export function confirmAction(
   const {
     disclosed_bindings,
     inputs,
+    decision,
     plan_hash,
     template_hash,
     action_node,
@@ -62,7 +68,13 @@ export function confirmAction(
   const content = document.createElement("pre");
   content.textContent = JSON.stringify(disclosed_bindings, null, 2);
   dialog.append(heading, content);
-  const fields = inputs.map((name) => {
+  if (decision) {
+    const details = document.createElement("pre");
+    details.style.whiteSpace = "pre-wrap";
+    details.textContent = JSON.stringify(decision, null, 2);
+    dialog.append(details);
+  }
+  const fields = (decision ? [] : inputs).map((name) => {
     const label = document.createElement("label");
     label.textContent = name;
     const input = document.createElement("input");
@@ -96,7 +108,7 @@ export function confirmAction(
       observer.takeRecords().length || dialog.querySelector("cf-iframe,iframe")
     ) return abort();
     const gesture_time = Date.now();
-    const user_inputs = Object.fromEntries(
+    const user_inputs = decision?.values ?? Object.fromEntries(
       fields.map(({ name, input }) => [name, input.value]),
     );
     dialog.onclose = null;

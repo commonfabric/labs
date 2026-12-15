@@ -87,3 +87,29 @@ fn t_ident_16_welcome_feature() {
         matches!(welcome, Control::Welcome{offers,..} if offers==["base","acts-for-write-bound"])
     );
 }
+
+#[test]
+fn t_read_9_person_evidence() {
+    let mut seen = [false; 2];
+    for case in corpus()["reads"]["accepted"].as_array().unwrap() {
+        if case["value"]["kind"] != "described" {
+            continue;
+        }
+        let mut raw = bytes(case);
+        let d = Described::decode(&raw).unwrap();
+        assert_eq!(d.encode().unwrap(), raw);
+        for (e, v) in d
+            .exports
+            .iter()
+            .zip(case["value"]["exports"].as_array().unwrap())
+        {
+            if e.callable.is_some() {
+                assert_eq!(v["needsPerson"], e.needs_person);
+                seen[usize::from(e.needs_person)] = true;
+            }
+        }
+        *raw.last_mut().unwrap() = 2;
+        assert!(Described::decode(&raw).is_none());
+    }
+    assert_eq!(seen, [true, true]);
+}

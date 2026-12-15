@@ -33,7 +33,7 @@ pub fn export(e: &Export) -> Json {
     json!({"id":e.id,"name":e.name,"kind":format!("{:?}",e.kind).to_lowercase(),
         "description":e.description,"parameters":e.parameters.iter().map(field).collect::<Vec<_>>(),
         "rows":e.rows.as_ref().map(ty),"event":e.event.as_ref().map(ty),"result":e.result.as_ref().map(ty),
-        "effects":e.effects,"requirements":e.requirements,"callable":e.callable.map(|v|format!("{v:?}"))})
+        "effects":e.effects,"requirements":e.requirements,"needs_person":e.needs_person,"callable":e.callable.map(|v|format!("{v:?}"))})
 }
 
 pub(crate) fn output(value: &Value, base: &Address) -> Result<Json> {

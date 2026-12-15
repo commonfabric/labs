@@ -13,6 +13,52 @@ use commonfabric_core_ir::{
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use serde_json::{Value as Json, json};
 
+/// Check the producer in the verified handler before the outbox joins
+/// branch and payload labels. Only slot zero carries event arguments.
+pub fn direct_event_input(
+    plan: &ExecutablePlan,
+    handler: HandlerId,
+    site: &InstructionSite,
+) -> bool {
+    if plan
+        .handlers
+        .get(&handler)
+        .is_none_or(|h| h.function != site.function)
+        || !site.block_path.is_empty()
+    {
+        return false;
+    }
+    let Some(body) = plan
+        .functions
+        .get(site.function.0 as usize)
+        .map(|f| &f.body)
+    else {
+        return false;
+    };
+    let index = site.instruction as usize;
+    let Some(Operation::Enqueue { request, .. }) =
+        body.instructions.get(index).map(|i| &i.operation)
+    else {
+        return false;
+    };
+    let Some(slot) = (request.0 as usize).checked_sub(body.parameters.len()) else {
+        return false;
+    };
+    body.instructions[..index]
+        .iter()
+        .filter(|i| i.result.is_some())
+        .nth(slot)
+        .is_some_and(|i| {
+            matches!(
+                i.operation,
+                Operation::RowGet {
+                    row: ValueId(0),
+                    ..
+                }
+            )
+        })
+}
+
 pub struct Request {
     pub bytes: Vec<u8>,
     pub label: TimedLabel,

@@ -337,6 +337,16 @@ declared input and result types.
   handler enqueues a request to a sink that is not repeatable. It leaves once
   through the outbox.
 
+- **EFFECT-54.** A person can delegate `propose` in their home space.
+  Each row in `proposals` records a unique proposal ID, target address,
+  verb, arguments, summary, the delegate's signing principal and a status.
+  It starts `pending`. Only the owner's direct session with a fresh
+  [trusted action](09-client-and-rendering.md#trusted-actions) can mark
+  it `approved`, `rejected` or `expired`. The decision stores its
+  settlement reference and reaches subscribers through the same view.
+  Approval records the decision. The target verb still checks its own
+  authority and evidence.
+
 ### The agent harness
 
 An agent that runs outside the engine, under
@@ -350,6 +360,17 @@ and the server treats its events as it treats any session's.
 - **EFFECT-49.** What the agent writes arrives as events from its own
   session, with its own principal and integrity. The harness's enforcement of
   what the agent may observe stays as its specification states.
+
+- **EFFECT-55.** The harness connector runs in the server. It reserves the
+  outbox request and inserts it once by request ID in a local instance of
+  the engine's `HarnessRequests` pattern. The row bears the sink's integrity.
+  A prompt taken directly from a person's authenticated event keeps that
+  person's authorship. Generated text gains no such witness. Workers initiate
+  their own sessions (RUN-15) and subscribe to `requests`. One authorized
+  signing principal can `claim` a pending row. The claim records that
+  principal and the claim time. Only that signer can `recordResult` on
+  the claimed row. Completion supplies the durable response to the original
+  effect. The server opens no connection to the harness.
 
 ### Results that are large
 
@@ -389,8 +410,8 @@ and the server treats its events as it treats any session's.
 
 ## Tests
 
-A connector in these tests is a process on a socket that records what it
-receives. None is a function in the engine's process.
+External connectors in these tests run as processes on sockets and record
+what they receive. The harness connector runs inside the server (EFFECT-55).
 
 - **T-EFFECT-1. Ceilings.** A request above its sink's ceiling refuses its
   event. A request that was within the ceiling at commit, and is above it
@@ -463,6 +484,16 @@ receives. None is a function in the engine's process.
   request goes from a pattern's source through the compiler, the commit, the
   dispatcher, the connector's process, and back to a hole on a screen in a
   browser.
+
+- **T-EFFECT-18. Home decisions.** An agent acting for the owner with
+  permission to propose subscribes and submits proposals. It cannot decide
+  them. An unsigned owner decision fails. Signed approval, rejection and
+  expiration by ID each reach the agent's open subscription.
+- **T-EFFECT-19. Harness delivery.** A handler enqueues a person's prompt.
+  Check the local row's sink and authorship integrity, with no outgoing
+  connection. Two worker clients race to claim it. Only the winner
+  can complete it. Reopen the store and check the response, attempt count
+  and delivery to the requesting handler.
 
 ## Interfaces to other modules
 

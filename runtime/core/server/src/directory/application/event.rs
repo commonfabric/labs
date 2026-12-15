@@ -60,6 +60,23 @@ impl Live {
         else {
             return Ok((self, rejected(ReasonClass::NotFound), false));
         };
+        use crate::directory::system::{PROPOSALS, REQUESTS};
+        let proposals = installed.hash == PROPOSALS.hash();
+        let queue = registry.harness_target(instance);
+        if proposals
+            && (branch.is_some()
+                || actor.0 != self.core.space_id()
+                || message.handler != PROPOSALS.verb("propose")
+                    && (!peer.access(&self).is_some_and(Role::is_owner) || peer.session.acts_for))
+            || installed.hash == REQUESTS.hash() && queue.is_none()
+            || queue.is_some_and(|q| {
+                branch.is_some()
+                    || installed.hash != REQUESTS.hash()
+                    || !q.workers.contains(&peer.session.session_signing_key)
+            })
+        {
+            return Ok((self, rejected(ReasonClass::Policy), false));
+        }
         let ui = installed.ui.as_ref();
         if ui.is_none()
             && (!matches!(message.session_values.as_slice(), [] | [0, 0, 0, 0])
@@ -169,9 +186,22 @@ impl Live {
                 .is_some_and(|w| w.source == WishSource::Home)
         });
         let bound = peer.verified.write_bound();
+        let direct_prompt = !peer.session.acts_for
+            && bound.is_none()
+            && installed.plan.handlers[&handler]
+                .effects
+                .effects
+                .iter()
+                .any(|&id| {
+                    registry
+                        .binding(installed.hash, id, &installed.plan.effects[&id].sink)
+                        .is_some_and(|(sink, _)| registry.is_harness(&sink.sink_id))
+                });
         let mut argument_class = self.application.public;
         let mut capture_class = None;
-        if branch.is_none() && (home || !certificates.is_empty() || bound.is_some()) {
+        if branch.is_none()
+            && (home || direct_prompt || !certificates.is_empty() || bound.is_some())
+        {
             let mut store = self.core.into_store()?;
             if home {
                 self.application.homes.prepare_labels(
@@ -181,7 +211,7 @@ impl Live {
                     &mut store,
                 )?;
             }
-            if !certificates.is_empty() || bound.is_some() {
+            if direct_prompt || !certificates.is_empty() || bound.is_some() {
                 LabelStore::open(&store)?.write(&mut store, |tx| {
                     if let Some(floor) = bound {
                         argument_class = tx.intern_class(floor.clone())?;
@@ -190,6 +220,9 @@ impl Live {
                             capture.confidentiality = floor.confidentiality;
                             capture_class = Some(tx.intern_class(capture)?);
                         }
+                    }
+                    if direct_prompt {
+                        argument_class = tx.intern_class(authored(actor))?;
                     }
                     for label in certificates {
                         tx.intern_class(label)?;
@@ -253,6 +286,35 @@ impl Live {
                         return Ok((self, rejected(*class), false));
                     }
                 };
+                // A delegate and a worker are signing identities, even when
+                // several sessions share the same access principal.
+                let signer = if proposals && message.handler == PROPOSALS.verb("propose") {
+                    Some(1)
+                } else if queue.is_some() {
+                    Some(if message.handler == REQUESTS.verb("claim") {
+                        1
+                    } else {
+                        2
+                    })
+                } else {
+                    None
+                };
+                if let Some(slot) = signer
+                    && commonfabric_core_abi::space::read_arguments(&message.arguments)
+                        .and_then(|mut fields| fields.remove(&slot))
+                        != Some(call::Value::text(
+                            &did(&peer.session.session_signing_key).as_str().into(),
+                        ))
+                {
+                    self.application.admission.release(&entry);
+                    return Ok((self, rejected(ReasonClass::Policy), false));
+                }
+                if queue.is_some()
+                    && !registry.open_request(self.core.store(), instance, &message.arguments)?
+                {
+                    self.application.admission.release(&entry);
+                    return Ok((self, rejected(ReasonClass::Policy), false));
+                }
                 let mut arguments = vec![LoggedArgument {
                     value: message.arguments.clone(),
                     label: argument_class,
@@ -379,6 +441,7 @@ impl Live {
                         };
                         self.application.pending |= !report.outbox.is_empty();
                         changed = !report.changed.is_empty();
+                        self.application.pending |= changed && queue.is_some();
                         (store, Outcome::Receipt(receipt))
                     }
                 };
@@ -929,6 +992,12 @@ impl Execution<'_> {
                 live.instance_plan(peer, id, None)
                     .ok_or(ReasonClass::NotFound)?,
             );
+            if forwarded.hash == crate::directory::system::PROPOSALS.hash()
+                || forwarded.hash == crate::directory::system::REQUESTS.hash()
+                || registry.harness_target(id).is_some()
+            {
+                return Err(ReasonClass::Policy);
+            }
             let origin = super::compose::Program::load(live.core.store(), installed)
                 .ok_or(ReasonClass::Invalid)?;
             let provider = super::compose::Program::load(live.core.store(), forwarded)
@@ -1058,33 +1127,52 @@ impl Execution<'_> {
                         sink_id: sink.sink_id,
                         site: binding.site,
                         ordinal: *ordinal,
-                        payload_bytes: match &*payload.value {
-                            Value::Record(_)
-                                if !effect.repeatable && matches!(input, Input::Verb(..)) =>
-                            {
-                                commonfabric_core_exec::outbox::native::Request::public(
-                                    payload, &labels, false,
-                                )
-                                .ok_or(ReasonClass::Policy)?
-                            }
-                            Value::Record(_) => {
-                                let Input::Demand(_, activation) = input else {
-                                    return Err(ReasonClass::Policy);
-                                };
-                                if id.0 != activation.id.0
-                                    || entry.label != labels.public()
-                                    || event.target != activation.site.target().encode()
-                                {
-                                    return Err(ReasonClass::Policy);
-                                }
-                                activation.payload(payload, &labels)?
-                            }
-                            _ if matches!(input, Input::Demand(..)) => {
+                        payload_bytes: if registry.is_harness(&sink.sink_id) {
+                            let Value::Text(text) = &*payload.value else {
                                 return Err(ReasonClass::Invalid);
+                            };
+                            // Only a direct projection of authenticated input
+                            // retains its witness. A computed string can have
+                            // identical bytes without having the same author.
+                            let authored = matches!(input, Input::Verb(..))
+                                && logged_label(0)?.integrity == authored(actor).integrity
+                                && commonfabric_core_exec::outbox::native::direct_event_input(
+                                    plan,
+                                    handler,
+                                    &entry.site,
+                                );
+                            let mut bytes = vec![u8::from(authored)];
+                            bytes.extend_from_slice(text.index_key());
+                            bytes
+                        } else {
+                            match &*payload.value {
+                                Value::Record(_)
+                                    if !effect.repeatable && matches!(input, Input::Verb(..)) =>
+                                {
+                                    commonfabric_core_exec::outbox::native::Request::public(
+                                        payload, &labels, false,
+                                    )
+                                    .ok_or(ReasonClass::Policy)?
+                                }
+                                Value::Record(_) => {
+                                    let Input::Demand(_, activation) = input else {
+                                        return Err(ReasonClass::Policy);
+                                    };
+                                    if id.0 != activation.id.0
+                                        || entry.label != labels.public()
+                                        || event.target != activation.site.target().encode()
+                                    {
+                                        return Err(ReasonClass::Policy);
+                                    }
+                                    activation.payload(payload, &labels)?
+                                }
+                                _ if matches!(input, Input::Demand(..)) => {
+                                    return Err(ReasonClass::Invalid);
+                                }
+                                Value::Bytes(v) => v.0.clone(),
+                                Value::Text(v) => v.index_key().to_vec(),
+                                _ => return Err(ReasonClass::Invalid),
                             }
-                            Value::Bytes(v) => v.0.clone(),
-                            Value::Text(v) => v.index_key().to_vec(),
-                            _ => return Err(ReasonClass::Invalid),
                         },
                         request_label: class(&payload.label)?,
                         branch_label: class(&entry.label)?,
@@ -1570,6 +1658,7 @@ impl Live {
         settings: &CreationPolicy,
         registry: &Registry,
         stop: &tokio_util::sync::CancellationToken,
+        worker_deadline: &mut Option<i64>,
     ) -> HostResult<Self> {
         let mut dispatcher =
             OutboxDispatcher::open(self.core.into_store()?, registry.specs().clone())?;
@@ -1586,7 +1675,7 @@ impl Live {
                 if sleep.as_mut().poll(cx).is_ready() {
                     cx.waker().wake_by_ref();
                 }
-            } else if dispatcher.outbox().ready()?.is_empty() {
+            } else if dispatcher.waiting_for_workers(registry, worker_deadline)? {
                 return Poll::Ready(HostResult::Ok(()));
             }
             Poll::Pending
@@ -1598,10 +1687,15 @@ impl Live {
                 result = drive => result,
             }
         })?;
+        let publications = dispatcher.take_publications();
         let replies = Response::pending(&dispatcher)?;
         self.core = SpaceInstance::open(dispatcher.into_store(), settings.sender_role)?;
         settings.configure(&mut self.core);
         self.application.pending = false;
+        for instance in publications {
+            self.retire_engine();
+            self.publish_response(instance)?;
+        }
         for reply in replies {
             let installed = reply.installation(&self, registry)?;
             if let Some(row) = reply.target.owning_row

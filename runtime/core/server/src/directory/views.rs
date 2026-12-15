@@ -153,6 +153,7 @@ fn structural_export(id: u32, name: &str, kind: ExportKind) -> Export {
         result: None,
         effects: vec![],
         requirements: vec![],
+        needs_person: false,
         callable: None,
         work: WorkCounts {
             rows_returned: kind == ExportKind::View,
@@ -233,6 +234,7 @@ pub(super) fn describe(
             continue;
         }
         let mut e = export(verb as u32, name, ExportKind::Verb);
+        e.needs_person = super::routing::needs_person(verb);
         e.event = Some(fields(match verb {
             Grant => &[("subject", "bytes"), ("role", "enum")],
             Revoke => &[("subject", "bytes")],
@@ -325,6 +327,7 @@ pub(super) fn describe(
             } else {
                 Type::Scalar("unit".into())
             });
+            e.needs_person = (verb as u32) < 25;
             e.requirements.push("owner".into());
             e.callable = Some(if role.is_owner() && peer.permits_follow(name, verb) {
                 Callable::AtCommit
@@ -399,7 +402,7 @@ impl InstancePlan {
 
 impl Live {
     /// Checks live access to the current instance, including its existence label.
-    fn visible_instance(
+    pub(super) fn visible_instance(
         &self,
         peer: &super::Peer,
         id: Id,

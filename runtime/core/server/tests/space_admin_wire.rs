@@ -2891,3 +2891,6 @@ async fn binary_outcome_lookup_reclaims_expired_retries_and_preserves_recent_one
     let current = Settled::decode(&exchange(&mut owner, query(2)).await).unwrap();
     assert!(matches!(current.state, SettledState::Found(_)));
 }
+
+#[path = "support/harness.rs"]
+mod harness;

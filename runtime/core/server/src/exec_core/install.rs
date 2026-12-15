@@ -258,7 +258,14 @@ impl BrowserBindings {
             .filter(|lineage| !pending.contains_key(lineage))
             .collect::<BTreeSet<_>>();
         for lineage in omitted {
-            if store.installation(lineage)?.is_some() || has_rows(lineage)? {
+            // A directory system instance owns its own rows. Its inputs
+            // never participate in the browser root's seed or bindings.
+            if store.installation(lineage)?.is_some()
+                || has_rows(lineage)?
+                    && !store
+                        .active_plan(lineage)?
+                        .is_some_and(crate::directory::system::standalone)
+            {
                 return Err("Missing installed lineage".into());
             }
         }

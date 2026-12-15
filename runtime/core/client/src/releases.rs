@@ -263,7 +263,10 @@ impl Client {
                 .await?;
             let mut placed = Vec::new();
             for edit in page["edits"].as_array().ok_or("Missing catalog edits")? {
-                if edit["op"] == "update" && edit["fields"]["1"] == hex::encode(lineage) {
+                if edit["op"] == "update"
+                    && edit["fields"][if name == "instances" { "2" } else { "1" }]
+                        == hex::encode(lineage)
+                {
                     return Ok(Some(edit["fields"].clone()));
                 }
                 if edit["op"] == "place" {
@@ -436,6 +439,7 @@ mod tests {
             result: None,
             effects: vec![],
             requirements: vec![],
+            needs_person: false,
             callable: None,
             work: WorkCounts {
                 rows_returned: false,
