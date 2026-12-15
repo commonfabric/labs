@@ -60,6 +60,13 @@ derives for it. Delivery is one-way: a driver neither awaits the callback nor
 lets its failure reach the command. The command worker passes no such callback,
 so commands that arrive through Fabric run without live delivery.
 
+A provider that asks before it runs a tool is answered the same way: the
+optional `onPermissionRequest` callback receives a normalized request and
+returns a decision, which the driver translates into the provider's own answer.
+Without the callback a driver answers for itself: Codex approvals are declined,
+ACP requests are cancelled, and Claude applies the session's permission mode,
+which is the one case where a request can be granted with nobody asked.
+
 ### Collection and preparation
 
 `streamSource()` walks one inventory page at a time and reads one listed session

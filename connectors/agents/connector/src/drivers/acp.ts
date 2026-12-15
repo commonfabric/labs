@@ -9,6 +9,8 @@ import {
   type PromptRequest,
   type PromptResponse,
   PROTOCOL_VERSION,
+  type RequestPermissionRequest,
+  type RequestPermissionResponse,
   type ResumeSessionRequest,
   type ResumeSessionResponse,
   type SessionNotification,
@@ -25,6 +27,8 @@ import type {
   LiveMessage,
   NativeSessionSnapshot,
   NormalizedMessage,
+  PermissionOption,
+  PermissionRequest,
   PromptInput,
   SessionPage,
   SessionSummary,
@@ -32,10 +36,26 @@ import type {
 } from "../types.ts";
 import { normalizeSourceId } from "../session-contract.ts";
 import { terminateChildProcess } from "../child-process.ts";
-import { type CommandEventSink, commandEventSink } from "./command-events.ts";
+import {
+  chosenPermissionOption,
+  type CommandEventSink,
+  commandEventSink,
+  type CommandPermissions,
+  permissionDecision,
+} from "./command-events.ts";
+
+/** Answers one `session/request_permission` request of the agent. */
+export type AcpPermissionHandler = (
+  request: RequestPermissionRequest,
+) => Promise<RequestPermissionResponse>;
 
 export interface AcpTransport {
   setSessionUpdateSink(sink: (notification: SessionNotification) => void): void;
+  /**
+   * Sets who answers the agent's permission requests. A transport without
+   * this method, or with no handler set, answers each one `cancelled`.
+   */
+  setPermissionHandler?(handler: AcpPermissionHandler): void;
   initialize(signal?: AbortSignal): Promise<InitializeResponse>;
   listSessions(params: ListSessionsRequest): Promise<ListSessionsResponse>;
   loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse>;
@@ -125,6 +145,37 @@ function normalizeUpdates(updates: unknown[]): NormalizedMessage[] {
   }));
 }
 
+const ACP_OPTION_KINDS: Record<string, PermissionOption["kind"]> = {
+  allow_once: "allow-once",
+  allow_always: "allow-always",
+  reject_once: "deny-once",
+  reject_always: "deny-always",
+};
+
+/** An ACP permission request as a `PermissionRequest`. */
+export function acpPermissionRequest(
+  native: RequestPermissionRequest,
+): PermissionRequest {
+  const toolCall = native.toolCall;
+  return {
+    id: toolCall.toolCallId,
+    nativeSessionId: native.sessionId,
+    tool: toolCall.kind ?? "other",
+    ...(toolCall.title ? { title: toolCall.title } : {}),
+    input: toolCall.rawInput ?? null,
+    options: native.options.map((option) => ({
+      id: option.optionId,
+      label: option.name,
+      kind: ACP_OPTION_KINDS[option.kind] ?? "other",
+    })),
+    native,
+  };
+}
+
+const ACP_CANCELLED: RequestPermissionResponse = {
+  outcome: { outcome: "cancelled" },
+};
+
 function unsupported(message: string): CommandExecutionResult {
   return {
     status: "unsupported",
@@ -137,9 +188,15 @@ class ProcessAcpTransport implements AcpTransport {
   #child?: Deno.ChildProcess;
   #connection?: ClientSideConnection;
   #sink: (notification: SessionNotification) => void = () => {};
+  #permissionHandler: AcpPermissionHandler = () =>
+    Promise.resolve(ACP_CANCELLED);
 
   constructor(config: AgentSourceConfig) {
     this.#config = config;
+  }
+
+  setPermissionHandler(handler: AcpPermissionHandler): void {
+    this.#permissionHandler = handler;
   }
 
   setSessionUpdateSink(
@@ -178,8 +235,7 @@ class ProcessAcpTransport implements AcpTransport {
     ).catch(() => {});
     this.#connection = new ClientSideConnection(
       () => ({
-        requestPermission: () =>
-          Promise.resolve({ outcome: { outcome: "cancelled" as const } }),
+        requestPermission: (params) => this.#permissionHandler(params),
         sessionUpdate: (params) => this.#sink(params),
       }),
       ndJsonStream(child.stdin, child.stdout),
@@ -256,6 +312,8 @@ export class AcpDriver implements AgentDriver {
     string,
     { deliver: CommandEventSink; updates: number }
   >();
+  /** Each session's running prompt that decides its permission requests. */
+  readonly #permissions = new Map<string, CommandPermissions>();
   /**
    * The updates of each session the driver loaded to run a prompt, kept until
    * that prompt ends. No agent can replay a session while its prompt runs
@@ -303,6 +361,9 @@ export class AcpDriver implements AgentDriver {
         message: normalizedAcpUpdate(notification.update, sink.updates++),
       });
     });
+    transport.setPermissionHandler?.((request) =>
+      this.#answerPermissionRequest(request)
+    );
   }
 
   async start(signal?: AbortSignal): Promise<void> {
@@ -526,6 +587,13 @@ export class AcpDriver implements AgentDriver {
         updates: kept?.length ?? 0,
       });
     }
+    const permissions = options.onPermissionRequest
+      ? {
+        decide: options.onPermissionRequest,
+        controller: new AbortController(),
+      }
+      : undefined;
+    if (permissions) this.#permissions.set(nativeSessionId, permissions);
     try {
       const pending = this.#transport.prompt({
         sessionId: nativeSessionId,
@@ -557,6 +625,8 @@ export class AcpDriver implements AgentDriver {
     } finally {
       this.#activePrompts.delete(nativeSessionId);
       this.#eventSinks.delete(nativeSessionId);
+      this.#permissions.delete(nativeSessionId);
+      permissions?.controller.abort();
     }
   }
 
@@ -572,6 +642,9 @@ export class AcpDriver implements AgentDriver {
         "ACP cancel is available only for a connector-owned prompt",
       );
     }
+    // ACP requires pending permission requests to be answered `cancelled`
+    // once the prompt is cancelled.
+    this.#permissions.get(nativeSessionId)?.controller.abort();
     await this.#transport.cancel({ sessionId: nativeSessionId });
     return { status: "succeeded" };
   }
@@ -639,6 +712,31 @@ export class AcpDriver implements AgentDriver {
       configOptions: response.configOptions,
     }, true);
     return { status: "succeeded", result: { key, value } };
+  }
+
+  /**
+   * Answers an agent's permission request with the decision of the prompt
+   * running on the request's session, or `cancelled` when that prompt does
+   * not decide its permission requests, is cancelled, or selects no option
+   * the agent offered.
+   */
+  async #answerPermissionRequest(
+    native: RequestPermissionRequest,
+  ): Promise<RequestPermissionResponse> {
+    const permissions = this.#permissions.get(native.sessionId);
+    if (!permissions) return ACP_CANCELLED;
+    const request = acpPermissionRequest(native);
+    const decision = await permissionDecision(
+      permissions.decide,
+      request,
+      permissions.controller.signal,
+    );
+    const option = decision && chosenPermissionOption(request, decision);
+    if (!option) return ACP_CANCELLED;
+    return {
+      ...decision.native,
+      outcome: { outcome: "selected", optionId: option.id },
+    };
   }
 
   #rememberSessionControls(

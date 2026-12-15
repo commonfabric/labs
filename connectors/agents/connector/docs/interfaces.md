@@ -165,6 +165,78 @@ provider makes them optional. Only Claude does: the driver then sets the SDK's
 `includePartialMessages`. Without `onEvent` the option has no effect. Codex
 always sends its message deltas.
 
+### Permission requests
+
+`CommandExecutionOptions.onPermissionRequest` decides the permission requests a
+provider raises during one prompt or start:
+
+```ts
+interface PermissionRequest {
+  id: string;
+  nativeSessionId: string;
+  tool: string;
+  title?: string;
+  input: unknown;
+  options: PermissionOption[];
+  native: unknown;
+}
+
+interface PermissionOption {
+  id: string;
+  label: string;
+  kind: "allow-once" | "allow-always" | "deny-once" | "deny-always" | "other";
+}
+
+interface PermissionDecision {
+  outcome: "allow" | "deny";
+  optionId?: string;
+  message?: string;
+  native?: Record<string, unknown>;
+}
+```
+
+`tool`, `title`, and `input` say what will run. `options` are the provider's
+choices in its order, and `native` is the provider's request unmodified. `id` is
+the provider's own identity for the request and is stable for its life.
+
+| Driver | `id`                        | `tool`                           | `input`                                           | `options`                                                                          |
+| ------ | --------------------------- | -------------------------------- | ------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| Claude | The tool use ID             | The tool name                    | The tool input                                    | `allow`, `deny`, and `allow-always` when the SDK suggests rules                    |
+| Codex  | The approval ID, or item ID | `commandExecution`, `fileChange` | `command` and `cwd`, or `changes` and `grantRoot` | The request's `availableDecisions`, or accept, accept for session, decline, cancel |
+| Codex  | The item or call ID         | The server request's method      | The request's `params`                            | None                                                                               |
+| ACP    | The tool call ID            | The tool call's kind             | The tool call's `rawInput`                        | The agent's options under their own option IDs                                     |
+
+`{ outcome: "allow" }` and `{ outcome: "deny" }` are complete decisions. They
+select the first `allow-once` or `deny-once` option. `optionId` selects another
+offered option; one that is not offered, or whose kind contradicts the outcome,
+is ignored. A denial of a request with no `deny-once` option selects the first
+option that denies. An allowance is never widened that way: a request whose only
+allowance is `allow-always` is granted only by naming that option, and an allow
+decision that selects nothing is not granted (Codex declines the request, ACP
+cancels it). `message` reaches the agent with a Claude denial. `native` fields
+are added to the provider answer the driver builds, for answers the options
+cannot express, such as a Claude `updatedInput`. They cannot turn a denial into
+an allowance: the field that states a denial is the driver's. An allowance may
+name a different Codex `decision` that way.
+
+The second Codex row is a server request that is not an approval, such as one
+that asks the user a question. It has no options, and the outcome alone cannot
+answer it: `native` is the request's result, and a decision without `native`
+refuses the request with a JSON-RPC error.
+
+A callback that throws, rejects, or returns no outcome denies the request. The
+callback's `signal` aborts when the request no longer needs a decision: the
+command was cancelled, the provider withdrew the request, the command ended, or
+the driver stopped. The driver then answers the provider itself, and ignores a
+decision that arrives later. Requests do not hold up event delivery or one
+another. A request holds its own turn until the callback settles or the signal
+aborts, so a callback that does neither holds the command open until it is
+cancelled.
+
+Without the callback, each driver answers as its provider section describes.
+Codex and ACP requests are not granted. Claude applies the session's permission
+mode, which grants what that mode grants.
+
 ### Collection
 
 `streamSource(driver, signal, retain)` reads one inventory page at a time and
@@ -330,8 +402,9 @@ version, and `DriverCapabilities`.
 The capability booleans describe inventory, reads, prompts, cancellation,
 renaming, modes, and configuration options. `startSession` is present and `true`
 for a driver that can start a session, and absent otherwise. Every driver
-delivers live events, so that has no flag. `modes` lists accepted mode IDs.
-`configOptions` carries provider-defined option descriptions.
+delivers live events and asks for permission decisions, so neither has a flag.
+`modes` lists accepted mode IDs. `configOptions` carries provider-defined option
+descriptions.
 
 Unsupported methods still exist on every driver. They return a
 `CommandExecutionResult` with status `unsupported` and a structured error.
@@ -449,8 +522,17 @@ With `onEvent`, the driver delivers every message the query yields, including
 the final `result` message. With `partialMessages` as well, it passes
 `includePartialMessages: true` and the SDK also yields `stream_event` messages.
 
+With `onPermissionRequest`, the driver passes the SDK a `canUseTool` function
+that asks the callback. An allow decision returns the tool input unchanged, and
+the `allow-always` option also returns the SDK's suggested permission updates. A
+request aborted before it is decided denies the tool with `interrupt: true`.
+Without the callback the driver passes no `canUseTool`, and the session's
+permission mode decides. The SDK does not consult `canUseTool` for a tool its
+permission mode or rules already settle.
+
 The final SDK result determines the command status. Cancellation calls
-`interrupt()` only for a query started by this connector instance.
+`interrupt()` only for a query started by this connector instance, after
+aborting that query's undecided permission requests.
 
 A start runs where its source lists: in the source's configured `cwd`, and a
 start naming any other directory fails; a source without one runs the start in
@@ -484,8 +566,9 @@ Mode and model settings are kept in process memory per session. They apply to
 connector-owned prompts. `bypassPermissions` is advertised only when
 `allowDangerFullAccess` is true.
 
-`stop()` ends every running query. A query that ends without a `result` gives
-its command the status `unknown`.
+`stop()` ends every running query. Each undecided permission request is denied
+with `interrupt: true`, and a query that ends without a `result` gives its
+command the status `unknown`.
 
 The SDK runs the Claude Code it bundles, not the one installed on the machine. A
 profile whose default model that bundled version cannot run fails every query
@@ -529,17 +612,29 @@ names the turn. A notification that names a different turn, as one does that
 another client of the same app server started, is not delivered; one that names
 no turn is. Notifications without a thread ID are not delivered.
 
-The driver resumes threads and does not create them. A thread that has never run
-a turn has nothing to resume, and a prompt for it rejects.
+The driver resumes threads and does not create them, so a thread's own approval
+policy and sandbox decide which actions ask for approval. A thread that has
+never run a turn has nothing to resume, and a prompt for it rejects.
 
 The transport retains up to 500 notifications so a completion that arrives
 before its waiter is registered can still satisfy that waiter. Process exit
 rejects all pending requests and notification waits.
 
-Codex command-execution and file-change approval requests are declined because
-the connector has no interactive permission surface. When
-`allowDangerFullAccess` is true, connector-owned turns set approval policy to
-`never` and sandbox policy to `dangerFullAccess`.
+Codex command-execution and file-change approval requests for a thread whose
+running prompt has an `onPermissionRequest` callback go to that callback. The
+answer is the Codex decision the chosen option names, in the form the request's
+`availableDecisions` gave it. A file-change request names only its item, so the
+request's `input` takes the changes from the `item/started` notification for
+that item. Cancelling the prompt answers its undecided requests `cancel` before
+it sends `turn/interrupt`. Approval requests for any other thread are declined.
+Any other server request for such a thread reaches the callback with the
+request's method as `tool`, its `params` as `input`, and no options; the
+decision's `native` is sent as the request's result, and a decision without
+`native` refuses the request with a JSON-RPC error, as does any server request
+for a thread with no callback. The transport answers server requests without
+holding up the messages that follow them. When `allowDangerFullAccess` is true,
+connector-owned turns set approval policy to `never` and sandbox policy to
+`dangerFullAccess`.
 
 ### Agent Client Protocol
 
@@ -577,8 +672,8 @@ With `onEvent`, the driver delivers every session update notification that
 arrives for the session while `prompt` is pending. Updates replayed by the
 `loadSession` call that prepares a prompt are not delivered.
 
-`stop()` ends the agent process. A prompt that was running has the status
-`unknown`.
+`stop()` aborts every undecided permission request and ends the agent process. A
+prompt that was running has the status `unknown`.
 
 Session modes and configuration option descriptors are learned from successful
 `loadSession` and `resumeSession` responses. A later response replaces the
@@ -593,9 +688,12 @@ target session. Boolean options accept booleans. Select options accept only an
 advertised string value, including values nested in option groups. ACP has no
 portable rename operation.
 
-ACP permission requests return a cancelled outcome. The connector passes an
-empty MCP server list. Child stderr is copied to the connector's error output
-with an ACP prefix.
+A permission request for a session whose running prompt has an
+`onPermissionRequest` callback goes to that callback, and the answer selects the
+chosen option by its option ID. The answer is `cancelled` when no such prompt is
+running, when the prompt is cancelled before the decision, and when the decision
+selects no option the agent offered. The connector passes an empty MCP server
+list. Child stderr is copied to the connector's error output with an ACP prefix.
 
 ## Fabric protocol
 

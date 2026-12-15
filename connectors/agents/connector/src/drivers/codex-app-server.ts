@@ -6,11 +6,19 @@ import type {
   LiveMessage,
   NativeSessionSnapshot,
   NormalizedMessage,
+  PermissionOption,
+  PermissionRequest,
   PromptInput,
   SessionPage,
   SessionSummary,
 } from "../types.ts";
-import { type CommandEventSink, commandEventSink } from "./command-events.ts";
+import {
+  chosenPermissionOption,
+  type CommandEventSink,
+  commandEventSink,
+  type CommandPermissions,
+  permissionDecision,
+} from "./command-events.ts";
 import { CodexJsonlClient } from "./codex-jsonl-client.ts";
 import { normalizeSourceId } from "../session-contract.ts";
 
@@ -30,18 +38,107 @@ export function codexTurnExecutionPolicy(
     : {};
 }
 
+/**
+ * The answer to a Codex server request that nobody is asked about: approval
+ * requests are declined, so a turn fails closed instead of hanging or silently
+ * granting host access, and any other request is refused.
+ */
 export function codexServerRequestPolicy(
   method: string,
 ): Record<string, unknown> {
   switch (method) {
     case "item/commandExecution/requestApproval":
     case "item/fileChange/requestApproval":
-      // The connector has no interactive user surface. Safe-policy turns fail
-      // closed instead of hanging forever or silently granting host access.
       return { decision: "decline" };
     default:
       throw new Error(`Unsupported Codex server request: ${method}`);
   }
+}
+
+/** The server requests `codexPermissionRequest()` describes. */
+const CODEX_APPROVALS = new Set([
+  "item/commandExecution/requestApproval",
+  "item/fileChange/requestApproval",
+]);
+
+// How each Codex approval decision is offered to the person deciding.
+const CODEX_DECISIONS: Record<
+  string,
+  Pick<PermissionOption, "label" | "kind">
+> = {
+  accept: { label: "Allow once", kind: "allow-once" },
+  acceptForSession: {
+    label: "Allow for this session",
+    kind: "allow-always",
+  },
+  acceptWithExecpolicyAmendment: {
+    label: "Allow, and allow commands like it from now on",
+    kind: "allow-always",
+  },
+  applyNetworkPolicyAmendment: {
+    label: "Apply the proposed network rule",
+    kind: "other",
+  },
+  decline: { label: "Deny", kind: "deny-once" },
+  cancel: { label: "Deny and stop the turn", kind: "other" },
+};
+
+const CODEX_DEFAULT_DECISIONS = [
+  "accept",
+  "acceptForSession",
+  "decline",
+  "cancel",
+];
+
+/**
+ * A Codex approval request as a `PermissionRequest`, with the decision value
+ * Codex expects for each option the request offers. `item` is the thread item
+ * the approval is for, when the turn has announced it: an approval request
+ * names its item without repeating what the item will do.
+ */
+export function codexPermissionRequest(
+  method: string,
+  params: Record<string, unknown>,
+  item?: Record<string, unknown>,
+): { request: PermissionRequest; decisions: Map<string, unknown> } {
+  const decisions = new Map<string, unknown>();
+  const offered = Array.isArray(params.availableDecisions)
+    ? params.availableDecisions
+    : CODEX_DEFAULT_DECISIONS;
+  for (const decision of offered) {
+    // A decision is its name, or an object keyed by its name.
+    const name = typeof decision === "string"
+      ? decision
+      : Object.keys(record(decision))[0];
+    if (name) decisions.set(name, decision);
+  }
+  const command = method === "item/commandExecution/requestApproval";
+  const input: Record<string, unknown> = {};
+  const fields = command ? ["command", "cwd"] : ["changes", "grantRoot"];
+  for (const field of fields) {
+    const value = params[field] ?? item?.[field];
+    if (value !== undefined && value !== null) input[field] = value;
+  }
+  return {
+    request: {
+      id: String(params.approvalId ?? params.itemId ?? ""),
+      nativeSessionId: String(params.threadId ?? ""),
+      tool: command ? "commandExecution" : "fileChange",
+      ...(typeof params.reason === "string" ? { title: params.reason } : {}),
+      input,
+      options: [...decisions.keys()].map((id) => ({
+        id,
+        ...(CODEX_DECISIONS[id] ?? { label: id, kind: "other" as const }),
+      })),
+      native: { method, params },
+    },
+    decisions,
+  };
+}
+
+/** The permission requests of one turn, with the items the turn announced. */
+interface CodexTurnPermissions extends CommandPermissions {
+  items: Map<string, Record<string, unknown>>;
 }
 
 /**
@@ -254,6 +351,8 @@ export class CodexAppServerDriver implements AgentDriver {
   readonly #pendingTurns = new Set<string>();
   /** The events of each thread's running command that asked for events. */
   readonly #turnEvents = new Map<string, CodexTurnEvents>();
+  /** Each thread's running command that decides its permission requests. */
+  readonly #permissions = new Map<string, CodexTurnPermissions>();
 
   constructor(config: AgentSourceConfig) {
     this.#config = config;
@@ -265,12 +364,19 @@ export class CodexAppServerDriver implements AgentDriver {
     };
     this.#client = new CodexJsonlClient(launch.command, config.cwd, {
       env: this.#env,
-      handleServerRequest: (method) => codexServerRequestPolicy(method),
+      handleServerRequest: (method, params) =>
+        this.#answerServerRequest(method, record(params)),
     });
     this.#client.onNotification((notification) => {
       const params = record(notification.params);
       const threadId = params.threadId;
       if (typeof threadId !== "string") return;
+      const item = record(params.item);
+      if (
+        notification.method === "item/started" && typeof item.id === "string"
+      ) {
+        this.#permissions.get(threadId)?.items.set(item.id, item);
+      }
       const events = this.#turnEvents.get(threadId);
       if (!events) return;
       if (events.turnId === undefined) events.held.push(notification);
@@ -397,6 +503,14 @@ export class CodexAppServerDriver implements AgentDriver {
       }
       : undefined;
     if (events) this.#turnEvents.set(nativeSessionId, events);
+    const permissions = options.onPermissionRequest
+      ? {
+        decide: options.onPermissionRequest,
+        controller: new AbortController(),
+        items: new Map<string, Record<string, unknown>>(),
+      }
+      : undefined;
+    if (permissions) this.#permissions.set(nativeSessionId, permissions);
     try {
       await this.#client.call("thread/resume", { threadId: nativeSessionId });
       const executionPolicy = codexTurnExecutionPolicy(this.#config);
@@ -467,6 +581,8 @@ export class CodexAppServerDriver implements AgentDriver {
     } finally {
       this.#pendingTurns.delete(nativeSessionId);
       this.#turnEvents.delete(nativeSessionId);
+      this.#permissions.delete(nativeSessionId);
+      permissions?.controller.abort();
     }
   }
 
@@ -477,6 +593,8 @@ export class CodexAppServerDriver implements AgentDriver {
         "Codex cancel is available only for a connector-owned turn",
       );
     }
+    // A request nobody will answer is answered `cancel` before the interrupt.
+    this.#permissions.get(nativeSessionId)?.controller.abort();
     await this.#client.call("turn/interrupt", {
       threadId: nativeSessionId,
       turnId,
@@ -519,5 +637,54 @@ export class CodexAppServerDriver implements AgentDriver {
     const turnId = notifiedTurn(record(notification.params));
     if (turnId !== undefined && turnId !== events.turnId) return;
     events.sink(notification, { message: codexLiveMessage(notification) });
+  }
+
+  /**
+   * Answers a server request: with the decision of the command running on the
+   * request's thread when that command decides its permission requests, and
+   * with `codexServerRequestPolicy()` otherwise. A request that is not one of
+   * the approvals this driver knows how to answer still reaches that command,
+   * with no options; only its decision's `native` can answer it.
+   */
+  async #answerServerRequest(
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const permissions = typeof params.threadId === "string"
+      ? this.#permissions.get(params.threadId)
+      : undefined;
+    if (!permissions) return codexServerRequestPolicy(method);
+    if (!CODEX_APPROVALS.has(method)) {
+      const decision = await permissionDecision(
+        permissions.decide,
+        {
+          id: String(params.itemId ?? params.callId ?? method),
+          nativeSessionId: String(params.threadId),
+          tool: method,
+          input: params,
+          options: [],
+          native: { method, params },
+        },
+        permissions.controller.signal,
+      );
+      if (decision?.native) return decision.native;
+      return codexServerRequestPolicy(method);
+    }
+    const { request, decisions } = codexPermissionRequest(
+      method,
+      params,
+      permissions.items.get(String(params.itemId)),
+    );
+    const decision = await permissionDecision(
+      permissions.decide,
+      request,
+      permissions.controller.signal,
+    );
+    if (!decision) return { decision: "cancel" };
+    const option = chosenPermissionOption(request, decision);
+    const chosen = option ? decisions.get(option.id) : "decline";
+    return decision.outcome === "allow"
+      ? { decision: chosen, ...decision.native }
+      : { ...decision.native, decision: chosen };
   }
 }

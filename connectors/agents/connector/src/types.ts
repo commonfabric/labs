@@ -116,6 +116,68 @@ export interface DriverEvent {
   message?: LiveMessage;
 }
 
+/** One answer a provider offers to a permission request. */
+export interface PermissionOption {
+  /** The value to send back as `PermissionDecision.optionId`. */
+  id: string;
+
+  /** The provider's name for the option, for display. */
+  label: string;
+
+  kind: "allow-once" | "allow-always" | "deny-once" | "deny-always" | "other";
+}
+
+/** A provider asking whether an agent may do something. */
+export interface PermissionRequest {
+  /** Identity of the request for as long as it is pending, unique within its
+   * session. */
+  id: string;
+
+  nativeSessionId: string;
+
+  /** What asks to run: the tool's name, or the provider's kind of request. */
+  tool: string;
+
+  /** The provider's one-line description of the request, when it sends
+   * one. */
+  title?: string;
+
+  /** What would run: a command, a patch, or a tool's arguments, in the
+   * provider's shape. */
+  input: unknown;
+
+  /** The answers the provider offers, in its order. */
+  options: PermissionOption[];
+
+  /** The provider's request, unmodified. */
+  native: unknown;
+}
+
+/** The answer to a `PermissionRequest`. */
+export interface PermissionDecision {
+  outcome: "allow" | "deny";
+
+  /**
+   * The `PermissionOption.id` chosen. Absent means the once-only option for
+   * `outcome`.
+   */
+  optionId?: string;
+
+  /** Reason for a denial, passed to the agent where the provider carries
+   * one. */
+  message?: string;
+
+  /**
+   * Provider-shaped fields merged over the answer the driver builds, for an
+   * answer the options cannot express: Claude's `updatedInput` and
+   * `updatedPermissions`, or a Codex `decision` that amends a policy. They
+   * cannot turn a denial into an allowance: the field that carries the
+   * outcome stays the driver's, except that an allow decision may name
+   * another Codex `decision`.
+   */
+  native?: Record<string, unknown>;
+}
+
 export interface NativeSessionSnapshot {
   summary: SessionSummary;
   events: unknown[];
@@ -175,6 +237,19 @@ export interface CommandExecutionOptions {
    * delivered before the command's promise resolves.
    */
   onEvent?: (event: DriverEvent) => void | Promise<void>;
+
+  /**
+   * Decides a provider's permission request. Without it, the driver answers
+   * as an unattended host does: Claude's permission mode decides, Codex is
+   * declined, and ACP is cancelled. A callback that throws or rejects denies
+   * the request. `signal` aborts once the answer no longer matters, because
+   * the command was cancelled or its turn ended; the driver has answered the
+   * provider by then and ignores a later decision.
+   */
+  onPermissionRequest?: (
+    request: PermissionRequest,
+    signal: AbortSignal,
+  ) => Promise<PermissionDecision>;
 
   /**
    * Whether `onEvent` also receives token-level deltas from a provider that

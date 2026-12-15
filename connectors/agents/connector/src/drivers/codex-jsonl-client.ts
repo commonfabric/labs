@@ -258,7 +258,9 @@ export class CodexJsonlClient {
           typeof message.method === "string" &&
           (typeof message.id === "number" || typeof message.id === "string")
         ) {
-          await this.#answerServerRequest(message);
+          // An answer can wait on a person, and the server keeps talking
+          // meanwhile.
+          void this.#answerServerRequest(message);
           continue;
         }
         if (typeof message.id === "number") {
@@ -307,27 +309,25 @@ export class CodexJsonlClient {
   async #answerServerRequest(message: Record<string, unknown>): Promise<void> {
     const id = message.id as number | string;
     const method = String(message.method);
+    let answer: Record<string, unknown>;
     if (!this.#handleServerRequest) {
-      await this.#send({
-        jsonrpc: "2.0",
-        id,
+      answer = {
         error: {
           code: -32601,
           message: `Unsupported server request: ${method}`,
         },
-      });
-      return;
+      };
+    } else {
+      try {
+        answer = {
+          result: await this.#handleServerRequest(method, message.params),
+        };
+      } catch (error) {
+        answer = { error: { code: -32603, message: String(error) } };
+      }
     }
-    try {
-      const result = await this.#handleServerRequest(method, message.params);
-      await this.#send({ jsonrpc: "2.0", id, result });
-    } catch (error) {
-      await this.#send({
-        jsonrpc: "2.0",
-        id,
-        error: { code: -32603, message: String(error) },
-      });
-    }
+    // A server that has exited no longer waits for the answer.
+    await this.#send({ jsonrpc: "2.0", id, ...answer }).catch(() => {});
   }
 
   async #drainStderr(stderr: ReadableStream<Uint8Array>): Promise<void> {

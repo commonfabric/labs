@@ -7,6 +7,8 @@ import type {
   CommandExecutionResult,
   LiveMessage,
   NativeSessionSnapshot,
+  PermissionDecision,
+  PermissionRequest,
   PromptInput,
   SessionPage,
   SessionSummary,
@@ -14,7 +16,11 @@ import type {
   StartInput,
 } from "../types.ts";
 import { AsyncSerialQueue } from "../serial-queue.ts";
-import { commandEventSink } from "./command-events.ts";
+import {
+  chosenPermissionOption,
+  commandEventSink,
+  permissionDecision,
+} from "./command-events.ts";
 import { normalizeSourceId } from "../session-contract.ts";
 
 interface ClaudeSessionInfo {
@@ -181,6 +187,85 @@ export interface ClaudeSdkAdapter {
     prompt: string;
     options?: Record<string, unknown>;
   }): ClaudeQuery;
+}
+
+/** What the SDK tells `canUseTool` about a tool call besides its input. */
+interface ClaudeToolPermissionContext {
+  signal: AbortSignal;
+  suggestions?: unknown[];
+  title?: string;
+  toolUseID: string;
+  [key: string]: unknown;
+}
+
+/**
+ * A Claude tool permission check as a `PermissionRequest`. The SDK offers no
+ * list of choices, so the request offers allowing once, denying, and, when the
+ * SDK suggests permission rules that would stop it asking again, allowing with
+ * those rules.
+ */
+export function claudePermissionRequest(
+  nativeSessionId: string,
+  toolName: string,
+  input: Record<string, unknown>,
+  context: ClaudeToolPermissionContext,
+): PermissionRequest {
+  const { signal: _signal, ...details } = context;
+  return {
+    id: context.toolUseID,
+    nativeSessionId,
+    tool: toolName,
+    ...(context.title ? { title: context.title } : {}),
+    input,
+    options: [
+      { id: "allow", label: "Allow once", kind: "allow-once" },
+      ...(context.suggestions?.length
+        ? [{
+          id: "allow-always",
+          label: "Allow, and do not ask again",
+          kind: "allow-always" as const,
+        }]
+        : []),
+      { id: "deny", label: "Deny", kind: "deny-once" },
+    ],
+    native: { toolName, input, ...details },
+  };
+}
+
+/**
+ * The SDK `PermissionResult` for `decision` on `request`; without a decision,
+ * the one that denies the tool and ends the turn.
+ */
+export function claudePermissionResult(
+  request: PermissionRequest,
+  decision: PermissionDecision | undefined,
+): Record<string, unknown> {
+  if (!decision) {
+    return {
+      behavior: "deny",
+      message: "The command was cancelled.",
+      interrupt: true,
+    };
+  }
+  const option = chosenPermissionOption(request, decision);
+  if (decision.outcome === "allow" && option) {
+    return {
+      updatedInput: request.input,
+      ...(option.id === "allow-always"
+        ? {
+          updatedPermissions:
+            (request.native as { suggestions?: unknown }).suggestions,
+        }
+        : {}),
+      ...decision.native,
+      behavior: "allow",
+    };
+  }
+  return {
+    message: decision.message ?? "The request was denied.",
+    ...decision.native,
+    behavior: "deny",
+  };
 }
 
 const PAGE_SIZE = 100;
@@ -375,6 +460,8 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
   readonly #queryBaseEnvironment: Record<string, string>;
   readonly #activeQueries = new Map<string, ClaudeQuery>();
   readonly #pendingPrompts = new Map<string, PendingClaudePrompt>();
+  /** Aborts the undecided permission requests of each session's query. */
+  readonly #permissionAborts = new Map<string, AbortController>();
   readonly #sessionCwds = new Map<string, string | null>();
   readonly #sessionModes = new Map<string, string>();
   readonly #sessionModels = new Map<string, string>();
@@ -444,6 +531,7 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
       pending.cancellation ??= "stopped";
     }
     this.#pendingPrompts.clear();
+    for (const abort of this.#permissionAborts.values()) abort.abort();
     for (const query of this.#activeQueries.values()) query.close();
     this.#activeQueries.clear();
     return Promise.resolve();
@@ -904,6 +992,9 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
     let lastMessage: unknown;
     let activated = false;
     const deliver = commandEventSink(nativeSessionId, options.onEvent);
+    const decide = options.onPermissionRequest;
+    const permissionAbort = new AbortController();
+    if (decide) this.#permissionAborts.set(nativeSessionId, permissionAbort);
     try {
       query = this.#sdk.query({
         prompt,
@@ -920,6 +1011,30 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
             : {}),
           ...(options.onEvent && options.partialMessages
             ? { includePartialMessages: true }
+            : {}),
+          ...(decide
+            ? {
+              canUseTool: async (
+                toolName: string,
+                input: Record<string, unknown>,
+                context: ClaudeToolPermissionContext,
+              ) => {
+                const request = claudePermissionRequest(
+                  nativeSessionId,
+                  toolName,
+                  input,
+                  context,
+                );
+                return claudePermissionResult(
+                  request,
+                  await permissionDecision(
+                    decide,
+                    request,
+                    AbortSignal.any([permissionAbort.signal, context.signal]),
+                  ),
+                );
+              },
+            }
             : {}),
           env: {
             ...this.#queryBaseEnvironment,
@@ -957,6 +1072,10 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
         },
       };
     } finally {
+      if (this.#permissionAborts.get(nativeSessionId) === permissionAbort) {
+        this.#permissionAborts.delete(nativeSessionId);
+      }
+      permissionAbort.abort();
       if (query !== undefined) {
         if (this.#activeQueries.get(nativeSessionId) === query) {
           this.#activeQueries.delete(nativeSessionId);
@@ -1020,6 +1139,7 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
         "Claude cancel is available only for a connector-owned query",
       );
     }
+    this.#permissionAborts.get(nativeSessionId)?.abort();
     await query.interrupt();
     return { status: "succeeded" };
   }
