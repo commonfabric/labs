@@ -236,9 +236,11 @@ Conditions:
   [SEARCH-44](15-search.md), with the rows and the scores that scoring every
   match gives (SEARCH-20). Where the query holds a word that few rows hold,
   the engine may leave the lists of the other words unread past the rows
-  that word names (SEARCH-45). Where every word is in most rows, its work
-  grows with the rows that hold the query's words, and those grow with the
-  store. Its figure is held at each size to twice its floor at that size.
+  that word names (SEARCH-45). Where every word is in most rows, it scores
+  no more rows than the bound of SEARCH-46, and it reads each word's list
+  once to count the rows that hold the word, so that part of its work
+  grows with the store. Its figure is held at each size to twice its floor
+  at that size.
   The rows that match and the entries of the index read are printed beside
   it, and the entries read are those of the query's words in the parts the
   viewer reads.
