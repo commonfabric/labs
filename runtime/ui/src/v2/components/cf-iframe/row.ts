@@ -33,15 +33,18 @@ export class RowCFIframe extends BaseElement {
 
   /** Hosts a shell-configured row guest until its owner detaches it. */
   mountGuest(frame: HTMLIFrameElement): () => void {
+    const sandbox = frame.getAttribute("sandbox");
     if (
       this.#guest || this.context || this.bridge || this.src ||
-      frame.getAttribute("sandbox") !== "allow-scripts"
+      (sandbox !== "allow-scripts" &&
+        sandbox !== "allow-scripts allow-pointer-lock")
     ) {
       throw new Error("Expected an unused guest host and a sandboxed frame");
     }
     this.#guest = frame;
     this.requestUpdate();
     return () => {
+      if (this.#guest !== frame) return;
       frame.remove();
       this.#guest = undefined;
       this.requestUpdate();
