@@ -3,7 +3,7 @@
 import type { JSXElement } from "@commonfabric/api";
 import type { Integrity } from "@commonfabric/api/cfc-authoring";
 
-import { checkPlainEvalIntegrity } from "./plain-eval.ts";
+import { checkPlainEvalIntegrity, readPlainPrincipal } from "./plain-eval.ts";
 
 declare const principal: unique symbol;
 declare const wish: unique symbol;
@@ -167,6 +167,14 @@ export interface HandlerContext {
 export type Verb<Event> = IsStoredType<Event> extends true
   ? ((event: Event) => void) & { readonly [verb]: true }
   : InvalidVerb;
+
+/** Reads the one subject attested by the projected label. */
+export function principalOf(
+  value: unknown,
+  kind: "authored-by" | "represents-principal",
+): Principal | undefined {
+  return readPlainPrincipal(value, kind);
+}
 
 type IntegrityEvidence<Requirement extends readonly unknown[]> = {
   readonly __ct_cfc__?: Pick<

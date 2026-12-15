@@ -73,6 +73,10 @@ impl Session {
         self.owner = Some(owner);
     }
 
+    pub(crate) fn is_reader(&self, reader: &Text) -> bool {
+        matches!(&*self.principal.value, Value::Principal(actor) if actor == reader)
+    }
+
     pub(crate) fn owns(&self, required: &Text) -> bool {
         !required.index_key().is_empty()
             && self.owner.as_ref() == Some(required)

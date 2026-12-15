@@ -12,12 +12,37 @@ import {
   type RowLabelTable,
   unavailable,
 } from "@commonfabric/pattern-compiler";
-import { hasIntegrity } from "@commonfabric/pattern-language";
+import {
+  hasIntegrity,
+  type Principal,
+  principalOf,
+} from "@commonfabric/pattern-language";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { expect } from "@std/expect";
 
 describe("plain-eval", () => {
+  it("T-LANG-25 reads one principal from the selected field or projected row", () => {
+    const a = Object.assign({} as Principal, { id: 1 });
+    const b = Object.assign({} as Principal, { id: 2 });
+    const row = { name: "same", bio: "same" };
+    const labels = new Map([["name", a], ["bio", a]]);
+    const context = createPlainEvalContext({
+      rowLabels: new Map([[row, labels]]),
+      meetsIntegrity: () => false,
+      principals: (subject, kind) => kind === "authored-by" ? [subject] : [],
+    });
+    const read = () =>
+      evaluatePlainSource(
+        [row, principalOf, { profile: row }],
+        '(r, get, state) => [get(r.name,"authored-by"),get(r.bio,"authored-by"),get(state.profile,"authored-by"),get(r,"represents-principal")]',
+        context.integrityGuard(() => undefined),
+      );
+    expect(read()).toEqual([a, a, a, undefined]);
+    labels.set("bio", b);
+    expect(read()).toEqual([a, b, undefined, undefined]);
+  });
+
   describe("evaluatePlain()", () => {
     it("runs an ordinary expression over the viewer's rows in input order", () => {
       const rows = [{ label: "\u{10000}", count: 2 }, {

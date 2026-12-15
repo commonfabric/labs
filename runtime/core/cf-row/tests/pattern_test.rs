@@ -1036,3 +1036,28 @@ fn t_lang_3_reaction_handler_and_optional_view() {
     );
     assert!(run(dir.path(), &["main.test.ts"], 0).contains("PASS one emoji"));
 }
+
+#[test]
+fn t_lang_25_read_the_author_after_a_label_only_change() {
+    let dir = scenario(
+        r#"import {handler, pattern, principalOf, type AuthoredByCurrentUser, type WriteAuthorizedBy, type PatternState} from "@commonfabric/pattern-language";
+type State = { message: WriteAuthorizedBy<AuthoredByCurrentUser<string>,typeof write> };
+const write = handler<{body:string},State>(({body},s)=>{ s.message = body; });
+export default pattern((s:PatternState<State>, {viewer})=>({
+  write: write(s), mine: principalOf(s.message,"authored-by") === viewer,
+}));"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import Room from "./main.tsx";
+export const authors = test("message author", t=>{
+  const a = t.owner("Ada");
+  const b = t.writer("Ben");
+  const room = Room({message:""});
+  return [a.sends(room.write,{body:"same"}), a.sees(room.mine,true), b.sees(room.mine,false),
+    b.sends(room.write,{body:"same"}), a.sees(room.mine,false), b.sees(room.mine,true)];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS message author\n"
+    );
+}

@@ -1351,3 +1351,90 @@ fn local_pending_ingress_is_restored_in_order_before_new_work() {
     assert!(drain(&mut e, &host, 0).is_empty());
     assert_eq!(*host.runs.borrow(), [(10, 7, 1), (10, 1, 1)]);
 }
+
+#[test]
+fn t_xspace_15_references_are_projected_as_each_reader() {
+    use commonfabric_core_exec::{RowKey, World, across::Source, cfc::Session};
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_kernel::{Clearance, MemoPosition, make_principal};
+    let files = Files::new();
+    let p = plan();
+    let verified = commonfabric_core_verify::verify_plan(&p).unwrap();
+    let mut rooms: Vec<_> = (1..=10)
+        .map(|n| {
+            files.seed([n; 32], 1);
+            files.space([n; 32])
+        })
+        .collect();
+    let key = |n| RowKey {
+        relation: REL.relation,
+        id: Id::from_bytes([n; 32]),
+    };
+    let mut labels = LabelDictionary::new();
+    let mut world = World::default();
+    let session = |name: &str| {
+        Session::authenticated(
+            name.into(),
+            LabelDictionary::new().public(),
+            Clearance::new(
+                &make_principal(0, &[Atom::User(name.into())]),
+                &[],
+                MemoPosition::default(),
+            ),
+            vec![1],
+            vec![],
+            0,
+        )
+    };
+    let ada = session("ada");
+    let bea = session("bea");
+    let mut load = |world: &mut World, n: u8, source: Source<'_>, reader: Viewer<'_>| {
+        binding(&verified, [n; 32], false)
+            .project_reference(
+                source,
+                &reader,
+                Id::from_bytes(id(0)),
+                key(n),
+                world,
+                &mut labels,
+            )
+            .unwrap();
+    };
+    for (n, room) in (1..=10).zip(&rooms) {
+        load(&mut world, n, Source::Loaded(room), viewer());
+        let read = &world.references[&key(n)];
+        assert!(read.get(&ada).unwrap().fields.contains_key(&FieldId(1)));
+        assert_eq!(read.get(&bea).err(), Some(UnavailableReason::Refused));
+    }
+    rooms[0].write_labels(|tx| tx.record_revocation(A)).unwrap();
+    load(&mut world, 1, Source::Loaded(&rooms[0]), viewer());
+    load(&mut world, 2, Source::Refused, viewer());
+    load(&mut world, 3, Source::Refused, viewer());
+    load(&mut world, 4, Source::Syncing, viewer());
+    for n in 1..=10 {
+        assert_eq!(
+            world.references[&key(n)].get(&ada).err(),
+            match n {
+                1..=3 => Some(UnavailableReason::Refused),
+                4 => Some(UnavailableReason::Syncing),
+                _ => None,
+            }
+        );
+    }
+    load(
+        &mut world,
+        1,
+        Source::Loaded(&rooms[0]),
+        Viewer {
+            user: "bea",
+            grant: B,
+            ..viewer()
+        },
+    );
+    assert!(world.references[&key(1)].get(&bea).is_ok());
+    assert_eq!(
+        world.references[&key(1)].get(&ada).err(),
+        Some(UnavailableReason::Refused)
+    );
+    assert!(world.rows.is_empty());
+}

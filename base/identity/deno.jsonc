@@ -14,6 +14,7 @@
     ".": "./src/index.ts",
     // The DID vocabulary alone, free of key material and of any dependency, so
     // a package can decide whether a string is a DID without loading crypto.
+    "./peer": "./src/peer.ts",
     "./did": "./src/did.ts",
     // The deterministic DAG-CBOR subset, for a caller that signs or verifies
     // bytes of its own format.

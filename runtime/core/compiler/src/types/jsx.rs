@@ -10,8 +10,10 @@ impl<'a> Checker<'a, '_> {
                 }
                 JSXChild::Fragment(f) => self.step(|c| c.children(&f.children))?,
                 JSXChild::ExpressionContainer(e) => {
-                    if let Some(x) = e.expression.as_expression() {
-                        self.expr(x, None)?;
+                    if let Some(x) = e.expression.as_expression()
+                        && matches!(self.expr(x, None)?.present(), T::Principal)
+                    {
+                        return Err(self.error(x.span(), "use cf-principal to display a principal"));
                     }
                 }
                 JSXChild::Spread(x) => {
@@ -323,6 +325,16 @@ impl<'a> Checker<'a, '_> {
                                 .as_expression()
                                 .ok_or_else(|| c.bad(a.span, "expected a value"))?;
                             if special.contains_key(k) && k.starts_with("on") {
+                                if tag == "cf-principal-input" {
+                                    let T::Verb(event) = c.expr(expr, None)? else {
+                                        return Err(c.error(a.span, "bind a principal handler"));
+                                    };
+                                    let expected = T::record([("value", T::Principal)]);
+                                    c.require(&event, &expected, a.span)?;
+                                    c.require(&expected, &event, a.span)?;
+                                    supplied.insert(k.into());
+                                    continue;
+                                }
                                 let leaves = c.event_choices(expr, k == "oncf-selection-change")?;
                                 choices = choices.saturating_mul(leaves);
                                 if !supplied.insert(k.into()) {
@@ -417,6 +429,9 @@ impl<'a> Checker<'a, '_> {
                 }
             }
         }
+        if matches!(tag, "cf-principal" | "cf-principal-input") && !x.children.is_empty() {
+            return Err(c.error(open.span, "principal controls have no children"));
+        }
         if tag == "cf-cfc-authorship" && supplied.contains("author") == supplied.contains("$author")
         {
             return Err(c.error(open.span, "supply one author claim"));
@@ -448,6 +463,7 @@ impl<'a> Checker<'a, '_> {
 
 fn attribute_type(text: &str) -> Option<Ty> {
     match text {
+        "Principal" => Some(T::Principal),
         "string[]" => Some(T::Array(T::String.into(), Mode::Readonly)),
         "boolean" | "boolean | CellLike<boolean>" => Some(T::Bool),
         "string" | "string | CellLike<string>" => Some(T::String),

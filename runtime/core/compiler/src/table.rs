@@ -197,6 +197,7 @@ pub fn language() -> Table {
         ("exchangeRules", "function", &[1][..]),
         ("handler", "function", &[2][..]),
         ("hasError", "function", &[0][..]),
+        ("principalOf", "function", &[0][..]),
         ("hasIntegrity", "function", &[1][..]),
         ("isObsolete", "function", &[0][..]),
         ("isPending", "function", &[0][..]),
@@ -456,6 +457,20 @@ pub fn language() -> Table {
                 ("script", "?string"),
                 ("src", "string"),
             ]),
+        },
+    );
+    components.insert(
+        "cf-principal",
+        Component {
+            element: "CFPrincipal",
+            attributes: Names::from([("value", "Principal")]),
+        },
+    );
+    components.insert(
+        "cf-principal-input",
+        Component {
+            element: "CFPrincipalInput",
+            attributes: Names::from([("oncf-change", "?(event: { value: Principal }) => void")]),
         },
     );
     components.insert(

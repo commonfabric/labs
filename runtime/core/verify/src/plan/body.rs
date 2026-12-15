@@ -374,6 +374,7 @@ impl<'p> Body<'_, 'p> {
             operation,
             Operation::Embedding { .. }
                 | Operation::ReasonOf { .. }
+                | Operation::PrincipalOf { .. }
                 | Operation::LabelMeets { .. }
                 | Operation::RequireIntegrity { .. }
         ) {

@@ -2,7 +2,13 @@
 
 import type { JSXElement } from "@commonfabric/api";
 
-import type { InstanceRef, Text, TextRange, Wish } from "./authoring.ts";
+import type {
+  InstanceRef,
+  Principal,
+  Text,
+  TextRange,
+  Wish,
+} from "./authoring.ts";
 
 type ViewChild<Native> =
   | Native
@@ -62,6 +68,10 @@ export declare namespace JSX {
       | "rect"
       | "line"
     > {
+    "cf-principal": { value: Principal };
+    "cf-principal-input": {
+      "oncf-change"?: (event: { value: Principal }) => void;
+    };
     "cf-code-editor":
       & Omit<
         NativeIntrinsic["cf-code-editor"],

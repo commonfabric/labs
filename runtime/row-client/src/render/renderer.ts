@@ -1,3 +1,5 @@
+import { parseDid } from "@commonfabric/identity/peer";
+
 import type {
   Change,
   InstanceId,
@@ -860,6 +862,11 @@ export class Renderer {
       );
       return value === undefined ? [] : [[name, value] as const];
     }));
+    if (
+      element.localName === "cf-principal-input" &&
+      (event.type !== "cf-change" || !Object.is(event.target, element) ||
+        typeof payload.value !== "string" || !parseDid(payload.value))
+    ) return;
     const gesture: RenderEvent = {
       instance,
       bindingIndex,

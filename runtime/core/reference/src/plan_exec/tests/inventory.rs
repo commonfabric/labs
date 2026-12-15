@@ -502,6 +502,22 @@ fn boundaries(body: &mut Body, integer: ValueId, vector: ValueId) -> [Operation;
     ] {
         body.add(operation, Some(ty));
     }
+    body.add(
+        PrincipalOf {
+            kind: atom_kind::AUTHORED_BY,
+            values: vec![integer],
+        },
+        Some(TypeId(45)),
+    );
+    body.add(
+        RowProbe {
+            relation: RELATION,
+            row: new_row,
+            field: FIELD,
+            reason: None,
+        },
+        Some(BOOL),
+    );
     let meets = body.add(
         LabelMeets {
             value: integer,
@@ -783,6 +799,8 @@ fn inventory_types(plan: &mut ExecutablePlan) {
                 ]),
             },
         ),
+        (TypeId(44), TypeDef::Principal),
+        (TypeId(45), TypeDef::Optional { value: TypeId(44) }),
     ] {
         assert_eq!(add_type(plan, ty), id);
     }

@@ -282,7 +282,8 @@ impl<'a> Tree<'a> {
         }
         let role = attr("role")?.unwrap_or_else(|| {
             match text(tag).as_str() {
-                "input" | "textarea" | "cf-message-input" | "cf-input" | "cf-textarea" => "textbox",
+                "input" | "textarea" | "cf-principal-input" | "cf-message-input" | "cf-input"
+                | "cf-textarea" => "textbox",
                 "button" | "cf-button" => "button",
                 "a" => "link",
                 "select" => "combobox",
@@ -331,7 +332,7 @@ impl<'a> Tree<'a> {
 fn display(value: &Datum) -> String {
     match &*value.value {
         Value::Some(v) => display(v),
-        Value::Text(s) => text(s),
+        Value::Text(s) | Value::Principal(s) => text(s),
         Value::Number(n) => f64::from_bits(n.bits()).to_string(),
         Value::Bool(b) => b.to_string(),
         _ => String::new(),
@@ -476,6 +477,12 @@ impl Runner<'_> {
         };
         let key = (actor, index, draft);
         let (binding, payload) = if let Some(v) = &value {
+            if tag == "cf-principal-input"
+                && v.as_str()
+                    .is_none_or(|s| commonfabric_core_identity::parse_mldsa65_did(s).is_err())
+            {
+                return Ok(None);
+            }
             self.staged.insert(key.clone(), v.clone());
             let Some(binding) = events
                 .get(&Text::from("input"))

@@ -508,7 +508,10 @@ impl<'a> Checker<'a, '_> {
             TemplateLiteral(l) => {
                 for x in &l.expressions {
                     if !c.expr(x, None)?.printable() {
-                        return Err(c.error(x.span(), "expected printable scalar"));
+                        return Err(c.error(
+                            x.span(),
+                            "expected printable scalar. Use cf-principal to display a principal",
+                        ));
                     }
                 }
                 T::String

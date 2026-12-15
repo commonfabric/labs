@@ -1373,6 +1373,7 @@ impl<'a> Lower<'a, '_> {
         }
         let last = self.pipeline_labels(query, &mut pipe);
         self.sinks.push(Sink {
+            write: false,
             destination: Trace::new(),
             site: last.ok_or_else(|| f.fail("missing list projection"))?,
             at: self.graph.error(&f.file, c.span, "D18", "list"),

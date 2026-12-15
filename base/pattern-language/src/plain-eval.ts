@@ -1,5 +1,7 @@
 /** Synchronous runtime binding for the authored integrity guard. */
 
+import type { Principal } from "./authoring.ts";
+
 /** The originating row and field path of an authored read. */
 export interface PlainFieldRead {
   readonly row: unknown;
@@ -7,10 +9,31 @@ export interface PlainFieldRead {
 }
 
 /** Supplies integrity evidence for a read in a plain-evaluation fixture. */
-export type PlainEvalIntegrityGuard = (
+export type PlainEvalIntegrityGuard =
+  & ((
+    value: unknown,
+    read?: PlainFieldRead,
+  ) => boolean)
+  & { principals?: PlainPrincipalReader };
+
+type Kind = "authored-by" | "represents-principal";
+
+/** A harness supplies only the atoms visible at this read. */
+export type PlainPrincipalReader = (
   value: unknown,
+  kind: Kind,
   read?: PlainFieldRead,
-) => boolean;
+) => Iterable<Principal>;
+
+/** Reads evidence by origin so equal scalar values can have different labels. */
+export function readPlainPrincipal(
+  value: unknown,
+  kind: Kind,
+  read?: PlainFieldRead,
+): Principal | undefined {
+  const subjects = new Set(activeGuard?.principals?.(value, kind, read));
+  return subjects.size === 1 ? subjects.values().next().value : undefined;
+}
 
 let activeGuard: PlainEvalIntegrityGuard | undefined;
 

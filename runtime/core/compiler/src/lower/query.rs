@@ -362,6 +362,7 @@ impl<'a> Lower<'a, '_> {
             fields: [(field, field_type(value.ty))].into(),
         });
         self.sinks.push(Sink {
+            write: false,
             destination: Trace::new(),
             site: frame.site(),
             name: format!("output {name}"),
@@ -417,6 +418,28 @@ impl<'a> Lower<'a, '_> {
         });
         let mut membership = vec![LabelExpr::Existence { relation }];
         for (i, def) in nodes.iter().enumerate() {
+            // References reached from a collection can read other relations.
+            if let Operator::Filter {
+                predicate: function,
+                ..
+            }
+            | Operator::Sort {
+                compare: function, ..
+            }
+            | Operator::Map { function, .. }
+            | Operator::Apply { function, .. } = def.operator
+            {
+                let reads = &self.plan.functions[function.0 as usize].effects.reads;
+                inputs.extend(
+                    reads
+                        .relations
+                        .iter()
+                        .map(|&relation| ViewInput::Relation { relation }),
+                );
+                inputs.extend(reads.fields.iter().map(|field| ViewInput::Relation {
+                    relation: field.relation,
+                }));
+            }
             let node = NodeId(i as u32);
             let reads = |id: FunctionId| {
                 self.plan.functions[id.0 as usize]

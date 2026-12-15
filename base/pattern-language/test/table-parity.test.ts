@@ -174,6 +174,26 @@ function declarations(ts: typeof TS) {
     ts.forEachChild(n, collect);
   }
   collect(jsx);
+  const rowJsx = parse("base/pattern-language/src/jsx-runtime.ts");
+  function rowControls(n: TS.Node) {
+    if (
+      ts.isPropertySignature(n) && ts.isStringLiteral(n.name) &&
+      ["cf-principal", "cf-principal-input"].includes(n.name.text) &&
+      n.type && ts.isTypeLiteralNode(n.type)
+    ) {
+      const fields: Record<string, string> = {};
+      for (const field of n.type.members) {
+        if (ts.isPropertySignature(field) && field.type) {
+          fields[field.name.getText().replaceAll('"', "")] =
+            (field.questionToken ? "?" : "") + compact(field.type);
+        }
+      }
+      attrs.set(n.name.text, fields);
+      names.set(n.name.text, n.name.text);
+    }
+    ts.forEachChild(n, rowControls);
+  }
+  rowControls(rowJsx);
   const components = Object.fromEntries([...tags].map(([tag, element]) => {
     const attributes = attrs.get(names.get(tag)!);
     if (!attributes) throw new Error(tag);

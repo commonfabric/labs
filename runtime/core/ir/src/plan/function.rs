@@ -194,6 +194,8 @@ tagged! {
         100 => RowMoveAfter { [row: ValueId, previous: ValueId] },
         // Snapshot response to a derived embedding request, in error, pending, result order.
         101 => Embedding { sink: String, text: ValueId },
+        102 => PrincipalOf { [kind: u32] values: Vec<ValueId> },
+        103 => RowProbe { [relation: RelationId, row: ValueId, field: FieldId] reason: Option<UnavailableReason> },
     } operands([0u32; 4])
 }
 

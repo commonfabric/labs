@@ -151,11 +151,11 @@ pub fn local_editors(verified: &VerifiedPlan, lock: &PlanLock) -> Vec<(u32, u32)
             };
             if !plan
                 .templates
-                .values()
-                .flat_map(|t| t.holes.values())
-                .any(|h| {
+                .iter()
+                .flat_map(|(&id, t)| t.holes.keys().map(move |&hole| (id, hole)))
+                .any(|(template, hole)| {
                     verified
-                        .text_editor(h)
+                        .text_editor(template, hole)
                         .is_some_and(|e| e.input.0 == write && e.field.0 == *field)
                 })
             {
