@@ -267,38 +267,19 @@ const answerSource = async (
   return { ok: true, value: { patterns } };
 };
 
-/** The operations on kept versions, each with the one id it takes. */
-const VERSION_OPS = {
-  listVersions: "lineageId",
-  deleteVersion: "versionId",
-  deleteLineage: "lineageId",
-} as const;
-
 /**
- * Helper for {@link answerRequest}, which calls the client method `op` with
- * the id the request carries, or refuses a request that carries none.
+ * Helper for {@link answerRequest}, which returns what `call` returns for the
+ * id the request carries as `name`, or a refusal where it carries none.
  */
-const answerVersions = async (
-  client: PatternIndexClient,
-  op: keyof typeof VERSION_OPS,
+const withId = async (
   body: Record<string, unknown>,
+  name: "lineageId" | "versionId",
+  call: (id: string) => Promise<unknown>,
 ): Promise<CliAnswer> => {
-  const id = body[VERSION_OPS[op]];
-  if (typeof id !== "string" || id === "") {
-    return {
-      ok: false,
-      status: 400,
-      error: `${op} needs a ${VERSION_OPS[op]}`,
-    };
-  }
-  switch (op) {
-    case "listVersions":
-      return { ok: true, value: await client.listVersions({ lineageId: id }) };
-    case "deleteVersion":
-      return { ok: true, value: await client.deleteVersion({ versionId: id }) };
-    case "deleteLineage":
-      return { ok: true, value: await client.deleteLineage({ lineageId: id }) };
-  }
+  const id = body[name];
+  return typeof id === "string" && id !== ""
+    ? { ok: true, value: await call(id) }
+    : { ok: false, status: 400, error: `${name} is required` };
 };
 
 /** Answers one operation, mapping index refusals and propagating failures. */
@@ -405,9 +386,23 @@ const answerRequest = async (
       case "listLineages":
         return { ok: true, value: await client.listLineages() };
       case "listVersions":
+        return await withId(
+          body,
+          "lineageId",
+          (lineageId) => client.listVersions({ lineageId }),
+        );
       case "deleteVersion":
+        return await withId(
+          body,
+          "versionId",
+          (versionId) => client.deleteVersion({ versionId }),
+        );
       case "deleteLineage":
-        return await answerVersions(client, body.op, body);
+        return await withId(
+          body,
+          "lineageId",
+          (lineageId) => client.deleteLineage({ lineageId }),
+        );
       case "getSharing":
         return { ok: true, value: await client.getSharingSettings() };
       case "setSharing": {
