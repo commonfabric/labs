@@ -176,7 +176,7 @@ impl Resolver<'_> {
         let plan = decode_executable(&bytes).ok()?;
         if executable_hash(&plan).ok()? != hash
             || plan.header.lineage != key.lineage
-            || row.expiry.is_some_and(|t| t <= (now() / 1000) as i64)
+            || row.expiry.is_some_and(|t| t.0 <= (now() / 1000) as i64)
         {
             return None;
         }

@@ -318,8 +318,12 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
     let create = || m.add(4, "Transient");
     actor.commit(m.event(3, "join", [])).await;
     let outcomes = actor.pipeline(vec![create(), edit(), remove()]).await;
-    let live = &outcomes[0].kind;
-    created(live);
+    let transient = created(&outcomes[0].kind);
+    // The retry record keeps the allocation for dependency resolution.
+    // Delivery checks live visibility again after deletion.
+    let retired = Outcome::Committed {
+        allocations: 0u32.to_le_bytes().to_vec(),
+    };
     assert!(
         outcomes
             .iter()
@@ -327,7 +331,7 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
         "{:?}",
         outcomes
     );
-    assert_eq!(actor.commit(create()).await, *live);
+    assert_eq!(actor.commit(create()).await, retired);
     let mut dependent = m.add(8, "forbidden");
     dependent.dependencies.push(7u64.to_le_bytes().to_vec());
     let mut transitive = m.add(9, "forbidden");
@@ -352,10 +356,33 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
     drop(actor);
     service.stop().await;
     assert_eq!(m.rows("options").len(), 1);
+    {
+        use commonfabric_core_store::{log::EventOutcome, schema::outcome::Disposition};
+        let db = rusqlite::Connection::open(m.database()).unwrap();
+        let bytes: Vec<u8> = db
+            .query_row(
+                "SELECT outcome FROM events WHERE retry_key=?",
+                [4u64.to_le_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let EventOutcome::Invocation {
+            receipt,
+            applied: true,
+        } = EventOutcome::decode(&bytes).unwrap()
+        else {
+            panic!("Missing creation receipt");
+        };
+        let Disposition::Committed { minted, .. } = receipt.disposition else {
+            panic!("Missing committed creation");
+        };
+        assert_eq!(minted.len(), 1);
+        assert_eq!(minted[0].id, transient);
+    }
     let service = m.start().await;
     let mut actor = service.socket(1).await;
     actor.subscribe_view(1, 1, m.output("joined")).await;
-    assert_eq!(actor.commit(create()).await, *live);
+    assert_eq!(actor.commit(create()).await, retired);
     assert_eq!(actor.commit(edit()).await, outcomes[1].kind);
     assert_eq!(actor.commit(remove()).await, outcomes[2].kind);
     let mut dependent = m.add(12, "forbidden");

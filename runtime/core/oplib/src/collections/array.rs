@@ -318,13 +318,13 @@ fn optional_number(value: Option<&Data>, default: f64) -> Result<f64> {
 }
 
 fn index_in(index: f64, length: usize) -> Option<usize> {
-    let index = index.trunc();
+    let index = if index.is_nan() { 0.0 } else { index.trunc() };
     let adjusted = if index < 0.0 {
         length as f64 + index
     } else {
         index
     };
-    if adjusted.is_infinite() || adjusted < 0.0 || adjusted >= length as f64 {
+    if !(0.0..length as f64).contains(&adjusted) {
         None
     } else {
         Some(adjusted as usize)
@@ -427,4 +427,20 @@ fn join(values: Vec<Data>, separator: &[u16], fuel: &mut Fuel) -> Result<Vec<u16
         append(&mut out, &units, fuel)?;
     }
     Ok(out)
+}
+
+#[test]
+fn with_nan_checks_zero_against_the_array_length() {
+    let replace = |items| {
+        run(
+            ArrayOp::With,
+            vec![Data::Array(items), Data::number(f64::NAN), Data::number(2.)],
+            &mut Fuel::new(1000),
+        )
+    };
+    assert!(matches!(replace(vec![]), Err(Error::Fault(Fault::Range))));
+    assert_eq!(
+        replace(vec![Data::number(1.)]).unwrap(),
+        Data::Array(vec![Data::number(2.)])
+    );
 }

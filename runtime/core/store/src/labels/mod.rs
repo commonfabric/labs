@@ -425,7 +425,7 @@ impl LabelStore {
         }
         let deadline = row
             .expiry
-            .and_then(|value| u64::try_from(value).ok())
+            .and_then(|value| u64::try_from(value.0).ok())
             .ok_or(Error::Write("row is missing its label deadline"))?;
         self.bind_expiry(id, deadline)
     }
@@ -606,7 +606,7 @@ impl LabelWriteTx<'_, '_> {
                         return Err(Error::Write("deadline binding does not match a timed row label"));
                     }
                     exact.push((position.encode(), id, codec::encode_deadlines(label)?));
-                } else if class.needs_expiry_binding && row.expiry.is_none_or(|expiry| expiry < 0) {
+                } else if class.needs_expiry_binding && row.expiry.is_none_or(|expiry| expiry.0 < 0) {
                     return Err(Error::Write("row is missing its label deadline"));
                 }
             }

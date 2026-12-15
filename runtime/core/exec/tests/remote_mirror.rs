@@ -249,7 +249,7 @@ fn fixture(count: u32, private: bool) -> (Files, Space<'static>) {
                 resource: RESOURCE,
                 kind: "read".into(),
                 grantee: Atom::User("ada".into()),
-                deadline: Some(2),
+                deadline: Some(commonfabric_core_store::TimestampSecs(2)),
             })?;
             for (i, user) in [(1, "ada"), (2, "bea")] {
                 assert_eq!(

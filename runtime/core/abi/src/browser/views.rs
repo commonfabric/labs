@@ -5,13 +5,16 @@ use commonfabric_core_exec::client::views::{Changes, Edit};
 use commonfabric_core_kernel::Label;
 
 pub(super) fn write(out: &mut Writer, views: &Changes) -> Result<()> {
-    let mut classes = Vec::new();
+    let mut classes = std::collections::BTreeMap::<Label, u32>::new();
     let mut label = |out: &mut Writer, value: &Label| {
-        if let Some(index) = classes.iter().position(|l| l == value) {
-            return out.u32(index as u32);
+        if let Some(&index) = classes.get(value) {
+            return out.u32(index);
+        }
+        if classes.len() >= MAX_ITEMS {
+            return Err(Error::Limit);
         }
         count(out, classes.len())?;
-        classes.push(value.clone());
+        classes.insert(value.clone(), classes.len() as u32);
         evidence::encode(out, value)
     };
     count(out, views.len())?;
@@ -76,4 +79,66 @@ pub(super) fn write(out: &mut Writer, views: &Changes) -> Result<()> {
 
 pub(super) fn read(input: &mut Reader) -> Result<Changes> {
     read_edits(input)
+}
+
+#[test]
+fn view_edits_reject_duplicate_classes_and_unordered_references() {
+    let prefix = |n| {
+        let mut out = Writer::payload();
+        for word in [1, 1, 0, n] {
+            out.u32(word).unwrap();
+        }
+        out
+    };
+    let mut out = prefix(2);
+    for i in 0..2 {
+        out.byte(3).unwrap();
+        out.u32(i).unwrap();
+        evidence::encode(&mut out, &Label::default()).unwrap();
+    }
+    assert!(read(&mut Reader::payload(&out.finish())).is_err());
+    for second in [0, 1] {
+        let mut out = prefix(1);
+        out.byte(2).unwrap();
+        out.bytes(&[0; 32]).unwrap();
+        out.byte(0).unwrap();
+        out.u32(1).unwrap();
+        out.u32(0).unwrap();
+        out.bytes(&[1, 0, 0]).unwrap();
+        out.u32(0).unwrap();
+        out.u32(2).unwrap();
+        for id in [1, second] {
+            out.bytes(&[id; 32]).unwrap();
+            out.u32(0).unwrap();
+        }
+        assert!(read(&mut Reader::payload(&out.finish())).is_err());
+    }
+}
+
+#[test]
+fn view_edits_limit_classes_across_view_boundaries() {
+    use commonfabric_core_kernel::Atom;
+    let mut out = Writer::payload();
+    for word in [2, 1, 0, MAX_ITEMS as u32] {
+        out.u32(word).unwrap();
+    }
+    for i in 0..MAX_ITEMS {
+        out.byte(3).unwrap();
+        out.u32(i as u32).unwrap();
+        let label = Label {
+            confidentiality: vec![vec![Atom::Expires(i as u64)]],
+            ..Default::default()
+        };
+        evidence::encode(&mut out, &label).unwrap();
+    }
+    for word in [2, 0, 1] {
+        out.u32(word).unwrap();
+    }
+    out.byte(3).unwrap();
+    out.u32(MAX_ITEMS as u32).unwrap();
+    evidence::encode(&mut out, &Label::default()).unwrap();
+    assert!(matches!(
+        read(&mut Reader::payload(&out.finish())),
+        Err(Error::Limit)
+    ));
 }

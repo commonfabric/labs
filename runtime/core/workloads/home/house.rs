@@ -263,7 +263,7 @@ impl Directory {
                     assert_eq!(grant.grantee, Atom::User(viewer.user.into()));
                     assert_eq!(grant.resource, RESOURCE);
                     assert_eq!(grant.kind, "read");
-                    assert!(grant.deadline.is_none_or(|t| t > viewer.now));
+                    assert!(grant.deadline.is_none_or(|t| t.0 > viewer.now));
                     let rows = l.window(s, 0, 0, &[Int(n)], false, 2);
                     assert_eq!(rows.len(), 1);
                     for _ in &rows[0] {

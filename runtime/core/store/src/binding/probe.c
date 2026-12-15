@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -38,7 +38,7 @@ typedef struct {
     int wal_abort_unconfirmed;
     int wal_pad_commit;
     int wal_commit_reserved;
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
     const char *path;
     sqlite3_int64 last_synced_wal_size;
     sqlite3_int64 wal_write_end;
@@ -51,7 +51,7 @@ static _Thread_local uint64_t bytes_read;
 static _Thread_local uint64_t bytes_written;
 static _Thread_local uint64_t syncs;
 static _Thread_local uint64_t full_syncs;
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
 enum { FAIL_COMMIT_SYNC = 1, FAIL_WAL_CLEANUP = 2, FAIL_WAL_CLEANUP_SYNC = 3 };
 static _Thread_local int fail_fullfsync;
 
@@ -150,7 +150,7 @@ static int Write(sqlite3_file *file, const void *buffer, int size, sqlite3_int64
     int result = observed->methods->xWrite(inner, buffer, size, offset);
     if (result == SQLITE_OK) {
         bytes_written += (uint64_t)size;
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
         if (observed->wal_frame_size != 0) {
             // The first write under the WAL writer lock gives the logical
             // end of the prior log. A restarted WAL begins at offset zero.
@@ -166,7 +166,31 @@ static int Write(sqlite3_file *file, const void *buffer, int size, sqlite3_int64
     return result;
 }
 
+#if defined(__APPLE__) || defined(__linux__)
+static int persist(int fd) {
 #ifdef __APPLE__
+    return fcntl(fd, F_FULLFSYNC, 0);
+#else
+    return fsync(fd);
+#endif
+}
+
+static int sync_directory(ObservedFile *file, char *inner) {
+    unsigned short control;
+    char *bytes = inner + offsetof(UnixFilePrefix, flags);
+    memcpy(&control, bytes, sizeof(control));
+    if (!(control & UNIX_DIRSYNC)) return SQLITE_OK;
+
+    int fd = -1;
+    if (open_directory(file->path, &fd) != SQLITE_OK || fd < 0)
+        return SQLITE_IOERR_DIR_FSYNC;
+    int rc = fsync(fd);
+    if (close(fd) != 0 || rc != 0) return SQLITE_IOERR_DIR_FSYNC;
+    control &= ~UNIX_DIRSYNC;
+    memcpy(bytes, &control, sizeof(control));
+    return SQLITE_OK;
+}
+
 /** Persists removal or invalidation of a failed commit's WAL tail. */
 static int discard_unsynced_wal(ObservedFile *file, int fd) {
     sqlite3_file *inner = underlying(&file->file);
@@ -182,7 +206,7 @@ static int discard_unsynced_wal(ObservedFile *file, int fd) {
 
     // Persist the cleanup so crash recovery cannot replay the failed commit.
     if (fail_fullfsync == FAIL_WAL_CLEANUP_SYNC ||
-        fcntl(fd, F_FULLFSYNC, 0) != 0) {
+        persist(fd) != 0) {
         return SQLITE_IOERR_FSYNC;
     }
     full_syncs++;
@@ -194,12 +218,15 @@ static int Sync(sqlite3_file *file, int flags) {
     ObservedFile *observed = (ObservedFile *)file;
     int full = (flags & 0x0f) == SQLITE_SYNC_FULL;
     syncs++;
-#ifdef __APPLE__
-    if (full) {
+#if defined(__APPLE__) || defined(__linux__)
+    // SQLite can request SQLITE_SYNC_NORMAL for a FULL synchronous WAL.
+    if (full || observed->is_wal) {
         char *inner = (char *)underlying(file);
         int fd;
         memcpy(&fd, inner + offsetof(UnixFilePrefix, fd), sizeof(fd));
-        if (fail_fullfsync || fcntl(fd, F_FULLFSYNC, 0) != 0) {
+        int rc = fail_fullfsync || persist(fd) != 0
+            ? SQLITE_IOERR_FSYNC : sync_directory(observed, inner);
+        if (rc != SQLITE_OK) {
             // A checkpoint sync can run on a connection that never wrote
             // these frames. Cleanup belongs to the writer holding the lock.
             if (observed->wal_frame_size != 0 &&
@@ -211,24 +238,10 @@ static int Sync(sqlite3_file *file, int flags) {
                                 observed->path);
                 }
             }
-            return SQLITE_IOERR_FSYNC;
+            return rc;
         }
         if (observed->wal_frame_size != 0 && observed->wal_write_end != 0) {
             observed->last_synced_wal_size = observed->wal_write_end;
-        }
-        // A newly opened journal also needs its directory entry flushed.
-        unsigned short control;
-        char *control_bytes = inner + offsetof(UnixFilePrefix, flags);
-        memcpy(&control, control_bytes, sizeof(control));
-        if (control & UNIX_DIRSYNC) {
-            int dirfd = -1;
-            if (open_directory(observed->path, &dirfd) == SQLITE_OK
-                && dirfd >= 0) {
-                fsync(dirfd);
-                close(dirfd);
-            }
-            control &= ~UNIX_DIRSYNC;
-            memcpy(control_bytes, &control, sizeof(control));
         }
         full_syncs++;
         return SQLITE_OK;
@@ -283,7 +296,7 @@ static int Open(sqlite3_vfs *wrapper, const char *path, sqlite3_file *file, int 
             inner->pMethods->iVersion >= 3 && inner->pMethods->xFetch && inner->pMethods->xUnfetch) {
             file->pMethods = &reader_methods;
         }
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
         // SQLite keeps a named xOpen filename alive until xClose.
         ((ObservedFile *)file)->path = path;
 #endif
@@ -297,7 +310,7 @@ int cf_store_install_probe(void) {
     // If another user initialized SQLite, keep its configuration.
     int rc = sqlite3_config(SQLITE_CONFIG_MEMSTATUS, 0);
     if (rc != SQLITE_OK && rc != SQLITE_MISUSE) return rc;
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
     if (sqlite3_libversion_number() != SQLITE_VERSION_NUMBER) return SQLITE_ERROR;
     original_vfs = sqlite3_vfs_find("unix");
     if (original_vfs == NULL || original_vfs->iVersion < 3) return SQLITE_ERROR;
@@ -342,7 +355,7 @@ int cf_store_budget_begin(sqlite3 *db, int page_size, int frames) {
     file->wal_limit_hit = 0;
     file->wal_abort_unconfirmed = 0;
     file->wal_commit_reserved = 0;
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
     file->wal_write_end = 0;
 #endif
     // SQLite takes the padding policy from the main file and the sector size

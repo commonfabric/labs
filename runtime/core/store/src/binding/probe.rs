@@ -28,7 +28,7 @@ pub(super) fn io_counts() -> [u64; 4] {
     counts
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[derive(Clone, Copy, Debug)]
 #[repr(i32)]
 // Discriminants match the fault modes passed to `cf_store_fail_fullfsync()`.
@@ -38,7 +38,7 @@ pub(super) enum FullSyncFailure {
     CommitAndCleanupSync = 3,
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 pub(super) fn with_failed_fullfsync<T>(failure: FullSyncFailure, write: impl FnOnce() -> T) -> T {
     unsafe extern "C" {
         fn cf_store_fail_fullfsync(fail: i32);

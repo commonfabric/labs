@@ -475,14 +475,22 @@ fn refused(view: &mut Stage, reason: String) {
     view.refusal = Some(reason);
 }
 
+fn acquire_turn(dir: &Shared, id: SpaceId) -> HostResult<crate::directory::create::Turn> {
+    dir.following.runtime().handle.block_on(async {
+        tokio::select! {
+            _=dir.stop.cancelled()=> Err("Directory stopped".into()),
+            turn=dir.turn(id)=> Ok(turn),
+        }
+    })
+}
+
 pub(super) fn refresh(dir: &Shared, mirror: &Mirror) -> HostResult<Duration> {
     let key = mirror.key;
     let ids = mirror.spaces.lock().unwrap().clone();
     // A wake ticket completes after its destination has had a turn.
     // Never hold another space's writer while waiting for that turn.
-    let acquire = |id| dir.following.runtime().handle.block_on(dir.turn(id));
     for &id in &ids {
-        let mut turn = acquire(id);
+        let mut turn = acquire_turn(dir, id)?;
         if let Some(live) = turn.slot.live.as_mut() {
             replay::restore(dir, live, key)?;
         }
@@ -495,7 +503,7 @@ pub(super) fn refresh(dir: &Shared, mirror: &Mirror) -> HostResult<Duration> {
         Duration::MAX
     };
     for id in ids {
-        let turn = acquire(id);
+        let turn = acquire_turn(dir, id)?;
         let Some(live) = turn.slot.live.as_ref() else {
             continue;
         };
@@ -552,7 +560,7 @@ pub(super) fn refresh(dir: &Shared, mirror: &Mirror) -> HostResult<Duration> {
         } else {
             None
         };
-        let turn = acquire(id);
+        let turn = acquire_turn(dir, id)?;
         let mut dest = Destination::Automatic(Some(turn));
         let Ok(live) = dest.live() else {
             continue;

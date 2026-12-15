@@ -58,10 +58,6 @@ pub fn owners(
     labels: &mut LabelDictionary,
 ) -> Result<Vec<(TemplateId, crate::eval::OutputRow)>, Refusal> {
     let delivered = views::restore(eval.plan(), image, labels)?;
-    let evaluator = Evaluator {
-        delivered: Some(&delivered),
-        ..*eval
-    };
     let sub = Subscription {
         plan: request.plan,
         instance: request.instance.clone(),
@@ -75,6 +71,10 @@ pub fn owners(
         space: request.space.clone(),
         session: eval.session.clone(),
         display,
+    };
+    let evaluator = Evaluator {
+        delivered: Some((&delivered, &sub.parameters)),
+        ..*eval
     };
     let scene = crate::subs::compose(&evaluator, &sub, labels, &mut Default::default(), BUDGET)?;
     let mut tree = BrowserMounts::default();
@@ -295,7 +295,7 @@ impl Windows {
                 &bindings,
                 &authority,
             );
-            eval.delivered = Some(&delivered);
+            eval.delivered = Some((&delivered, &[]));
             let sub = Subscription {
                 plan: m.plan,
                 instance: m.instance.as_bytes().to_vec(),

@@ -136,7 +136,7 @@ fn grant(store: &mut Store, deadline: Option<u64>) {
                 kind: "read".into(),
                 resource: [9; 32],
                 grantee: Atom::User("reader".into()),
-                deadline,
+                deadline: deadline.map(commonfabric_core_store::TimestampSecs),
             })
         })
         .unwrap();
@@ -951,4 +951,32 @@ fn lost_spend_reply_allows_only_the_original_local_invocation_to_retry() {
     assert_eq!(attempt(b"first", false).unwrap().accepted, 1);
     assert_eq!(open(&mut authority).durable().batch, 1);
     assert_eq!(open(&mut local).durable().batch, 1);
+}
+
+#[test]
+fn row_and_grant_fences_stop_at_the_exact_expiry_millisecond() {
+    for timed_row in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("remote")).unwrap();
+        let key = SigningKey::from_seed(&A);
+        install(&mut store);
+        grant(&mut store, (!timed_row).then_some(200));
+        let mut overlay = upsert(A);
+        overlay.upserts[0].1.expiry =
+            timed_row.then_some(commonfabric_core_store::TimestampSecs(200));
+        submit(&mut store, overlay, Default::default());
+        let mut dep = dependency(A);
+        dep.relied_rows.push((REL, A, 1));
+        dep.relied_position = 1;
+        assert_eq!(
+            Responder::confirm(&store, A, &key, &dep, 199_999, 100)
+                .unwrap()
+                .valid_until_ms,
+            200_000
+        );
+        assert!(matches!(
+            Responder::confirm(&store, A, &key, &dep, 200_000, 100),
+            Err(FenceRefusal::Changed { .. })
+        ));
+    }
 }

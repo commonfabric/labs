@@ -149,7 +149,7 @@ pub struct RowHeader {
     pub issuer: Option<[u8; 32]>,
     #[serde(with = "RowLabelsWire")]
     pub labels: RowLabels,
-    pub expiry: Option<i64>,
+    pub expiry: Option<crate::TimestampSecs<i64>>,
     pub version: i64,
     #[serde(with = "serde_bytes")]
     pub occurrence: Option<Vec<u8>>,

@@ -453,7 +453,7 @@ fn stable_equal_scores_resume_and_expire_without_a_write() {
                 for (id, pos) in [(1, if moved { 0u64 } else { 2 }), (2, 1)] {
                     let mut r = row(id, 7, id);
                     r.occurrence = Some(pos.to_be_bytes().to_vec());
-                    r.expiry = (id == 2).then_some(5);
+                    r.expiry = (id == 2).then_some(commonfabric_core_store::TimestampSecs(5));
                     writer.upsert(SOURCE, &r)?;
                 }
                 Ok(())
@@ -728,7 +728,7 @@ fn parked_window_reuses_only_current_ranges_and_refills_after_trim_and_expiry() 
             events(&mut store, step, 1, |_| score);
         } else if step == 6 {
             let mut r = row(6, score, 0);
-            r.expiry = Some(7);
+            r.expiry = Some(commonfabric_core_store::TimestampSecs(7));
             store.write(|w| w.upsert(SOURCE, &r)).unwrap();
         }
         if step <= 6 {

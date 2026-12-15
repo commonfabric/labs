@@ -118,7 +118,7 @@ pub struct Evaluator<'a> {
     pub writer_authority: &'a PlanTable<RelationId, TimedLabel>,
     #[cfg(not(target_arch = "wasm32"))]
     pub postings: Option<&'a postings::Postings<'a>>,
-    pub(crate) delivered: Option<&'a crate::client::views::Delivered>,
+    pub(crate) delivered: Option<(&'a crate::client::views::Delivered, &'a [Datum])>,
     pub(crate) depth: usize,
 }
 
@@ -187,6 +187,27 @@ impl<'a> Evaluator<'a> {
         self.plan
     }
 
+    pub(crate) fn delivered_slot(
+        &self,
+        query: QueryId,
+        slot: u32,
+        arguments: &[Datum],
+    ) -> Option<&QueryOutput> {
+        let (outputs, params) = self.delivered?;
+        let caller = self
+            .plan
+            .queries
+            .get(&query)?
+            .parameters
+            .iter()
+            .filter(|p| p.source == ParameterSource::Caller)
+            .count();
+        if arguments.len() != caller || (caller != 0 && arguments != params) {
+            return None;
+        }
+        outputs.get(&(query, slot))
+    }
+
     /// Computes one query, using caller arguments in the declared signature order.
     pub fn query(
         &self,
@@ -196,11 +217,7 @@ impl<'a> Evaluator<'a> {
         budget: u64,
         counters: &mut EvalCounters,
     ) -> Result<QueryOutput, Refusal> {
-        if let Some(output) = self.delivered.and_then(|m| {
-            m.range((query, 0)..=(query, u32::MAX))
-                .next()
-                .map(|(_, v)| v)
-        }) {
+        if let Some(output) = self.delivered_slot(query, 0, arguments) {
             return Ok(output.clone());
         }
         self.query_with_branch(query, arguments, labels.public(), labels, budget, counters)

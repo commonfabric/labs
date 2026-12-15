@@ -568,7 +568,7 @@ fn t_store_17_migrates_layouts_and_promotes_columns_atomically() {
     let mut original = row(1, GRANTED);
     let promoted_value = Value::text(&Text::from("value".repeat(2000).as_str()));
     original.fields.insert(38, promoted_value.clone());
-    original.expiry = Some(63);
+    original.expiry = Some(commonfabric_core_store::TimestampSecs(63));
     store
         .write(|write| write.upsert(RELATION, &original))
         .unwrap();

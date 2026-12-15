@@ -45,6 +45,7 @@ use crate::upgrade::{Succession, can_upgrade_plan};
 use commonfabric_core_store::space::AdminChange;
 
 type Hash = [u8; 32];
+const SAVE_HANDLER: u32 = 0;
 const INVALID: Error = Error::Format("Inconsistent space administration journal");
 const REHEARSAL: &[u8] = b"CF/branch/save/1";
 
@@ -326,7 +327,7 @@ impl Administration {
 
 impl SpaceInstance {
     pub(super) fn open_admin(&mut self) -> binding::Result<()> {
-        let mut changes = BTreeMap::new();
+        let mut changes = Vec::new();
         let (head, floor) = self
             .store
             .read(|s| Ok((s.image_positions()?, log::history_floor(s)?)))?;
@@ -361,15 +362,12 @@ impl SpaceInstance {
                     bundle,
                 } => Change::Install(LineageId(lineage), PlanHash(plan), bundle, None),
             };
-            changes.insert(
+            changes.push(Pending {
+                actor,
                 batch,
-                Pending {
-                    actor,
-                    batch,
-                    change,
-                    ingress: 0,
-                },
-            );
+                change,
+                ingress: 0,
+            });
         }
         for row in projection::load(&self.store, projection::SAVES)?.into_values() {
             let batch = row.position;
@@ -409,17 +407,15 @@ impl SpaceInstance {
             } else {
                 Change::Install(lineage, hash, Some(bundle), (batch >= floor).then_some(key))
             };
-            changes.insert(
+            changes.push(Pending {
+                actor,
                 batch,
-                Pending {
-                    actor,
-                    batch,
-                    change,
-                    ingress,
-                },
-            );
+                change,
+                ingress,
+            });
         }
-        for p in changes.into_values() {
+        changes.sort_by_key(|p| (p.batch, p.ingress));
+        for p in changes {
             self.admin.apply(p)?;
         }
         if self.deleted() {
@@ -520,7 +516,7 @@ impl SpaceInstance {
     pub(super) fn admission(&mut self, actor: PrincipalId) -> binding::Result<AdmittedEvent> {
         let target = EventTarget {
             instance: content_hash(super::SPACE_INSTANCE.as_bytes()),
-            handler: 0,
+            handler: SAVE_HANDLER,
             owning_row: None,
         };
         match self.reserve()?.admit(actor, target, None, 0, 0)? {
@@ -967,7 +963,7 @@ impl SpaceInstance {
         if let Some(reason) = refusal {
             if !matches && branch.is_none() {
                 let call =
-                    self.invocation(actor, SpaceVerbId::Forget, None, key, request.now_ms)?;
+                    self.handler_invocation(actor, SAVE_HANDLER, None, key, request.now_ms)?;
                 let p = Pending {
                     actor,
                     batch: self.next_batch()?,

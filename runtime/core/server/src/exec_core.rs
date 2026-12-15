@@ -2939,7 +2939,7 @@ fn check_delivery(
                 grant.kind == "read"
                     && grant.resource == target
                     && grant.grantee == Atom::User(name.clone())
-                    && grant.deadline.is_none_or(|deadline| now < deadline)
+                    && grant.deadline.is_none_or(|deadline| now < deadline.0)
             })
         });
         granted

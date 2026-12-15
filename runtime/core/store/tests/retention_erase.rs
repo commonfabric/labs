@@ -517,6 +517,22 @@ fn t_store_15_partition_cursors_survive_interrupted_cleanup_and_shared_keys() {
             "{query}"
         );
     }
+    // The handoff survived ordinary retention. A late acknowledgment
+    // removes it even though this batch will never be visited again.
+    let mut destination =
+        commonfabric_core_store::two_commit::Space::open([7; 32], store, 0, |_| Ok(())).unwrap();
+    let receipts = destination.receipts().unwrap();
+    assert_eq!(receipts.len(), 1);
+    let receipt = &receipts[0];
+    destination
+        .release_receipt(receipt.ticket, receipt.principal, &receipt.target)
+        .unwrap();
+    let left: i64 = inspect
+        .query_row("SELECT count(*) FROM events WHERE ingress=2", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(left, 0);
 }
 
 #[test]

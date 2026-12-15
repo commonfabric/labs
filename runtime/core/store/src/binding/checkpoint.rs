@@ -51,11 +51,8 @@ fn pool() -> Result<Sender<Job>> {
                 loop {
                     let next = queue.lock().expect("checkpoint queue").recv();
                     let Ok(mut job) = next else { break };
-                    if let Err(error) =
-                        checkpoint(&job.connection.db, "PRAGMA wal_checkpoint(PASSIVE)")
-                    {
-                        job.connection.error = Some(error);
-                    }
+                    job.connection.error =
+                        checkpoint(&job.connection.db, "PRAGMA wal_checkpoint(PASSIVE)").err();
                     let _ = job.reply.send(job.connection);
                 }
             })?;

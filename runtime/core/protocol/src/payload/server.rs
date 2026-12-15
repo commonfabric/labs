@@ -30,6 +30,9 @@ pub fn values(write: &mut Writer, value: &Value, depth: usize) -> Result<()> {
             write.bytes(&value.to_le_bytes())
         }
         Value::Number(value) => {
+            if super::Number::new(f64::from_bits(*value)).bits() != *value {
+                return Err(Error::Encoding);
+            }
             write.byte(3)?;
             write.u64(*value)
         }

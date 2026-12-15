@@ -40,9 +40,9 @@ struct PendingUse {
 
 struct Lower<'a, 'b> {
     graph: Graph<'a, 'b>,
-    applications: Map<u32, Application>,
+    applications: Map<(String, u32), Application>,
     pending: Map<SubPlanUseId, PendingUse>,
-    instances: Map<u32, Value>,
+    instances: Map<(String, u32), Value>,
     projections: Map<(String, String), InputId>,
     arguments: Map<InputId, Trace>,
     providers: schema::Providers,
@@ -246,17 +246,13 @@ fn build(
     let mut lock = lock;
     let mut implemented = Map::<String, Vec<Ty>>::new();
     for pattern in patterns.values() {
-        for (&start, app) in &pattern.applications {
+        for (key, app) in &pattern.applications {
             if let Some(contract) = &app.contract {
                 implemented
                     .entry(app.target.clone())
                     .or_default()
                     .push(contract.clone());
-            } else if let Some(contract) = graph
-                .facts
-                .instance_args
-                .get(&(pattern.body_file.clone(), start))
-            {
+            } else if let Some(contract) = graph.facts.instance_args.get(key) {
                 implemented
                     .entry(app.target.clone())
                     .or_default()
@@ -424,10 +420,10 @@ fn build(
         for contract in implemented.remove(&root).unwrap_or_default() {
             l.provide(&root, &contract)?;
         }
-        if let Some((&start, _)) = l.applications.first_key_value() {
+        if let Some(((file, start), _)) = l.applications.first_key_value() {
             return Err(l.graph.error(
-                &body_file,
-                Span::new(start, start),
+                file,
+                Span::new(*start, *start),
                 "PLAN-61",
                 "mount the child view at its application site",
             ));

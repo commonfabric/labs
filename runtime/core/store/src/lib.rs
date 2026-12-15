@@ -53,3 +53,30 @@ pub trait LabelClasses {
 #[cfg(all(test, unix, feature = "server", not(target_arch = "wasm32")))]
 #[path = "../tests/crash/mod.rs"]
 mod crash_tests;
+
+/// Absolute seconds in the durable SQL and grant formats.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(
+    feature = "server",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(transparent)
+)]
+pub struct TimestampSecs<T>(pub T);
+
+impl TimestampSecs<u64> {
+    /// Returns the exclusive cutoff for event and lease clocks.
+    pub fn millis(self) -> u64 {
+        self.0.saturating_mul(1000)
+    }
+}
+
+impl TimestampSecs<i64> {
+    /// Tests a signed row deadline without overflowing at either clock extreme.
+    pub fn expired_at_ms(self, now_ms: i64) -> bool {
+        self.0 <= now_ms.div_euclid(1000)
+    }
+
+    pub fn millis(self) -> u64 {
+        TimestampSecs(u64::try_from(self.0).unwrap_or_default()).millis()
+    }
+}

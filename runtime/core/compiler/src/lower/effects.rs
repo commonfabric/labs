@@ -6,6 +6,17 @@ use serde_json::{Value as Json, json};
 
 type Options<'a> = Map<String, &'a Expression<'a>>;
 
+fn request_options<'a>(f: &Frame, c: &'a CallExpression<'a>) -> Result<Options<'a>> {
+    let [arg] = c.arguments.as_slice() else {
+        return Err(f.fail("expected one request options object"));
+    };
+    search::options(
+        f,
+        arg.as_expression()
+            .ok_or_else(|| f.fail("expected explicit request options"))?,
+    )
+}
+
 fn string(f: &Frame, opts: &Options<'_>, name: &str, default: &str) -> Result<String> {
     match opts.get(name) {
         None => Ok(default.into()),
@@ -251,11 +262,12 @@ impl<'a> Lower<'a, '_> {
         derived: bool,
         schema: Option<&str>,
     ) -> Result<Value> {
+        let url = o.get("url").ok_or_else(|| f.fail("fetch requires a url"))?;
         let method = string(f, o, "method", "GET")?;
         if (method == "GET") != derived || (derived && o.contains_key("body")) {
             return Err(self.graph.error(
                 &f.file,
-                o["url"].span(),
+                url.span(),
                 "EFFECT-21",
                 "Use GET for demand and enqueue mutations in a handler",
             ));
@@ -292,7 +304,7 @@ impl<'a> Lower<'a, '_> {
             .get(&path)
             .cloned()
             .ok_or_else(|| f.fail("use a derived request in the pattern body"))?;
-        let opts = search::options(f, c.arguments[0].as_expression().unwrap())?;
+        let opts = request_options(f, c)?;
         let http = name.starts_with("fetch");
         let sink = string(f, &opts, "sink", if http { "http" } else { "model" })?;
         for k in opts.keys() {
@@ -408,7 +420,7 @@ impl<'a> Lower<'a, '_> {
             .get(&(f.file.clone(), c.span.start))
             .cloned()
             .ok_or_else(|| f.fail("enqueue fetch in a handler"))?;
-        let opts = search::options(f, c.arguments[0].as_expression().unwrap())?;
+        let opts = request_options(f, c)?;
         if opts.keys().any(|k| {
             !matches!(
                 k.as_str(),
@@ -468,7 +480,7 @@ impl<'a> Lower<'a, '_> {
         Ok(())
     }
     pub(super) fn dialog(&mut self, f: &mut Frame, c: &'a CallExpression<'a>) -> Result<Binding> {
-        let opts = search::options(f, c.arguments[0].as_expression().unwrap())?;
+        let opts = request_options(f, c)?;
         let path = self
             .sites
             .get(&(f.file.clone(), c.span.start))

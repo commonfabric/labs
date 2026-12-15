@@ -305,7 +305,7 @@ impl Resolver<'_> {
         if !visible
             || row
                 .expiry
-                .is_some_and(|t| t <= (crate::lifecycle::now() / 1000) as i64)
+                .is_some_and(|t| t.0 <= (crate::lifecycle::now() / 1000) as i64)
             || !self.readable(store, key, &row, LabelPosition::RowExistence)?
         {
             return Ok(None);

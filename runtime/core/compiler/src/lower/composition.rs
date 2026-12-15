@@ -24,7 +24,7 @@ pub(super) struct Pattern<'a> {
     pub sites: Map<(String, u32), String>,
     pub lists: Map<(String, u32), String>,
     pub regions: Map<(String, u32), Vec<[String; 2]>>,
-    pub applications: Map<u32, Application>,
+    pub applications: Map<(String, u32), Application>,
     pub output: Fields,
     pub outputs: Map<String, &'a Expression<'a>>,
 }
@@ -374,7 +374,7 @@ pub(super) fn declarations<'a>(
             }
             decl.derived_sites.push(site.clone());
             applications.insert(
-                *start,
+                (body_file.clone(), *start),
                 Application {
                     has_view: false,
                     contract: None,
@@ -621,7 +621,7 @@ pub(super) fn declarations<'a>(
                         contract = Some(pattern);
                     }
                     applications.insert(
-                        key.1,
+                        (module.clone(), key.1),
                         Application {
                             site,
                             target,
@@ -739,11 +739,10 @@ pub(super) fn storage(
     for root in sequence.iter().rev() {
         let pattern = patterns.get_mut(root).unwrap();
         let sources = owners.remove(root).unwrap_or_default();
-        let needs_owner = pattern.applications.keys().any(|&start| {
-            facts
-                .instance_args
-                .contains_key(&(pattern.body_file.clone(), start))
-        });
+        let needs_owner = pattern
+            .applications
+            .keys()
+            .any(|key| facts.instance_args.contains_key(key));
         pattern.rows = schema::inventory(&sources, root, &pattern.state, decl, needs_owner)
             .map_err(|message| Error::error(&pattern.body_file, "PLAN-50", message))?;
         for app in pattern.applications.values() {
@@ -792,7 +791,7 @@ impl<'a> Lower<'a, '_> {
         };
         let app = self
             .applications
-            .remove(&c.span.start)
+            .remove(&(f.file.clone(), c.span.start))
             .ok_or_else(|| f.fail("bind the library result to a constant"))?;
         let mut captures = Map::new();
         let mut values = Map::new();
@@ -834,8 +833,14 @@ impl<'a> Lower<'a, '_> {
             } else {
                 return Err(f.fail("pass an input or a constant to a value library"));
             };
-            let input =
-                InputId(self.lock.exports.active[&format!("input:{}.{}", app.target, name)]);
+            let input = InputId(
+                *self
+                    .lock
+                    .exports
+                    .active
+                    .get(&format!("input:{}.{}", app.target, name))
+                    .ok_or_else(|| f.fail("unknown pattern input"))?,
+            );
             self.arguments
                 .entry(input)
                 .or_default()
@@ -1037,7 +1042,7 @@ impl<'a> Lower<'a, '_> {
         }
         let app = self
             .applications
-            .remove(&c.span.start)
+            .remove(&(f.file.clone(), c.span.start))
             .ok_or_else(|| f.fail("expected a static pattern target"))?;
         let contract = app
             .contract
@@ -1062,10 +1067,21 @@ impl<'a> Lower<'a, '_> {
                 .static_name()
                 .ok_or_else(|| f.fail("expected an input"))?
                 .into_owned();
+            let field = app
+                .inputs
+                .get(&name)
+                .ok_or_else(|| f.fail("unknown pattern input"))?;
             let input = if let Ty::Pattern(..) = &contract {
                 InputId(interface::contract_input(&name).0)
             } else {
-                InputId(self.lock.exports.active[&format!("input:{}.{}", app.target, name)])
+                InputId(
+                    *self
+                        .lock
+                        .exports
+                        .active
+                        .get(&format!("input:{}.{}", app.target, name))
+                        .ok_or_else(|| f.fail("unknown pattern input"))?,
+                )
             };
             let v = if let Some(Binding::Field(source)) = self.binding(f, &p.value)
                 && self.state[&source].field.is_none()
@@ -1075,7 +1091,7 @@ impl<'a> Lower<'a, '_> {
                     .ok_or_else(|| f.fail("pass a collection reference"))?
                     .clone()
             } else {
-                let want = self.scalar(&app.inputs[&name].ty)?;
+                let want = self.scalar(&field.ty)?;
                 self.expected(f, &p.value, want)?
             };
             trace.extend(v.trace);

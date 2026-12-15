@@ -232,6 +232,99 @@ impl Shared {
         Some(self.turn(id).await)
     }
 
+    // Snapshot the compiler inputs under the writer. The socket waits only
+    // after this turn ends and dispatch rechecks access, receipts and guards.
+    pub(crate) fn prepare_source(
+        &self,
+        mut turn: Turn,
+        peer: &Peer,
+        request: &Request,
+        options: &Options,
+        compiler: &CompilePool,
+    ) -> HostResult<Option<super::source::Work>> {
+        use super::source::Work;
+        if let Request::View(ClientMessage::Event(m), _) = request {
+            let id = turn.id;
+            if options.branch.is_some()
+                || !peer.verified.covers(&id)
+                || !peer.permits(SpaceVerbId::Merge)
+                || peer.verified.write_bound().is_some()
+                || peer.registry.principal(&peer.token).is_none()
+            {
+                return Ok(None);
+            }
+            let Some(branch) = super::admin::merge_id(m) else {
+                return Ok(None);
+            };
+            turn.slot.wake(self, id)?;
+            let Some(live) = turn.slot.live.as_ref().filter(|l| m.instance == l.instance) else {
+                return Ok(None);
+            };
+            let Some(view) = live.branch(peer, branch) else {
+                return Ok(None);
+            };
+            let Ok((_, events)) = live.core.branch_image(view.created_by, branch) else {
+                return Ok(None);
+            };
+            drop(turn);
+            let mut bundles = Vec::new();
+            for event in events {
+                if event.target == b"CF/branch/save/1"
+                    && let Some(input) = event.arguments.get(1)
+                    && let Ok(bundle) =
+                        commonfabric_core_ir::bundle::SourceBundle::decode(&input.value)
+                {
+                    bundles.push(bundle);
+                }
+            }
+            return Ok(Some(Work::Merge(view.event_count, bundles)));
+        }
+        let Request::Source(commonfabric_core_abi::source::SourceMessage::SavePattern {
+            request_id,
+            bundle,
+            lock_mode,
+            ..
+        }) = request
+        else {
+            return Ok(None);
+        };
+        let id = turn.id;
+        if !peer.verified.covers(&id)
+            || peer.verified.bounded()
+            || !peer.verified.permits(views::LINEAGE.0, "save")
+            || peer.registry.principal(&peer.token).is_none()
+        {
+            return Ok(None);
+        }
+        turn.slot.wake(self, id)?;
+        let Some(live) = turn.slot.live.as_mut() else {
+            return Ok(None);
+        };
+        if !peer.access(live).is_some_and(|role| role.is_owner())
+            || options
+                .branch
+                .is_some_and(|b| live.branch(peer, b).is_none())
+        {
+            return Ok(None);
+        }
+        if !options.check && options.branch.is_none() {
+            let key = commonfabric_core_ir::bundle::content_hash(
+                &[peer.id.as_slice(), &request_id.to_le_bytes()].concat(),
+            );
+            let event = options.client_event_id.as_deref().unwrap_or(&key);
+            if !matches!(
+                live.core.saved_receipt(peer.session.principal, event),
+                Ok(None)
+            ) {
+                return Ok(None);
+            }
+        }
+        drop(turn);
+        Ok(Some(Work::Save(super::source::compile(
+            compiler, peer, bundle, *lock_mode,
+        ))))
+    }
+
     pub(crate) fn dispatch(
         self: &Arc<Self>,
         turn: Option<Turn>,
@@ -239,7 +332,7 @@ impl Shared {
         peer: &Arc<Peer>,
         mut request: Request,
         extensions: Options,
-        compiler: &CompilePool,
+        compiled: super::source::Compilations,
     ) -> HostResult<()> {
         let actor = peer.session.principal;
         if let Request::Create(m) = &request {
@@ -341,14 +434,7 @@ impl Shared {
                 }
             }
         }
-        let result = self.serve(
-            slot,
-            peer,
-            request,
-            extensions,
-            compiler,
-            admission.presented,
-        );
+        let result = self.serve(slot, peer, request, extensions, compiled, admission);
         if home && write {
             if let Some(live) = slot.live.as_ref() {
                 if live.engine.is_none() {
@@ -493,9 +579,10 @@ impl Shared {
         peer: &Arc<Peer>,
         request: Request,
         extensions: Options,
-        compiler: &CompilePool,
-        presented: Option<Presentation>,
+        compiled: super::source::Compilations,
+        admission: Admission,
     ) -> HostResult<()> {
+        let presented = admission.presented;
         let Some(live) = slot.live.as_mut() else {
             peer.refuse(&request);
             return Ok(());
@@ -764,7 +851,7 @@ impl Shared {
                 });
             }
             Request::Source(m) if access.is_owner() => {
-                let (reply, changed) = live.source_request(peer, m, &extensions, compiler)?;
+                let (reply, changed) = live.source_request(peer, m, &extensions, compiled.save)?;
                 if let Some(bytes) = reply {
                     peer.send(bytes);
                 } else {
@@ -1074,7 +1161,7 @@ impl Shared {
                     );
                 }
                 let previous = live.position;
-                let mut result = match live.settle(peer, m, branch, compiler, verb, presented) {
+                let mut result = match live.settle(peer, m, branch, &compiled, verb, presented) {
                     Ok(result) => result,
                     Err(error) => {
                         for subscriber in live.subscribers.values() {

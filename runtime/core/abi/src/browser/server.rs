@@ -6,10 +6,10 @@ use commonfabric_core_exec::client::{
     BrowserPolicy, ConfirmedRow, First, Frame, Outcome, PlanBytes, RowEdit,
 };
 use commonfabric_core_ir::plan::Literal;
-use commonfabric_core_kernel::{Label, LabelDictionary};
+use commonfabric_core_kernel::Label;
 use commonfabric_core_store::schema::Value;
 
-use super::{MAX_ITEMS, Writer, blob_out, output_value};
+use super::{MAX_ITEMS, Writer, blob_out};
 use crate::{Error, Result};
 use commonfabric_core_exec::client::views::{Changes, Frames, diff};
 
@@ -23,6 +23,42 @@ fn count(write: &mut Writer, count: usize) -> Result<()> {
 pub(super) use commonfabric_core_protocol::payload::server::*;
 
 use super::evidence::encode as binary;
+
+fn write_literal(out: &mut Writer, value: &Literal, depth: usize) -> Result<()> {
+    if depth >= 32 {
+        return Err(Error::Limit);
+    }
+    match value {
+        Literal::None => out.byte(0),
+        Literal::Bool { value } => out.bytes(&[1, u8::from(*value)]),
+        Literal::Int { value } => {
+            out.byte(2)?;
+            out.bytes(&value.to_le_bytes())
+        }
+        Literal::Number { value } => {
+            out.byte(3)?;
+            out.u64(value.bits())
+        }
+        Literal::String { value } => {
+            out.byte(4)?;
+            out.text(&value.to_utf16())
+        }
+        Literal::Bytes { value } => {
+            out.byte(5)?;
+            blob_out(out, &value.0)
+        }
+        Literal::Unit => out.byte(super::UNIT_LITERAL),
+        Literal::Array { elements } => {
+            out.byte(8)?;
+            count(out, elements.len())?;
+            for child in elements {
+                write_literal(out, child, depth + 1)?;
+            }
+            Ok(())
+        }
+        _ => Err(Error::Arguments),
+    }
+}
 
 fn slots(meta: &mut Writer, p: &BrowserPolicy) -> Result<()> {
     count(meta, p.children.len())?;
@@ -199,22 +235,8 @@ fn first(
     meta.bytes(&subscription.plan.0)?;
     meta.u32(subscription.view.0)?;
     count(&mut meta, subscription.params.len())?;
-    let dictionary = LabelDictionary::new();
     for value in &subscription.params {
-        if !matches!(
-            value,
-            Literal::None
-                | Literal::Unit
-                | Literal::Int { .. }
-                | Literal::Number { .. }
-                | Literal::String { .. }
-                | Literal::Bool { .. }
-                | Literal::Bytes { .. }
-        ) {
-            return Err(Error::Arguments);
-        }
-        let value = commonfabric_core_exec::eval::constant_datum(value, &dictionary.public());
-        output_value(&mut meta, &value.value, 0)?;
+        write_literal(&mut meta, value, 0)?;
     }
     meta.byte(u8::from(subscription.window.after.is_some()))?;
     if let Some(after) = &subscription.window.after {
@@ -226,7 +248,7 @@ fn first(
     }
     policy(&mut meta, &message.policy)?;
     let p = &message.policy;
-    if !p.children.is_empty() || !p.members.is_empty() {
+    if !p.children.is_empty() || !p.members.is_empty() || !p.targets.is_empty() {
         slots(&mut meta, p)?;
         if !p.targets.is_empty() {
             targets(&mut meta, p)?;
@@ -277,7 +299,7 @@ fn frame(message: &Frame, labels: &[(u32, Label)], views: &Frames) -> Result<Vec
         }
         if policies
             .iter()
-            .any(|(_, p)| !p.children.is_empty() || !p.members.is_empty())
+            .any(|(_, p)| !p.children.is_empty() || !p.members.is_empty() || !p.targets.is_empty())
         {
             for &(_, p) in &policies {
                 slots(&mut table, p)?;
@@ -392,6 +414,109 @@ fn frame(message: &Frame, labels: &[(u32, Label)], views: &Frames) -> Result<Vec
 mod tests {
     use super::*;
     use commonfabric_core_exec::client::{ConfirmedDelta, Settlement};
+
+    #[test]
+    fn targets_only_and_nested_parameters_round_trip() {
+        use super::super::{Reader, blob, list, literal, read_policy, read_slots, read_targets};
+        use commonfabric_core_exec::client::{BrowserSession, BrowserSubscription};
+        use commonfabric_core_ir::plan::{PlanHash, ViewId};
+        let hash = PlanHash([3; 32]);
+        let mut policy = BrowserPolicy::default();
+        policy
+            .targets
+            .insert(hash, super::super::id_from_bytes(&[9; 32]));
+        let message = First {
+            sequence: 1,
+            request_id: 1,
+            space_position: 1,
+            user_position: None,
+            rows: vec![],
+            plans: vec![],
+            policy: policy.clone(),
+            session: BrowserSession {
+                id: vec![1],
+                principal: "p".into(),
+            },
+            subscription: BrowserSubscription {
+                id: 1,
+                space: vec![2],
+                instance: vec![3],
+                plan: hash,
+                view: ViewId(1),
+                window: Default::default(),
+                params: vec![Literal::Array {
+                    elements: vec![
+                        Literal::Unit,
+                        Literal::None,
+                        Literal::Array { elements: vec![] },
+                    ],
+                }],
+            },
+        };
+        let first_bytes = first(&message, &[], &[], None, &Default::default()).unwrap();
+        let frame_bytes = frame(
+            &Frame {
+                sequence: 2,
+                plans: vec![],
+                settlements: vec![],
+                deltas: vec![ConfirmedDelta {
+                    window: None,
+                    policy: Some(policy.clone()),
+                    request_id: None,
+                    subscription: 1,
+                    space_position: 2,
+                    user_position: None,
+                    edits: vec![],
+                }],
+            },
+            &[],
+            &Default::default(),
+        )
+        .unwrap();
+        for bytes in [first_bytes, frame_bytes] {
+            let (tag, mut r) = Reader::message(&bytes).unwrap();
+            r.u64().unwrap();
+            if tag == 4 {
+                r.u32().unwrap();
+                r.u32().unwrap();
+                super::super::positions(&mut r).unwrap();
+            }
+            blob(&mut r).unwrap();
+            let mut meta = Reader::payload(blob(&mut r).unwrap());
+            if tag == 4 {
+                blob(&mut meta).unwrap();
+                meta.text_bytes().unwrap();
+                blob(&mut meta).unwrap();
+                blob(&mut meta).unwrap();
+                meta.fixed::<32>().unwrap();
+                meta.u32().unwrap();
+                assert_eq!(
+                    list(&mut meta, |r| literal(r, 0)).unwrap(),
+                    message.subscription.params
+                );
+                assert_eq!(meta.fixed::<2>().unwrap(), [0; 2]);
+            } else {
+                assert_eq!(meta.u32().unwrap(), 1);
+                assert_eq!(meta.u32().unwrap(), 1);
+            }
+            let mut decoded = read_policy(&mut meta).unwrap();
+            read_slots(&mut meta, &mut decoded).unwrap();
+            read_targets(&mut meta, &mut decoded).unwrap();
+            meta.finish().unwrap();
+            assert_eq!(decoded.targets, policy.targets);
+        }
+    }
+
+    #[test]
+    fn stored_and_literal_numbers_require_canonical_nan() {
+        use super::super::{Reader, literal, stored};
+        for bits in [0x7ff8_0000_0000_0001u64, 0xfff8_0000_0000_0000] {
+            let mut bytes = vec![3];
+            bytes.extend(bits.to_le_bytes());
+            assert!(literal(&mut Reader::payload(&bytes), 0).is_err());
+            assert!(stored(&mut Reader::payload(&bytes), 0).is_err());
+        }
+    }
 
     #[test]
     fn release_frames_use_the_row_client_envelope() {

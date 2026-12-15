@@ -1229,10 +1229,10 @@ impl<'a> Lower<'a, '_> {
         let mut inputs = Set::new();
         let mut collections = Map::new();
         let mut instance_sources = Map::new();
-        for (&start, app) in &self.applications {
-            if let Some(t) = self.graph.facts.instance_args.get(&(file.into(), start)) {
+        for (key, app) in &self.applications {
+            if let Some(t) = self.graph.facts.instance_args.get(key) {
                 instance_sources.insert(
-                    start,
+                    key.clone(),
                     (
                         SubPlanUseId(self.lock.derived_sites.active[&app.site]),
                         t.clone(),

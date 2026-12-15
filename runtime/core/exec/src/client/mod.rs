@@ -1619,7 +1619,7 @@ impl BrowserCore {
                 };
                 let mut evaluator =
                     Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
-                evaluator.delivered = Some(&delivered);
+                evaluator.delivered = Some((&delivered, &sub.parameters));
                 crate::subs::compose(&evaluator, &sub, labels, counters, BUDGET).ok()
             };
             let mut scene = compose(&world, &mut self.labels, &mut self.counters);
@@ -1632,7 +1632,7 @@ impl BrowserCore {
                 let mut evaluator = Evaluator::new(
                     &verified, &world, &session, &identity, &bindings, &authority,
                 );
-                evaluator.delivered = Some(&delivered);
+                evaluator.delivered = Some((&delivered, &sub.parameters));
                 let mut roots = subscriptions.browser_scene(request.id, scene)?;
                 let mut labels = std::mem::take(&mut self.labels);
                 let mut counters = std::mem::take(&mut self.counters);

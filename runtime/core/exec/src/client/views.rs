@@ -270,7 +270,7 @@ fn pack_output(
                 restricted.insert(hole.field, (template_id, *key));
             }
             if matches!(&hole.sink, SinkClass::ComponentProperty { property } if property.index_key() == b"value")
-                && plan.text_editor(hole).is_none()
+                && plan.text_editor(template_id, *key).is_none()
                 && !targets
                     .get_or_insert_with(|| render::hole_targets(&template.root))
                     .get(key)
@@ -713,7 +713,7 @@ fn check_output(
         },
     };
     let evaluator = Evaluator {
-        delivered: Some(&delivered),
+        delivered: Some((&delivered, &sub.parameters)),
         ..evaluator
     };
     crate::subs::check_projection(&evaluator, &sub, labels, BUDGET)
@@ -1235,11 +1235,11 @@ pub(super) fn guarded_editor(
             let Ok(value) = evaluator.input(input, labels) else {
                 return false;
             };
-            if !plan.templates.values().any(|t| {
+            if !plan.templates.iter().any(|(&template_id, t)| {
                 plan.views[&t.view].query == view.query
-                    && t.holes.values().any(|hole| {
+                    && t.holes.iter().any(|(&id, hole)| {
                         hole.field.0 == copy.field
-                            && plan.text_editor(hole).is_some_and(|editor| {
+                            && plan.text_editor(template_id, id).is_some_and(|editor| {
                                 render::bound_text(editor, evaluator, &value, labels)
                             })
                     })

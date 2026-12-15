@@ -44,6 +44,12 @@ fn number(v: &Value) -> Result<u32> {
     (*n).try_into().map_err(|_| invalid())
 }
 
+pub(super) fn merge_id(m: &EventMessage) -> Option<u64> {
+    let args = read_arguments(&m.arguments)?;
+    let arg = args.get(&1).filter(|_| args.len() == 1)?;
+    Some(u64::from_le_bytes(fixed(arg).ok()?))
+}
+
 impl Live {
     /// Labeled inputs use a value and a label class. A row link also names
     /// the provider, relation, field and structural field mapping.
@@ -144,7 +150,7 @@ impl Live {
         peer: &Peer,
         m: &EventMessage,
         branch: Option<u64>,
-        pool: &crate::compile::CompilePool,
+        compiled: &super::source::Compilations,
     ) -> Result<Value> {
         let session = peer.session;
         let actor = session.principal;
@@ -356,6 +362,9 @@ impl Live {
             (14, 1) => {
                 let id = n()?;
                 let view = self.branch(peer, id).ok_or(ReasonClass::NotFound)?;
+                if compiled.branch_len != Some(view.event_count) {
+                    return Err(ReasonClass::Guard.into());
+                }
                 super::branch::Image::load(self, view)?;
                 let mut previous = self.previous_locks(actor)?;
                 let result = self.core.merge_branch_event(
@@ -365,7 +374,7 @@ impl Live {
                     |report| merge_value(&report.outcomes),
                     |input| match input {
                         Replay::Save(save) => {
-                            super::source::replay(save, pool, peer, &mut previous)
+                            super::source::replay(save, compiled, peer, &mut previous)
                         }
                         Replay::Event(store, e) => {
                             self.application.replay(store, peer, e, id, self.generation)

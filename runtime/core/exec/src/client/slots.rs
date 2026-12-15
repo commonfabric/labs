@@ -503,7 +503,7 @@ impl<'a> Library<'a> {
                 })?;
             }
         }
-        if let Some(delivered) = evaluator.delivered {
+        if let Some((delivered, _)) = evaluator.delivered {
             for &(view, slot) in image.keys() {
                 let def = &parent.views[&view];
                 let TypeDef::Row { fields } = &parent.types[def.row_type.0 as usize] else {

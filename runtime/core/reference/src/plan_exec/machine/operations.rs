@@ -281,7 +281,14 @@ impl Machine<'_, '_, '_> {
                 let link = self.arg(frame, *row)?;
                 let key = Self::row_key(&link)?;
                 if matches!(
-                    instruction.result.map(|id| &self.plan.types[id.0 as usize]),
+                    instruction
+                        .result
+                        .map(|id| self
+                            .plan
+                            .types
+                            .get(id.0 as usize)
+                            .ok_or(RunFault::InvalidPlan))
+                        .transpose()?,
                     Some(TypeDef::Optional { .. })
                 ) {
                     // A membership probe observes the requested collection even for
@@ -629,7 +636,14 @@ impl Machine<'_, '_, '_> {
                 return Ok(None);
             }
             Context { value } => {
-                if self.plan.functions[frame.function.0 as usize].kind != FunctionKind::Handler {
+                if self
+                    .plan
+                    .functions
+                    .get(frame.function.0 as usize)
+                    .ok_or(RunFault::InvalidPlan)?
+                    .kind
+                    != FunctionKind::Handler
+                {
                     return Err(RunFault::InvalidPlan.into());
                 }
                 let datum = self

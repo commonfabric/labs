@@ -148,11 +148,14 @@ pub fn bind(
 ) -> Result<()> {
     writer.write_op(|db| {
         install_outbox(db)?;
-        db.execute(
+        let changed = db.execute(
             "UPDATE outbox SET enqueued_at_ms=?,repeatable=?,binding=?
                     WHERE batch=? AND idempotency_key=? AND binding IS NULL",
             params![time, repeatable, encode(binding)?, batch, key],
         )?;
+        if changed != 1 {
+            return Err(Error::Format("Missing committed outbox entry"));
+        }
         Ok(())
     })
 }
@@ -400,6 +403,19 @@ impl Outbox {
             .transpose()
     }
 
+    fn finish_write(&mut self, result: Result<()>) -> Result<()> {
+        if matches!(
+            result,
+            Err(Error::Sqlite(_)
+                | Error::Io(_)
+                | Error::WritePoisoned
+                | Error::CommitOutcomeIndeterminate)
+        ) {
+            self.needs_reopen = true;
+        }
+        result
+    }
+
     /// Commits the reservation with the state transition to reserved.
     pub fn reserve(&mut self, request: &Request, now: i64) -> Result<()> {
         let bytes = encode(&request.reservation(now))?;
@@ -410,10 +426,8 @@ impl Outbox {
         if self.needs_reopen {
             return Err(Error::CommitOutcomeIndeterminate);
         }
-        self.needs_reopen = true;
-        self.apply_reservation(request, attempt, &bytes)?;
-        self.needs_reopen = false;
-        Ok(())
+        let result = self.apply_reservation(request, attempt, &bytes);
+        self.finish_write(result)
     }
 
     fn apply_reservation(&mut self, request: &Request, attempt: u32, bytes: &[u8]) -> Result<()> {
@@ -438,10 +452,8 @@ impl Outbox {
         if self.needs_reopen {
             return Err(Error::CommitOutcomeIndeterminate);
         }
-        self.needs_reopen = true;
-        self.apply_egress(request, &bytes, outcome.retry)?;
-        self.needs_reopen = false;
-        Ok(())
+        let result = self.apply_egress(request, &bytes, outcome.retry);
+        self.finish_write(result)
     }
 
     fn apply_egress(&mut self, request: &Request, bytes: &[u8], retry: bool) -> Result<()> {
@@ -544,6 +556,14 @@ impl Outbox {
     /// Binds the stable response key to the space's numeric ingress allocation.
     /// The unique row, queue entry, and terminal transition share a transaction.
     pub fn settle(&mut self, request: &Request, response: OutboxResponse) -> Result<()> {
+        if self.needs_reopen {
+            return Err(Error::CommitOutcomeIndeterminate);
+        }
+        let result = self.apply_response(request, response);
+        self.finish_write(result)
+    }
+
+    fn apply_response(&mut self, request: &Request, response: OutboxResponse) -> Result<()> {
         let state = match (&response, request.state) {
             (OutboxResponse::Unknown, State::Reserved) => State::Fenced,
             (OutboxResponse::Error(Failure::Expired), State::Pending | State::Reserved) => {
@@ -562,7 +582,10 @@ impl Outbox {
             Some(id) => id,
             None => labels
                 .write(self.store_mut(), |tx| tx.intern_class(stamp))
-                .map_err(|_| Error::Format("Cannot store sink label"))?,
+                .map_err(|error| match error {
+                    crate::labels::Error::Binding(error) => error,
+                    _ => Error::Format("Cannot store sink label"),
+                })?,
         };
         let event = self.admission.reserve_internal(
             request.principal,

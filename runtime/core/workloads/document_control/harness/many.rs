@@ -265,6 +265,10 @@ impl Chain {
         m.add(self.source.store().take_work());
         m.add(self.target.store().take_work());
         self.source.acknowledge(h.ticket, &outcome).unwrap();
+        self.target
+            .release_receipt(h.ticket, h.principal, &h.target.encode())
+            .unwrap();
+        self.target.store().take_work();
         self.source.store().take_work();
         outcome
     }

@@ -130,8 +130,8 @@ pub(crate) fn trim_one(
 
 fn purge_batch(db: &Database, batch: u64) -> Result<()> {
     use crate::two_commit::Ticket;
-    // Handoff retries carry the time of the new attempt. Only source
-    // acknowledgment can end their need for the destination receipt.
+    // Acknowledgment clears a handoff's retry key. A remaining ticket
+    // still needs its destination receipt even after the retry window.
     db.execute(
         "DELETE FROM events WHERE batch = ? AND outcome IS NOT NULL
          AND (retry_key IS NULL OR length(retry_key) <> ? OR substr(retry_key, 1, ?) <> ?)",
