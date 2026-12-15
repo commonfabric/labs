@@ -1317,6 +1317,25 @@ impl Store {
         })
     }
 
+    /// Replaces the entry of a session's handle table for the handle
+    /// `entry` names, which keeps its place in the table. It is recorded,
+    /// and durable with the next sync.
+    pub fn update_handle(
+        &self,
+        session: &SessionId,
+        entry: &HandleEntry,
+    ) -> Result<(), StoreError> {
+        self.stopped()?;
+        self.with_tail(session, |tail| {
+            let rows = vec![HandleRow {
+                handle: entry.handle.as_str().into(),
+                ordinal: tail.handles,
+                entry: encode(entry)?,
+            }];
+            self.send(Command::Handles { no: tail.no, rows })
+        })
+    }
+
     /// The durable entry of a session's handle table for `handle`.
     pub fn handle(
         &self,

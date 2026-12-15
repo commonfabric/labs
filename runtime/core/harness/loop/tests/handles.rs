@@ -717,3 +717,98 @@ async fn t_agent_8_text_of_the_form_of_an_address_with_no_referent_mints_no_hand
         .unwrap();
     assert!(matches!(raw.raw, Some(Content::Inline(_))));
 }
+
+#[tokio::test]
+async fn agent_37_a_referent_returned_again_with_a_higher_label_keeps_its_handle_and_the_join() {
+    // A session that may read alice's data, whose provider sends to a site
+    // anyone may read, and which may start a child that may read only what
+    // anyone may.
+    let mut parent = profile();
+    parent.ceiling = secret("alice");
+    parent.loop_tools = vec![
+        harness_records::LoopTool::Finish,
+        harness_records::LoopTool::Delegate,
+    ];
+    parent.child_profiles = vec!["helper".into()];
+    parent.providers[0].destination = Some(harness_records::Destination::Site {
+        site: "example.com".into(),
+    });
+    let mut helper = profile();
+    helper.providers[0].tools = vec![harness_records::ToolName::new("find").unwrap()];
+    let mut send = descriptor("send", ToolEffect::Read);
+    send.references = vec![ReferencePosition {
+        pointer: "/note".into(),
+        kind: None,
+    }];
+    // `find` returns the one referent, under alice's label where its input
+    // asks, in a view anyone may read.
+    let find = tool_with(descriptor("find", ToolEffect::Read), |call| {
+        let mut found = found(IDENTITY);
+        if call.input["secret"] == json!(true) {
+            found.referents[0].label = Some(secret("alice"));
+        }
+        Ok(found)
+    });
+    let mut world = World::with(
+        parent,
+        vec![
+            find,
+            tool_with(send, |_| Ok(outcome("sent", Some(Label::default())))),
+        ],
+        |config| {
+            config.profiles.insert("helper".into(), helper);
+            config
+                .destinations
+                .insert("example.com".into(), Label::default());
+        },
+    );
+    world.script.support.lock().unwrap().service = secret("alice");
+    world.script.push([
+        calls(&[("find", json!({ "secret": false }))]),
+        calls(&[("find", json!({ "secret": true }))]),
+    ]);
+    let session = world.open("one").await;
+    world.script.push([says("found")]);
+    world
+        .turn(&session, vec![part(PromptRole::Context, "find it")])
+        .await;
+    let seen = world.script.seen();
+    let first = handle_in(&shown_outcomes(&seen[1].context)[0].1);
+    let second = handle_in(&shown_outcomes(&seen[2].context)[1].1);
+    // The referent keeps its token, and its entry holds the higher label.
+    assert_eq!(first, second);
+    let entries = world.store.handles(&session).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].referent.label, Some(secret("alice")));
+
+    // Live, and in a process that resumed the session, the handle is
+    // neither sent to the site nor given to the child.
+    for resumed in [false, true] {
+        if resumed {
+            world.restart(None);
+            world.harness.restore(&session, None).await.unwrap();
+        }
+        world.script.push([
+            calls(&[("send", json!({ "note": first }))]),
+            calls(&[(
+                "delegate",
+                json!({ "goal": "look at it", "profile": "helper", "handles": [first] }),
+            )]),
+            says("looked"),
+            says("done"),
+        ]);
+        world
+            .turn(&session, vec![part(PromptRole::Context, "pass it on")])
+            .await;
+        assert!(world.kit.invoked_of("send").is_empty(), "{resumed}");
+    }
+    let refused: Vec<_> = world
+        .decisions(&session)
+        .into_iter()
+        .filter(|decision| {
+            decision.verdict == harness_records::Verdict::Refused
+                && matches!(decision.subject, harness_records::Subject::Handle(_))
+        })
+        .collect();
+    assert_eq!(refused.len(), 2);
+}

@@ -386,7 +386,11 @@ async fn agent_48_a_file_whose_content_has_another_digest_is_refused() {
 async fn agent_7_no_event_is_recorded_after_the_one_that_closes_a_session() {
     let root = work_root();
     let session: SessionId = "one".into();
-    let closing = || new_event(EventBody::SessionClosed(harness_records::event::SessionClosed {}));
+    let closing = || {
+        new_event(EventBody::SessionClosed(
+            harness_records::event::SessionClosed {},
+        ))
+    };
     {
         let store = open(root.path());
         opened(&store, "one").await;

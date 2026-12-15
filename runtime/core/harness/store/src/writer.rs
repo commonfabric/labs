@@ -276,8 +276,9 @@ impl Writer {
                     for row in rows {
                         transaction
                             .prepare_cached(
-                                "INSERT OR IGNORE INTO handle (session, handle, ordinal, entry)
-                                 VALUES (?1, ?2, ?3, ?4)",
+                                "INSERT INTO handle (session, handle, ordinal, entry)
+                                 VALUES (?1, ?2, ?3, ?4)
+                                 ON CONFLICT (session, handle) DO UPDATE SET entry = excluded.entry",
                             )?
                             .execute(params![no, row.handle, row.ordinal as i64, row.entry])?;
                     }

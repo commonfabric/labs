@@ -8,6 +8,8 @@ use harness_records::{
     Handle, HandleEntry, HandleSource, HeldValue, ModelView, Referent, SessionId, Span,
 };
 use harness_store::{Store, StoreError, digest};
+
+use crate::labels;
 use serde_json::Value;
 
 /// What takes the place of an identifier that names no referent of the
@@ -62,7 +64,20 @@ impl Handles {
         for length in (16..=64).step_by(8) {
             let token = format!("h_{}", &derived.as_str()[..length]);
             match self.find(&token)? {
-                Some(entry) if entry.referent.identity == referent.identity => {
+                Some(mut entry) if entry.referent.identity == referent.identity => {
+                    // The referent keeps its token, and its label is the
+                    // join of every label it was returned with: a label
+                    // never goes down. The entry is recorded before the
+                    // outcome that returned it is.
+                    let joined = match (&entry.referent.label, &referent.label) {
+                        (Some(held), Some(new)) => Some(labels::join(held, new)),
+                        (held, new) => held.clone().or_else(|| new.clone()),
+                    };
+                    if joined != entry.referent.label {
+                        entry.referent.label = joined;
+                        self.store.update_handle(&self.session, &entry)?;
+                        self.minted.insert(token, entry.clone());
+                    }
                     return Ok(entry.handle);
                 }
                 Some(_) => {}
