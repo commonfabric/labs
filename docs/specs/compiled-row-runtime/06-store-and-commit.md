@@ -180,9 +180,12 @@ struct Packed<'a> {
   bytes, with a count of the rows that hold it, and the row holds the
   hash. A change to another field of the row writes none of the value's
   bytes, to the table or to the log. The memory image holds such a value by
-  a shared pointer outside its chunk, so a change to one row copies no
-  other row's large value. No pattern, query, or client can ask whether a
-  hash is present.
+  its hash and not by its bytes, so a loaded relation's memory does not
+  grow with its large values, and a change to one row copies no other
+  row's large value. An operator that reads the field reads the bytes from
+  `blobs`, and the space keeps the values read most recently in a cache
+  that is counted against its memory budget (STORE-84). No pattern, query,
+  or client can ask whether a hash is present.
 - **STORE-82.** A bundle is stored as its canonical encoding and its
   modules, each a value in `blobs` under its hash, whatever its length. A
   module that two bundles list is stored once, and it is counted as held
@@ -391,7 +394,7 @@ keeps.
 | --- | --- |
 | Header | Batch number, the space's generation, the position each partition reached, the coarse time of the batch |
 | Remote basis | For a batch admitted behind a freshness fence: each remote space, its generation, and the position its authority confirmed (XSPACE-34) |
-| Events | For each event: ingress identifier, principal, target, the hash of the plan it ran under, arguments as admitted ([SHARE-6](23-sharing-and-invitations.md#an-invitation)) with their labels, the evidence submitted with it, the time it was admitted, the seed for randomness, and the outcome |
+| Events | For each event: ingress identifier, principal, target, the hash of the plan it ran under, arguments as admitted ([SHARE-6](23-sharing-and-invitations.md#an-invitation)) with their labels, where a large value is named by its hash (STORE-85), the evidence submitted with it, the time it was admitted, the seed for randomness, and the outcome |
 | Prior values | For each row the batch changed: relation, identifier, the header as it was before the batch, and each changed field as it was, or a mark that the row did not exist. A large value is named by its hash (STORE-76). |
 | Plane records | Policy changes, grants, revocations, and consumed claims made in the batch |
 
@@ -418,6 +421,14 @@ keeps.
   bytes written per row change are
   reported by the results script as four numbers: the row, its index
   entries, its change-index entries, and its share of the log record.
+- **STORE-85.** A value of an event's arguments that is longer than the
+  threshold of STORE-76 is stored in `blobs` when the event is admitted,
+  and the log record names it by its hash. A row that the handler gives
+  that value holds the same hash, so the bytes of a text that arrives in
+  an event and is stored in a row are written once. The log record holds
+  the value for as long as the record is kept: a trim releases it
+  (STORE-64), and the bytes go when no row and no record holds them.
+  Replay reads an argument's bytes from `blobs` by the hash in the record.
 
 ### The memory image
 
@@ -461,7 +472,11 @@ proposed at 256.
 - **STORE-36.** A reference column holds its target's slot beside its
   target's identifier while the target relation is loaded, so following a
   reference is an array index. A handler, an operator, and a check in a
-  loaded relation make no call into SQLite.
+  loaded relation make no call into SQLite, with one exception: the bytes
+  of a large value that the space's cache does not hold are read from
+  `blobs` (STORE-76). Those bytes are named by their hash and do not
+  change, so the read gives what the image's root holds whatever has
+  committed since.
 - **STORE-37.** A slot is not reused while the relation stays loaded. A
   removed row's slot is marked empty, so a root taken before the removal
   still reads the row.
@@ -481,6 +496,20 @@ proposed at 256.
   however many views and parameter bindings read the relation.
 - **STORE-42.** Each space's memory is allocated from an accounted arena of
   its own, so what a space holds is measured from outside the store.
+- **STORE-84.** A space has a memory budget, and the memory it holds is
+  bounded by what its sessions and its handlers read, and not by what it
+  stores. A relation is loaded only where its image (STORE-41), with what
+  the space already holds, is within the budget. A relation that is not
+  loaded serves every window, every lookup by a key, every first-row
+  aggregate, and every text search from its indexes (STORE-38, SEARCH-43),
+  so a pattern whose reads are all of those forms runs in a space whose
+  relations are never loaded. An operator that needs a pass over a
+  relation that cannot be loaded is refused with the reason class
+  `budget` ([CALL-14](20-invocation-and-outcomes.md#what-an-outcome-holds)).
+  That refusal is not `busy`: sending the request again does not help, and
+  the compiler has already named the operator to the author (VIEW-11). The
+  budget's default holds the memory bound of the large-store targets
+  ([Targets and measurement](01-targets-and-measurement.md)).
 
 ### Positions
 
@@ -753,7 +782,10 @@ after the database is closed and reopened.
   makes no call into SQLite. Building a root after a one-row write copies a
   bounded number of chunks at 100 and at 100,000 rows. Bytes held after a
   relation is dropped return to the level before it was loaded. Two views
-  and ten parameter bindings over one relation hold it once.
+  and ten parameter bindings over one relation hold it once. An operator
+  that reads a large field of 100 loaded rows twice reads `blobs` 100 times
+  and makes no other call into SQLite, and one that reads no large field
+  makes none.
 - **T-STORE-19. A failed write.** The transaction of a batch is made to
   fail. No reader sees the batch, no event is acknowledged, and the space
   reopens at its durable position.
@@ -802,6 +834,21 @@ after the database is closed and reopened.
   a restart, the event before it in the same batch is committed, and the
   next batch commits.
 
+- **T-STORE-28. Memory by what is read.** A space holds one relation of
+  1,000,000 rows with 10 GB of large values. A session subscribes to a
+  window, to the rows of one key, and to the first rows of 50 groups, a
+  handler looks up 1,000 rows by a key, and a text search runs. The
+  relation is not loaded, the space's arena stays within the budget
+  throughout, and the same requests against 1,000 rows use the same memory
+  to within a stated margin. An operator that needs a pass over the
+  relation is refused as `budget`, and the space answers the next request.
+- **T-STORE-29. An argument's bytes are written once.** An event carries a
+  text of 1 MiB that its handler stores in a row. The bytes the commit
+  writes to the table, to `blobs`, and to the log hold the text once. After
+  a restart, replay of the log gives the same row. After the row is
+  removed, the value stays while the log record is kept, and goes at the
+  trim that removes the record.
+
 ## Interfaces to other modules
 
 - [Core execution](04-core-execution.md) defines the entry points
@@ -847,7 +894,13 @@ after the database is closed and reopened.
 - **When a relation is loaded.** STORE-38 loads on a pass or a join. A
   relation that receives many keyed lookups and is never scanned stays in
   SQLite. Whether a count of lookups should also load it is decided by the
-  one-event figure on a woken space.
+  one-event figure on a woken space, and STORE-84 bounds it: a relation of
+  a million rows is not loaded under the budget of the large-store
+  targets, whatever its lookups.
+- **A join into a relation that cannot be loaded.** STORE-38 loads a
+  relation that a join follows references into. Where STORE-84 keeps it
+  out of memory, the join reads each referenced row by a point read in
+  SQLite. Whether that holds the two-hop target is decided by measurement.
 - **The chunk size**, and whether variable-width columns need a different
   one.
 - **Change-index entries for every declared index.** Each changed row

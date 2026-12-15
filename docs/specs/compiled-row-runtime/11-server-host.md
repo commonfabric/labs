@@ -272,7 +272,7 @@ CREATE INDEX spaces_due ON spaces (next_due) WHERE next_due IS NOT NULL;
 | The core panics during a space's turn | The panic is caught at the entry point. The space's memory is discarded and the space is reopened from its database, which holds the last commit because a batch writes in one transaction. The batch's events are run again one at a time. An event that panics again gets a `fault` outcome and is recorded as poisoned. |
 | The core panics during a read | The read gets a uniform `fault` result. The space is not reopened. |
 | SQLite reports corruption | The space is marked damaged in the directory, serves nothing, and an operator is alerted. The server repairs nothing by itself. |
-| A space exceeds its memory budget | The core drops relations and parks views. If that is not enough, new loads get `busy`. |
+| A space exceeds its memory budget | The core drops relations and parks views. If that is not enough, new loads get `busy`. A relation that would not fit in the budget by itself is never loaded, and an operator that needs a pass over it is refused as `budget` ([STORE-84](06-store-and-commit.md#the-memory-image)). |
 | An entry into the core runs past the bound its fuel implies | The watchdog records a defect with the request identifier. |
 | The compiler's child process passes its memory limit or its deadline, or ends abnormally | The server ends it, and the session gets the error result of SERVER-52. No space is involved. |
 | The compiler panics in the in-process mode | The panic is caught on the compile worker, with the same result. A stack overflow or an abort there ends the server process, which is why the mode is not the default (SERVER-50). |
