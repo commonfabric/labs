@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use harness_loop::TurnStart;
 use harness_records::{
-    Class, Disposition, Event, EventBody, EventKind, Label, PromptRole, RunOutcome, SessionId,
-    SessionStatus, ToolEffect, TrustKind,
+    Class, Disposition, Event, EventBody, EventKind, Label, MessageSource, Owed, PromptRole,
+    RunOutcome, RunStatus, SessionId, SessionStatus, ToolEffect, TrustKind,
 };
 use harness_store::Store;
 use serde_json::json;
@@ -39,12 +39,13 @@ fn kinds(events: &[Event]) -> Vec<EventKind> {
     events.iter().map(|event| event.body.kind()).collect()
 }
 
-/// A world with the tool `send`, and a session in it with a turn started.
+/// A world with the tool `tool`, and a session in it with a turn started.
 /// The store's writer stops as a killed process does once it has written
 /// `halt_after_events` events: those events are durable, and the process
-/// does nothing after them. The model calls `send` once and then stops,
+/// does nothing after them. The model calls the tool once and then stops,
 /// whichever process asks it.
 async fn started(tool: KitTool, halt_after_events: Option<u64>) -> (World, SessionId) {
+    let name = tool.descriptor.name.to_string();
     let mut world = World::new(profile(), vec![tool]);
     if halt_after_events.is_some() {
         world.restart(halt_after_events);
@@ -52,7 +53,7 @@ async fn started(tool: KitTool, halt_after_events: Option<u64>) -> (World, Sessi
     let script = world.script.clone();
     *world.script.on_request.lock().unwrap() = Some(Box::new(move |seen| {
         if shown_outcomes(&seen.context).is_empty() {
-            script.push([calls(&[("send", json!({}))])]);
+            script.push([calls(&[(&name, json!({}))])]);
         } else {
             script.push([says("done")]);
         }
@@ -224,6 +225,236 @@ async fn t_agent_12_a_call_that_is_not_repeatable_is_shown_as_interrupted_and_no
         text,
         "The call was interrupted, and whether it took effect is not known."
     );
+}
+
+#[tokio::test]
+async fn agent_47_a_read_in_flight_at_a_kill_is_sent_again_whatever_its_descriptor_says() {
+    // A read whose descriptor states no time for repeating.
+    let read = KitTool {
+        descriptor: descriptor("look", ToolEffect::Read),
+        label: Some(Label::default()),
+        behavior: Behavior::StallOnce(Arc::new(|_| {
+            Ok(outcome("seen", Some(Label::default())).into())
+        })),
+    };
+    assert_eq!(read.descriptor.repeatable_for_ms, None);
+    let (mut world, session) = started(read, None).await;
+    tokio::select! {
+        biased;
+        () = async {
+            while world.kit.received.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+        _ = world.harness.drive(&session) => panic!("the call never ends"),
+    }
+    // Time passes before the process that goes on, as it does for the
+    // repeatable calls of the tests above.
+    world.clock.advance(120_000);
+
+    let outcome = resume(&mut world, &session).await;
+
+    assert!(matches!(outcome, RunOutcome::Completed { .. }));
+    // The provider held no outcome, and the read was sent again under the
+    // identifier it had.
+    assert_eq!(world.kit.outcome_asked.lock().unwrap().len(), 1);
+    let received = world.kit.received.lock().unwrap().clone();
+    assert_eq!(received.len(), 2);
+    assert_eq!(received[0], received[1]);
+    let shown = shown_outcomes(&world.script.seen().pop().unwrap().context).remove(0);
+    assert_eq!(shown, (Disposition::Ok, "seen".to_owned()));
+}
+
+/// A world whose model calls `begin`, which owes the receipt `sent`, then
+/// `send`, which supplies it, and then stops, whichever process asks it.
+/// The writer stops after `halt_after_events` events.
+async fn owing(halt_after_events: Option<u64>) -> (World, SessionId) {
+    let mut begin = descriptor("begin", ToolEffect::Read);
+    begin.owes = vec![Owed::Receipt {
+        name: "sent".into(),
+    }];
+    let mut world = World::new(
+        profile(),
+        vec![
+            tool_with(begin, |_| Ok(outcome("begun", Some(Label::default())))),
+            tool_with(descriptor("send", ToolEffect::Read), |_| {
+                let mut returned = outcome("sent", Some(Label::default()));
+                returned.receipts = vec!["sent".into()];
+                Ok(returned)
+            }),
+        ],
+    );
+    if halt_after_events.is_some() {
+        world.restart(halt_after_events);
+    }
+    let script = world.script.clone();
+    *world.script.on_request.lock().unwrap() = Some(Box::new(move |seen| {
+        script.push([match shown_outcomes(&seen.context).len() {
+            0 => calls(&[("begin", json!({}))]),
+            1 => calls(&[("send", json!({}))]),
+            _ => says("done"),
+        }]);
+    }));
+    let session = world.open("one").await;
+    let start = TurnStart {
+        parts: vec![part(PromptRole::Context, "send it")],
+        ..TurnStart::default()
+    };
+    let started = world.harness.start(&session, start).await;
+    assert_eq!(started.is_err(), halt_after_events == Some(2));
+    (world, session)
+}
+
+#[tokio::test]
+async fn agent_15_a_receipt_supplied_before_a_kill_is_not_owed_again() {
+    // The turn no kill interrupts.
+    let (world, session) = owing(None).await;
+    let report = world.harness.drive(&session).await.unwrap();
+    assert!(matches!(report.outcome, RunOutcome::Completed { .. }));
+    let whole = kinds(&world.events(&session));
+    // The record of the call that supplied the receipt holds it.
+    let receipts: Vec<Vec<String>> = world
+        .outcomes(&session)
+        .into_iter()
+        .map(|outcome| outcome.record.receipts)
+        .collect();
+    assert_eq!(receipts, [vec![], vec!["sent".to_owned()]]);
+    let supplied = whole
+        .iter()
+        .rposition(|kind| *kind == EventKind::ToolCallOutcome)
+        .unwrap() as u64;
+
+    // A kill at each event from the one that holds the receipt on: the run
+    // that goes on from the log owes nothing, so its model is not reminded
+    // and the run completes with the events of the whole turn.
+    for halt in supplied + 1..whole.len() as u64 {
+        let (mut world, session) = owing(Some(halt)).await;
+        world.harness.drive(&session).await.unwrap_err();
+
+        let outcome = resume(&mut world, &session).await;
+
+        assert!(matches!(outcome, RunOutcome::Completed { .. }), "{halt}");
+        assert_eq!(kinds(&world.events(&session)), whole, "{halt}");
+        assert_eq!(world.kit.invoked_of("send").len(), 1, "{halt}");
+    }
+}
+
+/// Yields to the other tasks of the test until the session's run awaits a
+/// pending call.
+async fn awaiting(world: &World, session: &SessionId) {
+    while !matches!(
+        world.harness.view(session).map(|view| view.status),
+        Some(RunStatus::Awaiting { .. })
+    ) {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A world whose model calls `ask`, which is pending until the kit settles
+/// it, and then stops. A turn of its session is started.
+async fn asking(halt_after_events: Option<u64>) -> (World, SessionId) {
+    let mut world = World::new(
+        profile(),
+        vec![KitTool {
+            descriptor: descriptor("ask", ToolEffect::Read),
+            label: Some(Label::default()),
+            behavior: Behavior::Pending(Arc::new(|_| {
+                Ok(outcome("approved", Some(Label::default())))
+            })),
+        }],
+    );
+    if halt_after_events.is_some() {
+        world.restart(halt_after_events);
+    }
+    let script = world.script.clone();
+    *world.script.on_request.lock().unwrap() = Some(Box::new(move |seen| {
+        if shown_outcomes(&seen.context).is_empty() {
+            script.push([calls(&[("ask", json!({}))])]);
+        } else {
+            script.push([says("done")]);
+        }
+    }));
+    let session = world.open("one").await;
+    let start = TurnStart {
+        parts: vec![part(PromptRole::Context, "ask")],
+        ..TurnStart::default()
+    };
+    world.harness.start(&session, start).await.unwrap();
+    (world, session)
+}
+
+/// The caller's messages in a session's durable events, each with its
+/// position.
+fn messages(world: &World, session: &SessionId) -> Vec<(u64, String)> {
+    world
+        .events(session)
+        .into_iter()
+        .filter_map(|event| match event.body {
+            EventBody::TurnMessage(message) if message.source == MessageSource::Caller => {
+                Some((event.position, message.parts[0].text.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn run_7_a_message_is_durable_before_the_call_that_delivered_it_returns() {
+    // The turn no kill interrupts. The message is a durable event of the
+    // session when `message` returns, before the run takes any other step.
+    let (world, session) = asking(None).await;
+    let (report, at) = tokio::join!(world.harness.drive(&session), async {
+        awaiting(&world, &session).await;
+        world
+            .harness
+            .message(
+                &session,
+                vec![part(PromptRole::Context, "and hurry")],
+                &Label::default(),
+            )
+            .await
+            .unwrap();
+        let durable = messages(&world, &session);
+        world.kit.settle();
+        durable
+    });
+    assert!(matches!(
+        report.unwrap().outcome,
+        RunOutcome::Completed { .. }
+    ));
+    assert_eq!(at.len(), 1);
+    assert_eq!(at[0].1, "and hurry");
+    let whole = kinds(&world.events(&session));
+    let sent = world.script.seen().pop().unwrap().shown;
+    assert!(sent.contains("and hurry"));
+
+    // A kill between the message and the run's next step: the writer stops
+    // at the message's event. The run that goes on from the log sends its
+    // model what the run no kill interrupted sent.
+    let (mut world, session) = asking(Some(at[0].0 + 1)).await;
+    let (driven, ()) = tokio::join!(world.harness.drive(&session), async {
+        awaiting(&world, &session).await;
+        // The caller is not told, and the message is durable.
+        world
+            .harness
+            .message(
+                &session,
+                vec![part(PromptRole::Context, "and hurry")],
+                &Label::default(),
+            )
+            .await
+            .unwrap_err();
+        world.kit.settle();
+    });
+    driven.unwrap_err();
+    assert_eq!(world.script.seen().len(), 1);
+
+    let outcome = resume(&mut world, &session).await;
+
+    assert!(matches!(outcome, RunOutcome::Completed { .. }));
+    assert_eq!(messages(&world, &session), at);
+    assert_eq!(kinds(&world.events(&session)), whole);
+    assert_eq!(world.script.seen().pop().unwrap().shown, sent);
 }
 
 #[tokio::test]

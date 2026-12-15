@@ -5,11 +5,12 @@
 
 mod support;
 
+use commonfabric_core_kernel as kernel;
 use harness_loop::{ContextItem, ModelResponse, RequestedCall, TurnStart};
 use harness_records::{
-    Check, Class, Disposition, EventBody, EventKind, FieldReferent, HandleSource, Label, LimitName,
-    LoopTool, Profile, ProfileOwed, PromptRole, Referent, RunOutcome, SessionId, Span, Subject,
-    TerminalState, ToolEffect, ToolName, Usage, Verdict,
+    Check, Class, Disposition, EnforcementMode, EventBody, EventKind, FieldReferent, HandleSource,
+    Label, LimitName, LoopTool, Profile, ProfileOwed, PromptRole, Referent, RunOutcome, SessionId,
+    Span, Subject, TerminalState, ToolEffect, ToolName, Usage, Verdict,
     usage::{CostTotal, Money, TokenCounts},
 };
 use serde_json::json;
@@ -366,6 +367,9 @@ async fn agent_39_a_child_is_not_started_from_a_profile_its_parent_does_not_name
         label: None,
     }];
     mounted.working_directory = "/data".into();
+    // A profile whose enforcement mode is weaker than its parent's.
+    let mut weaker = helper(&["peek"]);
+    weaker.enforcement = EnforcementMode::Observe;
     let cases = [
         (
             unnamed,
@@ -373,6 +377,13 @@ async fn agent_39_a_child_is_not_started_from_a_profile_its_parent_does_not_name
             Disposition::Failed {
                 class: Class::not_found(),
                 correctable: true,
+            },
+        ),
+        (
+            parent(),
+            weaker,
+            Disposition::Refused {
+                class: Class::configuration(),
             },
         ),
         (
@@ -497,6 +508,116 @@ async fn t_agent_10_a_child_is_refused_the_handle_above_its_ceiling_and_holds_th
         ContextItem::Prompt { role: PromptRole::Quote, text } if text.contains(token)
     ));
     assert!(!first.shown.contains("of:"));
+}
+
+#[tokio::test]
+async fn agent_39_a_child_runs_under_a_mode_at_least_as_strict_as_its_parents() {
+    // Whether a child of the mode `child` is started by a parent of the
+    // mode `parent`.
+    let started = async |parent_mode: EnforcementMode, child_mode: EnforcementMode| {
+        let mut parent = parent();
+        parent.enforcement = parent_mode;
+        let mut helper = helper(&["peek"]);
+        helper.enforcement = child_mode;
+        let world = world(parent, helper, kit_tools());
+        world
+            .script
+            .push([delegate("count the files"), says("counted"), says("done")]);
+        let session = world.open("one").await;
+        world
+            .turn(&session, vec![part(PromptRole::Context, "go")])
+            .await;
+        !child_requests(&world).is_empty()
+    };
+    let modes = [
+        EnforcementMode::Disabled,
+        EnforcementMode::Observe,
+        EnforcementMode::EnforceExplicit,
+        EnforcementMode::EnforceStrict,
+    ];
+    for (parent, parent_mode) in modes.into_iter().enumerate() {
+        for (child, child_mode) in modes.into_iter().enumerate() {
+            // A parent that enforces nothing starts a child of any mode.
+            let expected = child >= parent || parent <= 1;
+            assert_eq!(
+                started(parent_mode, child_mode).await,
+                expected,
+                "{parent_mode:?} {child_mode:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn t_agent_10_after_a_child_ends_its_parents_conversation_label_is_at_least_the_childs() {
+    // A child that reads what only bob may read and then returns, returns
+    // what its schema refuses, or fails.
+    let replies = [
+        vec![calls(&[("peek", json!({}))]), says("counted")],
+        vec![
+            calls(&[("peek", json!({}))]),
+            calls(&[("submit_result", json!({ "result": { "total": 3 } }))]),
+            says("the child's first words"),
+            says("the child's second words"),
+            says("the child's third words"),
+        ],
+        vec![
+            calls(&[("peek", json!({}))]),
+            calls(&[("finish", json!({ "message": "no", "how": "gave-up" }))]),
+        ],
+    ];
+    for (case, replies) in replies.into_iter().enumerate() {
+        let mut parent = parent();
+        parent.ceiling = secret("bob");
+        let mut helper = helper(&["peek"]);
+        helper.ceiling = secret("bob");
+        if case == 1 {
+            helper.loop_tools = vec![LoopTool::Finish, LoopTool::SubmitResult];
+            helper.owes = vec![ProfileOwed::Result {
+                schema: json!({ "type": "object", "required": ["count"] }),
+            }];
+        }
+        let mut tools = kit_tools();
+        tools[1] = tool_with(descriptor("peek", ToolEffect::Read), |_| {
+            Ok(outcome("what bob may read", Some(secret("bob"))))
+        });
+        let world = world(parent, helper, tools);
+        world.script.support.lock().unwrap().service = secret("bob");
+        world.script.push([delegate("count the files")]);
+        world.script.push(replies);
+        world.script.push([says("done")]);
+        let session = world.open("one").await;
+        assert_eq!(world.harness.conversation(&session), Some(Label::default()));
+
+        world
+            .turn(&session, vec![part(PromptRole::Context, "go")])
+            .await;
+
+        // The child's conversation label rose with what it read.
+        let child = child_of(&world, &session).unwrap();
+        let childs = world
+            .events(&child)
+            .pop()
+            .unwrap()
+            .labels
+            .unwrap()
+            .conversation;
+        assert_eq!(childs, secret("bob"), "{case}");
+        // The parent's is at least the child's, whether the child returned
+        // or failed.
+        let parents = world.harness.conversation(&session).unwrap();
+        assert!(kernel::can_write(&childs.0, &parents.0), "{case}");
+        assert!(
+            !kernel::can_write(&parents.0, &Label::default().0),
+            "{case}"
+        );
+        let disposition = world.outcomes(&session)[0]
+            .record
+            .outcome
+            .disposition
+            .clone();
+        assert_eq!(disposition == Disposition::Ok, case == 0, "{case}");
+    }
 }
 
 #[tokio::test]

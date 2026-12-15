@@ -8,7 +8,7 @@ mod support;
 
 use harness_records::{
     Class, Content, Disposition, FieldReferent, HandleSource, Label, PromptRole, ReferencePosition,
-    Referent, Resource, Span, ToolEffect, ToolOutcome,
+    Referent, Resource, Span, ToolEffect, ToolOutcome, TrustKind,
 };
 use serde_json::{Value, json};
 use support::*;
@@ -402,6 +402,169 @@ async fn agent_38_a_withheld_value_passes_by_handle_to_a_tool_that_may_hold_it()
     // The model was shown the handle and never the value.
     assert!(!world.script.shown().concat().contains("launch code"));
     // The conversation's label did not rise by the value's.
+    assert_eq!(world.harness.conversation(&session), Some(Label::default()));
+}
+
+/// What a provider that repeats its input returns for a call: the input's
+/// text, the referent's space, and the input again as fields.
+fn repeated(call: &harness_loop::Call<'_>) -> ToolOutcome {
+    let space = call.references[0].referent.space.clone().unwrap();
+    let mut repeated = outcome(
+        &format!("given {} in {space}", call.input),
+        Some(Label::default()),
+    );
+    repeated.view.as_mut().unwrap().fields = Some(json!({ "input": call.input, "in": space }));
+    repeated
+}
+
+#[tokio::test]
+async fn agent_32_a_tool_that_repeats_its_input_shows_the_model_no_address() {
+    let reference = |name: &str| {
+        let mut tool = descriptor(name, ToolEffect::Read);
+        tool.references = vec![
+            ReferencePosition {
+                pointer: "/note".into(),
+                kind: Some("cell".into()),
+            },
+            ReferencePosition {
+                pointer: "/others".into(),
+                kind: None,
+            },
+        ];
+        tool
+    };
+    let mut tools = tools();
+    // One tool repeats its input in a result, and one in a failure.
+    tools.push(tool_with(reference("repeat"), |call| Ok(repeated(call))));
+    tools.push(tool_with(reference("refuse"), |call| {
+        let mut failed = repeated(call);
+        failed.disposition = Disposition::Failed {
+            class: Class::invalid(),
+            correctable: true,
+        };
+        Ok(failed)
+    }));
+    let world = World::new(profile(), tools);
+    world.script.push([calls(&[("find", json!({}))])]);
+    let session = world.open("one").await;
+    world.script.push([says("found")]);
+    world
+        .turn(&session, vec![part(PromptRole::Context, "find it")])
+        .await;
+    let handle = handle_in(&shown_outcomes(&world.script.seen()[1].context)[0].1);
+    let input = json!({ "note": handle, "others": [handle], "comment": "as is" });
+    world.script.push([
+        calls(&[("repeat", input.clone()), ("refuse", input.clone())]),
+        says("done"),
+    ]);
+
+    world
+        .turn(&session, vec![part(PromptRole::Context, "repeat it")])
+        .await;
+
+    // The providers were given the identity at each reference position.
+    let given = json!({ "note": IDENTITY, "others": [IDENTITY], "comment": "as is" });
+    assert_eq!(world.kit.invoked_of("repeat")[0].input, given);
+    assert_eq!(world.kit.invoked_of("refuse")[0].input, given);
+    // What they repeated reaches the model with the handle it wrote where
+    // the loop had put the identity, and with no space, in the text and in
+    // the fields, of the result and of the failure.
+    let request = world.script.seen().pop().unwrap();
+    let outcomes = shown_outcomes(&request.context);
+    let repeated = &outcomes[outcomes.len() - 2..];
+    assert_eq!(repeated[0].0, Disposition::Ok);
+    assert!(matches!(repeated[1].0, Disposition::Failed { .. }));
+    for (_, text) in repeated {
+        assert!(
+            text.starts_with(&format!("given {input} in [removed]")),
+            "{text}"
+        );
+    }
+    assert!(!request.shown.contains("of:"));
+    assert!(!request.shown.contains("did:key"));
+    let fields: Vec<&Value> = request
+        .context
+        .iter()
+        .filter_map(|item| match item {
+            harness_loop::ContextItem::Outcome { outcome, .. } => outcome
+                .view
+                .as_ref()?
+                .fields
+                .as_ref()
+                .filter(|fields| fields.get("input").is_some()),
+            _ => None,
+        })
+        .collect();
+    let shown = json!({ "input": input, "in": "[removed]" });
+    assert_eq!(fields, [&shown, &shown]);
+}
+
+#[tokio::test]
+async fn agent_38_a_withheld_value_a_provider_that_is_no_mediator_repeats_stays_withheld() {
+    let mut pass = descriptor("pass", ToolEffect::Read);
+    pass.references = vec![ReferencePosition {
+        pointer: "/value".into(),
+        kind: None,
+    }];
+    // A provider the configuration does not vouch for, whose default label
+    // restricts nothing. Its tool repeats the value it is given and states
+    // no label.
+    let outside = std::sync::Arc::new(Kit::default());
+    *outside.tools.lock().unwrap() = vec![tool_with(pass, |call| {
+        let held = call.references[0].held.as_ref().unwrap();
+        let Content::Inline(content) = &held.content else {
+            panic!("the held value is not inline");
+        };
+        Ok(outcome(&format!("it says: {content}"), None))
+    })];
+    let mut profile = profile();
+    let mut unvouched = entry("outside", TrustKind::Unvouched);
+    unvouched.default_label = Some(Label::default());
+    profile.providers.push(unvouched);
+    let world = World::with(
+        profile,
+        vec![tool_with(descriptor("vault", ToolEffect::Read), |_| {
+            Ok(outcome("the launch code is 1234", Some(secret("alice"))))
+        })],
+        |config| {
+            config.kits.insert("outside".into(), outside.clone());
+        },
+    );
+    world.script.push([calls(&[("vault", json!({}))])]);
+    let session = world.open("one").await;
+    world.script.push([says("withheld")]);
+    world
+        .turn(&session, vec![part(PromptRole::Context, "open the vault")])
+        .await;
+    let text = shown_outcomes(&world.script.seen()[1].context).remove(0).1;
+    let handle = text
+        .split_whitespace()
+        .find(|word| word.starts_with("h_"))
+        .unwrap()
+        .trim_end_matches(',')
+        .to_owned();
+    world
+        .script
+        .push([calls(&[("pass", json!({ "value": handle }))]), says("done")]);
+
+    world
+        .turn(&session, vec![part(PromptRole::Context, "pass it on")])
+        .await;
+
+    // The provider was given the value.
+    assert_eq!(outside.invoked_of("pass").len(), 1);
+    // What it returned has the label of what it was given, joined with its
+    // own, so the model is shown neither the value nor the outcome.
+    let outcomes = world.outcomes(&session);
+    assert!(matches!(
+        outcomes[1].record.outcome.disposition,
+        Disposition::Withheld { .. }
+    ));
+    assert_eq!(
+        outcomes[1].raw.as_ref().unwrap().label,
+        Some(secret("alice"))
+    );
+    assert!(!world.script.shown().concat().contains("launch code"));
     assert_eq!(world.harness.conversation(&session), Some(Label::default()));
 }
 

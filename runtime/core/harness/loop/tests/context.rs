@@ -9,7 +9,8 @@ mod support;
 use harness_loop::{ContextItem, ModelResponse, Purpose};
 use harness_records::{
     AttemptResult, Class, ContextReplacement, Disposition, EventBody, EventKind, LimitName,
-    Profile, PromptRole, ReplacementMethod, RunOutcome, ToolEffect, profile::Share,
+    Profile, PromptRole, ReplacementMethod, RunOutcome, SentContextReplaced, ToolEffect,
+    profile::Share,
 };
 use serde_json::json;
 use support::*;
@@ -273,7 +274,7 @@ async fn agent_19_the_threshold_is_measured_on_what_the_model_service_counted() 
 
 #[tokio::test]
 async fn agent_19_a_service_that_compacts_returns_what_the_adapter_sends_back() {
-    let world = World::new(replacing(200, 0.25), tools());
+    let mut world = World::new(replacing(200, 0.25), tools());
     world.script.support.lock().unwrap().compacts = true;
     world.script.push([
         calls(&[("look", json!({}))]),
@@ -310,6 +311,44 @@ async fn agent_19_a_service_that_compacts_returns_what_the_adapter_sends_back() 
             .model
             .compacts
     );
+    // What the service returned is in the raw part of the replacement's
+    // event, and in no message of the model. A caller is sent none of it.
+    let events = world.events(&session);
+    let replaced = events
+        .iter()
+        .find_map(|event| match &event.body {
+            EventBody::ContextReplaced(replaced) => Some(replaced),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        replaced.raw.as_ref().unwrap().continuation,
+        Some(json!({ "compacted": "opaque" }))
+    );
+    assert_eq!(
+        serde_json::to_value(SentContextReplaced::from(replaced)).unwrap(),
+        json!({ "method": "service" })
+    );
+    let messages = events
+        .iter()
+        .filter(|event| event.body.kind() == EventKind::ModelMessage)
+        .count();
+    assert_eq!(messages, 2);
+
+    // A process that reads the context from the log sends the service what
+    // it returned.
+    world.restart(None);
+    world.harness.restore(&session, None).await.unwrap();
+    world.script.push([says("done again")]);
+    world
+        .turn(&session, vec![part(PromptRole::Context, "and then?")])
+        .await;
+    let next = world.script.seen().pop().unwrap();
+    assert!(matches!(
+        &next.context[1],
+        ContextItem::Model { continuation: Some(continuation), .. }
+            if continuation == &json!({ "compacted": "opaque" })
+    ));
 }
 
 #[tokio::test]

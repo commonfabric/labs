@@ -434,6 +434,22 @@ impl Run {
                 ProfileOwed::Result { schema } => Some(schema),
                 ProfileOwed::Receipt { .. } => None,
             });
+        // A failure of a child is an outcome with the child's conversation
+        // label, as its return is: whether a child failed, and how, depends
+        // on what the child read. So after a child ends, the parent's
+        // conversation label is at least the child's (AGENT-31, AGENT-42).
+        let failed_as = |shown: Shown| Performed::Labeled {
+            outcome: Box::new(ToolOutcome {
+                view: Some(ModelView {
+                    text: vec![Span::Text(shown.text)],
+                    fields: None,
+                    field_referents: Vec::new(),
+                    attachments: Vec::new(),
+                }),
+                ..ToolOutcome::of(shown.disposition)
+            }),
+            label: conversation.clone(),
+        };
         Ok(match report.outcome {
             RunOutcome::Completed {
                 result, message, ..
@@ -446,9 +462,9 @@ impl Run {
                         .is_some_and(|result| schema_check::check(schema, result).is_ok())
                 });
                 if !matches {
-                    Performed::Shown(Shown::failed(Class::invalid(), false, NO_MATCH))
+                    failed_as(Shown::failed(Class::invalid(), false, NO_MATCH))
                 } else if size as u64 > self.h.setup().options.child_return_bytes {
-                    Performed::Shown(Shown::failed(Class::invalid(), false, TOO_LARGE))
+                    failed_as(Shown::failed(Class::invalid(), false, TOO_LARGE))
                 } else {
                     // The return carries the child's conversation label, and
                     // passes the parent's check as any outcome does.
@@ -462,16 +478,16 @@ impl Run {
                             }),
                             ..ToolOutcome::of(Disposition::Ok)
                         }),
-                        label: conversation,
+                        label: conversation.clone(),
                     }
                 }
             }
-            RunOutcome::Failed { failure } => Performed::Shown(Shown::failed(
+            RunOutcome::Failed { failure } => failed_as(Shown::failed(
                 LoopClass::Child.into(),
                 false,
                 format!("The child run failed with the class `{}`.", failure.class),
             )),
-            RunOutcome::Cancelled => Performed::Shown(Shown::failed(
+            RunOutcome::Cancelled => failed_as(Shown::failed(
                 LoopClass::Cancelled.into(),
                 false,
                 "The child run was canceled.",
