@@ -286,15 +286,6 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
             SinkKind::Property,
             "![image](https://example.org/private)",
         ),
-        (
-            "cf-unknown",
-            "content",
-            SinkClass::ComponentProperty {
-                property: "content".into(),
-            },
-            SinkKind::Property,
-            "private",
-        ),
     ] {
         let (mut plan, relation) = display_plan(tag, name, sink);
         if tag == "img" {
@@ -348,4 +339,15 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
         assert!(!format!("{cause:?}").contains(text));
         assert_eq!(diagnose(|| ()).1, None);
     }
+    let (unknown, _) = display_plan(
+        "cf-unknown",
+        "content",
+        SinkClass::ComponentProperty {
+            property: "content".into(),
+        },
+    );
+    assert_eq!(
+        verify_plan(&unknown).unwrap_err(),
+        commonfabric_core_verify::PlanRejection::InvalidTemplate
+    );
 }
