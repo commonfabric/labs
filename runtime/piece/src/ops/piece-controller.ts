@@ -2126,7 +2126,10 @@ function assertContractSubset(
         return false;
       }
     });
-    if (!proved) throw lastError;
+    // The proof reads no storage, so its failure is the refusal.
+    if (!proved) {
+      throw new SuppliedLinkIncompatibleError(describeFailure(lastError));
+    }
   }
 }
 
@@ -2173,9 +2176,25 @@ function linkMatchesCommittedState(
   return fabricAwareEqual(committed, suppliedLink.value);
 }
 
+/**
+ * A supplied link {@link assertSuppliedLinkSchemasCompatible} refuses: its
+ * producer's contract, its scope or its envelope does not fit the
+ * destination. A failure to read what the check needs on the way, a linked
+ * producer's metadata among it, is not one, and is thrown as raised.
+ */
+class SuppliedLinkIncompatibleError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SuppliedLinkIncompatibleError";
+  }
+}
+
 /** Wrap a per-concern failure in the uniform supplied-link rejection. */
-function incompatibleLinkError(displayPath: string, cause: unknown): Error {
-  return new Error(
+function incompatibleLinkError(
+  displayPath: string,
+  cause: unknown,
+): SuppliedLinkIncompatibleError {
+  return new SuppliedLinkIncompatibleError(
     `input link at ${displayPath} schema is not compatible: ${
       describeFailure(cause)
     }`,
@@ -2296,8 +2315,14 @@ function rowTarget(
   ) return undefined;
   const stored = row.getRaw();
   if (isCell(stored) || !isLink(stored)) return undefined;
+  let parsed: NormalizedLink;
+  try {
+    parsed = parseLinkOrThrow(stored, row);
+  } catch {
+    return undefined;
+  }
   return pieces.runtime.getCellFromLink(
-    { ...parseLinkOrThrow(stored, row), schema: undefined },
+    { ...parsed, schema: undefined },
     undefined,
     cellTx(row),
   );
@@ -2375,7 +2400,12 @@ function resolveDurableSource(
   durableSource: DurableSourceContract | undefined;
   heldToPriorContract: boolean;
 } {
-  const link = parseLinkOrThrow(suppliedLink.value, linkBase);
+  let link: NormalizedLink;
+  try {
+    link = parseLinkOrThrow(suppliedLink.value, linkBase);
+  } catch (error) {
+    throw incompatibleLinkError(displayPath, error);
+  }
   const linkedCell = pieces.runtime.getCellFromLink(
     { ...link, schema: undefined },
     undefined,
@@ -5628,18 +5658,19 @@ export class PieceController<T = unknown> {
                   }
                 },
               validateArgumentLinks: (argumentCell, argumentSchema) => {
-                try {
-                  assertPieceSourceRetainedLinksCompatible(
-                    argumentCell,
-                    argumentSchema,
-                    this.#pieces,
-                    previous.pattern?.argumentSchema,
-                  );
-                } catch (error) {
-                  const message = describeFailure(error);
-                  if (acceptedReview?.issues.retainedLinks === message) return;
-                  throw error;
+                const refusal = pieceSourceRetainedLinksRefusal(
+                  argumentCell,
+                  argumentSchema,
+                  this.#pieces,
+                  previous.pattern?.argumentSchema,
+                );
+                if (
+                  refusal === undefined ||
+                  acceptedReview?.issues.retainedLinks === refusal
+                ) {
+                  return;
                 }
+                throw new Error(refusal);
               },
               sourceTransition: transition,
               ...(served === undefined ? {} : { served }),
@@ -6114,22 +6145,14 @@ export class PieceController<T = unknown> {
               validateArgumentLinks: options?.dangerouslyAllowIncompatibleSchema
                 ? undefined
                 : (argumentCell, argumentSchema) =>
-                  assertSuppliedLinkSchemasCompatible(
-                    suppliedLinks(argumentCell.getRaw()),
-                    argumentSchema,
+                  assertPieceSourceRetainedLinksCompatible(
                     argumentCell,
+                    argumentSchema,
                     this.#pieces,
-                    {
-                      // Same narrowing as the assertion above: this validator
-                      // arm exists only without the flag, where the load
-                      // succeeded.
-                      priorArgumentSchema: previousPattern!.argumentSchema,
-                      // `applySetupState` rewrites the argument from
-                      // `getRaw()`, so every retained link's envelope is
-                      // written back unchanged. Anything newly staged still
-                      // faces the full rebuild rules.
-                      linksPreservedVerbatim: true,
-                    },
+                    // Same narrowing as the assertion above: this validator
+                    // arm exists only without the flag, where the load
+                    // succeeded.
+                    previousPattern!.argumentSchema,
                   ),
               repository: options?.repository,
               sourceTransition: transition,
@@ -6406,12 +6429,20 @@ async function syncRetainedLinkMetadata(
       for (const segment of supplied.path) {
         base = base.key(segment as keyof unknown) as Cell<unknown>;
       }
+      let parsed: NormalizedLink;
+      try {
+        parsed = parseLinkOrThrow(supplied.value, base);
+      } catch {
+        // Malformed link bytes are refused by the link validator below, not
+        // prefetched here.
+        return;
+      }
       // The proof recovers a contract through rows, and a row's target is a
       // document of its own that the store delivers with nothing else, so
       // each is loaded before the next is looked for.
       const visited = new Set<string>();
       let source: Cell<unknown> | undefined = pieces.runtime.getCellFromLink({
-        ...parseLinkOrThrow(supplied.value, base),
+        ...parsed,
         schema: undefined,
       });
       for (
@@ -6464,12 +6495,28 @@ async function loadSourceRoot(
   }
 }
 
-function assertPieceSourceRetainedLinksCompatible(
+/**
+ * Validate the links a piece's retained argument holds against a candidate's
+ * argument schema, as a source update and its check both do, and return the
+ * refusal, or `undefined` when every link fits. The refusal opens with
+ * `RETAINED_INPUT_COMPATIBILITY_PREFIX`, which
+ * {@link isPieceSourceCompatibilityRefusal} reads as a compatibility refusal,
+ * so only a link the check refuses ({@link SuppliedLinkIncompatibleError})
+ * becomes one. Any other failure, a read of a linked producer's metadata
+ * among them, says nothing about whether the candidate fits, and is thrown
+ * as raised.
+ *
+ * The links are proved as kept verbatim: an update's `applySetupState`
+ * rewrites the argument from `getRaw()`, so every retained link's envelope is
+ * written back unchanged. Anything newly staged still faces the full rebuild
+ * rules.
+ */
+function pieceSourceRetainedLinksRefusal(
   argumentCell: Cell<unknown>,
   candidateSchema: JSONSchema,
   pieces: PiecesController,
   priorArgumentSchema: JSONSchema | undefined,
-): void {
+): string | undefined {
   try {
     assertSuppliedLinkSchemasCompatible(
       suppliedLinks(argumentCell.getRaw()),
@@ -6481,13 +6528,27 @@ function assertPieceSourceRetainedLinksCompatible(
         linksPreservedVerbatim: true,
       },
     );
+    return undefined;
   } catch (error) {
-    throw new Error(
-      RETAINED_INPUT_COMPATIBILITY_PREFIX +
-        describeFailure(error),
-      { cause: error },
-    );
+    if (!(error instanceof SuppliedLinkIncompatibleError)) throw error;
+    return RETAINED_INPUT_COMPATIBILITY_PREFIX + error.message;
   }
+}
+
+/** {@link pieceSourceRetainedLinksRefusal}, throwing the refusal. */
+function assertPieceSourceRetainedLinksCompatible(
+  argumentCell: Cell<unknown>,
+  candidateSchema: JSONSchema,
+  pieces: PiecesController,
+  priorArgumentSchema: JSONSchema | undefined,
+): void {
+  const refusal = pieceSourceRetainedLinksRefusal(
+    argumentCell,
+    candidateSchema,
+    pieces,
+    priorArgumentSchema,
+  );
+  if (refusal !== undefined) throw new Error(refusal);
 }
 
 /** @internal Exported for focused confirmation-evidence tests. */
@@ -6715,17 +6776,14 @@ async function pieceSourceCompatibilityReview(
     issues.argument = describeFailure(error);
   }
 
-  try {
-    await syncRetainedLinkMetadata(argumentCell, pieces);
-    assertPieceSourceRetainedLinksCompatible(
-      argumentCell,
-      candidate.argumentSchema,
-      pieces,
-      previous.pattern?.argumentSchema,
-    );
-  } catch (error) {
-    issues.retainedLinks = describeFailure(error);
-  }
+  await syncRetainedLinkMetadata(argumentCell, pieces);
+  const retainedLinks = pieceSourceRetainedLinksRefusal(
+    argumentCell,
+    candidate.argumentSchema,
+    pieces,
+    previous.pattern?.argumentSchema,
+  );
+  if (retainedLinks !== undefined) issues.retainedLinks = retainedLinks;
 
   const cfc = pieceSourceCfcEnvelopeIssue(
     piece,

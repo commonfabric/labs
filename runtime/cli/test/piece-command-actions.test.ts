@@ -26,6 +26,7 @@ import {
   newLoopbackServer,
 } from "@commonfabric/runner/storage/cache.deno";
 import { rawMetaWriteAuthorization } from "@commonfabric/runner/meta-seam";
+import { watchMetaReads } from "../../runner/test/support/watch-meta-reads.ts";
 import {
   afterEach,
   beforeEach,
@@ -481,6 +482,134 @@ describe("piece-command-actions", () => {
         ),
       }]);
       expect(head(card)).toBe(before);
+    });
+
+    it("ends with exit status 1 and `incompatible` a write whose candidate does not fit a link the stored argument holds, writing nothing", async () => {
+      // `value` publishes `number | string`; the candidate's new `mode`
+      // takes a number alone. The schemas are compatible, so only the
+      // retained link's check refuses.
+      const source = await create(
+        program(`
+import { pattern } from "commonfabric";
+export default pattern<{}, { value: number | string }>(() => ({ value: 1 }));
+`),
+        {},
+      );
+      const moded = (input: string) =>
+        program(`
+import { pattern } from "commonfabric";
+interface Input { ${input} }
+export default pattern<Input>(({ value }) => ({ value }));
+`);
+      const card = await create(moded("value: number;"), { value: 4 });
+      // Written as a client that bypasses the piece's projection writes
+      // it: a link carrying its schema.
+      const input = await card.input.getCell();
+      const linked = (await source.result.getCell()).key("value");
+      const write = await runtime.editWithRetry((tx) => {
+        input.withTx(tx).key("mode").setRawUntyped(linked.getAsLink({
+          base: input,
+          includeSchema: true,
+        }));
+      });
+      expect(write.error).toBeUndefined();
+      await pieces.synced();
+      const before = head(card);
+
+      const refused = await setsrc(
+        card.id,
+        moded("value: number; mode?: number;"),
+        {},
+      );
+
+      expect(refused.codes).toEqual([1]);
+      expect(refused.out.map((line) => JSON.parse(line))).toEqual([{
+        code: "incompatible",
+        message: expect.stringMatching(
+          /^piece source is incompatible with retained input: /,
+        ),
+      }]);
+      expect(refused.errors).toHaveLength(1);
+      expect(head(card)).toBe(before);
+    });
+
+    it("prints `outcome-unknown` and rethrows when reading a retained link's producer schema fails, and applies once the read succeeds", async () => {
+      const source = await create(
+        program(`
+import { pattern } from "commonfabric";
+export default pattern<{}, { value: number }>(() => ({ value: 1 }));
+`),
+        {},
+      );
+      const moded = (input: string) =>
+        program(`
+import { pattern } from "commonfabric";
+interface Input { ${input} }
+export default pattern<Input>(({ value }) => ({ value }));
+`);
+      const card = await create(moded("value: number;"), { value: 4 });
+      const input = await card.input.getCell();
+      const producer = await source.result.getCell();
+      const producerId = producer.getAsNormalizedFullLink().id;
+      const linked = producer.key("value");
+      const write = await runtime.editWithRetry((tx) => {
+        input.withTx(tx).key("mode").setRawUntyped(linked.getAsLink({
+          base: input,
+          includeSchema: true,
+        }));
+      });
+      expect(write.error).toBeUndefined();
+      await pieces.synced();
+      const before = head(card);
+
+      const candidate = moded("value: number; mode?: number;");
+      const directory = await Deno.makeTempDir();
+      const mainPath = join(directory, "main.tsx");
+      await Deno.writeTextFile(mainPath, candidate.files[0].contents);
+      const out: string[] = [];
+      const errors: string[] = [];
+      const codes: number[] = [];
+      const readFailure = "the producer's result schema could not be read";
+      const unwatch = watchMetaReads("schema", (address) => {
+        if (address.id === producerId) throw new Error(readFailure);
+      });
+      try {
+        await expect(
+          applyPieceSourceCommandAction(
+            { ...target(card.id), json: true, indexVersion: false },
+            mainPath,
+            {
+              setPieceSourceFromCommand: (o, m, d) =>
+                setPieceSourceFromCommand(o, m, {
+                  ...d,
+                  setPiecePattern: (config, entry, opts) =>
+                    setPiecePattern(config, entry, opts, deps),
+                }),
+              render: (message) => out.push(message),
+              printError: (message) => errors.push(message),
+              hint: () => {},
+              warn: () => {},
+              setExitCode: (code) => codes.push(code),
+            },
+          ),
+        ).rejects.toThrow(readFailure);
+      } finally {
+        unwatch();
+        await Deno.remove(directory, { recursive: true });
+      }
+
+      expect(codes).toEqual([]);
+      expect(errors).toEqual([]);
+      expect(out.map((line) => JSON.parse(line))).toEqual([{
+        code: "outcome-unknown",
+        message: expect.stringContaining(readFailure),
+      }]);
+      expect(head(card)).toBe(before);
+
+      const applied = await setsrc(card.id, candidate, {});
+      expect(applied.codes).toEqual([]);
+      expect(applied.errors).toEqual([]);
+      expect(head(card)).not.toBe(before);
     });
 
     it("throws a `ValidationError` for a revision id out of form, before updating", async () => {
