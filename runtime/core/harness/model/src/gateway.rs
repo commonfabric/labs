@@ -413,7 +413,7 @@ fn transport(error: HttpError, wait: u64, bound: u64, idle: Duration) -> Gateway
     }
 }
 
-/// The failure of a request the gateway answered with a status that is not
+/// The failure of a request the gateway responded to with a status that is not
 /// a success (AGENT-17).
 fn refusal(status: u16, reply: &crate::http::Reply, body: &[u8], wait: u64) -> Failed {
     let payload: Option<Value> = serde_json::from_slice(body).ok();

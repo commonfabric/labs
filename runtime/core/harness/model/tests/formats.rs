@@ -762,7 +762,7 @@ async fn two_sessions_of_one_process_each_send_their_own_attribution() {
             ..Ask::default()
         };
         // The first session's request is in flight, held by the gateway,
-        // while the second session's request is made and answered.
+        // while the second session's request is made and responded to.
         let first = alice.send(&*gateway);
         let second = async {
             while !kit.wait_for_requests(1, Duration::ZERO) {

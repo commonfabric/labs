@@ -528,7 +528,7 @@ async fn canceling_a_run_closes_the_connection_of_a_slow_stream_at_once() {
 }
 
 #[tokio::test]
-async fn canceling_a_run_closes_a_request_the_gateway_has_not_answered() {
+async fn canceling_a_run_closes_a_request_the_gateway_has_not_responded_to() {
     for format in FORMATS {
         let reply = Respond::Message(ModelReply {
             text: Some("Too late.".into()),
