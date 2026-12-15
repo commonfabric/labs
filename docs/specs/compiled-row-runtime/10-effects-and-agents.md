@@ -310,7 +310,10 @@ leaves from a handler's commit.
   result the run supplies is checked against the result's type and becomes the
   response row, and a run that fails or is canceled gives an error. While no
   harness holds the requester's chain, the request waits and the call reads as
-  pending.
+  pending. What a person is shown about a request that waits, and where they
+  add a harness, is their home pattern's to decide: it has the notices in the
+  home to show it from (EFFECT-64), and the engine holds nothing more for it
+  ([SHARE-2](23-sharing-and-invitations.md)).
 - **EFFECT-63.** Where a request asks for progress, the run is offered
   `report_progress` ([AGENT-16](26-agent-harness.md)), and the harness writes
   each message it reports to the request's row by the verb `recordProgress`,

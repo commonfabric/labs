@@ -437,10 +437,6 @@ Each test runs through
 - **A page's sign-in.** RUN-12 gives the console the socket's secret. A
   console that several people use needs each of them to be a principal, and
   a ceiling per person (RUN-10) needs to come from who they are.
-- **A person with no harness.** A request of a person whose chain no
-  harness holds waits (EFFECT-62). What the person is shown about a run
-  that waits, and where in their home they add a harness, is the home
-  pattern's to design.
 - **One store for several harness processes.** RUN-16 gives one process
   the store. Two harnesses on one machine use two work roots. Whether they
   should share one is open, and RUN-27 would change with it.
