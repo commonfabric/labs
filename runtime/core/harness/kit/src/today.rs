@@ -213,11 +213,13 @@ fn translate(event: &Value, names: NameTable) -> Option<Value> {
             "profile": text("/subagent/profile"),
             "state": text("/status"),
         } } }),
-        "turn_usage" => json!({ "kind": "usage", "body": {
-            "input_tokens": event.pointer("/usage/inputTokens"),
-            "output_tokens": event.pointer("/usage/outputTokens"),
-            "cached_input_tokens": event.pointer("/usage/cachedInputTokens"),
-        } }),
+        "turn_usage" => json!({ "kind": "usage", "body": { "usage": { "tokens": {
+            "input": event.pointer("/usage/inputTokens"),
+            "output": event.pointer("/usage/outputTokens"),
+            "cache_read": event.pointer("/usage/cachedInputTokens"),
+            "cache_write": event.pointer("/usage/cacheWriteTokens"),
+            "reasoning": event.pointer("/usage/reasoningTokens"),
+        } } } }),
         "turn_completed" => json!({ "kind": "run-completed", "body": { "report": { "outcome": {
             "state": "completed",
             "message": text("/finalText"),
@@ -310,6 +312,8 @@ struct TodaySession {
     requests: u64,
     turns: u64,
     turn: Option<String>,
+    /// The identity today's harness derives for its home directory.
+    home: Option<String>,
 }
 
 impl Driver for Today {
@@ -319,6 +323,16 @@ impl Driver for Today {
 
     fn names(&self) -> NameTable {
         NameTable::today()
+    }
+
+    fn minted_headers(&self) -> &'static [&'static str] {
+        // Each holds a short name of the principal and of the session that
+        // today's harness derives for the run.
+        &[
+            "user-agent",
+            "x-cf-harness-principal",
+            "x-cf-harness-session",
+        ]
     }
 
     fn start(&self, setup: &Setup<'_>) -> Result<Box<dyn Session>, DriverError> {
@@ -353,6 +367,7 @@ impl Driver for Today {
             requests: 0,
             turns: 0,
             turn: None,
+            home: None,
         };
         session.open()?;
         Ok(Box::new(session))
@@ -542,7 +557,13 @@ impl TodaySession {
             "policy": self.policy,
         });
         match self.request("start_session", params)? {
-            Ok(_) => Ok(()),
+            Ok(result) => {
+                // The harness names its home by a digest of where the home
+                // is, which is the run's state directory.
+                self.home = text_of(&result, "/loomLocalHostBinding/harnessHomeIdentity")
+                    .map(str::to_owned);
+                Ok(())
+            }
             Err(error) => Err(failed(format!("`start_session` was refused: {error}"))),
         }
     }
@@ -598,6 +619,35 @@ impl TodaySession {
             "policy": policy,
         }))
     }
+}
+
+/// Each identifier in `text` of the form today's harness mints: 32
+/// hexadecimal digits in groups of 8, 4, 4, 4, and 12.
+fn minted_identifiers(text: &str) -> Vec<String> {
+    const GROUPS: [usize; 5] = [8, 4, 4, 4, 12];
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    let mut start = 0;
+    while start + 36 <= bytes.len() {
+        let candidate = &bytes[start..start + 36];
+        let mut at = 0;
+        let matches = GROUPS.iter().enumerate().all(|(index, length)| {
+            let digits = candidate[at..at + length]
+                .iter()
+                .all(|byte| byte.is_ascii_hexdigit());
+            at += length;
+            let separated = index == GROUPS.len() - 1 || candidate[at] == b'-';
+            at += 1;
+            digits && separated
+        });
+        if matches {
+            found.push(String::from_utf8_lossy(candidate).into_owned());
+            start += 36;
+        } else {
+            start += 1;
+        }
+    }
+    found
 }
 
 fn refusal(error: &Value) -> Accepted {
@@ -710,11 +760,22 @@ impl Session for TodaySession {
 
     fn identifiers(&mut self) -> Vec<String> {
         // The session and turn identifiers are fixed. The two directories
-        // are named for the run.
-        [&self.workspace, &self.state]
+        // are named for the run, and each run of the loop has an identifier
+        // the harness mints, which the events show.
+        let mut identifiers: Vec<String> = [&self.workspace, &self.state]
             .iter()
             .map(|path| path.display().to_string())
-            .collect()
+            .chain(self.home.clone())
+            .collect();
+        let lines = self.process.shared.lock();
+        for line in &lines.received {
+            for minted in minted_identifiers(&line.to_string()) {
+                if !identifiers.contains(&minted) {
+                    identifiers.push(minted);
+                }
+            }
+        }
+        identifiers
     }
 
     fn stop(&mut self) -> String {
@@ -755,6 +816,19 @@ mod tests {
                 "state": "completed", "message": "Done." } } } })
         );
         assert_eq!(translate(&json!({ "kind": "status_changed" }), names), None);
+    }
+
+    #[test]
+    fn minted_identifiers_are_found_in_text() {
+        let text = "outputId 8adc94a7-849c-47d3-af1b-16e0515fb4a0:delegate_task:1 and \
+                    e545e7eb-483a-44b0-b630-646966a0e86b, not 8adc94a7-849c-47d3-af1b";
+        assert_eq!(
+            minted_identifiers(text),
+            [
+                "8adc94a7-849c-47d3-af1b-16e0515fb4a0",
+                "e545e7eb-483a-44b0-b630-646966a0e86b"
+            ]
+        );
     }
 
     #[test]

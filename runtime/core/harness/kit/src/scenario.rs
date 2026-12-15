@@ -558,40 +558,43 @@ pub fn load(path: &Path) -> Result<Loaded, Invalid> {
     let name = path
         .file_stem()
         .and_then(|stem| stem.to_str())
-        .filter(|stem| {
-            !stem.is_empty()
-                && stem
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-        })
-        .ok_or_else(|| {
-            invalid("a scenario's file name is lowercase letters, digits, and hyphens".into())
-        })?;
+        .ok_or_else(|| invalid("the file has no name".into()))?;
     let directory = path.parent().unwrap_or(Path::new("."));
     let text = fs::read_to_string(path).map_err(|error| invalid(error.to_string()))?;
+    parse(name, &text, directory).map_err(invalid)
+}
+
+/// Reads a scenario named `name` from `text`. Its profile is read from
+/// `profiles/` under `directory`.
+pub fn parse(name: &str, text: &str, directory: &Path) -> Result<Loaded, String> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        return Err("a scenario's file name is lowercase letters, digits, and hyphens".into());
+    }
     let document: Value =
-        serde_json::from_str(&text).map_err(|error| invalid(format!("not JSON: {error}")))?;
+        serde_json::from_str(text).map_err(|error| format!("not JSON: {error}"))?;
     let worlds: Option<Worlds> = match document.get("worlds") {
         Some(worlds) => Some(
             serde_json::from_value(worlds.clone())
-                .map_err(|error| invalid(format!("the worlds: {error}")))?,
+                .map_err(|error| format!("the worlds: {error}"))?,
         ),
         None => None,
     };
     let Some(worlds) = worlds else {
-        let scenario = in_world(name, directory, document, &BTreeMap::new()).map_err(invalid)?;
+        let scenario = in_world(name, directory, document, &BTreeMap::new())?;
         return Ok(Loaded {
             scenario,
             paired: None,
         });
     };
     if worlds.a == worlds.b {
-        return Err(invalid("the two worlds state the same values".into()));
+        return Err("the two worlds state the same values".into());
     }
     if worlds.a.keys().ne(worlds.b.keys()) {
-        return Err(invalid(
-            "the two worlds state values of different names".into(),
-        ));
+        return Err("the two worlds state values of different names".into());
     }
     if worlds
         .same_requests
@@ -599,15 +602,15 @@ pub fn load(path: &Path) -> Result<Loaded, Invalid> {
         .flatten()
         .any(|&request| request == 0)
     {
-        return Err(invalid("a request is counted from 1".into()));
+        return Err("a request is counted from 1".into());
     }
     // The worlds' own values are not written into themselves.
     let mut body = document;
     if let Some(members) = body.as_object_mut() {
         members.remove("worlds");
     }
-    let first = in_world(name, directory, body.clone(), &worlds.a).map_err(invalid)?;
-    let second = in_world(name, directory, body, &worlds.b).map_err(invalid)?;
+    let first = in_world(name, directory, body.clone(), &worlds.a)?;
+    let second = in_world(name, directory, body, &worlds.b)?;
     Ok(Loaded {
         scenario: first,
         paired: Some(Paired {

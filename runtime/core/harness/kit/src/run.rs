@@ -42,6 +42,8 @@ pub struct Ran {
     pub failures: Vec<String>,
     /// Each identifier the harness minted for the run.
     pub identifiers: Vec<String>,
+    /// The request headers whose values the harness mints for each run.
+    pub minted_headers: &'static [&'static str],
     /// What the harness wrote to its standard error.
     pub errors: String,
 }
@@ -290,12 +292,36 @@ pub fn run_world(scenario: &Scenario, driver: &dyn Driver) -> Result<Ran, Driver
         export: export.transpose()?,
     };
     failures.extend(check(&scenario.expect, &observed));
+    if let Some(directory) = std::env::var_os("HARNESS_KIT_DUMP") {
+        dump(scenario, &observed, std::path::Path::new(&directory));
+    }
     Ok(Ran {
         observed,
         failures,
         identifiers,
+        minted_headers: driver.minted_headers(),
         errors,
     })
+}
+
+/// Writes what a run produced under `directory`, for the author of a
+/// scenario: each request's body as `NAME-request-N.json`, and the events as
+/// `NAME-events.jsonl`. A file that cannot be written is left out.
+fn dump(scenario: &Scenario, observed: &Observed, directory: &std::path::Path) {
+    let _ = fs::create_dir_all(directory);
+    for (index, request) in observed.requests.iter().enumerate() {
+        let name = format!("{}-request-{}.json", scenario.name, index + 1);
+        let _ = fs::write(directory.join(name), &request.body);
+    }
+    let events: String = observed
+        .events
+        .iter()
+        .map(|event| format!("{event}\n"))
+        .collect();
+    let _ = fs::write(
+        directory.join(format!("{}-events.jsonl", scenario.name)),
+        events,
+    );
 }
 
 fn replace(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
@@ -315,11 +341,19 @@ fn replace(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
 
 /// One request as the bytes a model service receives, with each identifier
 /// of the run replaced by its position among them. The `host` header names
-/// the gateway's port, which is the run's and not the harness's choice.
-fn bytes_sent(request: &Recorded, identifiers: &[String]) -> Vec<u8> {
+/// the gateway's port, which is the run's and not the harness's choice, and
+/// is left out.
+fn bytes_sent(request: &Recorded, ran: &Ran) -> Vec<u8> {
+    let identifiers = &ran.identifiers;
     let mut bytes = format!("{} {}\n", request.method, request.target).into_bytes();
     for (name, value) in &request.headers {
-        if !name.eq_ignore_ascii_case("host") {
+        let name = name.to_ascii_lowercase();
+        // The body's length follows from the body, which is compared with
+        // its identifiers replaced.
+        if name != "host"
+            && name != "content-length"
+            && !ran.minted_headers.contains(&name.as_str())
+        {
             bytes.extend_from_slice(format!("{name}: {value}\n").as_bytes());
         }
     }
@@ -332,7 +366,50 @@ fn bytes_sent(request: &Recorded, identifiers: &[String]) -> Vec<u8> {
             format!("<id:{index}>").as_bytes(),
         );
     }
-    bytes
+    without_times(&bytes)
+}
+
+/// Replaces each time of day written as RFC 3339 in UTC, such as
+/// `2026-01-02T03:04:05.678Z`, with `<time>`. Two runs happen at different
+/// times, and a time is no part of what a hidden value could change
+/// (HTEST-16 leaves times out of what a scenario states).
+fn without_times(bytes: &[u8]) -> Vec<u8> {
+    // The digits and separators of `YYYY-MM-DDTHH:MM:SS`.
+    const FORM: &[u8] = b"dddd-dd-ddTdd:dd:dd";
+    let is_time = |at: usize| {
+        bytes.len() >= at + FORM.len()
+            && FORM
+                .iter()
+                .zip(&bytes[at..])
+                .all(|(form, byte)| match form {
+                    b'd' => byte.is_ascii_digit(),
+                    other => other == byte,
+                })
+    };
+    let mut result = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if !is_time(at) {
+            result.push(bytes[at]);
+            at += 1;
+            continue;
+        }
+        let mut end = at + FORM.len();
+        if bytes.get(end) == Some(&b'.') {
+            end += 1;
+            while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                end += 1;
+            }
+        }
+        if bytes.get(end) == Some(&b'Z') {
+            result.extend_from_slice(b"<time>");
+            at = end + 1;
+        } else {
+            result.push(bytes[at]);
+            at += 1;
+        }
+    }
+    result
 }
 
 /// Compares the requests of two worlds byte for byte (HTEST-12), and returns
@@ -356,8 +433,8 @@ pub fn compare_worlds(first: &Ran, second: &Ran, same: Option<&[usize]>) -> Vec<
             differences.push(format!("request {number} did not arrive in both worlds"));
             continue;
         };
-        let one = bytes_sent(one, &first.identifiers);
-        let other = bytes_sent(other, &second.identifiers);
+        let one = bytes_sent(one, first);
+        let other = bytes_sent(other, second);
         if one != other {
             let at = one
                 .iter()

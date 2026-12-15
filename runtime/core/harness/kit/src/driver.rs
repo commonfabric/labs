@@ -83,6 +83,14 @@ pub trait Driver {
     /// The table of HTEST-16 for this harness.
     fn names(&self) -> NameTable;
 
+    /// The request headers whose values the harness mints for each run, in
+    /// lowercase. The kit leaves them out when it compares the requests of
+    /// two worlds (HTEST-12), as it leaves out the identifiers a session
+    /// reports.
+    fn minted_headers(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Starts the harness and opens a session with the profile.
     fn start(&self, setup: &Setup<'_>) -> Result<Box<dyn Session>, DriverError>;
 }

@@ -18,4 +18,5 @@ pub mod run;
 pub mod scenario;
 pub mod temp;
 pub mod today;
+pub mod toy;
 pub mod wire;
