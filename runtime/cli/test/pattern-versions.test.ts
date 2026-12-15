@@ -1126,11 +1126,19 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
         builtFrom: "pat-theirs",
       });
       await run({});
-      expect(recorded.map((d) => [d.versionOrigin, d.description, d.builtFrom]))
-        .toEqual([
-          ["agent", "Plans the lunch.", "pat-theirs"],
-          [undefined, undefined, undefined],
-        ]);
+      await run({ keepPrivate: true });
+      expect(
+        recorded.map((d) => [
+          d.versionOrigin,
+          d.description,
+          d.builtFrom,
+          d.keepPrivate,
+        ]),
+      ).toEqual([
+        ["agent", "Plans the lunch.", "pat-theirs", undefined],
+        [undefined, undefined, undefined, undefined],
+        [undefined, undefined, undefined, true],
+      ]);
 
       await expect(run({ versionOrigin: "person" })).rejects.toThrow(
         /--version-origin takes/,
@@ -1142,7 +1150,11 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
         .rejects.toThrow(/--origin/);
       await expect(run({ versionOrigin: "agent", versionEntry: entry }))
         .rejects.toThrow(/--version-entry/);
-      expect(recorded).toHaveLength(2);
+      await expect(run({ keepPrivate: true, indexVersion: false }))
+        .rejects.toThrow(/--no-index-version keeps none/);
+      await expect(run({ keepPrivate: true, origin: "system:x.tsx" }))
+        .rejects.toThrow(/--origin keeps none/);
+      expect(recorded).toHaveLength(3);
     });
 
     it("makes no index call under --no-index-version, so the deploy never waits on the index", async () => {

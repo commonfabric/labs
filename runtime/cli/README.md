@@ -4103,6 +4103,19 @@ edit loop never waits on the index (`--json` reports `skipped`). A
 `--from-index` deploy still reads the index for its source, and keeps no version
 either way.
 
+A version holds every file the pattern reads with `dataFile()`, and the deploy's
+line says how many. One whose data files include anything but the files an
+interface is written in (`.html`, `.htm`, `.js`, `.mjs`, `.css`) and media
+assets (images, fonts, sounds) may hold the person's own data, so the index is
+asked to keep it private: the sharing setting never shares it, and the deploy's
+line names the files. `cf pattern share` checks such a version and shares it.
+
+`--keep-private` on `piece new <file>` and `piece setsrc` keeps the version of
+that deploy private in the same way, whatever its files, for a pattern whose
+source holds something its author would not share. It does not go with
+`--no-index-version`, `setsrc --origin` or `new --from-index`, none of which
+keeps a version.
+
 `--version-entry <path>` on `piece new` and `piece setsrc` keeps the version in
 the lineage of `<path>` rather than of the file deployed, for a deploy of a copy
 of it (a snapshot in a temporary directory), so the copy continues the
