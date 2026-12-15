@@ -337,6 +337,20 @@ export function assembly(
       return {
         inputs,
         subPlan,
+        bind(bindings) {
+          const remaining = {
+            ...contract,
+            inputs: new Map(
+              [...contract.inputs].filter(([id]) => !bindings.has(id)),
+            ),
+          };
+          const id = declarations.symbols.contracts.internContract(remaining);
+          requires.set(id, remaining);
+          return context.internTypeDef({
+            variant: "Reference",
+            kind: { variant: "PatternRef", interface: id },
+          });
+        },
         type: context.internTypeDef({
           variant: "Reference",
           kind: { variant: "PatternRef", interface: id },

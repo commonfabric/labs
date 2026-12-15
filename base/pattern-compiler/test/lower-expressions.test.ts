@@ -1649,6 +1649,10 @@ describe("compiled-row expression lowering", () => {
       kind: { variant: "Instance", interface: 0 },
     });
     const inputs = new Map([["text", { fieldId: 4, typeId: text }]]);
+    const bound = test.context.internTypeDef({
+      variant: "Reference",
+      kind: { variant: "PatternRef", interface: 1 },
+    });
     test.contracts.set(0, {
       inputs: new Map([[4, {
         name: { current: "text", former: new Set() },
@@ -1659,6 +1663,7 @@ describe("compiled-row expression lowering", () => {
       verbs: new Map(),
       allowSkip: false,
     });
+    test.contracts.set(1, { ...test.contracts.get(0)!, inputs: new Map() });
     test.subPlans.set(1, {
       site: new Uint8Array(32).fill(1),
       target: { variant: "Reference", interface: 0 },
@@ -1675,12 +1680,13 @@ describe("compiled-row expression lowering", () => {
             subPlan: ts.isCallExpression(node) ? 1 : 0,
             type: pattern,
             inputs,
+            bind: () => bound,
           }),
         },
         body,
         {
           parameters: [pattern],
-          result: name === "bound" ? pattern : instance,
+          result: name === "bound" ? bound : instance,
           kind: { variant: name === "bound" ? "Pure" : "Handler" },
         },
       ));
@@ -1725,7 +1731,7 @@ describe("compiled-row expression lowering", () => {
           site,
           target: { variant: "Reference", interface: 0 },
           bindings: new Map(),
-          mode: { variant: "PerRow", query: owner },
+          mode: { variant: "PerRow", query: test.context.addQuery(owner) },
         });
         return { subPlan: 0, rowType: output };
       },

@@ -1247,9 +1247,9 @@ impl BrowserCore {
                 time: session.event_time(),
                 handler,
                 confirmed_mixed,
-                remote_reset: remote
-                    .filter(|_| !projected)
-                    .and_then(|id| session_reset(&verified, id, &world)),
+                remote_reset: remote.filter(|_| !projected).and_then(|id| {
+                    session_reset(&verified, id, &world, &fields, &self.labels.public())
+                }),
                 args,
                 session_values: session_values.clone(),
                 template,
@@ -1839,47 +1839,121 @@ fn seconds(now_ms: f64) -> Result<i64, Refusal> {
     Ok((now_ms / 1000.0) as i64)
 }
 
-/// A remote handler cannot be replayed without the durable inputs. When
-/// every successful path ends by restoring a session field's literal default,
-/// its receipt can retire the prior local draft without disclosing those inputs.
+/// CLIENT-50 leaves durable reads to the server. A committed receipt can
+/// retire an older local edit only if the submitted event proves the handler
+/// ends by restoring that session field's literal default.
 fn session_reset(
     plan: &ExecutablePlan,
     id: HandlerId,
     world: &World,
+    fields: &PlanTable<u32, Datum>,
+    public: &TimedLabel,
 ) -> Option<(crate::RowKey, FieldId)> {
-    fn returns(block: &Block) -> bool {
-        matches!(block.exit, Exit::Return { .. }) || early_return(block)
-    }
-    fn early_return(block: &Block) -> bool {
-        block.instructions.iter().any(|i| match &i.operation {
-            Operation::Block { arm } => returns(&arm.body),
-            Operation::Loop { body, .. } => returns(body),
-            Operation::If { yes, no, .. } => returns(&yes.body) || returns(&no.body),
-            Operation::Switch { arms, default, .. } => {
-                arms.values().any(|arm| returns(&arm.body))
-                    || default.as_ref().is_some_and(|arm| returns(&arm.body))
-            }
-            _ => false,
-        })
-    }
     let handler = &plan.handlers[&id];
     let body = &plan.functions[handler.function.0 as usize].body;
-    let (last, prefix) = body.instructions.split_last()?;
-    let Operation::FieldSet { reference, value } = last.operation else {
-        return None;
-    };
-    let input = handler.state.get(&ParameterId(reference.0))?;
+    let (reference, constant) = terminal_assignment(body, fields, public)?;
+    let input = handler.state.get(&reference)?;
     let (key, field) = world.inputs.get(input)?;
     let relation = &plan.relations[&key.relation];
-    if relation.scope != Scope::PerSession {
-        return None;
+    (relation.scope == Scope::PerSession && relation.fields[field].default == Some(constant))
+        .then(|| (key.clone(), *field))
+}
+
+/// Track only direct references, literals and public event booleans. An
+/// unknown condition can hide an early return, so check both branches and
+/// never use either branch's conditional write as proof of a reset.
+fn terminal_assignment(
+    body: &Block,
+    fields: &PlanTable<u32, Datum>,
+    public: &TimedLabel,
+) -> Option<(ParameterId, ConstantId)> {
+    #[derive(Clone, Copy)]
+    enum Source {
+        Parameter(ParameterId),
+        Constant(ConstantId),
+        Boolean(bool),
+        Unknown,
     }
-    let default = relation.fields[field].default?;
-    let slot = (value.0 as usize).checked_sub(body.parameters.len())?;
-    let source = prefix.iter().filter(|i| i.result.is_some()).nth(slot)?;
-    (matches!(source.operation, Operation::Constant { constant } if constant == default)
-        && !early_return(body))
-    .then(|| (key.clone(), *field))
+    type Assignment = (ParameterId, ConstantId);
+
+    fn visit(
+        block: &Block,
+        mut values: Vec<Source>,
+        fields: &PlanTable<u32, Datum>,
+        public: &TimedLabel,
+    ) -> Result<Option<Assignment>, ()> {
+        let mut last = None;
+        for i in &block.instructions {
+            last = None;
+            let source = |id: ValueId| values[id.0 as usize];
+            let branch = |arm: &Arm| {
+                if matches!(arm.body.exit, Exit::Return { .. }) {
+                    return Err(());
+                }
+                let args = arm.arguments.iter().copied().map(source).collect();
+                visit(&arm.body, args, fields, public)
+            };
+            let mut result = Source::Unknown;
+            match &i.operation {
+                Operation::Constant { constant } => result = Source::Constant(*constant),
+                Operation::RowGet { row, field }
+                    if matches!(source(*row), Source::Parameter(ParameterId(0))) =>
+                {
+                    if let Some(value) = fields.get(&field.0)
+                        && value.label == *public
+                        && let Value::Bool(flag) = *value.value
+                    {
+                        result = Source::Boolean(flag);
+                    }
+                }
+                Operation::If { condition, yes, no } => {
+                    if let Source::Boolean(flag) = source(*condition) {
+                        last = branch(if flag { yes } else { no })?;
+                    } else {
+                        branch(yes)?;
+                        branch(no)?;
+                    }
+                }
+                Operation::Block { arm } => {
+                    branch(arm)?;
+                }
+                Operation::Switch { arms, default, .. } => {
+                    for arm in arms.values().chain(default.as_deref()) {
+                        branch(arm)?;
+                    }
+                }
+                Operation::Loop { body, .. } => {
+                    if matches!(body.exit, Exit::Return { .. }) {
+                        return Err(());
+                    }
+                    // A back edge can replace any loop argument.
+                    visit(
+                        body,
+                        vec![Source::Unknown; body.parameters.len()],
+                        fields,
+                        public,
+                    )?;
+                }
+                Operation::FieldSet { reference, value } => {
+                    if let (Source::Parameter(param), Source::Constant(id)) =
+                        (source(*reference), source(*value))
+                    {
+                        last = Some((param, id));
+                    }
+                }
+                _ => {}
+            }
+            if i.result.is_some() {
+                values.push(result);
+            }
+        }
+        Ok(last)
+    }
+
+    let parameters = (0..body.parameters.len())
+        .map(|i| Source::Parameter(ParameterId(i as u32)))
+        .collect();
+    visit(body, parameters, fields, public).ok().flatten()
 }
 
 /// Resolves session fields read directly or through a bound state parameter.
@@ -2022,4 +2096,108 @@ pub fn event_relations(
         stack.extend(value.children());
     }
     Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// CLIENT-50 rules out a prediction from unseen state. Only the public
+    /// branch arguments can prove which of two drafts a commit clears.
+    #[test]
+    fn terminal_assignment_respects_event_branches_and_early_returns() {
+        let arg = |field| Instruction {
+            operation: Operation::RowGet {
+                row: ValueId(0),
+                field: FieldId(field),
+            },
+            result: Some(TypeId(0)),
+        };
+        let arm = |exit| {
+            Box::new(Arm {
+                arguments: vec![],
+                body: Block {
+                    parameters: vec![],
+                    instructions: vec![],
+                    result: None,
+                    exit,
+                },
+            })
+        };
+        let reset = |reference| {
+            Box::new(Arm {
+                arguments: vec![ValueId(reference)],
+                body: Block {
+                    parameters: vec![TypeId(1)],
+                    instructions: vec![
+                        Instruction {
+                            result: Some(TypeId(2)),
+                            operation: Operation::Constant {
+                                constant: ConstantId(4),
+                            },
+                        },
+                        Instruction {
+                            result: None,
+                            operation: Operation::FieldSet {
+                                reference: ValueId(0),
+                                value: ValueId(1),
+                            },
+                        },
+                    ],
+                    result: None,
+                    exit: Exit::Yield { value: None },
+                },
+            })
+        };
+        let body = Block {
+            parameters: vec![TypeId(3), TypeId(1), TypeId(1)],
+            result: None,
+            instructions: vec![
+                arg(0),
+                Instruction {
+                    result: None,
+                    operation: Operation::If {
+                        condition: ValueId(3),
+                        yes: arm(Exit::Return { value: None }),
+                        no: arm(Exit::Yield { value: None }),
+                    },
+                },
+                arg(1),
+                Instruction {
+                    result: None,
+                    operation: Operation::If {
+                        condition: ValueId(4),
+                        yes: reset(2),
+                        no: reset(1),
+                    },
+                },
+            ],
+            exit: Exit::Return { value: None },
+        };
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let private = labels
+            .intern(commonfabric_core_kernel::Label {
+                confidentiality: vec![vec![Atom::User("Ada".into())]],
+                integrity: vec![],
+            })
+            .unwrap();
+        let run = |erase, thread, label| {
+            let event = PlanTable::from([
+                (0, Datum::new(Value::Bool(erase), label)),
+                (1, Datum::new(Value::Bool(thread), public.clone())),
+            ]);
+            terminal_assignment(&body, &event, &public)
+        };
+        assert_eq!(
+            run(false, false, public.clone()),
+            Some((ParameterId(1), ConstantId(4)))
+        );
+        assert_eq!(
+            run(false, true, public.clone()),
+            Some((ParameterId(2), ConstantId(4)))
+        );
+        assert_eq!(run(true, true, public.clone()), None);
+        assert_eq!(run(false, false, private), None);
+    }
 }

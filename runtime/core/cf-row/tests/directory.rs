@@ -244,10 +244,20 @@ fn install_home(mode: &str) {
     ] {
         let path = patterns.join(file);
         let path = path.to_str().unwrap();
-        assert_eq!(s.ok(&["check", home, path, "--first"])["status"], "checked");
+        let source = patterns.join("system");
+        let root = if file == "system/fabrichat/main.tsx" {
+            source.as_path()
+        } else {
+            Path::new(path).parent().unwrap()
+        };
+        let root = root.to_str().unwrap();
+        assert_eq!(
+            s.ok(&["check", home, path, "--root", root, "--first"])["status"],
+            "checked"
+        );
         if file == "system/fabrichat/main.tsx" {
             assert_eq!(
-                s.ok(&["save", home, path, "--first"])["status"],
+                s.ok(&["save", home, path, "--root", root, "--first"])["status"],
                 "committed"
             );
         }
@@ -1981,7 +1991,14 @@ fn fabrichat_accepts_empty_members_by_name_and_permanent_id() {
         .join("../../../patterns-row/system/fabrichat/main.tsx");
     let created = s.ok(&["create"]);
     let space = created["address"].as_str().unwrap();
-    let saved = s.ok(&["save", space, entry.to_str().unwrap(), "--first"]);
+    let saved = s.ok(&[
+        "save",
+        space,
+        entry.to_str().unwrap(),
+        "--root",
+        entry.parent().unwrap().parent().unwrap().to_str().unwrap(),
+        "--first",
+    ]);
     let lineage = saved["lineage"].as_str().unwrap();
     let lock: Value = serde_json::from_str(saved["lock"].as_str().unwrap()).unwrap();
     let id = lock["exports"]["active"]

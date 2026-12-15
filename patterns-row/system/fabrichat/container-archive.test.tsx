@@ -2,7 +2,7 @@
 
 import { test } from "@commonfabric/pattern-language/test";
 
-import { RoomDirectory } from "./manager.tsx";
+import { RoomDirectory } from "./directory.tsx";
 
 /** A missing container entry leaves the saved conversation visible. */
 export const containers =

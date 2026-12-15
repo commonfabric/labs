@@ -4,12 +4,20 @@
 /** FabriChat room manager, conversation and thread drawer. */
 
 import {
+  type BlobRef,
+  type Default,
   handler,
   type Members,
+  myRole,
   pattern,
   type PatternState,
+  type PerUser,
+  type Principal,
+  type RequiresOwner,
   UI,
 } from "@commonfabric/pattern-language";
+
+import { FilePreview } from "../fabrifile/main.tsx";
 
 import type { Attachment } from "./pieces.tsx";
 import {
@@ -18,78 +26,82 @@ import {
   type Change,
   type Chat,
   displayName,
-  type Member,
   type Message,
   MessageRow,
   obliterate,
-  type Offer,
-  Placement,
+  type PendingFile,
   Preview,
+  react,
+  retitle,
+  retitleThread,
   submit,
 } from "./rows.tsx";
 
-interface Conversation extends Chat {
-  attachments: Members<Attachment>;
+interface Invitation {
+  role: string;
+  subject: Principal;
 }
 
-/** Starts a group in this catalog and joins its creator once. */
-const createGroup = handler<
-  Change,
-  Pick<Chat, "rooms" | "members" | "profile">
->(
-  ({ detail }, s, { issuer }) => {
-    const name = displayName(s.profile, issuer);
-    if (name === "") throw new Error("Set a profile first.");
-    const key = detail.value.trim();
-    if (
-      key === "" || s.rooms.some((room) =>
-        room.key === key ||
-        (room.place.kind === "group" && room.place.title === key)
-      )
-    ) {
-      throw new Error("Enter a new group name.");
-    }
-    s.rooms.push({ key, place: { kind: "group", title: key }, owner: issuer });
-    s.members.push({ room: key, actor: issuer, name });
+interface Conversation extends Chat {
+  attachments: Members<Attachment>;
+  invitee?: PerUser<Principal>;
+  invitations: Default<Invitation[], []>;
+  departed: PerUser<Default<boolean, false>>;
+  deleted: Default<boolean, false>;
+}
+
+const selectPerson = handler<
+  { value: Principal },
+  Pick<Conversation, "invitee">
+>(({ value }, s, { issuer }) => {
+  if (issuer === value) throw new Error("Choose someone else.");
+  s.invitee = value;
+});
+
+const granted = handler<
+  RequiresOwner<{ role: string; subject: Principal }>,
+  Pick<Conversation, "invitations" | "direct">
+>((event, s) => {
+  if (s.direct === "direct") {
+    throw new Error("Direct chats have two participants.");
+  }
+  const old = s.invitations.find((r) => r.subject === event.subject);
+  if (old !== undefined) old.role = event.role;
+  else s.invitations.push({ role: event.role, subject: event.subject });
+});
+
+const revoked = handler<
+  RequiresOwner<{ role: string; subject: Principal }>,
+  Pick<Conversation, "invitations">
+>((event, s) => {
+  const old = s.invitations.find((r) => r.subject === event.subject);
+  if (old !== undefined) s.invitations.remove(old);
+});
+
+const left = handler<void, Pick<Conversation, "departed">>((_, s) => {
+  s.departed = true;
+});
+const deleted = handler<RequiresOwner<void>, Pick<Conversation, "deleted">>(
+  (_, s) => {
+    s.deleted = true;
   },
 );
 
-// The catalog is a single readable space. An offer records intent within it.
-const invite = handler<
-  { person: Member },
-  Pick<Chat, "current" | "rooms" | "members" | "offers">
->(
-  ({ person }, s, { issuer }) => {
-    const key = s.current;
-    const room = s.rooms.find((r) => r.key === key);
-    if (
-      room === undefined || room.owner !== issuer ||
-      room.place.kind === "direct" || !s.members.includes(person)
-    ) throw new Error("Cannot offer this room.");
-    const actor = person.actor;
-    if (
-      s.members.some((p) => p.room === key && p.actor === actor) ||
-      s.offers.some((o) => o.room === key && o.recipient === actor)
-    ) return;
-    s.offers.push({ room: key, recipient: actor, sender: issuer });
-  },
-);
+const attach = handler<
+  { files: { file: BlobRef; name: string }[] },
+  Pick<Chat, "uploads">
+>(({ files }, s) => {
+  if (files.length + s.uploads.length > 1) {
+    throw new Error("Choose one file per message.");
+  }
+  for (const entry of files) {
+    s.uploads.push({ name: entry.name, file: entry.file });
+  }
+});
 
-const accept = handler<
-  { offer: Offer },
-  Pick<Chat, "current" | "members" | "offers" | "profile">
->(
-  ({ offer }, s, { issuer }) => {
-    const name = displayName(s.profile, issuer);
-    const key = s.current;
-    if (
-      !s.offers.includes(offer) || offer.recipient !== issuer ||
-      offer.room !== key || name === ""
-    ) throw new Error("Offer unavailable.");
-    if (!s.members.some((p) => p.room === key && p.actor === issuer)) {
-      s.members.push({ room: key, actor: issuer, name });
-    }
-    s.offers.remove(offer);
+const drop = handler<{ entry: PendingFile }, Pick<Chat, "uploads">>(
+  ({ entry }, s) => {
+    if (s.uploads.includes(entry)) s.uploads.remove(entry);
   },
 );
 
@@ -99,38 +111,6 @@ export const earlier = handler<{ count: number }, Pick<Chat, "count">>(
     s.count = count === 30 ? 60 : count === 60 ? 90 : 100;
   },
 );
-
-// The server checks the catalog. The browser can replay the draft reset
-// from the selected key even when it holds only projected room labels.
-const switchRoom = handler<
-  { key: string },
-  Pick<
-    Chat,
-    | "current"
-    | "rooms"
-    | "count"
-    | "pending"
-    | "thread"
-    | "picked"
-    | "editing"
-    | "quote"
-    | "draft"
-    | "replyDraft"
-  >
->(({ key }, s) => {
-  if (s.rooms.length > 0 && !s.rooms.some((room) => room.key === key)) {
-    throw new Error("Room unavailable.");
-  }
-  s.current = key;
-  s.pending = undefined;
-  s.count = 30;
-  s.thread = undefined;
-  s.quote = undefined;
-  s.picked = undefined;
-  s.editing = undefined;
-  s.draft = "";
-  s.replyDraft = "";
-});
 
 const cancel = handler<void, Pick<Chat, "quote" | "editing" | "pending">>(
   (_, s) => {
@@ -230,34 +210,6 @@ export const choose = handler<
   s.picked = card;
 });
 
-const react = handler<
-  { message: Message; emoji: string },
-  Pick<Chat, "current" | "messages" | "reactions" | "members" | "profile">
->(
-  ({ message, emoji }, s, { issuer }) => {
-    const name = displayName(s.profile, issuer);
-    const m = message;
-    if (
-      !s.messages.includes(m) || m.status !== "live" || m.room !== s.current ||
-      name === ""
-    ) throw new Error("Reaction unavailable.");
-    if (emoji !== "👍" && emoji !== "❤️") {
-      throw new Error("Choose a quick reaction.");
-    }
-    const old = s.reactions.find((r) =>
-      r.message === m && r.actor === issuer && r.emoji === emoji
-    );
-    if (old !== undefined) s.reactions.remove(old);
-    else {
-      const key = s.current;
-      if (!s.members.some((p) => p.room === key && p.actor === issuer)) {
-        s.members.push({ room: s.current, actor: issuer, name });
-      }
-      s.reactions.push({ message: m, actor: issuer, emoji });
-    }
-  },
-);
-
 /** Replaces the main draft for this session. */
 export const input = handler<Change, Pick<Chat, "draft">>(({ detail }, s) => {
   s.draft = detail.value;
@@ -275,7 +227,7 @@ export const clear = handler<void, Pick<Chat, "draft">>((_, s) => {
   s.draft = "";
 });
 
-/** Combines three room placements in one development space. */
+/** Renders the conversation held by this space for its authenticated viewer. */
 export const FabriChat = pattern(
   (s: PatternState<Conversation>, { viewer }) => {
     const name = displayName(s.profile, viewer);
@@ -283,7 +235,7 @@ export const FabriChat = pattern(
     const removing = s.pending !== undefined;
     const editing = s.editing !== undefined;
     const current = s.current;
-    const rooms = s.rooms.filter((r) => r.key === current);
+
     const all = s.messages.filter((m) => m.room === current);
     const main = all.filter((m) => m.root === undefined);
 
@@ -302,13 +254,17 @@ export const FabriChat = pattern(
         if (reaction.actor === viewer) loved.set(target, true);
       }
     }
-    const direct = rooms.some((r) => r.place.kind === "direct");
-    const owner = rooms.some((r) => r.owner === viewer);
+    const direct = s.direct === "direct";
+    const role = myRole();
+    const title = s.title;
+    const owner = role === "owner";
+    const discard = drop(s);
+    const invitee = s.invitee;
     const visible = main.slice(-s.count);
     const root = s.thread;
     const quote = s.quote;
     const picked = s.picked;
-    const open = switchRoom(s);
+
     const more = earlier(s);
     const pick = choose(s);
     const pin = togglePiece(s);
@@ -324,10 +280,26 @@ export const FabriChat = pattern(
       "padding:5px 9px;border-radius:12px;border-width:0;background-color:#f1f5fa;color:#38527a;margin:2px";
     const post = submit(s);
     const remove = obliterate(s);
-    const offerRoom = invite(s);
-    const join = accept(s);
+
     const roster = s.members.filter((p) => p.room === current);
     return {
+      title: s.title,
+      role,
+      profileName: name,
+      participants: s.members.map((member) => ({ actor: member.actor })),
+      invitations: s.invitations.length,
+      retitle: retitle(s),
+      retitleThread: retitleThread(s),
+      granted: granted(s),
+      revoked: revoked(s),
+      left: left(s),
+      deleted: deleted(s),
+      obliterate: remove,
+      submit: post,
+      attach: attach(s),
+      uploads: s.uploads.map((u) => ({ name: u.name, file: u.file })),
+      messages: s.messages,
+      reactions: s.reactions.length,
       [UI]: (
         <div style="--accent:#315cc8;font-family:'Avenir Next',system-ui;display:flex;height:89vh;min-height:480px;color:#203049;background-color:#ffffff;font-size:15px;line-height:1.4">
           <nav style="width:190px;flex-shrink:0;background-color:#eef2fa;padding:16px;border-radius:14px;overflow:auto">
@@ -339,51 +311,48 @@ export const FabriChat = pattern(
               FabriChat
             </h2>
             <h4>Conversations</h4>
-            {!unavailable && (
-              <cf-input
-                aria-label="New group"
-                placeholder="New group · Enter to create"
-                oncf-submit={createGroup(s)}
-              />
-            )}
-            {s.rooms.map((room) => (
-              <button
-                type="button"
-                style="display:block;width:100%;text-align:left;padding:10px;border-radius:9px;border-width:0;background-color:#e1eaff"
-                onClick={() => open({ key: room.key })}
-              >
-                {room.key === current ? "› " : ""}
-                <Placement room={room} />
-              </button>
+            <p>{title}</p>
+            <h4>Participants · {roster.length}</h4>
+            {roster.map((person) => (
+              <p>
+                ● {person.name} <cf-principal value={person.actor} />
+              </p>
             ))}
-            <h4>Members · {roster.length}</h4>
-            {roster.map((person) => <p>● {person.name}</p>)}
             {owner && !direct && (
               <details>
                 <summary>Invite people</summary>
-                {s.members.filter((p) => p.room !== current).map((person) => (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      offerRoom({ person })}
-                  >
-                    Invite {person.name}
-                  </button>
+                <cf-principal-input oncf-change={selectPerson(s)} />
+                {invitee !== undefined && (
+                  <div>
+                    <cf-principal value={invitee} />
+                    <cf-space-act
+                      act="grant"
+                      subject={invitee}
+                      role="writer"
+                      verb="granted"
+                    />
+                    <cf-space-act
+                      act="revoke"
+                      subject={invitee}
+                      verb="revoked"
+                    />
+                  </div>
+                )}
+                {s.invitations.map((g) => (
+                  <p>
+                    <cf-principal value={g.subject} /> {g.role}{" "}
+                    <cf-space-act
+                      act="revoke"
+                      subject={g.subject}
+                      verb="revoked"
+                    />
+                  </p>
                 ))}
               </details>
             )}
-            {s.offers.filter((o) =>
-              o.room === current && o.recipient === viewer
-            )
-              .map((offer) => (
-                <button
-                  type="button"
-                  disabled={unavailable}
-                  onClick={() => join({ offer })}
-                >
-                  Accept invitation
-                </button>
-              ))}
+            {owner
+              ? <cf-space-act act="delete" verb="deleted" />
+              : <cf-space-act act="leave" verb="left" />}
             <h4>Shared pieces</h4>
             {s.attachments.map((item) => (
               <div style="display:flex;align-items:center;gap:6px;margin-bottom:8px">
@@ -392,22 +361,28 @@ export const FabriChat = pattern(
               </div>
             ))}
             <h4>Your profile</h4>
+            <cf-principal value={viewer} />
             <p>
               {unavailable
                 ? "Set a display name in your home profile to send messages."
                 : name}
             </p>
+            {unavailable && (
+              <p>In Home, open Profile and choose Share name in chats.</p>
+            )}
           </nav>
           <section style="display:flex;flex-direction:column;min-width:0;flex-grow:1;padding:0 18px;gap:8px">
-            {rooms.map((room) => (
-              <h2 style="margin:4px">
-                {room.place.kind === "group"
-                  ? room.place.title
-                  : room.place.kind === "direct"
-                  ? room.place.peer
-                  : room.place.container}
-              </h2>
-            ))}
+            <h2 style="margin:4px">{title}</h2>
+            {owner && !direct && (
+              <div>
+                Rename {title}{" "}
+                <cf-input
+                  aria-label="Rename group"
+                  discloses={[title]}
+                  oncf-submit={retitle(s)}
+                />
+              </div>
+            )}
             <div style="overflow:auto;flex-grow:1;padding:0 10px">
               {main.length > visible.length && s.count < 100 && (
                 <button
@@ -421,6 +396,9 @@ export const FabriChat = pattern(
               {visible.map((m) => (
                 <div>
                   <MessageRow content={bubble(m, viewer)} />
+                  {m.status === "live" && m.file !== undefined && (
+                    <FilePreview name={m.file.name} file={m.file.file} />
+                  )}
                   {m.status === "live" && m.card !== undefined && (
                     <div style="margin-left:48px;margin-top:8px">
                       {m.card.item !== undefined && (
@@ -441,10 +419,12 @@ export const FabriChat = pattern(
                   <div style="display:flex;flex-wrap:wrap;gap:5px;margin-left:48px;margin-top:5px">
                     {m.status === "live" && (
                       <div>
+                        <small>{m.stamp}</small>
                         <button
                           type="button"
                           style={mine.get(m) ? selected : unselected}
                           disabled={unavailable}
+                          discloses={[m.stamp]}
                           onClick={() => toggle({ message: m, emoji: "👍" })}
                         >
                           👍 {likes.get(m) ?? 0}
@@ -454,6 +434,7 @@ export const FabriChat = pattern(
                           type="button"
                           style={loved.get(m) ? selected : unselected}
                           disabled={unavailable}
+                          discloses={[m.stamp]}
                           onClick={() => toggle({ message: m, emoji: "❤️" })}
                         >
                           ❤️ {hearts.get(m) ?? 0}
@@ -489,7 +470,7 @@ export const FabriChat = pattern(
                       </div>
                     )}
                     {m.status !== "obliterated" &&
-                      (direct ? m.body?.author === viewer : owner) && (
+                      owner && (!direct || m.body?.author === viewer) && (
                       <button
                         type="button"
                         style={actionStyle}
@@ -512,28 +493,24 @@ export const FabriChat = pattern(
             <footer style="box-shadow:0 3px 14px #dae1f0;background-color:#f5f7fc;border-radius:13px;padding:12px">
               {removing && (
                 <div>
-                  {s.strip ? "Remove message and byline?" : "Delete message?"}
+                  Remove from {title}?
                   {s.strip
                     ? (
                       <button
                         type="button"
+                        discloses={[title]}
                         onClick={() => remove({ confirm: true })}
                       >
-                        Confirm removal
+                        Confirm removal · {title}
                       </button>
                     )
                     : (
                       <button
                         type="button"
-                        onClick={() =>
-                          post({
-                            name,
-                            erase: true,
-                            text: "",
-                            inThread: false,
-                          })}
+                        discloses={[title]}
+                        onClick={() => post({ erase: true, inThread: false })}
                       >
-                        Confirm removal
+                        Confirm removal · {title}
                       </button>
                     )}
                   <button type="button" onClick={cancel(s)}>
@@ -565,13 +542,29 @@ export const FabriChat = pattern(
                   Editing “{s.editing.body?.text ?? ""}”
                 </div>
               )}
+              {!editing && s.uploads.length === 0 && (
+                <div>
+                  Attach a file <cf-file oncf-files={attach(s)} />
+                </div>
+              )}
+              {s.uploads.map((entry) => (
+                <div>
+                  <FilePreview name={entry.name} file={entry.file} />
+                  <button
+                    type="button"
+                    onClick={() => discard({ entry })}
+                  >
+                    Remove {entry.name}
+                  </button>
+                </div>
+              ))}
               <cf-textarea
                 aria-label="Message"
                 placeholder="Write a message…"
                 value={s.draft}
                 oncf-input={input(s)}
-                oncf-submit={() =>
-                  post({ name, erase: false, text: s.draft, inThread: false })}
+                discloses={[title]}
+                oncf-submit={() => post({ erase: false, inThread: false })}
               />
               <div style="display:flex;gap:6px;align-items:center">
                 {/* The shared catalog keeps its occurrence IDs across room and editor changes. */}
@@ -611,13 +604,8 @@ export const FabriChat = pattern(
                   type="button"
                   style="padding:9px 18px;background-color:var(--accent);cursor:pointer;color:white;border-radius:18px;border-width:0"
                   disabled={unavailable || removing}
-                  onClick={() =>
-                    post({
-                      name,
-                      erase: false,
-                      text: s.draft,
-                      inThread: false,
-                    })}
+                  discloses={[title]}
+                  onClick={() => post({ erase: false, inThread: false })}
                 >
                   {editing ? "Save" : "Send"}
                 </button>
@@ -632,10 +620,44 @@ export const FabriChat = pattern(
               >
                 Close thread
               </button>
-              <h3>Thread</h3>
-              {all.filter((m) => m === root || m.root === root).map((m) => (
+              <h3>{root.threadTitle ?? "Thread"} · {title}</h3>
+              <cf-input
+                aria-label="Rename thread"
+                discloses={[title]}
+                oncf-submit={retitleThread(s)}
+              />
+              {all.filter((m) => m === root).concat(
+                all.filter((m) => m.root === root).slice(-100),
+              ).map((m) => (
                 <div>
                   <MessageRow content={bubble(m, viewer)} />
+                  {m.root !== undefined && m.status === "live" && (
+                    <div>
+                      {m.stamp}
+                      <button
+                        type="button"
+                        discloses={[m.stamp]}
+                        onClick={() => toggle({ message: m, emoji: "👍" })}
+                      >
+                        👍 {likes.get(m) ?? 0}
+                      </button>
+                      <button
+                        type="button"
+                        discloses={[m.stamp]}
+                        onClick={() => toggle({ message: m, emoji: "❤️" })}
+                      >
+                        ❤️ {hearts.get(m) ?? 0}
+                      </button>
+                      {owner && (!direct || m.body?.author === viewer) && (
+                        <button
+                          type="button"
+                          onClick={() => act({ target: m, mode: "strip" })}
+                        >
+                          Obliterate reply
+                        </button>
+                      )}
+                    </div>
+                  )}
                   {m.root !== undefined && m.status === "live" &&
                     m.body?.author === viewer && (
                     <div>
@@ -653,6 +675,9 @@ export const FabriChat = pattern(
                       </button>
                     </div>
                   )}
+                  {m.status === "live" && m.file !== undefined && (
+                    <FilePreview name={m.file.name} file={m.file.file} />
+                  )}
                   {m.status === "live" && m.card !== undefined && (
                     <div style="margin-left:48px;margin-top:8px">
                       {m.card.item !== undefined && <span>{m.card.item}</span>}
@@ -665,25 +690,15 @@ export const FabriChat = pattern(
                 aria-label="Thread reply"
                 value={s.replyDraft}
                 oncf-input={keepReply(s)}
-                oncf-submit={() =>
-                  post({
-                    name,
-                    erase: false,
-                    text: s.replyDraft,
-                    inThread: true,
-                  })}
+                discloses={[title]}
+                oncf-submit={() => post({ erase: false, inThread: true })}
               />
               <button
                 type="button"
                 disabled={unavailable || editing ||
                   removing}
-                onClick={() =>
-                  post({
-                    name,
-                    erase: false,
-                    text: s.replyDraft,
-                    inThread: true,
-                  })}
+                discloses={[title]}
+                onClick={() => post({ erase: false, inThread: true })}
               >
                 Reply in thread
               </button>

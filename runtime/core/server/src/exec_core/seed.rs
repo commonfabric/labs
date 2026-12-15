@@ -66,30 +66,15 @@ impl BrowserBindings {
                     actor.filter(|_| per_user).map_or(0, partition),
                     &self.indexes[&k],
                 );
-                let public = labels.dictionary().public();
-                for (&field, column) in &def.fields {
-                    if per_user
-                        && spec.is_none()
-                        && empty_selection(plan, column)
-                        && let Some(principal) = actor
-                    {
-                        let claim = claim(IntegrityAtom::RepresentsPrincipal {
-                            subject: subject(principal),
-                        });
-                        row.field_labels.insert(field.0, class(labels, claim)?);
-                    }
-                    if let Some(c) = column.default {
-                        let Constant::Value { value, .. } = &plan.constants[c.0 as usize] else {
-                            return Err("Invalid state default".into());
-                        };
-                        let datum = commonfabric_core_exec::eval::constant_datum(value, &public);
-                        row.fields.insert(
-                            field.0,
-                            checked(client::encode_field(plan, column.ty.ty, &datum))?,
-                        );
-                    }
-                }
+                defaults(
+                    plan,
+                    def,
+                    labels,
+                    &mut row,
+                    actor.filter(|_| per_user && spec.is_none()),
+                )?;
                 if let Some(spec) = spec {
+                    let public = labels.dictionary().public();
                     let name = actor.map(subject);
                     let mut resolve = |r: RelationId| {
                         let each = plan
@@ -155,6 +140,81 @@ impl BrowserBindings {
         }
         Ok(rows)
     }
+}
+
+fn defaults(
+    plan: &ExecutablePlan,
+    def: &RelationDef,
+    labels: &LabelStore,
+    row: &mut Row,
+    actor: Option<PrincipalId>,
+) -> HostResult<()> {
+    let public = labels.dictionary().public();
+    for (&field, column) in &def.fields {
+        if empty_selection(plan, column)
+            && let Some(principal) = actor
+        {
+            let claim = claim(IntegrityAtom::RepresentsPrincipal {
+                subject: subject(principal),
+            });
+            row.field_labels.insert(field.0, class(labels, claim)?);
+        }
+        if let Some(c) = column.default {
+            let Constant::Value { value, .. } = &plan.constants[c.0 as usize] else {
+                return Err("Invalid state default".into());
+            };
+            let datum = commonfabric_core_exec::eval::constant_datum(value, &public);
+            row.fields.insert(
+                field.0,
+                checked(client::encode_field(plan, column.ty.ty, &datum))?,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A principal admitted after installation has no initial singleton on disk.
+/// LANG-12 and LANG-113 give that viewer a fresh user partition for Home
+/// wishes and user state. The first write persists the same row.
+pub(crate) fn user_singletons(
+    identity: &SpaceIdentity,
+    plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
+    actor: PrincipalId,
+    labels: &LabelStore,
+    rows: &mut Vec<ConfirmedRow>,
+) -> HostResult<()> {
+    let users = policy
+        .inputs
+        .values()
+        .map(|field| field.relation)
+        .filter(|relation| plan.relations[relation].scope == Scope::PerUser)
+        .collect::<BTreeSet<_>>();
+    for relation in users {
+        if rows.iter().any(|r| r.relation == relation) {
+            continue;
+        }
+        let id = state_id(
+            identity,
+            plan.header.lineage,
+            policy.instance,
+            relation,
+            Some(actor),
+        );
+        let mut row = empty(id, actor.0, partition(actor), &[]);
+        defaults(
+            plan,
+            &plan.relations[&relation],
+            labels,
+            &mut row,
+            Some(actor),
+        )?;
+        rows.push(ConfirmedRow {
+            relation,
+            row: row.into(),
+        });
+    }
+    Ok(())
 }
 
 // The writer can attest that a new user partition has no selected

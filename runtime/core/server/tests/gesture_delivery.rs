@@ -698,6 +698,27 @@ export default pattern((s: PatternState<Reader>) => {
 "#;
 
 #[tokio::test]
+async fn t_data_43_member_binding_and_scalar_defaults_share_a_scope() {
+    let source = MEMBERS
+        .replace(
+            "items: Members<Card>;",
+            r#"items: Members<Card>; title: Default<string, "Gallery">;"#,
+        )
+        .replace("<nav>", "<h1>{s.title}</h1><nav>");
+    let mut app = Harness::members(compile(&source), &[1, 2], None).await;
+    assert_eq!(app.view(0).one("h1").text, "Gallery");
+    assert_eq!(app.view(1).one("nav").text, "NoteNotePollPoll");
+    assert!(matches!(
+        app.fire(1, click("Note")).await.outcome,
+        Some(Outcome::Committed { .. })
+    ));
+    app.reload(0).await;
+    assert_eq!(app.view(0).one("h1").text, "Gallery");
+    assert_eq!(app.view(0).one("nav").text, "PinnedNotePollPoll");
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn t_share_13_forwarded_verbs_require_the_actors_ownership() {
     let source = MEMBERS
         .replace(
@@ -806,20 +827,35 @@ async fn direct_provider_edit_reaches_only_the_authorized_member_viewer() {
 
 #[tokio::test]
 async fn reviewed_owner_write_consumes_one_durable_claim() {
-    reviewed_commit(false, false).await;
+    reviewed_commit(Reception::Export).await;
 }
 
 #[tokio::test]
 async fn t_label_38_t_client_24_template_review_commits_once_over_the_socket() {
-    reviewed_commit(true, false).await;
+    reviewed_commit(Reception::Template).await;
 }
 
 #[tokio::test]
 async fn t_client_24_disclosed_title_changed_before_commit() {
-    reviewed_commit(true, true).await;
+    reviewed_commit(Reception::Rename).await;
 }
 
-async fn reviewed_commit(reviewed: bool, rename: bool) {
+#[tokio::test]
+async fn t_client_67_template_checks_the_exact_signed_component_record() {
+    reviewed_commit(Reception::Input).await;
+}
+
+enum Reception {
+    Export,
+    Template,
+    Rename,
+    Input,
+}
+
+async fn reviewed_commit(case: Reception) {
+    let reviewed = !matches!(case, Reception::Export);
+    let rename = matches!(case, Reception::Rename);
+    let component = matches!(case, Reception::Input);
     fn now() -> u64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -854,6 +890,21 @@ async fn reviewed_commit(reviewed: bool, rename: bool) {
         type State={title:Default<string,"Room">; notes:TrustedActionWrite<{text:string}[],typeof save>;saved:Cfc<TrustedActionWrite<Default<string,"">,typeof save>,{ownerPrincipal:CurrentPrincipal}>};
         const save=handler<{},State>((_,s)=>{s.saved="saved";s.notes.push({text:"one"});});
         export default pattern((s:PatternState<State>)=>({save:save(s),saved:s.saved,[UI]:<div>{s.title}<button discloses={[s.title]} onClick={save(s)}>Save</button></div>}));"#
+    } else {
+        source
+    };
+    let component_source;
+    let source = if component {
+        component_source = source
+            .replace(
+                "handler<{},State>((_,s)=>{s.saved=\"saved\";",
+                "handler<{detail:{value:string}},State>(({detail},s)=>{s.saved=detail.value;",
+            )
+            .replace(
+                "<button discloses={[s.title]} onClick={save(s)}>Save</button>",
+                "<cf-input discloses={[s.title]} oncf-submit={save(s)} />",
+            );
+        component_source.as_str()
     } else {
         source
     };
@@ -936,11 +987,21 @@ async fn reviewed_commit(reviewed: bool, rename: bool) {
     let mut replay = None;
     let mut accepted = None;
     let mut denied = None;
+    let inputs = if component {
+        json!({"0":"detail"})
+    } else {
+        json!({})
+    };
+    let signed = if component {
+        json!({"detail":"saved"})
+    } else {
+        json!({})
+    };
     for restart in [false, true] {
         let settings =
             serde_json::from_value(json!({"max_unspent_reviews":2,"reviewed_actions": [{
                 "plan": hash, "verb": binding, "template": template,
-                "action": action, "purpose": "save", "inputs": {}
+                "action": action, "purpose": "save", "inputs": inputs
             }]}))
             .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -982,6 +1043,20 @@ async fn reviewed_commit(reviewed: bool, rename: bool) {
             }
             let invoke = async |ws: &mut socket::Socket, n: u8, evidence: Option<Vec<u8>>| {
                 let mounted = reviewed && n != 12;
+                let arguments = if component {
+                    use commonfabric_core_store::schema::Value;
+                    let text = Value::text(&"saved".into());
+                    let detail = match n {
+                        13 => text,
+                        14 => Value::Record([(1, text)].into()),
+                        15 => Value::Record([(0, text), (1, Value::Unit)].into()),
+                        16 => Value::Record([(0, Value::text(&"other".into()))].into()),
+                        _ => Value::Record([(0, text)].into()),
+                    };
+                    commonfabric_core_abi::space::arguments(&[(0, detail)].into()).unwrap()
+                } else {
+                    vec![0; 4]
+                };
                 let m = EventMessage {
                     space: space.to_vec(),
                     instance: instance.to_vec(),
@@ -989,7 +1064,7 @@ async fn reviewed_commit(reviewed: bool, rename: bool) {
                     client_event_id: vec![n; 32],
                     plan: mounted.then_some(compiled.plan_hash),
                     created_at_ms: now() as f64,
-                    arguments: vec![0; 4],
+                    arguments,
                     evidence,
                     session_values: if mounted { vec![0; 4] } else { vec![] },
                     owning_row: None,
@@ -1060,7 +1135,7 @@ async fn reviewed_commit(reviewed: bool, rename: bool) {
                     "plan_hash": hash, "template_hash": surface, "action_node": action,
                     "instance": hex(&instance), "owning_row": owner,
                     "positions": {"space": position}, "disclosed_digest": digest,
-                    "user_inputs": {}, "nonce": hex(&nonce), "gesture_time": now()
+                    "user_inputs": signed, "nonce": hex(&nonce), "gesture_time": now()
                 })
                 .to_string();
                 let signature = key(signer)
@@ -1083,6 +1158,21 @@ async fn reviewed_commit(reviewed: bool, rename: bool) {
             if reviewed {
                 let tool = invoke(&mut ws, 12, Some(proof.clone())).await;
                 assert!(matches!(tool, Outcome::Refused { .. }), "{tool:?}");
+            }
+            if component {
+                // The wire schema rejects unknown fields before evidence is checked.
+                for (n, expected) in [
+                    (13, ReasonClass::Evidence),
+                    (14, ReasonClass::Invalid),
+                    (15, ReasonClass::Invalid),
+                    (16, ReasonClass::Evidence),
+                ] {
+                    let outcome = invoke(&mut ws, n, Some(proof.clone())).await;
+                    assert!(
+                        matches!(&outcome,Outcome::Refused{reason} if reason.class() == expected),
+                        "{n} {outcome:?}"
+                    );
+                }
             }
             for (n, input) in [
                 (4, None),

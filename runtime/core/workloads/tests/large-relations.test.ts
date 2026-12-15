@@ -6,7 +6,6 @@
 import { expect } from "@std/expect";
 import { join, resolve } from "@std/path";
 
-import { rows } from "@commonfabric/pattern-language/fidelity/fabrichat";
 import {
   afterAll,
   beforeAll,
@@ -16,8 +15,15 @@ import {
 
 import { seed } from "../../../../base/pattern-language/fidelity/topics/test/snapshot.ts";
 import { connectDirectory } from "../../../row-client/demo/session.ts";
-import { chrome, run } from "../../../row-client/integration/browser.ts";
-import { messages } from "../../../row-client/scripts/bench-chat.ts";
+import {
+  bindFixture,
+  chrome,
+} from "../../../row-client/integration/browser.ts";
+import {
+  messages,
+  roomEntry,
+  roomRows,
+} from "../../../row-client/scripts/bench-chat.ts";
 import {
   browserSample,
   calibrate,
@@ -52,33 +58,7 @@ function conversation() {
   expect(history.filter((row) => row.relation === "bodies")).toHaveLength(
     historySize,
   );
-  return [
-    ...rows.filter((row) => !["bodies", "messages"].includes(row.relation))
-      .map((row) => ({ ...row, singleton: false })),
-    {
-      relation: "/PerUser",
-      fields: { profile: { 0: "Mira", 1: { context: "principal" } } },
-      attest: ["profile"],
-    },
-    ...history,
-  ];
-}
-
-/** Configures the benchmark window in a private copy of the stock pattern. */
-async function chatEntry(dir: string, count: number) {
-  const source = resolve(core, "../../patterns-row/system/fabrichat");
-  if (count === 30) return join(source, "main.tsx");
-  const copy = join(dir, "fabrichat");
-  await run("cp", ["-R", source, copy]);
-  const path = join(copy, "rows.tsx");
-  const text = await Deno.readTextFile(path);
-  const setting = "count: PerSession<Default<number, 30>>";
-  expect(text).toContain(setting);
-  await Deno.writeTextFile(
-    path,
-    text.replace(setting, setting.replace("30", String(count))),
-  );
-  return join(copy, "main.tsx");
+  return [...roomRows(false), ...history];
 }
 
 describe("large-relations", () => {
@@ -103,6 +83,7 @@ describe("large-relations", () => {
       join(temp, name + "-plan-" + size),
       release,
       entry,
+      name === "chat" ? resolve(entry, "../..") : undefined,
     );
     const space = await install(
       join(temp, name + "-" + size),
@@ -112,6 +93,13 @@ describe("large-relations", () => {
       app,
       name === "chat" ? conversation() : [],
       2,
+      name === "chat"
+        ? await compile(
+          join(temp, "home-plan-" + size),
+          release,
+          resolve(core, "../../patterns-row/system/home/main.tsx"),
+        )
+        : undefined,
     );
     const term = "Destination";
     let root!: Demo["root"];
@@ -166,7 +154,7 @@ describe("large-relations", () => {
 
   for (const count of [30, 50]) {
     it(`opens the last ${count} of 10,000 FabriChat messages and commits sends`, async () => {
-      const room = await fixture("chat", count, await chatEntry(temp, count));
+      const room = await fixture("chat", count, await roomEntry(temp, count));
       await room.serve("server", true, async (url) => {
         const samples = await wire(room, url, 1, refused);
         expect(samples["chat.commit"]).toBeDefined();
@@ -178,11 +166,7 @@ describe("large-relations", () => {
       );
       const visit = (url: string, send: boolean) =>
         chrome(async (page) => {
-          await page.addInitScript(({ url, value }) => {
-            if (location.origin === url) {
-              sessionStorage.setItem("row-fixture", value);
-            }
-          }, { url, value: room.credentials(0) });
+          await bindFixture(page, url, room.credentials(0));
           const opened = page.waitForEvent("websocket");
           await page.goto(url + "/?viewer=0");
           const socket = await opened;
@@ -196,10 +180,15 @@ describe("large-relations", () => {
             await page.locator("footer cf-textarea textarea").fill(
               "Chrome send",
             );
+            await page.getByRole("button", { name: "Send", exact: true })
+              .click();
             await commitGesture(
               socket,
               () =>
-                page.getByRole("button", { name: "Send", exact: true }).click(),
+                page.locator("dialog").getByRole("button", {
+                  name: "Confirm",
+                  exact: true,
+                }).click(),
             );
             expected.shift();
             expected.push("Chrome send");

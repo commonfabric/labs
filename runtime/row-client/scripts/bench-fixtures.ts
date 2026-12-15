@@ -4,11 +4,9 @@ import { join, resolve } from "@std/path";
 
 import { sha256 } from "@commonfabric/content-hash";
 import { searchText } from "@commonfabric/pattern-language";
-import { rows } from "@commonfabric/pattern-language/fidelity/fabrichat";
 
 import { connectDirectory } from "../demo/session.ts";
-import { run } from "../integration/browser.ts";
-import { chatLayout, messages } from "./bench-chat.ts";
+import { chatLayout, messages, roomEntry, roomRows } from "./bench-chat.ts";
 import { compile, install, type SeedRow, tools } from "./bench-install.ts";
 import { checkVotes, type Scenario, seedPoll } from "./bench-stress.ts";
 import {
@@ -97,14 +95,7 @@ const home = [
     fields: { name: "Garden", did: "garden", role: "owner", membershipId: "" },
   },
 ];
-const chat = [
-  ...rows.map((row) => ({ ...row, singleton: false })),
-  {
-    relation: "/PerUser",
-    fields: { profile: { 0: "Mira", 1: { context: "principal" } } },
-    attest: ["profile"],
-  },
-];
+const chat = roomRows(true);
 const entries = {
   home: "system/home/main.tsx",
   chat: "system/fabrichat/main.tsx",
@@ -113,26 +104,14 @@ const entries = {
   topics: "../base/pattern-language/fidelity/topics/main.tsx",
 };
 
-const emptyRoom = chat.filter((row) =>
-  row.relation !== "bodies" && row.relation !== "messages"
-);
+const emptyRoom = roomRows(false);
 
 /** Compiles the scale variant in a private copy, keeping the room UI and send verb. */
 async function windowedChat(temp: string, partitioned: boolean) {
   const dir = join(temp, partitioned ? "partitioned" : "windowed");
-  await run("cp", [
-    "-R",
-    resolve(core, "../../patterns-row/system/fabrichat"),
-    dir,
-  ]);
-  const path = join(dir, "rows.tsx");
-  const source = await Deno.readTextFile(path);
-  let changed = source.replace(
-    "count: PerSession<Default<number, 30>>",
-    "count: PerSession<Default<number, 50>>",
-  );
-  if (changed === source) throw new Error("Unexpected chat window declaration");
-  const entry = join(dir, "main.tsx");
+  const entry = await roomEntry(dir, 50);
+  const path = resolve(entry, "../rows.tsx");
+  let changed = await Deno.readTextFile(path);
   if (partitioned) {
     // Each collection requires a distinct row type. An archived top-level
     // message has no thread, quote, deletion or attachment.
@@ -249,7 +228,12 @@ export async function prepare(
       const entry = target !== name
         ? await windowedChat(temp, target === "partitioned-chat")
         : resolve(core, "../../patterns-row", entries[name]);
-      app = await compile(join(temp, "build-" + target), release, entry);
+      app = await compile(
+        join(temp, "build-" + target),
+        release,
+        entry,
+        name === "chat" ? resolve(entry, "../..") : undefined,
+      );
       compiled.set(target, app);
     }
     const topics = name === "topics"
@@ -271,6 +255,16 @@ export async function prepare(
       : name === "poll"
       ? poll
       : [];
+    if (name === "chat" && !compiled.has("home")) {
+      compiled.set(
+        "home",
+        await compile(
+          join(temp, "build-home"),
+          release,
+          resolve(core, "../../patterns-row", entries.home),
+        ),
+      );
+    }
     const installed = await install(
       join(temp, key),
       server,
@@ -279,6 +273,7 @@ export async function prepare(
       app,
       rows,
       users,
+      name === "chat" ? compiled.get("home") : undefined,
     );
     const { space, signers } = installed;
     const optionRelation = name === "poll" ? app.relation("options") : 0;

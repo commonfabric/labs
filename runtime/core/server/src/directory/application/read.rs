@@ -46,7 +46,7 @@ impl Read {
             return None;
         }
         let image = self.recipient.views(sub)?;
-        image.iter().find_map(|((id, _), output)| {
+        let root = image.iter().find_map(|((id, _), output)| {
             if id.0 != at.view && !(self.delivery.is_some() && self.slot == *id) {
                 return None;
             }
@@ -54,22 +54,57 @@ impl Read {
                 r.id.as_bytes() == &at.row
                     || (at.row == [0; 32] && output.rows.len() == 1 && self.slot == *id)
             })?;
-            let mut value = row.fields.get(&at.column)?.value.as_ref()?;
-            use commonfabric_core_store::schema::Value;
-            for index in &at.path {
-                value = match value {
-                    Value::Record(record) => record.get(index)?,
-                    Value::Array(items) => items.get(*index as usize)?.as_ref()?,
-                    Value::Union(tag, Some(item)) if tag == index => item,
-                    _ => return None,
-                };
+            row.fields.get(&at.column)
+        });
+        // EFFECT-59: a singleton child is displayed at its owning list
+        // occurrence. Check only the child window actually sent, never the
+        // bound source rows. A fresh release repeats the check at fetch time.
+        let children = self.recipient.mounts(sub).iter().filter_map(|mount| {
+            if mount.view.0 != at.view
+                || !(mount.row.as_bytes() == &at.row
+                    || at.row == [0; 32]
+                        && mount.parent == 0
+                        && image.get(&(self.slot, 0)).is_some_and(
+                            |output| matches!(output.rows.as_slice(), [row] if row.id == mount.row),
+                        ))
+            {
+                return None;
             }
-            if let Value::Blob(file) = value {
-                Some(file.as_ref())
-            } else {
-                None
+            let changes = mount.changes.get(&(mount.view, 0))?;
+            let mut rows = changes.iter().filter_map(|edit| match edit {
+                views::Edit::Update {
+                    support: None,
+                    fields,
+                    ..
+                } => Some(fields),
+                _ => None,
+            });
+            let row = rows.next()?;
+            if rows.next().is_some() {
+                return None;
             }
-        })
+            row.get(&at.column)?.as_ref()
+        });
+        let mut fields = root.into_iter().chain(children);
+        let field = fields.next()?;
+        if fields.any(|other| other.value != field.value) {
+            return None;
+        }
+        let mut value = field.value.as_ref()?;
+        use commonfabric_core_store::schema::Value;
+        for index in &at.path {
+            value = match value {
+                Value::Record(record) => record.get(index)?,
+                Value::Array(items) => items.get(*index as usize)?.as_ref()?,
+                Value::Union(tag, Some(item)) if tag == index => item,
+                _ => return None,
+            };
+        }
+        if let Value::Blob(file) = value {
+            Some(file.as_ref())
+        } else {
+            None
+        }
     }
 
     pub fn new(

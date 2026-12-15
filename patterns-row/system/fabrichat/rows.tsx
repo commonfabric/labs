@@ -13,29 +13,21 @@ import {
   type PerSession,
   type PerUser,
   type Principal,
+  principalOf,
+  type RequiresOwner,
+  type TrustedActionWrite,
   UI,
   type Verb,
   type Wish,
-  type WriteAuthorizedBy,
+  type WritePolicyAnyOf,
 } from "@commonfabric/pattern-language";
 
+import type { Entry } from "../fabrifile/main.tsx";
+import { isSingleEmoji } from "./logic.ts";
 import type { Attachment } from "./pieces.tsx";
 
 /** Stamps the issuer and restricts a field to the declared handlers. */
-type Reviewed<T, Writer> = AuthoredByCurrentUser<WriteAuthorizedBy<T, Writer>>;
-
-/** A room label is computed from the placement's public minimum. */
-export type Place = { kind: "group"; title: string } | {
-  kind: "direct";
-  peer: string;
-} | { kind: "shared"; container: string };
-
-/** A fixture owner identifies the moderator of a nondirect room. */
-export interface Room {
-  key: string;
-  place: Place;
-  owner: Principal;
-}
+type Reviewed<T, Writer> = AuthoredByCurrentUser<TrustedActionWrite<T, Writer>>;
 
 /** One piece in the shared attachment picker. */
 export interface Card {
@@ -50,7 +42,12 @@ export interface Card {
 interface Body {
   author: Reviewed<Principal, typeof submit>;
   name: Reviewed<string, typeof submit>;
-  text: Reviewed<string, readonly [typeof submit, typeof obliterate]>;
+  text: AuthoredByCurrentUser<
+    WritePolicyAnyOf<string, [
+      TrustedActionWrite<unknown, typeof submit>,
+      TrustedActionWrite<unknown, typeof obliterate>,
+    ]>
+  >;
 }
 
 /** A tombstone keeps its location and time. Obliteration also clears the byline. */
@@ -66,6 +63,8 @@ export interface Message {
   quote?: Message;
   root?: Message;
   card?: Card;
+  file?: SharedFile;
+  threadTitle?: TrustedActionWrite<string, typeof retitleThread>;
 }
 
 /** A roster entry is keyed by actor within one room. */
@@ -81,15 +80,13 @@ interface Reaction {
   emoji: AuthoredByCurrentUser<string>;
 }
 
-/** An invitation for one principal in the readable catalog. */
-export interface Offer {
-  room: string;
-  recipient: Principal;
-  sender: AuthoredByCurrentUser<Principal>;
-}
+/** A file is posted by copying its receipt-bound reference from the user's drafts. */
+interface SharedFile extends Entry {}
+
+export interface PendingFile extends Entry {}
 
 /** Public identity resolved in the viewer's home. */
-interface SelectedProfile {
+export interface SelectedProfile {
   /** Owner of the name. */
   principal: Principal;
 
@@ -102,22 +99,29 @@ export function displayName(
   profile: SelectedProfile | undefined,
   actor: Principal,
 ) {
-  return profile !== undefined && profile.principal === actor
+  return profile !== undefined && profile.principal === actor &&
+      principalOf(profile.principal, "represents-principal") === actor
     ? profile.name.trim()
     : "";
 }
 
 /** Shared rows, personal selections and session editors. */
 export interface Chat {
-  offers: Default<Offer[], []>;
-  rooms: Default<Room[], []>;
+  title: TrustedActionWrite<Default<string, "Design studio">, typeof retitle>;
+  direct: Default<string, "group">;
+  uploads: PerUser<Default<PendingFile[], []>>;
+  files: Default<SharedFile[], []>;
   bodies: Default<Body[], []>;
   messages: Default<Message[], []>;
   cards: Default<Card[], []>;
-  reactions: Default<Reaction[], []>;
+  reactions: WritePolicyAnyOf<Default<Reaction[], []>, [
+    TrustedActionWrite<unknown, typeof react>,
+    TrustedActionWrite<unknown, typeof submit>,
+    TrustedActionWrite<unknown, typeof obliterate>,
+  ]>;
   members: Default<Member[], []>;
-  profile?: Wish<SelectedProfile, "home", "profile">;
-  current: PerUser<Default<string, "studio">>;
+  profile?: Wish<SelectedProfile, "home", "chatProfile">;
+  current: Default<string, "studio">;
   count: PerSession<Default<number, 30>>;
   thread?: PerUser<Message>;
   quote?: PerUser<Message>;
@@ -133,22 +137,6 @@ export interface Chat {
 export interface Change {
   detail: { value: string };
 }
-
-/** Adapts each catalog entry to the room selector. */
-export const Placement = pattern((s: PatternState<{ room: Room }>) => {
-  const p = s.room.place;
-  return {
-    [UI]: (
-      <span>
-        {p.kind === "group"
-          ? "# " + p.title
-          : p.kind === "direct"
-          ? "● " + p.peer
-          : "↗ " + p.container}
-      </span>
-    ),
-  };
-});
 
 /** Shows the room catalog content below the independently mounted provider. */
 export const Preview = pattern((s: PatternState<{ card: Card }>) => {
@@ -207,14 +195,13 @@ export const MessageRow = pattern((
   [UI]: (
     <article style="display:flex;gap:10px;margin-top:12px">
       {m.name !== "" && (
-        <cf-profile-badge
+        <span
           role="img"
           aria-label={m.name}
-          variant="circle"
-          size="sm"
-          fallbackName={m.name}
-          noNavigate
-        />
+          style="width:28px;height:28px;line-height:28px;text-align:center;border-radius:50%;background-color:#e1eaff;color:#315cc8"
+        >
+          {m.name.slice(0, 1)}
+        </span>
       )}
       <div style="flex-grow:1;min-width:0">
         <strong>{m.own ? "You" : m.name}</strong>{" "}
@@ -242,14 +229,14 @@ export const MessageRow = pattern((
 
 interface Write {
   erase: boolean;
-  text: string;
   inThread: boolean;
-  /** Display snapshot from the wish. Authorship always comes from the issuer. */
-  name: string;
 }
 
 type Submission = Pick<
   Chat,
+  | "uploads"
+  | "files"
+  | "profile"
   | "draft"
   | "replyDraft"
   | "messages"
@@ -270,7 +257,9 @@ export const submit: (state: Submission) => Verb<Write> = handler<
   Write,
   Submission
 >(
-  ({ erase, text, inThread, name }, s, { issuer, time }) => {
+  ({ erase, inThread }, s, { issuer, time }) => {
+    const name = displayName(s.profile, issuer);
+    const text = inThread ? s.replyDraft : s.draft;
     if (!erase && s.pending !== undefined) {
       throw new Error("Finish removal first.");
     }
@@ -292,6 +281,8 @@ export const submit: (state: Submission) => Verb<Write> = handler<
         body.text = "";
         edit.status = "deleted";
         edit.card = undefined;
+        if (edit.file !== undefined) s.files.remove(edit.file);
+        edit.file = undefined;
         edit.quote = undefined;
         edit.edited = false;
         s.pending = undefined;
@@ -300,7 +291,9 @@ export const submit: (state: Submission) => Verb<Write> = handler<
         }
         return;
       }
-      if (text.trim() === "" && edit.card === undefined) {
+      if (
+        text.trim() === "" && edit.card === undefined && edit.file === undefined
+      ) {
         throw new Error("Empty message.");
       }
       body.text = text;
@@ -308,9 +301,10 @@ export const submit: (state: Submission) => Verb<Write> = handler<
       s.editing = undefined;
     } else {
       const root = inThread ? s.thread : undefined;
-      const quote = s.quote;
-      const card = s.picked;
-      if (text.trim() === "" && card === undefined) {
+      const quote = inThread ? undefined : s.quote;
+      const card = inThread ? undefined : s.picked;
+      const upload = inThread ? undefined : s.uploads.at(0);
+      if (text.trim() === "" && card === undefined && upload === undefined) {
         throw new Error("Empty message.");
       }
       if (
@@ -335,7 +329,12 @@ export const submit: (state: Submission) => Verb<Write> = handler<
       s.bodies.push({ name, author: issuer, text });
       const body = s.bodies.at(-1);
       if (body === undefined) throw new Error("No body.");
+      if (upload !== undefined) {
+        s.files.push({ name: upload.name, file: upload.file });
+        s.uploads.remove(upload);
+      }
       s.messages.push({
+        file: upload === undefined ? undefined : s.files.at(-1),
         replies: 0,
         room: key,
         body,
@@ -348,54 +347,129 @@ export const submit: (state: Submission) => Verb<Write> = handler<
         card,
       });
     }
+    if (!inThread) {
+      s.picked = undefined;
+      s.quote = undefined;
+    }
     if (inThread) s.replyDraft = "";
     else s.draft = "";
-    s.picked = undefined;
-    s.quote = undefined;
   },
 );
 
 type Moderation = Pick<
   Chat,
-  "rooms" | "messages" | "pending" | "current" | "reactions" | "bodies"
+  | "direct"
+  | "files"
+  | "messages"
+  | "pending"
+  | "current"
+  | "reactions"
+  | "bodies"
 >;
 
 /** Removes the authored row and records the acting moderator on the tombstone. */
 export const obliterate: (state: Moderation) => Verb<{ confirm: boolean }> =
-  handler<{ confirm: boolean }, Moderation>(({ confirm }, s, { issuer }) => {
-    if (!confirm) return;
-    const m = s.pending;
-    if (m === undefined) throw new Error("Choose a message.");
+  handler<RequiresOwner<{ confirm: boolean }>, Moderation>(
+    ({ confirm }, s, { issuer }) => {
+      if (!confirm) return;
+      const m = s.pending;
+      if (m === undefined) throw new Error("Choose a message.");
 
-    const body = m.body;
-    if (body === undefined) throw new Error("No author.");
-    const key = s.current;
-    const room = s.rooms.find((r) => r.key === key);
-    if (
-      !s.messages.includes(m) || room === undefined || m.room !== room.key ||
-      (m.status !== "live" && m.status !== "deleted")
-    ) throw new Error("Message unavailable.");
-    if (room.place.kind === "direct") {
-      if (body.author !== issuer) {
-        throw new Error("Only the author can remove this message.");
+      const body = m.body;
+      if (body === undefined) throw new Error("No author.");
+      const key = s.current;
+
+      if (
+        !s.messages.includes(m) || m.room !== key ||
+        (m.status !== "live" && m.status !== "deleted")
+      ) throw new Error("Message unavailable.");
+      if (s.direct === "direct") {
+        if (body.author !== issuer) {
+          throw new Error("Only the author can remove this message.");
+        }
       }
-    } else if (room.owner !== issuer) {
-      throw new Error("Only the owner can remove this message.");
-    }
-    body.text = "";
-    m.body = undefined;
-    s.bodies.remove(body);
-    m.status = "obliterated";
-    m.moderatedBy = issuer;
-    s.pending = undefined;
+      body.text = "";
+      m.body = undefined;
+      s.bodies.remove(body);
+      m.status = "obliterated";
+      m.moderatedBy = issuer;
+      s.pending = undefined;
 
-    m.card = undefined;
-    m.quote = undefined;
-    m.edited = false;
-    for (const r of s.reactions.filter((r) => r.message === m)) {
-      s.reactions.remove(r);
-    }
-  });
+      m.card = undefined;
+      if (m.file !== undefined) s.files.remove(m.file);
+      m.file = undefined;
+      m.quote = undefined;
+      m.edited = false;
+      for (const r of s.reactions.filter((r) => r.message === m)) {
+        s.reactions.remove(r);
+      }
+    },
+  );
 
 /** The message surface used by both conversation lists. */
 export default MessageRow;
+
+type TitleState = Pick<Chat, "title" | "direct">;
+/** Group names are changed on an owner-reviewed surface. */
+export const retitle: (s: TitleState) => Verb<Change> = handler<
+  RequiresOwner<Change>,
+  TitleState
+>(({ detail }, s) => {
+  const title = detail.value.trim();
+  if (title === "" || s.direct === "direct") {
+    throw new Error("Enter a group name.");
+  }
+  s.title = title;
+});
+
+type ReactionState = Pick<
+  Chat,
+  "current" | "messages" | "reactions" | "members" | "profile"
+>;
+type ReactionEvent = { message: Message; emoji: string };
+/** Toggles one issuer’s reaction to a live message. */
+export const react: (s: ReactionState) => Verb<ReactionEvent> = handler<
+  ReactionEvent,
+  ReactionState
+>(
+  ({ message, emoji }, s, { issuer }) => {
+    const name = displayName(s.profile, issuer);
+    const m = message;
+    if (
+      !s.messages.includes(m) || m.status !== "live" || m.room !== s.current ||
+      name === ""
+    ) throw new Error("Reaction unavailable.");
+    if (!isSingleEmoji(emoji)) {
+      throw new Error("Choose one emoji.");
+    }
+
+    const old = s.reactions.find((r) =>
+      r.message === m && r.actor === issuer && r.emoji === emoji
+    );
+    if (old !== undefined) s.reactions.remove(old);
+    else {
+      const key = s.current;
+      if (!s.members.some((p) => p.room === key && p.actor === issuer)) {
+        s.members.push({ room: s.current, actor: issuer, name });
+      }
+      s.reactions.push({ message: m, actor: issuer, emoji });
+    }
+  },
+);
+
+type ThreadTitleState = Pick<Chat, "thread" | "messages" | "current">;
+
+/** A writer can retitle only a root in the current room. */
+export const retitleThread: (s: ThreadTitleState) => Verb<Change> = handler<
+  Change,
+  ThreadTitleState
+>(({ detail }, s) => {
+  const root = s.thread;
+  if (
+    root === undefined || !s.messages.includes(root) ||
+    root.room !== s.current || root.root !== undefined
+  ) throw new Error("Open a thread first.");
+  const name = detail.value.trim();
+  if (name === "") throw new Error("Enter a thread title.");
+  root.threadTitle = name;
+});

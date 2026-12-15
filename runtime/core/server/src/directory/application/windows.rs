@@ -384,6 +384,11 @@ fn application(
                 }
             }
             Capture::Constant { constant } => eval.constant(constant, labels).ok()?,
+            Capture::Compute { function } => {
+                eval.computed_capture(function, Some(row), labels, 16_777_216)
+                    .ok()?
+                    .0
+            }
             Capture::Collection { relation } => {
                 relations.insert(relation);
                 continue;
@@ -425,6 +430,7 @@ fn application(
 pub(in crate::directory) struct Action {
     pub disclosed: BTreeMap<String, String>,
     pub inputs: BTreeMap<u32, String>,
+    pub input_wrappers: BTreeMap<u32, u32>,
     pub captures: BTreeMap<u32, Datum>,
     pub positions: Positions,
 }
@@ -477,13 +483,25 @@ impl Live {
             window: Default::default(),
         };
         let labels = &mut projection.labels;
+        let controls = self
+            .application
+            .mounts
+            .borrow()
+            .get(peer, 0, instance, installed.hash)?;
+        ui::apply_controls(
+            &controls,
+            plan,
+            &projection.policy,
+            &mut projection.world,
+            labels,
+        )?;
         let (caller, display) = projection
             .policy
             .session(&projection.session, 0, labels)
             .ok()?;
         let bindings = Default::default();
         let authority = Default::default();
-        let eval = Evaluator::new(
+        let mut eval = Evaluator::new(
             &verified,
             &projection.world,
             &caller,
@@ -491,7 +509,18 @@ impl Live {
             &bindings,
             &authority,
         );
-        let image = ui::view_image(plan, &request, &eval, &display, labels, false)?;
+        let members = ui::collection(self, &installed, labels)?;
+        if let Some(members) = &members {
+            eval.query_bindings = Some(members);
+        }
+        let image = ui::view_image(
+            plan,
+            &request,
+            &eval,
+            &display,
+            labels,
+            ui::is_directory(&installed),
+        )?;
         let owners = projected::owners(&eval, &request, display, &image, labels).ok()?;
         let mut selected = owners.iter().filter(|(tid, row)| {
             *tid == id
@@ -518,11 +547,28 @@ impl Live {
             };
             disclosed.insert(hole.0.to_string(), shown);
         }
+        let TypeDef::Row { fields } = &plan.types[event.argument_row_type.0 as usize] else {
+            return None;
+        };
         let mut inputs = BTreeMap::new();
+        let mut input_wrappers = BTreeMap::new();
         let mut captures = BTreeMap::new();
         for (field, argument) in &event.arguments {
             match argument {
                 EventArgument::Payload { name } => {
+                    // CLIENT-67. The same typed component event as the browser
+                    // can carry one signed scalar inside a detail record.
+                    if let TypeDef::Record { fields: nested } =
+                        &plan.types[fields.get(field)?.ty.0 as usize]
+                    {
+                        let (&key, inner) = nested.first_key_value()?;
+                        if nested.len() != 1
+                            || !matches!(plan.types[inner.ty.0 as usize], TypeDef::String)
+                        {
+                            return None;
+                        }
+                        input_wrappers.insert(field.0, key);
+                    }
                     inputs.insert(field.0, String::from_utf16(&name.to_utf16()).ok()?);
                 }
                 EventArgument::Column { field: column } => {
@@ -538,6 +584,7 @@ impl Live {
         Some(Action {
             disclosed,
             inputs,
+            input_wrappers,
             captures,
             positions: projection.positions,
         })

@@ -2,7 +2,7 @@
 
 import { test } from "@commonfabric/pattern-language/test";
 
-import { RoomDirectory } from "./manager.tsx";
+import { RoomDirectory } from "./directory.tsx";
 
 /** Equal timestamps put the most recently listed conversation first. */
 export const newest =

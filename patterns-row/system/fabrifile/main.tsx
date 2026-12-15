@@ -13,10 +13,31 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-interface Entry {
+/** One named reference in the space that received the bytes. */
+export interface Entry {
   name: string;
   file: BlobRef;
 }
+
+/** Renders the same room-scoped reference in a library or a message. */
+export const FilePreview = pattern((entry: PatternState<Entry>) => ({
+  [UI]: (
+    <div>
+      <strong>{entry.name}</strong>
+      <span>{entry.file.type} · {entry.file.size} bytes</span>
+      {entry.file.type.startsWith("image/") && (
+        <img src={entry.file} alt={entry.name} />
+      )}
+      {entry.file.type.startsWith("video/") && (
+        <video src={entry.file} controls />
+      )}
+      {entry.file.type.startsWith("audio/") && (
+        <audio src={entry.file} controls />
+      )}
+      <cf-file src={entry.file} name={entry.name} />
+    </div>
+  ),
+}));
 
 type Library = { files: PerSpace<Default<Entry[], []>> };
 
@@ -47,18 +68,7 @@ export const FabriFile = pattern((state: PatternState<Library>) => {
         <ul>
           {state.files.map((entry) => (
             <li>
-              <strong>{entry.name}</strong>
-              <span>{entry.file.type} · {entry.file.size} bytes</span>
-              {entry.file.type.startsWith("image/") && (
-                <img src={entry.file} alt={entry.name} />
-              )}
-              {entry.file.type.startsWith("video/") && (
-                <video src={entry.file} controls />
-              )}
-              {entry.file.type.startsWith("audio/") && (
-                <audio src={entry.file} controls />
-              )}
-              <cf-file src={entry.file} name={entry.name} />
+              <FilePreview name={entry.name} file={entry.file} />
               <button
                 type="button"
                 aria-label={`Remove ${entry.name}`}

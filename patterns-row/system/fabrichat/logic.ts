@@ -17,6 +17,11 @@ export interface ViewItem {
   };
 }
 
+/** Accepts one Unicode recommended emoji sequence, including joined sequences. */
+export function isSingleEmoji(text: string): boolean {
+  return /^\p{RGI_Emoji}$/v.test(text);
+}
+
 /** Thread-only replies stay out of the main conversation. */
 export function isInMain(reply: ViewItem["replyTo"]): boolean {
   return reply === undefined || reply.shownIn !== "thread";
@@ -29,8 +34,7 @@ export function isRoot(reply: ViewItem["replyTo"]): boolean {
 
 /** Bounds a requested window to the number of messages available. */
 export function windowCount(requested: number, max: number): number {
-  // Only finite IEEE 754 values have a zero difference with themselves.
-  return requested - requested === 0
+  return Number.isFinite(requested)
     ? Math.min(Math.max(0, Math.floor(requested)), max)
     : 0;
 }
@@ -86,6 +90,7 @@ interface Input {
 /** Exposes the reader's display projections without granting write access. */
 export const ConversationView = pattern((s: PatternState<Input>) => {
   return {
+    validReaction: isSingleEmoji(s.text),
     marks: sameNameMarks(s.people),
     excerpt: threadExcerpt(s.text),
     window: windowSlice(s.length, s.newest, s.count ?? 0),

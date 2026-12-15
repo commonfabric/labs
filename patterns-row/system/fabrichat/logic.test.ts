@@ -360,3 +360,21 @@ export const nonpositive =
       }),
     ];
   });
+
+/** LANG-117 matches one whole Unicode emoji, including composed sequences. */
+export const emoji =
+  test("rejects concatenated emoji, incomplete flags and trailing text", (t) => {
+    const ada = t.owner("Ada");
+    const family = ConversationView({ text: "👩‍👩‍👧‍👦" });
+    const flag = ConversationView({ text: "🇨🇭" });
+    const half = ConversationView({ text: "🇨" });
+    const two = ConversationView({ text: "👍❤️" });
+    const text = ConversationView({ text: "👍 done" });
+    return [
+      ada.sees(family.validReaction, true),
+      ada.sees(flag.validReaction, true),
+      ada.sees(half.validReaction, false),
+      ada.sees(two.validReaction, false),
+      ada.sees(text.validReaction, false),
+    ];
+  });

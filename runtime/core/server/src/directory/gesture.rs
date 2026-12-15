@@ -356,8 +356,16 @@ impl Transaction for Approval<'_> {
             let known = args
                 .keys()
                 .all(|id| current.captures.contains_key(id) || current.inputs.contains_key(id));
-            let confirmed = current.inputs.iter().all(|(id,key)| {
-                args.get(id).is_some_and(|v| matches!(&*v.value, Runtime::Text(text) if text == &action.arguments[key].as_str().into()))
+            let confirmed = current.inputs.iter().all(|(id, key)| {
+                let value = match (args.get(id), current.input_wrappers.get(id)) {
+                    (Some(arg), Some(field)) => match &*arg.value {
+                        Runtime::Record(record) if record.len() == 1 => record.get(field),
+                        _ => None,
+                    },
+                    (arg, None) => arg,
+                    _ => None,
+                };
+                value.is_some_and(|v| matches!(&*v.value, Runtime::Text(text) if text == &action.arguments[key].as_str().into()))
             });
             return self.peer.active() && known && confirmed;
         }
