@@ -46,7 +46,7 @@ use harness_records::{
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use tokio::sync::{oneshot, watch};
 
-pub use files::digest;
+pub use files::{digest, digest_bytes};
 use writer::{Command, HandleRow, Mark, Row, SessionInsert};
 
 /// The name of the SQLite file under the work root.
@@ -71,10 +71,11 @@ pub struct StoreOptions {
     /// the SQLite file. The writer does it after it has told the sessions
     /// that wait for a sync, so no session waits for it.
     pub checkpoint_pages: u32,
-    /// The number of events after which the writer stops as a killed process
-    /// does: those events are durable, and nothing recorded after them is
-    /// written. It injects the fault of a kill at an event's boundary, for
-    /// tests of resuming a run (AGENT-47).
+    /// The number of events at which the writer stops as a killed process
+    /// does. An append that would take the store past the number is not
+    /// written, in whole or in part, and nothing recorded after it is. It
+    /// injects the fault of a kill between two commits, for tests of
+    /// resuming a run (AGENT-47).
     pub halt_after_events: Option<u64>,
 }
 
@@ -202,6 +203,11 @@ pub struct NewSession {
     pub snapshot: Snapshot,
     /// The event that the session opened, which takes position 0.
     pub opened: NewEvent,
+    /// The salt the session's handles are derived from. The store draws one
+    /// from the system's random source where this is `None`. A harness that
+    /// runs the same scenario twice and compares what the model is shown
+    /// states one, so that both runs derive the same handles (AGENT-37).
+    pub salt: Option<[u8; 32]>,
 }
 
 /// What became of a request to create a session.
@@ -396,6 +402,7 @@ CREATE TABLE IF NOT EXISTS event (
 CREATE UNIQUE INDEX IF NOT EXISTS event_key ON event (key);
 CREATE INDEX IF NOT EXISTS event_prompts ON event (key)
     WHERE kind IN ('turn-started', 'turn-message');
+CREATE INDEX IF NOT EXISTS event_described ON event (key) WHERE kind = 'tool-described';
 CREATE TABLE IF NOT EXISTS handle (
     session INTEGER NOT NULL,
     handle TEXT NOT NULL,
@@ -525,8 +532,15 @@ impl Store {
     pub async fn create(&self, new: NewSession) -> Result<Created, StoreError> {
         let snapshot = &new.snapshot;
         let id = checked(&snapshot.session)?;
-        let mut salt = [0; 32];
-        getrandom::fill(&mut salt).map_err(|error| StoreError::Failed(error.to_string()))?;
+        let salt = match new.salt {
+            Some(salt) => salt,
+            None => {
+                let mut salt = [0; 32];
+                getrandom::fill(&mut salt)
+                    .map_err(|error| StoreError::Failed(error.to_string()))?;
+                salt
+            }
+        };
         let opened = Event {
             schema: Stamp::current(),
             id: event_id(&snapshot.session, 0),
@@ -803,8 +817,8 @@ impl Store {
                     }
                     EventBody::RunCompleted(_)
                     | EventBody::RunFailed(_)
-                    | EventBody::RunCancelled(_) => marks.push(Mark::RunEnded { position }),
-                    EventBody::SessionClosed(_) => marks.push(Mark::Closed { position }),
+                    | EventBody::RunCancelled(_) => marks.push(Mark::RunEnded),
+                    EventBody::SessionClosed(_) => marks.push(Mark::Closed),
                     EventBody::ContextReplaced(_) => {
                         marks.push(Mark::ContextReplaced { position });
                     }
@@ -922,7 +936,29 @@ impl Store {
         Ok(events)
     }
 
-    /// The durable events of a session's kinds `kinds`, in order.
+    /// The durable events that described a session's tools again, in order
+    /// (TOOL-18). An index holds these events and no other, so the store
+    /// reads none of the session's other events.
+    pub fn described_events(&self, session: &SessionId) -> Result<Vec<Event>, StoreError> {
+        let no = self.number(session)?;
+        let reader = lock(&self.inner.reader);
+        let mut statement = reader.prepare_cached(
+            "SELECT key, body FROM event INDEXED BY event_described
+             WHERE key >= ?1 AND key < ?2 AND kind = 'tool-described'
+             ORDER BY key",
+        )?;
+        let rows = statement
+            .query_map(params![key(no, 0), key(no + 1, 0)], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|(row_key, body)| decode_event(session, (row_key - key(no, 0)) as u64, &body))
+            .collect()
+    }
+
+    /// The durable events of a session's kinds `kinds`, in order. It reads
+    /// the kind of every event of the session.
     pub fn events_of(
         &self,
         session: &SessionId,

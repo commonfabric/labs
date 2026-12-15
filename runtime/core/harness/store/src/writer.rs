@@ -43,22 +43,11 @@ pub(crate) enum Mark {
         run: String,
     },
     /// The run in flight reached a terminal state.
-    RunEnded { position: u64 },
+    RunEnded,
     /// The session closed.
-    Closed { position: u64 },
+    Closed,
     /// The session's context was replaced.
     ContextReplaced { position: u64 },
-}
-
-impl Mark {
-    fn position(&self) -> u64 {
-        match self {
-            Self::RunStarted { position, .. }
-            | Self::RunEnded { position }
-            | Self::Closed { position }
-            | Self::ContextReplaced { position } => *position,
-        }
-    }
 }
 
 /// The row of a new session, with its first event.
@@ -219,7 +208,7 @@ impl Writer {
         let mut events_left = self.events_left;
         let transaction = self.connection.transaction()?;
         // The writer stops at its last event as a killed process does: what
-        // follows that event is not written.
+        // follows that event is not written. A creation is one event.
         while events_left != Some(0)
             && let Some(command) = batch.next()
         {
@@ -242,21 +231,22 @@ impl Writer {
                     marks,
                     turn_key,
                 } => {
-                    let mut written = None;
+                    if events_left.is_some_and(|left| left < rows.len() as u64) {
+                        events_left = Some(0);
+                        break;
+                    }
                     for row in &rows {
-                        if events_left == Some(0) {
-                            break;
-                        }
                         transaction
                             .prepare_cached(
                                 "INSERT INTO event (key, kind, body) VALUES (?1, ?2, ?3)",
                             )?
                             .execute(params![key(no, row.position), row.kind, row.body])?;
-                        events_left = events_left.map(|left| left - 1);
-                        written = Some(row.position);
                     }
-                    let Some(last) = written else { continue };
-                    for mark in marks.iter().filter(|mark| mark.position() <= last) {
+                    events_left = events_left.map(|left| left - rows.len() as u64);
+                    let Some(last) = rows.last().map(|row| row.position) else {
+                        continue;
+                    };
+                    for mark in &marks {
                         apply(&transaction, no, mark)?;
                     }
                     if let Some((turn_key, turn, run)) = turn_key {
@@ -421,10 +411,10 @@ fn apply(transaction: &Transaction<'_>, no: i64, mark: &Mark) -> Result<(), Stor
              WHERE no = ?1",
             params![no, turn, run, *position as i64],
         )?,
-        Mark::RunEnded { .. } => {
+        Mark::RunEnded => {
             transaction.execute("UPDATE session SET in_flight = 0 WHERE no = ?1", [no])?
         }
-        Mark::Closed { .. } => transaction.execute(
+        Mark::Closed => transaction.execute(
             "UPDATE session SET status = 'closed', in_flight = 0 WHERE no = ?1",
             [no],
         )?,

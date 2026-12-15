@@ -9,11 +9,16 @@ use std::{
 use harness_records::Digest;
 use sha2::{Digest as _, Sha256};
 
+/// The SHA-256 digest of `bytes`, as its 32 bytes.
+pub fn digest_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
 /// The digest of `bytes`: SHA-256, in lowercase hexadecimal.
 pub fn digest(bytes: &[u8]) -> Digest {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut text = String::with_capacity(64);
-    for byte in Sha256::digest(bytes) {
+    for byte in digest_bytes(bytes) {
         text.push(DIGITS[usize::from(byte >> 4)] as char);
         text.push(DIGITS[usize::from(byte & 0xf)] as char);
     }

@@ -1,0 +1,258 @@
+//! The totals of a run's usage (AGENT-23).
+//!
+//! A total adds a counter only across records of one adapter or one
+//! provider, and states a counter or a cost only where every record under
+//! it reported one.
+
+use harness_records::{
+    UsageRecord, UsageTotal,
+    usage::{
+        CostEstimate, CostGap, CostTotal, CounterSource, EstimateTotal, Money, RunUsage,
+        TokenCounts, TokenTotal, UsageSource,
+    },
+};
+
+/// The total over no record.
+pub(crate) fn empty() -> UsageTotal {
+    UsageTotal {
+        records: 0,
+        tokens: Vec::new(),
+        reported_cost: CostTotal::Absent(CostGap::NoRecords),
+        estimated_cost: EstimateTotal::Absent(CostGap::NoRecords),
+    }
+}
+
+/// The total over one record.
+fn of(record: &UsageRecord) -> UsageTotal {
+    let source = match &record.source {
+        UsageSource::Attempt { adapter, .. } => CounterSource::Adapter(adapter.clone()),
+        UsageSource::Call { provider, .. } => CounterSource::Provider(provider.clone()),
+    };
+    let valid = |amount: f64| amount.is_finite() && amount >= 0.0;
+    UsageTotal {
+        records: 1,
+        tokens: vec![TokenTotal {
+            source,
+            records: 1,
+            tokens: record.usage.tokens.clone(),
+        }],
+        reported_cost: match &record.usage.reported_cost {
+            None => CostTotal::Absent(CostGap::IncompleteCoverage),
+            Some(cost) if !valid(cost.amount) => CostTotal::Absent(CostGap::InvalidCounters),
+            Some(cost) => CostTotal::Total(cost.clone()),
+        },
+        estimated_cost: match &record.usage.estimated_cost {
+            None => EstimateTotal::Absent(CostGap::IncompleteCoverage),
+            Some(cost) if !valid(cost.amount) => EstimateTotal::Absent(CostGap::InvalidCounters),
+            Some(cost) => EstimateTotal::Total(cost.clone()),
+        },
+    }
+}
+
+/// A counter of two totals of one source: stated only where both state it.
+fn counter(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    a?.checked_add(b?)
+}
+
+/// The total over the records of `a` and of `b`, where no record is under
+/// both.
+pub(crate) fn merge(a: UsageTotal, b: UsageTotal) -> UsageTotal {
+    if a.records == 0 {
+        return b;
+    }
+    if b.records == 0 {
+        return a;
+    }
+    let mut tokens = a.tokens;
+    for added in b.tokens {
+        match tokens.iter_mut().find(|total| total.source == added.source) {
+            Some(total) => {
+                total.records += added.records;
+                total.tokens = TokenCounts {
+                    input: counter(total.tokens.input, added.tokens.input),
+                    output: counter(total.tokens.output, added.tokens.output),
+                    cache_read: counter(total.tokens.cache_read, added.tokens.cache_read),
+                    cache_write: counter(total.tokens.cache_write, added.tokens.cache_write),
+                    reasoning: counter(total.tokens.reasoning, added.tokens.reasoning),
+                };
+            }
+            None => tokens.push(added),
+        }
+    }
+    UsageTotal {
+        records: a.records + b.records,
+        tokens,
+        reported_cost: match (a.reported_cost, b.reported_cost) {
+            (CostTotal::Total(a), CostTotal::Total(b)) if a.currency == b.currency => {
+                CostTotal::Total(Money {
+                    amount: a.amount + b.amount,
+                    currency: a.currency,
+                })
+            }
+            (CostTotal::Total(_), CostTotal::Total(_)) => CostTotal::Absent(CostGap::Incompatible),
+            (CostTotal::Absent(gap), _) | (_, CostTotal::Absent(gap)) => CostTotal::Absent(gap),
+        },
+        estimated_cost: match (a.estimated_cost, b.estimated_cost) {
+            (EstimateTotal::Total(a), EstimateTotal::Total(b))
+                if a.currency == b.currency
+                    && a.price_table == b.price_table
+                    && a.price_table_version == b.price_table_version =>
+            {
+                EstimateTotal::Total(CostEstimate {
+                    amount: a.amount + b.amount,
+                    ..a
+                })
+            }
+            (EstimateTotal::Total(_), EstimateTotal::Total(_)) => {
+                EstimateTotal::Absent(CostGap::Incompatible)
+            }
+            (EstimateTotal::Absent(gap), _) | (_, EstimateTotal::Absent(gap)) => {
+                EstimateTotal::Absent(gap)
+            }
+        },
+    }
+}
+
+/// The total over `records`.
+pub(crate) fn total<'a>(records: impl IntoIterator<Item = &'a UsageRecord>) -> UsageTotal {
+    records
+        .into_iter()
+        .fold(empty(), |total, record| merge(total, of(record)))
+}
+
+/// The three totals of a run: its own attempts, the model calls its
+/// providers reported, and both with its children's, where `children` holds
+/// each child's total with its own children.
+pub(crate) fn run(records: &[UsageRecord], children: Vec<UsageTotal>) -> RunUsage {
+    let attempt = |record: &&UsageRecord| matches!(record.source, UsageSource::Attempt { .. });
+    let direct = total(records.iter().filter(attempt));
+    let tool_calls = total(records.iter().filter(|record| !attempt(record)));
+    let with_children = children
+        .into_iter()
+        .fold(merge(direct.clone(), tool_calls.clone()), merge);
+    RunUsage {
+        direct,
+        tool_calls,
+        with_children,
+    }
+}
+
+/// What a total has cost in `currency`: the cost the services reported
+/// where the total states one, and otherwise the estimate. `None` where the
+/// total states neither in that currency.
+pub(crate) fn spent(total: &UsageTotal, currency: &str) -> Option<f64> {
+    match (&total.reported_cost, &total.estimated_cost) {
+        (CostTotal::Total(cost), _) if cost.currency == currency => Some(cost.amount),
+        (_, EstimateTotal::Total(cost)) if cost.currency == currency => Some(cost.amount),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use harness_records::Usage;
+
+    use super::*;
+
+    fn record(
+        adapter: &str,
+        input: Option<u64>,
+        cached: Option<u64>,
+        cost: Option<f64>,
+    ) -> UsageRecord {
+        UsageRecord {
+            source: UsageSource::Attempt {
+                attempt: "attempt".into(),
+                adapter: adapter.into(),
+            },
+            usage: Usage {
+                model: "model".into(),
+                tokens: TokenCounts {
+                    input,
+                    output: Some(1),
+                    cache_read: cached,
+                    cache_write: None,
+                    reasoning: None,
+                },
+                reported_cost: cost.map(|amount| Money {
+                    amount,
+                    currency: "USD".into(),
+                }),
+                estimated_cost: None,
+            },
+        }
+    }
+
+    #[test]
+    fn t_agent_20_a_total_over_an_attempt_with_no_cost_states_no_cost() {
+        let records = [
+            record("a", Some(10), Some(4), Some(0.5)),
+            record("a", Some(5), None, None),
+        ];
+
+        let total = total(&records);
+
+        assert_eq!(total.records, 2);
+        assert_eq!(
+            total.reported_cost,
+            CostTotal::Absent(CostGap::IncompleteCoverage)
+        );
+        assert_eq!(
+            total.estimated_cost,
+            EstimateTotal::Absent(CostGap::IncompleteCoverage)
+        );
+        // A counter one record did not report is absent from the total, and
+        // is not counted as zero.
+        assert_eq!(total.tokens[0].tokens.input, Some(15));
+        assert_eq!(total.tokens[0].tokens.cache_read, None);
+    }
+
+    #[test]
+    fn agent_23_a_total_adds_no_counters_of_two_adapters() {
+        let records = [
+            record("a", Some(10), None, Some(0.5)),
+            record("b", Some(7), None, Some(0.25)),
+        ];
+
+        let total = total(&records);
+
+        let counts: Vec<(u64, Option<u64>)> = total
+            .tokens
+            .iter()
+            .map(|total| (total.records, total.tokens.input))
+            .collect();
+        assert_eq!(counts, [(1, Some(10)), (1, Some(7))]);
+        assert_eq!(
+            total.reported_cost,
+            CostTotal::Total(Money {
+                amount: 0.75,
+                currency: "USD".into()
+            })
+        );
+    }
+
+    #[test]
+    fn agent_23_a_total_over_no_record_says_so() {
+        let usage = run(&[], Vec::new());
+
+        assert_eq!(
+            usage.direct.reported_cost,
+            CostTotal::Absent(CostGap::NoRecords)
+        );
+        assert_eq!(usage.with_children, empty());
+    }
+
+    #[test]
+    fn agent_43_a_childs_usage_is_counted_once_and_only_with_children() {
+        let own = [record("a", Some(10), None, Some(0.5))];
+        let child = total(&[record("a", Some(3), None, Some(0.25))]);
+
+        let usage = run(&own, vec![child]);
+
+        assert_eq!(usage.direct.records, 1);
+        assert_eq!(usage.with_children.records, 2);
+        assert_eq!(usage.with_children.tokens[0].tokens.input, Some(13));
+        assert_eq!(spent(&usage.with_children, "USD"), Some(0.75));
+        assert_eq!(spent(&usage.with_children, "EUR"), None);
+    }
+}

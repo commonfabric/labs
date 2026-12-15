@@ -76,3 +76,28 @@ pub trait Clock: Send + Sync {
     /// again.
     fn at(&self, time: Timestamp) -> BoxFuture<'static, ()>;
 }
+
+/// Runs `futures` at the same time and returns what each returned, in the
+/// order they were given. Reads that may run beside each other are joined
+/// this way (AGENT-13).
+pub(crate) async fn join_all<'a, T>(mut futures: Vec<BoxFuture<'a, T>>) -> Vec<T> {
+    let mut results: Vec<Option<T>> = futures.iter().map(|_| None).collect();
+    std::future::poll_fn(|context| {
+        let mut waiting = false;
+        for (future, result) in futures.iter_mut().zip(&mut results) {
+            if result.is_none() {
+                match future.as_mut().poll(context) {
+                    std::task::Poll::Ready(value) => *result = Some(value),
+                    std::task::Poll::Pending => waiting = true,
+                }
+            }
+        }
+        if waiting {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+    results.into_iter().flatten().collect()
+}

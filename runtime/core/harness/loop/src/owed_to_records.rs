@@ -214,3 +214,85 @@ pub fn loop_tool(tool: LoopTool) -> ToolDescriptor {
         view_bytes: None,
     }
 }
+
+/// The classes the loop gives a failure, a refusal, and a withheld outcome,
+/// beside those the records crate names.
+///
+/// Belongs in `Class` as constructors, so that a caller compares a class
+/// with a name the records crate publishes.
+pub mod class {
+    use harness_records::Class;
+
+    fn named(name: &str) -> Class {
+        Class::new(name).expect("the loop's classes have the form of a class")
+    }
+
+    /// A run ended at one of its limits (AGENT-10).
+    pub fn limit() -> Class {
+        named("limit")
+    }
+
+    /// A run ended while it owed something (AGENT-15).
+    pub fn owed() -> Class {
+        named("owed")
+    }
+
+    /// The model ended the turn and said it could not do the work
+    /// (AGENT-16).
+    pub fn gave_up() -> Class {
+        named("gave-up")
+    }
+
+    /// A label is above the ceiling it was tested against (AGENT-27,
+    /// AGENT-39, AGENT-50).
+    pub fn ceiling() -> Class {
+        named("ceiling")
+    }
+
+    /// An outcome has no label where its provider's trust kind requires one
+    /// (TOOL-8).
+    pub fn unlabeled() -> Class {
+        named("unlabeled")
+    }
+
+    /// A reference position holds something that is not a handle of the
+    /// session (AGENT-36).
+    pub fn handle() -> Class {
+        named("handle")
+    }
+
+    /// The conversation's label does not flow to a destination (AGENT-56).
+    pub fn destination() -> Class {
+        named("destination")
+    }
+
+    /// A call was canceled with its run (AGENT-18).
+    pub fn cancelled() -> Class {
+        named("cancelled")
+    }
+
+    /// A call of a response was not run, because its run ended first.
+    pub fn not_run() -> Class {
+        named("not-run")
+    }
+
+    /// A child run did not complete (AGENT-42).
+    pub fn child() -> Class {
+        named("child")
+    }
+
+    /// A turn was started while the session's run was in flight (RUN-3).
+    pub fn busy() -> Class {
+        named("busy")
+    }
+
+    /// The store failed (AGENT-45).
+    pub fn store() -> Class {
+        named("store")
+    }
+
+    /// The session is closed or failed (RUN-7).
+    pub fn closed() -> Class {
+        named("closed")
+    }
+}

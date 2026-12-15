@@ -1,0 +1,152 @@
+//! A session's model context, as a fold of the session's events.
+//!
+//! A run in flight holds the context in memory, and a session with no run
+//! in flight holds none of it: the next turn reads it from the log, from
+//! the last replacement of context on (AGENT-19, AGENT-45).
+
+use harness_records::{Content, Event, EventBody, RecordedPart};
+use serde_json::Value;
+
+use crate::gateway::{ContextCall, ContextItem};
+
+/// The context of one session.
+#[derive(Default)]
+pub(crate) struct Context {
+    /// The items, in the order a model is shown them.
+    pub(crate) items: Vec<ContextItem>,
+    /// The prompt parts of the session's last turn, which a replacement of
+    /// context keeps (AGENT-19).
+    parts: Vec<ContextItem>,
+    /// The size in tokens the model service counted after its last
+    /// response.
+    counted: Option<u64>,
+    /// The bytes of the items added since that count.
+    added: u64,
+    /// The bytes of all the items.
+    bytes: u64,
+}
+
+/// The bytes an item adds to a request.
+fn size(item: &ContextItem) -> u64 {
+    let json = |value: &Value| serde_json::to_vec(value).map_or(0, |bytes| bytes.len());
+    (match item {
+        ContextItem::Prompt { text, .. } | ContextItem::Summary { text } => text.len(),
+        ContextItem::Model {
+            text,
+            calls,
+            continuation,
+        } => {
+            text.as_ref().map_or(0, String::len)
+                + calls
+                    .iter()
+                    .map(|call| call.tool.len() + json(&call.input))
+                    .sum::<usize>()
+                + continuation.as_ref().map_or(0, json)
+        }
+        ContextItem::Outcome { outcome, .. } => outcome.view.as_ref().map_or(0, |view| {
+            view.text.len() + view.fields.as_ref().map_or(0, json)
+        }),
+    }) as u64
+}
+
+impl Context {
+    fn push(&mut self, item: ContextItem) {
+        let size = size(&item);
+        self.added += size;
+        self.bytes += size;
+        self.items.push(item);
+    }
+
+    fn prompt(&mut self, parts: &[RecordedPart]) {
+        for part in parts {
+            let item = ContextItem::Prompt {
+                role: part.role,
+                text: part.text.clone(),
+            };
+            self.parts.push(item.clone());
+            self.push(item);
+        }
+    }
+
+    /// Adds what `event` puts in the context. `read` returns the content of
+    /// one of the session's files, for an input too large for its event's
+    /// row. The error says what of the event cannot be read.
+    pub(crate) fn apply(
+        &mut self,
+        event: &Event,
+        read: &dyn Fn(&Content) -> Result<Value, String>,
+    ) -> Result<(), String> {
+        match &event.body {
+            EventBody::TurnStarted(started) => {
+                self.parts.clear();
+                self.prompt(&started.parts);
+            }
+            EventBody::TurnMessage(message) => self.prompt(&message.parts),
+            EventBody::ModelMessage(message) => {
+                let raw = message
+                    .raw
+                    .as_ref()
+                    .filter(|raw| raw.inputs.len() == message.calls.len())
+                    .ok_or("a model's message lacks the inputs of its calls")?;
+                let mut calls = Vec::with_capacity(message.calls.len());
+                for (call, input) in message.calls.iter().zip(&raw.inputs) {
+                    calls.push(ContextCall {
+                        call: call.call.clone(),
+                        tool: call.tool.clone(),
+                        input: read(input)?,
+                    });
+                }
+                self.push(ContextItem::Model {
+                    text: message.text.clone(),
+                    calls,
+                    continuation: raw.continuation.clone(),
+                });
+            }
+            EventBody::ToolCallOutcome(outcome) => self.push(ContextItem::Outcome {
+                call: outcome.record.call.clone(),
+                tool: outcome.record.tool.clone(),
+                outcome: outcome.record.outcome.clone(),
+            }),
+            EventBody::ContextReplaced(replaced) => {
+                // The context after a replacement holds every prompt part of
+                // the turn with its role, and the summary as context. It
+                // holds no call, so none is without its result (AGENT-19).
+                self.items.clear();
+                self.bytes = 0;
+                self.counted = None;
+                for part in std::mem::take(&mut self.parts) {
+                    self.parts.push(part.clone());
+                    self.push(part);
+                }
+                if let Some(summary) = &replaced.summary {
+                    self.push(ContextItem::Summary {
+                        text: summary.clone(),
+                    });
+                }
+                self.added = 0;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Takes the size the model service counted after the response that was
+    /// just added.
+    pub(crate) fn counted(&mut self, tokens: Option<u64>) {
+        if tokens.is_some() {
+            self.counted = tokens;
+            self.added = 0;
+        }
+    }
+
+    /// The size of the context in tokens: what the model service last
+    /// counted and an estimate of what was added since, or an estimate of
+    /// all of it where the service has counted nothing.
+    pub(crate) fn tokens(&self, bytes_per_token: u64) -> u64 {
+        let per_token = bytes_per_token.max(1);
+        match self.counted {
+            Some(counted) => counted + self.added.div_ceil(per_token),
+            None => self.bytes.div_ceil(per_token),
+        }
+    }
+}

@@ -1,0 +1,493 @@
+//! Child runs: the one turn of a session of its own, started by a
+//! `delegate` call (AGENT-39 to AGENT-43, AGENT-55).
+
+use std::path::Path;
+
+use harness_records::{
+    Class, Decision, Disposition, EffectClass, EnforcementMode, EventBody, HandleSource, ModelView,
+    ParentRef, ProfileChoice, ProfileName, PromptPart, PromptRole, RunOutcome, SessionId,
+    SnapshotProfile, Span, Subject, ToolDescriptor, ToolEffect, ToolOutcome, Verdict,
+    event::{ChildCompleted, ChildStarted},
+    run::ChildRecord,
+};
+use harness_store::digest_bytes;
+
+use crate::{
+    calls::{Head, Performed, Prepared, Shown},
+    failure::{self, Step, Stop},
+    handles::Handles,
+    labels,
+    owed_to_records::{DelegateInput, class},
+    provider::Reference,
+    run::{Grant, Run, last_report, terminal},
+    session::{Draft, OpenRequest, TurnStart, enforcing},
+};
+
+const NO_SUCH_PROFILE: &str = "This session's profile names no child profile of that name.";
+const NOT_WITHIN: &str = "The child's profile is not within the bounds of this session.";
+const NOT_STARTED: &str = "The child run could not be started.";
+const TOO_LARGE: &str = "What the child run returned is larger than its bound.";
+
+/// A child run that a `delegate` call has passed its checks for, and that
+/// has not started.
+pub(crate) struct ChildPlan {
+    pub(crate) session: SessionId,
+    pub(crate) profile: ProfileName,
+    /// The widest effect class the child's profile grants, which is the
+    /// class of the `delegate` call (AGENT-55).
+    pub(crate) class: EffectClass,
+    /// The child's session, assembled and not yet stored. `None` where the
+    /// store holds the session already, from before a resume.
+    draft: Option<Draft>,
+    goal: String,
+    /// The handles the child is to hold, each with the parent's token.
+    handles: Vec<(String, Reference)>,
+}
+
+/// The widest effect class among `tools`. A tool whose class depends on its
+/// input counts as the widest.
+fn widest<'a>(tools: impl Iterator<Item = &'a ToolDescriptor>) -> EffectClass {
+    let mut widest = EffectClass::Read;
+    for tool in tools {
+        match tool.effect {
+            ToolEffect::Read => {}
+            ToolEffect::Change if widest == EffectClass::Read => widest = EffectClass::Change,
+            ToolEffect::Change => {}
+            ToolEffect::External | ToolEffect::ByInput => widest = EffectClass::External,
+        }
+    }
+    widest
+}
+
+fn rank(mode: EnforcementMode) -> u8 {
+    match mode {
+        EnforcementMode::Disabled => 0,
+        EnforcementMode::Observe => 1,
+        EnforcementMode::EnforceExplicit => 2,
+        EnforcementMode::EnforceStrict => 3,
+    }
+}
+
+/// Whether a child's limits, mounts, and mode are no wider than its
+/// parent's, and its working directory is inside its own mounts (AGENT-39).
+fn no_wider(child: &SnapshotProfile, parent: &SnapshotProfile) -> bool {
+    let (limits, bound) = (&child.limits, &parent.limits);
+    let context = bound
+        .context_tokens
+        .is_none_or(|bound| limits.context_tokens.is_some_and(|limit| limit <= bound));
+    let cost = bound.cost.as_ref().is_none_or(|bound| {
+        limits
+            .cost
+            .as_ref()
+            .is_some_and(|limit| limit.currency == bound.currency && limit.amount <= bound.amount)
+    });
+    let mounts = child.mounts.iter().all(|mount| {
+        parent.mounts.iter().any(|held| {
+            Path::new(&mount.source).starts_with(&held.source) && (held.writable || !mount.writable)
+        })
+    });
+    let directory = child.mounts.is_empty()
+        || child
+            .mounts
+            .iter()
+            .any(|mount| Path::new(&child.working_directory).starts_with(&mount.target));
+    limits.model_requests <= bound.model_requests
+        && limits.tool_calls <= bound.tool_calls
+        && limits.elapsed_ms <= bound.elapsed_ms
+        && limits.output_bytes <= bound.output_bytes
+        && context
+        && cost
+        && mounts
+        && directory
+        && rank(child.enforcement) >= rank(parent.enforcement)
+}
+
+impl Run {
+    /// Checks a `delegate` call against the parent's bounds and assembles
+    /// the child's session, without storing or starting it. The error is the
+    /// outcome of a call that starts no child (AGENT-39, AGENT-40,
+    /// AGENT-55).
+    pub(crate) async fn plan_child(
+        &mut self,
+        head: &Head,
+        prepared: &mut Prepared,
+        tokens: &[String],
+    ) -> Step<Result<ChildPlan, Shown>> {
+        let Ok(input) = serde_json::from_value::<DelegateInput>(prepared.call.input.clone()) else {
+            return Err(Stop::Fail(failure::corrupt(
+                "an input that matches the schema of `delegate` does not parse",
+            )));
+        };
+        let parent = self.live.profile().clone();
+        if !parent.child_profiles.contains(&input.profile) {
+            return Ok(Err(Shown::failed(
+                Class::not_found(),
+                true,
+                NO_SUCH_PROFILE,
+            )));
+        }
+        let call = &prepared.call.call;
+        let session = SessionId(format!(
+            "child-{}",
+            call.as_str().trim_start_matches("call-")
+        ));
+        let store = self.h.setup().store.clone();
+        let stored = store.session(&session)?;
+        let child: SnapshotProfile = match &stored {
+            Some(stored) => stored.snapshot.profile.clone(),
+            None => match self.h.setup().profiles.profile(&input.profile) {
+                Some(profile) => crate::session::digests(&profile),
+                None => {
+                    return Ok(Err(Shown::failed(
+                        Class::not_found(),
+                        true,
+                        NO_SUCH_PROFILE,
+                    )));
+                }
+            },
+        };
+
+        // The kernel tests the child's ceiling against the parent's, and
+        // the label of the child's prompt against the child's ceiling.
+        let mode = self.mode();
+        let mut handles = Vec::new();
+        if mode == EnforcementMode::Disabled {
+            handles.extend(
+                tokens
+                    .iter()
+                    .cloned()
+                    .zip(prepared.references.iter().cloned()),
+            );
+        } else {
+            let verdict = |allowed: bool| match (allowed, enforcing(mode)) {
+                (true, _) => Verdict::Allowed,
+                (false, true) => Verdict::Refused,
+                (false, false) => Verdict::Gap,
+            };
+            let subject = || Subject::Child(input.profile.clone());
+            let checks = [
+                (&child.ceiling, &parent.ceiling),
+                (&head.conversation, &child.ceiling),
+            ];
+            for (value, bound) in checks {
+                let allowed = labels::within(value, bound);
+                prepared.decisions.push(decision(
+                    subject(),
+                    verdict(allowed),
+                    Some(value),
+                    bound,
+                    class::ceiling(),
+                ));
+                if !allowed && enforcing(mode) {
+                    return Ok(Err(Shown::refused(class::ceiling(), NOT_WITHIN)));
+                }
+            }
+            if !no_wider(&child, &parent) && enforcing(mode) {
+                prepared.decisions.push(Decision {
+                    check: harness_records::Check::Ceiling,
+                    subject: subject(),
+                    verdict: Verdict::Refused,
+                    class: Some(Class::configuration()),
+                    raw: None,
+                });
+                return Ok(Err(Shown::refused(Class::configuration(), NOT_WITHIN)));
+            }
+            // A handle whose referent is above the child's ceiling is
+            // refused, and the child holds the others.
+            for (token, reference) in tokens.iter().zip(&prepared.references) {
+                let label = reference
+                    .held
+                    .as_ref()
+                    .map(|held| &held.label)
+                    .or(reference.referent.label.as_ref());
+                let allowed = label.is_none_or(|label| labels::within(label, &child.ceiling));
+                if !allowed {
+                    prepared.decisions.push(decision(
+                        Subject::Handle(harness_records::Handle(token.clone())),
+                        verdict(false),
+                        label,
+                        &child.ceiling,
+                        class::ceiling(),
+                    ));
+                }
+                if allowed || !enforcing(mode) {
+                    handles.push((token.clone(), reference.clone()));
+                }
+            }
+        }
+
+        let (draft, class) = match &stored {
+            Some(stored) => {
+                let snapshot = &stored.snapshot;
+                let offered = snapshot
+                    .providers
+                    .iter()
+                    .flat_map(|provider| &provider.tools)
+                    .filter(|tool| snapshot.tools.contains(&tool.name));
+                (None, widest(offered))
+            }
+            None => {
+                // The child's handles are derived from the parent's salt and
+                // the call, so that two runs of one scenario with one salt
+                // show their models the same handles.
+                let mut salt = self.live.salt.to_vec();
+                salt.extend_from_slice(call.as_str().as_bytes());
+                let request = OpenRequest {
+                    session: session.clone(),
+                    profile: ProfileChoice::Name(input.profile.clone()),
+                    idempotency_key: None,
+                    credential_owner: Some(self.live.snapshot.credential.owner.clone()),
+                    attribution: self.live.snapshot.attribution.clone(),
+                    caller: None,
+                    workspace: self.live.snapshot.workspace.clone(),
+                    salt: Some(digest_bytes(&salt)),
+                };
+                let parent = self.parent_ref(prepared);
+                match self.h.draft(request, Some(&parent)).await {
+                    Ok(draft) => {
+                        let class = widest(draft.offered());
+                        (Some(draft), class)
+                    }
+                    Err(_) => {
+                        return Ok(Err(Shown::failed(class::child(), false, NOT_STARTED)));
+                    }
+                }
+            }
+        };
+        Ok(Ok(ChildPlan {
+            session,
+            profile: input.profile,
+            class,
+            draft,
+            goal: input.goal,
+            handles,
+        }))
+    }
+
+    fn parent_ref(&self, prepared: &Prepared) -> ParentRef {
+        ParentRef {
+            session: self.live.id.clone(),
+            run: self.flight.run.clone(),
+            call: prepared.call.call.clone(),
+        }
+    }
+
+    /// Closes the providers of a child that is not started.
+    pub(crate) async fn abandon_child(&self, plan: ChildPlan) {
+        if let Some(draft) = plan.draft {
+            self.h.abandon(draft).await;
+        }
+    }
+
+    /// Starts the child a `delegate` call planned, or takes up the one a
+    /// resumed call started before, carries its run to its terminal state
+    /// in this task, and returns what the child returned as the call's
+    /// outcome (AGENT-42, AGENT-43).
+    pub(crate) async fn run_child(
+        &mut self,
+        head: &Head,
+        prepared: &Prepared,
+        plan: ChildPlan,
+    ) -> Step<Performed> {
+        let failed = || {
+            Ok(Performed::Shown(Shown::failed(
+                class::child(),
+                false,
+                NOT_STARTED,
+            )))
+        };
+        let store = self.h.setup().store.clone();
+        let call = prepared.call.call.clone();
+        let session = plan.session.clone();
+        let opened = match plan.draft {
+            Some(draft) => self
+                .h
+                .commit(draft, Some(self.parent_ref(prepared)))
+                .await
+                .err(),
+            None => self.h.restore(&session, None).await.err(),
+        };
+        if opened.is_some() {
+            return failed();
+        }
+        let Some(stored) = store.session(&session)? else {
+            return failed();
+        };
+
+        // The child holds the handles its parent named and no other. Each
+        // is a handle of the child's own table, and the goal names it by
+        // the child's token.
+        let mut table = Handles::new(store.clone(), session.clone(), stored.salt);
+        let mut goal = plan.goal;
+        let mut held = String::new();
+        for (token, reference) in plan.handles {
+            let handle = table.mint(
+                reference.referent.clone(),
+                HandleSource::Parent(call.clone()),
+                reference.held,
+            )?;
+            goal = goal.replace(&token, handle.as_str());
+            held.push_str(&format!(
+                "\n- {handle}: {} ({})",
+                reference.referent.shape, reference.referent.kind
+            ));
+        }
+        if stored.turns == 0 {
+            // The child's prompt is its parent model's output: context, with
+            // the parent's conversation label (AGENT-55).
+            let mut parts = vec![PromptPart {
+                role: PromptRole::Context,
+                text: goal,
+                label: Some(head.conversation.clone()),
+                evidence: None,
+            }];
+            if !held.is_empty() {
+                // What a handle names was described by a provider, so the
+                // list is quoted material.
+                parts.push(PromptPart {
+                    role: PromptRole::Quote,
+                    text: format!("The handles this run holds:{held}"),
+                    label: Some(head.conversation.clone()),
+                    evidence: None,
+                });
+            }
+            let turn = TurnStart {
+                parts,
+                idempotency_key: None,
+                default_label: head.conversation.clone(),
+            };
+            let started = self
+                .h
+                .start_with(&session, turn, self.flight.canceled.clone())
+                .await;
+            if started.is_err() {
+                self.h.forget(&session).await;
+                return failed();
+            }
+        } else {
+            self.h.adopt(&session, self.flight.canceled.clone());
+        }
+        let Some(stored) = store.session(&session)? else {
+            return failed();
+        };
+        let Some(run) = stored.run.clone() else {
+            return failed();
+        };
+        let mut record = ChildRecord {
+            call: call.clone(),
+            session: session.clone(),
+            run,
+            profile: plan.profile,
+            state: None,
+            records: session.to_string(),
+        };
+        if !self.state.children.iter().any(|child| child.call == call) {
+            self.push(
+                EventBody::ChildStarted(ChildStarted {
+                    child: record.clone(),
+                }),
+                None,
+            );
+            self.flush()?;
+        }
+
+        if stored.in_flight {
+            let grant = Grant {
+                evidence: self.evidence(),
+                delegate: call.clone(),
+            };
+            let driven = Box::pin(self.h.drive_with(&session, Some(grant))).await;
+            if let Err(failure) = driven {
+                self.h.forget(&session).await;
+                return Err(Stop::Fail(failure));
+            }
+        }
+        self.h.forget(&session).await;
+        let Some((report, conversation)) = last_report(&store, &session)? else {
+            return failed();
+        };
+        record.state = Some(terminal(&report.outcome));
+        self.child_usage
+            .insert(session.clone(), report.usage.with_children.clone());
+        self.push(
+            EventBody::ChildCompleted(ChildCompleted { child: record }),
+            None,
+        );
+        self.flush()?;
+        if self.flight.canceled.is_canceled() {
+            return Err(Stop::Cancel);
+        }
+
+        Ok(match report.outcome {
+            RunOutcome::Completed { result, message } => {
+                let size = message.as_ref().map_or(0, String::len)
+                    + result.as_ref().map_or(0, |result| result.to_string().len());
+                if size as u64 > self.h.setup().options.child_return_bytes {
+                    Performed::Shown(Shown::failed(Class::invalid(), false, TOO_LARGE))
+                } else {
+                    // The return carries the child's conversation label, and
+                    // passes the parent's check as any outcome does.
+                    Performed::Labeled {
+                        outcome: Box::new(ToolOutcome {
+                            disposition: Disposition::Ok,
+                            view: Some(ModelView {
+                                text: vec![Span::Text(message.unwrap_or_default())],
+                                fields: result,
+                                field_referents: Vec::new(),
+                                attachments: Vec::new(),
+                            }),
+                            raw: None,
+                            label: None,
+                            referents: Vec::new(),
+                            usage: None,
+                            resources: Vec::new(),
+                        }),
+                        label: conversation,
+                    }
+                }
+            }
+            RunOutcome::Failed { failure } => Performed::Shown(Shown::failed(
+                class::child(),
+                false,
+                format!("The child run failed with the class `{}`.", failure.class),
+            )),
+            RunOutcome::Cancelled => Performed::Shown(Shown::failed(
+                class::cancelled(),
+                false,
+                "The child run was canceled.",
+            )),
+        })
+    }
+}
+
+/// A decision of a test of a child's bounds.
+fn decision(
+    subject: Subject,
+    verdict: Verdict,
+    value: Option<&harness_records::Label>,
+    bound: &harness_records::Label,
+    class: Class,
+) -> Decision {
+    use harness_records::{DecisionBasis, LabelRole, run::ComparedLabel};
+    let mut labels = Vec::new();
+    if let Some(value) = value {
+        labels.push(ComparedLabel {
+            role: LabelRole::Value,
+            label: value.clone(),
+        });
+    }
+    labels.push(ComparedLabel {
+        role: LabelRole::Ceiling,
+        label: bound.clone(),
+    });
+    Decision {
+        check: harness_records::Check::Ceiling,
+        subject,
+        class: (verdict != Verdict::Allowed).then_some(class),
+        verdict,
+        raw: Some(DecisionBasis {
+            labels,
+            evidence: Vec::new(),
+        }),
+    }
+}

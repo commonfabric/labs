@@ -92,6 +92,7 @@ fn new_session(id: &str, key: Option<&str>) -> NewSession {
     NewSession {
         snapshot: snapshot(id, key),
         opened: new_event(EventBody::SessionOpened(SessionOpened { profile: None })),
+        salt: None,
     }
 }
 
@@ -436,15 +437,19 @@ async fn a_halted_writer_keeps_the_events_before_the_halt_and_nothing_after() {
             root.path(),
             StoreOptions {
                 sync: false,
-                halt_after_events: Some(3),
+                halt_after_events: Some(4),
                 ..StoreOptions::default()
             },
         )
         .unwrap();
         opened(&store, "one").await;
         let release = store.hold();
+        store.record(&session, vec![message(10)]).unwrap();
+        store.record(&session, vec![message(10)]).unwrap();
+        // This append would take the store to five events, so none of it is
+        // written.
         store
-            .record(&session, vec![message(10), message(10), message(10)])
+            .record(&session, vec![message(10), message(10)])
             .unwrap();
         let wait = store.sync();
         drop(release);
@@ -458,7 +463,7 @@ async fn a_halted_writer_keeps_the_events_before_the_halt_and_nothing_after() {
 
     let store = open(root.path());
 
-    // The session's opening and two more events were the three to write.
+    // The session's opening and the two appends of one event were written.
     assert_eq!(store.events(&session, 0, 100).unwrap().len(), 3);
     assert_eq!(store.session(&session).unwrap().unwrap().next_position, 3);
 }
