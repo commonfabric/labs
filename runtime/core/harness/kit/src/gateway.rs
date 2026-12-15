@@ -164,8 +164,16 @@ struct State {
     recorded: Vec<Recorded>,
     captures: BTreeMap<String, String>,
     problems: Vec<String>,
+    /// The held steps whose response a scenario has released.
     released: BTreeSet<usize>,
+    /// The requests, by their place in `recorded`, that wait at a held step.
+    waiting: BTreeSet<usize>,
+    /// The requests, by their place in `recorded`, whose connection closes
+    /// with no response. An abandonment names the request and not its step,
+    /// since the request that arrives in its place is at the same step.
     abandoned: BTreeSet<usize>,
+    /// How many responses have been decided and are still being written.
+    writing: usize,
 }
 
 struct Shared {
@@ -295,8 +303,8 @@ impl Shared {
         format: WireFormat,
         view: &RequestView,
         captures: &BTreeMap<String, String>,
-    ) -> Result<Reply, String> {
-        Ok(match &self.script.steps[step].respond {
+    ) -> Result<Option<Response>, String> {
+        Ok(Some(match &self.script.steps[step].respond {
             Respond::Message(reply) => {
                 let mut reply = reply.clone();
                 if let Some(text) = &mut reply.text {
@@ -312,16 +320,20 @@ impl Shared {
                 let model = view.model.as_deref().unwrap_or_default();
                 // The steps of a script are numbered from 1 where a reply
                 // shows the number.
-                Reply::Respond(write_reply(format, &reply, step + 1, model, view.stream))
+                write_reply(format, &reply, step + 1, model, view.stream)
             }
-            Respond::Status(status) => Reply::Respond(Response::json(status.code, &status.body)),
-            Respond::Raw(raw) => Reply::Respond(Response {
+            Respond::Status(status) => {
+                let mut body = status.body.clone();
+                substitute_value(&mut body, captures)?;
+                Response::json(status.code, &body)
+            }
+            Respond::Raw(raw) => Response {
                 status: raw.status,
                 headers: vec![("content-type".into(), raw.content_type.clone())],
                 body: Body::Whole(substitute(&raw.body, captures)?.into_bytes()),
-            }),
-            Respond::Drop => Reply::Drop,
-        })
+            },
+            Respond::Drop => return Ok(None),
+        }))
     }
 }
 
@@ -344,9 +356,12 @@ impl Handler for Shared {
         let number = index + 1;
         let refuse = |mut state: MutexGuard<'_, State>, problem: String| {
             state.problems.push(problem.clone());
-            state.recorded[index].left = Some(self.started.elapsed());
+            state.writing += 1;
             self.changed.notify_all();
-            Reply::Respond(unexpected(&problem))
+            Reply::Tracked {
+                response: unexpected(&problem),
+                request: index,
+            }
         };
 
         let step = state.next;
@@ -390,28 +405,46 @@ impl Handler for Shared {
         self.changed.notify_all();
 
         if expected.hold {
+            state.waiting.insert(index);
             state = self
                 .changed
                 .wait_while(state, |state| {
-                    !state.released.contains(&step) && !state.abandoned.contains(&step)
+                    !state.released.contains(&step) && !state.abandoned.contains(&index)
                 })
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.abandoned.remove(&step) {
+            state.waiting.remove(&index);
+            if state.abandoned.remove(&index) {
                 self.changed.notify_all();
                 return Reply::Drop;
             }
         }
-        let reply = match self.respond(step, wanted, &view, &state.captures) {
-            Ok(reply) => reply,
+        let response = match self.respond(step, wanted, &view, &state.captures) {
+            Ok(Some(response)) => response,
+            Ok(None) => return Reply::Drop,
             Err(problem) => return refuse(state, format!("step {}: {problem}", step + 1)),
         };
-        if matches!(reply, Reply::Respond(_)) {
-            state.recorded[index].left = Some(self.started.elapsed());
+        state.writing += 1;
+        self.changed.notify_all();
+        Reply::Tracked {
+            response,
+            request: index,
+        }
+    }
+
+    fn written(&self, request: usize, sent: bool) {
+        let mut state = self.lock();
+        state.writing -= 1;
+        if sent {
+            state.recorded[request].left = Some(self.started.elapsed());
         }
         self.changed.notify_all();
-        reply
     }
 }
+
+/// How long a reader of the gateway's record waits for a response that is
+/// being written. A write to a peer that is there ends at once, and a write
+/// to a peer that is gone fails at once.
+const WRITE_LIMIT: Duration = Duration::from_secs(10);
 
 /// A running scripted gateway.
 pub struct Gateway {
@@ -452,9 +485,17 @@ impl Gateway {
         self.shared.names
     }
 
-    /// Every request received so far, in the order they arrived.
+    /// Every request received so far, in the order they arrived. A response
+    /// that is being written has left before this returns, so the time a
+    /// request's response left is there once the peer has read the response.
     pub fn recorded(&self) -> Vec<Recorded> {
-        self.shared.lock().recorded.clone()
+        let state = self.shared.lock();
+        let (state, _waited) = self
+            .shared
+            .changed
+            .wait_timeout_while(state, WRITE_LIMIT, |state| state.writing > 0)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.recorded.clone()
     }
 
     /// Each request the script did not expect, and each step that could not
@@ -486,14 +527,27 @@ impl Gateway {
         self.shared.changed.notify_all();
     }
 
-    /// Closes the connection of a held step with no response, and expects
-    /// the step's request a second time, as a scenario that restarts the
-    /// harness while the request is in flight does (HTEST-9).
+    /// Closes the connection of each request that waits at the held step
+    /// `step` with no response, and expects the step's request a second
+    /// time, as a scenario that restarts the harness while the request is in
+    /// flight does (HTEST-9). A request that arrives afterwards is held in
+    /// the step, whether or not the abandoned connection has closed yet.
     pub fn abandon(&self, step: usize) {
-        let mut state = self.shared.lock();
-        state.abandoned.insert(step);
-        state.next = state.next.min(step);
+        self.shared.lock().abandon(step);
         self.shared.changed.notify_all();
+    }
+}
+
+impl State {
+    fn abandon(&mut self, step: usize) {
+        let waiting: Vec<usize> = self
+            .waiting
+            .iter()
+            .copied()
+            .filter(|&request| self.recorded[request].step == Some(step))
+            .collect();
+        self.abandoned.extend(waiting);
+        self.next = self.next.min(step);
     }
 }
 
@@ -742,6 +796,49 @@ mod tests {
     }
 
     #[test]
+    fn a_scripted_status_holds_a_value_from_an_earlier_request() {
+        let steps = vec![Step {
+            capture: vec![Capture {
+                name: "handle".into(),
+                output_of: 0,
+                pointer: None,
+                after: None,
+                until: None,
+            }],
+            respond: Respond::Status(StatusReply {
+                code: 400,
+                body: json!({ "error": { "message": "no such handle: {{capture.handle}}" } }),
+            }),
+            ..message("")
+        }];
+        let gateway = gateway(WireFormat::Responses, steps);
+        let body = json!({ "model": "m", "input": [
+            { "type": "function_call", "call_id": "c1", "name": "mint", "arguments": "{}" },
+            { "type": "function_call_output", "call_id": "c1", "output": "h_42" },
+        ] });
+        let reply = json(&post(&gateway, "/v1/responses", &body));
+        assert_eq!(reply["error"]["message"], "no such handle: h_42");
+        assert_eq!(gateway.problems(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_request_has_left_once_its_response_has_been_read() {
+        let gateway = gateway(WireFormat::Responses, vec![message("one")]);
+        post(
+            &gateway,
+            "/v1/responses",
+            &json!({ "model": "m", "input": "go" }),
+        );
+        let recorded = gateway.recorded();
+        assert!(
+            recorded[0]
+                .left
+                .is_some_and(|left| left >= recorded[0].arrived)
+        );
+        assert_eq!(gateway.shared.lock().writing, 0);
+    }
+
+    #[test]
     fn a_held_response_leaves_when_it_is_released() {
         let step = Step {
             hold: true,
@@ -804,6 +901,50 @@ mod tests {
         );
         assert_eq!(gateway.problems(), Vec::<String>::new());
         assert_eq!(gateway.recorded().len(), 2);
+    }
+
+    #[test]
+    fn a_request_that_arrives_before_the_abandoned_one_has_closed_is_held_in_its_place() {
+        let step = Step {
+            hold: true,
+            ..message("after the restart")
+        };
+        let gateway = Arc::new(gateway(WireFormat::Responses, vec![step]));
+        let body = json!({ "model": "m", "input": "go" });
+        let ask = |gateway: &Arc<Gateway>| {
+            std::thread::spawn({
+                let (gateway, body) = (gateway.clone(), body.clone());
+                move || {
+                    send(
+                        gateway.address(),
+                        "POST",
+                        "/v1/responses",
+                        &[],
+                        body.to_string().as_bytes(),
+                    )
+                }
+            })
+        };
+        let first = ask(&gateway);
+        assert!(gateway.wait_for_requests(1, LIMIT));
+        // The step is abandoned and nothing wakes the first request's
+        // handler, so the second request's handler is the next to read the
+        // state, which is the order that a restart can produce.
+        gateway.shared.lock().abandon(0);
+        let second = ask(&gateway);
+        assert!(gateway.wait_for_requests(2, LIMIT));
+        // A handler records its request and reaches its wait without giving
+        // up the state, so the second request is waiting by now.
+        assert!(gateway.shared.lock().waiting.contains(&1));
+        gateway.shared.changed.notify_all();
+        assert!(first.join().unwrap().is_err());
+        gateway.release(0);
+        let reply = json(&second.join().unwrap().unwrap());
+        assert_eq!(
+            reply["output"][0]["content"][0]["text"],
+            "after the restart"
+        );
+        assert_eq!(gateway.problems(), Vec::<String>::new());
     }
 
     #[test]

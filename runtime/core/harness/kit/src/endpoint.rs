@@ -2,10 +2,8 @@
 //! (TOOL-39 to TOOL-46) that records the requests it receives and returns
 //! the outcomes a scenario states.
 //!
-//! Every body is a type of the records crate. The secret travels in the
-//! `authorization` header as a bearer token: TOOL-41 says that every request
-//! carries the secret and names no header, and [`SECRET_HEADER`] is the one
-//! place the kit states its choice.
+//! Every body is a type of the records crate. The secret travels in an
+//! `Authorization` header of the `Bearer` scheme, as TOOL-41 states.
 
 use std::{
     collections::BTreeMap,
@@ -23,10 +21,11 @@ use serde_json::Value;
 
 use crate::http::{Address, Bind, Handler, Reply, Request, Response, Server};
 
-/// The header that carries an endpoint's secret.
+/// The header that carries an endpoint's secret (TOOL-41). A header's name
+/// is compared without regard to case.
 pub const SECRET_HEADER: &str = "authorization";
 
-/// What precedes the secret in [`SECRET_HEADER`].
+/// What precedes the secret in [`SECRET_HEADER`]: the scheme TOOL-41 states.
 pub const SECRET_SCHEME: &str = "Bearer ";
 
 /// How long `GET /calls/{id}` waits for a pending call before it returns
@@ -114,12 +113,21 @@ struct State {
     problems: Vec<String>,
     /// The calls the endpoint holds, by identifier.
     calls: BTreeMap<CallId, Call>,
-    /// The identifiers in the order their first request arrived.
+    /// The identifier of each call the endpoint was sent, in the order their
+    /// first request arrived.
     order: Vec<CallId>,
-    /// How many calls of each tool have been given an outcome.
+    /// How many calls of each tool have been given an outcome, which is how
+    /// many times the tool took effect.
     served: BTreeMap<ToolName, usize>,
     tool_lists: usize,
+    /// How many responses have been decided and are still being written.
+    writing: usize,
 }
+
+/// How long a reader of the endpoint's record waits for a response that is
+/// being written. A write to a peer that is there ends at once, and a write
+/// to a peer that is gone fails at once.
+const WRITE_LIMIT: Duration = Duration::from_secs(10);
 
 struct Shared {
     script: EndpointScript,
@@ -213,7 +221,9 @@ impl Shared {
                 canceled: false,
             },
         );
-        state.order.push(id);
+        if !state.order.contains(&id) {
+            state.order.push(id);
+        }
         body(&entry.outcome)
     }
 }
@@ -291,9 +301,21 @@ impl Handler for Shared {
                 }
             }
         };
-        state.received[index].left = Some(self.started.elapsed());
+        state.writing += 1;
         self.changed.notify_all();
-        Reply::Respond(response)
+        Reply::Tracked {
+            response,
+            request: index,
+        }
+    }
+
+    fn written(&self, request: usize, sent: bool) {
+        let mut state = self.lock();
+        state.writing -= 1;
+        if sent {
+            state.received[request].left = Some(self.started.elapsed());
+        }
+        self.changed.notify_all();
     }
 }
 
@@ -326,9 +348,16 @@ impl Endpoint {
         self.server.address()
     }
 
-    /// Every request received so far, in the order they arrived.
+    /// Every request received so far, in the order they arrived. A response
+    /// that is being written has left before this returns.
     pub fn received(&self) -> Vec<Received> {
-        self.shared.lock().received.clone()
+        let state = self.shared.lock();
+        let (state, _waited) = self
+            .shared
+            .changed
+            .wait_timeout_while(state, WRITE_LIMIT, |state| state.writing > 0)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.received.clone()
     }
 
     /// Each request the scenario did not expect, as a sentence. A scenario
@@ -337,21 +366,22 @@ impl Endpoint {
         self.shared.lock().problems.clone()
     }
 
-    /// The identifiers of the calls the endpoint holds, in the order their
-    /// first request arrived.
+    /// The identifier of each call the endpoint was sent, in the order their
+    /// first request arrived. A call the endpoint has forgotten keeps its
+    /// place, so a scenario's number for a call does not change.
     pub fn calls(&self) -> Vec<CallId> {
         self.shared.lock().order.clone()
     }
 
-    /// How many calls of `tool` took effect: one for each identifier, however
-    /// many times its request arrived.
+    /// How many calls of `tool` took effect: one for each identifier the
+    /// endpoint held no call under, however many times its request arrived.
     pub fn effects(&self, tool: &str) -> usize {
         let state = self.shared.lock();
         state
-            .calls
-            .values()
-            .filter(|call| call.tool.as_str() == tool)
-            .count()
+            .served
+            .iter()
+            .find_map(|(name, count)| (name.as_str() == tool).then_some(*count))
+            .unwrap_or(0)
     }
 
     /// Whether the harness canceled the call `id`.
@@ -382,11 +412,12 @@ impl Endpoint {
         resolved
     }
 
-    /// Forgets every call the endpoint holds, as an endpoint whose time for
-    /// repeating a call has passed does (TOOL-12).
+    /// Forgets every call the endpoint holds that has an outcome other than
+    /// `pending`, as an endpoint whose time for repeating a call has passed
+    /// does. A pending call is held until it has another outcome (TOOL-12).
     pub fn forget(&self) {
         let mut state = self.shared.lock();
-        state.calls.clear();
+        state.calls.retain(|_, call| is_pending(&call.outcome));
         self.shared.changed.notify_all();
     }
 
@@ -578,6 +609,22 @@ mod tests {
         assert_eq!(held, first);
         endpoint.forget();
         assert_eq!(ask(&endpoint, "GET", "/calls/c1", b"").status, 404);
+        ask(&endpoint, "POST", "/calls", &call("c1", "list_flavors"));
+        assert_eq!(endpoint.effects("list_flavors"), 2);
+        assert_eq!(endpoint.calls(), [CallId("c1".into())]);
+    }
+
+    #[test]
+    fn a_pending_call_is_held_when_the_endpoint_forgets_its_calls() {
+        let endpoint = start();
+        ask(&endpoint, "POST", "/calls", &call("c1", "confirm_order"));
+        ask(&endpoint, "POST", "/calls", &call("c2", "list_flavors"));
+        endpoint.forget();
+        assert_eq!(ask(&endpoint, "GET", "/calls/c2", b"").status, 404);
+        assert!(endpoint.resolve(&CallId("c1".into())));
+        let outcome: ToolOutcome = read(&ask(&endpoint, "GET", "/calls/c1", b""));
+        assert_eq!(outcome, ok("confirmed"));
+        assert_eq!(endpoint.calls(), [CallId("c1".into()), CallId("c2".into())]);
     }
 
     #[test]

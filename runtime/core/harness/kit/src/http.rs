@@ -111,6 +111,14 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
 pub enum Reply {
     /// Send this response.
     Respond(Response),
+    /// Send this response, and call [`Handler::written`] with `request` once
+    /// it has been written and flushed, or could not be.
+    Tracked {
+        /// The response.
+        response: Response,
+        /// The handler's own number for the request.
+        request: usize,
+    },
     /// Close the connection and send nothing, as a peer that failed would.
     Drop,
 }
@@ -120,6 +128,10 @@ pub enum Reply {
 pub trait Handler: Send + Sync + 'static {
     /// Returns the reply to `request`.
     fn handle(&self, request: Request) -> Reply;
+
+    /// Hears that the response of a [`Reply::Tracked`] is no longer being
+    /// written. `sent` is whether all of it was written and flushed.
+    fn written(&self, _request: usize, _sent: bool) {}
 }
 
 impl<F: Fn(Request) -> Reply + Send + Sync + 'static> Handler for F {
@@ -297,13 +309,17 @@ fn serve(connection: Connection, handler: &dyn Handler) {
         let closes = request
             .header("connection")
             .is_some_and(|value| value.eq_ignore_ascii_case("close"));
-        match handler.handle(request) {
-            Reply::Respond(response) => {
-                if write_response(&mut writer, &response).is_err() || closes {
-                    break;
-                }
-            }
+        let (response, tracked) = match handler.handle(request) {
+            Reply::Respond(response) => (response, None),
+            Reply::Tracked { response, request } => (response, Some(request)),
             Reply::Drop => break,
+        };
+        let sent = write_response(&mut writer, &response).is_ok();
+        if let Some(request) = tracked {
+            handler.written(request, sent);
+        }
+        if !sent || closes {
+            break;
         }
     }
     writer.close();
