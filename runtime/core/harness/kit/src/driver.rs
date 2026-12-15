@@ -17,7 +17,7 @@
 
 use std::{collections::BTreeMap, fmt, path::Path, time::Duration};
 
-use harness_records::Profile;
+use harness_records::{CapturedCommand, Digest, Label, Profile, PromptEvidence};
 use serde_json::Value;
 
 use crate::{expect::Export, names::NameTable, scenario::Part, wire::WireFormat};
@@ -81,6 +81,41 @@ impl Captures {
             self.named.insert(name.to_owned(), identifier.clone());
         }
         identifier
+    }
+}
+
+/// The source, the kernel's name, and the slot the kit's surface states
+/// for each command it captures.
+const KIT_SOURCE: &str = "harness-kit";
+
+impl Captures {
+    /// The evidence the kit's surface `surface` gives `text`, a direct
+    /// command `subject` gave: the records crate's record, with the
+    /// identifier of the capture `name` presents. With `no_capture`, the
+    /// evidence names no capture, which the loop does not accept
+    /// (AGENT-50).
+    pub fn evidence(
+        &mut self,
+        surface: &str,
+        subject: &str,
+        name: Option<&str>,
+        no_capture: bool,
+        text: &str,
+    ) -> PromptEvidence {
+        let captured = CapturedCommand {
+            source: KIT_SOURCE.into(),
+            kernel_name: KIT_SOURCE.into(),
+            surface: surface.into(),
+            subject: subject.into(),
+            capture: self.identifier(name),
+            slot_digest: Digest::of(KIT_SOURCE.as_bytes()).to_bytes(),
+            label: Label::default(),
+        };
+        let mut evidence = PromptEvidence::direct_command(captured, text);
+        if no_capture {
+            evidence.influence.0.event_id = None;
+        }
+        evidence
     }
 }
 
@@ -247,5 +282,18 @@ mod tests {
         assert_ne!(second, named);
         assert_eq!(captures.identifier(Some("first")), named);
         assert_ne!(captures.identifier(Some("other")), named);
+    }
+
+    #[test]
+    fn evidence_names_the_capture_its_part_presents_unless_it_states_none() {
+        let mut captures = Captures::default();
+        let first = captures.evidence("kit", "did:key:z6MkKitOwner", Some("a"), false, "Go.");
+        let again = captures.evidence("kit", "did:key:z6MkKitOwner", Some("a"), false, "Go.");
+        let other = captures.evidence("kit", "did:key:z6MkKitOwner", None, false, "Go.");
+        assert!(first.capture().is_some());
+        assert_eq!(first.capture(), again.capture());
+        assert_ne!(first.capture(), other.capture());
+        let none = captures.evidence("kit", "did:key:z6MkKitOwner", None, true, "Go.");
+        assert_eq!(none.capture(), None);
     }
 }

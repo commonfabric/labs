@@ -40,6 +40,15 @@ fn collect_tests(path: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
+/// File-wide failures have no individual step to locate.
+fn file_error(file: &str, message: &str) -> serde_json::Value {
+    serde_json::json!({
+        "file": file, "line": 1, "column": 1,
+        "message": message, "rule": "LIFE-78", "severity": "Error"
+    })
+}
+
+/// A compile error stops the suite. A failed file lets the remaining files run.
 pub fn run(paths: &[PathBuf], seed: u64, json: bool, store_dir: Option<&Path>) -> ExitCode {
     let mut report = Report {
         seed,
@@ -54,10 +63,9 @@ pub fn run(paths: &[PathBuf], seed: u64, json: bool, store_dir: Option<&Path>) -
             Ok(found) => files.extend(found),
             Err(error) => {
                 report.kind = ResultKind::CompileFailed;
-                report.diagnostics.push(serde_json::json!({
-                    "file": path.display().to_string(), "line": 1, "column": 1,
-                    "message": error.to_string(), "rule": "LIFE-78", "severity": "Error"
-                }));
+                report
+                    .diagnostics
+                    .push(file_error(&path.to_string_lossy(), &error.to_string()));
             }
         }
     }
@@ -78,6 +86,13 @@ pub fn run(paths: &[PathBuf], seed: u64, json: bool, store_dir: Option<&Path>) -
     }
     if report.kind == ResultKind::Passed {
         for plan in plans {
+            if plan.tests.iter().all(|test| test.steps.is_empty()) {
+                report.kind = ResultKind::TestFailed;
+                report
+                    .diagnostics
+                    .push(file_error(&plan.file, "ran no steps"));
+                continue;
+            }
             let result = run_test_plan(&plan, seed, store_dir);
             if result.kind == ResultKind::TestFailed {
                 report.kind = result.kind;

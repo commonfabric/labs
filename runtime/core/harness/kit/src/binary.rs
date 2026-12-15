@@ -15,10 +15,11 @@
 //!   a scenario states the evidence `kit`, in the form of evidence and of
 //!   signature the records crate defines. A part that states the role of a
 //!   direct command and has no evidence is to be sent unbound;
-//! - take the capture identifier of each bound part (AGENT-50) from one
-//!   [`crate::driver::Captures`] for the session, which gives a new one for
-//!   each part and the same one for the parts whose evidence states the same
-//!   `capture` name;
+//! - make each bound part's evidence with [`crate::driver::Captures::evidence`]
+//!   of one `Captures` for the session, which writes the records crate's
+//!   record with the identifier of the part's capture (AGENT-50): a new one
+//!   for each part, the same one for the parts whose evidence states the same
+//!   `capture` name, and none where the evidence states `no_capture`;
 //! - send the session's profile with `session.open`, together with each
 //!   profile of [`Setup::profiles`], which are the child profiles it names
 //!   (RUN-13), and return [`DriverError::Refused`] with the class when the

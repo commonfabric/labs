@@ -13,21 +13,14 @@ use std::{
 };
 
 use harness_records::{
-    CallId, CallRequest, Class, Disposition, EndpointError, Health, Span, ToolDescriptor, ToolList,
-    ToolName, ToolOutcome,
+    CallId, CallRequest, Class, DescribedTool, Disposition, ENDPOINT_SECRET_HEADER,
+    ENDPOINT_SECRET_SCHEME, EndpointError, Health, Span, ToolList, ToolName, ToolOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::clock::{self, Wait, WaitedOn};
 use crate::http::{Address, Bind, Handler, Peer, Reply, Request, Response, Server};
-
-/// The header that carries an endpoint's secret (TOOL-41). A header's name
-/// is compared without regard to case.
-pub const SECRET_HEADER: &str = "authorization";
-
-/// What precedes the secret in [`SECRET_HEADER`]: the scheme TOOL-41 states.
-pub const SECRET_SCHEME: &str = "Bearer ";
 
 /// How long `GET /calls/{id}` waits for a pending call before it returns
 /// the pending outcome again.
@@ -76,12 +69,13 @@ pub struct EndpointScript {
     pub name: String,
     /// The secret the endpoint requires.
     pub secret: String,
-    /// The descriptors `GET /tools` returns.
-    pub tools: Vec<ToolDescriptor>,
+    /// The tools `GET /tools` returns, each a descriptor with the label of
+    /// its description where the scenario states one (AGENT-28).
+    pub tools: Vec<DescribedTool>,
     /// The descriptors `GET /tools` returns from its second request on,
     /// where they differ (TOOL-42).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub later_tools: Option<Vec<ToolDescriptor>>,
+    pub later_tools: Option<Vec<DescribedTool>>,
     /// What `GET /health` returns. Absent means reachable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<Health>,
@@ -191,8 +185,10 @@ impl Shared {
 
     fn authorized(&self, request: &Request) -> bool {
         request
-            .header(SECRET_HEADER)
-            .and_then(|value| value.strip_prefix(SECRET_SCHEME))
+            // A header's name is compared without regard to case.
+            .header(ENDPOINT_SECRET_HEADER)
+            .and_then(|value| value.strip_prefix(ENDPOINT_SECRET_SCHEME))
+            .and_then(|value| value.strip_prefix(' '))
             .is_some_and(|secret| secret == self.script.secret)
     }
 }
@@ -599,7 +595,7 @@ mod tests {
 
     const LIMIT: Duration = Duration::from_secs(10);
 
-    fn descriptor(name: &str, effect: &str) -> ToolDescriptor {
+    fn descriptor(name: &str, effect: &str) -> DescribedTool {
         decode(json!({
             "name": name,
             "title": name,
@@ -666,7 +662,7 @@ mod tests {
             endpoint.address(),
             method,
             target,
-            &[(SECRET_HEADER, "Bearer kit-secret")],
+            &[(ENDPOINT_SECRET_HEADER, "Bearer kit-secret")],
             body,
         )
         .unwrap()
@@ -702,7 +698,7 @@ mod tests {
             endpoint.address(),
             "GET",
             "/tools",
-            &[(SECRET_HEADER, "Bearer other")],
+            &[(ENDPOINT_SECRET_HEADER, "Bearer other")],
             b"",
         )
         .unwrap();
@@ -815,7 +811,7 @@ mod tests {
         let mut stream = TcpStream::connect(address).unwrap();
         write!(
             stream,
-            "GET /calls/c1 HTTP/1.1\r\n{SECRET_HEADER}: Bearer kit-secret\r\n\r\n"
+            "GET /calls/c1 HTTP/1.1\r\n{ENDPOINT_SECRET_HEADER}: Bearer kit-secret\r\n\r\n"
         )
         .unwrap();
         assert!(endpoint.wait_for_requests(2, LIMIT));
@@ -849,7 +845,7 @@ mod tests {
                     endpoint.address(),
                     "POST",
                     "/calls",
-                    &[(SECRET_HEADER, "Bearer kit-secret")],
+                    &[(ENDPOINT_SECRET_HEADER, "Bearer kit-secret")],
                     &call("c1", "list_flavors"),
                 )
             }
@@ -885,7 +881,7 @@ mod tests {
                 &address,
                 "POST",
                 "/calls",
-                &[(SECRET_HEADER, "Bearer kit-secret")],
+                &[(ENDPOINT_SECRET_HEADER, "Bearer kit-secret")],
                 &call("c1", "list_flavors"),
             )
         });
@@ -918,7 +914,7 @@ mod tests {
         let directory = TempDir::new("endpoint").unwrap();
         let endpoint = Endpoint::start(script(), Bind::Unix(directory.path().join("e"))).unwrap();
         let list: ToolList = read(&ask(&endpoint, "GET", "/tools", b""));
-        assert_eq!(list.tools[0].name.as_str(), "list_flavors");
+        assert_eq!(list.tools[0].descriptor.name.as_str(), "list_flavors");
     }
 
     #[test]

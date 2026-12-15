@@ -7,7 +7,8 @@
     "model_requests": 32,
     "tool_calls": 40,
     "elapsed_ms": 120000,
-    "output_bytes": 1048576
+    "output_bytes": 1048576,
+    "model_attempts": 4
   },
   "ceiling": {
     "confidentiality": [],

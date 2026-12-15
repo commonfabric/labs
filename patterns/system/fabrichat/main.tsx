@@ -26,6 +26,7 @@ import {
   type Change,
   type Chat,
   displayName,
+  joinAsViewer,
   type Message,
   MessageRow,
   obliterate,
@@ -34,6 +35,7 @@ import {
   react,
   retitle,
   retitleThread,
+  saveEdit,
   submit,
 } from "./rows.tsx";
 
@@ -44,19 +46,10 @@ interface Invitation {
 
 interface Conversation extends Chat {
   attachments: Members<Attachment>;
-  invitee?: PerUser<Principal>;
   invitations: Default<Invitation[], []>;
   departed: PerUser<Default<boolean, false>>;
   deleted: Default<boolean, false>;
 }
-
-const selectPerson = handler<
-  { value: Principal },
-  Pick<Conversation, "invitee">
->(({ value }, s, { issuer }) => {
-  if (issuer === value) throw new Error("Choose someone else.");
-  s.invitee = value;
-});
 
 const granted = handler<
   RequiresOwner<{ role: string; subject: Principal }>,
@@ -72,13 +65,24 @@ const granted = handler<
 
 const revoked = handler<
   RequiresOwner<{ role: string; subject: Principal }>,
-  Pick<Conversation, "invitations">
+  Pick<Conversation, "invitations" | "members" | "current">
 >((event, s) => {
   const old = s.invitations.find((r) => r.subject === event.subject);
   if (old !== undefined) s.invitations.remove(old);
+  const participant = s.members.find((p) =>
+    p.room === s.current && p.actor === event.subject
+  );
+  if (participant !== undefined) s.members.remove(participant);
 });
 
-const left = handler<void, Pick<Conversation, "departed">>((_, s) => {
+const left = handler<
+  void,
+  Pick<Conversation, "departed" | "members" | "current">
+>((_, s, { issuer }) => {
+  const participant = s.members.find((p) =>
+    p.room === s.current && p.actor === issuer
+  );
+  if (participant !== undefined) s.members.remove(participant);
   s.departed = true;
 });
 const deleted = handler<RequiresOwner<void>, Pick<Conversation, "deleted">>(
@@ -233,7 +237,8 @@ export const FabriChat = pattern(
     const name = displayName(s.profile, viewer);
     const unavailable = name === "";
     const removing = s.pending !== undefined;
-    const editing = s.editing !== undefined;
+    const editedMessage = s.editing;
+    const editing = editedMessage !== undefined;
     const current = s.current;
 
     const all = s.messages.filter((m) => m.room === current);
@@ -259,7 +264,6 @@ export const FabriChat = pattern(
     const title = s.title;
     const owner = role === "owner";
     const discard = drop(s);
-    const invitee = s.invitee;
     const visible = main.slice(-s.count);
     const root = s.thread;
     const quote = s.quote;
@@ -279,14 +283,17 @@ export const FabriChat = pattern(
     const actionStyle: string =
       "padding:5px 9px;border-radius:12px;border-width:0;background-color:#f1f5fa;color:#38527a;margin:2px";
     const post = submit(s);
+    const save = saveEdit(s);
     const remove = obliterate(s);
 
-    const roster = s.members.filter((p) => p.room === current);
+    const participants = s.members.filter((p) => p.room === current);
+    const join = joinAsViewer(s);
     return {
       title: s.title,
       role,
       profileName: name,
-      participants: s.members.map((member) => ({ actor: member.actor })),
+      participants: participants.map((p) => ({ actor: p.actor, name: p.name })),
+      joinAsViewer: join,
       invitations: s.invitations.length,
       retitle: retitle(s),
       retitleThread: retitleThread(s),
@@ -312,44 +319,24 @@ export const FabriChat = pattern(
             </h2>
             <h4>Conversations</h4>
             <p>{title}</p>
-            <h4>Participants · {roster.length}</h4>
-            {roster.map((person) => (
+            <h4>Participants · {participants.length}</h4>
+            {participants.map((person) => (
               <p>
                 ● {person.name} <cf-principal value={person.actor} />
+                {owner && !direct && person.actor !== viewer && (
+                  <cf-space-act
+                    act="revoke"
+                    subject={person.actor}
+                    verb="revoked"
+                  />
+                )}
               </p>
             ))}
-            {owner && !direct && (
-              <details>
-                <summary>Invite people</summary>
-                <cf-principal-input oncf-change={selectPerson(s)} />
-                {invitee !== undefined && (
-                  <div>
-                    <cf-principal value={invitee} />
-                    <cf-space-act
-                      act="grant"
-                      subject={invitee}
-                      role="writer"
-                      verb="granted"
-                    />
-                    <cf-space-act
-                      act="revoke"
-                      subject={invitee}
-                      verb="revoked"
-                    />
-                  </div>
-                )}
-                {s.invitations.map((g) => (
-                  <p>
-                    <cf-principal value={g.subject} /> {g.role}{" "}
-                    <cf-space-act
-                      act="revoke"
-                      subject={g.subject}
-                      verb="revoked"
-                    />
-                  </p>
-                ))}
-              </details>
+            {!unavailable && (owner || role === "writer") &&
+              !participants.some((p) => p.actor === viewer) && (
+              <button type="button" onClick={join}>Join participants</button>
             )}
+            {owner && !direct && <p>Manage access in Members.</p>}
             {owner
               ? <cf-space-act act="delete" verb="deleted" />
               : <cf-space-act act="leave" verb="left" />}
@@ -530,7 +517,7 @@ export const FabriChat = pattern(
                   </button>
                 </div>
               )}
-              {s.editing !== undefined && (
+              {editedMessage !== undefined && (
                 <div>
                   <button
                     type="button"
@@ -539,7 +526,7 @@ export const FabriChat = pattern(
                   >
                     Cancel edit
                   </button>
-                  Editing “{s.editing.body?.text ?? ""}”
+                  Editing “{editedMessage.body?.text ?? ""}”
                 </div>
               )}
               {!editing && s.uploads.length === 0 && (
@@ -558,58 +545,83 @@ export const FabriChat = pattern(
                   </button>
                 </div>
               ))}
-              <cf-textarea
-                aria-label="Message"
-                placeholder="Write a message…"
-                value={s.draft}
-                oncf-input={input(s)}
-                discloses={[title]}
-                oncf-submit={() => post({ erase: false, inThread: false })}
-              />
-              <div style="display:flex;gap:6px;align-items:center">
-                {/* The shared catalog keeps its occurrence IDs across room and editor changes. */}
-                <details style="flex-grow:1">
-                  <summary>＋ Attach a piece</summary>
-                  {s.cards.map(
-                    (card) => (
-                      <button
-                        type="button"
-                        style={actionStyle}
-                        disabled={editing ||
-                          card.room !== current}
-                        onClick={() => pick({ card })}
-                      >
-                        {card.title}
-                      </button>
-                    ),
-                  )}
-                </details>
-                {picked !== undefined && (
+              {all.filter((m) => m === editedMessage).map((m) => (
+                <div>
+                  <p>Save changes in {title} · {m.stamp}</p>
+                  <cf-textarea
+                    aria-label="Message"
+                    value={s.draft}
+                    oncf-input={input(s)}
+                    discloses={[title, m.stamp]}
+                    oncf-submit={() => save({ message: m })}
+                  />
                   <button
                     type="button"
                     style={actionStyle}
-                    onClick={detach(s)}
+                    disabled={unavailable || removing}
+                    discloses={[title, m.stamp]}
+                    onClick={() => save({ message: m })}
                   >
-                    {picked.title} ×
+                    Save
                   </button>
-                )}
-                <button
-                  type="button"
-                  style="padding:6px;border-width:0;background-color:#f5f7fc;color:#38527a"
-                  onClick={clear(s)}
-                >
-                  Clear
-                </button>
-                <button
-                  type="button"
-                  style="padding:9px 18px;background-color:var(--accent);cursor:pointer;color:white;border-radius:18px;border-width:0"
-                  disabled={unavailable || removing}
-                  discloses={[title]}
-                  onClick={() => post({ erase: false, inThread: false })}
-                >
-                  {editing ? "Save" : "Send"}
-                </button>
-              </div>
+                </div>
+              ))}
+              {!editing && (
+                <div>
+                  <p>Post in {title}</p>
+                  <cf-textarea
+                    aria-label="Message"
+                    placeholder="Write a message…"
+                    value={s.draft}
+                    oncf-input={input(s)}
+                    discloses={[title]}
+                    oncf-submit={() => post({ erase: false, inThread: false })}
+                  />
+                  <div style="display:flex;gap:6px;align-items:center">
+                    {/* The shared catalog keeps its occurrence IDs across room and editor changes. */}
+                    <details style="flex-grow:1">
+                      <summary>＋ Attach a piece</summary>
+                      {s.cards.map(
+                        (card) => (
+                          <button
+                            type="button"
+                            style={actionStyle}
+                            disabled={card.room !== current}
+                            onClick={() => pick({ card })}
+                          >
+                            {card.title}
+                          </button>
+                        ),
+                      )}
+                    </details>
+                    {picked !== undefined && (
+                      <button
+                        type="button"
+                        style={actionStyle}
+                        onClick={detach(s)}
+                      >
+                        {picked.title} ×
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      style="padding:6px;border-width:0;background-color:#f5f7fc;color:#38527a"
+                      onClick={clear(s)}
+                    >
+                      Clear
+                    </button>
+                    <button
+                      type="button"
+                      style="padding:9px 18px;background-color:#315cc8;cursor:pointer;color:white;border-radius:18px;border-width:0"
+                      disabled={unavailable || removing}
+                      discloses={[title]}
+                      onClick={() => post({ erase: false, inThread: false })}
+                    >
+                      Send
+                    </button>
+                  </div>
+                </div>
+              )}
             </footer>
           </section>
           {root !== undefined && (

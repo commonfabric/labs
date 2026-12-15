@@ -38,6 +38,32 @@ fn write_lock(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// The server identifies compatibility failures by diagnostic rule. A
+/// compiler message can quote the same words for an unrelated error.
+fn describe_refusal(reply: &mut Value, json_only: bool) {
+    let status = reply["status"].as_str();
+    let class = reply["class"].as_str();
+    let rule = reply["diagnostics"][0]["rule"].as_str();
+    let message = match (status, class, rule) {
+        (Some("rejected"), Some("invalid"), Some("upgrade" | "migration-required")) => {
+            reply["class"] = json!("incompatible");
+            "Incompatible upgrade. The installed source is unchanged."
+        }
+        (Some("refused"), Some("guard"), _) if reply["revision"].is_u64() => {
+            "Revision mismatch. The installed source is unchanged."
+        }
+        (Some("refused"), Some("guard"), _) => {
+            "Source guard failed. The installed source is unchanged."
+        }
+        _ => return,
+    };
+    reply["message"] = json!(message);
+    if !json_only {
+        eprintln!("{message}");
+    }
+}
+
+/// Each watched save pins the revision returned by the last committed save.
 pub async fn save(client: &mut Client, cli: &Cli, args: &Install) -> Result<Value> {
     let check = matches!(cli.command, Command::Check(_));
     if check && args.watch {
@@ -103,7 +129,7 @@ pub async fn save(client: &mut Client, cli: &Cli, args: &Install) -> Result<Valu
             if args.watch {
                 previous = Some(bundle.modules.clone());
             }
-            let result = crate::source::save(
+            let mut result = crate::source::save(
                 client,
                 &space,
                 Save {
@@ -116,6 +142,7 @@ pub async fn save(client: &mut Client, cli: &Cli, args: &Install) -> Result<Valu
                 },
             )
             .await?;
+            describe_refusal(&mut result, args.json);
             if result["status"] == "committed" && !check && (path.is_some() || args.watch) {
                 let text = result["lock"].as_str().ok_or("Missing committed lock")?;
                 if let Some(path) = path {

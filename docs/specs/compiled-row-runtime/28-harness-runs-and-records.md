@@ -266,13 +266,14 @@ and this section is built on its proposal.
 
 ### The harness's home and its keys
 
-- **RUN-21.** The harness's home holds its configuration, its model
-  credentials in a file only its owner may read, and the skills it
-  acquired. The agent's key, the delegations, the deployment's identifier,
-  and the target are given by the settings
-  [the launch path](../../plans/compiled-row-runtime/launch-path.md#the-agent-harness)
-  names, with the same names. A credential is written under a lock and
-  never appears in a record.
+- **RUN-21.** The harness's home holds its configuration, its model credentials
+  in a file only its owner may read, and the skills it acquired. The agent's
+  key, the delegations, the deployment's identifier, and the target are given by
+  the settings [the launch
+  path](../../plans/compiled-row-runtime/launch-path.md#the-agent-harness)
+  names, with the same names. A gateway's entry may instead name an environment
+  variable that holds an API key. A credential is written under a lock and never
+  appears in a record.
 
 ### The console
 

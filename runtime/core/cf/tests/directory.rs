@@ -387,6 +387,92 @@ fn invalid_source(s: &Server, space: &str) {
 }
 
 #[test]
+fn a_source_only_edit_invalidates_the_revision_for_check_and_save() {
+    let s = Server::start();
+    let (space, first) = release_fixture(&s);
+    let path = s.dir.path().join("main.tsx");
+    let original = fs::read_to_string(&path).unwrap();
+    let edited = format!("{original}\n// List of donuts.\n");
+    fs::write(&path, &edited).unwrap();
+    let next = s.ok(&[
+        "save",
+        &space,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--expect-revision",
+        "1",
+    ]);
+    assert_eq!(next["revision"], 2);
+    assert_eq!(next["plan_hash"], first["plan_hash"]);
+    fs::write(&path, original).unwrap();
+    for command in ["check", "save"] {
+        let args = [
+            command,
+            &space,
+            "main.tsx",
+            "--lock",
+            "lock",
+            "--expect-revision",
+            "1",
+            "--json",
+        ];
+        let refused = s.run(1, &args, 26);
+        assert_eq!(refused["class"], "guard");
+        assert_eq!(refused["revision"], 2);
+        assert_eq!(
+            refused["message"],
+            "Revision mismatch. The installed source is unchanged."
+        );
+        assert_eq!(
+            fs::read_to_string(s.dir.path().join("lock")).unwrap(),
+            next["lock"]
+        );
+    }
+    let source = s.ok(&["source", &space, next["plan_hash"].as_str().unwrap()]);
+    assert_eq!(source["modules"]["main.tsx"], edited);
+    assert_eq!(field(&s.ok(&["lineages", &space]), "3"), 2);
+}
+
+#[test]
+fn check_and_save_identify_an_incompatible_upgrade_and_preserve_the_source() {
+    let s = Server::start();
+    let (space, first) = release_fixture(&s);
+    let path = s.dir.path().join("main.tsx");
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(&path, original.replace("title:string", "title:number")).unwrap();
+    for command in ["check", "save"] {
+        let args = [
+            command,
+            &space,
+            "main.tsx",
+            "--lock",
+            "lock",
+            "--update-lock",
+            "--revision",
+            "1",
+            "--json",
+        ];
+        let rejected = s.run(1, &args, 4);
+        assert_eq!(rejected["diagnostics"][0]["rule"], "upgrade", "{rejected}");
+        assert_eq!(rejected["class"], "incompatible", "{rejected}");
+        assert!(
+            rejected["message"]
+                .as_str()
+                .unwrap()
+                .contains("installed source is unchanged")
+        );
+        assert_eq!(
+            fs::read_to_string(s.dir.path().join("lock")).unwrap(),
+            first["lock"]
+        );
+    }
+    let installed = s.ok(&["lineages", &space]);
+    assert_eq!(field(&installed, "2"), first["plan_hash"]);
+    assert_eq!(field(&installed, "3"), 1);
+}
+
+#[test]
 fn confirmed_field_edits_upgrade_the_same_lineage() {
     const V1: &str = r#"import {pattern,type PatternState,type Default} from "@commonfabric/pattern-language";
 type Person = {name:string; profile:Default<string,"">};
@@ -877,6 +963,42 @@ fn field(reply: &Value, index: &str) -> Value {
         .find(|e| e["op"] == "update")
         .unwrap()["fields"][index]
         .clone()
+}
+
+#[test]
+fn keeping_source_requires_the_publisher_to_offer_the_bundle() {
+    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    fs::write(s.dir.path().join("contacts.json"), r#"["Ada"]"#).unwrap();
+    let (source, saved) = release_fixture(&s);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let hash = saved["plan_hash"].as_str().unwrap();
+    let bundle = s.ok(&["source", &source, hash]);
+    let modules = bundle["modules"].as_object().unwrap();
+    assert_eq!(modules.len(), 1);
+    assert!(modules.contains_key("main.tsx"));
+    s.ok(&["publish", &source, lineage, "--audience", "everyone"]);
+    let follower = s.ok(&["create"]);
+    let space = follower["address"].as_str().unwrap();
+    s.ok(&[
+        "follow",
+        space,
+        lineage,
+        "--source",
+        &source,
+        "--publisher",
+        &did(1),
+        "--mode",
+        "auto",
+        "--hold-ms",
+        "0",
+        "--keep-source",
+    ]);
+    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(field(&s.ok(&["lineages", space]), "2"), hash);
+    assert_eq!(
+        s.run(1, &["source", space, hash], 12)["status"],
+        "no-source"
+    );
 }
 
 #[test]

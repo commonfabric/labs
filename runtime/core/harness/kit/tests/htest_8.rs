@@ -18,7 +18,7 @@ fn htest_8_the_kit_depends_on_the_records_crate_and_no_other_crate_of_the_tree()
         .collect();
     assert_eq!(
         dependencies,
-        ["harness-records", "base64", "serde", "serde_json", "sha2"]
+        ["harness-records", "base64", "serde", "serde_json"]
     );
     let paths: Vec<&str> = manifest
         .lines()
