@@ -42,7 +42,14 @@ fn of(record: &UsageRecord) -> UsageTotal {
             Some(cost) => CostTotal::Total(cost.clone()),
         },
         estimated_cost: match &record.usage.estimated_cost {
-            None => EstimateTotal::Absent(CostGap::IncompleteCoverage),
+            // The record says why it has no estimate where the adapter had
+            // a price table and could not use it (AH-USAGE-4).
+            None => EstimateTotal::Absent(
+                record
+                    .usage
+                    .estimate_gap
+                    .unwrap_or(CostGap::IncompleteCoverage),
+            ),
             Some(cost) if !valid(cost.amount) => EstimateTotal::Absent(CostGap::InvalidCounters),
             Some(cost) => EstimateTotal::Total(cost.clone()),
         },
@@ -207,6 +214,23 @@ mod tests {
         // is not counted as zero.
         assert_eq!(total.tokens[0].tokens.input, Some(15));
         assert_eq!(total.tokens[0].tokens.cache_read, None);
+    }
+
+    #[test]
+    fn agent_23_a_total_with_no_estimate_states_the_reason_its_record_gives() {
+        let mut unpriced = record("a", Some(10), None, Some(0.5));
+        unpriced.usage.estimate_gap = Some(CostGap::UnsupportedPricing);
+
+        // The reason is the record's own, and it is the total's with a
+        // record beside it that states none.
+        assert_eq!(
+            total(std::slice::from_ref(&unpriced)).estimated_cost,
+            EstimateTotal::Absent(CostGap::UnsupportedPricing)
+        );
+        assert_eq!(
+            total(&[unpriced, record("a", Some(5), None, None)]).estimated_cost,
+            EstimateTotal::Absent(CostGap::UnsupportedPricing)
+        );
     }
 
     #[test]

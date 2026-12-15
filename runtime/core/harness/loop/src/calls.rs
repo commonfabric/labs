@@ -859,9 +859,11 @@ impl Run {
                     entry.default_label.as_ref(),
                     &passed,
                 );
-                let mut outcome = *returned;
-                receipts = std::mem::take(&mut outcome.receipts);
-                let described = std::mem::take(&mut outcome.described);
+                // The raw record keeps the outcome whole, as the provider
+                // returned it.
+                let outcome = *returned;
+                receipts = outcome.receipts.clone();
+                let described = outcome.described.clone();
                 if let (Some(usage), Some(provider)) = (&outcome.usage, &provider) {
                     self.push(
                         EventBody::Usage(UsageRecord {
@@ -875,14 +877,7 @@ impl Run {
                     );
                 }
                 self.described(place, described);
-                // The raw record keeps the outcome as the provider returned
-                // it, with the receipts it supplied and what it described.
-                let kept_receipts = receipts.clone();
-                let mut mediated = self.mediate(&mut prepared, outcome, assigned).await?;
-                if let Some(kept) = &mut mediated.kept {
-                    kept.receipts = kept_receipts;
-                }
-                mediated
+                self.mediate(&mut prepared, outcome, assigned).await?
             }
             Performed::Labeled { outcome, label } => {
                 self.mediate(&mut prepared, *outcome, Some(label)).await?
