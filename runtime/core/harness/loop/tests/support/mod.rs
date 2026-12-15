@@ -219,6 +219,10 @@ pub enum Behavior {
     Hang,
     /// Returns `pending`, and its other outcome when the test settles it.
     Pending(Run),
+    /// Never returns the first time the provider is invoked for any call,
+    /// as a call in flight when its process is killed, and returns as
+    /// `Return` does afterwards.
+    StallOnce(Run),
 }
 
 /// One tool of the kit's provider.
@@ -307,6 +311,9 @@ pub struct Invoked {
 pub struct Kit {
     pub tools: Mutex<Vec<KitTool>>,
     pub invoked: Mutex<Vec<Invoked>>,
+    /// The calls the provider received, whether or not they ended.
+    pub received: Mutex<Vec<(String, CallId)>>,
+    stalled: std::sync::atomic::AtomicBool,
     pub outcome_asked: Mutex<Vec<CallId>>,
     pub canceled: Mutex<Vec<CallId>>,
     pub openings: Mutex<Vec<(SessionId, String, Option<CallId>)>>,
@@ -411,6 +418,10 @@ impl Provider for KitInstance {
             let kit = &self.0;
             let tool = kit.find(call.tool);
             let started = kit.order.fetch_add(1, Ordering::SeqCst);
+            kit.received
+                .lock()
+                .unwrap()
+                .push((call.tool.to_string(), call.context.call.clone()));
             kit.in_flight.fetch_add(1, Ordering::SeqCst);
             kit.changed.notify_waiters();
             let returned = match &tool.behavior {
@@ -426,6 +437,12 @@ impl Provider for KitInstance {
                     // The calls that overlap all see the count before any
                     // of them ends.
                     tokio::task::yield_now().await;
+                    run(&call)
+                }
+                Behavior::StallOnce(run) => {
+                    if !kit.stalled.swap(true, Ordering::SeqCst) {
+                        std::future::pending::<()>().await;
+                    }
                     run(&call)
                 }
                 Behavior::Hang => {
@@ -805,6 +822,22 @@ impl World {
         };
         self.store = store;
         self.harness = harness;
+    }
+
+    /// Restarts as `restart` does, with a configuration changed by
+    /// `change`.
+    pub fn reconfigure(&mut self, change: impl FnOnce(&mut Config)) {
+        let mut config = Config {
+            profiles: self.config.profiles.clone(),
+            kits: self.config.kits.clone(),
+            gateways: self.config.gateways.clone(),
+            surfaces: self.config.surfaces.clone(),
+            destinations: self.config.destinations.clone(),
+            options: self.config.options.clone(),
+        };
+        change(&mut config);
+        self.config = Arc::new(config);
+        self.restart(None);
     }
 
     pub fn root(&self) -> &Path {
