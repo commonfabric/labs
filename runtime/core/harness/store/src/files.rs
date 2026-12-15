@@ -51,10 +51,15 @@ pub(crate) fn create_private(directory: &Path) -> std::io::Result<()> {
 /// private to the user the process runs as (AGENT-37).
 pub(crate) fn private_directory(root: &Path) -> Result<(), StoreError> {
     create_private(root)?;
+    // The root is examined without following a link: a symbolic link as the
+    // root would redirect the store to wherever it points.
+    if fs::symlink_metadata(root)?.file_type().is_symlink() {
+        return Err(StoreError::Exposed(root.into()));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let metadata = fs::metadata(root)?;
+        let metadata = fs::symlink_metadata(root)?;
         let user = rustix::process::geteuid().as_raw();
         if !is_private(metadata.uid(), metadata.mode(), user) {
             return Err(StoreError::Exposed(root.into()));
@@ -71,16 +76,34 @@ pub(crate) fn is_private(owner: u32, mode: u32, user: u32) -> bool {
     owner == user && mode & 0o077 == 0
 }
 
+/// Makes the entries of `directory` durable. Only Unix opens a directory as
+/// a file to sync it; elsewhere a file's own sync is the guarantee.
+fn sync_directory(directory: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    File::open(directory)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = directory;
+    Ok(())
+}
+
 /// Writes `bytes` as `directory/name` and returns when the file is on stable
-/// media, where `sync` asks for that. The file appears under its name only
-/// when it is complete, and a file that exists is left as it is (AH-ART-2,
-/// AH-OBS-1).
+/// media, where `sync` asks for that: the file, its entry in `directory`,
+/// and, where `directory` is new, its entry in its parent. The file appears
+/// under its name only when it is complete, and a file that exists is left
+/// as it is (AH-ART-2, AH-OBS-1).
 pub(crate) fn write(directory: &Path, name: &str, bytes: &[u8], sync: bool) -> std::io::Result<()> {
     let path = directory.join(name);
     if path.exists() {
         return Ok(());
     }
+    let created = !directory.exists();
     create_private(directory)?;
+    if sync
+        && created
+        && let Some(parent) = directory.parent()
+    {
+        sync_directory(parent)?;
+    }
     // One thread writes files, so the name of the unfinished file is free.
     let unfinished = directory.join(format!(".{name}.unfinished"));
     let mut file = private_file()
@@ -95,7 +118,7 @@ pub(crate) fn write(directory: &Path, name: &str, bytes: &[u8], sync: bool) -> s
     drop(file);
     fs::rename(&unfinished, &path)?;
     if sync {
-        File::open(directory)?.sync_all()?;
+        sync_directory(directory)?;
     }
     Ok(())
 }

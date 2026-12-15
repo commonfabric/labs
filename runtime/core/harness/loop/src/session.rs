@@ -2,7 +2,7 @@
 //! one, and closing one (AGENT-6, AGENT-7, AGENT-49, RUN-3 to RUN-5).
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
@@ -11,7 +11,7 @@ use std::{
 
 use harness_records::{
     Attribution, CallInFlight, CallerRecord, CancelRequested, Check, Class, Decision,
-    DecisionBasis, DescribedTool, EnforcementMode, Event, EventBody, EventLabels, Failure,
+    DecisionBasis, DescribedTool, Digest, EnforcementMode, Event, EventBody, EventLabels, Failure,
     IdempotencyKey, Label, LabelRole, LoopClass, LoopTool, MessageSource, ModelSnapshot,
     NetworkPosture, ParentRef, Profile, ProfileChoice, ProfileName, ProfileOwed, PromptEvidence,
     PromptPart, PromptRole, ProviderName, ProviderSnapshot, ProviderState, RecordedPart,
@@ -155,6 +155,9 @@ pub(crate) struct OpenProvider {
     /// The place of the provider's entry in the profile.
     pub(crate) entry: usize,
     pub(crate) provider: Arc<dyn Provider>,
+    /// The files this instance of the provider stored in the session, which
+    /// its calls may read again.
+    pub(crate) stored: Mutex<BTreeSet<Digest>>,
 }
 
 /// One accepted part of a prompt.
@@ -639,6 +642,7 @@ impl Harness {
                         name: entry.name.clone(),
                         entry: index,
                         provider,
+                        stored: Mutex::new(BTreeSet::new()),
                     });
                 }
                 Err(fault) if entry.required => {

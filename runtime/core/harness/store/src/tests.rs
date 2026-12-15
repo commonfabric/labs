@@ -326,10 +326,154 @@ async fn agent_52_an_identifier_that_names_a_path_is_refused() {
         assert!(store.directory(&id.into()).is_err(), "{id:?}");
     }
     assert!(is_session_id("ses_7f3a-child"));
+    opened(&store, "ses_7f3a").await;
     assert_eq!(
         store.directory(&"ses_7f3a".into()).unwrap(),
         root.path().join("ses_7f3a")
     );
+}
+
+#[tokio::test]
+async fn a_session_the_store_does_not_hold_has_no_files() {
+    let root = work_root();
+    let store = open(root.path());
+    let unknown: SessionId = "unknown".into();
+    let digest = digest(b"content");
+
+    let unknown_session = StoreError::UnknownSession(unknown.clone());
+    assert_eq!(
+        store
+            .put_file(&unknown, b"content".to_vec(), None)
+            .await
+            .unwrap_err(),
+        unknown_session
+    );
+    assert_eq!(
+        store.read_file(&unknown, &digest).unwrap_err(),
+        unknown_session
+    );
+    assert_eq!(
+        store.file_bytes(&unknown, &digest).unwrap_err(),
+        unknown_session
+    );
+    assert_eq!(store.files(&unknown).unwrap_err(), unknown_session);
+    // No directory was made for it.
+    assert!(!root.path().join("unknown").exists());
+}
+
+#[tokio::test]
+async fn agent_48_a_file_whose_content_has_another_digest_is_refused() {
+    let root = work_root();
+    let store = open(root.path());
+    let session = opened(&store, "one").await;
+    let file = store
+        .put_file(&session, b"the original".to_vec(), None)
+        .await
+        .unwrap();
+    let path = store
+        .directory(&session)
+        .unwrap()
+        .join(file.digest.as_str());
+    fs::write(&path, b"a replacement").unwrap();
+
+    assert!(matches!(
+        store.read_file(&session, &file.digest).unwrap_err(),
+        StoreError::Corrupt { .. }
+    ));
+}
+
+#[tokio::test]
+async fn agent_7_no_event_is_recorded_after_the_one_that_closes_a_session() {
+    let root = work_root();
+    let session: SessionId = "one".into();
+    let closing = || new_event(EventBody::SessionClosed(harness_records::event::SessionClosed {}));
+    {
+        let store = open(root.path());
+        opened(&store, "one").await;
+        // Nothing after the closing event of one batch.
+        assert_eq!(
+            store
+                .record(&session, vec![closing(), message(1)])
+                .unwrap_err(),
+            StoreError::SessionClosed(session.clone())
+        );
+        store.record(&session, vec![message(1), closing()]).unwrap();
+        store.sync().await.unwrap();
+        // Nothing in a later batch.
+        assert_eq!(
+            store.record(&session, vec![message(1)]).unwrap_err(),
+            StoreError::SessionClosed(session.clone())
+        );
+    }
+    // Nor in a later process.
+    let store = open(root.path());
+    assert_eq!(
+        store.record(&session, vec![message(1)]).unwrap_err(),
+        StoreError::SessionClosed(session.clone())
+    );
+    assert_eq!(store.events(&session, 0, 100).unwrap().len(), 3);
+    store.verify(&session).unwrap();
+}
+
+#[tokio::test]
+async fn agent_47_a_log_without_its_opening_event_or_its_end_is_refused() {
+    // A log whose every event was removed, one whose opening event was, and
+    // one whose end was cut off below a position the session's row names.
+    let cases = [
+        "DELETE FROM event",
+        "DELETE FROM event WHERE key & 4294967295 = 0",
+        "DELETE FROM event WHERE key & 4294967295 >= 2",
+    ];
+    for (case, removal) in cases.iter().enumerate() {
+        let root = work_root();
+        let session: SessionId = "one".into();
+        {
+            let store = open(root.path());
+            opened(&store, "one").await;
+            store
+                .record(
+                    &session,
+                    vec![message(10), turn_started("one-t1", "one-r1")],
+                )
+                .unwrap();
+            store.sync().await.unwrap();
+            store.verify(&session).unwrap();
+        }
+        let direct = Connection::open(root.path().join(STORE_FILE)).unwrap();
+        direct.execute(removal, []).unwrap();
+        drop(direct);
+
+        let store = open(root.path());
+
+        assert!(
+            matches!(
+                store.verify(&session).unwrap_err(),
+                StoreError::Incomplete { .. }
+            ),
+            "{case}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_37_a_symbolic_link_as_the_root_is_refused() {
+    let parent = tempfile::tempdir().unwrap();
+    let target = parent.path().join("target");
+    fs::create_dir(&target).unwrap();
+    fs::set_permissions(&target, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let link = parent.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let options = StoreOptions {
+        sync: false,
+        ..StoreOptions::default()
+    };
+
+    assert_eq!(
+        Store::open(&link, options).err(),
+        Some(StoreError::Exposed(link.clone()))
+    );
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
 }
 
 #[tokio::test]

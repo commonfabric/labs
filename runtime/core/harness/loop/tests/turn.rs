@@ -3336,6 +3336,107 @@ async fn agent_48_an_attachment_is_shown_only_within_the_profiles_bounds() {
     );
 }
 
+/// A tool `name` that reads the file whose digest its input's `digest`
+/// names, and says whether it could.
+fn reader(name: &str) -> KitTool {
+    tool_with(descriptor(name, ToolEffect::Read), |call| {
+        let digest = harness_records::Digest::new(call.input["digest"].as_str().unwrap()).unwrap();
+        let said = match call.files.read(&digest) {
+            Ok(_) => "read",
+            Err(_) => "refused",
+        };
+        Ok(outcome(said, Some(Label::default())))
+    })
+}
+
+#[tokio::test]
+async fn agent_48_a_call_reads_only_the_files_it_was_passed_and_those_its_provider_stored() {
+    let mut take = descriptor("take", ToolEffect::Read);
+    take.references = vec![harness_records::ReferencePosition {
+        pointer: "/value".into(),
+        kind: None,
+    }];
+    let tools = vec![
+        tool_with(descriptor("vault", ToolEffect::Read), |_| {
+            Ok(outcome("the launch code is 1234", Some(secret("alice"))))
+        }),
+        tool_with(descriptor("write", ToolEffect::Read), |call| {
+            let file = futures_lite(call.files.put(b"a draft".to_vec(), None))?;
+            Ok(outcome(file.digest.as_str(), Some(Label::default())))
+        }),
+        reader("read"),
+        tool_with(take, |call| {
+            let Content::File(file) = &call.references[0].held.as_ref().unwrap().content else {
+                panic!("the held value is not a file");
+            };
+            let said = match call.files.read(&file.digest) {
+                Ok(_) => "read",
+                Err(_) => "refused",
+            };
+            Ok(outcome(said, Some(Label::default())))
+        }),
+    ];
+    // Another provider of the session, with a tool that reads too.
+    let other = Arc::new(Kit::default());
+    *other.tools.lock().unwrap() = vec![reader("peek")];
+    let mut profile = profile();
+    profile.providers.push(entry("other", TrustKind::Mediator));
+    let world = World::with(profile, tools, |config| {
+        config.kits.insert("other".into(), other.clone());
+        // Every value is a file beside the store.
+        config.options.inline_bytes = 0;
+    });
+    world.script.push([
+        calls(&[("vault", json!({})), ("write", json!({}))]),
+        says("ready"),
+    ]);
+    let session = world.open("one").await;
+    world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+    let shown = shown_outcomes(&world.script.seen()[1].context);
+    let handle = shown[0]
+        .1
+        .split_whitespace()
+        .find(|word| word.starts_with("h_"))
+        .unwrap()
+        .trim_end_matches(',')
+        .to_owned();
+    let written = shown[1].1.clone();
+    let held = world.store.handles(&session).unwrap()[0]
+        .held
+        .clone()
+        .unwrap();
+    let Content::File(held) = held.content else {
+        panic!("the held value is not a file");
+    };
+
+    world.script.push([
+        calls(&[
+            // The provider's instance that stored the file reads it.
+            ("read", json!({ "digest": written })),
+            // Another provider does not.
+            ("peek", json!({ "digest": written })),
+            // No call reads the held value by its digest...
+            ("read", json!({ "digest": held.digest.as_str() })),
+            ("peek", json!({ "digest": held.digest.as_str() })),
+            // ...and the call it is passed to by its handle does.
+            ("take", json!({ "value": handle })),
+        ]),
+        says("done"),
+    ]);
+    world
+        .turn(&session, vec![part(PromptRole::Context, "read them")])
+        .await;
+
+    let said: Vec<String> = shown_outcomes(&world.script.seen().pop().unwrap().context)
+        .into_iter()
+        .skip(2)
+        .map(|(_, text)| text)
+        .collect();
+    assert_eq!(said, ["read", "refused", "refused", "refused", "read"]);
+}
+
 /// Runs a future of the store's writer to its end from a tool's body, which
 /// is not `async`. The writer is another thread, so the wait ends.
 fn futures_lite<T>(future: impl Future<Output = T>) -> T {

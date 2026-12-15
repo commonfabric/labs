@@ -320,17 +320,19 @@ impl Writer {
                 Owed::Created(done, created) => {
                     let Some(created) = created else { continue };
                     let _ = done.send(created.map(|(created, tail)| {
+                        // A caller that read the new session's row after the
+                        // commit may have set up its tail and appended to it
+                        // already: that tail is kept, and this one is the tail
+                        // of a session no one has appended to.
                         if let Some((id, no)) = tail {
-                            tails.insert(
-                                id,
-                                Tail {
-                                    no,
-                                    next: 1,
-                                    handles: 0,
-                                    turn: None,
-                                    durable: watch::channel(1).0,
-                                },
-                            );
+                            tails.entry(id).or_insert_with(|| Tail {
+                                no,
+                                next: 1,
+                                handles: 0,
+                                turn: None,
+                                durable: watch::channel(1).0,
+                                closed: false,
+                            });
                         }
                         created
                     }));

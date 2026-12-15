@@ -7,9 +7,9 @@
 //! state at the same event and go on from it in the same way.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     num::{NonZeroU32, NonZeroU64},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use harness_records::{
@@ -361,6 +361,40 @@ impl Files for SessionFiles {
         self.store
             .read_file(&self.session, digest)
             .map_err(file_fault)
+    }
+}
+
+/// The files of a session as one call of a tool may use them. The call
+/// reads only the files it was passed by handle and those its provider's
+/// instance stored in the session; any other digest is refused as one the
+/// session does not hold (AGENT-48).
+pub(crate) struct CallFiles<'a> {
+    pub(crate) files: &'a SessionFiles,
+    pub(crate) passed: BTreeSet<Digest>,
+    pub(crate) stored: &'a Mutex<BTreeSet<Digest>>,
+}
+
+impl Files for CallFiles<'_> {
+    fn put(
+        &self,
+        bytes: Vec<u8>,
+        media_type: Option<String>,
+    ) -> BoxFuture<'_, Result<FileRef, Fault>> {
+        Box::pin(async move {
+            let file = Files::put(self.files, bytes, media_type).await?;
+            lock(self.stored).insert(file.digest.clone());
+            Ok(file)
+        })
+    }
+
+    fn read(&self, digest: &Digest) -> Result<Vec<u8>, Fault> {
+        if !self.passed.contains(digest) && !lock(self.stored).contains(digest) {
+            return Err(file_fault(harness_store::StoreError::MissingFile {
+                session: self.files.session.clone(),
+                digest: digest.clone(),
+            }));
+        }
+        Files::read(self.files, digest)
     }
 }
 

@@ -19,7 +19,7 @@ use crate::{
     failure::{self, Step, Stop},
     handles, labels,
     provider::{Call, Progress, Reference},
-    run::{ResponseCall, Run, owed_text},
+    run::{CallFiles, ResponseCall, Run, owed_text},
     schema_check,
     session::{Source, Tool, enforcing, lock},
     signal::{BoxFuture, join_all},
@@ -552,13 +552,14 @@ impl Run {
         let provider = &self.live.providers[place].provider;
         let context = self.call_context(head, prepared);
         let progress = self.progress(prepared);
+        let files = self.call_files(place, prepared);
         let call = Call {
             context: &context,
             tool: &tool.descriptor.name,
             input: &prepared.resolved,
             references: &prepared.references,
             canceled: &self.flight.canceled,
-            files: &self.files,
+            files: &files,
             progress: &progress,
         };
         if resume {
@@ -581,6 +582,24 @@ impl Run {
         Ok(Performed::Returned(Box::new(provider.invoke(call).await?)))
     }
 
+    /// The files a call of the provider at `place` may use: those it was
+    /// passed by handle, and those the provider's instance stored.
+    fn call_files(&self, place: usize, prepared: &Prepared) -> CallFiles<'_> {
+        let passed = prepared
+            .references
+            .iter()
+            .filter_map(|reference| match &reference.held.as_ref()?.content {
+                Content::File(file) => Some(file.digest.clone()),
+                Content::Inline(_) => None,
+            })
+            .collect();
+        CallFiles {
+            files: &self.files,
+            passed,
+            stored: &self.live.providers[place].stored,
+        }
+    }
+
     /// Waits for the other outcome of a call its provider returned `pending`
     /// for, until the deadline the profile gives a pending call (TOOL-12).
     async fn settled(
@@ -597,13 +616,14 @@ impl Run {
         let provider = &self.live.providers[*place].provider;
         let context = self.call_context(head, prepared);
         let progress = self.progress(prepared);
+        let files = self.call_files(*place, prepared);
         let call = Call {
             context: &context,
             tool: &tool.descriptor.name,
             input: &prepared.resolved,
             references: &prepared.references,
             canceled: &self.flight.canceled,
-            files: &self.files,
+            files: &files,
             progress: &progress,
         };
         let deadline = async {
