@@ -360,9 +360,9 @@ an `Apply`.
 | A count, a sum, a minimum, or a maximum of a filtered collection inside a `map` over another collection, where the filter compares a field with the outer row | `Group` on that field, left-joined to the outer collection, with the aggregate's value for an empty group |
 | `rows.reduce((sum, r) => sum + r.n, zero)` over `bigint` or decimal | `Group` with a sum. A sum of `number` is an `Apply`, because adding and removing floating-point terms does not give the value a fresh sum gives. |
 | `rows.toSorted(compare).slice(a, b)`, where `compare` compares fields in turn | `Window` |
-| `rows.filter(p).toSorted(compare).slice(a, b)`, and the same with no `slice`, where `p` compares fields for equality with parameters or captured values | `Filter`, then `Window`. The core answers both as one key range of the index on those fields and the order (PLAN-100), so the rows that pass the filter are not sorted |
+| `rows.filter(p).toSorted(compare).slice(a, b)`, and the same with no `slice`, where `p` compares fields for equality with parameters or captured values | `Filter`, then `Window`. The core answers both as one key range of the index on those fields and the order (PLAN-101), so the rows that pass the filter are not sorted |
 | `[...new Set(rows.map((r) => r.field))]` | `Group` on the field with no aggregate, which is a distinct (VIEW-1) |
-| `rows.filter(p).toSorted(compare)[0]` inside a `map` over another collection, where `p` compares a field with the outer row for equality | `Group` on that field with a _first-row_ aggregate in the order of `compare`, left-joined to the outer collection, absent for an empty group (VIEW-87) |
+| `rows.filter(p).toSorted(compare)[0]` inside a `map` over another collection, where `p` compares a field with the outer row for equality | `Group` on that field with a _first-row_ aggregate in the order of `compare`, left-joined to the outer collection, absent for an empty group (VIEW-88) |
 | `rows.slice(a, b)` | `Window` in the collection's order |
 | `row.field.other`, where `field` is a reference | `Lookup` |
 | `outer.flatMap((o) => inner.filter((i) => i.key === o.key))`, and a `find` on equality inside a `map` | `Join` |
@@ -381,7 +381,7 @@ an `Apply`.
 - **PLAN-28.** A recognized shape and its `Apply` form give the same value
   for every input. The compiler's tests run both on generated rows and
   compare them.
-- **PLAN-100.** The plan declares one index for each of these, and the
+- **PLAN-101.** The plan declares one index for each of these, and the
   store keeps it (STORE-6):
 
   | What reads it | The index's key, after its visibility class |
@@ -1039,7 +1039,7 @@ rewrite of those patterns is.
   time and causes no panic. A build of the compiler with a wildcard arm
   added to a `match` over syntax kinds fails its lint.
 
-- **T-PLAN-25. Declared indexes.** For each row of PLAN-100's table, a
+- **T-PLAN-25. Declared indexes.** For each row of PLAN-101's table, a
   source that has the shape compiles to a plan that declares the index
   the row states and no other, and the plan's interface names each with
   its expression. Two shapes whose keys nest declare one index where the

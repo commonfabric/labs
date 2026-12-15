@@ -366,7 +366,7 @@ ends.
   event's budget is not enough for the whole collection, the event is
   refused and writes nothing. Work over a large collection is written as a
   rule, or as a verb that takes and returns a cursor.
-- **LANG-117.** A `find` or a `filter` in a handler whose predicate compares
+- **LANG-126.** A `find` or a `filter` in a handler whose predicate compares
   fields for equality with values the handler holds is a lookup by those
   values. Its work is the rows it returns, at any size of the collection,
   so it is not work over a large collection under LANG-39. A handler that
@@ -461,18 +461,18 @@ ends.
   compares several fields in turn, each ascending or descending, is an
   order by those fields. An author does not pack several order keys into
   one number.
-- **LANG-118.** The distinct values of a field are written
+- **LANG-127.** The distinct values of a field are written
   `[...new Set(rows.map((row) => row.field))]`. The engine keeps them as a
   derived collection with one element for each value some row holds, and
   does not build the set at a read.
-- **LANG-119.** The first row of a group in an order is written inside the
+- **LANG-128.** The first row of a group in an order is written inside the
   `map` over the collection of groups, as
   `messages.filter((m) => m.conversation === conversation).toSorted(newest)[0]`,
   and is absent for a group with no row. The engine reads it from an index
   and sorts nothing. Where the groups are the distinct values of that
-  field (LANG-118), a `toSorted` of the result by the same comparator
+  field (LANG-127), a `toSorted` of the result by the same comparator
   followed by a `slice` is a window whose work is its count
-  ([VIEW-88](07-queries-views-and-rules.md#aggregates)): the newest
+  ([VIEW-89](07-queries-views-and-rules.md#aggregates)): the newest
   message of each of the 50 most recent conversations reads about 50
   messages, whatever the collection holds.
 
@@ -1315,11 +1315,11 @@ implementation plan sets out.
   collection as rows with no account of a refusal (XSPACE-39). Under
   plain evaluation the harness supplies the wished inputs as bindings.
 
-- **T-LANG-24. Lookups and groups.** A handler that looks up each of
+- **T-LANG-27. Lookups and groups.** A handler that looks up each of
   1,000 records by a field, changes the row it finds, and creates a row
   for a record it does not find reads 1,000 index ranges and no other row,
-  at 1,000 rows and at 1,000,000. The three expressions of LANG-118 and
-  LANG-119 compile to the operators of the lowering table with no `Apply`,
+  at 1,000 rows and at 1,000,000. The three expressions of LANG-127 and
+  LANG-128 compile to the operators of the lowering table with no `Apply`,
   and each gives the value its plain evaluation gives, on generated rows
   that include empty groups, groups whose rows tie in the order, and a
   group with every row.

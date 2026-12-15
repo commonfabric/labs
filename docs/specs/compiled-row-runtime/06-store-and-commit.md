@@ -112,7 +112,7 @@ CREATE INDEX r_4f2a_exp   ON r_4f2a (expiry) WHERE expiry IS NOT NULL;
   the executor, so a function has one implementation whichever way its rows
   were found.
 - **STORE-6.** The plan declares the indexes
-  ([PLAN-100](03-compiler-and-plan.md#lowering-derived-values)): one for
+  ([PLAN-101](03-compiler-and-plan.md#lowering-derived-values)): one for
   each key a view or a handler selects or orders on, where a selection by
   equality that an order follows is one index on the compared fields and
   then the order keys, one inverse index for each reference column, and one
