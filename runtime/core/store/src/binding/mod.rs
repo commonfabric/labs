@@ -684,13 +684,18 @@ impl Store {
 
     /// Returns retained executables for adopting an installation without a descriptor.
     pub fn retained_plans(&self) -> Result<Vec<ExecutablePlan>> {
-        self.db
-            .query("SELECT executable FROM plans", [], |r| {
-                r.get::<_, Vec<u8>>(0)
-            })?
+        self.retained_plan_bytes()?
             .into_iter()
-            .map(|bytes| Ok(commonfabric_core_ir::plan::decode_executable(&bytes)?))
+            .map(|(_, bytes)| Ok(commonfabric_core_ir::plan::decode_executable(&bytes)?))
             .collect()
+    }
+
+    /// Returns the stored keys and complete frames for comparison with verified plans.
+    pub fn retained_plan_bytes(&self) -> Result<Vec<(PlanHash, Vec<u8>)>> {
+        self.db
+            .query("SELECT hash, executable FROM plans", [], |r| {
+                Ok((PlanHash(r.get(0)?), r.get(1)?))
+            })
     }
 
     /// Checks the stored field shapes independently of plan-local type numbering.

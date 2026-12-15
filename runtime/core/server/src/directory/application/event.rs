@@ -671,7 +671,9 @@ impl Execution<'_> {
         let assets;
         let verified = if installed.branch.is_none() && !plan.sub_plans.is_empty() {
             let core = self.core.ok_or(ReasonClass::Invalid)?;
-            assets = crate::http::PlanAssets::from_store(core.store(), installed.hash)
+            assets = self
+                .application
+                .assets(core.store(), installed.hash)
                 .map_err(|_| ReasonClass::Invalid)?;
             assets
                 .root(installed.hash)
@@ -707,6 +709,41 @@ impl Execution<'_> {
                 verb_role(plan, handler).max(Role::Writer),
             ),
         };
+        // An exact view and its writer see the same rows in this turn. Run
+        // the display admission checks even when the writer can share them.
+        let reviewed =
+            matches!(input, Input::Verb(..)) && plan.interface.reviewed_writers.contains(&handler);
+        let share = reviewed
+            && self.request.is_none()
+            && installed.branch.is_none()
+            && plan.interface.listing_reads.is_empty()
+            && !plan.relations.values().any(|r| r.allow_skip);
+        let mut projection = match (self.live, peer) {
+            (Some(live), Some(peer)) if installed.branch.is_none() && self.request.is_none() => {
+                live.projection(peer, instance, installed, share)
+            }
+            _ => self.project_for(actor, peer, instance, installed, false),
+        }
+        .ok_or(ReasonClass::NotFound)?;
+        let mut template = None;
+        if reviewed && let Input::Verb(peer, message, ..) = input {
+            // An exported verb invocation does not carry a mounted binding.
+            if installed.ui.is_none() {
+                return Err(ReasonClass::Evidence);
+            }
+            let action =
+                crate::directory::gesture::challenge(peer, message).ok_or(ReasonClass::Evidence)?;
+            let live = self.live.ok_or(ReasonClass::Evidence)?;
+            let source = if share {
+                super::windows::Review::Shared(installed.hash, &mut projection)
+            } else {
+                super::windows::Review::Fresh(&mut projection.labels)
+            };
+            template = Some(
+                live.review_action(peer, instance, handler, &action, source)
+                    .ok_or(ReasonClass::Evidence)?,
+            );
+        }
         let Projection {
             configured,
             origins,
@@ -721,13 +758,7 @@ impl Execution<'_> {
             mut classes,
             mut contextual,
             ..
-        } = match (self.live, peer) {
-            (Some(live), Some(peer)) if installed.branch.is_none() && self.request.is_none() => {
-                live.projection(peer, instance, installed, false)
-            }
-            _ => self.project_for(actor, peer, instance, installed, false),
-        }
-        .ok_or(ReasonClass::NotFound)?;
+        } = projection;
         if let Some(request) = &self.request {
             request
                 .bind(&mut world, &mut labels)
@@ -764,23 +795,7 @@ impl Execution<'_> {
             caller.bind_owner(did(&creator.0).as_str().into());
         }
         let mut claim = None;
-        let mut template = None;
         if let Input::Verb(peer, message, _, surface) = input {
-            if plan.interface.reviewed_writers.contains(&handler) {
-                // An exported verb invocation does not carry a mounted binding.
-                if installed.ui.is_none() {
-                    return Err(ReasonClass::Evidence);
-                }
-                let action = crate::directory::gesture::challenge(peer, message)
-                    .ok_or(ReasonClass::Evidence)?;
-                template = Some(
-                    self.live
-                        .and_then(|live| {
-                            live.template_action(peer, instance, handler, &action, &mut labels)
-                        })
-                        .ok_or(ReasonClass::Evidence)?,
-                );
-            }
             use commonfabric_core_exec::cfc::ReviewTarget;
             caller.bind_session_key(did(&peer.session.session_signing_key).as_str().into());
             let target = if plan
@@ -1062,10 +1077,10 @@ impl Execution<'_> {
             {
                 return Err(ReasonClass::Policy);
             }
-            let origin = super::compose::Program::load(live.core.store(), installed)
-                .ok_or(ReasonClass::Invalid)?;
-            let provider = super::compose::Program::load(live.core.store(), forwarded)
-                .ok_or(ReasonClass::Invalid)?;
+            let origin =
+                super::compose::Program::load(live, installed).ok_or(ReasonClass::Invalid)?;
+            let provider =
+                super::compose::Program::load(live, forwarded).ok_or(ReasonClass::Invalid)?;
             let destination = provider.declaration();
             let mut recipient = live
                 .composed(peer, id, forwarded, false, labels, 0)
@@ -1736,7 +1751,7 @@ fn installation(
         .map(|f| f.lock);
     Ok(Some(InstancePlan {
         existence: Default::default(),
-        plan,
+        plan: plan.into(),
         ui: None,
         hash,
         lock,
@@ -1847,7 +1862,7 @@ impl Live {
             let report = commit(
                 &mut store,
                 registry,
-                installed.as_ref().map(|p| &p.plan),
+                installed.as_ref().map(|p| p.plan.as_ref()),
                 reply.queued,
                 prepared,
                 None,
@@ -1940,7 +1955,11 @@ fn commit(
     let time = time.max(sequencer.coarse_time_ms());
     let text = ExecSpaceCore::directory_text(
         sequencer.store(),
-        effects.destination.as_ref().map(|(_, p)| &p.plan).or(plan),
+        effects
+            .destination
+            .as_ref()
+            .map(|(_, p)| p.plan.as_ref())
+            .or(plan),
         effects
             .destination
             .as_ref()

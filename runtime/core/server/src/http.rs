@@ -71,6 +71,14 @@ pub struct PlanAssets {
     registered: BTreeSet<PlanHash>,
 }
 
+/// The configured providers are recorded before verification classifies
+/// same-lineage imports as libraries.
+pub(crate) struct RetainedPlans {
+    root: PlanHash,
+    providers: BTreeSet<PlanHash>,
+    assets: Arc<PlanAssets>,
+}
+
 pub(crate) struct PlanAsset {
     pub(crate) bytes: Bytes,
     pub(crate) installed: InstalledPlan,
@@ -303,17 +311,51 @@ impl PlanAssets {
     }
 
     pub(crate) fn from_store(store: &Store, root: PlanHash) -> HostResult<Arc<Self>> {
+        Self::load_retained(store, root, &mut None)
+    }
+
+    pub(crate) fn load_retained(
+        store: &Store,
+        root: PlanHash,
+        cache: &mut Option<RetainedPlans>,
+    ) -> HostResult<Arc<Self>> {
         let mut next = Self::default();
         let mut stack = vec![root];
-        for plan in store.retained_plans()? {
-            if let Some(row) = crate::exec_core::install::configured(store, plan.header.lineage)?
+        let previous = cache.as_ref().filter(|entry| entry.root == root);
+        let mut matched = 0;
+        for (hash, bytes) in store.retained_plan_bytes()? {
+            let lineage = if let Some(asset) = previous.and_then(|p| p.assets.entries.get(&hash))
+                && asset.bytes.as_ref() == bytes
+            {
+                matched += 1;
+                asset.installed.verified().header.lineage
+            } else {
+                decode_executable(&bytes)?.header.lineage
+            };
+            if let Some(row) = crate::exec_core::install::configured(store, lineage)?
                 && row.plan != root
             {
                 stack.push(row.plan);
                 next.registered.insert(row.plan);
             }
         }
-        Self::default().hydrate(store, next, stack, BTreeMap::new())
+        // The root and registered providers determine the import closure. Require
+        // every frame in it to come directly from the current store. Descriptor
+        // and release fallbacks must go through hydration again.
+        if let Some(previous) = previous
+            && matched == previous.assets.entries.len()
+            && next.registered == previous.providers
+        {
+            return Ok(previous.assets.clone());
+        }
+        let providers = next.registered.clone();
+        let assets = Self::default().hydrate(store, next, stack, BTreeMap::new())?;
+        *cache = Some(RetainedPlans {
+            root,
+            providers,
+            assets: assets.clone(),
+        });
+        Ok(assets)
     }
 
     fn hydrate(
