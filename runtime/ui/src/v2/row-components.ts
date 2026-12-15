@@ -9,6 +9,7 @@ import { CFCard } from "./components/cf-card/cf-card.ts";
 import { RowCFCheckbox as CFCheckbox } from "./components/cf-checkbox/row.ts";
 import { RowCFDragSource as CFDragSource } from "./components/cf-drag-source/row.ts";
 import { CFDropZone } from "./components/cf-drop-zone/cf-drop-zone.ts";
+import { CFFile } from "./components/cf-file/cf-file.ts";
 import { CFHStack } from "./components/cf-hstack/cf-hstack.ts";
 import { RowCFIframe as CFIframe } from "./components/cf-iframe/row.ts";
 import { RowCFInput as CFInput } from "./components/cf-input/row.ts";
@@ -30,6 +31,7 @@ export function registerRowComponents() {
     "cf-checkbox": CFCheckbox,
     "cf-drag-source": CFDragSource,
     "cf-drop-zone": CFDropZone,
+    "cf-file": CFFile,
     "cf-hstack": CFHStack,
     "cf-iframe": CFIframe,
     "cf-input": CFInput,

@@ -5,6 +5,7 @@ import type { Integrity } from "@commonfabric/api/cfc-authoring";
 
 import { checkPlainEvalIntegrity } from "./plain-eval.ts";
 
+declare const blob: unique symbol;
 declare const principal: unique symbol;
 declare const wish: unique symbol;
 declare const scope: unique symbol;
@@ -13,6 +14,13 @@ declare const statement: unique symbol;
 declare const field: unique symbol;
 declare const verb: unique symbol;
 declare const instance: unique symbol;
+
+/** A file in this space. Only its media type and byte length are readable. */
+export type BlobRef = {
+  readonly [blob]: true;
+  readonly type: string;
+  readonly size: number;
+};
 
 /** An opaque identity obtained from context or a row. */
 export type Principal = { readonly [principal]: true };

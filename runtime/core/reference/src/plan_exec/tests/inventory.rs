@@ -36,6 +36,7 @@ const VECTOR_RANKS: TypeId = TypeId(40);
 const REFERENCES: TypeId = TypeId(41);
 const MODEL: TypeId = TypeId(42);
 const RESPONSE: TypeId = TypeId(43);
+const BLOB: TypeId = TypeId(44);
 const OCCURRENCES: RelationId = RelationId(1);
 const ORDER: FieldId = FieldId(1);
 const CONTRACT: InterfaceId = InterfaceId(0);
@@ -783,6 +784,7 @@ fn inventory_types(plan: &mut ExecutablePlan) {
                 ]),
             },
         ),
+        (BLOB, TypeDef::Blob),
     ] {
         assert_eq!(add_type(plan, ty), id);
     }
@@ -1093,7 +1095,7 @@ fn install(fixture: &mut Fixture) -> (ExecutablePlan, HandlerId, Vec<Datum>, Exe
     );
 
     let mut body = Body::new(&[
-        ROW, BOOL, OTHER, WRITABLE, COLLECTION, QUERY_REF, OUTPUT, INSTANCE, VERB, AVAILABLE,
+        ROW, BOOL, OTHER, WRITABLE, COLLECTION, QUERY_REF, OUTPUT, INSTANCE, VERB, AVAILABLE, BLOB,
     ]);
     let integer = body.add(constant(0), Some(INT));
     let number = body.add(constant(4), Some(NUMBER));
@@ -1101,6 +1103,15 @@ fn install(fixture: &mut Fixture) -> (ExecutablePlan, HandlerId, Vec<Datum>, Exe
     arithmetic(&mut body, integer, number, decimal);
     let (vector, union) = compounds(&mut body, number, integer, compare);
     let writes = boundaries(&mut body, integer, vector);
+    body.add(Operation::BlobType { value: v(10) }, Some(TEXT));
+    body.add(Operation::BlobSize { value: v(10) }, Some(NUMBER));
+    body.add(
+        Operation::BlobEq {
+            left: v(10),
+            right: v(10),
+        },
+        Some(BOOL),
+    );
     let null = body.add(Operation::Null, Some(NULL));
     let mut nested = Body::new(&[NULL]);
     nested.add(
@@ -1295,6 +1306,12 @@ fn install(fixture: &mut Fixture) -> (ExecutablePlan, HandlerId, Vec<Datum>, Exe
         handle_value(),
         handle_value(),
         fixture.public(Value::Undefined),
+        fixture.public(Value::Blob(Box::new((
+            [1; 32],
+            [2; 32],
+            "image/png".into(),
+            7,
+        )))),
     ];
     (plan, main, args, imported)
 }

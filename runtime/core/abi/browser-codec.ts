@@ -1,5 +1,9 @@
 /** Adapts the browser CRAB payloads to the row-client host and renderer. */
 
+import {
+  readBlobRef,
+  UploadedFile,
+} from "../../row-client/src/protocol/blob.ts";
 import { deliveryFragment } from "../../row-client/src/protocol/binary.ts";
 import {
   type Bytes,
@@ -163,6 +167,11 @@ function value(read: FrameReader, depth = 0): unknown {
     }
     case 22:
       return { handle: rowId(read) };
+    case 28: {
+      const ref = readBlobRef(read);
+      if (read.blob().length) throw new TypeError("Unexpected upload receipt");
+      return ref;
+    }
     default:
       throw new TypeError("Invalid value tag");
   }
@@ -191,6 +200,8 @@ function writeValue(write: FrameWriter, value: unknown, depth = 0): void {
   } else if (value instanceof Uint8Array) {
     write.u8(5);
     write.blob(new Uint8Array(value));
+  } else if (value instanceof UploadedFile) {
+    value.write(write);
   } else if (Array.isArray(value)) {
     write.u8(8);
     write.list(value, (item: unknown) => writeValue(write, item, depth + 1));
@@ -433,6 +444,8 @@ function sink(read: FrameReader): SinkClass {
       return { kind: "Trusted", policy: read.u32() };
     case 5:
       return { kind: "ComponentProperty", property: read.text() };
+    case 6:
+      return { kind: "BlobSource" };
     default:
       throw new TypeError("Invalid sink tag");
   }

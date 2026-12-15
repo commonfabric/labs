@@ -447,6 +447,7 @@ fn check_stored_types(plan: &ExecutablePlan) -> Result<()> {
             | TypeDef::Time
             | TypeDef::Date
             | TypeDef::Opaque
+            | TypeDef::Blob
             | TypeDef::Enum { .. }
             | TypeDef::UnavailableReason
             | TypeDef::Vector { .. } => {}

@@ -697,6 +697,7 @@ impl<'a> Checker<'a, '_> {
                 ("CurrentPrincipal", []) => T::CurrentPrincipal,
 
                 ("Principal", []) => T::Principal,
+                ("BlobRef", []) => T::Blob,
                 ("Statement", []) => {
                     let mut f = Field::new(T::Principal);
                     f.readonly = true;

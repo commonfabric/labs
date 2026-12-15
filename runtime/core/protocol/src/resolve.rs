@@ -338,6 +338,10 @@ impl Identifiers {
                 r.text_bytes()?;
             }
             5 | 13 => skip_blob(r)?,
+            14 => {
+                r.take(72)?;
+                skip_blob(r)?;
+            }
             6 => self.0.push(r.fixed()?),
             7 => {
                 r.u32()?;

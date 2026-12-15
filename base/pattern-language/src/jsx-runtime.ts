@@ -2,7 +2,13 @@
 
 import type { JSXElement } from "@commonfabric/api";
 
-import type { InstanceRef, Text, TextRange, Wish } from "./authoring.ts";
+import type {
+  BlobRef,
+  InstanceRef,
+  Text,
+  TextRange,
+  Wish,
+} from "./authoring.ts";
 
 type ViewChild<Native> =
   | Native
@@ -51,6 +57,10 @@ export declare namespace JSX {
     Omit<
       NativeIntrinsic,
       | "cf-code-editor"
+      | "cf-file"
+      | "img"
+      | "audio"
+      | "video"
       | "a"
       | "form"
       | "textarea"
@@ -62,6 +72,16 @@ export declare namespace JSX {
       | "rect"
       | "line"
     > {
+    "cf-file": {
+      name?: string;
+      src?: BlobRef;
+      "oncf-files"?: (
+        event: { files: { file: BlobRef; name: string }[] },
+      ) => void;
+    };
+    img: Omit<NativeIntrinsic["img"], "src"> & { src: string | BlobRef };
+    audio: Omit<NativeIntrinsic["audio"], "src"> & { src: BlobRef };
+    video: Omit<NativeIntrinsic["video"], "src"> & { src: BlobRef };
     "cf-code-editor":
       & Omit<
         NativeIntrinsic["cf-code-editor"],

@@ -205,6 +205,8 @@ impl<'a> Checker<'a, '_> {
                     return Err(c.error(s, "narrow the receiver before reading this field"));
                 }
                 T::Tuple(_) | T::Bytes if name == "length" => return Ok(T::Number),
+                T::Blob if name == "type" => return Ok(T::String),
+                T::Blob if name == "size" => return Ok(T::Number),
                 T::Text if name=="version"=>return Ok(T::Number),
                 T::Text if c.table.members["Text"].contains_key(name)=>"Text",
                 T::Writable(_) => "Writable",

@@ -72,7 +72,7 @@ export interface Hole {
 
 /** The browser operation permitted for a hole. */
 export type SinkClass =
-  | { readonly kind: "Text" | "Attribute" | "Url" | "Style" }
+  | { readonly kind: "Text" | "Attribute" | "Url" | "Style" | "BlobSource" }
   | { readonly kind: "Trusted"; readonly policy: number }
   | { readonly kind: "ComponentProperty"; readonly property: string };
 

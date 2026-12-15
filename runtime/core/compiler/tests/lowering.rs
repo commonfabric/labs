@@ -4010,3 +4010,86 @@ fn t_lang_3_numeric_and_unicode_set_operands() {
         );
     }
 }
+
+#[test]
+fn blob_refs_expose_only_metadata_equality_and_non_navigating_sources() {
+    use commonfabric_core_ir::plan::{SinkClass, TypeDef};
+    let source = r#"
+import {pattern, handler, type PatternState, type BlobRef, UI} from "@commonfabric/pattern-language";
+type State = { file: BlobRef, other: BlobRef, files: BlobRef[] };
+const store = handler<{file: BlobRef}, State>(({file}, s) => {s.file=file;});
+export default pattern((s: PatternState<State>) => ({
+    file:s.file, files:s.files, store:store(s), equal:s.file===s.other,
+    media:s.file.type, size:s.file.size,
+    [UI]: <div><img src={s.file} alt="Image"/><video controls src={s.file}/>
+        <audio controls src={s.file}/><cf-file src={s.file}/></div>
+}));
+"#;
+    let (_, mut plan) = accepted(&request(source));
+    let instructions = plan
+        .functions
+        .iter()
+        .flat_map(|function| &function.body.instructions)
+        .map(|instruction| &instruction.operation)
+        .collect::<Vec<_>>();
+    assert!(
+        instructions
+            .iter()
+            .any(|op| matches!(op, Operation::BlobEq { .. }))
+    );
+    assert!(
+        instructions
+            .iter()
+            .any(|op| matches!(op, Operation::BlobType { .. }))
+    );
+    assert!(
+        instructions
+            .iter()
+            .any(|op| matches!(op, Operation::BlobSize { .. }))
+    );
+    let mut sources = plan
+        .templates
+        .values_mut()
+        .flat_map(|template| template.holes.values_mut())
+        .filter(|hole| plan.types[hole.ty.0 as usize] == TypeDef::Blob)
+        .collect::<Vec<_>>();
+    assert_eq!(sources.len(), 4);
+    assert!(
+        sources
+            .iter()
+            .all(|hole| hole.sink == SinkClass::BlobSource)
+    );
+    sources[0].sink = SinkClass::Url;
+    assert!(verify_plan(&plan).is_err());
+
+    for replacement in [
+        "s.file.hash",
+        "s.file.bytes",
+        "s.file.space",
+        "s.file.receipt",
+        "s.file < s.other",
+    ] {
+        assert!(
+            matches!(
+                parity(&request(&source.replace("s.file.type", replacement))),
+                CompileResponse::Rejected(_)
+            ),
+            "{replacement}"
+        );
+    }
+    for replacement in [
+        "<a href={s.file}>Download</a>",
+        "<cf-file src=\"javascript:foo\"/>",
+        "<cf-file oncf-files={store(s)} />",
+    ] {
+        assert!(
+            matches!(
+                parity(&request(
+                    &source.replace("<cf-file src={s.file}/>", replacement)
+                )),
+                CompileResponse::Rejected(_)
+            ),
+            "{replacement}"
+        );
+    }
+}

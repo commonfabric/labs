@@ -1036,3 +1036,50 @@ fn t_lang_3_reaction_handler_and_optional_view() {
     );
     assert!(run(dir.path(), &["main.test.ts"], 0).contains("PASS one emoji"));
 }
+
+#[test]
+fn fabrifile_keeps_reference_identity_across_batches_and_removals() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns-row/system/fabrifile");
+    let report: Value = serde_json::from_str(&run(&dir, &["--json", "main.test.ts"], 0)).unwrap();
+    let tests = report["tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 3);
+    assert!(tests.iter().all(|test| test["passed"] == true));
+}
+
+#[test]
+fn file_handlers_observe_byte_length_media_type_and_reference_equality() {
+    let dir = scenario(
+        r#"import { pattern, handler, type PatternState, type BlobRef, type Default } from "@commonfabric/pattern-language";
+type State = {
+    equal: Default<boolean, false>;
+    type: Default<string, "">;
+    size: Default<number, 0>;
+    files: Default<BlobRef[], []>;
+};
+const store = handler<{ first: BlobRef, second: BlobRef }, State>(({ first, second }, s) => {
+    s.equal = first === second;
+    s.type = first.type;
+    s.size = first.size;
+    s.files = [first, second];
+});
+export default pattern((s: PatternState<State>) => ({
+    files: s.files, store: store(s), equal: s.equal, media: s.type, size: s.size,
+}));"#,
+        r#"import { test, mockFile } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const refs = test("file metadata and equality", t => {
+    const owner = t.owner("Ada");
+    const entry = App({});
+    return [
+        owner.sends(entry.store, { first: mockFile("text/plain", "café"), second: mockFile("text/plain", "café") }),
+        owner.sees(entry.equal, true),
+        owner.sees(entry.media, "text/plain"),
+        owner.sees(entry.size, 5),
+        owner.sees(entry.files, [mockFile("text/plain", "café"), mockFile("text/plain", "café")]),
+        owner.sends(entry.store, { first: mockFile("text/plain", "A"), second: mockFile("text/plain", "B") }),
+        owner.sees(entry.equal, false),
+    ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}

@@ -364,7 +364,7 @@ impl LabelStore {
     }
 
     /// Reserves the same class numbers during preparation as the batch writer.
-    pub(crate) fn next_class(&self, staged: usize) -> Result<LabelClassId> {
+    pub fn next_class(&self, staged: usize) -> Result<LabelClassId> {
         next_class_id(self.classes.len().max(1), staged)
     }
 

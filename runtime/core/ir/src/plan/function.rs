@@ -194,6 +194,9 @@ tagged! {
         100 => RowMoveAfter { [row: ValueId, previous: ValueId] },
         // Snapshot response to a derived embedding request, in error, pending, result order.
         101 => Embedding { sink: String, text: ValueId },
+        102 => BlobType { [value: ValueId] },
+        103 => BlobSize { [value: ValueId] },
+        104 => BlobEq { [left: ValueId, right: ValueId] },
     } operands([0u32; 4])
 }
 

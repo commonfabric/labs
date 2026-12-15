@@ -154,13 +154,19 @@ pub struct Frame {
     pub settlements: Vec<Settlement>,
 }
 
+/// Host-provided file receipts are only meaningful on the way to the server.
+pub enum GesturePayload {
+    Literal(Literal),
+    Files(Vec<(commonfabric_core_store::schema::BlobRef, Vec<u8>, Text)>),
+}
+
 /// The gesture shape supplied by the browser renderer.
 pub struct Gesture {
     pub instance: InstanceRef,
     pub binding: u32,
     pub event_type: Text,
     pub handles: PlanTable<Text, crate::Reference>,
-    pub payload: PlanTable<Text, Literal>,
+    pub payload: PlanTable<Text, GesturePayload>,
 }
 
 /// A durable event to be sent by the host under the authenticated session.
@@ -1002,6 +1008,10 @@ impl BrowserCore {
         let remote = match binding.target {
             EventBindingTarget::Handler { handler }
                 if projected
+                    || gesture
+                        .payload
+                        .values()
+                        .any(|v| matches!(v, GesturePayload::Files(_)))
                     || verified.handlers[&handler].state.values().any(|id| {
                         !world.inputs.contains_key(id)
                             && (verified.inputs[id].wish.is_some()

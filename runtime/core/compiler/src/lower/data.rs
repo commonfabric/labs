@@ -211,6 +211,14 @@ impl<'a> Lower<'a, '_> {
     ) -> Result<Value> {
         let v = self.present(f, v)?;
         match &self.plan.types[v.ty.0 as usize] {
+            TypeDef::Blob => {
+                let (ty, operation) = match name {
+                    "size" => (TypeDef::Number, Operation::BlobSize { value: v.id }),
+                    "type" => (TypeDef::String, Operation::BlobType { value: v.id }),
+                    _ => return Err(f.fail("a BlobRef exposes only type and size")),
+                };
+                Ok(f.push(self.ty(ty), operation, v.trace))
+            }
             TypeDef::Record { fields } => {
                 let field = self
                     .names

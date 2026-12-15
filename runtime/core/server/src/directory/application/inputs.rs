@@ -16,6 +16,7 @@ type Result<T> = std::result::Result<T, AdminError>;
 pub(in crate::directory) fn has_reference(v: &Value) -> bool {
     match v {
         Value::Ref(_) => true,
+        Value::Blob(file) => file.upload.is_none(),
         Value::Record(fields) => fields.values().any(has_reference),
         Value::Array(values) => values.iter().flatten().any(has_reference),
         Value::Union(_, Some(value)) => has_reference(value),

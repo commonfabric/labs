@@ -306,6 +306,14 @@ describe("T-LANG-20", () => {
           "$terms": "CfcBinding",
         },
       },
+      "cf-file": {
+        "element": "CFFile",
+        "attributes": {
+          "name": "?string",
+          "oncf-files": "?event",
+          "src": "?BlobRef",
+        },
+      },
       "cf-image-input": {
         "element": "CFImageInput",
         "attributes": {
@@ -385,6 +393,7 @@ describe("T-LANG-20", () => {
       "cf-cfc-label": "CFCFCLabel",
       "cf-code-editor": "CFCodeEditor",
       "cf-custody-answer": "CFCustodyAnswer",
+      "cf-file": "CFFile",
       "cf-image-input": "CFImageInput",
       "cf-profile-badge": "CFProfileBadge",
       "cf-screen": "CFScreen",

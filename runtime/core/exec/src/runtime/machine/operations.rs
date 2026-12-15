@@ -231,6 +231,16 @@ impl Machine<'_, '_, '_> {
             LabelMeets { requirement, .. } => {
                 Value::Bool(self.meets_requirement(*requirement, &value.label)?)
             }
+            BlobType { .. } | BlobSize { .. } => {
+                let Value::Blob(file) = &*value.value else {
+                    return Err(Failure::invalid_value());
+                };
+                if matches!(op, BlobSize { .. }) {
+                    numeric::number(file.size as f64)
+                } else {
+                    Value::Text(Text::from(file.media_type.as_str()))
+                }
+            }
             ContextNumber { .. } => match *value.value {
                 Value::Time(ticks) | Value::Date(ticks) => numeric::number(ticks as f64),
                 _ => return Err(Failure::invalid_value()),
@@ -280,6 +290,17 @@ impl Machine<'_, '_, '_> {
     ) -> Step<Value> {
         use Operation::*;
         let (left, right) = self.pair(frame, left, right)?;
+        if matches!(op, BlobEq { .. }) {
+            let (Value::Blob(a), Value::Blob(b)) = (&*left.value, &*right.value) else {
+                return Err(Failure::invalid_value());
+            };
+            return Ok(Value::Bool(
+                a.space == b.space
+                    && a.hash == b.hash
+                    && a.media_type == b.media_type
+                    && a.size == b.size,
+            ));
+        }
         if matches!(op, BoolEq { .. } | EnumEq { .. }) {
             return Ok(Value::Bool(left.value == right.value));
         }
@@ -363,11 +384,14 @@ impl Machine<'_, '_, '_> {
             | UnionGet { union: value, .. }
             | LabelMeets { value, .. }
             | ContextNumber { value }
+            | BlobType { value }
+            | BlobSize { value }
             | ReasonIs { value, .. }
             | ToVector { numbers: value }
             | RowExists { row: value } => return self.unary(frame, &instruction.operation, *value),
             BoolEq { left, right }
             | EnumEq { left, right }
+            | BlobEq { left, right }
             | RefEq { left, right }
             | Distance { left, right, .. }
             | NumberArithmetic { left, right, .. }

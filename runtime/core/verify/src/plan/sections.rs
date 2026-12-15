@@ -60,6 +60,10 @@ impl Schema<'_> {
             for hole in template.holes.values() {
                 let ty = self.row_field(view.row_type, hole.field)?;
                 self.binding_type(hole.ty, ty)?;
+                require(
+                    (hole.sink == SinkClass::BlobSource) == (self.ty(hole.ty)? == &TypeDef::Blob),
+                    InvalidTemplate,
+                )?;
                 if let SinkClass::Trusted { policy } = hole.sink {
                     self.policy(policy)?;
                 }
@@ -798,8 +802,33 @@ impl Schema<'_> {
                 if tag.index_key() == b"cf-iframe" {
                     require(attributes.is_empty(), InvalidTemplate)?;
                 }
+                if tag.index_key() == b"cf-file" {
+                    // Progress and object locations belong exclusively to the browser host.
+                    for (name, attribute) in attributes {
+                        match name.index_key() {
+                            b"src" => require(
+                                matches!(attribute, Attribute::Hole { hole }
+                                    if template.holes.get(hole).is_some_and(|h| h.sink == SinkClass::BlobSource)),
+                                InvalidTemplate,
+                            )?,
+                            b"name" | b"class" | b"id" | b"title" | b"aria-label" | b"role"
+                            | b"slot" | b"style" => {}
+                            _ => return Err(InvalidTemplate),
+                        }
+                    }
+                }
                 for (name, event) in events {
-                    self.event_binding(template, event, row, bound)?;
+                    let file_event = name.index_key() == b"cf-files";
+                    self.event_binding(template, event, row, bound, file_event)?;
+                    if file_event {
+                        require(
+                            tag.index_key() == b"cf-file"
+                                && event.prediction == Prediction::ConfirmedOnly
+                                && event.arguments.len() == 1
+                                && matches!(event.arguments.get(&FieldId(0)), Some(EventArgument::Payload { name }) if name.index_key() == b"files"),
+                            InvalidEventBinding,
+                        )?;
+                    }
                     if name.index_key() == b"cf-selection-change" {
                         require(
                             tag.index_key() == b"cf-code-editor"
@@ -1054,6 +1083,7 @@ impl Schema<'_> {
         event: &EventBinding,
         row: TypeId,
         bound: &mut PlanKeys<HandlerId>,
+        file_event: bool,
     ) -> Check {
         let argument = self.row(event.argument_row_type)?;
         let handler = match &event.target {
@@ -1096,11 +1126,17 @@ impl Schema<'_> {
             }
         };
         for (&field, binding) in &event.arguments {
-            self.event_argument(
-                binding,
-                row,
-                self.row_field(event.argument_row_type, field)?,
-            )?;
+            let expected = self.row_field(event.argument_row_type, field)?;
+            if file_event {
+                require(
+                    !expected.optional
+                        && expected.requires_integrity.is_none()
+                        && self.file_list(expected.ty)?,
+                    InvalidEventBinding,
+                )?;
+            } else {
+                self.event_argument(binding, row, expected)?;
+            }
         }
         require(
             argument
@@ -1285,6 +1321,26 @@ impl Schema<'_> {
             )?;
         }
         Ok(())
+    }
+
+    // File records are in declaration-independent field order (file, name).
+    fn file_list(&self, ty: TypeId) -> Check<bool> {
+        let TypeDef::Array { element } = self.ty(ty)? else {
+            return Ok(false);
+        };
+        let TypeDef::Record { fields } = self.ty(*element)? else {
+            return Ok(false);
+        };
+        let (Some(file), Some(name)) = (fields.get(&0), fields.get(&1)) else {
+            return Ok(false);
+        };
+        Ok(fields.len() == 2
+            && !file.optional
+            && !name.optional
+            && file.requires_integrity.is_none()
+            && name.requires_integrity.is_none()
+            && self.ty(file.ty)? == &TypeDef::Blob
+            && self.ty(name.ty)? == &TypeDef::String)
     }
 
     fn payload_safe(&self, ty: TypeId) -> Check<bool> {
@@ -1750,7 +1806,7 @@ fn allowed_tag(tag: &Text, native: bool) -> bool {
     const COMPONENTS: &str = "
         cf-avatar cf-badge cf-button cf-card cf-cell-link cf-cfc-authorship cf-cfc-label
         cf-cfc-render-boundary cf-checkbox cf-code-editor cf-copy-button cf-custody-answer
-        cf-drag-source cf-drop-zone cf-empty-state cf-fab cf-hstack cf-iframe cf-image-input
+        cf-drag-source cf-drop-zone cf-empty-state cf-fab cf-file cf-hstack cf-iframe cf-image-input
         cf-input cf-link-preview cf-markdown cf-message-input cf-pattern-install
         cf-profile-badge cf-render cf-screen cf-select cf-submit-input cf-tab cf-tab-list
         cf-tab-panel cf-tabs cf-tags cf-textarea cf-theme cf-vstack
@@ -1800,6 +1856,10 @@ fn attribute_sink(tag: &Text, name: &Text, sink: &SinkClass, native: bool) -> bo
     };
     if tag.index_key() == b"form" && name.index_key().eq_ignore_ascii_case(b"action") {
         return false;
+    }
+    if *sink == SinkClass::BlobSource {
+        return name.index_key() == b"src"
+            && matches!(tag.index_key(), b"img" | b"audio" | b"video" | b"cf-file");
     }
     if let SinkClass::ComponentProperty { property } = sink {
         if !safe_property(property) {

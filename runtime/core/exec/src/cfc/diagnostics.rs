@@ -36,7 +36,7 @@ impl From<&SinkClass> for SinkKind {
         match sink {
             SinkClass::Text => Self::Text,
             SinkClass::Attribute => Self::Attribute,
-            SinkClass::Url => Self::Url,
+            SinkClass::Url | SinkClass::BlobSource => Self::Url,
             SinkClass::Style => Self::Style,
             SinkClass::Trusted { .. } => Self::Trusted,
             SinkClass::ComponentProperty { .. } => Self::Property,

@@ -234,6 +234,7 @@ struct Instance<'a> {
     sessions: Map<usize, Map<RowKey, SessionRow>>,
 }
 struct Runner<'a> {
+    space_id: [u8; 32],
     actors: Vec<setup::Actor>,
     // Steps and ephemeral rows use session indices. Durable rows use the principal.
     session_principals: Vec<usize>,
@@ -249,8 +250,10 @@ struct Runner<'a> {
 
 impl Runner<'_> {
     fn eval(&mut self, actor: usize, e: &Expr, slots: &mut Vec<Json>) -> Result<Json> {
+        let space = self.space_id;
         value::evaluate(
             e,
+            &space,
             &mut |export, params| self.read(actor, export, params),
             slots,
         )

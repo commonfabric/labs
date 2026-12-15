@@ -71,6 +71,7 @@ pub fn language() -> Table {
         ("UserRole", "type", &[1][..]),
         ("AnyOf", "type", &[1][..]),
         ("AuthoredByCurrentUser", "type", &[1][..]),
+        ("BlobRef", "type", &[0][..]),
         ("Available", "type", &[1][..]),
         ("CFC_ATOM_TYPE", "const", &[0][..]),
         ("CFC_CANONICAL_ALIAS_NAMES", "const", &[0][..]),
@@ -881,6 +882,15 @@ pub fn language() -> Table {
             ],
         ),
         (
+            "cf-file",
+            "CFFile",
+            vec![
+                ("name", "?string"),
+                ("oncf-files", "?event"),
+                ("src", "?BlobRef"),
+            ],
+        ),
+        (
             "cf-image-input",
             "CFImageInput",
             vec![
@@ -1325,7 +1335,7 @@ pub fn language() -> Table {
         exports,
         members,
         components,
-        native: "article aside blockquote div h1 h2 h3 h4 h5 h6 li nav ol p section span ul button form textarea img input label a main header footer strong em b i code pre small br hr table thead tbody tr td th select option details summary time progress svg path circle rect line g".split_whitespace().collect(),
+        native: "article aside blockquote div h1 h2 h3 h4 h5 h6 li nav ol p section span ul button form textarea img audio video input label a main header footer strong em b i code pre small br hr table thead tbody tr td th select option details summary time progress svg path circle rect line g".split_whitespace().collect(),
         standard,
         writes,
     }

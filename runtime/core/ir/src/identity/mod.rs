@@ -148,6 +148,14 @@ impl SpaceIdentity {
         self.mac(cause).verify_slice(id.as_bytes()).is_ok()
     }
 
+    /// Domain-separated authentication for the host's canonical upload record.
+    pub fn upload_code(&self, record: &[u8]) -> Hmac<Sha256> {
+        let mut code = self.0.clone();
+        code.update(b"cf-upload/v1\0");
+        code.update(record);
+        code
+    }
+
     fn mac(&self, cause: &Cause<'_>) -> Hmac<Sha256> {
         let mut hash = self.0.clone();
         encode(cause, |bytes| hash.update(bytes));

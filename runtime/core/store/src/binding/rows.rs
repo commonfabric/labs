@@ -598,9 +598,16 @@ impl Writer<'_> {
         self.row_operation(|| {
             let schema = self.catalog.schema(relation)?;
             let table = schema.table(relation);
-            if self.catalog.aggregates.contains_key(&relation) {
+            let aggregates = self.catalog.aggregates.contains_key(&relation);
+            let files = schema.can_hold_files();
+            if aggregates || files {
                 let prior = self.get(relation, &row.id)?;
-                self.update_aggregates(relation, prior.as_ref(), Some(row))?;
+                if files {
+                    super::files::change(self.db, prior.as_ref(), Some(row))?;
+                }
+                if aggregates {
+                    self.update_aggregates(relation, prior.as_ref(), Some(row))?;
+                }
             }
             upsert(self.db, self.catalog, &table, &table, schema, row)?;
             clear_row_deadlines(self.db, relation, &row.id)
@@ -616,9 +623,16 @@ impl Writer<'_> {
                 return Ok(false);
             };
             let hashes = prior.blob_hashes(self.catalog, &table, schema)?;
-            if self.catalog.aggregates.contains_key(&relation) {
+            let aggregates = self.catalog.aggregates.contains_key(&relation);
+            let files = schema.can_hold_files();
+            if aggregates || files {
                 let before = prior.decode(self.db, self.catalog, &table, schema)?;
-                self.update_aggregates(relation, Some(&before), None)?;
+                if files {
+                    super::files::change(self.db, Some(&before), None)?;
+                }
+                if aggregates {
+                    self.update_aggregates(relation, Some(&before), None)?;
+                }
             }
             self.db
                 .execute(&format!("DELETE FROM {table} WHERE id = ?"), [id])?;

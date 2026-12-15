@@ -416,6 +416,12 @@ export async function provision(
   directory?: string,
   command?: string | URL,
   beforeInstall?: (db: string) => Promise<void>,
+  files?: {
+    max_file_bytes: number;
+    max_pending_file_bytes: number;
+    upload_lifetime_ms: number;
+    file_retention_ms: number;
+  },
 ) {
   const temp = await Deno.makeTempDir();
   resources.defer(() => Deno.remove(temp, { recursive: true }));
@@ -455,7 +461,7 @@ export async function provision(
   }
   await Deno.writeTextFile(
     join(data, "creation.json"),
-    JSON.stringify({ creators }),
+    JSON.stringify({ creators, ...files }),
   );
   const spaces = join(data, "demo-spaces.json");
   let ids: string[] = [];
