@@ -873,6 +873,13 @@
     ]
   },
   {
+    "id": "AH-TOOL-5",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-17"
+    ]
+  },
+  {
     "id": "AH-TOOL-6",
     "package": "H.5",
     "tests": [
