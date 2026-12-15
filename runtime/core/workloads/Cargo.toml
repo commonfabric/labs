@@ -68,3 +68,7 @@ path = "mail/tests.rs"
 [[example]]
 name = "mail-store"
 path = "mail/figures.rs"
+
+[[example]]
+name = "mail-floors"
+path = "mail/floors_main.rs"

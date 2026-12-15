@@ -44,7 +44,8 @@ impl Message {
 #[derive(Clone, Copy, Debug)]
 pub struct Shape {
     pub seed: u64,
-    /// The mean body length in bytes. Zero generates no body.
+    /// The mean body length in bytes. Zero generates a body that holds only
+    /// the rare token.
     pub body_bytes: usize,
     /// The longest body in bytes. Zero sets no bound.
     pub body_cap: usize,
@@ -236,7 +237,9 @@ impl Iterator for Generator {
                 body.push_str("\n\n");
             }
             if self.shape.body_cap != 0 {
-                body.truncate(self.shape.body_cap.saturating_sub(rare.len()));
+                // The token stays a word of its own after a cut paragraph.
+                body.truncate(self.shape.body_cap.saturating_sub(rare.len() + 2));
+                body.push_str("\n\n");
             }
             body.push_str(&rare);
             body

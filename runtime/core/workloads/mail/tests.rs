@@ -53,6 +53,22 @@ fn header_only_message_keeps_its_rare_token() {
 }
 
 #[test]
+fn capped_body_ends_in_its_rare_token_as_a_word() {
+    let shape = Shape {
+        body_bytes: 7_300,
+        body_cap: 600,
+        ..Shape::default()
+    };
+    for message in Generator::new(shape).take(50) {
+        assert!(message.body.len() <= 600);
+        let token = Message::rare_token(message.ordinal);
+        // A cut paragraph ends before the token, so a search for the token
+        // as a word finds the message.
+        assert_eq!(message.body.split_whitespace().last(), Some(token.as_str()));
+    }
+}
+
+#[test]
 fn floor_returns_what_was_written() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = floor::Floor::create(&dir.path().join("floor.db")).unwrap();

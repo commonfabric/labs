@@ -72,6 +72,24 @@ A figure whose request is refused prints the refusal in place of a time, and its
 status is `refused`. A figure whose answer has the wrong number of rows has the
 status `wrong`.
 
+## Floors at the design size
+
+[`floors.rs`](floors.rs) writes the same generated store by hand in SQLite, in
+the layout the specification gives a space, and takes each read and write with
+no engine. Where the specification leaves a design open it runs each candidate.
+It has three modes, each a process of its own, and prints one JSON line for each
+figure.
+
+```sh
+cargo build --release --locked -p commonfabric-core-workloads --example mail-floors
+target/release/examples/mail-floors fill --work /tmp/mail-floors --messages 215000 --body-bytes 7300
+target/release/examples/mail-floors read --work /tmp/mail-floors --messages 215000 --body-bytes 7300
+target/release/examples/mail-floors write --work /tmp/mail-floors --messages 215000 --body-bytes 7300
+```
+
+`write` leaves the store larger than it found it, so it runs last. A store of
+1,000,000 messages with bodies of 10 KB is 16 GB.
+
 ## Not yet measured
 
 - The page path. The pattern has no view template, so every figure is taken
@@ -122,3 +140,16 @@ update by key 4.1.
 
 Every refused read above is refused as `not-found`, and every refused event as
 `budget` with no detail.
+
+### At `fb78eb643d`
+
+[Header-only rows](figures/fb78eb643d-headers-1000.jsonl) at 1,000 messages,
+taken for the one target below. The other figures of that run are those of a
+store of 1,000 rows and are not figures for a target.
+
+| Target                  | Target at 1,000,000 messages                                             | Figure                                                                                                                                                                                                                     |
+| ----------------------- | ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A limit that is reached | A refusal that names the limit and its value, and the space stays usable | An event of 2 MB is rejected as `budget` with `event-bytes` and 1,048,576. A commit past the write-ahead batch is refused as `budget` with `commit-pages` and 512. The space answers a read after each. Met at 1,000 rows. |
+
+The bounds themselves are unchanged, so one call still carries less than the
+target asks, and one text value is still refused above 32,768 UTF-16 units.
