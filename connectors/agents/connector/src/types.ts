@@ -42,6 +42,9 @@ export interface DriverCapabilities {
   /** Present and true for a driver whose `sendInput()` can reach a running
    * prompt; absent otherwise. */
   midTurnInput?: boolean;
+  /** Present and true for a driver whose `readUsage()` reports the account's
+   * subscription limits; absent otherwise. */
+  usage?: boolean;
   /** Where a started session can run, for a driver that can start one:
    * `headless` runs the first prompt in this process; `desktop` opens the
    * Claude Code desktop app on this Mac with the prompt ready to send.
@@ -107,6 +110,32 @@ export interface LiveMessage extends Omit<NormalizedMessage, "rawIndex"> {
   partial?: boolean;
 }
 
+/** One subscription limit of a provider account. */
+export interface UsageLimit {
+  /** `five-hour`, `seven-day`, or the provider's own name for the window. */
+  window: string;
+
+  /** Share of the limit used, as a percentage, which passes 100 when the
+   * provider lets use run past the limit; `null` when the provider did not
+   * say. */
+  usedPercent: number | null;
+
+  /** When the window resets, as an ISO 8601 instant; `null` when the provider
+   * did not say. */
+  resetsAt: string | null;
+
+  /** Whether the provider is accepting work under this limit. */
+  status?: "allowed" | "warning" | "rejected";
+}
+
+/** The subscription limits a provider reported at one moment. */
+export interface UsageReport {
+  limits: UsageLimit[];
+
+  /** The provider's payload, unmodified. */
+  native: unknown;
+}
+
 /** One provider event of a running `prompt()` or `startSession()`. */
 export interface DriverEvent {
   nativeSessionId: string;
@@ -124,6 +153,10 @@ export interface DriverEvent {
 
   /** The normalized view, for an event that is a message or part of one. */
   message?: LiveMessage;
+
+  /** The subscription limits the event carries, for an event that reports
+   * them. */
+  usage?: UsageReport;
 }
 
 /** One answer a provider offers to a permission request. */
@@ -348,4 +381,11 @@ export interface AgentDriver {
     nativeSessionId: string,
     input: PromptInput,
   ): Promise<CommandExecutionResult>;
+
+  /**
+   * Reports the subscription limits of the account the driver runs under, or
+   * `null` when the provider has reported none or the account has none. A
+   * driver whose provider reports no limits omits the method.
+   */
+  readUsage?(): Promise<UsageReport | null>;
 }

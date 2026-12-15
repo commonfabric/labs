@@ -9,7 +9,7 @@ import type {
 /** Hands one provider event of a command to the command's `onEvent`. */
 export type CommandEventSink = (
   native: unknown,
-  view?: Pick<DriverEvent, "message">,
+  view?: Pick<DriverEvent, "message" | "usage">,
 ) => void;
 
 /**
@@ -29,6 +29,7 @@ export function commandEventSink(
       sequence: sequence++,
       native,
       ...(view.message ? { message: view.message } : {}),
+      ...(view.usage ? { usage: view.usage } : {}),
     };
     try {
       const delivered = onEvent(event);

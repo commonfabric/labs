@@ -11,6 +11,8 @@ import type {
   PromptInput,
   SessionPage,
   SessionSummary,
+  UsageLimit,
+  UsageReport,
 } from "../types.ts";
 import {
   chosenPermissionOption,
@@ -287,6 +289,42 @@ function normalizedItems(turns: unknown[]): NormalizedMessage[] {
   return out;
 }
 
+/** The name of a limit window that lasts `minutes`. */
+function codexWindowName(minutes: unknown): string {
+  if (minutes === 300) return "five-hour";
+  if (minutes === 10080) return "seven-day";
+  return typeof minutes === "number" ? `${minutes}-minute` : "unknown";
+}
+
+/**
+ * The subscription limits in an App Server payload that holds a `rateLimits`
+ * snapshot: the answer to `account/rateLimits/read`, or the parameters of an
+ * `account/rateLimits/updated` notification. A limit is rejected once it is
+ * fully used.
+ */
+export function codexUsage(value: unknown): UsageReport {
+  const snapshot = record(record(value).rateLimits);
+  const limits: UsageLimit[] = [];
+  for (const window of [snapshot.primary, snapshot.secondary]) {
+    if (!window || typeof window !== "object") continue;
+    const limit = record(window);
+    const usedPercent = typeof limit.usedPercent === "number"
+      ? limit.usedPercent
+      : null;
+    limits.push({
+      window: codexWindowName(limit.windowDurationMins),
+      usedPercent,
+      resetsAt: typeof limit.resetsAt === "number"
+        ? new Date(limit.resetsAt * 1000).toISOString()
+        : null,
+      ...(usedPercent === null
+        ? {}
+        : { status: usedPercent >= 100 ? "rejected" : "allowed" }),
+    });
+  }
+  return { limits, native: value };
+}
+
 /**
  * The normalized view of one App Server notification of a running turn: the
  * view a stored thread gives the item of an `item/completed`, the same view
@@ -369,6 +407,14 @@ export class CodexAppServerDriver implements AgentDriver {
     });
     this.#client.onNotification((notification) => {
       const params = record(notification.params);
+      if (notification.method === "account/rateLimits/updated") {
+        // The limits belong to the account, so every running command hears.
+        const usage = codexUsage(notification.params);
+        for (const events of this.#turnEvents.values()) {
+          events.sink(notification, { usage });
+        }
+        return;
+      }
       const threadId = params.threadId;
       if (typeof threadId !== "string") return;
       const item = record(params.item);
@@ -392,6 +438,7 @@ export class CodexAppServerDriver implements AgentDriver {
         cancel: true,
         rename: true,
         midTurnInput: true,
+        usage: true,
         setMode: false,
         setConfigOption: false,
       },
@@ -601,6 +648,18 @@ export class CodexAppServerDriver implements AgentDriver {
       turnId,
     });
     return { status: "succeeded", providerOperationId: turnId };
+  }
+
+  async readUsage(): Promise<UsageReport | null> {
+    let answer: unknown;
+    try {
+      answer = await this.#client.call("account/rateLimits/read", {});
+    } catch {
+      // An account without a subscription has no limits to read.
+      return null;
+    }
+    const usage = codexUsage(answer);
+    return usage.limits.length > 0 ? usage : null;
   }
 
   async sendInput(

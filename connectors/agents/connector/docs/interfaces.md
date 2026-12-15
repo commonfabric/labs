@@ -92,6 +92,7 @@ interface AgentDriver {
     nativeSessionId: string,
     input: PromptInput,
   ): Promise<CommandExecutionResult>;
+  readUsage?(): Promise<UsageReport | null>;
 }
 ```
 
@@ -129,6 +130,7 @@ interface DriverEvent {
   sequence: number;
   native: unknown;
   message?: LiveMessage;
+  usage?: UsageReport;
 }
 ```
 
@@ -140,7 +142,8 @@ notification with its `method` and `params`, or an ACP `SessionNotification`.
 stored session also holds. It is a `NormalizedMessage` without `rawIndex`,
 derived by the code that derives `normalizedMessages` in `readSession()`.
 `partial: true` marks an event that reports a message still being produced; the
-message arrives again, complete, in a later event.
+message arrives again, complete, in a later event. `usage` is present when the
+event reports subscription limits, as "Subscription limits" describes.
 
 | Driver | Events with `message`                                                    | `message.id`                                       |
 | ------ | ------------------------------------------------------------------------ | -------------------------------------------------- |
@@ -274,6 +277,46 @@ ACP defines no input to a running prompt, so the ACP driver reports
 `midTurnInput` and sends input only for a source whose configuration states that
 its agent takes a concurrent prompt. The ACP section describes what the driver
 then relies on.
+
+### Subscription limits
+
+A provider account that runs under a subscription has limits on how much work it
+accepts in a window of time. A `UsageReport` holds the limits a provider
+reported at one moment, with the provider's payload as `native`:
+
+```ts
+interface UsageLimit {
+  window: string;
+  usedPercent: number | null;
+  resetsAt: string | null;
+  status?: "allowed" | "warning" | "rejected";
+}
+```
+
+`window` is `five-hour` or `seven-day` for those windows, and otherwise a name
+made from the provider's own. `usedPercent` is a percentage, which passes 100
+when the provider lets use run past the limit. `resetsAt` is an ISO 8601
+instant. Either is `null` when the provider did not say.
+
+A report reaches a caller in two ways. An event that carries limits has them as
+`DriverEvent.usage`, and `readUsage()` returns the current report, or `null`
+when there is none. A driver that has the method reports `capabilities.usage`.
+
+| Driver | Events with `usage`                                              | `readUsage()`                                                        |
+| ------ | ---------------------------------------------------------------- | -------------------------------------------------------------------- |
+| Claude | `rate_limit_event`, which reports one limit                      | The last limit any query reported for each window, `null` before any |
+| Codex  | `account/rateLimits/updated`, delivered to every running command | The answer to `account/rateLimits/read`, `null` when it is refused   |
+| ACP    | None                                                             | Not available                                                        |
+
+Claude reports the limit that currently applies, and only when a query runs, so
+a Claude report can hold neither every window nor a share used. A
+`rate_limit_event` whose status is `allowed` has been seen to carry no
+`utilization`, and its limit then has `usedPercent: null`. The `native` of a
+Claude `readUsage()` report is the array of the events it was made from. Its
+`status` is Claude's own. A Codex `status` is derived: a limit is `rejected`
+once its `usedPercent` reaches 100 and `allowed` below that. The remaining
+fields of either provider, such as Claude's overage state and Codex's plan and
+credits, are in `native` only.
 
 ### Collection
 
@@ -440,10 +483,11 @@ version, and `DriverCapabilities`.
 The capability booleans describe inventory, reads, prompts, cancellation,
 renaming, modes, and configuration options. `startSession` is present and `true`
 for a driver that can start a session, and absent otherwise. `midTurnInput` is
-present and `true` for a driver whose `sendInput()` can reach a running prompt.
-Every driver delivers live events and asks for permission decisions, so neither
-has a flag. `modes` lists accepted mode IDs. `configOptions` carries
-provider-defined option descriptions.
+present and `true` for a driver whose `sendInput()` can reach a running prompt,
+and `usage` for one whose `readUsage()` reports subscription limits. Every
+driver delivers live events and asks for permission decisions, so neither has a
+flag. `modes` lists accepted mode IDs. `configOptions` carries provider-defined
+option descriptions.
 
 Unsupported methods still exist on every driver. They return a
 `CommandExecutionResult` with status `unsupported` and a structured error.
@@ -668,7 +712,9 @@ names the prompt's thread, from before `thread/resume` until `turn/completed`. A
 notification that arrives before `turn/start` answers is held until the answer
 names the turn. A notification that names a different turn, as one does that
 another client of the same app server started, is not delivered; one that names
-no turn is. Notifications without a thread ID are not delivered.
+no turn is. An `account/rateLimits/updated` notification names no thread and is
+delivered to every running command. Other notifications without a thread ID are
+not delivered.
 
 The driver resumes threads and does not create them, so a thread's own approval
 policy and sandbox decide which actions ask for approval. A thread that has

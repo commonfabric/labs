@@ -14,6 +14,7 @@ import type {
   SessionSummary,
   SourceDescriptor,
   StartInput,
+  UsageReport,
 } from "../types.ts";
 import { AsyncSerialQueue } from "../serial-queue.ts";
 import {
@@ -396,6 +397,39 @@ function normalizedClaudeMessage(
 }
 
 /**
+ * The subscription limit a `rate_limit_event` message reports, and nothing
+ * for any other message. The SDK gives the share used as a fraction of the
+ * limit and the reset as seconds since the epoch.
+ */
+export function claudeUsage(value: unknown): UsageReport | undefined {
+  const message = asRaw(value);
+  if (message.type !== "rate_limit_event") return undefined;
+  const info = asRaw(message.rate_limit_info);
+  const status = info.status === "allowed"
+    ? "allowed"
+    : info.status === "allowed_warning"
+    ? "warning"
+    : info.status === "rejected"
+    ? "rejected"
+    : undefined;
+  return {
+    limits: [{
+      window: typeof info.rateLimitType === "string"
+        ? info.rateLimitType.replaceAll("_", "-")
+        : "unknown",
+      usedPercent: typeof info.utilization === "number"
+        ? info.utilization * 100
+        : null,
+      resetsAt: typeof info.resetsAt === "number"
+        ? new Date(info.resetsAt * 1000).toISOString()
+        : null,
+      ...(status ? { status } : {}),
+    }],
+    native: value,
+  };
+}
+
+/**
  * The normalized view of one message of a running query: the view a stored
  * session gives a `user`, `assistant`, or `system` message, a partial
  * assistant message for a `stream_event`, and nothing for the SDK's other
@@ -538,6 +572,8 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
   readonly #permissionAborts = new Map<string, AbortController>();
   /** The input queue of each session's query that accepts input. */
   readonly #inputs = new Map<string, ClaudeInputQueue>();
+  /** The last report of each limit window a query delivered, by window. */
+  readonly #usage = new Map<string, UsageReport>();
   readonly #sessionCwds = new Map<string, string | null>();
   readonly #sessionModes = new Map<string, string>();
   readonly #sessionModels = new Map<string, string>();
@@ -577,6 +613,7 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
         setMode: true,
         setConfigOption: true,
         midTurnInput: true,
+        usage: true,
         modes: [
           "default",
           "acceptEdits",
@@ -1145,7 +1182,9 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
           "result";
         // A query that accepts input reports its outcome in its last result.
         if (!inputs || turnEnded) lastMessage = message;
-        deliver(message, { message: claudeLiveMessage(message) });
+        const usage = claudeUsage(message);
+        if (usage) this.#usage.set(usage.limits[0].window, usage);
+        deliver(message, { message: claudeLiveMessage(message), usage });
         inputs?.observe(message);
         // The turn that took up the last message given is the last turn.
         if (turnEnded && inputs?.settled) inputs.close();
@@ -1242,6 +1281,16 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
     this.#inputs.get(nativeSessionId)?.close();
     await query.interrupt();
     return { status: "succeeded" };
+  }
+
+  readUsage(): Promise<UsageReport | null> {
+    const reports = [...this.#usage.values()];
+    return Promise.resolve(
+      reports.length === 0 ? null : {
+        limits: reports.flatMap((report) => report.limits),
+        native: reports.map((report) => report.native),
+      },
+    );
   }
 
   sendInput(

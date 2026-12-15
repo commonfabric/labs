@@ -73,6 +73,10 @@ running turn, and Claude takes a further message into a prompt that was started
 to accept input. ACP defines no such operation, so the ACP driver offers it only
 for a source configured as one whose agent takes a prompt during a prompt.
 
+Claude and Codex report the subscription limits of the account they run under. A
+driver passes a report on with the event that carried it, and returns the
+current one from the optional `readUsage()` method.
+
 ### Collection and preparation
 
 `streamSource()` walks one inventory page at a time and reads one listed session
