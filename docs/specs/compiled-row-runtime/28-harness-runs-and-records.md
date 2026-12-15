@@ -151,15 +151,18 @@ agent's work
   The console's WebSocket is served on a loopback address and requires the same
   secret, presented the same way. A connection sees the sessions it opened and
   those opened with a key it presents.
-- **RUN-26.** Holding the secret lets a caller open sessions. It does not
-  let a caller give a command authority. Evidence of a direct command is
-  accepted from a surface the configuration names, by the key the
-  configuration gives for it (AGENT-50). `cf-harness run` is such a
-  surface only where the configuration names it, and it then binds the
-  prompt it was given on its command line to the person whose key the
-  configuration names for it. A label a caller states for a prompt part is
-  joined with the default label the configuration gives the connection, so
-  a caller can raise a part's label and cannot lower it.
+- **RUN-26.** Whether a caller may give a direct command is a property of its
+  connection. The process that starts the harness gives it the agent's key and
+  its configuration, so it is trusted: on standard input and output, and through
+  `cf-harness run`, evidence is accepted for each surface and subject the
+  configuration names. On the socket, a connection's secret (RUN-12) belongs to
+  an entry of the configuration, and the entry lists the surfaces and subjects
+  the connection may give commands for. The list is empty where the entry states
+  none, so a secret alone lets a caller open sessions and nothing more. Evidence
+  for a surface or a subject the connection may not speak for is not accepted,
+  and its part is context (AGENT-50). A label a caller states for a prompt part
+  is joined with the default label the configuration gives the connection, so a
+  caller can raise a part's label and cannot lower it.
 
 ### Profiles
 

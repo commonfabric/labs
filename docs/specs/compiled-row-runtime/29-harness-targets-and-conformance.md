@@ -156,15 +156,14 @@ kit is the set of tests that can.
   request the scenario did not expect fails the scenario. A scenario that
   injects a restart expects the request that was in flight a second time.
 - **HTEST-10.** A _scenario_ is a file: a profile, the fixtures of the row
-  server and of the sandbox, the prompt parts with their roles, the script
-  of the gateway, faults to inject, and expectations. An expectation is
-  about what the model was shown, an event, a row, a file of the export, or
-  the processes left running. A scenario lists the clauses and the
-  requirements it checks. The kit is a surface of RUN-26: its driver
-  writes a configuration that names the kit with a key the kit made, and
-  binds each direct command of a scenario with that key. A scenario can
-  also send a part that states the role of a direct command and has no
-  evidence.
+  server and of the sandbox, the prompt parts with their roles, the script of
+  the gateway, faults to inject, and expectations. An expectation is about what
+  the model was shown, an event, a row, a file of the export, or the processes
+  left running. A scenario lists the clauses and the requirements it checks. The
+  kit is a surface of RUN-26: its driver writes a configuration that names the
+  kit's surface and the subjects of the scenario, and gives each direct command
+  a capture identifier of its own. A scenario can also send a part that states
+  the role of a direct command and has no evidence.
 - **HTEST-11.** Every clause of the agent harness specifications and every
   requirement of modules 26 to 28 is listed by at least one scenario, or
   the map of [Coverage of the contract](#coverage-of-the-contract) states
