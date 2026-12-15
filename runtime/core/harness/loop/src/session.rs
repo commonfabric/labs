@@ -1136,8 +1136,10 @@ impl Harness {
     }
 
     /// Drops a session from this process and closes its providers. Its
-    /// records stay, and a later restore opens it again.
-    pub(crate) async fn forget(&self, session: &SessionId) {
+    /// records stay, and a later restore opens it again. The caller does
+    /// this to a session that is idle, and not while a task carries the
+    /// session's run forward.
+    pub async fn forget(&self, session: &SessionId) {
         let live = lock(&self.shared.sessions).remove(session);
         if let Some(live) = live {
             live.close_providers().await;

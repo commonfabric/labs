@@ -2202,3 +2202,66 @@ fn futures_lite<T>(future: impl Future<Output = T>) -> T {
         std::thread::yield_now();
     }
 }
+
+#[tokio::test]
+async fn run_7_a_closed_session_keeps_its_records_and_starts_no_turn() {
+    let world = World::new(profile(), vec![]);
+    world.script.push([says("done")]);
+    let session = world.open("one").await;
+    world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    world.harness.close(&session).await.unwrap();
+
+    let events = world.events(&session);
+    assert_eq!(
+        events.last().map(|event| event.body.kind()),
+        Some(EventKind::SessionClosed)
+    );
+    assert_eq!(
+        world.harness.restore(&session, None).await.unwrap(),
+        harness_records::SessionStatus::Closed
+    );
+    let start = TurnStart {
+        parts: vec![part(PromptRole::Context, "again")],
+        ..TurnStart::default()
+    };
+    assert!(world.harness.start(&session, start).await.is_err());
+    assert_eq!(world.script.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn agent_49_a_session_forgotten_by_its_process_keeps_its_context_for_the_next_turn() {
+    let world = World::new(profile(), vec![look()]);
+    world
+        .script
+        .push([calls(&[("look", json!({}))]), says("done")]);
+    let session = world.open("one").await;
+    world.turn(&session, vec![command("look around")]).await;
+    let before = world.script.seen().pop().unwrap().context;
+
+    world.harness.forget(&session).await;
+    world.harness.restore(&session, None).await.unwrap();
+    world.script.push([says("done again")]);
+    world
+        .turn(&session, vec![part(PromptRole::Context, "and then?")])
+        .await;
+
+    // The next turn's request holds the turn before it: its prompt with its
+    // role, the model's messages, and the outcome.
+    let after = world.script.seen().pop().unwrap().context;
+    assert_eq!(after.len(), before.len() + 2);
+    assert_eq!(
+        format!("{:?}", &after[..before.len()]),
+        format!("{before:?}")
+    );
+    // The provider was opened again for the restored session.
+    assert_eq!(
+        world
+            .kit
+            .instances
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+}

@@ -32,6 +32,9 @@ fn send(repeatable_for_ms: Option<u64>, stall: bool) -> KitTool {
     }
 }
 
+/// What was observed, and the kinds of the events that were durable then.
+type Observed = (String, Vec<EventKind>);
+
 fn kinds(events: &[Event]) -> Vec<EventKind> {
     events.iter().map(|event| event.body.kind()).collect()
 }
@@ -377,7 +380,7 @@ async fn agent_46_each_record_is_durable_before_what_follows_it_starts() {
     // What the store held as durable when each call started and when each
     // request was sent.
     let slot: Arc<Mutex<Option<Store>>> = Arc::new(Mutex::new(None));
-    let observed: Arc<Mutex<Vec<(String, Vec<EventKind>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let observed: Arc<Mutex<Vec<Observed>>> = Arc::new(Mutex::new(Vec::new()));
     let observe = {
         let (slot, observed) = (slot.clone(), observed.clone());
         move |what: &str, session: &SessionId| {
