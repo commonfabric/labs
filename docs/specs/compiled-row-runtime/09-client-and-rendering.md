@@ -408,15 +408,25 @@ the only source of confirmed state.
   version they are stated against, and whether unconfirmed edits lie
   before them. A handler makes anchors from it (DATA-85).
 - **CLIENT-85.** Carets and selections in a text field are presence. Every
-  text field has a room of its own (CLIENT-94), which no pattern declares. An
-  editor bound to the field is what reads it: the editor publishes its
-  selection as the session's value and draws the entries of the others. The
-  room's messages, its admission, its label, its bounds, and the removal of an
-  entry are those of every room (CLIENT-94 to CLIENT-97, LABEL-95). A text
-  field's room adds one rule. A selection is stated against a version of the
-  field, is shown when the receiver reaches that version, and is discarded
-  when the receiver has passed it without the edits to map it. A failure of
-  presence clears carets and never makes the editor read-only.
+  text field has a room of its own (CLIENT-94), which no pattern declares and
+  no pattern's code reads. An editor bound to the field is what uses it: the
+  editor publishes its focus and its selection as the session's value, and
+  draws the entries of the others. The room's messages, its bounds, and the
+  removal of an entry are those of every room (CLIENT-94 to CLIENT-97). Its
+  policy is the text field's. A session that may read the field is sent the
+  carets (LABEL-95), and a session publishes one where an edit of the field by
+  its principal would be admitted (LABEL-106), so a reader with the editor
+  open is shown who edits and shows no caret of its own. The server states
+  each entry's principal, and no client names itself. The editor's element may
+  be passed a collection of profile records
+  ([LANG-135](02-pattern-language.md)). It labels a caret with the
+  `displayName` of the record whose `principal` is the entry's, and draws the
+  caret with no name where there is none. It colors a caret by the entry's
+  number, which is the same for every viewer of the room. A text field's room
+  adds one rule. A selection is stated against a version of the field, is
+  shown when the receiver reaches that version, and is discarded when the
+  receiver has passed it without the edits to map it. A failure of presence
+  clears carets and never makes the editor read-only.
 
 ### Presence
 
@@ -1114,7 +1124,11 @@ process, with the registered `cf-*` components.
   sent once, when the composition ends. A client that reconnects with
   unconfirmed edits sends them and they are kept. Each sees the other's
   caret, a session that loses read access to the field stops receiving
-  carets, and with presence refused both can still type.
+  carets, and with presence refused both can still type. A third person
+  whose role is `reader` opens the editor, is shown both carets, and has
+  none. With profile records passed to the editor, each caret shows its
+  writer's name, a caret of a person with no record shows none, and each
+  caret has one color in every browser.
 - **T-CLIENT-20. Bindings, evidence, and the first screen.** Two approval
   cards in one list show the same amount. Evidence signed for a gesture on
   the first is sent with an event that names the second, and is refused.
