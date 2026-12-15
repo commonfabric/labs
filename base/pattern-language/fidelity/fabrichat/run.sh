@@ -1,5 +1,5 @@
 #!/bin/bash
-# Rebuild the compiler, flow kernel, verifier and browser fixture under this experiment.
+# Rebuild the compiler, verifier and browser fixture under this experiment.
 set -euo pipefail
 cd "$(dirname "$0")"
 work="$PWD/.work"
@@ -8,10 +8,6 @@ mkdir -p "$work/bin"
 export CARGO_TARGET_DIR="$work/target" TMPDIR="$work"
 deno check --frozen ./*.ts test/compare.ts ./*.tsx probes/*.tsx
 if [[ ${1:-} != browser ]]; then
-  (
-    cd "$core"
-    cargo build --locked --offline --release --target wasm32-unknown-unknown -p commonfabric-core-wasm
-  )
   deno eval --frozen '
     import {linkTool} from "../../../../runtime/row-client/scripts/native-fixture.ts";
     const base=Deno.cwd();

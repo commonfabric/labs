@@ -14,7 +14,7 @@ function screens() {
 describe("cold browser", { ignore: unitOnly }, () => {
   it("keeps interactive member views and minimum text across a list move", async () =>
     (await screens()).childSlots());
-  for (const survey of ["home", "fabrichat"]) {
+  for (const survey of ["home", "fabrichat"] as const) {
     it(
       "emits all child plans and their own bindings for " + survey,
       async () => (await screens()).checkBundle(survey),
@@ -25,7 +25,7 @@ describe("cold browser", { ignore: unitOnly }, () => {
       "Composer",
       async (page, _origin, committed) => {
         await page.locator("cf-input input").fill("draft");
-        await page.locator("output").getByText("draft", { exact: true })
+        await page.locator(".draft").getByText("draft", { exact: true })
           .waitFor();
         await page.getByText("Increment", { exact: true }).click();
         await page.locator("strong").getByText("1", { exact: true }).waitFor();

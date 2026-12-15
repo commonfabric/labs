@@ -8,12 +8,8 @@ description: Rewrite one owner-selected Common Fabric pattern for the compiled-r
 ## What must survive
 
 Start with the owner's brief, the original under `patterns-legacy/`, its unit
-and integration tests, and the census findings for that entry and its imports.
-To refresh a finding on trusted sources, run
-`deno run -A --frozen base/pattern-compiler/src/cli/census.ts --json <original>`.
-This transition census uses the TypeScript compiler and builds the kernel for
-`wasm32-unknown-unknown`. A diagnostic locates a construct to investigate. Only
-the native check below decides whether the rewrite compiles.
+and integration tests, and its imports. Inventory the constructs that need
+rewriting in each module. Check the rewrite with the native compiler below.
 
 Trace who can see each result and who can act, including a viewer without
 membership. Check both the handler and the presence of its control. Preserve the
@@ -49,9 +45,9 @@ unchecked escape.
   and deterministic viewer, event, row and integrity fixtures.
   `base/pattern-compiler/test/lunch-poll.test.ts` shows the binding. Pass the
   actual rewrite from `patterns/` to `createPatternProgram` in
-  `base/pattern-compiler/src/lower/source.ts`. The example loads a survey. For
-  individual expressions see `base/pattern-compiler/README.md`. Run the focused
-  fixture with
+  `base/pattern-compiler/src/plain-eval/program.ts`. The example loads a survey.
+  For individual expressions see `base/pattern-compiler/README.md`. Run the
+  focused fixture with
   `deno test -A --frozen --shuffle=$(deno task -q test-seed) <test-file>`. Plain
   evaluation exercises logic. The installed plan decides access.
 - **Parity.** Commit a map beside the rewrite covering every original test with

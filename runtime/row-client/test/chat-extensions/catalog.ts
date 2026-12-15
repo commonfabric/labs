@@ -6,7 +6,7 @@ import {
   createPlanLock,
   parsePlanLock,
   serializePlanLock,
-} from "@commonfabric/pattern-compiler";
+} from "@commonfabric/pattern-compiler/plan";
 
 import { root } from "../../integration/browser.ts";
 import { createSpace } from "../../integration/directory.ts";

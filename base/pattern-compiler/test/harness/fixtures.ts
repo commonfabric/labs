@@ -1,6 +1,6 @@
 /** Source and observation contracts shared by the coverage matrices. */
 
-import type { ExpectedDiagnostic, HarnessFixture } from "./mod.ts";
+import type { HarnessFixture } from "./mod.ts";
 
 /** An admitted fixture has a plain source observation and a concrete result. */
 export interface AdmittedFixture {
@@ -9,7 +9,7 @@ export interface AdmittedFixture {
   readonly expected: unknown;
 }
 
-/** A rejected fixture states the responsible stage, rule, and authored span. */
+/** A negative source case for the native type agreement test. */
 export interface RejectedFixture {
   readonly admitted: false;
   readonly fixture: HarnessFixture;
@@ -22,7 +22,7 @@ export type FixtureCase = AdmittedFixture | RejectedFixture;
 export function admitted(
   source: string,
   expected: unknown,
-  options: Omit<HarnessFixture, "source" | "rejection"> = {},
+  options: Omit<HarnessFixture, "source"> = {},
 ): AdmittedFixture {
   return {
     admitted: true,
@@ -43,40 +43,10 @@ export function expression(
   );
 }
 
-/** Pins a language-check diagnostic to an exact substring. */
+/** Supplies a source without running it as a plain JavaScript probe. */
 export function rejected(
   source: string,
-  rule: string,
-  text: string,
-  options: Omit<HarnessFixture, "source" | "rejection"> = {},
-  span: Pick<ExpectedDiagnostic, "file" | "offset"> = {},
+  options: Omit<HarnessFixture, "source"> = {},
 ): RejectedFixture {
-  return {
-    admitted: false,
-    fixture: {
-      source,
-      ...options,
-      rejection: { stage: "check", diagnostic: { rule, text, ...span } },
-    },
-  };
-}
-
-/** Pins a rejection that currently belongs to the lowering stage. */
-export function rejectedByLowering(
-  source: string,
-  construct: string,
-  text: string,
-  options: Omit<HarnessFixture, "source" | "rejection"> = {},
-): RejectedFixture {
-  return {
-    admitted: false,
-    fixture: {
-      source,
-      ...options,
-      rejection: {
-        stage: "lower",
-        diagnostic: { rule: "PLAN-61", construct, text },
-      },
-    },
-  };
+  return { admitted: false, fixture: { source, ...options } };
 }

@@ -1,7 +1,7 @@
 // @jsxImportSource @commonfabric/pattern-language
 // @jsxImportSourceTypes @commonfabric/pattern-language
 
-/** A linked, closed-world control for both compilers. */
+/** A linked, closed-world control for native compilation. */
 
 // deno-lint-ignore cf-package/no-self-import -- Exercise the public authoring surface.
 import {

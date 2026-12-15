@@ -75,6 +75,30 @@ describe("the workspace unit suites", () => {
     ]);
   });
 
+  it("leaves plan fixtures and packaged shell tests to the native workflow", async () => {
+    const root = await workspace({
+      "./base/pattern-compiler": {
+        tasks: { test: "deno test test/" },
+        files: [
+          "test/plain-eval.test.ts",
+          "test/plan-codec.test.ts",
+          "test/harness/topics.test.ts",
+        ],
+      },
+      "./runtime/shell": {
+        tasks: { test: "deno test test/*.test.ts" },
+        files: [
+          "test/row-assets.test.ts",
+          "test/row-entry.test.ts",
+          "test/row-shell-browser.test.ts",
+          "test/navigation.test.ts",
+        ],
+      },
+    });
+    const suite = workspaceUnit(await loadUnitSuites(root));
+    expect(suite.units).toEqual(["runtime/shell/test/navigation.test.ts"]);
+  });
+
   it("makes the member one unit where its task cannot", async () => {
     const root = await workspace({
       "./runtime/bakery": {
@@ -725,13 +749,13 @@ describe("the measured sets a unit suite declares", () => {
 
   it("covers a member at whatever depth it sits", async () => {
     const root = await workspace({
-      "./connectors/github": {
+      "./runtime/connectors/github": {
         tasks: { test: "deno test test/issue.test.ts" },
         files: ["test/issue.test.ts"],
       },
     });
     const suite = workspaceUnit(await loadUnitSuites(root));
-    expect(suite.measured?.[0]?.member).toBe("connectors/github");
+    expect(suite.measured?.[0]?.member).toBe("runtime/connectors/github");
   });
 
   it("leaves a nested member's tree out of the outer member's reach", async () => {
@@ -812,14 +836,14 @@ describe("the measured sets a unit suite declares", () => {
 describe("where a unit suite writes its coverage profiles", () => {
   it("names a directory for the member, under the batch's directory", async () => {
     const root = await workspace({
-      "./connectors/github": {
+      "./runtime/connectors/github": {
         tasks: { test: "deno test test/issue.test.ts" },
         files: ["test/issue.test.ts"],
       },
     });
     const suite = workspaceUnit(await loadUnitSuites(root));
     const [invocation] = await suite.command(
-      [{ unit: "connectors/github/test/issue.test.ts", skip: [] }],
+      [{ unit: "runtime/connectors/github/test/issue.test.ts", skip: [] }],
       {
         root,
         outputDir: "/out",
@@ -828,7 +852,7 @@ describe("where a unit suite writes its coverage profiles", () => {
       },
     );
     expect(invocation?.env?.DENO_COVERAGE_DIR)
-      .toBe("/cov/connectors__github");
+      .toBe("/cov/runtime__connectors__github");
   });
 
   it("writes nothing for a member the run is not measuring", async () => {
@@ -1007,9 +1031,10 @@ describe("the coverage exclusion list", () => {
   });
 
   it("gives `source` as the kind of a member on the list for what measures it", () => {
-    expect(EXCLUDED_FROM_COVERAGE_GATE.get("runtime/cli")?.kind).toBe(
-      "source",
-    );
+    expect(EXCLUDED_FROM_COVERAGE_GATE.get("runtime/generated-patterns")?.kind)
+      .toBe(
+        "source",
+      );
   });
 
   it("gives no kind for a member not on the list", () => {
@@ -1023,15 +1048,15 @@ describe("coverageMembers()", () => {
     const root = await workspace({
       "./runtime/oven": { tasks: {} },
       "./base/flour": { tasks: {} },
-      "./connectors/github": { tasks: {} },
+      "./runtime/connectors/github": { tasks: {} },
     });
     try {
       expect(await coverageMembers(root)).toEqual([
         { name: "base/flour", scope: "flour", sources: ["base/flour"] },
         {
-          name: "connectors/github",
+          name: "runtime/connectors/github",
           scope: "connectors/github",
-          sources: ["connectors/github"],
+          sources: ["runtime/connectors/github"],
         },
         { name: "runtime/oven", scope: "oven", sources: ["runtime/oven"] },
       ]);

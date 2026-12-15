@@ -4,7 +4,7 @@
 
 | Surface                        | Native verdict    | Evidence                                                                                                                                                |
 | ------------------------------ | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Closed heterogeneous pieces    | Pass              | Five kinds render, including files and invitations. The portable three-case union verifies on both compilers.                                           |
+| Closed heterogeneous pieces    | Pass              | Five kinds render, including files and invitations. The portable three-case union verifies natively.                                                    |
 | Open attachment adapter        | Pass              | Note, Poll and LinkCard satisfy the same structural contract in both adapters.                                                                          |
 | Stored `InstanceRef<I>`        | Pass              | The timeline, thread and quoted post resolve stored attachment handles.                                                                                 |
 | Opaque mount, LANG-84          | Pass              | Both viewers see the provider badge change in navigation and the timeline, live and after reload.                                                       |
@@ -23,25 +23,25 @@ providers independently of manifest order. Nine of eleven native probes verify,
 one is an expected flow refusal and one requires an unsupported language
 feature. Refused sources emit no plan to verify.
 
-| Source            | Native Rust                                                                  | TypeScript with D18                        |
-| ----------------- | ---------------------------------------------------------------------------- | ------------------------------------------ |
-| availability      | 1:1 PLAN-14 unsupported value type Available(String)                         | PLAN-61 stored union                       |
-| capture           | V                                                                            | InvalidReferenceOrigin during verification |
-| count             | V                                                                            | V                                          |
-| dispatch          | V, one SendMember                                                            | V, one SendMember                          |
-| flow              | 33:3 D18 refuses writing `cards` for did:key:alice into public `publicCount` | PLAN-80, V without D18                     |
-| integrity         | V                                                                            | PLAN-31 title                              |
-| list              | V, one MemberView                                                            | V, one MemberView                          |
-| members           | V                                                                            | V                                          |
-| mount             | V, one MemberView                                                            | V, one MemberView                          |
-| slot              | V                                                                            | LANG-55 unbound Editor                     |
-| style             | V                                                                            | V                                          |
-| open.tsx          | V, five plans                                                                | PLAN-31 title                              |
-| catalog.tsx       | V, one plan with one MemberView and one SendMember                           | V                                          |
-| pieces.tsx        | V, five plans                                                                | PLAN-31 instance.create_ref                |
-| main.tsx          | V, nine plans, 90 flow sites, three MemberViews and one SendMember           | PLAN-31 instance.create_ref                |
-| portable.tsx      | V, three plans                                                               | V, three plans                             |
-| Unmodified survey | 65:5 unresolved intersection requires records or rows                        | V, three plans                             |
+| Source            | Native Rust                                                                  |
+| ----------------- | ---------------------------------------------------------------------------- |
+| availability      | 1:1 PLAN-14 unsupported value type Available(String)                         |
+| capture           | V                                                                            |
+| count             | V                                                                            |
+| dispatch          | V, one SendMember                                                            |
+| flow              | 33:3 D18 refuses writing `cards` for did:key:alice into public `publicCount` |
+| integrity         | V                                                                            |
+| list              | V, one MemberView                                                            |
+| members           | V                                                                            |
+| mount             | V, one MemberView                                                            |
+| slot              | V                                                                            |
+| style             | V                                                                            |
+| open.tsx          | V, five plans                                                                |
+| catalog.tsx       | V, one plan with one MemberView and one SendMember                           |
+| pieces.tsx        | V, five plans                                                                |
+| main.tsx          | V, nine plans, 90 flow sites, three MemberViews and one SendMember           |
+| portable.tsx      | V, three plans                                                               |
+| Unmodified survey | 65:5 unresolved intersection requires records or rows                        |
 
 Each pair below is the resolved `member_view` view ID and `member_verb` handler
 ID. All nine pairs resolve, including the adapter in `pieces.tsx` that only
@@ -135,13 +135,12 @@ deno lint .
 With no arguments `bash run.sh` runs both stages. Each invocation first runs
 `deno check --frozen` across the TypeScript sources. The comparison runs
 `commonfabric-compiler --compile`, checks hashes in dependency order using
-`verify_plan_with_imports`, and repeats the TS compilation with and without D18.
-Expected negative probes print their diagnostics.
+`verify_plan_with_imports`. Expected negative probes print their diagnostics.
 
-The browser stage invokes `build-browser.ts --compiler=rust` without invoking
-the TS pattern compiler. The local packaging wrapper supplies the raw
-browser-profile Wasm from the experiment's Cargo target directory. The Chrome
-helper supplies `--use-mock-keychain --password-store=basic`. Temporary
-databases, browser profiles and builds use `.work`. Each run removes its fixture
-directories. Delete the generated `.work` directory after testing to reclaim the
-compiler cache.
+The browser stage invokes `build-browser.ts` with the native compiler. The local
+packaging wrapper supplies the raw browser-profile Wasm from the experiment's
+Cargo target directory. The Chrome helper supplies
+`--use-mock-keychain --password-store=basic`. Temporary databases, browser
+profiles and builds use `.work`. Each run removes its fixture directories.
+Delete the generated `.work` directory after testing to reclaim the compiler
+cache.

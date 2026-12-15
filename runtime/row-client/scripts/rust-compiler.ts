@@ -2,8 +2,22 @@
 
 import { fromFileUrl, join, resolve } from "@std/path";
 
-import type { BrowserLock } from "./browser-artifact.ts";
 import { linkTool } from "./native-fixture.ts";
+
+/** Numeric IDs indexed by their declaration names. */
+type Namespace = { readonly active: Readonly<Record<string, number>> };
+
+/** The native lock fields needed to bind bootstrap rows. */
+export interface BrowserLock {
+  /** Lineage shared by the root and its imports. */
+  readonly lineage: string;
+
+  /** Relation IDs for named bootstrap rows. */
+  readonly relations: Namespace;
+
+  /** Column IDs by relation. */
+  readonly fields: Readonly<Record<string, Namespace>>;
+}
 
 /** An executable in the native compiler manifest. */
 interface Artifact {
@@ -147,7 +161,7 @@ export async function compileRust(
       await Deno.readTextFile(join(dir, "root.lock")),
     );
     await Deno.copyFile(join(dir, "root.lock"), join(output, "instance.lock"));
-    return { lock, plans, compiled: undefined, source, reviewedActions };
+    return { lock, plans, source, reviewedActions };
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
