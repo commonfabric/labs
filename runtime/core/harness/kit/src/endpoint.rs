@@ -161,6 +161,9 @@ struct State {
     waiting: BTreeSet<usize>,
     /// The held requests whose connection closes with no response.
     abandoned: BTreeSet<usize>,
+    /// Whether the endpoint has stopped, which abandons every request it
+    /// holds.
+    stopped: bool,
     tool_lists: usize,
     /// How many responses have been decided and are still being written.
     writing: usize,
@@ -340,7 +343,7 @@ impl Handler for Shared {
                         // whether the harness is still there.
                         state.waiting.insert(index);
                         self.changed.notify_all();
-                        while !state.abandoned.contains(&index) {
+                        while !state.abandoned.contains(&index) && !state.stopped {
                             state = self
                                 .changed
                                 .wait_timeout(state, CLOSED_INTERVAL)
@@ -431,6 +434,15 @@ impl Handler for Shared {
 pub struct Endpoint {
     server: Server,
     shared: Arc<Shared>,
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        // A request held when the endpoint stops ends with it, whether or
+        // not the kit abandoned it.
+        self.shared.lock().stopped = true;
+        self.shared.changed.notify_all();
+    }
 }
 
 impl Endpoint {
@@ -860,6 +872,26 @@ mod tests {
         assert_eq!(again, ok("rye"));
         assert_eq!(endpoint.effects("list_flavors"), 1);
         assert_eq!(endpoint.calls(), [CallId("c1".into())]);
+    }
+
+    #[test]
+    fn a_request_held_when_the_endpoint_stops_ends_with_it() {
+        let mut script = script();
+        script.calls[0].hold = true;
+        let endpoint = Endpoint::start(script, Bind::Loopback).unwrap();
+        let address = endpoint.address().clone();
+        let held = std::thread::spawn(move || {
+            send(
+                &address,
+                "POST",
+                "/calls",
+                &[(SECRET_HEADER, "Bearer kit-secret")],
+                &call("c1", "list_flavors"),
+            )
+        });
+        assert!(endpoint.wait_for_calls(1, LIMIT));
+        drop(endpoint);
+        assert!(held.join().unwrap().is_err());
     }
 
     #[test]
