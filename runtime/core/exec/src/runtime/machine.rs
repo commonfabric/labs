@@ -176,6 +176,60 @@ impl<'a> Frame<'a> {
     }
 }
 
+/// Only the first storage walk of an admitted leaf can spend its byte
+/// allowance. Keeping the Rc alive prevents reuse of its address during a run.
+#[derive(Default)]
+struct InputFuel {
+    leaves: Vec<(Rc<Value>, u64)>,
+    used: u64,
+}
+
+impl InputFuel {
+    fn new(event: Option<&Datum>) -> Self {
+        let mut input = Self::default();
+        if let Some(event) = event {
+            input.collect(event);
+            input.leaves.sort_unstable_by_key(|(v, _)| Rc::as_ptr(v));
+        }
+        input
+    }
+
+    fn collect(&mut self, value: &Datum) {
+        let admitted = match &*value.value {
+            Value::Bytes(data) | Value::Opaque(data) => data.0.len() as u64,
+            Value::Text(text) | Value::Principal(text) => {
+                // The event encoding counts UTF-16 units, even for an
+                // unpaired surrogate. Only payload bytes earn credit.
+                2 * text.length(&mut Fuel::new(u64::MAX)).unwrap_or_default() as u64
+            }
+            _ => {
+                for child in value.children() {
+                    self.collect(child);
+                }
+                return;
+            }
+        };
+        if admitted != 0 {
+            self.leaves.push((
+                value.value.clone(),
+                admitted.saturating_mul(super::HANDLER_FUEL_PER_BYTE),
+            ));
+        }
+    }
+
+    fn spend(&mut self, value: &Datum, bytes: u64) -> u64 {
+        let Ok(i) = self
+            .leaves
+            .binary_search_by_key(&Rc::as_ptr(&value.value), |(v, _)| Rc::as_ptr(v))
+        else {
+            return 0;
+        };
+        let paid = std::mem::take(&mut self.leaves[i].1).min(bytes);
+        self.used += paid;
+        paid
+    }
+}
+
 struct Machine<'p, 'e, 'k> {
     plan: &'p ExecutablePlan,
     environment: &'e Evaluator<'e>,
@@ -184,6 +238,7 @@ struct Machine<'p, 'e, 'k> {
     snapshot: &'e super::World,
     labels: &'k mut LabelDictionary,
     fuel: Fuel,
+    input: InputFuel,
     fuel_label: Option<TimedLabel>,
     shared: Option<(FunctionId, TimedLabel)>,
     branch: Option<TimedLabel>,
@@ -274,6 +329,7 @@ pub(crate) fn execute(
         snapshot: evaluator.world,
         labels,
         fuel: Fuel::new(budget),
+        input: InputFuel::new(handler.and(args.first())),
         fuel_label: None,
         shared: None,
         branch,
@@ -357,7 +413,7 @@ pub(crate) fn execute(
         result,
         changes: vm.overlay.staged,
         observations: vm.overlay.reads,
-        fuel_used: budget - vm.fuel.remaining(),
+        fuel_used: (budget - vm.fuel.remaining()).saturating_add(vm.input.used),
         fuel_label,
     };
     Ok((run, shared))
@@ -519,13 +575,10 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     /// Bounds value walks and charges for a deep observation before inspecting children.
-    fn inspect(&mut self, value: &Datum, deep: bool) -> Step<()> {
+    fn inspect(&mut self, value: &Datum, storing: bool) -> Step<()> {
         let mut stack = vec![(value, 0)];
         while let Some((value, depth)) = stack.pop() {
             self.operand(&value.label)?;
-            if !deep {
-                continue;
-            }
             self.branch_on()?;
             let bytes = match &*value.value {
                 Value::Text(text) | Value::Principal(text) => text.index_key().len(),
@@ -533,7 +586,13 @@ impl<'p> Machine<'p, '_, '_> {
                 Value::Vector { components, .. } => components.len().saturating_mul(4),
                 _ => 0,
             };
-            self.charge(1 + bytes as u64)?;
+            let bytes = bytes as u64;
+            let paid = if storing && bytes != 0 {
+                self.input.spend(value, bytes)
+            } else {
+                0
+            };
+            self.charge(1 + bytes - paid)?;
             if depth > MAX_DEPTH || stack.len() > MAX_ELEMENTS * MAX_DEPTH {
                 return Err(Failure::limit());
             }
