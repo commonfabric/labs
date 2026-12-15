@@ -5,6 +5,7 @@ import type {
   AgentSourceConfig,
   CommandExecutionOptions,
   CommandExecutionResult,
+  LiveMessage,
   NativeSessionSnapshot,
   PromptInput,
   SessionPage,
@@ -13,6 +14,7 @@ import type {
   StartInput,
 } from "../types.ts";
 import { AsyncSerialQueue } from "../serial-queue.ts";
+import { commandEventSink } from "./command-events.ts";
 import { normalizeSourceId } from "../session-contract.ts";
 
 interface ClaudeSessionInfo {
@@ -216,6 +218,62 @@ function textFrom(value: unknown): string | null {
   }
   if ("content" in record) return textFrom(record.content);
   return null;
+}
+
+/** The normalized view of a Claude session message, stored or live. */
+function normalizedClaudeMessage(
+  message: Pick<ClaudeSessionMessage, "type" | "uuid" | "message">,
+): LiveMessage {
+  return {
+    id: message.uuid,
+    role: message.type === "user" || message.type === "assistant" ||
+        message.type === "system"
+      ? message.type
+      : "unknown",
+    kind: message.type,
+    createdAt: null,
+    textPreview: textFrom(message.message),
+  };
+}
+
+/**
+ * The normalized view of one message of a running query: the view a stored
+ * session gives a `user`, `assistant`, or `system` message, a partial
+ * assistant message for a `stream_event`, and nothing for the SDK's other
+ * messages (results, status, rate limits), which no stored session holds.
+ */
+export function claudeLiveMessage(value: unknown): LiveMessage | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const message = value as Record<string, unknown>;
+  if (typeof message.uuid !== "string") return undefined;
+  switch (message.type) {
+    case "user":
+    case "assistant":
+    case "system":
+      return normalizedClaudeMessage({
+        type: message.type,
+        uuid: message.uuid,
+        message: message.message,
+      });
+    case "stream_event": {
+      const event = message.event && typeof message.event === "object"
+        ? message.event as Record<string, unknown>
+        : {};
+      const delta = event.delta && typeof event.delta === "object"
+        ? event.delta as Record<string, unknown>
+        : {};
+      return {
+        id: message.uuid,
+        role: "assistant",
+        kind: "stream_event",
+        createdAt: null,
+        textPreview: textFrom(delta.text ?? delta.thinking ?? null),
+        partial: true,
+      };
+    }
+    default:
+      return undefined;
+  }
 }
 
 function summaryFrom(
@@ -437,14 +495,7 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
       summary: this.#summaryOf(info, connectorQueryActive),
       events: messages.map((message) => asRaw(message)),
       normalizedMessages: messages.map((message, rawIndex) => ({
-        id: message.uuid,
-        role: message.type === "user" || message.type === "assistant" ||
-            message.type === "system"
-          ? message.type
-          : "unknown",
-        kind: message.type,
-        createdAt: null,
-        textPreview: textFrom(message.message),
+        ...normalizedClaudeMessage(message),
         rawIndex,
       })),
       complete: true,
@@ -852,6 +903,7 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
     let query: ReturnType<ClaudeSdkAdapter["query"]> | undefined;
     let lastMessage: unknown;
     let activated = false;
+    const deliver = commandEventSink(nativeSessionId, options.onEvent);
     try {
       query = this.#sdk.query({
         prompt,
@@ -865,6 +917,9 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
             : {}),
           ...(this.#sessionModes.get(nativeSessionId) === "bypassPermissions"
             ? { allowDangerouslySkipPermissions: true }
+            : {}),
+          ...(options.onEvent && options.partialMessages
+            ? { includePartialMessages: true }
             : {}),
           env: {
             ...this.#queryBaseEnvironment,
@@ -885,6 +940,7 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
       }
       for await (const message of query) {
         lastMessage = message;
+        deliver(message, { message: claudeLiveMessage(message) });
         if (!activated) {
           activated = true;
           await options.onSessionActive?.();

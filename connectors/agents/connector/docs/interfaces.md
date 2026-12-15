@@ -113,6 +113,58 @@ while the provider operation remains active. Drivers that can report active
 provider state through `readSession()` keep that state observable until the
 refresh finishes.
 
+### Live events
+
+`CommandExecutionOptions.onEvent` receives every provider event of one prompt or
+start as a `DriverEvent`:
+
+```ts
+interface DriverEvent {
+  nativeSessionId: string;
+  sequence: number;
+  native: unknown;
+  message?: LiveMessage;
+}
+```
+
+`sequence` counts the events of that command from 0 without gaps. `native` is
+the provider's own value, unmodified: a Claude `SDKMessage`, a Codex App Server
+notification with its `method` and `params`, or an ACP `SessionNotification`.
+
+`message` is present when the event is a message, or part of one, that the
+stored session also holds. It is a `NormalizedMessage` without `rawIndex`,
+derived by the code that derives `normalizedMessages` in `readSession()`.
+`partial: true` marks an event that reports a message still being produced; the
+message arrives again, complete, in a later event.
+
+| Driver | Events with `message`                                                    | `message.id`                                       |
+| ------ | ------------------------------------------------------------------------ | -------------------------------------------------- |
+| Claude | `user`, `assistant`, `system`; `stream_event` (partial)                  | The message `uuid`, which the stored message keeps |
+| Codex  | `item/completed`; `item/started` and `item/agentMessage/delta` (partial) | The item ID, which the stored item keeps           |
+| ACP    | Every session update                                                     | `update-<n>`, the update's position in the session |
+
+ACP session updates carry no identity of their own. A live ID is the update's
+position among the updates the driver holds for the session, which is the ID a
+`readSession()` made while the prompt runs gives the same update. An ID read
+after the prompt is the update's position in the replay `loadSession` then
+produces, and an agent may replay a session in fewer updates than it sent:
+Antigravity replays a message it streamed in several chunks as one. A consumer
+of an ACP agent that loads sessions therefore does not match live messages to
+stored ones by ID.
+
+A driver calls `onEvent` in arrival order and does not await it. A callback that
+throws, or whose promise rejects or never settles, does not change the command's
+result or delay it. A consumer that needs back-pressure queues events itself.
+The provider's terminal event, a Claude `result` or a Codex `turn/completed`, is
+delivered before the command's promise resolves. No event is delivered after it
+resolves. A command that `stop()` ends delivers no terminal event, and its
+result is `unknown`.
+
+`partialMessages: true` additionally asks for token-level events where the
+provider makes them optional. Only Claude does: the driver then sets the SDK's
+`includePartialMessages`. Without `onEvent` the option has no effect. Codex
+always sends its message deltas.
+
 ### Collection
 
 `streamSource(driver, signal, retain)` reads one inventory page at a time and
@@ -277,8 +329,9 @@ version, and `DriverCapabilities`.
 
 The capability booleans describe inventory, reads, prompts, cancellation,
 renaming, modes, and configuration options. `startSession` is present and `true`
-for a driver that can start a session, and absent otherwise. `modes` lists
-accepted mode IDs. `configOptions` carries provider-defined option descriptions.
+for a driver that can start a session, and absent otherwise. Every driver
+delivers live events, so that has no flag. `modes` lists accepted mode IDs.
+`configOptions` carries provider-defined option descriptions.
 
 Unsupported methods still exist on every driver. They return a
 `CommandExecutionResult` with status `unsupported` and a structured error.
@@ -392,6 +445,10 @@ Cancellation during that metadata lookup marks the pending prompt and prevents
 the query from starting. Stopping the driver does the same for every pending
 prompt. A prompt submitted after the driver stops fails without calling the SDK.
 
+With `onEvent`, the driver delivers every message the query yields, including
+the final `result` message. With `partialMessages` as well, it passes
+`includePartialMessages: true` and the SDK also yields `stream_event` messages.
+
 The final SDK result determines the command status. Cancellation calls
 `interrupt()` only for a query started by this connector instance.
 
@@ -427,6 +484,13 @@ Mode and model settings are kept in process memory per session. They apply to
 connector-owned prompts. `bypassPermissions` is advertised only when
 `allowDangerFullAccess` is true.
 
+`stop()` ends every running query. A query that ends without a `result` gives
+its command the status `unknown`.
+
+The SDK runs the Claude Code it bundles, not the one installed on the machine. A
+profile whose default model that bundled version cannot run fails every query
+until the session's `model` option names one it can.
+
 ### Codex App Server
 
 The Codex transport uses JSON-RPC 2.0 objects separated by newlines on child
@@ -458,6 +522,16 @@ Prompts call `thread/resume` and then `turn/start`. The driver waits for the
 matching `turn/completed` notification. Cancellation calls `turn/interrupt` only
 for a turn started by this connector instance. Rename calls `thread/name/set`.
 
+With `onEvent`, the driver delivers the notifications whose `params.threadId`
+names the prompt's thread, from before `thread/resume` until `turn/completed`. A
+notification that arrives before `turn/start` answers is held until the answer
+names the turn. A notification that names a different turn, as one does that
+another client of the same app server started, is not delivered; one that names
+no turn is. Notifications without a thread ID are not delivered.
+
+The driver resumes threads and does not create them. A thread that has never run
+a turn has nothing to resume, and a prompt for it rejects.
+
 The transport retains up to 500 notifications so a completion that arrives
 before its waiter is registered can still satisfy that waiter. Process exit
 rejects all pending requests and notification waits.
@@ -481,13 +555,30 @@ the ACP SDK types.
 Session reads call `loadSession`. Session update notifications received during
 that call become native events. Their `sessionUpdate` kind, content, and ID
 provide the normalized message view. Loads for one native session are serialized
-because ACP notifications identify only the session, not the load request that
-produced them. This includes the fallback `loadSession` call that prepares a
-prompt when resume is unavailable. Loads for different sessions can overlap.
+because ACP notifications identify only the session, not the request that
+produced them. Loads for different sessions can overlap.
 
-Prompts call `resumeSession` when the agent advertises resume support. Otherwise
-they call `loadSession` before `prompt`. Cancellation is available only while a
-connector-owned prompt is active.
+Prompts open the session first. A prompt with `onEvent` calls `loadSession`, and
+the driver keeps the replayed updates, followed by a `user_message_chunk` update
+holding the prompt text, which is how a replay reports a prompt, and then by the
+prompt's own updates, until the prompt ends. A prompt without `onEvent` calls
+`resumeSession` when the agent advertises it and `loadSession` otherwise.
+Cancellation is available only while a connector-owned prompt is active.
+
+A load never overlaps a prompt whose updates the driver holds, because the
+replay and the prompt's own updates would be indistinguishable. A
+`readSession()` made while such a prompt runs calls no `loadSession`. It returns
+the updates the driver holds, those of the running prompt included. A prompt
+waits for a load of its session that is already in flight before it is sent. A
+read during a resumed prompt loads the session, and its replay can include the
+updates the prompt has produced so far.
+
+With `onEvent`, the driver delivers every session update notification that
+arrives for the session while `prompt` is pending. Updates replayed by the
+`loadSession` call that prepares a prompt are not delivered.
+
+`stop()` ends the agent process. A prompt that was running has the status
+`unknown`.
 
 Session modes and configuration option descriptors are learned from successful
 `loadSession` and `resumeSession` responses. A later response replaces the

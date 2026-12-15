@@ -22,6 +22,11 @@ export type CodexServerRequestHandler = (
   params: unknown,
 ) => unknown | Promise<unknown>;
 
+/** Receives each notification the server sends, in arrival order. */
+export type CodexNotificationListener = (
+  notification: Record<string, unknown>,
+) => void;
+
 export interface CodexJsonlClientOptions {
   env?: Record<string, string>;
   handleServerRequest?: CodexServerRequestHandler;
@@ -64,6 +69,7 @@ export class CodexJsonlClient {
   #pending = new Map<number, PendingRequest>();
   #waiters = new Set<NotificationWaiter>();
   #notifications: Record<string, unknown>[] = [];
+  #listeners = new Set<CodexNotificationListener>();
   #readTask?: Promise<void>;
   #stderrTask?: Promise<void>;
   #running = false;
@@ -197,6 +203,19 @@ export class CodexJsonlClient {
     });
   }
 
+  /**
+   * Registers `listener` for every notification the server sends, and returns
+   * the function that removes it. A listener hears a notification before a
+   * `waitForNotification()` promise it satisfies resolves, and a listener
+   * that throws is ignored.
+   */
+  onNotification(listener: CodexNotificationListener): () => void {
+    this.#listeners.add(listener);
+    return () => {
+      this.#listeners.delete(listener);
+    };
+  }
+
   waitForNotification(
     predicate: (message: Record<string, unknown>) => boolean,
   ): Promise<Record<string, unknown>> {
@@ -320,6 +339,13 @@ export class CodexJsonlClient {
   #publishNotification(message: Record<string, unknown>): void {
     this.#notifications.push(message);
     if (this.#notifications.length > 500) this.#notifications.shift();
+    for (const listener of [...this.#listeners]) {
+      try {
+        listener(message);
+      } catch {
+        // A listener's failure does not reach the read loop.
+      }
+    }
     for (const waiter of this.#waiters) {
       if (!waiter.predicate(message)) continue;
       this.#waiters.delete(waiter);

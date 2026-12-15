@@ -83,6 +83,39 @@ export interface NormalizedMessage {
   rawIndex: number;
 }
 
+/**
+ * The normalized view of one provider event delivered while a command runs:
+ * a `NormalizedMessage` without the position only a stored snapshot has. A
+ * driver derives it with the function that derives `normalizedMessages` in
+ * `readSession()`.
+ */
+export interface LiveMessage extends Omit<NormalizedMessage, "rawIndex"> {
+  /**
+   * True when the provider is still producing the message: a text delta, or
+   * an item that has started and not completed.
+   */
+  partial?: boolean;
+}
+
+/** One provider event of a running `prompt()` or `startSession()`. */
+export interface DriverEvent {
+  nativeSessionId: string;
+
+  /** Position of the event within its command, counting from 0 without
+   * gaps. */
+  sequence: number;
+
+  /**
+   * The provider's event, unmodified: a Claude `SDKMessage`, a Codex App
+   * Server notification (`{ method, params }`), or an ACP
+   * `SessionNotification`.
+   */
+  native: unknown;
+
+  /** The normalized view, for an event that is a message or part of one. */
+  message?: LiveMessage;
+}
+
 export interface NativeSessionSnapshot {
   summary: SessionSummary;
   events: unknown[];
@@ -133,6 +166,21 @@ export interface CommandExecutionOptions {
   onCancellationReady?: () => void;
 
   onSessionActive?: () => Promise<void>;
+
+  /**
+   * Receives each provider event of the command as it arrives, in order. The
+   * driver does not wait for the callback, and a callback that throws or
+   * rejects changes nothing about the command; a consumer that needs
+   * back-pressure queues events itself. The provider's terminal event is
+   * delivered before the command's promise resolves.
+   */
+  onEvent?: (event: DriverEvent) => void | Promise<void>;
+
+  /**
+   * Whether `onEvent` also receives token-level deltas from a provider that
+   * sends them only on request (Claude's `stream_event` messages).
+   */
+  partialMessages?: boolean;
 }
 
 export interface CommandExecutionResult {

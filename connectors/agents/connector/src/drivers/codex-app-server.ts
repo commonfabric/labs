@@ -3,12 +3,14 @@ import type {
   AgentSourceConfig,
   CommandExecutionOptions,
   CommandExecutionResult,
+  LiveMessage,
   NativeSessionSnapshot,
   NormalizedMessage,
   PromptInput,
   SessionPage,
   SessionSummary,
 } from "../types.ts";
+import { type CommandEventSink, commandEventSink } from "./command-events.ts";
 import { CodexJsonlClient } from "./codex-jsonl-client.ts";
 import { normalizeSourceId } from "../session-contract.ts";
 
@@ -40,6 +42,22 @@ export function codexServerRequestPolicy(
     default:
       throw new Error(`Unsupported Codex server request: ${method}`);
   }
+}
+
+/**
+ * The events of one command's turn. Codex names the turn only in its answer
+ * to `turn/start`, so the thread's notifications are held until then.
+ */
+interface CodexTurnEvents {
+  sink: CommandEventSink;
+  turnId?: string;
+  held: Record<string, unknown>[];
+}
+
+/** The turn a notification names, or `undefined` when it names none. */
+function notifiedTurn(params: Record<string, unknown>): string | undefined {
+  const turnId = params.turnId ?? record(params.turn).id;
+  return typeof turnId === "string" ? turnId : undefined;
 }
 
 export function resolveCodexAppServerLaunch(
@@ -136,30 +154,75 @@ function textFrom(value: unknown): string | null {
   return "content" in item ? textFrom(item.content) : null;
 }
 
+/** The normalized view of a thread item, stored or live, under `id`. */
+function normalizedItem(
+  item: Record<string, unknown>,
+  id: string,
+): LiveMessage {
+  const type = String(item.type ?? "unknown");
+  const role = type === "userMessage"
+    ? "user"
+    : type === "agentMessage"
+    ? "assistant"
+    : type.toLowerCase().includes("tool") || type === "commandExecution"
+    ? "tool"
+    : "unknown";
+  return {
+    id,
+    role,
+    kind: type,
+    createdAt: timestamp(item.createdAt ?? item.created_at),
+    textPreview: textFrom(item.content ?? item.text ?? item),
+  };
+}
+
 function normalizedItems(turns: unknown[]): NormalizedMessage[] {
   const out: NormalizedMessage[] = [];
   for (const [rawIndex, turn] of turns.entries()) {
     for (const itemValue of array(record(turn).items)) {
       const item = record(itemValue);
-      const type = String(item.type ?? "unknown");
-      const role = type === "userMessage"
-        ? "user"
-        : type === "agentMessage"
-        ? "assistant"
-        : type.toLowerCase().includes("tool") || type === "commandExecution"
-        ? "tool"
-        : "unknown";
       out.push({
-        id: String(item.id ?? `item-${out.length}`),
-        role,
-        kind: type,
-        createdAt: timestamp(item.createdAt ?? item.created_at),
-        textPreview: textFrom(item.content ?? item.text ?? item),
+        ...normalizedItem(item, String(item.id ?? `item-${out.length}`)),
         rawIndex,
       });
     }
   }
   return out;
+}
+
+/**
+ * The normalized view of one App Server notification of a running turn: the
+ * view a stored thread gives the item of an `item/completed`, the same view
+ * marked partial for an `item/started`, a partial assistant message for an
+ * `item/agentMessage/delta`, and nothing for any other notification.
+ */
+export function codexLiveMessage(
+  notification: Record<string, unknown>,
+): LiveMessage | undefined {
+  const params = record(notification.params);
+  switch (notification.method) {
+    case "item/started":
+    case "item/completed": {
+      const item = record(params.item);
+      if (typeof item.id !== "string") return undefined;
+      return {
+        ...normalizedItem(item, item.id),
+        ...(notification.method === "item/started" ? { partial: true } : {}),
+      };
+    }
+    case "item/agentMessage/delta":
+      if (typeof params.itemId !== "string") return undefined;
+      return {
+        id: params.itemId,
+        role: "assistant",
+        kind: "agentMessage",
+        createdAt: null,
+        textPreview: textFrom(params.delta),
+        partial: true,
+      };
+    default:
+      return undefined;
+  }
 }
 
 function unsupported(message: string): CommandExecutionResult {
@@ -189,6 +252,8 @@ export class CodexAppServerDriver implements AgentDriver {
   readonly #env: Record<string, string>;
   readonly #activeTurns = new Map<string, string>();
   readonly #pendingTurns = new Set<string>();
+  /** The events of each thread's running command that asked for events. */
+  readonly #turnEvents = new Map<string, CodexTurnEvents>();
 
   constructor(config: AgentSourceConfig) {
     this.#config = config;
@@ -201,6 +266,15 @@ export class CodexAppServerDriver implements AgentDriver {
     this.#client = new CodexJsonlClient(launch.command, config.cwd, {
       env: this.#env,
       handleServerRequest: (method) => codexServerRequestPolicy(method),
+    });
+    this.#client.onNotification((notification) => {
+      const params = record(notification.params);
+      const threadId = params.threadId;
+      if (typeof threadId !== "string") return;
+      const events = this.#turnEvents.get(threadId);
+      if (!events) return;
+      if (events.turnId === undefined) events.held.push(notification);
+      else this.#deliver(events, notification);
     });
     this.source = {
       id: normalizeSourceId(config.id),
@@ -316,6 +390,13 @@ export class CodexAppServerDriver implements AgentDriver {
       };
     }
     this.#pendingTurns.add(nativeSessionId);
+    const events: CodexTurnEvents | undefined = options.onEvent
+      ? {
+        sink: commandEventSink(nativeSessionId, options.onEvent),
+        held: [],
+      }
+      : undefined;
+    if (events) this.#turnEvents.set(nativeSessionId, events);
     try {
       await this.#client.call("thread/resume", { threadId: nativeSessionId });
       const executionPolicy = codexTurnExecutionPolicy(this.#config);
@@ -340,6 +421,10 @@ export class CodexAppServerDriver implements AgentDriver {
       }
       this.#pendingTurns.delete(nativeSessionId);
       this.#activeTurns.set(nativeSessionId, turnId);
+      if (events) {
+        events.turnId = turnId;
+        for (const held of events.held.splice(0)) this.#deliver(events, held);
+      }
       try {
         options.onCancellationReady?.();
         await options.onSessionActive?.();
@@ -381,6 +466,7 @@ export class CodexAppServerDriver implements AgentDriver {
       }
     } finally {
       this.#pendingTurns.delete(nativeSessionId);
+      this.#turnEvents.delete(nativeSessionId);
     }
   }
 
@@ -423,5 +509,15 @@ export class CodexAppServerDriver implements AgentDriver {
     return Promise.resolve(
       unsupported("Codex sessions are started by the Codex app, not here"),
     );
+  }
+
+  /**
+   * Delivers a thread's notification as an event of the command's turn. One
+   * that names another turn of the thread is not the command's.
+   */
+  #deliver(events: CodexTurnEvents, notification: Record<string, unknown>) {
+    const turnId = notifiedTurn(record(notification.params));
+    if (turnId !== undefined && turnId !== events.turnId) return;
+    events.sink(notification, { message: codexLiveMessage(notification) });
   }
 }

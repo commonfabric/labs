@@ -52,6 +52,14 @@ The drivers preserve native provider values in `SessionSummary.raw` and
 `NativeSessionSnapshot.events`. They also produce a small normalized message
 view for indexes and user interfaces.
 
+A prompt or a start can also hand each provider event to its caller as the event
+arrives, through the optional `onEvent` callback of `CommandExecutionOptions`.
+Each event carries the provider's value unmodified and, when the event is a
+message the stored session also holds, the normalized view `readSession()`
+derives for it. Delivery is one-way: a driver neither awaits the callback nor
+lets its failure reach the command. The command worker passes no such callback,
+so commands that arrive through Fabric run without live delivery.
+
 ### Collection and preparation
 
 `streamSource()` walks one inventory page at a time and reads one listed session
