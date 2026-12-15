@@ -30,6 +30,7 @@ use crate::{Datum, Refusal, Value, World};
 #[derive(Clone)]
 pub struct Session {
     principal: Datum,
+    session_key: Text,
     owner: Option<Text>,
     #[cfg(not(target_arch = "wasm32"))]
     review: Option<Rc<ReviewTarget>>,
@@ -50,6 +51,7 @@ impl Session {
         time: i64,
     ) -> Self {
         Self {
+            session_key: principal.clone(),
             principal: Datum::new(Value::Principal(principal), principal_label),
             owner: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -59,6 +61,11 @@ impl Session {
             trust_context,
             time,
         }
+    }
+
+    /// RULING-PENDING(IDENT-4) A delegated session authenticates a separate signing key.
+    pub fn bind_session_key(&mut self, key: Text) {
+        self.session_key = key;
     }
 
     /// Binds the owner recorded by the authenticated host for this instance.
@@ -90,6 +97,13 @@ impl Session {
         world
             .context
             .insert(ContextValue::Principal, self.principal.clone());
+        world.context.insert(
+            ContextValue::SessionKey,
+            Datum::new(
+                Value::Principal(self.session_key.clone()),
+                self.principal_label(),
+            ),
+        );
         world.context.insert(
             ContextValue::Time,
             Datum::new(Value::Time(self.time), labels.public()),

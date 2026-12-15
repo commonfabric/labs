@@ -189,17 +189,25 @@ function fetchSource(page: Page, hash: string) {
 }
 
 /** Submits the editor's snapshot on the mounted host's connection. */
-function savePattern(page: Page, text: string, lock: string) {
-  return page.evaluate(async ({ entry, text, lock }) => {
+function savePattern(
+  page: Page,
+  text: string,
+  lock: string,
+  condition: { kind: "first" } | { kind: "expectedRevision"; revision: number },
+) {
+  return page.evaluate(async ({ entry, text, lock, condition }) => {
     const result = await document.sourceHost.savePattern({
       entry,
       lock: Uint8Array.fromBase64(lock),
       modules: new Map([[entry, new TextEncoder().encode(text)]]),
+      condition: condition.kind === "first"
+        ? { kind: "first" }
+        : { kind: "expectedRevision", revision: BigInt(condition.revision) },
     });
     return result.kind === "accepted"
       ? { ...result, lock: result.lock.toBase64() }
       : result;
-  }, { entry, text, lock });
+  }, { entry, text, lock, condition });
 }
 
 describe("source", { ignore: unitOnly }, () => {
@@ -229,7 +237,12 @@ describe("source", { ignore: unitOnly }, () => {
           planHash: unknown,
           reason: "refused",
         });
-        expect(await savePattern(other, source, lock)).toEqual({
+        expect(
+          await savePattern(other, source, lock, {
+            kind: "expectedRevision",
+            revision: 1,
+          }),
+        ).toEqual({
           kind: "refused",
         });
         expect(guest.requests).toEqual(["save"]);
@@ -238,7 +251,10 @@ describe("source", { ignore: unitOnly }, () => {
         expect(await fetchSource(owner, planHash)).toEqual(missing);
 
         const offset = cold.traffic().outbound.length;
-        const saved = await savePattern(owner, source, lock);
+        const saved = await savePattern(owner, source, lock, {
+          kind: "expectedRevision",
+          revision: 1,
+        });
         if (
           saved.kind !== "accepted" || saved.outcome.kind !== "committed" ||
           saved.outcome.result.kind !== "value" ||
@@ -323,19 +339,24 @@ describe("source", { ignore: unitOnly }, () => {
           diagnostic: invalid.diagnostics[0],
         });
 
-        // LABEL-96 follows live plan delivery, even for the author of an edit.
-        const edited = await savePattern(owner, edit, lock);
+        // LABEL-96 follows live plan delivery for non-owners; LIFE-72 admits
+        // the space owner to a saved lineage before any subscription carries it.
+        const edited = await savePattern(owner, edit, lock, {
+          kind: "expectedRevision",
+          revision: 1,
+        });
         expect(edited.kind).toBe("accepted");
         if (edited.kind !== "accepted") {
           throw new Error("Expected accepted edit");
         }
         editedHash = edited.planHash;
         expect(editedHash).not.toBe(planHash);
-        expect(await fetchSource(owner, editedHash)).toEqual({
+        expect(await fetchSource(other, editedHash)).toEqual({
           kind: "refused",
           planHash: editedHash,
           reason: "refused",
         });
+        expect((await fetchSource(owner, editedHash)).kind).toBe("found");
         expect([...guest.errors, ...cold.errors, ...stored.errors]).toEqual([]);
       });
 

@@ -182,7 +182,7 @@ export const library: ReadonlyMap<string, LibrarySignature> = new Map([
       index,
     ): [string, LibrarySignature] => [`NumberConstructor.${name}`, {
       id: 44 + index,
-      required: ["Number"],
+      required: ["OptionalNumber"],
       result: "Bool",
     }],
   ),

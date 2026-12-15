@@ -68,6 +68,7 @@ fn lunch_poll_files_match_in_process_and_zero_argument_worker_bytes() {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), fs::read_to_string(&entry).unwrap())].into(),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Default::default(),
     };

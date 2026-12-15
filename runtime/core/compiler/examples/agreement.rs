@@ -12,6 +12,7 @@ fn main() {
             modules,
             limits: Limits::default(),
             lock: None,
+            edits: Default::default(),
             lock_mode: LockMode::Init,
         });
         println!("{}", serde_json::to_string(&response).unwrap());

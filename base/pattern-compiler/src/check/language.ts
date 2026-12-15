@@ -69,6 +69,15 @@ const hostExcluded = new Map([
 const prototypeKeys = new Set(["__proto__", "constructor", "prototype"]);
 
 // Match the property names in the core regular-expression parser.
+const stringProperties = new Set([
+  "Basic_Emoji",
+  "Emoji_Keycap_Sequence",
+  "RGI_Emoji_Modifier_Sequence",
+  "RGI_Emoji_Flag_Sequence",
+  "RGI_Emoji_Tag_Sequence",
+  "RGI_Emoji_ZWJ_Sequence",
+  "RGI_Emoji",
+]);
 const regexpProperties = new Set([
   "ASCII",
   "ASCII_Hex_Digit",
@@ -721,6 +730,28 @@ export class LanguageChecks {
         }
       }
     }
+    if (owner === "NumberConstructor" && member.startsWith("is")) {
+      const type = args.length === 1 &&
+        this.#checker.getTypeAtLocation(args[0]);
+      const parts = type ? (type.isUnion() ? type.types : [type]) : [];
+      const isNumberPart = (part: ts.Type): boolean =>
+        !!(part.flags & ts.TypeFlags.NumberLike) ||
+        (part.isIntersection() &&
+          part.types.some((item) => !!(item.flags & ts.TypeFlags.NumberLike)));
+      if (
+        !parts.some(isNumberPart) ||
+        parts.some((part) =>
+          !isNumberPart(part) && !(part.flags & ts.TypeFlags.Undefined)
+        )
+      ) {
+        this.#report(
+          node,
+          "LANG-118",
+          "A number predicate requires one number or optional number.",
+          "Pass a value typed `number` or `number | undefined`.",
+        );
+      }
+    }
     if (name === "NumberConstructor.parseInt" && args.length < 2) {
       this.#report(
         node,
@@ -1050,11 +1081,17 @@ export class LanguageChecks {
     const a = this.#numeric(left);
     const b = this.#numeric(right);
     if (a.size && b.size && new Set([...a, ...b]).size > 1) {
+      const operand = a.has("bigint") ? node.right : node.left;
+      const hint =
+        ts.isNumericLiteral(operand) && /^\d+$/u.test(operand.text) &&
+          BigInt(operand.text) <= 9223372036854775807n
+          ? `Use ${operand.text}n for a bigint literal.`
+          : "Convert explicitly with `Number(value)` or `BigInt(value)` before combining operands.";
       this.#report(
         node.operatorToken,
         "LANG-68",
         "An operation cannot mix `number` and `bigint`.",
-        "Convert explicitly with `Number(value)` or `BigInt(value)` before combining operands.",
+        hint,
       );
     } else if (bitwise.has(op) && (a.has("number") || b.has("number"))) {
       this.#report(
@@ -1067,33 +1104,37 @@ export class LanguageChecks {
   }
 
   #regexp(node: ts.Node, source: string, flags: string): void {
-    let inClass = false;
+    const sets = flags.includes("v");
+    let depth = 0;
     let unsupportedProperty = false;
-    let excluded = /[^gimsu]/u.test(flags) ||
+    let excluded = /[^gimsuv]/u.test(flags) || (sets && flags.includes("u")) ||
       new Set(flags).size !== flags.length;
     for (let index = 0; index < source.length; index++) {
       const char = source[index];
       if (char === "\\") {
         const next = source[++index];
-        if (!inClass && next !== undefined && /[1-9k]/u.test(next)) {
+        if (!depth && next !== undefined && /[1-9k]/u.test(next)) {
           excluded = true;
         }
         if (
           (next === "p" || next === "P") &&
-          (flags.includes("u") || source[index + 1] === "{")
+          (sets || flags.includes("u") || source[index + 1] === "{")
         ) {
           const end = source.indexOf("}", index + 2);
+          const property = source.slice(index + 2, end);
           if (
-            !flags.includes("u") || source[index + 1] !== "{" || end < 0 ||
-            !regexpProperties.has(source.slice(index + 2, end)) ||
-            (next === "P" && flags.includes("i"))
+            (!sets && !flags.includes("u")) || source[index + 1] !== "{" ||
+            end < 0 ||
+            !(regexpProperties.has(property) ||
+              (sets && next === "p" && stringProperties.has(property))) ||
+            (!sets && next === "P" && flags.includes("i"))
           ) unsupportedProperty = true;
           if (end >= 0) index = end;
         }
-      } else if (char === "[" && !inClass) inClass = true;
-      else if (char === "]") inClass = false;
+      } else if (char === "[" && (sets || !depth)) depth++;
+      else if (char === "]" && depth) depth--;
       else if (
-        !inClass && char === "(" && source[index + 1] === "?" &&
+        !depth && char === "(" && source[index + 1] === "?" &&
         !source.startsWith("(?:", index) &&
         !(source[index + 2] === "<" && source[index + 3] !== "=" &&
           source[index + 3] !== "!")
@@ -1104,7 +1145,7 @@ export class LanguageChecks {
         node,
         "CORE-88",
         "This Unicode property escape is outside the pinned regular expression dialect.",
-        "Use `ASCII`, `ASCII_Hex_Digit` (`AHex`), `Any`, or `White_Space` (`space`) with the `u` flag. For a negated property, omit `i`.",
+        "Use `ASCII`, `ASCII_Hex_Digit` (`AHex`), `Any`, or `White_Space` (`space`) with `u` or `v`. Use `v` for emoji sequences.",
       );
       return;
     }
@@ -1121,7 +1162,7 @@ export class LanguageChecks {
         node,
         "CORE-88",
         "This regular expression uses an unsupported flag, backreference, lookaround, or group form.",
-        "Use a literal with flags `gimsu` and regular groups, or split the test into typed string comparisons.",
+        "Use a literal with flags `gimsu` or `gimsv` and regular groups, or split the test into typed string comparisons.",
       );
     }
   }

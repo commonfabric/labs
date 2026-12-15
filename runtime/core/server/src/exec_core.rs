@@ -756,8 +756,11 @@ impl BrowserBindings {
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
         let homes = self.roots.attach(actor, plan, world);
-        let (session, viewer) =
+        let (mut session, viewer) =
             checked(policy.session(&browser(&self.connections, actor), 0, dictionary))?;
+        if let Some(auth) = self.roots.sessions.get(&actor.id) {
+            session.bind_session_key(auth.signer().as_str().into());
+        }
         if rule.is_none() && message.handler == EDIT {
             let Some(submission) = Submission::decode(&message.arguments) else {
                 return decline(ReasonClass::Invalid);
@@ -1240,10 +1243,7 @@ impl BrowserBindings {
             .map_err(|error| Failure::new("first_views", error))?;
         let bytes = commonfabric_core_abi::encode_first_for(
             &checked_first,
-            &crate::lifecycle::chain::projection(
-                self.roots.sessions.get(&peer.actor.id),
-                &peer.session.principal,
-            ),
+            &self.roots.projection(peer.actor, &peer.session.principal)?,
         )
         .ok_or("Invalid first encoding")?;
         let ServerMessage::First(reply) = ServerMessage::decode(&bytes)? else {
@@ -1468,10 +1468,7 @@ impl BrowserBindings {
             .map_err(|error| Failure::new("check_views", error))?;
             let bytes = commonfabric_core_abi::encode_frame_for(
                 &delivery,
-                &crate::lifecycle::chain::projection(
-                    self.roots.sessions.get(&peer.actor.id),
-                    &peer.session.principal,
-                ),
+                &self.roots.projection(peer.actor, &peer.session.principal)?,
             )
             .ok_or("Invalid frame encoding")?;
             let ServerMessage::Frame(reply) = ServerMessage::decode(&bytes)? else {
@@ -2319,6 +2316,11 @@ impl ExecSpaceCore {
         self.receipts.policies.insert(target, policy);
     }
 
+    /// Provides the deployment key for standalone deliveries without a directory.
+    pub fn bind_deployment(&mut self, host: &commonfabric_core_identity::SigningKey) {
+        self.bindings.roots.standalone_redaction = Some(*host.redaction_key());
+    }
+
     pub(crate) fn authorities(
         &mut self,
     ) -> &mut BTreeMap<SessionId, crate::lifecycle::chain::Verified> {
@@ -2326,6 +2328,7 @@ impl ExecSpaceCore {
     }
 
     pub(crate) fn route_roots(&mut self, space: [u8; 32], roles: SpaceRoles, homes: roots::Homes) {
+        self.bindings.roots.standalone_redaction = None;
         self.bindings.roots.roles = roles;
         self.bindings.roots.space = space;
         self.bindings.roots.homes = homes;
@@ -2954,6 +2957,44 @@ pub(crate) fn hide_version(receipt: &mut call::Outcome) {
     }
 }
 
+/// Resolves the verified executable plan that declares `key.relation` for `row`.
+/// Prefer the row's owning instance when it belongs to `key.lineage`, then scan
+/// the distinct installed plans of that lineage so bundled patterns sharing a
+/// lineage (for example Planner and Poll) never shadow each other's relations.
+pub(crate) fn plan_for_row(
+    snapshot: &binding::Snapshot<'_>,
+    key: RelationKey,
+    row: &Row,
+) -> binding::Result<Option<(PlanHash, ExecutablePlan)>> {
+    let load = |hash: PlanHash| -> binding::Result<Option<(PlanHash, ExecutablePlan)>> {
+        let Some(bytes) = snapshot.plan_bytes(hash)? else {
+            return Ok(None);
+        };
+        let Ok(plan) = decode_executable(&bytes) else {
+            return Ok(None);
+        };
+        if executable_hash(&plan).ok() == Some(hash)
+            && plan.header.lineage == key.lineage
+            && plan.relations.contains_key(&key.relation)
+        {
+            return Ok(Some((hash, plan)));
+        }
+        Ok(None)
+    };
+    if let Some(installed) = snapshot.instance(Id::from_bytes(row.owner))?
+        && installed.lineage == key.lineage
+        && let Some(found) = load(installed.plan)?
+    {
+        return Ok(Some(found));
+    }
+    for hash in snapshot.instance_plans(key.lineage)? {
+        if let Some(found) = load(hash)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
 /// The authenticated viewer and session constraints for a direct row read.
 pub(crate) struct RowAccess<'a> {
     pub actor: PrincipalId,
@@ -3164,13 +3205,9 @@ fn check_delivery(
             {
                 return Ok(false);
             }
-            let Some(hash) = snapshot.instance_plan(key.lineage)? else {
+            let Some((_, plan)) = plan_for_row(snapshot, key, &row)? else {
                 return Ok(false);
             };
-            let Some(bytes) = snapshot.plan_bytes(hash)? else {
-                return Ok(false);
-            };
-            let plan = decode_executable(&bytes)?;
             let Some(viewer_role) = role(actor, roles) else {
                 return Ok(false);
             };
@@ -3179,10 +3216,9 @@ fn check_delivery(
                 role: viewer_role,
                 authority: Some(authority),
             };
-            return Ok(executable_hash(&plan)? == hash
-                && access
-                    .effective(snapshot, &mut labels, key, &row, &plan, None)
-                    .is_some());
+            return Ok(access
+                .effective(snapshot, &mut labels, key, &row, &plan, None)
+                .is_some());
         }
         Ok(false)
     };

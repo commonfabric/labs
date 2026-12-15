@@ -119,6 +119,7 @@ async fn largest_handler_id_still_invokes_a_void_handler() {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source)].into(),
         lock: Some(lock),
+        edits: Default::default(),
         lock_mode: LockMode::Check,
         limits: Default::default(),
     })

@@ -323,6 +323,7 @@ tagged! {
         1 => Time,
         2 => Random,
         3 => Owner,
+        4 => SessionKey,
     }
 }
 

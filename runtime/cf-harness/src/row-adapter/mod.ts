@@ -245,6 +245,120 @@ export async function connectRowAdapter(
       };
     };
 
+    /** Decodes portable kernel label bytes; redacted or unknown atoms fail closed. */
+    const decodeKernelClass = (evidence: Uint8Array): IFCLabel | undefined => {
+      try {
+        const r = new FrameReader(new Uint8Array(evidence), "payload");
+        let opaque = false;
+        const text = () => {
+          const value = r.text();
+          if (!value.isWellFormed()) throw new TypeError("Invalid kernel text");
+          return value;
+        };
+        const optional = () => {
+          if (r.bool()) text();
+        };
+        const atom = (): string | undefined => {
+          switch (r.u8()) {
+            case 0:
+              return text();
+            case 1:
+            case 2:
+              text();
+              opaque = true;
+              return undefined;
+            case 3:
+            case 4:
+              r.u64();
+              opaque = true;
+              return undefined;
+            case 5:
+              switch (r.u8()) {
+                case 0:
+                  text();
+                  optional();
+                  optional();
+                  optional();
+                  break;
+                case 1:
+                  text();
+                  text();
+                  text();
+                  text();
+                  break;
+                case 2:
+                  text();
+                  optional();
+                  optional();
+                  break;
+                default:
+                  return undefined;
+              }
+              opaque = true;
+              return undefined;
+            case 6:
+              r.bytes(32);
+              opaque = true;
+              return undefined;
+            default:
+              throw new TypeError("Invalid kernel atom");
+          }
+        };
+        const confidentiality: CfcConfClause[] = [];
+        r.list(() => {
+          const alts: string[] = [];
+          r.list(() => {
+            const value = atom();
+            if (value !== undefined) alts.push(value);
+          });
+          if (!opaque) {
+            if (alts.length === 0) {
+              opaque = true;
+            } else {
+              confidentiality.push(
+                alts.length === 1 ? alts[0]! : { anyOf: alts },
+              );
+            }
+          }
+        });
+        r.list(() => {
+          switch (r.u8()) {
+            case 0:
+              text();
+              if (r.bool()) atom();
+              return;
+            case 1:
+              text();
+              optional();
+              return;
+            case 2: {
+              const source = r.u8();
+              if (source > 3 || (source === 1 && r.u8() !== 0)) {
+                throw new TypeError("Invalid external ingest");
+              }
+              text();
+              text();
+              text();
+              text();
+              if (source === 3) text();
+              return;
+            }
+            case 3:
+            case 4:
+              text();
+              return;
+            default:
+              throw new TypeError("Invalid integrity atom");
+          }
+        });
+        r.end();
+        if (opaque) return undefined;
+        return confidentiality.length ? { confidentiality } : {};
+      } catch {
+        return undefined;
+      }
+    };
+
     /** Checks every class on a baseline or live delta before minting handles. */
     const checked = function (
       name: string,
@@ -253,6 +367,7 @@ export async function connectRowAdapter(
       subId: number,
       current: number,
     ) {
+      const resolveClass = bound.resolveClass ?? decodeKernelClass;
       const label = check(
         bound.label(
           delivery.kind === "first"
@@ -264,7 +379,7 @@ export async function connectRowAdapter(
         const reader = new FrameReader(delivery.labels, "payload");
         reader.list(() => {
           reader.u32();
-          check(bound.resolveClass?.(reader.blob()));
+          check(resolveClass(reader.blob()));
         });
         reader.end();
       }
@@ -277,12 +392,12 @@ export async function connectRowAdapter(
       }
       for (const edit of rows.edits) {
         if ("label" in edit && edit.label) {
-          check(bound.resolveClass?.(edit.label));
+          check(resolveClass(edit.label));
         }
         if (edit.kind === "update") {
           for (const field of edit.fields.values()) {
             for (const bytes of field?.labels ?? []) {
-              check(bound.resolveClass?.(bytes));
+              check(resolveClass(bytes));
             }
           }
         }

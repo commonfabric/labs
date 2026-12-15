@@ -14,6 +14,7 @@ import {
   type LockMode,
   type Positions,
   type RefusalMessage,
+  type SaveCondition,
   type SavePatternResult,
   type SaveResult,
   type SourceBundle,
@@ -105,6 +106,7 @@ export interface PatternSave extends SourceBundle {
   readonly space?: string;
   readonly lockMode?: LockMode;
   readonly expectedPlanHash?: string;
+  readonly condition?: SaveCondition;
 }
 
 /** Terminal save outcome after any server-directed retries. */
@@ -324,6 +326,7 @@ export class RowClientHost {
       lockMode: bundle.lockMode ??
         (bundle.lock === undefined ? "init" : "update"),
       expectedPlanHash: bundle.expectedPlanHash,
+      condition: bundle.condition,
     });
     const { promise, resolve, reject } = Promise.withResolvers<
       PatternSaveResult

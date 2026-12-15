@@ -147,6 +147,7 @@ mod native {
                 .map(|(k, v)| (k.clone(), String::from_utf8(v.clone()).unwrap()))
                 .collect(),
             lock: (!init).then(|| PlanLock::parse(str::from_utf8(&files.lock).unwrap()).unwrap()),
+            edits: Default::default(),
             lock_mode: if init {
                 LockMode::Init
             } else {

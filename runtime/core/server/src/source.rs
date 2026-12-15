@@ -167,6 +167,7 @@ impl<'a> PatternService<'a> {
             entry: bundle.entry,
             modules: bundle.modules,
             lock: bundle.lock,
+            edits: Default::default(),
             lock_mode: LockMode::Check,
             limits: Default::default(),
         };

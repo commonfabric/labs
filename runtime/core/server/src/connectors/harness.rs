@@ -3,8 +3,12 @@
 
 use super::*;
 use crate::{auth::hex, directory::system::REQUESTS};
-use commonfabric_core_ir::{identity::Id, plan::RelationId};
-use commonfabric_core_kernel::{IntegrityAtom, Label};
+use commonfabric_core_exec::{RowKey, World, runtime::Destination};
+use commonfabric_core_ir::{
+    identity::Id,
+    plan::{FieldId, RelationId},
+};
+use commonfabric_core_kernel::{IntegrityAtom, Label, LabelDictionary, can_write};
 use commonfabric_core_store::{
     binding::{Row, RowLabels},
     events::{Admission, EventTarget},
@@ -16,10 +20,77 @@ use commonfabric_core_store::{
 use std::collections::BTreeSet;
 
 /// The destination is a local instance of the bundled requests plan.
-/// Each worker signs as its own authenticated issuer.
+/// Workers sign requests on behalf of the originating person.
 pub struct Harness {
     pub instance: [u8; 32],
     pub workers: BTreeSet<[u8; 32]>,
+    pub max_lease_ms: u64,
+}
+
+impl Harness {
+    /// Limits each claim or renewal to five minutes by default.
+    pub fn new(instance: [u8; 32], workers: BTreeSet<[u8; 32]>) -> Self {
+        Self {
+            instance,
+            workers,
+            max_lease_ms: 300_000,
+        }
+    }
+}
+
+fn requests() -> RelationKey {
+    RelationKey {
+        lineage: REQUESTS.plan.header.lineage,
+        relation: RelationId(
+            REQUESTS.compiled.updated_lock.relations.active
+                [&format!("{}.requests", REQUESTS.compiled.root)],
+        ),
+    }
+}
+
+fn requester(principal: PrincipalId) -> Value {
+    Value::Opaque(
+        commonfabric_core_ir::plan::Text::from(did(&principal.0).as_str())
+            .index_key()
+            .to_vec(),
+    )
+}
+
+/// The single row covered by a verified harness reservation.
+pub(crate) struct RequestWrite {
+    pub row: RowKey,
+    response: Label,
+}
+
+impl RequestWrite {
+    /// RULING-PENDING(IDENT-26) Resolve the mutable fields' floor and ceiling
+    /// for this invocation only. Sink integrity stays on the request itself.
+    pub(crate) fn bind(&self, world: &mut World, labels: &mut LabelDictionary) -> Option<()> {
+        let relation = self.row.relation;
+        let fields = &REQUESTS.compiled.updated_lock.fields[&relation.0].active;
+        let label = labels
+            .intern(Label {
+                confidentiality: self.response.confidentiality.clone(),
+                ..Default::default()
+            })
+            .ok()?;
+        for name in [
+            "claimant",
+            "claimants",
+            "claimedAt",
+            "leaseUntil",
+            "status",
+            "result",
+        ] {
+            let field = FieldId(fields[name]);
+            *world.field_labels.get_mut(&(relation, field))? = label.clone();
+            world
+                .destinations
+                .get_mut(&Destination::Field(relation, field))?
+                .ceiling = label.clone();
+        }
+        Some(())
+    }
 }
 
 impl Registry {
@@ -38,6 +109,7 @@ impl Registry {
                 .iter()
                 .any(|a| matches!(a, IntegrityAtom::AuthoredBy { .. }))
             || target.workers.is_empty()
+            || !(1..=9_007_199_254_740_991).contains(&target.max_lease_ms)
             || self.harness_target(target.instance).is_some()
         {
             return Err("Invalid harness binding".into());
@@ -57,43 +129,87 @@ impl Registry {
     pub(crate) fn open_request(
         &self,
         store: &Store,
+        actor: PrincipalId,
+        floor: Option<&Label>,
         instance: [u8; 32],
         verb: u32,
         arguments: &[u8],
-    ) -> HostResult<bool> {
-        let slot = REQUESTS
-            .compiled
-            .updated_lock
-            .verb_fields()
-            .get(&verb)
-            .and_then(|fields| fields.iter().position(|field| field == "requestId"))
-            .ok_or("Missing harness request ID field")?;
-        let Some(Value::Text(key)) = commonfabric_core_abi::space::read_arguments(arguments)
-            .and_then(|mut args| args.remove(&(slot as u32)))
-        else {
-            return Ok(false);
+    ) -> HostResult<Option<RequestWrite>> {
+        let lock = &REQUESTS.compiled.updated_lock;
+        let verbs = lock.verb_fields();
+        let Some(names) = verbs.get(&verb) else {
+            return Ok(None);
         };
-        let Some(id) = std::str::from_utf8(&key)
+        let Some(args) = commonfabric_core_abi::space::read_arguments(arguments) else {
+            return Ok(None);
+        };
+        let argument = |name: &str| {
+            names
+                .iter()
+                .position(|field| field == name)
+                .and_then(|slot| args.get(&(slot as u32)))
+        };
+        let Some(Value::Text(key)) = argument("requestId") else {
+            return Ok(None);
+        };
+        let Some(id) = std::str::from_utf8(key)
             .ok()
             .and_then(crate::auth::decode_hex)
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(request) = Outbox::lookup(store, id)? else {
-            return Ok(false);
+            return Ok(None);
         };
+        let Some(target) = self.harnesses.get(&request.sink_id) else {
+            return Ok(None);
+        };
+        if verb == REQUESTS.verb("claim") || verb == REQUESTS.verb("renew") {
+            let lease = match argument("leaseMs") {
+                None => 30_000.0,
+                Some(Value::Number(bits)) => f64::from_bits(*bits),
+                _ => return Ok(None),
+            };
+            if !(lease > 0.0 && lease <= target.max_lease_ms as f64) {
+                return Ok(None);
+            }
+        }
+        // RULING-PENDING(IDENT-26) Status and result share the response ceiling.
+        if target.instance != instance
+            || request.state != State::Reserved
+            || request.principal != actor
+            || floor.is_some_and(|bound| !can_write(bound, &request.binding.response_label))
+        {
+            return Ok(None);
+        }
+        let relation = requests();
+        let fields = &lock.fields[&relation.relation.0].active;
+        let Some(row) = store.reader()?.read(|s| s.get(relation, &id))? else {
+            return Ok(None);
+        };
+        if row.owner != instance
+            || row.fields.get(&fields["requestId"]) != argument("requestId")
+            || row.fields.get(&fields["requester"]) != Some(&requester(actor))
+        {
+            return Ok(None);
+        }
         let check = OutboxCheck {
             sinks: &self.specs,
             subject: did,
         };
-        Ok(request.state == State::Reserved
-            && self
-                .harnesses
-                .get(&request.sink_id)
-                .is_some_and(|q| q.instance == instance)
-            && check
-                .verify(store, &request, crate::lifecycle::now() as i64)
-                .is_ok())
+        if check
+            .verify(store, &request, crate::lifecycle::now() as i64)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        Ok(Some(RequestWrite {
+            row: RowKey {
+                relation: relation.relation,
+                id: Id::from_bytes(id),
+            },
+            response: request.binding.response_label,
+        }))
     }
 
     pub(crate) fn is_harness(&self, sink: &SinkId) -> bool {
@@ -143,13 +259,7 @@ impl OutboxDispatcher {
         }
         let id = request.request_id;
         let pattern = &*REQUESTS;
-        let relation = RelationKey {
-            lineage: pattern.plan.header.lineage,
-            relation: RelationId(
-                pattern.compiled.updated_lock.relations.active
-                    [&format!("{}.requests", pattern.compiled.root)],
-            ),
-        };
+        let relation = requests();
         let fields = &pattern.compiled.updated_lock.fields[&relation.relation.0].active;
         let mut reader = self.outbox.store().reader()?;
         let installation = reader.read(|s| s.instance(Id::from_bytes(target.instance)))?;
@@ -172,6 +282,11 @@ impl OutboxDispatcher {
                 || row.fields.get(&fields["requestId"]) != Some(&text(&hex(&id)))
             {
                 return Err("Inconsistent harness request".into());
+            }
+            if row.fields.get(&fields["requester"]) != Some(&requester(request.principal)) {
+                self.outbox
+                    .settle(&request, OutboxResponse::Error(Failure::Destination))?;
+                return Ok(());
             }
             if row.fields.get(&fields["status"]) != Some(&text("completed")) {
                 return Ok(());
@@ -244,6 +359,8 @@ impl OutboxDispatcher {
         );
         let values = [
             ("requestId", text(&hex(&id))),
+            ("requester", requester(request.principal)),
+            ("claimants", Value::Array(vec![])),
             ("prompt", Value::Text(request.payload_bytes[1..].to_vec())),
             ("status", text("pending")),
             ("leaseUntil", Value::number(0.0)),
@@ -272,7 +389,7 @@ impl OutboxDispatcher {
                         fields[*name],
                         match *name {
                             "prompt" => prompt_class,
-                            "requestId" => stamp,
+                            "requestId" | "requester" => stamp,
                             _ => mutable,
                         },
                     )

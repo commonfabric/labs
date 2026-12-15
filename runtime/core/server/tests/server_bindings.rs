@@ -51,6 +51,7 @@ fn first(
     lineage: LineageId,
     held: Vec<[u8; 32]>,
 ) -> FirstMessage {
+    core.bind_deployment(&SigningKey::from_seed(&[99; 32]));
     let request = SubscribeMessage {
         sub_id: 1,
         request_id: 1,

@@ -490,8 +490,11 @@ impl Transaction<'_, '_> {
                     dictionary,
                 ))?
             };
-            let (session, _) =
+            let (mut session, _) =
                 checked(policy.session(&browser(&host.connections, actor), 0, dictionary))?;
+            if let Some(auth) = host.roots.sessions.get(&actor.id) {
+                session.bind_session_key(auth.signer().as_str().into());
+            }
             let world = &mut projection.world;
             let bindings = Default::default();
             let authority = Default::default();
@@ -574,6 +577,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
             entry: "main.tsx".into(),
             modules: [("main.tsx".into(), source.into())].into(),
             lock: None,
+            edits: Default::default(),
             lock_mode: LockMode::Init,
             limits: Default::default(),
         });

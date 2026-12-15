@@ -1490,8 +1490,12 @@ describe("checkPattern()", () => {
       const source = imports + String.raw`
         export default pattern<{}>(() => {
           const accepted = /[\p{ASCII}\p{ASCII_Hex_Digit}\p{AHex}\p{Any}\p{White_Space}\p{space}]/u;
+          const emoji = /^\p{RGI_Emoji}$/v;
+          const nested = /[[a-z]--[aeiou]]/v;
           const negated = /\P{White_Space}/u;
           const escaped = /\\p{Script=Greek}/;
+          const wrongFlag = /\p{RGI_Emoji}/u;
+          const both = /x/uv;
           const host = /\p{Script=Greek}/u;
           const unpinned = /[\P{Letter}]/u;
           const folded = /\P{ASCII}/iu;
@@ -1500,6 +1504,8 @@ describe("checkPattern()", () => {
         });
       `;
       expect(diagnosticSpans(source, "CORE-88")).toEqual([
+        String.raw`/\p{RGI_Emoji}/u`,
+        "/x/uv",
         String.raw`/\p{Script=Greek}/u`,
         String.raw`/[\P{Letter}]/u`,
         String.raw`/\P{ASCII}/iu`,

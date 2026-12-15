@@ -258,6 +258,13 @@ const constant = tagged({
     dotAll: bool,
     unicode: bool,
   }],
+  RegexSets: [2, {
+    source: text,
+    global: bool,
+    ignoreCase: bool,
+    multiline: bool,
+    dotAll: bool,
+  }],
 });
 
 /** Constant. */
@@ -574,6 +581,7 @@ const contextValue = tagged({
   Time: [1],
   Random: [2],
   Owner: [3],
+  SessionKey: [4],
 });
 
 /** Context value. */

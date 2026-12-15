@@ -173,6 +173,14 @@ export interface SaveReport {
 export interface SavePattern extends Session {
   readonly branch?: bigint;
   readonly condition?: SaveCondition;
+
+  /** A missing destination retires the declaration. Requires lock-edits. */
+  readonly edits?: readonly {
+    readonly section: string;
+    readonly name: string;
+    readonly renameTo?: string;
+  }[];
+
   readonly check?: boolean;
   readonly clientEventId?: string;
   readonly kind: "save";

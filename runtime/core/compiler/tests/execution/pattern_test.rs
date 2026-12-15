@@ -14,6 +14,7 @@ fn run(main: &str, test: &str, seed: u64, dir: Option<&std::path::Path>) -> Repo
         ]
         .into(),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Default::default(),
     };

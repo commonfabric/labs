@@ -7,6 +7,7 @@ fn check(text: &str) -> CompileResponse {
         entry: "main.tsx".into(),
         modules: BTreeMap::from([("main.tsx".into(), text.into())]),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Limits::default(),
     };
@@ -67,6 +68,7 @@ fn typing_consumes_the_remaining_work_budget() {
         entry: "main.ts".into(),
         modules: BTreeMap::from([("main.ts".into(), source.into())]),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Limits::default(),
     };

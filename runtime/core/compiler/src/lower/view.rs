@@ -180,6 +180,7 @@ impl<'a> Lower<'a, '_> {
         };
         let writes = &effects.writes_through_parameters;
         let local = !external
+            && !effects.context.contains(&ContextValue::SessionKey)
             && !effects.context.contains(&ContextValue::Time)
             && !effects.context.contains(&ContextValue::Random)
             && effects.reads.queries.is_empty()
@@ -1447,7 +1448,7 @@ impl<'a> Lower<'a, '_> {
         for st in &body.body.statements[..body.body.statements.len() - 1] {
             self.statement(&mut f, st)?
         }
-        if !self.lists.is_empty() || !self.sites.is_empty() {
+        if !self.lists.is_empty() || !self.sites.is_empty() || !collections.is_empty() {
             self.projection = Some((f.clone(), parameters.clone()));
         }
         let base = f;
@@ -1572,14 +1573,14 @@ impl<'a> Lower<'a, '_> {
                 _ => false,
             };
             let query = QueryId(id);
-            let vector = if name == "[UI]" || caller.is_some() {
+            let pipeline = if name == "[UI]" || caller.is_some() {
                 None
             } else {
-                self.vector_output(&mut f, e, query)?
+                self.pipeline_output(&mut f, e, query)?
             };
-            let mapped = vector.as_ref().is_some_and(|v| v.mapped);
+            let mapped = pipeline.as_ref().is_some_and(|v| v.mapped);
             if name != "[UI]"
-                && vector.is_none()
+                && pipeline.is_none()
                 && collection_output
                 && base.block.instructions.is_empty()
             {
@@ -1614,7 +1615,7 @@ impl<'a> Lower<'a, '_> {
                     true,
                 )
             } else {
-                let value = match &vector {
+                let value = match &pipeline {
                     Some(v) => v.value.clone(),
                     None => self.expr(&mut f, caller.unwrap_or(e))?,
                 };
@@ -1698,7 +1699,7 @@ impl<'a> Lower<'a, '_> {
             };
             let mut nodes = vec![];
             let mut sources = vec![];
-            let live = if let Some(v) = vector {
+            let live = if let Some(v) = pipeline {
                 inputs.retain(|i| matches!(i, ViewInput::PolicyPosition));
                 inputs.extend(v.inputs);
                 parameters = v.parameters;
@@ -1926,6 +1927,10 @@ impl<'a> Lower<'a, '_> {
                 LabelTarget::ElementExistence { query, node },
                 LabelExpr::Dynamic,
             );
+            let origin = nodes
+                .iter()
+                .rposition(|node| matches!(node.operator, Operator::Union { .. }))
+                .unwrap_or(0);
             self.plan.queries.insert(
                 query,
                 QueryDef {
@@ -1935,7 +1940,9 @@ impl<'a> Lower<'a, '_> {
                     viewer_dependent: inputs.contains(&ViewInput::Viewer),
                     inputs: inputs.clone(),
                     identity: if mapped {
-                        ElementIdentity::Input { from: NodeId(0) }
+                        ElementIdentity::Input {
+                            from: NodeId(origin as u32),
+                        }
                     } else {
                         ElementIdentity::Untraced
                     },

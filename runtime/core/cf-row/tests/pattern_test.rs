@@ -40,6 +40,21 @@ fn prints_the_default_seed_without_a_writable_temp_directory() {
 }
 
 #[test]
+fn a_directory_runs_both_test_extensions_in_name_order() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("another.test.tsx"),
+        TEST.replace("a vote is counted once", "another vote"),
+    )
+    .unwrap();
+    let output = run(dir.path(), &["."], 0);
+    assert_eq!(
+        output,
+        "seed 0\nPASS another vote\nPASS a vote is counted once\n"
+    );
+}
+
+#[test]
 fn reports_the_failed_step_and_continues_with_the_next_file() {
     let dir = fixture();
     fs::write(
@@ -984,4 +999,40 @@ fn a_public_input_does_not_bypass_an_exported_module_policy() {
         report["tests"][0]["failure"]["detail"],
         "query refused: Refused"
     );
+}
+
+#[test]
+fn t_lang_3_reaction_handler_and_optional_view() {
+    let dir = scenario(
+        r#"
+        import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+        type S={ value:Default<number,0>; emoji:Default<boolean,false>; valid:Default<boolean,false> };
+        const react=handler<{text:string; n:number},S>(({text,n},s)=>{
+            s.emoji=/^\p{RGI_Emoji}$/v.test(text);
+            const next=n/2;
+            s.valid=Number.isFinite(next) && Number.isSafeInteger(next) && Number.isInteger(next) && !Number.isNaN(next);
+            s.value=n;
+        });
+        export default pattern((s:PatternState<S>)=>({
+            react:react(s),emoji:s.emoji,valid:s.valid,
+            finite:Number.isFinite([s.value].at(1)), nan:Number.isNaN([s.value].at(1))
+        }));
+    "#,
+        r#"
+        import {test} from "@commonfabric/pattern-language/test";
+        import App from "./main.tsx";
+        export const reactions=test("one emoji",(t)=>{
+            const ada=t.owner("ada");
+            const app=App({});
+            return [
+                ada.sends(app.react,{text:"👨‍👩‍👧‍👦",n:2}),
+                ada.sees(app.emoji,true),ada.sees(app.valid,true),
+                ada.sees(app.finite,false),ada.sees(app.nan,false),
+                ada.sends(app.react,{text:"😀😀",n:3}),
+                ada.sees(app.emoji,false),ada.sees(app.valid,false)
+            ];
+        });
+    "#,
+    );
+    assert!(run(dir.path(), &["main.test.ts"], 0).contains("PASS one emoji"));
 }

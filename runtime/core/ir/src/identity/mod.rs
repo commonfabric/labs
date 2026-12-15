@@ -155,6 +155,24 @@ impl SpaceIdentity {
     }
 }
 
+/// Distinguishes a repeated input of a flattened union (VIEW-87).
+/// The first occurrence keeps its incoming identity.
+pub fn union_duplicate(space: &SpaceIdentity, node: usize, input: Id, branch: usize) -> Id {
+    // A window over a union can pass a duplicate into another union.
+    let mut site = *b"commonfabric/union/occurrence/v1";
+    site[24..].copy_from_slice(&(node as u64).to_be_bytes());
+    mint(
+        space,
+        &Cause::Derived {
+            site: SiteId(site),
+            from: Derivation::SubKey {
+                input,
+                key: IdentityKey::Integer(branch as i64),
+            },
+        },
+    )
+}
+
 /// Mints a stable identifier for a cause in one space.
 pub fn mint(space: &SpaceIdentity, cause: &Cause<'_>) -> Id {
     Id(space.mac(cause).finalize().into_bytes().into())

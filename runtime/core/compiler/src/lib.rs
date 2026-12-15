@@ -50,6 +50,8 @@ pub struct CompileRequest {
     pub lock: Option<PlanLock>,
     pub lock_mode: LockMode,
     pub limits: Limits,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub edits: BTreeMap<String, lock::Edits>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]

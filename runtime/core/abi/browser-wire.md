@@ -101,7 +101,7 @@ represents binary identifiers as lowercase hex.
 
 ## Source on demand
 
-The [Rust source codec](src/browser/source.rs) and the
+The [Rust source codec](../protocol/src/payload/source.rs) and the
 [session codec](../../row-client/src/protocol/codec.ts) exchange complete CRAB
 frames. Each request payload starts with a positive u32 request ID and a space
 identifier. Each reply payload starts with the session's positive u64 sequence
@@ -114,6 +114,13 @@ requested bundle reply can carry source or debug data to the client (CLIENT-86).
 | 9   | FetchSource (`source`)      | Plan hash                                                                       |
 | 10  | SavePatternResult (`saved`) | Save result                                                                     |
 | 11  | SourceReply (`bundle`)      | Requested plan hash, source result                                              |
+
+When the server offers `lock-edits`, a save in update mode can carry tag 14. Its
+payload is a nonempty list of decisions. Each decision has section text, old
+name text and an optional new name (a presence byte followed by text when
+present). All names are nonempty. A new name keeps the ID. Its absence retires
+the ID. Omit the field for an ordinary save. The resulting lock records the
+decisions in the saved bundle.
 
 A bundle carries entry path text, a list of path text and UTF-8 source blob
 pairs, and an optional lock blob. At most 4,096 paths appear in strictly

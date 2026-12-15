@@ -4,6 +4,7 @@
 use super::*;
 use commonfabric_core_client::{Address, Client, Credentials, Entity, Journal, Read};
 use commonfabric_core_exec::space_instance::{Session, SpaceInstance};
+use commonfabric_core_identity::{Delegation, Kind, Scope};
 use commonfabric_core_kernel::IntegrityAtom;
 use commonfabric_core_server::{
     auth::Auth,
@@ -18,7 +19,7 @@ use commonfabric_core_store::binding::{SourceFiles, SourcePlan};
 use serde_json::Value as Json;
 use std::sync::Arc;
 
-fn origin() -> ExecutablePlan {
+fn origin(readers: &[u8]) -> ExecutablePlan {
     use fixture::*;
     let mut p = application(false);
     let text = TypeId(p.types.len() as u32);
@@ -50,6 +51,45 @@ fn origin() -> ExecutablePlan {
         ),
     ];
     send.effects.creates.clear();
+    if !readers.is_empty() {
+        // A generated prompt has a requester even without an authorship witness.
+        send.body.instructions[0] = instruction(
+            Some(text),
+            Operation::Constant {
+                constant: ConstantId(1),
+            },
+        );
+        // The receiver's status row must also accept the private response.
+        let policy = PolicyId(7);
+        p.policies.insert(
+            policy,
+            PolicyDef {
+                confidentiality: Confidentiality {
+                    clauses: readers
+                        .iter()
+                        .map(|&n| PolicyClause {
+                            alternatives: [PolicyAtom {
+                                kind: atom_kind::USER,
+                                parameters: vec![AtomParameter::Principal {
+                                    value: key(n).did().as_str().into(),
+                                }],
+                                guards: Default::default(),
+                                evidence: Default::default(),
+                            }]
+                            .into(),
+                        })
+                        .collect(),
+                },
+                integrity: IntegrityExpr::None,
+                authorship: None,
+                represented_principal: None,
+                authorized_writers: None,
+            },
+        );
+        let collection = &mut p.relations.get_mut(&REL).unwrap().policies;
+        collection.existence = Some(policy);
+        collection.declared_floor = Some(policy);
+    }
     let handler = p.handlers.get_mut(&HANDLER).unwrap();
     handler.argument_row_type = arg;
     handler.effects = send.effects.clone();
@@ -69,7 +109,9 @@ fn origin() -> ExecutablePlan {
     };
     p.constants[1] = Constant::Value {
         ty: text,
-        value: Literal::String { value: "".into() },
+        value: Literal::String {
+            value: "generated".into(),
+        },
     };
     request.body.instructions[0].result = Some(text);
     commonfabric_core_verify::verify_plan(&p).unwrap();
@@ -118,9 +160,8 @@ fn install(dir: &Path, plan: &ExecutablePlan) -> ([u8; 32], [u8; 32]) {
         )
         .unwrap();
     core.into_store().unwrap().park().unwrap();
-    for n in [2, 3] {
-        installed::writer(dir, 10, n);
-    }
+    // Both issuers can write. The workers have access only by delegation.
+    installed::writer(dir, 10, 4);
     (root, *target.instance_id.as_bytes())
 }
 
@@ -137,16 +178,40 @@ fn address(addr: SocketAddr, instance: [u8; 32], name: &str) -> Address {
     .unwrap()
 }
 
-async fn connect(dir: &Path, addr: SocketAddr, n: u8) -> Client {
+async fn connect(dir: &Path, addr: SocketAddr, signer: u8, issuer: u8, readers: &[u8]) -> Client {
+    let start = commonfabric_core_client::now() - 1000;
+    let (chain, scope) = if issuer == signer {
+        (vec![], None)
+    } else {
+        let link = Delegation::issue(
+            &key(issuer),
+            key(signer).did().clone(),
+            Kind::ActsFor,
+            Scope::ALL,
+            start,
+            Some(start + 120_000),
+        )
+        .unwrap();
+        let mut reads = readers
+            .iter()
+            .map(|&n| key(n).did().clone())
+            .collect::<Vec<_>>();
+        reads.sort();
+        let scope = Scope {
+            reads: Some(reads),
+            ..Scope::ALL
+        };
+        (vec![link], Some(scope))
+    };
     Client::connect(
         &format!("ws://{addr}"),
         Arc::new(Credentials {
-            signer: key(n),
-            chain: vec![],
-            scope: None,
+            signer: key(signer),
+            chain,
+            scope,
             deployment: Some(key(99).did().clone()),
         }),
-        Journal(dir.join(format!("journal-{n}"))),
+        Journal(dir.join(format!("journal-{issuer}-{signer}-{readers:?}"))),
         None,
     )
     .await
@@ -174,12 +239,44 @@ fn fields(j: &Json) -> &serde_json::Map<String, Json> {
         .unwrap()
 }
 
+fn assert_policy(reply: Json) {
+    assert!(
+        matches!(reply["status"].as_str(), Some("refused" | "rejected")),
+        "{reply}"
+    );
+    assert_eq!(reply["class"], ReasonClass::Policy.name(), "{reply}");
+}
+
+fn principal_value(n: u8) -> Stored {
+    Stored::Opaque(Text::from(key(n).did().as_str()).index_key().to_vec())
+}
+
+fn claim_time(delta: &Json) -> f64 {
+    let mut times = fields(delta)
+        .values()
+        .filter_map(Json::as_f64)
+        .collect::<Vec<_>>();
+    times.sort_by(f64::total_cmp);
+    assert_eq!(times.len(), 2, "{delta}");
+    assert!(times[0] > 0.0 && times[1] > times[0]);
+    times[0]
+}
+
 #[tokio::test]
 async fn t_effect_19() {
+    delivery(&[], &[1]).await;
+}
+
+#[tokio::test]
+async fn t_effect_19_private_response_accepts_the_matching_write_floor() {
+    delivery(&[1], &[1, 4]).await;
+}
+
+async fn delivery(readers: &[u8], stricter: &[u8]) {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     fs::create_dir(dir.join("public")).unwrap();
-    let plan = origin();
+    let plan = origin(readers);
     let (root, instance) = install(dir, &plan);
     let stamp = IntegrityAtom::PolicyCertified {
         policy_id: "harness".into(),
@@ -188,6 +285,10 @@ async fn t_effect_19() {
     let spec = SinkSpec {
         repeatable: false,
         integrity: vec![stamp.clone()],
+        response_confidentiality: readers
+            .iter()
+            .map(|&n| vec![Atom::User(key(n).did().to_string())])
+            .collect(),
         ..spec()
     };
     let mut registry = Registry::default();
@@ -197,6 +298,7 @@ async fn t_effect_19() {
             Harness {
                 instance,
                 workers: [installed::id(2), installed::id(3)].into(),
+                max_lease_ms: 45_000,
             },
             vec![SinkBinding {
                 plan: executable_hash(&plan).unwrap(),
@@ -225,7 +327,7 @@ async fn t_effect_19() {
             let _ = done.await;
         },
     ));
-    let reader = connect(dir, addr, 2).await;
+    let reader = connect(dir, addr, 2, 1, readers).await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let watcher = tokio::spawn(async move {
         reader
@@ -238,7 +340,7 @@ async fn t_effect_19() {
     });
     let baseline: Json = timeout(LIMIT, rx.recv()).await.unwrap().unwrap();
     assert_eq!(baseline["rows"], json!([]));
-    let mut owner = connect(dir, addr, 1).await;
+    let mut owner = connect(dir, addr, 1, 1, readers).await;
     // Even a prompt containing a listening endpoint is only data.
     let sentinel = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     sentinel.set_nonblocking(true).unwrap();
@@ -253,17 +355,40 @@ async fn t_effect_19() {
     assert_eq!(accepted["status"], "committed", "{accepted}");
     let pending: Json = timeout(LIMIT, rx.recv()).await.unwrap().unwrap();
     assert!(fields(&pending).values().any(|v| v == "pending"));
-    assert!(fields(&pending).values().any(|v| v == &prompt));
+    let expected = if readers.is_empty() {
+        prompt.as_str()
+    } else {
+        "generated"
+    };
+    assert!(fields(&pending).values().any(|v| v == expected));
+    let requester = hex(Text::from(key(1).did().as_str()).index_key());
+    assert!(
+        fields(&pending).values().any(|v| v == &requester),
+        "{pending}"
+    );
     let id = fields(&pending)
         .values()
         .filter_map(Json::as_str)
         .find(|v| v.len() == 64)
         .unwrap();
-    let mut a = connect(dir, addr, 2).await;
-    let mut b = connect(dir, addr, 3).await;
+    let mut a = connect(dir, addr, 2, 1, readers).await;
+    let mut b = connect(dir, addr, 3, 1, readers).await;
     let claim = || json!({"requestId":id});
     let impostor = call(&mut owner, address(addr, instance, "claim"), claim(), 25).await;
-    assert_ne!(impostor["status"], "committed");
+    assert_policy(impostor);
+    let mut wrong = connect(dir, addr, 2, 4, readers).await;
+    assert_policy(call(&mut wrong, address(addr, instance, "claim"), claim(), 33).await);
+    for (n, lease) in [(34, 45_001_u64), (35, 9_007_199_254_740_991)] {
+        assert_policy(
+            call(
+                &mut a,
+                address(addr, instance, "claim"),
+                json!({"requestId":id,"leaseMs":lease}),
+                n,
+            )
+            .await,
+        );
+    }
     let (left, right) = tokio::join!(
         call(&mut a, address(addr, instance, "claim"), claim(), 21),
         call(&mut b, address(addr, instance, "claim"), claim(), 22)
@@ -275,19 +400,30 @@ async fn t_effect_19() {
     );
     let claimed: Json = timeout(LIMIT, rx.recv()).await.unwrap().unwrap();
     assert!(fields(&claimed).values().any(|v| v == "claimed"));
-    assert!(
-        fields(&claimed)
-            .values()
-            .any(|v| v.as_f64().is_some_and(|n| n > 0.0))
-    );
-    let (winner, other, successor) = if left["status"] == "committed" {
-        (&mut a, &mut b, 3)
+    let first_at = claim_time(&claimed);
+    let (winner, other, first, successor) = if left["status"] == "committed" {
+        (&mut a, &mut b, 2, 3)
     } else {
-        (&mut b, &mut a, 2)
+        (&mut b, &mut a, 3, 2)
     };
     let renew = address(addr, instance, "renew");
     let record = address(addr, instance, "recordResult");
     let args = json!({"requestId":id,"result":"done"});
+    // Keep the signing key fixed so only the issuer can disqualify the claimant.
+    if first != 2 {
+        wrong = connect(dir, addr, first, 4, readers).await;
+    }
+    assert_policy(call(&mut wrong, renew.clone(), claim(), 36).await);
+    assert_policy(call(&mut wrong, record.clone(), args.clone(), 37).await);
+    assert_policy(
+        call(
+            winner,
+            renew.clone(),
+            json!({"requestId":id,"leaseMs":1_000_000_000_000_u64}),
+            38,
+        )
+        .await,
+    );
     assert_ne!(
         call(other, renew.clone(), claim(), 26).await["status"],
         "committed"
@@ -321,7 +457,15 @@ async fn t_effect_19() {
     );
     let reclaimed = call(other, address(addr, instance, "claim"), claim(), 29).await;
     assert_eq!(reclaimed["status"], "committed", "{reclaimed}");
-    let _ = timeout(LIMIT, rx.recv()).await.unwrap().unwrap();
+    let second = timeout(LIMIT, rx.recv()).await.unwrap().unwrap();
+    let second_at = claim_time(&second);
+    assert!(second_at >= until);
+    assert!(
+        fields(&second)
+            .values()
+            .any(|v| v.as_array().is_some_and(|a| a.len() == 2)),
+        "{second}"
+    );
     assert_ne!(
         call(winner, renew.clone(), claim(), 30).await["status"],
         "committed"
@@ -333,6 +477,26 @@ async fn t_effect_19() {
     let renewal = call(other, renew, json!({"requestId":id,"leaseMs":45000}), 32).await;
     assert_eq!(renewal["status"], "committed", "{renewal}");
     let _ = timeout(LIMIT, rx.recv()).await.unwrap().unwrap();
+    // A stricter bound changes only the current claimant's write floor.
+    let mut elevated = connect(dir, addr, successor, 1, stricter).await;
+    assert_policy(
+        call(
+            &mut elevated,
+            record.clone(),
+            json!({"requestId":id,"result":"private"}),
+            39,
+        )
+        .await,
+    );
+    let unfinished = owner
+        .read(&address(addr, instance, "requests"), Read::default())
+        .await
+        .unwrap();
+    assert!(
+        fields(&unfinished).values().any(|v| v == "claimed"),
+        "{unfinished}"
+    );
+    assert!(!fields(&unfinished).values().any(|v| v == "private"));
     let recorded = call(other, record, args, 24).await;
     assert_eq!(recorded["status"], "committed", "{recorded}");
     let completed: Json = timeout(LIMIT, rx.recv()).await.unwrap().unwrap();
@@ -343,7 +507,7 @@ async fn t_effect_19() {
         .await
         .unwrap();
     watcher.abort();
-    drop((a, b, owner));
+    drop((a, b, owner, wrong, elevated));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     assert_eq!(
@@ -352,7 +516,6 @@ async fn t_effect_19() {
     );
     let store = Store::open(installed::path(dir, 10)).unwrap();
     let id = commonfabric_core_client::fixed(id).unwrap();
-    let successor = Text::from(key(successor).did().as_str());
     let key = RelationKey {
         lineage: REQUESTS.plan.header.lineage,
         relation: RelationId(
@@ -367,10 +530,38 @@ async fn t_effect_19() {
         .unwrap();
     let labels = LabelStore::open(&store).unwrap();
     let columns = &REQUESTS.compiled.updated_lock.fields[&key.relation.0].active;
-    assert_eq!(
-        row.fields[&columns["claimant"]],
-        Stored::Opaque(successor.index_key().to_vec())
-    );
+    assert_eq!(row.fields[&columns["requester"]], principal_value(1));
+    assert_eq!(row.fields[&columns["claimant"]], principal_value(successor));
+    let Stored::Array(history) = &row.fields[&columns["claimants"]] else {
+        panic!()
+    };
+    assert_eq!(history.len(), 2);
+    for (entry, (worker, at)) in history
+        .iter()
+        .zip([(first, first_at), (successor, second_at)])
+    {
+        let Some(Stored::Record(claim)) = entry else {
+            panic!("{entry:?}")
+        };
+        assert!(
+            claim.values().any(|v| *v == principal_value(worker)),
+            "{claim:?}"
+        );
+        assert!(
+            claim.values().any(|v| *v == Stored::Number(at.to_bits())),
+            "{claim:?}"
+        );
+    }
+    for name in ["status", "result"] {
+        assert_eq!(
+            labels
+                .class_shape(row.field_labels[&columns[name]])
+                .unwrap()
+                .confidentiality(),
+            spec.response_confidentiality,
+            "{name}"
+        );
+    }
     let prompt = columns["prompt"];
     assert_eq!(
         labels
@@ -384,10 +575,13 @@ async fn t_effect_19() {
             .class_shape(row.field_labels[&prompt])
             .unwrap()
             .integrity(),
-        &[IntegrityAtom::AuthoredBy {
-            sender: commonfabric_core_server::auth::did(&principal().0),
-            message_id: None
-        }]
+        readers
+            .is_empty()
+            .then(|| IntegrityAtom::AuthoredBy {
+                sender: commonfabric_core_server::auth::did(&principal().0),
+                message_id: None
+            })
+            .as_slice()
     );
     let received = store
         .reader()

@@ -426,7 +426,7 @@ impl<'a> Schema<'a> {
     pub fn value_constant(&self, id: ConstantId) -> Check<TypeId> {
         match self.constant(id)? {
             Constant::Value { ty, .. } => Ok(*ty),
-            Constant::Regex { .. } => Err(InvalidConstant),
+            Constant::Regex { .. } | Constant::RegexSets { .. } => Err(InvalidConstant),
         }
     }
 
@@ -481,24 +481,8 @@ impl<'a> Schema<'a> {
                     self.storable(*ty)?;
                     self.literal(*ty, value)?;
                 }
-                Constant::Regex {
-                    source,
-                    global,
-                    ignore_case,
-                    multiline,
-                    dot_all,
-                    unicode,
-                } => {
-                    let flags = [
-                        ('g', global),
-                        ('i', ignore_case),
-                        ('m', multiline),
-                        ('s', dot_all),
-                        ('u', unicode),
-                    ]
-                    .into_iter()
-                    .filter_map(|(flag, enabled)| enabled.then_some(flag as u16))
-                    .collect::<Vec<_>>();
+                _ => {
+                    let (source, flags) = constant.regexp().ok_or(InvalidConstant)?;
                     let id = ConstantId(index as u32);
                     let (search, groups) = source
                         .compile_regexp_with_groups(&flags)

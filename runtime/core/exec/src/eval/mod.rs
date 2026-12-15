@@ -306,7 +306,9 @@ impl<'a> Evaluator<'a> {
                 .cloned()
                 .ok_or(Refusal::Refused),
             LabelExpr::Context { value } => match value {
-                ContextValue::Principal => Ok(self.session.principal_label()),
+                ContextValue::Principal | ContextValue::SessionKey => {
+                    Ok(self.session.principal_label())
+                }
                 ContextValue::Time => Ok(labels.public()),
                 _ => self
                     .world
